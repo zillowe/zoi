@@ -560,6 +560,12 @@ fn perform_transaction(
     if old_manifest_ref.scope == types::Scope::System {
         retain_kernels_before_upgrade();
     }
+    // Hooks that must see the old version before it is replaced.
+    let _ = crate::pkg::hooks::global::run_pre_transaction_hooks(
+        &[old_manifest_ref],
+        "upgrade",
+        scope
+    );
     if plan_json {
         m.set_draw_target(indicatif::ProgressDrawTarget::hidden());
     }
@@ -1055,6 +1061,15 @@ fn run_update_all_logic(
     }
 
     // --- Phase 2: Transactional Upgrade ---
+    // Hooks that must see the old versions before they are replaced, once
+    // for the whole upgrade (the same scope the PostTransaction run uses).
+    let _ = crate::pkg::hooks::global::run_pre_transaction_hooks(
+        &candidates.iter().map(|c| &c.old_manifest).collect::<Vec<_>>(),
+        "upgrade",
+        candidates
+            .first()
+            .map_or(types::Scope::User, |c| c.old_manifest.scope)
+    );
     let transaction = Mutex::new(transaction::begin()?);
     let transaction_id = transaction.lock().expect("mutex poisoned").id.clone();
     let failed_updates = Mutex::new(Vec::new());

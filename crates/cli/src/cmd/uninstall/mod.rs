@@ -345,6 +345,14 @@ pub fn run(
 
     let mut transaction = transaction::begin()?;
 
+    // Hooks that must see the packages before they go (removing a cache the
+    // package's tools generated, say) run while the files are still there.
+    let _ = crate::pkg::hooks::global::run_pre_transaction_hooks(
+        &manifests_to_uninstall.iter().collect::<Vec<_>>(),
+        "remove",
+        scope_override.unwrap_or_default()
+    );
+
     let mut failed_packages = Vec::new();
     let mut successfully_uninstalled = Vec::new();
 

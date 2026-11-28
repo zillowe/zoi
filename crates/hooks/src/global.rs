@@ -442,6 +442,53 @@ pub fn trigger_matches_modified_files(
     false
 }
 
+/// The files and package names a transaction is about to remove or replace,
+/// taken from the installed manifests of those packages.
+///
+/// `PreTransaction` hooks match against these: they run while the files (and
+/// hooks the packages bundle) are still on disk.
+#[must_use]
+pub fn pre_transaction_targets(
+    manifests: &[&types::InstallManifest]
+) -> (Vec<String>, Vec<String>) {
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    let mut packages = Vec::new();
+    for manifest in manifests {
+        for file in &manifest.installed_files {
+            if seen.insert(file.as_str()) {
+                files.push(file.clone());
+            }
+        }
+        if !packages.contains(&manifest.name) {
+            packages.push(manifest.name.clone());
+        }
+    }
+    (files, packages)
+}
+
+/// Runs `PreTransaction` hooks for packages that are about to be removed or
+/// upgraded, before any of their files change.
+///
+/// # Errors
+///
+/// Returns an error if loading hooks, getting the current platform, or
+/// executing a hook command fails.
+pub fn run_pre_transaction_hooks(
+    manifests: &[&types::InstallManifest],
+    operation: &str,
+    scope: types::Scope
+) -> Result<()> {
+    let (files, packages) = pre_transaction_targets(manifests);
+    run_global_hooks(
+        HookWhen::PreTransaction,
+        &files,
+        &packages,
+        operation,
+        scope
+    )
+}
+
 /// Returns the location of the hook trust database.
 ///
 /// Unprivileged runs use the user hooks directory. Runs with an effective UID
