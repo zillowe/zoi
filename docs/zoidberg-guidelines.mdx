@@ -185,7 +185,8 @@ end
 
 Changes to the upstream source are made with patch files, never by downloading a different upstream state.
 
-- **Location:** Patches **MUST** be stored in the package's `patches/` directory (see [Package Directory Layout](#63-package-directory-layout)) and applied in `prepare()` after verification.
+- **Location:** Patches **MUST** be stored in the package's `patches/` directory (see [Package Directory Layout](#63-package-directory-layout)) and applied in `prepare()` after verification, unless they come from a trusted patchset release (below).
+- **Trusted Patchset Releases:** A patchset that a trusted source publishes as a versioned release **MAY** be downloaded by the recipe instead of being copied into `patches/`. Trusted sources are the upstream project itself, Zillowe's own repositories (such as the [Parlex kernel patchset](https://gitlab.com/zillowe/zillowex/parlex/linux/kernel), whose releases `@core/linux` applies), and other distributions' published patch releases. Like every file a recipe downloads, the patch **MUST** be verified before it is applied: pinned by its sha512 in the recipe (and checked against a signature where the source signs it). The recipe **MUST** download a fixed release (a tag or versioned file name), never a branch or "latest" URL, and the release that matches the package's version.
 - **Naming:** Patches **SHOULD** be named `NNNN-short-description.patch` (e.g. `0001-fix-build-with-gcc-16.patch`) and applied in that order.
 - **Provenance:** Each patch **SHOULD** begin with a header naming its origin (upstream commit, bug report, or mailing-list post), or stating that it is specific to Zoidberg.
 - **Backports:** Fixes from an upstream release branch that are not yet in a release are carried this way on top of the latest release tarball. The `version` stays that of the release, and the `revision` is bumped when patches change.
@@ -238,7 +239,7 @@ core/<name>/
 └── files/               # every other file the recipe installs or uses
 ```
 
-- **`patches/`:** `NNNN-short-description.patch` files, applied in order. An official upstream patch series keeps upstream's names (`patches/bash53-001`, ...).
+- **`patches/`:** `NNNN-short-description.patch` files, applied in order. An official upstream patch series keeps upstream's names (`patches/bash53-001`, ...). A patchset downloaded from a trusted release (section 5.5) is not committed here.
 - **`keys/pgp/`:** One `<FINGERPRINT>.asc` per signing key (full fingerprint, uppercase).
 - **`hooks/`:** Hook definitions, staged with `zcp("${pkgluadir}/hooks/<file>", "${pkgstore}/hooks/<file>")`.
 - **`files/`:** Everything else: systemd units, PAM files, `tmpfiles`/`sysusers` files (named `<name>.tmpfiles`, `<name>.sysusers`), configuration files, scripts, kernel configs, READMEs, and license texts committed because upstream ships none (`LICENSE.<SPDX-id>`).
