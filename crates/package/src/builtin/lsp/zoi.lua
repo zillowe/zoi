@@ -250,7 +250,7 @@ function uninstall() end
 --- `check` or `env`, which run the command in a subshell. `$ROOT` is the
 --- staging path of the system root (LOCATION.ROOT). Secret-looking variables
 --- (*KEY*, *TOKEN*, *SECRET*, *PASSWORD*, GPG_*, ...) are not inherited; pass
---- what a build needs with `env`.
+--- what a build needs with `env`. Commands read stdin from /dev/null.
 ---@param command string The shell command to execute.
 ---@param opts? boolean|CmdOptions `true` to silence output, or an options table.
 ---@return string stdout, string stderr, integer exit_code

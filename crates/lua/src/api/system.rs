@@ -455,11 +455,17 @@ pub fn add_cmd_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
             }
 
             let sentinel = inner.sentinel.clone();
+            // The session reads its script from stdin, so the command gets
+            // /dev/null instead: a program that reads stdin (a test calling
+            // `jq` with no input file, say) would otherwise swallow the
+            // sentinel line queued behind the command, and the build would
+            // wait for it forever.
             let cmd_text = if cfg!(target_os = "windows") {
                 options.powershell_script(&command, &sentinel)
             } else {
                 format!(
-                    "{{\n{}\n}}\nprintf \"\\n%s %d\\n\" {sentinel:?} $?\n",
+                    "{{\n{}\n}} </dev/null\nprintf \"\\n%s %d\\n\" \
+                     {sentinel:?} $?\n",
                     options.posix_script(&command)
                 )
             };

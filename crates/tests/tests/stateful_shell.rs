@@ -421,3 +421,42 @@ fn package_code_never_sees_secret_environment_variables() {
         .expect("lua");
     assert!(!has_env_access, "package code must only reach the shell");
 }
+
+#[test]
+#[cfg(unix)]
+fn a_command_that_reads_stdin_does_not_hang_the_session() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+
+    // The session reads its script from stdin. A command that also reads
+    // stdin used to swallow the line that reports the command's end, and
+    // the build waited forever; run it on a thread so a regression fails
+    // the test instead of hanging it.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let lua = shell_env(&root);
+        let read = lua
+            .load(r#"return cmd("wc -c", { check = true })"#)
+            .eval::<String>()
+            .map_err(|e| e.to_string());
+        let after = lua
+            .load(r#"return cmd("cat; echo after", { check = true })"#)
+            .eval::<String>()
+            .map_err(|e| e.to_string());
+        let _ = tx.send((read, after));
+    });
+
+    let (read, after) = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a command reading stdin must not hang the session");
+    assert_eq!(
+        read.expect("wc").trim(),
+        "0",
+        "commands must read an empty stdin"
+    );
+    assert_eq!(after.expect("cat"), "after");
+}
