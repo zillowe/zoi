@@ -416,7 +416,10 @@ pub fn run(
         }
     }
 
-    // Include fetched files from BUILD_DIR
+    // Include fetched files from BUILD_DIR. They are counted, not listed:
+    // vendored dependencies (a cargo home, Go modules) run to tens of
+    // thousands of files, which would flood the output and CI job logs.
+    let mut fetched = 0usize;
     let mut it = WalkDir::new(fetch_dir.path()).into_iter();
     loop {
         let entry = match it.next() {
@@ -456,13 +459,14 @@ pub fn run(
             let mut header = tar::Header::new_gnu();
             header.set_metadata(&meta);
             tar_builder.append_link(&mut header, rel_path, target)?;
-            println!("  Included fetch: {rel_path_str}");
+            fetched += 1;
             continue;
         }
 
         tar_builder.append_path_with_name(entry.path(), rel_path)?;
-        println!("  Included fetch: {rel_path_str}");
+        fetched += 1;
     }
+    println!("  Included {fetched} fetched files");
 
     // Mark as a full bundle so build knows to skip prepare
     let mut header = tar::Header::new_gnu();
