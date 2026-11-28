@@ -85,7 +85,7 @@ fn resolver_install_node_has_sub_package_from_source() {
 }
 
 #[test]
-fn resolver_install_node_base_has_no_sub_package() {
+fn resolver_install_node_base_resolves_to_its_default_sub_package() {
     let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("tempdir should be created");
     let root = tmp.path().to_path_buf();
@@ -115,7 +115,10 @@ fn resolver_install_node_base_has_no_sub_package() {
         .next()
         .expect("graph should contain one node");
     assert_eq!(node.pkg.name, "test-split");
-    assert_eq!(node.sub_package, None);
+    // A bare request installs the default sub-package (the first
+    // `main_subs` entry), so it resolves as that sub-package: a request for
+    // `test-split` and one for `test-split:dev` are the same package.
+    assert_eq!(node.sub_package, Some("dev".to_string()));
     assert!(node.pkg.sub_packages.is_some());
     let subs = node.pkg.sub_packages.as_ref().expect("unwrap failed");
     assert!(subs.contains(&"dev".to_string()));
