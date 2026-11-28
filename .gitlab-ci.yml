@@ -36,24 +36,40 @@ stages:
   OPENSSL_NO_VENDOR: "1"
   LIBSQLITE3_SYS_USE_PKG_CONFIG: "1"
 
+# A per-branch target/ cache keeps stale artifacts as dependencies change.
+# Past 6 GiB it is dropped, and the next run starts again from a clean build.
+.trim_target: &trim_target
+  - |
+    if [ -d target ] && [ "$(du -sm target | cut -f1)" -gt 6144 ]; then
+      echo "target/ is over 6 GiB; dropping it from the cache"
+      rm -rf target
+    fi
+
 .rust_setup:
   image: rust:latest
   variables:
     CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+    # Incremental data never helps a fresh checkout and bloats the cache.
+    CARGO_INCREMENTAL: "0"
   # Only Cargo's downloads are shared between jobs. A single cache of
   # `.cargo/` and `target/` written by every job grew past the runners' disk
   # (clippy, test and nightly artifacts piled up in one `target/`).
+  #
+  # Keys are per branch, not per Cargo.lock: a lockfile change then rebuilds
+  # only the crates that changed instead of starting from an empty cache, and
+  # a new branch starts from main's. Caches are saved even when the job fails,
+  # so a failing run still keeps its build.
   cache:
     - &cargo_cache
-      key:
-        prefix: cargo
-        files:
-          - Cargo.lock
+      key: cargo-$CI_COMMIT_REF_SLUG
+      fallback_keys:
+        - cargo-main
       paths:
         - .cargo/registry/index/
         - .cargo/registry/cache/
         - .cargo/git/db/
       policy: pull-push
+      when: always
   before_script:
     - *base_apt
     - apt-get install -y bubblewrap
@@ -84,13 +100,13 @@ lint:
     - .rust_setup
   cache:
     - *cargo_cache
-    - key:
-        prefix: target-lint
-        files:
-          - Cargo.lock
+    - key: target-lint-$CI_COMMIT_REF_SLUG
+      fallback_keys:
+        - target-lint-main
       paths:
         - target/
       policy: pull-push
+      when: always
   variables:
     <<: [*mold_vars, *system_libs_vars]
   before_script:
@@ -100,6 +116,8 @@ lint:
     - rustup component add clippy
   script:
     - cargo clippy --workspace --all-targets --all-features
+  after_script:
+    - *trim_target
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -114,13 +132,13 @@ test:
     - .rust_setup
   cache:
     - *cargo_cache
-    - key:
-        prefix: target-test
-        files:
-          - Cargo.lock
+    - key: target-test-$CI_COMMIT_REF_SLUG
+      fallback_keys:
+        - target-test-main
       paths:
         - target/
       policy: pull-push
+      when: always
   variables:
     <<: [*mold_vars, *system_libs_vars]
   before_script:
@@ -130,6 +148,8 @@ test:
     - *system_libs
   script:
     - cargo test --workspace --all-targets --all-features
+  after_script:
+    - *trim_target
   rules:
     - if: $CI_COMMIT_TAG
       when: never
