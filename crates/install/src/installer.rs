@@ -286,7 +286,28 @@ pub fn download_and_cache_archive(
                 })?
         };
 
-        if !util::verify_file_hash(&archive_path, &hash, pb)? {
+        // A cached archive is checked silently first: one that is stale
+        // (see below) is expected after a revision bump and only gets a
+        // one-line note, not the full mismatch report.
+        let matches = if from_cache {
+            let ok = util::file_hash_matches(&archive_path, &hash)?;
+            if ok {
+                report(format!(
+                    "{} Hash verified: {} ({})",
+                    "::".bold().blue(),
+                    archive_filename.cyan(),
+                    hash.trim()
+                        .to_lowercase()
+                        .get(..12)
+                        .unwrap_or_default()
+                        .dimmed()
+                ));
+            }
+            ok
+        } else {
+            util::verify_file_hash(&archive_path, &hash, pb)?
+        };
+        if !matches {
             // Cache names carry the version but not the revision, so a
             // cached archive can be an earlier build of the same version, and
             // a download resumed from a `.part` left by an earlier attempt
@@ -303,8 +324,12 @@ pub fn download_and_cache_archive(
                 "{} {} {}; downloading it again from scratch.",
                 "::".bold().yellow(),
                 if from_cache { "Cached" } else { "Downloaded" },
-                format!("{archive_filename} does not match its checksum")
-                    .cyan()
+                if from_cache {
+                    format!("{archive_filename} is an earlier build")
+                } else {
+                    format!("{archive_filename} does not match its checksum")
+                }
+                .cyan()
             ));
             fs::remove_file(&cached_archive_path).ok();
             fs::remove_file(
