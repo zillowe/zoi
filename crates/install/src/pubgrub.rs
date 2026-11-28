@@ -27,6 +27,26 @@ fn parse_pkgs_v2_key(key: &str) -> (String, String) {
     }
 }
 
+/// The sub-package a request for `source` installs: `sub` when one was
+/// named, otherwise, for a split package, its default sub-package (see
+/// `Package::effective_sub_package`), so that `@core/zoi` and
+/// `@core/zoi:main` are one package to the solver instead of two that
+/// install the same files. `None` for a package without sub-packages, or
+/// when the package cannot be resolved (the solver reports that itself).
+pub fn requested_sub_package(
+    source: &str,
+    sub: Option<String>,
+    scope: Option<types::Scope>,
+    yes: bool
+) -> Option<String> {
+    if sub.as_deref().is_some_and(|s| !s.is_empty()) {
+        return sub;
+    }
+    let (pkg, ..) =
+        resolve::resolve_package_and_version(source, scope, true, yes).ok()?;
+    pkg.effective_sub_package(None).map(ToString::to_string)
+}
+
 /// Uniquely identifies a package within the `PubGrub` solver.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct PkgName {
@@ -993,7 +1013,12 @@ impl DependencyProvider for ZoiDependencyProvider {
 
                         let dep_name = PkgName {
                             name: req.name,
-                            sub_package: req.sub_package,
+                            sub_package: requested_sub_package(
+                                &dep_source,
+                                req.sub_package,
+                                self.scope,
+                                self.yes
+                            ),
                             repo: resolved_dep
                                 .repo_name
                                 .clone()

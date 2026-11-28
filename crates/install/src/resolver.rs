@@ -434,7 +434,12 @@ pub fn resolve_dependency_graph(
 
         let pkg_name = PkgName {
             name: request.name,
-            sub_package: request.sub_package,
+            sub_package: crate::pubgrub::requested_sub_package(
+                source,
+                request.sub_package,
+                scope_override,
+                yes
+            ),
             repo: resolved.repo_name.unwrap_or_default(),
             registry: resolved
                 .registry_handle

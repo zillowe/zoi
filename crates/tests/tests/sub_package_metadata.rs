@@ -111,3 +111,53 @@ fn packages_without_sub_packages_are_unchanged() {
     assert_eq!(pkg.effective_sub_package(None), None);
     assert_eq!(for_sub(&pkg, None).bins, Some(vec!["plain".to_string()]));
 }
+
+/// Writes the split recipe to a file and returns its path (a local source).
+fn write_split(dir: &std::path::Path, extra: &str) -> String {
+    let path = dir.join("split.pkg.lua");
+    fs::write(
+        &path,
+        format!(
+            r#"metadata({{
+    name = "split",
+    repo = "core",
+    version = "1.0.0",
+    description = "split package",
+    maintainer = {{ name = "test", email = "test@example.com" }},
+    types = {{ "source" }},
+    {extra}
+}})
+"#
+        )
+    )
+    .expect("write pkg.lua");
+    path.to_str().expect("utf-8 path").to_string()
+}
+
+#[test]
+fn a_bare_request_is_the_same_solver_package_as_its_default_sub_package() {
+    // `@core/zoi` and `@core/zoi:main` used to be two packages to the
+    // solver, so both were installed and their identical files conflicted.
+    use zoi::pkg::install::pubgrub::requested_sub_package;
+
+    let tmp = tempdir().expect("tempdir");
+    let split = write_split(tmp.path(), SPLIT);
+    assert_eq!(
+        requested_sub_package(&split, None, None, true).as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        requested_sub_package(&split, Some("daemon".into()), None, true)
+            .as_deref(),
+        Some("daemon"),
+        "a named sub-package stays as named"
+    );
+
+    let other = tempdir().expect("tempdir");
+    let plain = write_split(other.path(), "");
+    assert_eq!(
+        requested_sub_package(&plain, None, None, true),
+        None,
+        "a package without sub-packages has no sub-package"
+    );
+}
