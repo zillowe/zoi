@@ -654,12 +654,15 @@ impl<'a> Orchestrator<'a> {
         if !options.plan_json {
             println!("{} Looking for conflicts...", "::".bold().blue());
         }
-        let packages_to_install: Vec<&types::Package> =
-            graph.nodes.values().map(|n| &n.pkg).collect();
+        let packages_to_install: Vec<(&types::Package, Option<&str>)> = graph
+            .nodes
+            .values()
+            .map(|n| (&n.pkg, n.sub_package.as_deref()))
+            .collect();
 
         if !options.dry_run {
             preflight::check_for_conflicts(&packages_to_install, options.yes)?;
-            for pkg in &packages_to_install {
+            for (pkg, _) in &packages_to_install {
                 if !util::display_updates(pkg, options.yes)? {
                     return Err(anyhow!("Installation aborted by user."));
                 }

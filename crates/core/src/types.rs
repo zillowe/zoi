@@ -514,6 +514,15 @@ pub struct Package {
     /// the same way as `sub_bins`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_provides: Option<HashMap<String, Vec<String>>>,
+    /// `conflicts` of individual sub-packages, keyed by sub-package name, in
+    /// the same way as `sub_bins`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_conflicts: Option<HashMap<String, Vec<String>>>,
+    /// `backup` of individual sub-packages, keyed by sub-package name, in the
+    /// same way as `sub_bins`, so each sub-package's manifest records only
+    /// the configuration files it installs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_backup: Option<HashMap<String, Vec<String>>>,
     /// Custom metadata tags for the package.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -701,10 +710,10 @@ impl Package {
         })
     }
 
-    /// Narrows `bins` and `provides` to sub-package `sub` (see
-    /// [`Package::effective_sub_package`]) where `sub_bins` or
-    /// `sub_provides` declare its own; otherwise they stay the
-    /// package-wide lists.
+    /// Narrows `bins`, `provides`, `conflicts` and `backup` to sub-package
+    /// `sub` (see [`Package::effective_sub_package`]) where `sub_bins`,
+    /// `sub_provides`, `sub_conflicts` or `sub_backup` declare its own;
+    /// otherwise they stay the package-wide lists.
     pub fn apply_sub_package(&mut self, sub: Option<&str>) {
         let Some(sub) = self.effective_sub_package(sub).map(str::to_string)
         else {
@@ -717,6 +726,15 @@ impl Package {
             self.sub_provides.as_ref().and_then(|m| m.get(&sub))
         {
             self.provides = Some(provides.clone());
+        }
+        if let Some(conflicts) =
+            self.sub_conflicts.as_ref().and_then(|m| m.get(&sub))
+        {
+            self.conflicts = Some(conflicts.clone());
+        }
+        if let Some(backup) = self.sub_backup.as_ref().and_then(|m| m.get(&sub))
+        {
+            self.backup = Some(backup.clone());
         }
     }
 

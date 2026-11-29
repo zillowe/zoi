@@ -106,7 +106,7 @@ LOCATION = {}
 ---@field license string? The SPDX license identifier.
 ---@field bins string[]? List of binary names to link.
 ---@field alternatives AlternativeEntry[]? Alternative implementations this package registers (e.g. awk, vi).
----@field conflicts string[]? List of conflicting packages.
+---@field conflicts string[]? Conflicting packages: `name` (every sub-package) or `name:sub` (one sub-package). Checked both ways.
 ---@field provides string[]? List of virtual packages provided.
 ---@field replaces string[]? List of packages this one replaces.
 ---@field backup string[]? List of config files to preserve during upgrades.
@@ -123,6 +123,8 @@ LOCATION = {}
 ---@field main_subs string[]? Default sub-packages to install.
 ---@field sub_bins table<string, string[]>? Binaries of individual sub-packages (replaces `bins` for those listed).
 ---@field sub_provides table<string, string[]>? Provides of individual sub-packages (replaces `provides` for those listed).
+---@field sub_conflicts table<string, string[]>? Conflicts of individual sub-packages (replaces `conflicts` for those listed).
+---@field sub_backup table<string, string[]>? Backup files of individual sub-packages (replaces `backup` for those listed).
 ---@field tags string[]? Keywords for search.
 ---@field readme string? URL to the package's README.
 ---@field rollback boolean? Whether to enable rollback for this package.

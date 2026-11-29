@@ -12,36 +12,93 @@ use zoi_db as db;
 
 use crate::resolver::InstallNode;
 
-/// Checks for logical conflicts between a package and the current system state.
+/// Whether the `conflicts` entry `entry` names the package `name` with
+/// sub-package `sub`.
+///
+/// A plain `name` matches every sub-package of that package. `name:sub`
+/// matches only that sub-package, and also a package installed whole
+/// (`sub` is `None`, e.g. before it was split), which contains it.
+#[must_use]
+pub fn conflict_entry_matches(
+    entry: &str,
+    name: &str,
+    sub: Option<&str>
+) -> bool {
+    match entry.split_once(':') {
+        Some((entry_name, entry_sub)) => {
+            entry_name == name && sub.is_none_or(|s| s == entry_sub)
+        }
+        None => entry == name
+    }
+}
+
+/// `name` or `name:sub`, for messages.
+fn display_name(name: &str, sub: Option<&str>) -> String {
+    sub.map_or_else(|| name.to_string(), |sub| format!("{name}:{sub}"))
+}
+
+/// Checks for logical conflicts between a package (sub-package `sub`) and
+/// the current system state.
+///
+/// Conflicts are checked both ways: the package's own `conflicts`, and the
+/// `conflicts` recorded by installed packages that name it. Neither matches
+/// the installed copy of the same package and sub-package, which this
+/// install replaces.
 ///
 /// # Errors
 ///
 /// Returns an error if installed packages cannot be retrieved.
 pub fn get_conflicts(
     pkg: &types::Package,
+    sub: Option<&str>,
     installed_packages: &[types::InstallManifest]
 ) -> Result<Vec<String>> {
     let mut conflict_messages = Vec::new();
+    let this = display_name(&pkg.name, sub);
+    let is_self = |p: &types::InstallManifest| {
+        p.name == pkg.name && p.sub_package.as_deref() == sub
+    };
 
     if let Some(conflicts_with) = &pkg.conflicts {
-        for conflict_pkg_name in conflicts_with {
-            let is_zoi_conflict = installed_packages.iter().any(|p| {
-                &p.name == conflict_pkg_name
-                    && (p.name != pkg.name || p.sub_package != pkg.sub_package)
+        for entry in conflicts_with {
+            let installed = installed_packages.iter().find(|p| {
+                !is_self(p)
+                    && conflict_entry_matches(
+                        entry,
+                        &p.name,
+                        p.sub_package.as_deref()
+                    )
             });
 
-            if is_zoi_conflict {
+            if let Some(p) = installed {
                 conflict_messages.push(format!(
-                    "Package '{}' conflicts with installed package '{}'.",
-                    pkg.name, conflict_pkg_name
+                    "Package '{this}' conflicts with installed package \
+                     '{}'.",
+                    display_name(&p.name, p.sub_package.as_deref())
                 ));
-            } else if utils::command_exists(conflict_pkg_name) {
+            } else if !entry.contains(':') && utils::command_exists(entry) {
                 conflict_messages.push(format!(
-                    "Package '{}' conflicts with existing command '{}' on \
-                     your system.",
-                    pkg.name, conflict_pkg_name
+                    "Package '{this}' conflicts with existing command \
+                     '{entry}' on your system."
                 ));
             }
+        }
+    }
+
+    for p in installed_packages {
+        if is_self(p) {
+            continue;
+        }
+        let names_this = p.conflicts.as_ref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| conflict_entry_matches(entry, &pkg.name, sub))
+        });
+        if names_this {
+            conflict_messages.push(format!(
+                "Installed package '{}' conflicts with package '{this}'.",
+                display_name(&p.name, p.sub_package.as_deref())
+            ));
         }
     }
 
@@ -148,21 +205,22 @@ pub fn check_zoios_compliance(
     Ok(())
 }
 
-/// Checks for conflicts between packages to be installed and existing ones.
+/// Checks for conflicts between packages to be installed (each with the
+/// sub-package being installed, if any) and existing ones.
 ///
 /// # Errors
 ///
 /// Returns an error if the user aborts the operation after being warned about
 /// conflicts, or if installed packages cannot be retrieved.
 pub fn check_for_conflicts(
-    packages_to_install: &[&types::Package],
+    packages_to_install: &[(&types::Package, Option<&str>)],
     yes: bool
 ) -> Result<()> {
     let installed_packages = zoi_resolver::local::get_installed_packages()?;
     let mut all_conflict_messages = HashSet::new();
 
-    for pkg in packages_to_install {
-        let conflicts = get_conflicts(pkg, &installed_packages)?;
+    for (pkg, sub) in packages_to_install {
+        let conflicts = get_conflicts(pkg, *sub, &installed_packages)?;
         all_conflict_messages.extend(conflicts);
     }
 

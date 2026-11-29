@@ -267,10 +267,13 @@ fn run_update_single_logic(
     }
 
     if !dry_run {
-        let pkgs_to_check: Vec<&types::Package> =
-            graph.nodes.values().map(|n| &n.pkg).collect();
+        let pkgs_to_check: Vec<(&types::Package, Option<&str>)> = graph
+            .nodes
+            .values()
+            .map(|n| (&n.pkg, n.sub_package.as_deref()))
+            .collect();
         install::preflight::check_for_conflicts(&pkgs_to_check, yes)?;
-        for pkg in &pkgs_to_check {
+        for (pkg, _) in &pkgs_to_check {
             if !install::util::display_updates(pkg, yes)? {
                 return Err(anyhow!("Update aborted by user."));
             }
