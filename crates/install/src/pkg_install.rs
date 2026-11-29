@@ -941,16 +941,23 @@ fn finalize_installation(
         let mut link_error: Option<String> = None;
 
         for bin_name in bins {
+            let link_path = bin_root.join(bin_name);
+            // System packages install their programs straight into the bin
+            // directory (/usr/bin). A shim there would replace the program
+            // itself, so an existing file that is not a shim is left alone.
+            if fs::symlink_metadata(&link_path).is_ok()
+                && !utils::is_zoi_shim(&link_path)
+            {
+                continue;
+            }
             let mut found_bin = false;
             for entry in WalkDir::new(version_dir)
                 .into_iter()
                 .filter_map(std::result::Result::ok)
             {
-                if entry.file_type().is_file()
-                    && entry.file_name().to_string_lossy() == *bin_name
+                if entry.file_name().to_string_lossy() == *bin_name
+                    && utils::is_executable_file(entry.path())
                 {
-                    let link_path = bin_root.join(bin_name);
-
                     let zoi_exe = std::env::current_exe()?;
                     if let Err(e) =
                         zoi_core::utils::symlink_file(&zoi_exe, &link_path)

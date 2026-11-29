@@ -407,23 +407,23 @@ fn search_store_for_version(
 
 /// Finds a binary in a directory, checking `bin/` first and then walking the
 /// directory.
+///
+/// Only executable files count: packages also ship files named after their
+/// commands that are not programs, such as bash completions.
 fn find_bin_in_dir(dir: &std::path::Path, bin_name: &str) -> Option<PathBuf> {
     let bin_path = dir.join("bin").join(bin_name);
-    if bin_path.exists() {
+    if zoi_core::utils::is_executable_file(&bin_path) {
         return Some(bin_path);
     }
 
-    for entry in WalkDir::new(dir)
+    WalkDir::new(dir)
         .into_iter()
         .filter_map(std::result::Result::ok)
-    {
-        if entry.file_type().is_file()
-            && entry.file_name().to_string_lossy() == bin_name
-        {
-            return Some(entry.path().to_path_buf());
-        }
-    }
-    None
+        .find(|entry| {
+            entry.file_name().to_string_lossy() == bin_name
+                && zoi_core::utils::is_executable_file(entry.path())
+        })
+        .map(|entry| entry.path().to_path_buf())
 }
 
 /// Creates a shim for the current Zoi executable at the specified path.

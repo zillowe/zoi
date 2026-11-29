@@ -1343,6 +1343,41 @@ pub fn read_file_within(base: &Path, path: &Path) -> Result<String> {
     Ok(fs::read_to_string(path)?)
 }
 
+/// Whether `path` is a regular file that can be executed: on Unix, one with
+/// an execute bit set. Packages also ship files named after their commands
+/// that are not programs, such as the bash completion
+/// `share/bash-completion/completions/starship`.
+#[must_use]
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Whether `path` is a shim: a symbolic link to a Zoi executable (`zoi`,
+/// `zoi-mini`, ...), as [`symlink_file`] creates for a package's `bins`.
+#[must_use]
+pub fn is_zoi_shim(path: &Path) -> bool {
+    fs::read_link(path).is_ok_and(|target| {
+        target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("zoi"))
+    })
+}
+
 /// Creates a symbolic link for a file, handling platform-specific requirements.
 ///
 /// # Errors
