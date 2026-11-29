@@ -279,8 +279,8 @@ fn run_update_single_logic(
             }
         }
         install::preflight::check_policy_compliance(&graph)?;
-        install::preflight::check_scope_compliance(&graph)?;
         install::preflight::check_zoios_compliance(&graph)?;
+        install::preflight::check_scope_compliance(&graph)?;
         install::preflight::check_for_vulnerabilities(&graph, yes)?;
 
         let m_for_conflict_check = MultiProgress::new();
@@ -1144,10 +1144,10 @@ fn run_update_all_logic(
             }
 
             if let Err(e) =
-                zoi_install::preflight::check_scope_compliance(&graph)
+                zoi_install::preflight::check_zoios_compliance(&graph)
             {
                 eprintln!(
-                    "{}: Scope check failed for '{}': {}",
+                    "{}: ZoiOS check failed for '{}': {}",
                     "Error".red().bold(),
                     candidate.source,
                     e
@@ -1160,10 +1160,10 @@ fn run_update_all_logic(
             }
 
             if let Err(e) =
-                zoi_install::preflight::check_zoios_compliance(&graph)
+                zoi_install::preflight::check_scope_compliance(&graph)
             {
                 eprintln!(
-                    "{}: ZoiOS check failed for '{}': {}",
+                    "{}: Scope check failed for '{}': {}",
                     "Error".red().bold(),
                     candidate.source,
                     e

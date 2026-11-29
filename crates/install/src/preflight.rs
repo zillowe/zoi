@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -184,24 +185,85 @@ pub fn check_scope_compliance(
 pub fn check_zoios_compliance(
     graph: &crate::resolver::DependencyGraph
 ) -> Result<()> {
-    let is_currently_zoios = zoi_core::utils::is_zoios();
+    let system = zoi_core::utils::get_linux_distribution_info()
+        .and_then(|info| {
+            info.get("PRETTY_NAME").or_else(|| info.get("NAME")).cloned()
+        })
+        .unwrap_or_else(|| std::env::consts::OS.to_string());
+    check_zoios_compliance_for(graph, zoi_core::utils::is_zoios(), &system)
+}
 
+/// [`check_zoios_compliance`] for a system that is (`is_zoios`) or is not
+/// `ZoiOS`, named `system` in the error.
+///
+/// Every package that does not fit is listed, with what pulled it in, so the
+/// error points at the request to change rather than at a dependency deep in
+/// the graph.
+///
+/// # Errors
+///
+/// Returns an error listing every package whose `zoios` constraint is
+/// violated.
+pub fn check_zoios_compliance_for(
+    graph: &crate::resolver::DependencyGraph,
+    is_zoios: bool,
+    system: &str
+) -> Result<()> {
+    let mut only_zoios = Vec::new();
+    let mut not_on_zoios = Vec::new();
     for node in graph.nodes.values() {
-        if let Some(required_zoios) = node.pkg.zoios {
-            if required_zoios && !is_currently_zoios {
-                return Err(anyhow!(
-                    "Package '{}' can only be installed on ZoiOS systems.",
-                    node.pkg.name
-                ));
-            } else if !required_zoios && is_currently_zoios {
-                return Err(anyhow!(
-                    "Package '{}' cannot be installed on ZoiOS systems.",
-                    node.pkg.name
-                ));
+        let Some(required) = node.pkg.zoios else {
+            continue;
+        };
+        if required == is_zoios {
+            continue;
+        }
+        let name = node.sub_package.as_ref().map_or_else(
+            || format!("@{}/{}", node.pkg.repo, node.pkg.name),
+            |sub| format!("@{}/{}:{sub}", node.pkg.repo, node.pkg.name)
+        );
+        let line = match &node.reason {
+            types::InstallReason::Dependency { parent } => {
+                format!("{name} (needed by {parent})")
             }
+            types::InstallReason::Direct => name
+        };
+        if required {
+            only_zoios.push(line);
+        } else {
+            not_on_zoios.push(line);
         }
     }
-    Ok(())
+    only_zoios.sort();
+    not_on_zoios.sort();
+
+    let mut message = String::new();
+    if !only_zoios.is_empty() {
+        let _ = write!(
+            message,
+            "These packages are built for ZoiOS and cannot be installed on \
+             {system}:\n  {}\nThey are ZoiOS distribution packages (built \
+             against ZoiOS's own libraries); use packages that support other \
+             systems instead.",
+            only_zoios.join("\n  ")
+        );
+    }
+    if !not_on_zoios.is_empty() {
+        if !message.is_empty() {
+            message.push('\n');
+        }
+        let _ = write!(
+            message,
+            "These packages are not meant for ZoiOS:\n  {}\nInstall their \
+             ZoiOS counterparts instead.",
+            not_on_zoios.join("\n  ")
+        );
+    }
+    if message.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(message))
+    }
 }
 
 /// Checks for conflicts between packages to be installed (each with the

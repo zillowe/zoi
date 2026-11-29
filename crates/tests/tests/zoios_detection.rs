@@ -110,3 +110,67 @@ fn test_scope_compliance_validation() {
             .contains("not allowed to be installed in scope User")
     );
 }
+
+#[test]
+fn zoios_errors_list_every_package_and_what_pulled_it_in() {
+    use zoi::pkg::install::preflight::check_zoios_compliance_for;
+    use zoi::pkg::install::resolver::{DependencyGraph, InstallNode};
+    use zoi::pkg::types::{InstallReason, Package};
+
+    fn node(name: &str, repo: &str, reason: InstallReason) -> InstallNode {
+        InstallNode {
+            pkg: Package {
+                name: name.to_string(),
+                repo: repo.to_string(),
+                zoios: Some(true),
+                ..Default::default()
+            },
+            version: "1.0".to_string(),
+            revision: "1".to_string(),
+            sub_package: None,
+            repo_type: "official".to_string(),
+            description: "test".to_string(),
+            reason,
+            source: "local".to_string(),
+            registry_handle: "zoidberg".to_string(),
+            chosen_options: vec![],
+            chosen_optionals: vec![],
+            dependencies: vec![],
+            git_sha: None
+        }
+    }
+
+    let mut graph = DependencyGraph::default();
+    graph.nodes.insert(
+        "fastfetch".to_string(),
+        node("fastfetch", "extra", InstallReason::Direct)
+    );
+    graph.nodes.insert(
+        "filesystem".to_string(),
+        node(
+            "filesystem",
+            "core",
+            InstallReason::Dependency {
+                parent: "fastfetch".to_string()
+            }
+        )
+    );
+
+    let err = check_zoios_compliance_for(&graph, false, "NixOS 26.05")
+        .expect_err("ZoiOS packages on another system");
+    let message = err.to_string();
+    assert!(
+        message.contains("cannot be installed on NixOS 26.05"),
+        "{message}"
+    );
+    assert!(message.contains("@extra/fastfetch"), "{message}");
+    assert!(
+        message.contains("@core/filesystem (needed by fastfetch)"),
+        "{message}"
+    );
+
+    assert!(
+        check_zoios_compliance_for(&graph, true, "ZoiOS").is_ok(),
+        "the same packages on ZoiOS"
+    );
+}

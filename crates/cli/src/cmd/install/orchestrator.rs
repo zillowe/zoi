@@ -668,8 +668,10 @@ impl<'a> Orchestrator<'a> {
                 }
             }
             preflight::check_policy_compliance(&graph)?;
-            preflight::check_scope_compliance(&graph)?;
+            // Before the scope check: a ZoiOS package on another system is
+            // the reason a system-only package (filesystem) is in the graph.
             preflight::check_zoios_compliance(&graph)?;
+            preflight::check_scope_compliance(&graph)?;
             preflight::check_for_vulnerabilities(&graph, options.yes)?;
 
             let m_for_conflict_check = MultiProgress::new();
