@@ -696,13 +696,14 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                             false
                         )?
                     } else {
-                        crate::sandbox::wrap_command_in_root(
+                        // An interactive shell keeps the terminal, so it has
+                        // job control.
+                        crate::sandbox::wrap_interactive_command_in_root(
                             target_path,
                             &shell_bin,
                             &[],
                             &envs,
-                            &binds,
-                            false
+                            &binds
                         )?
                     };
 

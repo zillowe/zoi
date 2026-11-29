@@ -173,3 +173,49 @@ fn var_run_symlink_is_not_mounted_over() {
     );
     assert!(!mounts_var_run, "{args:?}");
 }
+
+#[test]
+fn only_interactive_commands_keep_the_terminal() {
+    if !zoi_core::utils::command_exists("bwrap") {
+        println!("Skipping: bwrap not installed");
+        return;
+    }
+    let tmp = tempdir().expect("tempdir");
+    let env: HashMap<String, String> = HashMap::new();
+    let args = |cmd: std::process::Command| -> Vec<String> {
+        cmd.get_args()
+            .map(OsStr::to_string_lossy)
+            .map(std::borrow::Cow::into_owned)
+            .collect()
+    };
+
+    // Package code is cut off from the terminal (no TIOCSTI injection).
+    let plain = args(
+        zoi_sandbox::wrap_command_in_root(
+            tmp.path(),
+            Path::new("/bin/true"),
+            &[],
+            &env,
+            &[],
+            false
+        )
+        .expect("command should be built")
+    );
+    assert!(plain.iter().any(|a| a == "--new-session"), "{plain:?}");
+
+    // The chroot's shell keeps it, for job control.
+    let interactive = args(
+        zoi_sandbox::wrap_interactive_command_in_root(
+            tmp.path(),
+            Path::new("/bin/bash"),
+            &[],
+            &env,
+            &[]
+        )
+        .expect("command should be built")
+    );
+    assert!(
+        !interactive.iter().any(|a| a == "--new-session"),
+        "{interactive:?}"
+    );
+}

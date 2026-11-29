@@ -251,6 +251,67 @@ pub fn wrap_command_in_root_with_profile<S: std::hash::BuildHasher>(
     fakeroot: bool,
     profile: RootProfile
 ) -> Result<Command> {
+    wrap_in_root(
+        sysroot,
+        exe_inside_root,
+        args,
+        env,
+        extra_binds,
+        fakeroot,
+        profile,
+        true
+    )
+}
+
+/// Wraps an interactive command, such as the shell of
+/// `zoi system distro chroot`, in a sysroot with [`RootProfile::System`].
+///
+/// Unlike [`wrap_command_in_root`] it keeps the caller's session
+/// (`--new-session` is not passed), so the command has the terminal as its
+/// controlling terminal and a shell gets job control. `--new-session`
+/// protects the terminal from a sandboxed program injecting input into it
+/// (`TIOCSTI`), which matters for package code but not for a shell the user
+/// opened in their own system.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - Bubblewrap (`bwrap`) is not found.
+/// - The sysroot path cannot be canonicalized.
+/// - Essential directories cannot be created in the sysroot.
+pub fn wrap_interactive_command_in_root<S: std::hash::BuildHasher>(
+    sysroot: &Path,
+    exe_inside_root: &Path,
+    args: &[String],
+    env: &std::collections::HashMap<String, String, S>,
+    extra_binds: &[(PathBuf, PathBuf)]
+) -> Result<Command> {
+    wrap_in_root(
+        sysroot,
+        exe_inside_root,
+        args,
+        env,
+        extra_binds,
+        false,
+        RootProfile::System,
+        false
+    )
+}
+
+/// The Bubblewrap command shared by the `wrap_*_in_root` functions;
+/// `new_session` starts the command in a new session without a controlling
+/// terminal.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn wrap_in_root<S: std::hash::BuildHasher>(
+    sysroot: &Path,
+    exe_inside_root: &Path,
+    args: &[String],
+    env: &std::collections::HashMap<String, String, S>,
+    extra_binds: &[(PathBuf, PathBuf)],
+    fakeroot: bool,
+    profile: RootProfile,
+    new_session: bool
+) -> Result<Command> {
     if !zoi_core::utils::command_exists("bwrap") {
         return Err(anyhow!(
             "Bubblewrap ('bwrap') is required for sysroot execution but was \
@@ -289,7 +350,9 @@ pub fn wrap_command_in_root_with_profile<S: std::hash::BuildHasher>(
     } else {
         bwrap.arg("--unshare-all");
     }
-    bwrap.arg("--new-session");
+    if new_session {
+        bwrap.arg("--new-session");
+    }
     bwrap.arg("--share-net");
 
     if fakeroot {
