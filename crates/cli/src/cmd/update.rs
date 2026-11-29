@@ -1064,7 +1064,10 @@ fn run_update_all_logic(
     // Hooks that must see the old versions before they are replaced, once
     // for the whole upgrade (the same scope the PostTransaction run uses).
     let _ = crate::pkg::hooks::global::run_pre_transaction_hooks(
-        &candidates.iter().map(|c| &c.old_manifest).collect::<Vec<_>>(),
+        &candidates
+            .iter()
+            .map(|c| &c.old_manifest)
+            .collect::<Vec<_>>(),
         "upgrade",
         candidates
             .first()

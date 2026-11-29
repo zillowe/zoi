@@ -106,18 +106,25 @@ fn removal_hooks_match_the_package_being_removed() {
         Some("main"),
         &["${usrroot}/usr/bin/gio-querymodules"]
     );
-    let devel =
-        manifest("glib2", Some("devel"), &["${usrroot}/usr/bin/gdbus-codegen"]);
+    let devel = manifest(
+        "glib2",
+        Some("devel"),
+        &["${usrroot}/usr/bin/gdbus-codegen"]
+    );
     let git = manifest("git", None, &["${usrroot}/usr/bin/git"]);
 
     let (files, packages) = pre_transaction_targets(&[&main]);
     assert!(trigger_matches_modified_files(&gio, &files, &packages));
-    assert!(!trigger_matches_modified_files(&git_shell, &files, &packages));
+    assert!(!trigger_matches_modified_files(
+        &git_shell, &files, &packages
+    ));
 
     // Removing glib2:devel alone leaves the cache alone.
     let (files, packages) = pre_transaction_targets(&[&devel]);
     assert!(!trigger_matches_modified_files(&gio, &files, &packages));
 
     let (files, packages) = pre_transaction_targets(&[&git]);
-    assert!(trigger_matches_modified_files(&git_shell, &files, &packages));
+    assert!(trigger_matches_modified_files(
+        &git_shell, &files, &packages
+    ));
 }
