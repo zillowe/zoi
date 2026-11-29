@@ -1764,8 +1764,8 @@ pub fn backup_original_path(version_dir: &Path, file: &Path) -> PathBuf {
     let rel = if let Ok(inside) = file.strip_prefix(version_dir) {
         Path::new("store").join(inside)
     } else {
-        let root = crate::sysroot::get_sysroot()
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let root =
+            crate::sysroot::get_sysroot().unwrap_or_else(|| PathBuf::from("/"));
         let in_root = file.strip_prefix(&root).unwrap_or(file);
         Path::new("root").join(in_root.strip_prefix("/").unwrap_or(in_root))
     };
@@ -1777,10 +1777,10 @@ pub fn backup_original_path(version_dir: &Path, file: &Path) -> PathBuf {
 #[must_use]
 pub fn legacy_backup_original_path(file: &Path) -> PathBuf {
     let mut path = file.to_path_buf();
-    let ext = path.extension().and_then(|s| s.to_str()).map_or_else(
-        || "zoiorig".to_string(),
-        |s| format!("{s}.zoiorig")
-    );
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map_or_else(|| "zoiorig".to_string(), |s| format!("{s}.zoiorig"));
     path.set_extension(ext);
     path
 }

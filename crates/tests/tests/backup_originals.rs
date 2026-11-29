@@ -16,7 +16,9 @@ fn system_files_are_mirrored_under_the_version_directory() {
 
     assert_eq!(
         backup_original_path(version_dir, Path::new("/etc/gai.conf")),
-        version_dir.join(BACKUP_ORIGINALS_DIR).join("root/etc/gai.conf")
+        version_dir
+            .join(BACKUP_ORIGINALS_DIR)
+            .join("root/etc/gai.conf")
     );
     assert_eq!(
         backup_original_path(version_dir, &version_dir.join("conf/app.toml")),
