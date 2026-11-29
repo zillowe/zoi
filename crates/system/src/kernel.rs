@@ -824,13 +824,16 @@ fn has_binary(root: &Path, binary: &str) -> bool {
         || which_on_path(binary)
 }
 
-/// Runs a command, chrooting into `root` when it is not the live `/`.
+/// Runs a command inside `root` when it is not the live `/`.
 ///
-/// The chroot is what makes this correct for image builds: `dracut` run
-/// against a target directory has to see the target's modules and
-/// configuration, not the build host's. `unshare` with a mount namespace keeps
-/// the host untouched while still providing the `/dev`, `/proc` and `/sys` that
-/// these tools insist on opening.
+/// Running inside the target is what makes this correct for image builds:
+/// `dracut` run against a target directory has to see the target's modules
+/// and configuration, not the build host's. The command runs through
+/// Bubblewrap, as package hooks do, so the `/dev`, `/proc` and `/sys` these
+/// tools insist on opening are mounted in a private mount namespace and
+/// vanish with it. Bind-mounting them on the host instead left `/proc`
+/// mounted in the target whenever unmounting failed ("target is busy"), and
+/// removing the target then reached into the host's own `/dev`.
 pub(crate) fn run_in_root(root: &Path, cmd: &mut Command) -> Result<bool> {
     let is_live_root = root == Path::new("/");
 
@@ -841,44 +844,55 @@ pub(crate) fn run_in_root(root: &Path, cmd: &mut Command) -> Result<bool> {
         return Ok(status.success());
     }
 
-    // The command runs inside the target, so it gets the target's standard
-    // `PATH`, not the host's: a host such as NixOS has no `/usr/bin` in its
-    // `PATH`, and `depmod`, `locale-gen` or `rm` would not be found. `chroot`
-    // itself is looked up on the host's `PATH` first, as setting the child's
-    // `PATH` would change where it is searched for.
-    let chroot_bin = find_on_path("chroot").unwrap_or_else(|| "chroot".into());
-    let mut chroot_cmd = Command::new(chroot_bin);
-    chroot_cmd.env(
-        "PATH",
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let exe = program_in_root(root, &program);
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+
+    // The command gets the target's standard `PATH`, not the host's: a host
+    // such as NixOS has no `/usr/bin` in its `PATH`, and `depmod`,
+    // `locale-gen` or `rm` would not be found. Variables set on `cmd` are
+    // carried over.
+    let mut env = std::collections::HashMap::new();
+    env.insert(
+        "PATH".to_string(),
         "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"
+            .to_string()
     );
-    chroot_cmd.arg(root);
-    // Carry over the program and every argument already staged on `cmd`.
-    chroot_cmd.arg(cmd.get_program());
-    for arg in cmd.get_args() {
-        chroot_cmd.arg(arg);
+    for (key, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            env.insert(
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned()
+            );
+        }
     }
 
-    // Provide the pseudo-filesystems kernel tooling expects. These are mounted
-    // read-only where possible: a build has no business writing to the host's
-    // /dev.
-    for mount in ["/dev", "/proc", "/sys"] {
-        let _ = Command::new("mount")
-            .args(["--bind", mount, &format!("{}{mount}", root.display())])
-            .status();
+    let mut wrapped =
+        zoi_sandbox::wrap_command_in_root(root, &exe, &args, &env, &[], false)?;
+    let status = wrapped.status().with_context(|| {
+        format!("Failed to run {program} in {}", root.display())
+    })?;
+    Ok(status.success())
+}
+
+/// The path inside `root` of `program`: itself when it is a path, otherwise
+/// where the target's standard directories have it (`/usr/bin/depmod`), or
+/// the bare name when it has none.
+#[must_use]
+pub fn program_in_root(root: &Path, program: &str) -> PathBuf {
+    if program.contains('/') {
+        return PathBuf::from(program);
     }
-
-    let result = chroot_cmd
-        .status()
-        .with_context(|| format!("Failed to chroot into {}", root.display()));
-
-    for mount in ["/dev", "/proc", "/sys"] {
-        let _ = Command::new("umount")
-            .arg(format!("{}{mount}", root.display()))
-            .status();
-    }
-
-    Ok(result?.success())
+    ["usr/local/sbin", "usr/local/bin", "usr/bin", "usr/sbin", "bin", "sbin"]
+        .iter()
+        .find(|dir| root.join(dir).join(program).is_file())
+        .map_or_else(
+            || PathBuf::from(program),
+            |dir| Path::new("/").join(dir).join(program)
+        )
 }
 
 /// Signs a kernel and its modules for UEFI Secure Boot using `sbsign`.
