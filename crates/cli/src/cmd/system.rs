@@ -434,6 +434,7 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 .map_err(|e| anyhow!("Failed to apply system settings: {e}"))?;
                 if !dry_run {
                     zoi_system::settings::print_report(&settings);
+                    rerun_hooks_for_settings(&settings_root, &settings.changed);
                 }
                 let failed = zoi_system::service::apply_services_in_root(
                     &settings_root,
@@ -849,6 +850,46 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
 }
 
 /// Prints a summary of the system build plan.
+/// Runs the `PostTransaction` hooks that depend on the settings files just
+/// written (such as `/etc/vconsole.conf` and `/etc/locale.conf`).
+///
+/// The package install ran its hooks before the settings existed, so the
+/// initramfs it built has no console keymap or locale; the initramfs hook
+/// triggers on those files and builds it again. Hooks run against the
+/// sysroot, so this only happens when the sysroot is the target being built
+/// (`--root` names it, or there is no `--root` and the target is `/`):
+/// otherwise they would change a different system.
+fn rerun_hooks_for_settings(target: &std::path::Path, changed: &[String]) {
+    if changed.is_empty() {
+        return;
+    }
+    let sysroot = zoi_core::sysroot::get_sysroot()
+        .and_then(|root| std::fs::canonicalize(root).ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let target = std::fs::canonicalize(target)
+        .unwrap_or_else(|_| target.to_path_buf());
+    if sysroot != target {
+        println!(
+            "{} Not running hooks for the new settings: the target is not \
+             the root Zoi is working on (pass the target as --root).",
+            "::".dimmed()
+        );
+        return;
+    }
+    if let Err(e) = crate::pkg::hooks::global::run_global_hooks(
+        crate::pkg::hooks::global::HookWhen::PostTransaction,
+        changed,
+        &[],
+        "install",
+        zoi_core::types::Scope::System
+    ) {
+        eprintln!(
+            "{}: Running hooks for the new settings failed: {e}",
+            "Warning".yellow().bold()
+        );
+    }
+}
+
 fn print_build_summary(
     target: &str,
     config: &zoi_system::config::SystemConfig,
