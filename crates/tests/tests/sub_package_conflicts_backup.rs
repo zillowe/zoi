@@ -116,7 +116,11 @@ fn sub_conflicts_and_sub_backup_narrow_each_sub_package() {
 
 #[test]
 fn conflict_entries_can_name_a_sub_package() {
-    assert!(conflict_entry_matches("iptables", "iptables", Some("legacy")));
+    assert!(conflict_entry_matches(
+        "iptables",
+        "iptables",
+        Some("legacy")
+    ));
     assert!(conflict_entry_matches("iptables", "iptables", None));
     assert!(conflict_entry_matches(
         "iptables:main",
@@ -148,7 +152,9 @@ fn conflicts_are_checked_both_ways() {
     )
     .expect("conflicts");
     assert!(
-        found.iter().any(|m| m.contains("installed package 'iptables:main'")),
+        found
+            .iter()
+            .any(|m| m.contains("installed package 'iptables:main'")),
         "{found:?}"
     );
     assert!(
@@ -165,7 +171,9 @@ fn conflicts_are_checked_both_ways() {
     let found = get_conflicts(&plain, None, std::slice::from_ref(&other))
         .expect("conflicts");
     assert!(
-        found.iter().any(|m| m.contains("Installed package 'other'")),
+        found
+            .iter()
+            .any(|m| m.contains("Installed package 'other'")),
         "a whole install contains every sub-package: {found:?}"
     );
 }

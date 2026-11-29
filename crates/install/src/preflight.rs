@@ -72,8 +72,7 @@ pub fn get_conflicts(
 
             if let Some(p) = installed {
                 conflict_messages.push(format!(
-                    "Package '{this}' conflicts with installed package \
-                     '{}'.",
+                    "Package '{this}' conflicts with installed package '{}'.",
                     display_name(&p.name, p.sub_package.as_deref())
                 ));
             } else if !entry.contains(':') && utils::command_exists(entry) {
