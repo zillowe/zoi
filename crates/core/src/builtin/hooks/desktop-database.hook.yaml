@@ -7,4 +7,9 @@ trigger:
   operation: ["install", "upgrade", "remove"]
 action:
   when: PostTransaction
-  exec: update-desktop-database -q
+  # update-desktop-database comes from desktop-file-utils, which a system
+  # installing .desktop files may not have.
+  exec: |
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database -q
+    fi

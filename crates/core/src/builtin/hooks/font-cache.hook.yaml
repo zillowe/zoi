@@ -8,4 +8,9 @@ trigger:
   operation: ["install", "upgrade", "remove"]
 action:
   when: PostTransaction
-  exec: fc-cache -fv
+  # fc-cache comes from fontconfig, which a system installing fonts may not
+  # have.
+  exec: |
+    if command -v fc-cache >/dev/null 2>&1; then
+      fc-cache -fv
+    fi
