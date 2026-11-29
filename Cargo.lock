@@ -4920,6 +4920,7 @@ dependencies = [
  "zoi-core",
  "zoi-install",
  "zoi-project",
+ "zoi-sandbox",
 ]
 
 [[package]]

@@ -886,13 +886,20 @@ pub fn program_in_root(root: &Path, program: &str) -> PathBuf {
     if program.contains('/') {
         return PathBuf::from(program);
     }
-    ["usr/local/sbin", "usr/local/bin", "usr/bin", "usr/sbin", "bin", "sbin"]
-        .iter()
-        .find(|dir| root.join(dir).join(program).is_file())
-        .map_or_else(
-            || PathBuf::from(program),
-            |dir| Path::new("/").join(dir).join(program)
-        )
+    [
+        "usr/local/sbin",
+        "usr/local/bin",
+        "usr/bin",
+        "usr/sbin",
+        "bin",
+        "sbin"
+    ]
+    .iter()
+    .find(|dir| root.join(dir).join(program).is_file())
+    .map_or_else(
+        || PathBuf::from(program),
+        |dir| Path::new("/").join(dir).join(program)
+    )
 }
 
 /// Signs a kernel and its modules for UEFI Secure Boot using `sbsign`.

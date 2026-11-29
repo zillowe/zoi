@@ -145,9 +145,9 @@ pub fn package_signature_verified(version_dir: &Path, as_root: bool) -> bool {
                 .is_some_and(|name| {
                     name == "manifest.json"
                         || (name.starts_with("manifest-")
-                            && Path::new(name).extension().is_some_and(
-                                |ext| ext.eq_ignore_ascii_case("json")
-                            ))
+                            && Path::new(name).extension().is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("json")
+                            }))
                 })
         })
         .collect();

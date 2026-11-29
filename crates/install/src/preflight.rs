@@ -187,7 +187,9 @@ pub fn check_zoios_compliance(
 ) -> Result<()> {
     let system = zoi_core::utils::get_linux_distribution_info()
         .and_then(|info| {
-            info.get("PRETTY_NAME").or_else(|| info.get("NAME")).cloned()
+            info.get("PRETTY_NAME")
+                .or_else(|| info.get("NAME"))
+                .cloned()
         })
         .unwrap_or_else(|| std::env::consts::OS.to_string());
     check_zoios_compliance_for(graph, zoi_core::utils::is_zoios(), &system)
