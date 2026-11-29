@@ -462,9 +462,9 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 )?;
 
                 let success_msg = if dry_run {
-                    "Dry-run complete."
+                    "Dry-run complete"
                 } else {
-                    "ZoiOS build complete."
+                    "ZoiOS build complete"
                 };
                 println!(
                     "{} {} on {}.",
@@ -849,7 +849,6 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
     Ok(())
 }
 
-/// Prints a summary of the system build plan.
 /// Runs the `PostTransaction` hooks that depend on the settings files just
 /// written (such as `/etc/vconsole.conf` and `/etc/locale.conf`).
 ///
@@ -866,12 +865,12 @@ fn rerun_hooks_for_settings(target: &std::path::Path, changed: &[String]) {
     let sysroot = zoi_core::sysroot::get_sysroot()
         .and_then(|root| std::fs::canonicalize(root).ok())
         .unwrap_or_else(|| std::path::PathBuf::from("/"));
-    let target = std::fs::canonicalize(target)
-        .unwrap_or_else(|_| target.to_path_buf());
+    let target =
+        std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     if sysroot != target {
         println!(
-            "{} Not running hooks for the new settings: the target is not \
-             the root Zoi is working on (pass the target as --root).",
+            "{} Not running hooks for the new settings: the target is not the \
+             root Zoi is working on (pass the target as --root).",
             "::".dimmed()
         );
         return;
@@ -890,6 +889,7 @@ fn rerun_hooks_for_settings(target: &std::path::Path, changed: &[String]) {
     }
 }
 
+/// Prints a summary of the system build plan.
 fn print_build_summary(
     target: &str,
     config: &zoi_system::config::SystemConfig,

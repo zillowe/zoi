@@ -140,11 +140,15 @@ pub fn package_signature_verified(version_dir: &Path, as_root: bool) -> bool {
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
-            path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                name == "manifest.json"
-                    || (name.starts_with("manifest-")
-                        && name.ends_with(".json"))
-            })
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    name == "manifest.json"
+                        || (name.starts_with("manifest-")
+                            && Path::new(name).extension().is_some_and(
+                                |ext| ext.eq_ignore_ascii_case("json")
+                            ))
+                })
         })
         .collect();
     !manifests.is_empty()
@@ -153,8 +157,7 @@ pub fn package_signature_verified(version_dir: &Path, as_root: bool) -> bool {
                 && fs::read_to_string(manifest)
                     .ok()
                     .and_then(|content| {
-                        serde_json::from_str::<serde_json::Value>(&content)
-                            .ok()
+                        serde_json::from_str::<serde_json::Value>(&content).ok()
                     })
                     .and_then(|value| {
                         value.get("signature_verified")?.as_bool()
