@@ -334,3 +334,24 @@ fn test_plugin_on_project_install_precedence() {
         "Only the first hook that returns true should execute"
     );
 }
+
+#[test]
+fn loading_plugins_does_not_create_the_plugin_directory() {
+    // Every run looks for plugins; that used to leave an empty
+    // ~/.local/share/zoi/plugins behind, including in the root of a system
+    // image being built.
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    common::TestContextGuard::set_sysroot(tmp.path().to_path_buf());
+
+    let pm = plugin::PluginManager::new().expect("PluginManager");
+    pm.load_all(true).expect("load_all");
+
+    let dir = plugin::get_plugin_dir().expect("plugin dir");
+    assert!(
+        dir.starts_with(tmp.path()),
+        "inside the sysroot: {}",
+        dir.display()
+    );
+    assert!(!dir.exists(), "{} should not be created", dir.display());
+}

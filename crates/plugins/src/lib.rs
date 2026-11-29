@@ -1189,16 +1189,16 @@ impl PluginManager {
 
 /// Returns the path to the Zoi plugin directory.
 ///
+/// The directory is not created here: looking for plugins on every run
+/// would otherwise leave an empty `~/.local/share/zoi/plugins` wherever Zoi
+/// runs, including in the root of a system image being built. Code that
+/// writes into it creates it.
+///
 /// # Errors
 ///
-/// Returns an error if the user home directory cannot be found or if the
-/// plugin directory cannot be created.
+/// Returns an error if the user home directory cannot be found.
 pub fn get_plugin_dir() -> Result<PathBuf> {
-    let plugin_dir = utils::get_user_data_dir()?.join("plugins");
-    if !plugin_dir.exists() {
-        fs::create_dir_all(&plugin_dir)?;
-    }
-    Ok(plugin_dir)
+    Ok(utils::get_user_data_dir()?.join("plugins"))
 }
 
 /// Reads the persistent state for plugins from state.json.
@@ -1215,7 +1215,9 @@ fn read_plugin_state() -> Result<HashMap<String, serde_json::Value>> {
 fn write_plugin_state(
     state: &HashMap<String, serde_json::Value>
 ) -> Result<()> {
-    let path = get_plugin_dir()?.join("state.json");
+    let plugin_dir = get_plugin_dir()?;
+    fs::create_dir_all(&plugin_dir)?;
+    let path = plugin_dir.join("state.json");
     let content = serde_json::to_string_pretty(state)?;
     fs::write(path, content)?;
     Ok(())

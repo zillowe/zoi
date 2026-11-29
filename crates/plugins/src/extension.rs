@@ -313,6 +313,7 @@ pub fn add(
                 types::ExtensionChange::Plugin { name, script } => {
                     println!("Adding plugin: {name}");
                     let plugin_dir = crate::get_plugin_dir()?;
+                    fs::create_dir_all(&plugin_dir)?;
                     let plugin_path = plugin_dir.join(format!("{name}.lua"));
                     fs::write(plugin_path, script)?;
                 }
