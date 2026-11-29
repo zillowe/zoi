@@ -471,6 +471,12 @@ pub fn generate_initramfs(
             // --force so an update replaces the previous image rather than
             // being skipped as up to date.
             c.arg("--force").arg("--kver").arg(version);
+            // dracut defaults to host-only, tailoring the image to the
+            // machine it runs on; building into another root (an image or
+            // an install target) would tailor it to the build machine.
+            if root != Path::new("/") {
+                c.arg("--no-hostonly");
+            }
             c
         }
         InitramfsTool::Mkinitcpio => {
