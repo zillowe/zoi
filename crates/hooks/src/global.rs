@@ -124,21 +124,43 @@ pub fn load_all_hooks() -> Result<Vec<GlobalHook>> {
 /// archive whose signature verified (`signature_verified` in its
 /// `manifest.json`).
 ///
-/// For root, the manifest must also be root-owned and not writable by other
+/// A split package records each installed sub-package in its own
+/// `manifest-<sub>.json`, and they share the version directory's `hooks/`:
+/// every manifest there must be verified, so a sub-package installed from an
+/// unsigned archive cannot have its hooks trusted through a signed one.
+///
+/// For root, each manifest must also be root-owned and not writable by other
 /// users, the same rule the hook files themselves follow, so an
 /// unprivileged user cannot mark a package as verified.
-fn package_signature_verified(version_dir: &Path, as_root: bool) -> bool {
-    let manifest = version_dir.join("manifest.json");
-    if as_root && !utils::is_root_owned_and_protected(&manifest) {
+pub fn package_signature_verified(version_dir: &Path, as_root: bool) -> bool {
+    let Ok(entries) = fs::read_dir(version_dir) else {
         return false;
-    }
-    fs::read_to_string(&manifest)
-        .ok()
-        .and_then(|content| {
-            serde_json::from_str::<serde_json::Value>(&content).ok()
+    };
+    let manifests: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                name == "manifest.json"
+                    || (name.starts_with("manifest-")
+                        && name.ends_with(".json"))
+            })
         })
-        .and_then(|value| value.get("signature_verified")?.as_bool())
-        .unwrap_or(false)
+        .collect();
+    !manifests.is_empty()
+        && manifests.iter().all(|manifest| {
+            (!as_root || utils::is_root_owned_and_protected(manifest))
+                && fs::read_to_string(manifest)
+                    .ok()
+                    .and_then(|content| {
+                        serde_json::from_str::<serde_json::Value>(&content)
+                            .ok()
+                    })
+                    .and_then(|value| {
+                        value.get("signature_verified")?.as_bool()
+                    })
+                    .unwrap_or(false)
+        })
 }
 
 /// Loads global hooks, restricting the search to root-controlled locations when
