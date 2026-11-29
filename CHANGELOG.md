@@ -4,7 +4,79 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
-## [Prod. Release 1.29.22](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.22) - 2026-11-27
+## [Prod. Release 1.29.27](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.27) - 2026-11-29
+
+### ✨ Features
+
+- [`887f4ba7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/887f4ba7cd62f20d9cf0a75b5834d8a87f2918cd) *(install)* Per-sub-package conflicts and backup (sub_conflicts, sub_backup), name:sub conflict entries, and conflicts checked both ways
+
+### 🛡️ Dependencies
+
+- [`233fab71`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/233fab71f4b3401b74955023f85de2012abd84b5) Update
+
+### 🩹 Bug Fixes
+
+- [`4e7d73ee`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4e7d73ee9f20fda94a49fb383d56b9945cf50820) *(system)* Build a generic (--no-hostonly) dracut initramfs when building into another root
+- [`1008a04d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1008a04d98006c899fe6d92bea5d9004d52d9553) *(install)* Check ZoiOS constraints before scopes, and list every offending package with what pulled it in and the host system
+- [`467ca9d7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/467ca9d753b48aa4da08c12006c365f44670bf71) *(system)* Run commands in a target root through Bubblewrap, so /dev, /proc and /sys are never left mounted on the host
+- [`a40b4515`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a40b45158ecd4dd50516d595d5008478c25cb1bb) *(hooks)* Skip the desktop-database and font-cache hooks when their tool is not installed
+- [`af2f7e73`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/af2f7e73b393a05a94a2608b4fa1ac1a7ae69b53) *(system)* Run hooks for the settings files after writing them, so the initramfs gets the console keymap and locale
+- [`63f0c36c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/63f0c36ca03aa71ae08e4d8f6f878ee8318bd724) *(hooks)* Trust hooks of split packages whose sub-packages were all verified; only manifest.json was read, so they always asked
+
+## [Prod. Release 1.29.26](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.26) - 2026-11-28
+
+### 🧪 Testing
+
+- [`fb3e659e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/fb3e659e78f7ac2f86677f880901455b75cec21a) *(install)* Expect a bare split-package request to resolve as its default sub-package
+
+### 🩹 Bug Fixes
+
+- [`29dad51a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/29dad51aab314188439698b0baf67f80b77a534d) *(hooks)* Run PreTransaction hooks before uninstall and update, matched against the packages being removed or replaced; they were parsed but never run
+- [`4c86402d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4c86402d28cd50311b4e0cf170840aa001e7a98e) *(bundle)* Count fetched files instead of listing each one, which flooded CI logs for vendored dependencies
+- [`a5121ec2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a5121ec2df1399fb49ef0d2b0b9f39a6e55ecf63) *(lua)* Run cmd() commands with stdin from /dev/null, so a program reading stdin cannot swallow the end-of-command line and hang the build
+
+## [Prod. Release 1.29.25](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.25) - 2026-11-28
+
+### 🩹 Bug Fixes
+
+- [`36a23c87`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/36a23c877d2aaa4bc4d601e2edc7c51ec4eb1af4) *(install)* Check cached archives quietly and report an earlier build in one line instead of a hash-failure report
+- [`82b15245`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/82b15245d9e679bc0293a910e96e352214e13baa) *(install)* Resolve a bare split-package request as its default sub-package, so @core/zoi and @core/zoi:main are one package (both were installed and conflicted)
+
+## [Prod. Release 1.29.24](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.24) - 2026-11-28
+
+### 🛠️ Build
+
+- [`a11695e1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a11695e1845c33af484073b4dc7d3c8cb5f1ea2e) *(release)* Sort the source tarball's generated files in the C locale, so local builds match CI
+
+### 🩹 Bug Fixes
+
+- [`679570c3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/679570c302dd7010d558c597aaa14b9224e75957) *(core)* Keep root's cache and state in /var/cache/zoi and /var/lib/zoi/state, never a home directory (sudo wrote root-owned files into the user's home)
+
+## [Prod. Release 1.29.23](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.23) - 2026-11-28
+
+### ♻️ Refactor
+
+- [`37797f8b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/37797f8bdeb9c247fd8a4b3afef1fe96337bdb47) *(telemetry)* Replace posthog-rs and sentry with small built-in clients (drops chrono entirely)
+- [`6592ebc4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6592ebc4aa4151b355403f52562b805023b1464d) Replace chrono (unmaintained, RUSTSEC-2026-0543) with jiff
+
+### ✨ Features
+
+- [`4409fbdf`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4409fbdfadf8498f5669f5efbfe1cc4d1a2f535f) *(scripts)* Check distros against os-release(5) and other freedesktop.org files, FHS 3.0 and POSIX.1-2024, with a C helper (just distro-check)
+- [`065f340a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/065f340a61035e059858a11220f1e8a3d314a12a) *(scripts)* Add distro-check.sh, a POSIX/FHS completeness check for running systems and unbooted roots
+
+### 🛠️ Build
+
+- [`f51d7efc`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f51d7efc4f02f67d8abd9620f1a7c307c0317942) Raise the minimum Rust version to 1.95 (spdx 0.13.7 needs it)
+- [`f1696d04`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f1696d04f35cea3a79f62dde9f7ab2889a84e437) *(deps)* Build purl without smartstring (unmaintained, RUSTSEC-2026-0249)
+- [`d38b414e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d38b414e69e390a3e4e7c85c7f7882fdaa72f591) *(release)* Make the source tarball's permissions independent of who builds it, so CI and local builds match
+
+### 🩹 Bug Fixes
+
+- [`1610b3bb`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1610b3bbc82f9631fbfb839c18ec4cb842e499d0) *(scripts)* Build distro-check's C helper inside the checked root, so its own C library answers (static builds measured the host's)
+- [`f545bcae`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f545bcae3ec90c0da0955d29dcc207c3c333d658) *(core)* Mark the openssl dependency as used
+- [`6601791a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6601791a90987cefe07961ca4e27dadb8253d1d5) *(telemetry)* Borrow the Sentry client when sending (clippy needless_pass_by_value)
+
+## [Prod. Release 1.29.22](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.22) - 2026-11-27
 
 ### ✨ Features
 
