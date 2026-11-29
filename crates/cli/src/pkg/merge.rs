@@ -5,6 +5,17 @@ use anyhow::Result;
 use colored::Colorize;
 use diffy::merge;
 
+/// Removes a file when dropped, on every path out of a loop iteration.
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if self.0.is_file() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
 /// Performs a 3-way merge on configuration files defined in the `backup`
 /// manifest field.
 ///
@@ -64,13 +75,19 @@ pub fn handle_backup_files(
             }
         };
 
-        // Zoi creates .zoiorig in pkg_install.rs
-        let mut old_orig_path = old_path.clone();
-        let ext = old_orig_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map_or_else(|| "zoiorig".to_string(), |s| format!("{s}.zoiorig"));
-        old_orig_path.set_extension(ext);
+        // The pristine copy the installer kept in the old version directory,
+        // or next to the file where older versions of Zoi kept it. That old
+        // copy is removed once read, so it does not stay in /etc.
+        let legacy_orig_path =
+            zoi_core::utils::legacy_backup_original_path(&old_path);
+        let kept_orig_path =
+            zoi_core::utils::backup_original_path(old_version_dir, &old_path);
+        let old_orig_path = if kept_orig_path.is_file() {
+            kept_orig_path
+        } else {
+            legacy_orig_path.clone()
+        };
+        let _remove_legacy = RemoveOnDrop(legacy_orig_path);
 
         if old_path.exists() {
             // Try 3-way merge if we have the original base

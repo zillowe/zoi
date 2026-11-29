@@ -1749,6 +1749,42 @@ pub fn confirm_untrusted_source(
     }
 }
 
+/// Directory, inside a package's version directory, holding the pristine
+/// copies of its `backup` files that upgrades use for three-way merges.
+pub const BACKUP_ORIGINALS_DIR: &str = ".zoiorig";
+
+/// Where the pristine copy of backup file `file` (an absolute path, or a
+/// path inside `version_dir`) is kept: under `version_dir/.zoiorig/`,
+/// mirroring the file's path relative to the system root (`root/etc/...`) or
+/// to the version directory (`store/...`). Configuration directories such as
+/// `/etc` then hold only the configuration, and the copies go away with the
+/// package.
+#[must_use]
+pub fn backup_original_path(version_dir: &Path, file: &Path) -> PathBuf {
+    let rel = if let Ok(inside) = file.strip_prefix(version_dir) {
+        Path::new("store").join(inside)
+    } else {
+        let root = crate::sysroot::get_sysroot()
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let in_root = file.strip_prefix(&root).unwrap_or(file);
+        Path::new("root").join(in_root.strip_prefix("/").unwrap_or(in_root))
+    };
+    version_dir.join(BACKUP_ORIGINALS_DIR).join(rel)
+}
+
+/// Where older versions of Zoi kept that copy: next to the file
+/// (`gai.conf.zoiorig`).
+#[must_use]
+pub fn legacy_backup_original_path(file: &Path) -> PathBuf {
+    let mut path = file.to_path_buf();
+    let ext = path.extension().and_then(|s| s.to_str()).map_or_else(
+        || "zoiorig".to_string(),
+        |s| format!("{s}.zoiorig")
+    );
+    path.set_extension(ext);
+    path
+}
+
 /// Expands standard Zoi path placeholders (e.g. `${pkgstore}`, `${usrhome}`)
 /// in a string.
 ///

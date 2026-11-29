@@ -894,7 +894,8 @@ fn finalize_installation(
     pb: Option<&indicatif::ProgressBar>,
     _installed_files: &mut Vec<String>
 ) -> Result<()> {
-    // Create .zoiorig copies for 3-way merge support
+    // Keep pristine copies of the backup files for three-way merges on
+    // upgrade, in the version directory (see `utils::backup_original_path`).
     if let Some(backup_files) = &metadata.backup {
         for backup_file_rel in backup_files {
             let expanded_path = utils::expand_placeholders(
@@ -911,15 +912,15 @@ fn finalize_installation(
             };
 
             if backup_src.exists() && backup_src.is_file() {
-                let mut orig_path = backup_src.clone();
-                let ext =
-                    orig_path.extension().and_then(|s| s.to_str()).map_or_else(
-                        || "zoiorig".to_string(),
-                        |s| format!("{s}.zoiorig")
-                    );
-                orig_path.set_extension(ext);
-
-                if let Err(e) = fs::copy(&backup_src, &orig_path)
+                // A copy older versions of Zoi kept next to the file is left
+                // for the upgrade's merge, which removes it once read.
+                let orig_path =
+                    utils::backup_original_path(version_dir, &backup_src);
+                let copied = orig_path
+                    .parent()
+                    .map_or(Ok(()), fs::create_dir_all)
+                    .and_then(|()| fs::copy(&backup_src, &orig_path));
+                if let Err(e) = copied
                     && pb.is_none()
                 {
                     eprintln!(

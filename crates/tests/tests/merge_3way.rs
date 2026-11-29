@@ -116,7 +116,8 @@ policy:
     )
     .expect("v1 install failed");
 
-    // Verify .zoiorig exists
+    // The pristine copy is kept in the version directory, not next to the
+    // file.
     let store_dir = zoi_resolver::local::get_package_version_dir(
         Scope::User,
         "my-registry",
@@ -126,10 +127,21 @@ policy:
     )
     .expect("unwrap failed");
     let config_path_v1 = store_dir.join(config_rel);
-    let orig_path_v1 = config_path_v1.with_extension("txt.zoiorig");
+    let orig_path_v1 =
+        zoi_core::utils::backup_original_path(&store_dir, &config_path_v1);
     assert!(
         orig_path_v1.exists(),
-        ".zoiorig should be created on install"
+        "the pristine copy should be created on install"
+    );
+    assert!(
+        orig_path_v1
+            .starts_with(store_dir.join(zoi_core::utils::BACKUP_ORIGINALS_DIR)),
+        "{}",
+        orig_path_v1.display()
+    );
+    assert!(
+        !config_path_v1.with_extension("txt.zoiorig").exists(),
+        "nothing is written next to the configuration file"
     );
 
     // User modifies config
