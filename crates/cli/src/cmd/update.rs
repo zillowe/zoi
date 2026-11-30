@@ -29,6 +29,55 @@ enum UpdateOutcome {
     Skipped
 }
 
+/// Drops every package that is already installed from an upgrade's
+/// dependency graph, except the one being upgraded.
+///
+/// The resolver returns the whole dependency tree; without this, upgrading
+/// one package reinstalled every dependency, as `zoi install` would never
+/// do. A dependency that is out of date is upgraded as its own candidate.
+/// Edges from a dropped package are moved to the root, as `zoi install`
+/// does, so the remaining packages still install in order.
+fn drop_installed_dependencies(
+    graph: &mut install::resolver::DependencyGraph,
+    target_name: &str,
+    target_sub: Option<&str>,
+    scope: types::Scope
+) -> Result<()> {
+    let mut to_remove = Vec::new();
+    for (pkg_id, node) in &graph.nodes {
+        if node.pkg.name == target_name
+            && node.sub_package.as_deref() == target_sub
+        {
+            continue;
+        }
+        let request = zoi_resolver::resolve::PackageRequest {
+            handle: None,
+            repo: (!node.pkg.repo.is_empty())
+                .then(|| node.pkg.repo.to_lowercase()),
+            name: node.pkg.name.to_lowercase(),
+            sub_package: node.sub_package.clone(),
+            version_spec: None
+        };
+        if !local::find_installed_manifests_matching(&request, scope)?
+            .is_empty()
+        {
+            to_remove.push(pkg_id.clone());
+        }
+    }
+    for pkg_id in to_remove {
+        graph.nodes.remove(&pkg_id);
+        if let Some(children) = graph.adj.remove(&pkg_id)
+            && let Some(root_children) = graph.adj.get_mut("$root")
+        {
+            root_children.extend(children);
+        }
+        if let Some(root_children) = graph.adj.get_mut("$root") {
+            root_children.remove(&pkg_id);
+        }
+    }
+    Ok(())
+}
+
 /// The primary high-level orchestration for the `zoi update` command.
 ///
 /// This function handles:
@@ -251,15 +300,22 @@ fn run_update_single_logic(
         println!("{} Looking for conflicts...", "::".bold().blue());
     }
 
-    let (graph, non_zoi_deps) = install::resolver::resolve_dependency_graph(
-        &[package_name.to_string()],
-        Some(old_manifest.scope),
-        true,
-        yes,
-        false,
-        None,
-        true,
-        None
+    let (mut graph, non_zoi_deps) =
+        install::resolver::resolve_dependency_graph(
+            &[package_name.to_string()],
+            Some(old_manifest.scope),
+            true,
+            yes,
+            false,
+            None,
+            true,
+            None
+        )?;
+    drop_installed_dependencies(
+        &mut graph,
+        &new_pkg.name,
+        old_manifest.sub_package.as_deref(),
+        old_manifest.scope
     )?;
 
     if !plan_json {
@@ -1101,7 +1157,7 @@ fn run_update_all_logic(
                 )?;
             }
 
-            let (graph, _) = match install::resolver::resolve_dependency_graph(
+            let (mut graph, _) = match install::resolver::resolve_dependency_graph(
                 std::slice::from_ref(&candidate.source),
                 Some(candidate.old_manifest.scope),
                 true,
@@ -1126,6 +1182,24 @@ fn run_update_all_logic(
                     return Ok(());
                 }
             };
+            if let Err(e) = drop_installed_dependencies(
+                &mut graph,
+                &candidate.new_pkg.name,
+                candidate.old_manifest.sub_package.as_deref(),
+                candidate.old_manifest.scope
+            ) {
+                eprintln!(
+                    "{}: Failed to read installed packages for '{}': {}",
+                    "Error".red().bold(),
+                    candidate.source,
+                    e
+                );
+                failed_updates
+                    .lock()
+                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                    .push(candidate.source.clone());
+                return Ok(());
+            }
 
             if let Err(e) =
                 zoi_install::preflight::check_policy_compliance(&graph)
