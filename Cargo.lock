@@ -4983,6 +4983,7 @@ dependencies = [
  "zoi-rs",
  "zoi-sandbox",
  "zoi-sync",
+ "zoi-system",
  "zoi-telemetry",
  "zoi-transaction",
  "zoi-uninstall",
