@@ -4,6 +4,21 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.29.29](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.29) - 2026-11-30
+
+### 🎯 UX
+
+- [`ad7efafc`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ad7efafc3a4501625837174134f9fafeb3aa71eb) *(update)* Say what succeeded instead of a bare 'Success:'
+- [`1a48fa77`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1a48fa7785080a7c3d8df5380b5a94aa11d4ab37) *(system)* Say no filesystems are declared instead of an empty table
+
+### 🩹 Bug Fixes
+
+- [`520b5e3d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/520b5e3d1c0b074d0405acc29207582879dafb88) *(install)* Keep changed configuration files outside the store, saving the package's version as .zoinew, and replace symlinks pointing outside the root
+- [`9b45729c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9b45729c4ed55663ff47a7336498fb52561c1341) *(update)* Only install the package being upgraded, not every dependency it already has
+- [`c9cadb43`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c9cadb4378228f3939ef897ca75f4c15c448b2ba) *(system)* Refresh the target's registries from the host on every distro build, not only the first
+- [`e95fa2b7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e95fa2b741c27e34545f77b4dfb75d39db4d740f) *(package)* Stage zcp, zln and zchmod in zoi package test, so test() checks the files the package ships
+- [`5f30cc5d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5f30cc5d5e580b7fb31a677366d14d7e966d7eaa) *(install)* Make test binaries executable now that only executable files are linked, keep failing on a directory at a shim path, and never let rollback replace a program with a shim
+
 ## [Prod. Release 1.29.28](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.28) - 2026-11-30
 
 ### 🩹 Bug Fixes
