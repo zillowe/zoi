@@ -4,6 +4,15 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.29.28](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.28) - 2026-11-30
+
+### 🩹 Bug Fixes
+
+- [`b2f1d407`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b2f1d407ceaa9f0a52518499bc5e0cd35a78b606) *(install)* Never put a shim over a program a package installed itself (it replaced /usr/bin/starship), and only take executable files for a package's bins
+- [`559e998c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/559e998c83361490a6a66f177f4422f280dff14d) *(plugins)* Create the plugin directory only when writing to it, not on every run
+- [`4611f786`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4611f7863a84c251df407bc44dec41106cd0bc7e) *(system)* Give the distro chroot shell the terminal, so it has job control
+- [`e3154dd8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e3154dd873d1828d77fb3124c865e7a3d7cbe240) *(install)* Keep pristine copies of backup files in the package's version directory instead of next to them, which filled /etc with .zoiorig files
+
 ## [Prod. Release 1.29.27](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.27) - 2026-11-29
 
 ### ✨ Features
@@ -23,7 +32,7 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 - [`af2f7e73`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/af2f7e73b393a05a94a2608b4fa1ac1a7ae69b53) *(system)* Run hooks for the settings files after writing them, so the initramfs gets the console keymap and locale
 - [`63f0c36c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/63f0c36ca03aa71ae08e4d8f6f878ee8318bd724) *(hooks)* Trust hooks of split packages whose sub-packages were all verified; only manifest.json was read, so they always asked
 
-## [Prod. Release 1.29.26](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.26) - 2026-11-28
+## [Prod. Release 1.29.26](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.26) - 2026-11-28
 
 ### 🧪 Testing
 
@@ -35,14 +44,14 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 - [`4c86402d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4c86402d28cd50311b4e0cf170840aa001e7a98e) *(bundle)* Count fetched files instead of listing each one, which flooded CI logs for vendored dependencies
 - [`a5121ec2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a5121ec2df1399fb49ef0d2b0b9f39a6e55ecf63) *(lua)* Run cmd() commands with stdin from /dev/null, so a program reading stdin cannot swallow the end-of-command line and hang the build
 
-## [Prod. Release 1.29.25](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.25) - 2026-11-28
+## [Prod. Release 1.29.25](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.25) - 2026-11-28
 
 ### 🩹 Bug Fixes
 
 - [`36a23c87`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/36a23c877d2aaa4bc4d601e2edc7c51ec4eb1af4) *(install)* Check cached archives quietly and report an earlier build in one line instead of a hash-failure report
 - [`82b15245`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/82b15245d9e679bc0293a910e96e352214e13baa) *(install)* Resolve a bare split-package request as its default sub-package, so @core/zoi and @core/zoi:main are one package (both were installed and conflicted)
 
-## [Prod. Release 1.29.24](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.24) - 2026-11-28
+## [Prod. Release 1.29.24](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.24) - 2026-11-28
 
 ### 🛠️ Build
 
@@ -52,7 +61,7 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 
 - [`679570c3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/679570c302dd7010d558c597aaa14b9224e75957) *(core)* Keep root's cache and state in /var/cache/zoi and /var/lib/zoi/state, never a home directory (sudo wrote root-owned files into the user's home)
 
-## [Prod. Release 1.29.23](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.23) - 2026-11-28
+## [Prod. Release 1.29.23](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.23) - 2026-11-28
 
 ### ♻️ Refactor
 
@@ -76,7 +85,7 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 - [`f545bcae`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f545bcae3ec90c0da0955d29dcc207c3c333d658) *(core)* Mark the openssl dependency as used
 - [`6601791a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6601791a90987cefe07961ca4e27dadb8253d1d5) *(telemetry)* Borrow the Sentry client when sending (clippy needless_pass_by_value)
 
-## [Prod. Release 1.29.22](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.22) - 2026-11-27
+## [Prod. Release 1.29.22](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.22) - 2026-11-27
 
 ### ✨ Features
 
@@ -264,8 +273,8 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 
 ### 🔀 Merge Requests
 
-- Fix(security): Close pre-release trust gaps and state bugs before v1.30.0 [!136](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/136)
-- Feat(cli): Harden --pure builds against host dependencies [!130](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/130)
+- Fix(security): Close pre-release trust gaps and state bugs before v1.30.0 [!136](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/136) by @zillowez
+- Feat(cli): Harden --pure builds against host dependencies [!130](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/130) by @zillowez
 
 ### ✨ Features
 
@@ -401,7 +410,7 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 
 ### 🔀 Merge Requests
 
-- Branch 'renovate/toml-1.x' into 'main' [!96](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/96)
+- Deps: Update Rust crate toml to 1.1.7 [!96](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/96)
 
 ### ♻️ Refactor
 
@@ -440,9 +449,9 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 
 ### 🔀 Merge Requests
 
-- Feat(telemetry): Integrate Sentry for error tracking and local crash reports [!84](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/84)
-- Branch 'renovate/uuid-1.x' into 'main' [!81](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/81)
-- Branch 'renovate/toml-1.x' into 'main' [!80](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/80)
+- Feat(telemetry): Integrate Sentry for error tracking and local crash reports [!84](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/84) by @zillowez
+- Deps: Update Rust crate uuid to 1.26.1 [!81](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/81)
+- Deps: Update Rust crate toml to 1.1.6 [!80](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/80)
 
 ### ♻️ Refactor
 
@@ -483,9 +492,9 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 
 ### 🔀 Merge Requests
 
-- Branch 'renovate/reqwest-0.x' into 'main' [!79](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/79)
-- Branch 'renovate/zstd-0.x' into 'main' [!77](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/77)
-- Branch 'renovate/dirs-7.x' into 'main' [!78](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/78)
+- Deps: Update Rust crate reqwest to 0.13.5 [!79](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/79)
+- Deps: Update Rust crate zstd to 0.14.0 [!77](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/77)
+- Deps: Update Rust crate dirs to v7 [!78](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/merge_requests/78)
 
 ### ♻️ Refactor
 
