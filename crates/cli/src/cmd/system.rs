@@ -1063,14 +1063,17 @@ fn host_resolv_conf_copy(
     Some((file, guest))
 }
 
-/// Copies the host's synced registries into the target sysroot, so a fresh
+/// Copies the host's synced registries into the target sysroot, so a
 /// `zoi system distro build` target can resolve and download packages
 /// without a separate `zoi sync --root`.
 ///
 /// Must run after the sysroot is set to the target. Only registry data is
 /// copied (each registry's directory and `<handle>.db`); the host's
 /// `local.db`, which records what is installed on the host, never is.
-/// Registries the target already has are left as they are.
+/// A registry the target already has is replaced by the host's copy, so a
+/// build into an existing target installs and updates from the registry the
+/// host just synced (and validated the packages against), not the one an
+/// earlier build left. Registries only the target has are left alone.
 ///
 /// # Errors
 ///
@@ -1091,15 +1094,23 @@ fn seed_target_registries() -> Result<()> {
                 continue;
             }
             let src = entry.path();
-            let dst = target.join(&name);
-            if dst.exists() {
+            let is_registry_dir = src.is_dir();
+            if !is_registry_dir && !name_str.ends_with(".db") {
                 continue;
             }
+            let dst = target.join(&name);
+            if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+                if meta.is_dir() {
+                    std::fs::remove_dir_all(&dst)?;
+                } else {
+                    std::fs::remove_file(&dst)?;
+                }
+            }
             std::fs::create_dir_all(&target)?;
-            if src.is_dir() {
+            if is_registry_dir {
                 zoi_core::utils::copy_dir_all(&src, &dst)?;
                 seeded += 1;
-            } else if name_str.ends_with(".db") {
+            } else {
                 std::fs::copy(&src, &dst)?;
             }
         }
