@@ -1122,21 +1122,22 @@ fn seed_target_registries() -> Result<()> {
         }
     }
 
-    let replace = |src: &std::path::Path, dst: &std::path::Path| -> Result<()> {
-        if let Ok(meta) = std::fs::symlink_metadata(dst) {
-            if meta.is_dir() {
-                std::fs::remove_dir_all(dst)?;
-            } else {
-                std::fs::remove_file(dst)?;
+    let replace =
+        |src: &std::path::Path, dst: &std::path::Path| -> Result<()> {
+            if let Ok(meta) = std::fs::symlink_metadata(dst) {
+                if meta.is_dir() {
+                    std::fs::remove_dir_all(dst)?;
+                } else {
+                    std::fs::remove_file(dst)?;
+                }
             }
-        }
-        if src.is_dir() {
-            zoi_core::utils::copy_dir_all(src, dst)?;
-        } else {
-            std::fs::copy(src, dst)?;
-        }
-        Ok(())
-    };
+            if src.is_dir() {
+                zoi_core::utils::copy_dir_all(src, dst)?;
+            } else {
+                std::fs::copy(src, dst)?;
+            }
+            Ok(())
+        };
 
     let mut seeded = 0;
     for (handle, host) in &latest {
