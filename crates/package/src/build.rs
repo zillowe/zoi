@@ -258,7 +258,17 @@ fn collect_deps_from_group_no_prompt(
 
 /// Processes build operations defined in the Lua environment and stages them
 /// into the target directory.
-fn process_build_operations(
+///
+/// `package()` only records its staging operations (`zcp`, `zln`, `zchmod`,
+/// ...); this applies them, in order, under `target_staging_dir`. Sources
+/// are read from `build_dir_path`, or from `pkg_lua_dir_str` for
+/// `${pkgluadir}` paths.
+///
+/// # Errors
+///
+/// Returns an error if an operation is malformed, escapes the staging
+/// directory, or fails on the filesystem.
+pub fn process_build_operations(
     lua: &Lua,
     _sub_package: &str,
     pkg_lua_dir_str: &str,

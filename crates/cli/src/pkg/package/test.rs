@@ -58,7 +58,14 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
         .tempdir()?;
     println!("Using build directory: {}", build_dir.path().display());
     let staging_dir = build_dir.path().join("staging");
-    std::fs::create_dir_all(&staging_dir)?;
+    let pkg_lua_dir = args
+        .package_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let pkg_lua_dir_str = pkg_lua_dir.to_str().ok_or_else(|| {
+        anyhow!("Could not get parent directory of package file")
+    })?;
 
     let subs_to_test = if let Some(subs) = &args.sub {
         subs.clone()
@@ -69,6 +76,12 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
     };
 
     for sub_package in subs_to_test {
+        // Each sub-package is tested against only the files it stages.
+        if staging_dir.exists() {
+            std::fs::remove_dir_all(&staging_dir)?;
+        }
+        std::fs::create_dir_all(&staging_dir)?;
+
         let sub_pkg_name = if sub_package.is_empty() {
             None
         } else {
@@ -140,6 +153,17 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
                 .call::<()>(lua_args.clone())
                 .map_err(|e| anyhow!(e.to_string()))?;
         }
+
+        // package() only records zcp, zln, zchmod and the like; stage them
+        // as a build does, so test() checks the files the package ships.
+        crate::pkg::package::build::process_build_operations(
+            &lua,
+            &sub_package,
+            pkg_lua_dir_str,
+            build_dir.path(),
+            &staging_dir,
+            true
+        )?;
 
         let is_test_quiet = pkg_for_meta.is_stage_quiet("test", false);
         zoi_lua::api::system::set_session_quiet(&lua, is_test_quiet);
