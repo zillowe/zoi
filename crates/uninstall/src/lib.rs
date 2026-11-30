@@ -677,6 +677,10 @@ fn restore_version_shims(
     };
     for bin in &bins {
         let link_path = bin_root.join(bin);
+        // A system package's program in /usr/bin is never replaced.
+        if core_utils::shim_would_replace_a_file(&link_path) {
+            continue;
+        }
         if let Err(e) = core_utils::symlink_file(&zoi_exe, &link_path) {
             if !quiet {
                 eprintln!(

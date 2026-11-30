@@ -943,11 +943,8 @@ fn finalize_installation(
         for bin_name in bins {
             let link_path = bin_root.join(bin_name);
             // System packages install their programs straight into the bin
-            // directory (/usr/bin). A shim there would replace the program
-            // itself, so an existing file that is not a shim is left alone.
-            if fs::symlink_metadata(&link_path).is_ok()
-                && !utils::is_zoi_shim(&link_path)
-            {
+            // directory (/usr/bin); a shim there would replace the program.
+            if utils::shim_would_replace_a_file(&link_path) {
                 continue;
             }
             let mut found_bin = false;

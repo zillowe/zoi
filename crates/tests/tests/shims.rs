@@ -38,6 +38,17 @@ fn test_shim_resolution_logic() {
         let binary_path = bin_dir.join(bin_name);
         fs::write(&binary_path, format!("echo 'Version {v}'"))
             .expect("Failed to write mock binary");
+        // Only executable files are programs (a package's completion file
+        // can share the command's name).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                &binary_path,
+                fs::Permissions::from_mode(0o755)
+            )
+            .expect("Failed to make mock binary executable");
+        }
     }
 
     #[cfg(unix)]

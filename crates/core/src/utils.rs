@@ -1366,6 +1366,17 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Whether a shim must not be put at `link_path`: a file is already there
+/// that is not a shim, such as the program itself, which system packages
+/// install straight into the bin directory (`/usr/bin`). Creating the shim
+/// would delete it. A directory is not such a file; trying to replace one
+/// fails as before.
+#[must_use]
+pub fn shim_would_replace_a_file(link_path: &Path) -> bool {
+    fs::symlink_metadata(link_path).is_ok_and(|meta| !meta.is_dir())
+        && !is_zoi_shim(link_path)
+}
+
 /// Whether `path` is a shim: a symbolic link to a Zoi executable (`zoi`,
 /// `zoi-mini`, ...), as [`symlink_file`] creates for a package's `bins`.
 #[must_use]

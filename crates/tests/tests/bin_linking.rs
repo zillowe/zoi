@@ -13,7 +13,9 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use tempfile::tempdir;
-use zoi_core::utils::{is_executable_file, is_zoi_shim};
+use zoi_core::utils::{
+    is_executable_file, is_zoi_shim, shim_would_replace_a_file
+};
 
 #[test]
 fn only_files_with_an_execute_bit_are_programs() {
@@ -54,4 +56,29 @@ fn shims_are_links_to_zoi_and_programs_are_not() {
     assert!(is_zoi_shim(&shim));
     assert!(!is_zoi_shim(&program), "a real program is never replaced");
     assert!(!is_zoi_shim(&other_link), "a package's own link is kept");
+}
+
+#[test]
+fn a_shim_never_replaces_a_file_but_may_replace_a_shim() {
+    let tmp = tempdir().expect("tempdir");
+    let zoi = tmp.path().join("zoi");
+    fs::write(&zoi, "").expect("write");
+
+    let program = tmp.path().join("starship");
+    fs::write(&program, "").expect("write");
+    assert!(shim_would_replace_a_file(&program), "the program stays");
+
+    let old_shim = tmp.path().join("eza");
+    symlink(&zoi, &old_shim).expect("symlink");
+    assert!(!shim_would_replace_a_file(&old_shim), "a shim is refreshed");
+
+    let missing = tmp.path().join("bat");
+    assert!(!shim_would_replace_a_file(&missing), "a missing file is linked");
+
+    let dir = tmp.path().join("dir");
+    fs::create_dir(&dir).expect("mkdir");
+    assert!(
+        !shim_would_replace_a_file(&dir),
+        "a directory is not skipped: replacing it fails as before"
+    );
 }

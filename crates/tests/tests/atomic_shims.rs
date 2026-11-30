@@ -32,6 +32,16 @@ fn test_atomic_shim_creation_rollback() {
 
     fs::write(bin_dir.join("bin1"), "echo 1").expect("unwrap failed");
     fs::write(bin_dir.join("bin2"), "echo 2").expect("unwrap failed");
+    // Only executable files are linked as a package's bins.
+    #[cfg(unix)]
+    for bin in ["bin1", "bin2"] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            bin_dir.join(bin),
+            fs::Permissions::from_mode(0o755)
+        )
+        .expect("chmod");
+    }
 
     let pkg_lua_content = format!(
         r#"
