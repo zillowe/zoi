@@ -911,11 +911,15 @@ fn finalize_installation(
                 version_dir.join(expanded_path)
             };
 
-            if backup_src.exists() && backup_src.is_file() {
+            // Archives write the package's own version while extracting; the
+            // file on disk may be one the administrator changed and kept, so
+            // it is only copied when no pristine copy was written.
+            let orig_path =
+                utils::backup_original_path(version_dir, &backup_src);
+            if backup_src.exists() && backup_src.is_file() && !orig_path.exists()
+            {
                 // A copy older versions of Zoi kept next to the file is left
                 // for the upgrade's merge, which removes it once read.
-                let orig_path =
-                    utils::backup_original_path(version_dir, &backup_src);
                 let copied = orig_path
                     .parent()
                     .map_or(Ok(()), fs::create_dir_all)
@@ -1169,6 +1173,15 @@ fn extract_pooled_zpa(
     let pool_dir = unpack_path.join("pool");
 
     let mut owned_files = HashSet::new();
+    // What this package last installed at each path, to tell configuration
+    // files nobody changed (replaced) from changed ones (kept).
+    let mut previous_digests: BTreeMap<String, String> = BTreeMap::new();
+    let backup_dests: HashSet<&str> = metadata
+        .backup
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
     let mut incoming = Vec::new();
     // Symlinks are only used for the collision check below.
     let mut links = Vec::new();
@@ -1198,6 +1211,9 @@ fn extract_pooled_zpa(
             local::is_package_installed(&metadata.name, sub_opt, scope)
         {
             owned_files.extend(manifest.installed_files);
+            if let Some(digests) = manifest.file_digests {
+                previous_digests.extend(digests);
+            }
         }
 
         if let Some(sub_mapping) = pooled_manifest.mappings.get(sub)
@@ -1368,13 +1384,48 @@ fn extract_pooled_zpa(
                 fs::create_dir_all(parent)?;
             }
 
+            let tracked = track_dest(&mapped_file.dest)?;
+
+            // A configuration file the administrator changed is kept, and the
+            // package's version goes next to it as <file>.zoinew (merged by
+            // an upgrade when it can be). The pristine copy kept for those
+            // merges is always the package's own version.
+            let mut write_path = dest_path.clone();
+            if backup_dests.contains(mapped_file.dest.as_str()) {
+                let orig =
+                    utils::backup_original_path(staging_dir.path(), &dest_path);
+                if let Some(parent) = orig.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&pool_file, &orig)?;
+
+                if keep_modified_config(
+                    &dest_path,
+                    &mapped_file.hash,
+                    previous_digests.get(&tracked).map(String::as_str)
+                )? {
+                    write_path = utils::zoinew_path(&dest_path);
+                    let note = format!(
+                        "{} Kept {} as it was changed; the package's version \
+                         is saved as {}",
+                        "::".bold().yellow(),
+                        dest_path.display(),
+                        write_path.display()
+                    );
+                    match pb {
+                        Some(p) => p.println(note),
+                        None => println!("{note}")
+                    }
+                }
+            }
+
             // Never write through a symlink sitting at the destination: that
             // would modify whatever file it points to instead of replacing
             // the link.
-            if dest_path.is_symlink() {
-                fs::remove_file(&dest_path)?;
+            if write_path.is_symlink() {
+                fs::remove_file(&write_path)?;
             }
-            fs::copy(&pool_file, &dest_path)?;
+            fs::copy(&pool_file, &write_path)?;
 
             #[cfg(unix)]
             {
@@ -1383,10 +1434,10 @@ fn extract_pooled_zpa(
                 if let (Some(owner), Some(group)) =
                     (&mapped_file.owner, &mapped_file.group)
                 {
-                    let _ = utils::set_path_owner(&dest_path, owner, group);
+                    let _ = utils::set_path_owner(&write_path, owner, group);
                 }
                 fs::set_permissions(
-                    &dest_path,
+                    &write_path,
                     fs::Permissions::from_mode(installed_mode(
                         mapped_file.mode,
                         scope
@@ -1394,7 +1445,6 @@ fn extract_pooled_zpa(
                 )?;
             }
 
-            let tracked = track_dest(&mapped_file.dest)?;
             file_digests.insert(tracked.clone(), mapped_file.hash.clone());
             installed_files.push(tracked);
         }
@@ -1619,15 +1669,62 @@ fn place_version_dir(
     Ok(Some(ReplacedVersionDir { holder }))
 }
 
+/// Whether a configuration (`backup`) file at `dest` must be kept instead of
+/// overwritten, because it is not what the package last installed there.
+///
+/// Kept: a symlink or other non-regular file (an administrator's
+/// `/etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf`), or a file
+/// whose content is neither the incoming version (`new_digest`) nor the one
+/// recorded when this package last installed it (`previous_digest`). A file
+/// with no recorded digest is kept unless it already matches, as pacman
+/// keeps an existing file it did not install. Overwritten: no file yet, or
+/// one the package installed and nobody changed.
+fn keep_modified_config(
+    dest: &Path,
+    new_digest: &str,
+    previous_digest: Option<&str>
+) -> Result<bool> {
+    let Ok(meta) = fs::symlink_metadata(dest) else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_file() {
+        return Ok(true);
+    }
+    let matches = |digest: &str| -> Result<bool> {
+        let Some((algo, hex)) = zoi_core::hash::parse_digest(digest) else {
+            return Ok(false);
+        };
+        Ok(calculate_file_hash(dest, algo)?.eq_ignore_ascii_case(hex))
+    };
+    if matches(new_digest)? {
+        return Ok(false);
+    }
+    if let Some(previous) = previous_digest
+        && matches(previous)?
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Expands placeholders in a pooled path to their absolute filesystem paths.
 fn expand_pooled_path(
     path: &str,
     staging_path: &Path,
     _scope: types::Scope
 ) -> Result<PathBuf> {
+    // Only the parent directories are resolved: the last component is the
+    // entry being installed, and an existing symlink there is replaced, never
+    // written through. /etc/resolv.conf linked to /run/systemd/resolve
+    // (outside the root, and dangling in an unbooted one) is such an entry.
     let safe_join = |base: PathBuf, relative: &str| -> Result<PathBuf> {
         let relative_path = Path::new(relative);
-        if !utils::is_safe_path(&base, relative_path) {
+        let parent = relative_path.parent().unwrap_or(Path::new(""));
+        let named = matches!(
+            relative_path.components().next_back(),
+            Some(std::path::Component::Normal(_))
+        );
+        if !named || !utils::is_safe_path(&base, parent) {
             return Err(anyhow!(
                 "Pooled path escapes its destination root: {path}"
             ));
@@ -1732,6 +1829,124 @@ mod tests {
                 types::Scope::User
             )
             .is_err()
+        );
+    }
+
+    fn digest_of(path: &Path) -> String {
+        let hex = calculate_file_hash(path, zoi_core::hash::HashAlgorithm::Sha512)
+            .expect("hash");
+        format!("sha512-{hex}")
+    }
+
+    #[test]
+    fn config_files_nobody_changed_are_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let passwd = dir.path().join("passwd");
+        let incoming = dir.path().join("incoming");
+        fs::write(&incoming, "root:x:0:0::/root:/bin/bash\nnew:x:1:1\n")
+            .expect("write");
+
+        // Not there yet.
+        assert!(
+            !keep_modified_config(&passwd, &digest_of(&incoming), None)
+                .expect("check")
+        );
+
+        // Exactly what the package installed last time.
+        fs::write(&passwd, "root:x:0:0::/root:/bin/bash\n").expect("write");
+        let previous = digest_of(&passwd);
+        assert!(
+            !keep_modified_config(&passwd, &digest_of(&incoming), Some(&previous))
+                .expect("check")
+        );
+
+        // Already the incoming version.
+        fs::copy(&incoming, &passwd).expect("copy");
+        assert!(
+            !keep_modified_config(&passwd, &digest_of(&incoming), None)
+                .expect("check")
+        );
+    }
+
+    #[test]
+    fn changed_config_files_are_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let passwd = dir.path().join("passwd");
+        let incoming = dir.path().join("incoming");
+        fs::write(&incoming, "root:x:0:0::/root:/bin/bash\nnew:x:1:1\n")
+            .expect("write");
+        fs::write(&passwd, "root:x:0:0::/root:/bin/bash\n").expect("write");
+        let previous = digest_of(&passwd);
+
+        // An account was added since the package installed the file.
+        fs::write(&passwd, "root:x:0:0::/root:/bin/bash\nzaid:x:1000:1000\n")
+            .expect("write");
+        assert!(
+            keep_modified_config(&passwd, &digest_of(&incoming), Some(&previous))
+                .expect("check")
+        );
+        // Not installed by this package, and different.
+        assert!(
+            keep_modified_config(&passwd, &digest_of(&incoming), None)
+                .expect("check")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_config_file_replaced_by_a_symlink_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let incoming = dir.path().join("incoming");
+        fs::write(&incoming, "").expect("write");
+        let resolv = dir.path().join("resolv.conf");
+        std::os::unix::fs::symlink(
+            "/run/systemd/resolve/stub-resolv.conf",
+            &resolv
+        )
+        .expect("symlink");
+        assert!(
+            keep_modified_config(&resolv, &digest_of(&incoming), None)
+                .expect("check")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_being_replaced_may_point_outside_the_root() {
+        // /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf: the
+        // link is replaced by the package's file, so where it points does
+        // not matter, even when it dangles.
+        let staging = tempfile::tempdir().expect("staging");
+        fs::create_dir_all(staging.path().join("etc")).expect("mkdir");
+        std::os::unix::fs::symlink(
+            "/run/systemd/resolve/stub-resolv.conf",
+            staging.path().join("etc/resolv.conf")
+        )
+        .expect("symlink");
+        let path = expand_pooled_path(
+            "${pkgstore}/etc/resolv.conf",
+            staging.path(),
+            types::Scope::User
+        )
+        .expect("the entry itself is inside the root");
+        assert_eq!(path, staging.path().join("etc/resolv.conf"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlinked_parent_leading_outside_the_root_is_refused() {
+        let staging = tempfile::tempdir().expect("staging");
+        let outside = tempfile::tempdir().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), staging.path().join("etc"))
+            .expect("symlink");
+        assert!(
+            expand_pooled_path(
+                "${pkgstore}/etc/passwd",
+                staging.path(),
+                types::Scope::User
+            )
+            .is_err(),
+            "writing through etc/ would land outside the root"
         );
     }
 }

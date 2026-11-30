@@ -40,3 +40,16 @@ fn the_old_location_was_next_to_the_file() {
         Path::new("/etc/hostname.zoiorig")
     );
 }
+
+#[test]
+fn a_kept_config_file_gets_its_new_version_next_to_it() {
+    assert_eq!(
+        zoi_core::utils::zoinew_path(Path::new("/etc/passwd")),
+        Path::new("/etc/passwd.zoinew"),
+        "a file without an extension gets one dot"
+    );
+    assert_eq!(
+        zoi_core::utils::zoinew_path(Path::new("/etc/resolv.conf")),
+        Path::new("/etc/resolv.conf.zoinew")
+    );
+}

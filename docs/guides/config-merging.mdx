@@ -33,9 +33,34 @@ When you run `zoi update`, Zoi evaluates the state of your configuration:
 | **Clean Merge**        | Both changed, no overlaps | Zoi automatically combines your changes with the upstream changes.                  |
 | **Conflict**           | Both changed same lines   | Zoi inserts standard merge markers (`<<<<<<<`, `=======`, `>>>>>>>`) and warns you. |
 
+## System Files (`${usrroot}`)
+
+Files outside the package store, such as `/etc/passwd`, `/etc/fstab` or `/etc/resolv.conf`, are the same file before and after an upgrade, so Zoi decides when it installs the package's new version:
+
+| Scenario                     | Result                                                                                       |
+| :--------------------------- | :------------------------------------------------------------------------------------------- |
+| **No file yet**              | The package's version is installed.                                                          |
+| **Unmodified**               | The file is what the package installed last time, so it is replaced by the new version.     |
+| **Modified**                 | Your file is kept, and the package's version is saved next to it as `.zoinew`.               |
+| **Replaced by a symlink**    | The link is kept (for example `/etc/resolv.conf` pointing at systemd-resolved's stub file). |
+| **Not installed by Zoi**     | A different file Zoi did not install is kept, and the package's version saved as `.zoinew`.  |
+
+After an upgrade, Zoi then tries to merge the `.zoinew` into your file, with the previous version's default as the base:
+
+- **Nothing new in the package's version:** `.zoinew` is removed and your file stays as it is.
+- **Clean merge:** the merged result is written to your file and `.zoinew` is removed.
+- **Conflict, symlink, or no base:** both files are left as they are and Zoi tells you to merge them by hand. Conflict markers are never written into a live system file such as `/etc/passwd`.
+
+```text
+:: Kept /etc/passwd as it was changed; the package's version is saved as /etc/passwd.zoinew
+:: Merged the package's changes into /etc/passwd.
+```
+
+`.zoinew` is appended to the full file name: `/etc/passwd.zoinew`, `/etc/resolv.conf.zoinew`.
+
 ## Handling Conflicts
 
-If a conflict occurs during an upgrade, Zoi will print a warning:
+The rest of this page describes files inside the package store (`${pkgstore}`). If a conflict occurs during an upgrade, Zoi will print a warning:
 
 ```text
 :: Merging changes for 'etc/my-app.conf'...

@@ -16,6 +16,66 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+/// Merges the package's new version of a configuration file outside the
+/// store into the one the install kept because it was changed.
+///
+/// The install leaves the changed file as it is and writes the package's
+/// version to `<file>.zoinew`. With the previous version's pristine copy as
+/// the base, a clean three-way merge is written to the file and `.zoinew`
+/// removed; so is `.zoinew` when the package's version did not change. A
+/// conflict, a symlink, or a missing base leave both files for the
+/// administrator: conflict markers are never written into a live system
+/// file such as `/etc/passwd`.
+fn merge_kept_config(path: &Path, base_path: &Path, name: &str) {
+    let zoinew = zoi_core::utils::zoinew_path(path);
+    if !zoinew.is_file() {
+        return;
+    }
+    let review = || {
+        println!(
+            "{} {} was kept as it was changed. Review the package's version \
+             in {} and merge it by hand.",
+            "::".bold().yellow(),
+            path.display(),
+            zoinew.display()
+        );
+    };
+    let is_file = fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    let (Ok(base), Ok(yours), Ok(theirs)) = (
+        fs::read_to_string(base_path),
+        fs::read_to_string(path),
+        fs::read_to_string(&zoinew)
+    ) else {
+        review();
+        return;
+    };
+    if !is_file {
+        review();
+        return;
+    }
+    if theirs == base || theirs == yours {
+        // Nothing new from the package.
+        let _ = fs::remove_file(&zoinew);
+        return;
+    }
+    match merge(&base, &yours, &theirs) {
+        Ok(merged) => {
+            if let Err(e) = fs::write(path, merged) {
+                eprintln!("Warning: failed to write merged {name}: {e}");
+                review();
+                return;
+            }
+            let _ = fs::remove_file(&zoinew);
+            println!(
+                "{} Merged the package's changes into {}.",
+                "::".bold().green(),
+                path.display()
+            );
+        }
+        Err(_) => review()
+    }
+}
+
 /// Performs a 3-way merge on configuration files defined in the `backup`
 /// manifest field.
 ///
@@ -89,6 +149,13 @@ pub fn handle_backup_files(
         };
         let _remove_legacy = RemoveOnDrop(legacy_orig_path);
 
+        // A file outside the store (`${usrroot}/etc/passwd`) is the same file
+        // in both versions; the install already kept it if it was changed.
+        if old_path == new_path {
+            merge_kept_config(&new_path, &old_orig_path, backup_file_rel);
+            continue;
+        }
+
         if old_path.exists() {
             // Try 3-way merge if we have the original base
             if old_orig_path.exists()
@@ -139,13 +206,8 @@ pub fn handle_backup_files(
                             backup_file_rel.bold()
                         );
                         // Save new default as .zoinew
-                        let zoinew_path = new_path.with_extension(format!(
-                            "{}.zoinew",
-                            new_path
-                                .extension()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or_default()
-                        ));
+                        let zoinew_path =
+                            zoi_core::utils::zoinew_path(&new_path);
                         let _ = fs::copy(&new_path, &zoinew_path);
 
                         if let Err(e) = fs::write(&new_path, conflicted) {
@@ -161,13 +223,7 @@ pub fn handle_backup_files(
 
             // Legacy Fallback / Binary File handling
             if new_path.exists() {
-                let zoinew_path = new_path.with_extension(format!(
-                    "{}.zoinew",
-                    new_path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                ));
+                let zoinew_path = zoi_core::utils::zoinew_path(&new_path);
                 println!(
                     "Configuration file '{}' exists in new version. Saving as \
                      .zoinew",
@@ -194,6 +250,77 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn kept_config_merges_the_packages_changes_cleanly() {
+        let dir = tempdir().expect("tempdir");
+        let passwd = dir.path().join("passwd");
+        let base = dir.path().join("base");
+        fs::write(&base, "root:x:0:0\nbin:x:1:1\n").expect("write");
+        // The administrator added an account at the end...
+        fs::write(&passwd, "root:x:0:0\nbin:x:1:1\nzaid:x:1000:1000\n")
+            .expect("write");
+        // ...and the package added a system account at the top.
+        fs::write(
+            zoi_core::utils::zoinew_path(&passwd),
+            "root:x:0:0\ndaemon:x:2:2\nbin:x:1:1\n"
+        )
+        .expect("write");
+
+        merge_kept_config(&passwd, &base, "passwd");
+
+        assert_eq!(
+            fs::read_to_string(&passwd).expect("read"),
+            "root:x:0:0\ndaemon:x:2:2\nbin:x:1:1\nzaid:x:1000:1000\n"
+        );
+        assert!(!zoi_core::utils::zoinew_path(&passwd).exists());
+    }
+
+    #[test]
+    fn kept_config_conflicts_never_touch_the_live_file() {
+        let dir = tempdir().expect("tempdir");
+        let passwd = dir.path().join("passwd");
+        let base = dir.path().join("base");
+        fs::write(&base, "root:x:0:0:/bin/sh\n").expect("write");
+        let yours = "root:x:0:0:/bin/bash\n";
+        fs::write(&passwd, yours).expect("write");
+        fs::write(
+            zoi_core::utils::zoinew_path(&passwd),
+            "root:x:0:0:/bin/zsh\n"
+        )
+        .expect("write");
+
+        merge_kept_config(&passwd, &base, "passwd");
+
+        assert_eq!(fs::read_to_string(&passwd).expect("read"), yours);
+        assert!(
+            zoi_core::utils::zoinew_path(&passwd).exists(),
+            "the package's version is left for the administrator"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_kept_symlink_is_left_alone() {
+        let dir = tempdir().expect("tempdir");
+        let resolv = dir.path().join("resolv.conf");
+        let target = dir.path().join("stub-resolv.conf");
+        fs::write(&target, "nameserver 127.0.0.53\n").expect("write");
+        std::os::unix::fs::symlink(&target, &resolv).expect("symlink");
+        let base = dir.path().join("base");
+        fs::write(&base, "").expect("write");
+        fs::write(zoi_core::utils::zoinew_path(&resolv), "# new\n")
+            .expect("write");
+
+        merge_kept_config(&resolv, &base, "resolv.conf");
+
+        assert!(resolv.is_symlink(), "the link is not replaced by a file");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read"),
+            "nameserver 127.0.0.53\n",
+            "nothing is written through the link"
+        );
+    }
 
     #[test]
     fn test_merge_case_a_unmodified() {

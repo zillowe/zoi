@@ -1818,6 +1818,16 @@ pub fn backup_original_path(version_dir: &Path, file: &Path) -> PathBuf {
     version_dir.join(BACKUP_ORIGINALS_DIR).join(rel)
 }
 
+/// Where a package's new version of a configuration file goes when the file
+/// on disk was changed and is kept: next to it, `passwd.zoinew`,
+/// `resolv.conf.zoinew`.
+#[must_use]
+pub fn zoinew_path(file: &Path) -> PathBuf {
+    let mut name = file.file_name().unwrap_or_default().to_os_string();
+    name.push(".zoinew");
+    file.with_file_name(name)
+}
+
 /// Where older versions of Zoi kept that copy: next to the file
 /// (`gai.conf.zoiorig`).
 #[must_use]
