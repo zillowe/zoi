@@ -89,6 +89,7 @@ zoi-project.workspace = true
 zoi-purl.workspace = true
 zoi-resolver.workspace = true
 zoi-sync.workspace = true
+zoi-system.workspace = true
 zoi-telemetry.workspace = true
 zoi-transaction.workspace = true
 zoi-uninstall.workspace = true

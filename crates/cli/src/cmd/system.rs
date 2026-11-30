@@ -890,6 +890,44 @@ fn rerun_hooks_for_settings(target: &std::path::Path, changed: &[String]) {
     }
 }
 
+/// The filesystems part of the build plan: a table of the declared
+/// filesystems, or a note that none are declared. An image (such as a live
+/// system) declares none, and `/etc/fstab` is then left as it is.
+#[must_use]
+pub fn build_plan_filesystems(
+    config: &zoi_system::config::SystemConfig
+) -> String {
+    use comfy_table::presets::UTF8_FULL_CONDENSED;
+    use comfy_table::{Cell, Color, Table};
+
+    if config.filesystems.is_empty() {
+        return "No filesystems declared: /etc/fstab is left as it is."
+            .dimmed()
+            .to_string();
+    }
+
+    let mut fs_table = Table::new();
+    fs_table
+        .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
+        .set_header(vec![
+            Cell::new("Action").fg(Color::Yellow),
+            Cell::new("Device").fg(Color::Yellow),
+            Cell::new("FS Type").fg(Color::Yellow),
+            Cell::new("Mount Point").fg(Color::Yellow),
+            Cell::new("Options").fg(Color::Yellow),
+        ]);
+    for fs in &config.filesystems {
+        fs_table.add_row(vec![
+            Cell::new("Configure (fstab)").fg(Color::Blue),
+            Cell::new(&fs.device),
+            Cell::new(&fs.fs_type),
+            Cell::new(&fs.mount).fg(Color::Cyan),
+            Cell::new(fs.options.as_deref().unwrap_or("defaults")),
+        ]);
+    }
+    fs_table.to_string()
+}
+
 /// Prints a summary of the system build plan.
 fn print_build_summary(
     target: &str,
@@ -911,29 +949,8 @@ fn print_build_summary(
     }
     println!("{} {}\n", "Target Root:".bold(), target.cyan());
 
-    // Filesystems
-    let mut fs_table = Table::new();
-    fs_table
-        .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
-        .set_header(vec![
-            Cell::new("Action").fg(Color::Yellow),
-            Cell::new("Device").fg(Color::Yellow),
-            Cell::new("FS Type").fg(Color::Yellow),
-            Cell::new("Mount Point").fg(Color::Yellow),
-            Cell::new("Options").fg(Color::Yellow),
-        ]);
-
-    for fs in &config.filesystems {
-        fs_table.add_row(vec![
-            Cell::new("Configure (fstab)").fg(Color::Blue),
-            Cell::new(&fs.device),
-            Cell::new(&fs.fs_type),
-            Cell::new(&fs.mount).fg(Color::Cyan),
-            Cell::new(fs.options.as_deref().unwrap_or("defaults")),
-        ]);
-    }
     println!("{}", " 1. Filesystem & Partitioning ".bold().underline());
-    println!("{fs_table}\n");
+    println!("{}\n", build_plan_filesystems(config));
 
     // System Info
     let mut sys_table = Table::new();
