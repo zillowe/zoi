@@ -142,7 +142,7 @@ In this single step, Zoi:
 
 1. **Pre-flight**: Validates that every package in `system.lua` exists in your registry, before touching the disk.
 2. **Initializes Sysroot**: Writes the hostname to `/etc/hostname` and a temporary marker (`ID=zoios`, in `/etc/zoi/bootstrap-os-release`) so the disk is recognized as ZoiOS while packages install. Once they are installed, the marker is removed if a package provided `/etc/os-release` (Parlex's `filesystem` does), or becomes `/etc/os-release` otherwise.
-3. **Bootstrap Installation**: Directly installs the entire base package set into the target Zoi store and then into the system root.
+3. **Bootstrap Installation**: Copies the registries the host has synced into the target (replacing older copies from a previous build, so a rebuild installs from the registry just validated against), then installs the entire base package set into the target Zoi store and the system root. Packages already installed in the target are skipped; update them with `sudo zoi --root /mnt update --all`.
 4. **Configures Accounts**: Reconciles the declared `users` and `groups` against the target's `/etc/passwd`, `/etc/shadow`, `/etc/group` and `/etc/gshadow`.
 5. **Generates fstab**: Writes `/etc/fstab` from the declared `filesystems`.
 6. **Builds the First Generation**: Creates a record of the installation and links it to the package transaction.
