@@ -1,5 +1,5 @@
-//! Integration tests for `zoi package test`: test() sees the files package()
-//! stages with zcp, zln and zchmod.
+//! Integration tests for `zoi package test`: `test()` sees the files
+//! `package()` stages with zcp, zln and zchmod.
 
 use std::fs;
 use std::path::{Path, PathBuf};
