@@ -73,7 +73,10 @@ fn a_shim_never_replaces_a_file_but_may_replace_a_shim() {
     assert!(!shim_would_replace_a_file(&old_shim), "a shim is refreshed");
 
     let missing = tmp.path().join("bat");
-    assert!(!shim_would_replace_a_file(&missing), "a missing file is linked");
+    assert!(
+        !shim_would_replace_a_file(&missing),
+        "a missing file is linked"
+    );
 
     let dir = tmp.path().join("dir");
     fs::create_dir(&dir).expect("mkdir");
