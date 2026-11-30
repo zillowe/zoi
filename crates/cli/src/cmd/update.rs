@@ -1461,7 +1461,7 @@ fn run_update_all_logic(
     transaction::commit(&transaction_id)?;
 
     if !plan_json {
-        println!("\n{}", "Success:".green());
+        println!("\n{} The upgrade was committed.", "Success:".green());
     }
     let successful_upgrades = successful_upgrades
         .into_inner()
