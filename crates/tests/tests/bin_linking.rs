@@ -28,8 +28,14 @@ fn only_files_with_an_execute_bit_are_programs() {
         .expect("chmod");
 
     assert!(is_executable_file(&program));
-    assert!(!is_executable_file(&completion), "a completion is not a program");
-    assert!(!is_executable_file(tmp.path()), "a directory is not a program");
+    assert!(
+        !is_executable_file(&completion),
+        "a completion is not a program"
+    );
+    assert!(
+        !is_executable_file(tmp.path()),
+        "a directory is not a program"
+    );
     assert!(!is_executable_file(&tmp.path().join("missing")));
 }
 
