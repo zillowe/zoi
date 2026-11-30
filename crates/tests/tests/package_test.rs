@@ -107,3 +107,51 @@ fn test_package_test_fails_on_a_missing_staged_file() {
         "a file package() did not stage must fail test()"
     );
 }
+
+#[test]
+fn test_package_test_runs_build_before_package() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_current_dir(&root);
+    ctx.set_env_var("HOME", &root);
+
+    let pkg_dir = root.join("built-pkg");
+    fs::create_dir_all(&pkg_dir).expect("failed to create package dir");
+    let pkg_lua = pkg_dir.join("built-pkg.pkg.lua");
+    fs::write(
+        &pkg_lua,
+        r#"
+metadata({
+    name = "built-pkg",
+    repo = "test",
+    version = "1.0.0",
+    description = "Test package",
+    maintainer = { name = "test", email = "test@example.com" },
+    types = { "source" }
+})
+
+function build()
+    cmd([[printf built > out.txt]], { check = true })
+end
+
+function package()
+    zcp("out.txt", "${pkgstore}/out.txt")
+end
+
+function test()
+    local f = io.open(LOCATION.PKGSTORE .. "/out.txt")
+    if not f then
+        return false
+    end
+    local content = f:read("*a")
+    f:close()
+    return content == "built"
+end
+"#
+    )
+    .expect("failed to write pkg.lua");
+
+    zoi::pkg::package::test::run(&test_args(pkg_lua))
+        .expect("package() should stage what build() produced");
+}

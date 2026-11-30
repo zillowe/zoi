@@ -143,6 +143,18 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
                 .map_err(|e| anyhow!(e.to_string()))?;
         }
 
+        // As in a build: package() stages what build() produced.
+        let is_build_quiet = pkg_for_meta.is_stage_quiet("build", false);
+        zoi_lua::api::system::set_session_quiet(&lua, is_build_quiet);
+        if let Ok(build_fn) = lua.globals().get::<mlua::Function>("build") {
+            if !is_build_quiet {
+                println!("Running build()...");
+            }
+            build_fn
+                .call::<()>(lua_args.clone())
+                .map_err(|e| anyhow!(e.to_string()))?;
+        }
+
         let is_pkg_quiet = pkg_for_meta.is_stage_quiet("package", false);
         zoi_lua::api::system::set_session_quiet(&lua, is_pkg_quiet);
         if let Ok(package_fn) = lua.globals().get::<mlua::Function>("package") {
