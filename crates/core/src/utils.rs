@@ -453,14 +453,20 @@ pub fn get_user_completions_dir(shell: &str) -> Result<PathBuf> {
 
 /// Returns the platform-native directory for system-wide Zoi data.
 pub fn get_system_data_dir() -> PathBuf {
-    let path = if cfg!(target_os = "windows") {
+    crate::sysroot::apply_sysroot(get_host_system_data_dir())
+}
+
+/// The host's system data directory, ignoring any sysroot: where `zoi sync`
+/// run as root on the host writes, while a target root is being built.
+#[must_use]
+pub fn get_host_system_data_dir() -> PathBuf {
+    if cfg!(target_os = "windows") {
         PathBuf::from("C:\\ProgramData\\zoi")
     } else if cfg!(target_os = "macos") {
         PathBuf::from("/Library/Application Support/zoi")
     } else {
         PathBuf::from("/var/lib/zoi")
-    };
-    crate::sysroot::apply_sysroot(path)
+    }
 }
 
 /// Returns the platform-native directory for system-wide Zoi configuration.

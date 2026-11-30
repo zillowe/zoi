@@ -1067,53 +1067,86 @@ fn host_resolv_conf_copy(
 /// `zoi system distro build` target can resolve and download packages
 /// without a separate `zoi sync --root`.
 ///
-/// Must run after the sysroot is set to the target. Only registry data is
-/// copied (each registry's directory and `<handle>.db`); the host's
-/// `local.db`, which records what is installed on the host, never is.
-/// A registry the target already has is replaced by the host's copy, so a
-/// build into an existing target installs and updates from the registry the
-/// host just synced (and validated the packages against), not the one an
-/// earlier build left. Registries only the target has are left alone.
+/// Must run after the sysroot is set to the target. The host keeps synced
+/// registries in two places: the system database (`zoi sync` as root, as in
+/// CI or `sudo mkparlex`) and the invoking user's (`zoi sync` before `sudo`).
+/// Each registry is copied from whichever of them was synced last. Only
+/// registry data is copied (each registry's directory and `<handle>.db`);
+/// the host's `local.db`, which records what is installed on the host, never
+/// is. A registry the target already has is replaced by the host's copy, so
+/// a build into an existing target installs and updates from the registry
+/// the host just synced (and validated the packages against), not the one
+/// an earlier build left. Registries only the target has are left alone.
 ///
 /// # Errors
 ///
 /// Returns an error if the host has no synced registry, or copying fails.
 fn seed_target_registries() -> Result<()> {
-    let host = zoi_resolver::resolve::get_host_db_root()?;
     let target = zoi_resolver::resolve::get_db_root()?;
-    if host == target {
-        return Ok(());
-    }
+    let mut hosts = vec![
+        zoi_core::utils::get_host_system_data_dir()
+            .join("pkgs")
+            .join("db"),
+        zoi_resolver::resolve::get_host_db_root()?,
+    ];
+    hosts.retain(|host| host != &target);
+    hosts.dedup();
 
-    let mut seeded = 0;
-    if let Ok(entries) = std::fs::read_dir(&host) {
+    // When a registry was last synced: its database, or its directory.
+    let synced_at = |root: &std::path::Path, handle: &str| {
+        let db = root.join(format!("{handle}.db"));
+        std::fs::metadata(&db)
+            .or_else(|_| std::fs::metadata(root.join(handle)))
+            .and_then(|m| m.modified())
+            .ok()
+    };
+    // Each registry (a directory in a host database) and the host database
+    // it was synced to most recently.
+    let mut latest: std::collections::BTreeMap<String, std::path::PathBuf> =
+        std::collections::BTreeMap::new();
+    for host in &hosts {
+        let Ok(entries) = std::fs::read_dir(host) else {
+            continue;
+        };
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str == "local.db" || name_str.starts_with("local.db-") {
+            if !entry.path().is_dir() {
                 continue;
             }
-            let src = entry.path();
-            let is_registry_dir = src.is_dir();
-            if !is_registry_dir && !name_str.ends_with(".db") {
-                continue;
-            }
-            let dst = target.join(&name);
-            if let Ok(meta) = std::fs::symlink_metadata(&dst) {
-                if meta.is_dir() {
-                    std::fs::remove_dir_all(&dst)?;
-                } else {
-                    std::fs::remove_file(&dst)?;
-                }
-            }
-            std::fs::create_dir_all(&target)?;
-            if is_registry_dir {
-                zoi_core::utils::copy_dir_all(&src, &dst)?;
-                seeded += 1;
-            } else {
-                std::fs::copy(&src, &dst)?;
+            let handle = entry.file_name().to_string_lossy().to_string();
+            let newer = latest.get(&handle).is_none_or(|current| {
+                synced_at(host, &handle) > synced_at(current, &handle)
+            });
+            if newer {
+                latest.insert(handle, host.clone());
             }
         }
+    }
+
+    let replace = |src: &std::path::Path, dst: &std::path::Path| -> Result<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(dst) {
+            if meta.is_dir() {
+                std::fs::remove_dir_all(dst)?;
+            } else {
+                std::fs::remove_file(dst)?;
+            }
+        }
+        if src.is_dir() {
+            zoi_core::utils::copy_dir_all(src, dst)?;
+        } else {
+            std::fs::copy(src, dst)?;
+        }
+        Ok(())
+    };
+
+    let mut seeded = 0;
+    for (handle, host) in &latest {
+        std::fs::create_dir_all(&target)?;
+        replace(&host.join(handle), &target.join(handle))?;
+        let db_name = format!("{handle}.db");
+        if host.join(&db_name).is_file() {
+            replace(&host.join(&db_name), &target.join(&db_name))?;
+        }
+        seeded += 1;
     }
 
     if seeded == 0
@@ -1122,7 +1155,11 @@ fn seed_target_registries() -> Result<()> {
         return Err(anyhow!(
             "No synced registries found on the host ({}). Run 'zoi sync' \
              first.",
-            host.display()
+            hosts
+                .iter()
+                .map(|h| h.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" or ")
         ));
     }
     if seeded > 0 {
