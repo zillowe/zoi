@@ -916,7 +916,9 @@ fn finalize_installation(
             // it is only copied when no pristine copy was written.
             let orig_path =
                 utils::backup_original_path(version_dir, &backup_src);
-            if backup_src.exists() && backup_src.is_file() && !orig_path.exists()
+            if backup_src.exists()
+                && backup_src.is_file()
+                && !orig_path.exists()
             {
                 // A copy older versions of Zoi kept next to the file is left
                 // for the upgrade's merge, which removes it once read.
@@ -1833,8 +1835,9 @@ mod tests {
     }
 
     fn digest_of(path: &Path) -> String {
-        let hex = calculate_file_hash(path, zoi_core::hash::HashAlgorithm::Sha512)
-            .expect("hash");
+        let hex =
+            calculate_file_hash(path, zoi_core::hash::HashAlgorithm::Sha512)
+                .expect("hash");
         format!("sha512-{hex}")
     }
 
@@ -1856,8 +1859,12 @@ mod tests {
         fs::write(&passwd, "root:x:0:0::/root:/bin/bash\n").expect("write");
         let previous = digest_of(&passwd);
         assert!(
-            !keep_modified_config(&passwd, &digest_of(&incoming), Some(&previous))
-                .expect("check")
+            !keep_modified_config(
+                &passwd,
+                &digest_of(&incoming),
+                Some(&previous)
+            )
+            .expect("check")
         );
 
         // Already the incoming version.
@@ -1882,8 +1889,12 @@ mod tests {
         fs::write(&passwd, "root:x:0:0::/root:/bin/bash\nzaid:x:1000:1000\n")
             .expect("write");
         assert!(
-            keep_modified_config(&passwd, &digest_of(&incoming), Some(&previous))
-                .expect("check")
+            keep_modified_config(
+                &passwd,
+                &digest_of(&incoming),
+                Some(&previous)
+            )
+            .expect("check")
         );
         // Not installed by this package, and different.
         assert!(

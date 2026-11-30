@@ -1157,31 +1157,32 @@ fn run_update_all_logic(
                 )?;
             }
 
-            let (mut graph, _) = match install::resolver::resolve_dependency_graph(
-                std::slice::from_ref(&candidate.source),
-                Some(candidate.old_manifest.scope),
-                true,
-                yes,
-                false,
-                None,
-                false,
-                None
-            ) {
-                Ok(res) => res,
-                Err(e) => {
-                    eprintln!(
-                        "{}: Failed to resolve dependencies for '{}': {}",
-                        "Error".red().bold(),
-                        candidate.source,
-                        e
-                    );
-                    failed_updates
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push(candidate.source.clone());
-                    return Ok(());
-                }
-            };
+            let (mut graph, _) =
+                match install::resolver::resolve_dependency_graph(
+                    std::slice::from_ref(&candidate.source),
+                    Some(candidate.old_manifest.scope),
+                    true,
+                    yes,
+                    false,
+                    None,
+                    false,
+                    None
+                ) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        eprintln!(
+                            "{}: Failed to resolve dependencies for '{}': {}",
+                            "Error".red().bold(),
+                            candidate.source,
+                            e
+                        );
+                        failed_updates
+                            .lock()
+                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                            .push(candidate.source.clone());
+                        return Ok(());
+                    }
+                };
             if let Err(e) = drop_installed_dependencies(
                 &mut graph,
                 &candidate.new_pkg.name,
