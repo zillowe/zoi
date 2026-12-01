@@ -220,6 +220,16 @@ fn synced_registry_path(db_root: &Path, handle: &str) -> Result<PathBuf> {
         .unwrap_or(path))
 }
 
+/// The directory registry `handle` is synced to, as package resolution finds
+/// it. It may not exist if the registry was never synced.
+///
+/// # Errors
+///
+/// Returns an error if a database directory cannot be determined.
+pub fn registry_dir(handle: &str) -> Result<PathBuf> {
+    synced_registry_path(&get_db_root()?, handle)
+}
+
 /// Whether resolution may fall back to the invoking user's synced registry
 /// (`get_host_db_root`) when the default one has none.
 ///
@@ -683,6 +693,80 @@ fn find_package_in_db(
                         size: pkg.installed_size
                     });
                 }
+            }
+        }
+    }
+
+    // A package that was moved, renamed or retired: its old ID resolves to
+    // the package that replaces it, or fails with the reason it was retired.
+    if found_packages.is_empty() {
+        let handle = registry_handle.as_deref().unwrap_or_default();
+        let repo = request.repo.as_deref();
+        let sub = request.sub_package.as_deref();
+        if let Some(obsolete) = crate::moved::find_obsolete(
+            &registry_db_path,
+            handle,
+            repo,
+            &request.name,
+            sub
+        )?
+        .into_iter()
+        .next()
+        {
+            return Err(anyhow!(
+                "Package '{}' is obsolete{}: {}",
+                obsolete.matcher.id(),
+                obsolete
+                    .date
+                    .as_deref()
+                    .map(|d| format!(" since {d}"))
+                    .unwrap_or_default(),
+                obsolete.reason
+            ));
+        }
+        let replacements = crate::moved::find_replacements(
+            &registry_db_path,
+            handle,
+            repo,
+            &request.name,
+            sub
+        );
+        match replacements.as_slice() {
+            [] => {}
+            [replacement] => {
+                if !quiet {
+                    println!(
+                        "{} {} was moved to {}.",
+                        "::".bold().yellow(),
+                        replacement.matcher.id(),
+                        crate::moved::package_id(
+                            &replacement.pkg.repo,
+                            &replacement.pkg.name,
+                            sub
+                        )
+                    );
+                }
+                found_packages.push(process_found_package(
+                    replacement.recipe.clone(),
+                    &replacement.pkg.repo,
+                    is_default_registry,
+                    &registry_db_path,
+                    quiet
+                )?);
+            }
+            several => {
+                return Err(anyhow!(
+                    "Package '{}' was replaced by several packages: {}. \
+                     Install the one you need.",
+                    request.name,
+                    several
+                        .iter()
+                        .map(|r| {
+                            crate::moved::package_id(&r.pkg.repo, &r.pkg.name, sub)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
         }
     }

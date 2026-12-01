@@ -696,13 +696,34 @@ pub fn check_file_conflicts(
         // real filesystem paths. Comparing the two directly never matches, so
         // a reinstall looked like a conflict against its own files. The
         // recorded paths are expanded here so the comparison is like for like.
+        // The package's own earlier install, and the packages it replaces
+        // (`replaces`), whose files it takes over.
+        let replaces: Vec<zoi_resolver::moved::PackageMatcher> = node
+            .pkg
+            .replaces
+            .iter()
+            .flatten()
+            .filter_map(|e| zoi_resolver::moved::PackageMatcher::parse(e).ok())
+            .collect();
         let owned_files: HashSet<String> = installed_packages
             .iter()
-            .find(|p| {
-                p.name == node.pkg.name
-                    && p.sub_package.as_deref() == sub_package_to_check
+            .filter(|p| {
+                (p.name == node.pkg.name
+                    && p.repo == node.pkg.repo
+                    && p.sub_package.as_deref() == sub_package_to_check)
+                    || replaces.iter().any(|m| {
+                        m.names(
+                            &p.registry_handle,
+                            Some(&p.repo),
+                            &p.name,
+                            p.sub_package.as_deref()
+                        ) && crate::pubgrub::version_in_range(
+                            &p.version,
+                            m.version_req.as_deref()
+                        )
+                    })
             })
-            .map(|p| {
+            .flat_map(|p| {
                 p.installed_files
                     .iter()
                     .filter_map(|f| {
@@ -720,9 +741,9 @@ pub fn check_file_conflicts(
                         )
                         .ok()
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
-            .unwrap_or_default();
+            .collect();
 
         let mut conflicts_for_this_pkg = Vec::new();
 

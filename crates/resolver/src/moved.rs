@@ -1,0 +1,334 @@
+//! Packages that were moved, renamed, merged or retired.
+//!
+//! - A recipe that supersedes another package declares it in `replaces`,
+//!   optionally limited to the old package's versions:
+//!   `replaces = { "@core/perl-error<=0.17031" }`. Versions in that range,
+//!   under the old ID, are moved to the replacing package; the old ID can be
+//!   reused for later versions.
+//! - A package retired without a successor is listed in `obsolete.yaml` at
+//!   the root of its registry:
+//!
+//! ```yaml
+//! obsolete:
+//!   - package: "@core/foo<=1.2"
+//!     reason: "Unmaintained upstream"
+//!     date: "2026-12-01"
+//! ```
+//!
+//! Version ranges use the dependency syntax (`<=1.2`, `@1.2`, `>=1, <2`);
+//! comparing them with installed versions is left to the caller, which has
+//! the version ordering Zoi resolves with.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow};
+use serde::Deserialize;
+use walkdir::WalkDir;
+use zoi_core::types;
+
+use crate::resolve::parse_source_string;
+
+/// A package (and optionally its versions) named by a `replaces` entry or an
+/// `obsolete.yaml` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageMatcher {
+    /// Registry handle, when the entry names one (`#zoidberg@core/foo`).
+    pub handle: Option<String>,
+    /// Repository, such as `core` or the nested `core/perl`; `None` (a bare
+    /// name) is any repository.
+    pub repo: Option<String>,
+    /// Package name.
+    pub name: String,
+    /// Sub-package; `None` covers the whole package.
+    pub sub_package: Option<String>,
+    /// Version requirement (`<=0.17031`); `None` covers every version.
+    pub version_req: Option<String>
+}
+
+impl PackageMatcher {
+    /// Parses `[#handle][@repo/]name[:sub][<op>version|@version]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry is not a package name.
+    pub fn parse(entry: &str) -> Result<Self> {
+        let dep = zoi_core::dependency::parse_dependency_string(
+            entry.trim(),
+            |manager| manager == "zoi"
+        )?;
+        let request = parse_source_string(dep.package)?;
+        Ok(Self {
+            handle: request.handle,
+            repo: request.repo,
+            name: request.name,
+            sub_package: request.sub_package,
+            version_req: dep.version_str
+        })
+    }
+
+    /// Whether this names the package `repo`/`name` (and sub-package `sub`)
+    /// from registry `handle`, whatever its version. A bare name matches
+    /// any repository, and so does a request without one (`repo` `None`).
+    #[must_use]
+    pub fn names(
+        &self,
+        handle: &str,
+        repo: Option<&str>,
+        name: &str,
+        sub: Option<&str>
+    ) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+            && self.repo.as_deref().is_none_or(|own| {
+                repo.is_none_or(|r| own.eq_ignore_ascii_case(r))
+            })
+            && self
+                .handle
+                .as_deref()
+                .is_none_or(|h| h.eq_ignore_ascii_case(handle))
+            && self
+                .sub_package
+                .as_deref()
+                .is_none_or(|s| sub == Some(s))
+    }
+
+    /// The ID it names, as `@repo/name[:sub]` (or `name[:sub]`).
+    #[must_use]
+    pub fn id(&self) -> String {
+        match &self.repo {
+            Some(repo) => package_id(repo, &self.name, self.sub_package.as_deref()),
+            None => match &self.sub_package {
+                Some(sub) => format!("{}:{sub}", self.name),
+                None => self.name.clone()
+            }
+        }
+    }
+}
+
+/// `@repo/name[:sub]`.
+#[must_use]
+pub fn package_id(repo: &str, name: &str, sub: Option<&str>) -> String {
+    match sub {
+        Some(sub) => format!("@{repo}/{name}:{sub}"),
+        None => format!("@{repo}/{name}")
+    }
+}
+
+/// A package that replaces another, found in a synced registry.
+#[derive(Debug, Clone)]
+pub struct Replacement {
+    /// The replacing package.
+    pub pkg: types::Package,
+    /// Its recipe in the synced registry.
+    pub recipe: PathBuf,
+    /// The `replaces` entry that names the old package.
+    pub matcher: PackageMatcher
+}
+
+/// Every recipe in the synced registry at `registry_dir` that declares
+/// `replaces`, with its parsed entries. Entries that cannot be parsed are
+/// skipped.
+#[must_use]
+pub fn replacing_packages(
+    registry_dir: &Path
+) -> Vec<(types::Package, PathBuf, Vec<PackageMatcher>)> {
+    let mut found = Vec::new();
+    for entry in WalkDir::new(registry_dir)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != ".git")
+        .filter_map(std::result::Result::ok)
+        .filter(|e| {
+            e.file_type().is_file()
+                && e.file_name().to_string_lossy().ends_with(".pkg.lua")
+        })
+    {
+        let Some(path) = entry.path().to_str() else {
+            continue;
+        };
+        // Recipes without `replaces` are the common case; skip parsing them.
+        if !std::fs::read_to_string(path)
+            .is_ok_and(|text| text.contains("replaces"))
+        {
+            continue;
+        }
+        let Ok(pkg) = zoi_lua::parser::parse_lua_package(path, None, None, true)
+        else {
+            continue;
+        };
+        let matchers: Vec<PackageMatcher> = pkg
+            .replaces
+            .iter()
+            .flatten()
+            .filter_map(|e| PackageMatcher::parse(e).ok())
+            .collect();
+        if !matchers.is_empty() {
+            found.push((pkg, entry.path().to_path_buf(), matchers));
+        }
+    }
+    found
+}
+
+/// The packages in the synced registry at `registry_dir` (handle `handle`)
+/// that replace `repo`/`name` (sub-package `sub`), at any version.
+#[must_use]
+pub fn find_replacements(
+    registry_dir: &Path,
+    handle: &str,
+    repo: Option<&str>,
+    name: &str,
+    sub: Option<&str>
+) -> Vec<Replacement> {
+    let mut out = Vec::new();
+    for (pkg, recipe, matchers) in replacing_packages(registry_dir) {
+        // A package does not replace itself (a recipe may keep its old
+        // name's versions in `replaces` while reusing the name).
+        if pkg.name.eq_ignore_ascii_case(name)
+            && repo.is_none_or(|r| pkg.repo.eq_ignore_ascii_case(r))
+        {
+            continue;
+        }
+        if let Some(matcher) =
+            matchers.into_iter().find(|m| m.names(handle, repo, name, sub))
+        {
+            out.push(Replacement {
+                pkg: pkg.clone(),
+                recipe: recipe.clone(),
+                matcher
+            });
+        }
+    }
+    out
+}
+
+/// A package retired without a successor, from `obsolete.yaml`.
+#[derive(Debug, Clone)]
+pub struct Obsolete {
+    /// The retired package (and versions).
+    pub matcher: PackageMatcher,
+    /// Why it was retired, shown to users.
+    pub reason: String,
+    /// When it was retired, if recorded.
+    pub date: Option<String>
+}
+
+#[derive(Debug, Deserialize)]
+struct ObsoleteFile {
+    #[serde(default)]
+    obsolete: Vec<ObsoleteEntry>
+}
+
+#[derive(Debug, Deserialize)]
+struct ObsoleteEntry {
+    package: String,
+    reason: String,
+    #[serde(default)]
+    date: Option<String>
+}
+
+/// Parses an `obsolete.yaml` document.
+///
+/// # Errors
+///
+/// Returns an error if the YAML is invalid or an entry does not name a
+/// package with its repository.
+pub fn parse_obsolete(text: &str) -> Result<Vec<Obsolete>> {
+    let file: ObsoleteFile = serde_yaml::from_str(text)?;
+    file.obsolete
+        .into_iter()
+        .map(|e| {
+            Ok(Obsolete {
+                matcher: PackageMatcher::parse(&e.package)?,
+                reason: e.reason,
+                date: e.date
+            })
+        })
+        .collect()
+}
+
+/// The entries of `obsolete.yaml` in the synced registry at `registry_dir`;
+/// none when the registry has no such file.
+///
+/// # Errors
+///
+/// Returns an error if the file exists but cannot be read or parsed.
+pub fn load_obsolete(registry_dir: &Path) -> Result<Vec<Obsolete>> {
+    let path = registry_dir.join("obsolete.yaml");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    parse_obsolete(&std::fs::read_to_string(&path)?)
+        .map_err(|e| anyhow!("Invalid {}: {e}", path.display()))
+}
+
+/// The `obsolete.yaml` entries in the synced registry at `registry_dir`
+/// (handle `handle`) that name `repo`/`name` (sub-package `sub`), at any
+/// version.
+///
+/// # Errors
+///
+/// Returns an error if `obsolete.yaml` cannot be read or parsed.
+pub fn find_obsolete(
+    registry_dir: &Path,
+    handle: &str,
+    repo: Option<&str>,
+    name: &str,
+    sub: Option<&str>
+) -> Result<Vec<Obsolete>> {
+    Ok(load_obsolete(registry_dir)?
+        .into_iter()
+        .filter(|o| o.matcher.names(handle, repo, name, sub))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entries_name_a_package_and_an_optional_version_range() {
+        let m = PackageMatcher::parse("@core/perl-error<=0.17031")
+            .expect("parses");
+        assert_eq!(m.repo.as_deref(), Some("core"));
+        assert_eq!(m.name, "perl-error");
+        assert_eq!(m.sub_package, None);
+        assert_eq!(m.version_req.as_deref(), Some("<=0.17031"));
+        assert!(m.names("zoidberg", Some("core"), "perl-error", None));
+        assert!(m.names("zoidberg", None, "perl-error", Some("docs")));
+        assert!(!m.names("zoidberg", Some("main"), "perl-error", None));
+
+        let m = PackageMatcher::parse("#zoidberg@core/perl/error:docs")
+            .expect("parses");
+        assert_eq!(m.repo.as_deref(), Some("core/perl"));
+        assert_eq!(m.name, "error");
+        assert_eq!(m.handle.as_deref(), Some("zoidberg"));
+        assert_eq!(m.version_req, None);
+        assert!(m.names("zoidberg", Some("core/perl"), "error", Some("docs")));
+        assert!(!m.names("zoidberg", Some("core/perl"), "error", None));
+        assert!(!m.names("other", Some("core/perl"), "error", Some("docs")));
+    }
+
+    #[test]
+    fn bare_names_match_any_repository() {
+        let m = PackageMatcher::parse("legacy-tool").expect("parses");
+        assert_eq!(m.repo, None);
+        assert_eq!(m.id(), "legacy-tool");
+        assert!(m.names("zoidberg", Some("main"), "legacy-tool", None));
+        assert!(m.names("zoidberg", Some("core/x"), "legacy-tool", None));
+        assert!(!m.names("zoidberg", Some("main"), "modern-tool", None));
+    }
+
+    #[test]
+    fn obsolete_yaml_is_parsed() {
+        let entries = parse_obsolete(
+            "obsolete:\n  - package: \"@core/foo<=1.2\"\n    reason: \
+             Unmaintained upstream\n    date: \"2026-12-01\"\n"
+        )
+        .expect("parses");
+        assert_eq!(entries.len(), 1);
+        let e = entries.first().expect("one entry");
+        assert_eq!(e.matcher.id(), "@core/foo");
+        assert_eq!(e.matcher.version_req.as_deref(), Some("<=1.2"));
+        assert_eq!(e.reason, "Unmaintained upstream");
+        assert_eq!(e.date.as_deref(), Some("2026-12-01"));
+        assert!(parse_obsolete("obsolete: []\n").expect("parses").is_empty());
+    }
+}

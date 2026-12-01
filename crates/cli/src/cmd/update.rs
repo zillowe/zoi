@@ -29,6 +29,250 @@ enum UpdateOutcome {
     Skipped
 }
 
+/// The packages a registry replaces and retires, read once per update.
+struct RegistryMoves {
+    replacing: Vec<(
+        types::Package,
+        std::path::PathBuf,
+        Vec<zoi_resolver::moved::PackageMatcher>
+    )>,
+    obsolete: Vec<zoi_resolver::moved::Obsolete>
+}
+
+/// Moves installed packages that another package now replaces, and offers
+/// to remove obsolete ones, before updating (see `zoi_resolver::moved`).
+///
+/// A replaced package (named by another recipe's `replaces`, within its
+/// version range) is replaced by installing the new package, handing over
+/// its dependents and install reason, and removing it; files the new package
+/// installed over it are kept. An obsolete package (listed in its registry's
+/// `obsolete.yaml`) is removed if nothing depends on it and the user agrees.
+///
+/// `only` restricts this to the named packages (a targeted update).
+fn apply_moves_and_obsoletes(
+    scope: Option<types::Scope>,
+    only: Option<&[String]>,
+    yes: bool,
+    dry_run: bool
+) -> Result<()> {
+    use zoi_install::pubgrub::version_in_range;
+    use zoi_resolver::moved::package_id;
+
+    let installed = match scope {
+        Some(s) => local::get_installed_manifests_in_scope(s)?,
+        None => local::get_installed_packages()?
+    };
+    let requests: Option<Vec<resolve::PackageRequest>> = only.map(|names| {
+        names
+            .iter()
+            .filter_map(|n| resolve::parse_source_string(n).ok())
+            .collect()
+    });
+    let mut registries: HashMap<String, Option<RegistryMoves>> = HashMap::new();
+
+    for m in installed {
+        if let Some(requests) = &requests
+            && !requests.iter().any(|r| {
+                r.name.eq_ignore_ascii_case(&m.name)
+                    && r.repo
+                        .as_deref()
+                        .is_none_or(|repo| repo.eq_ignore_ascii_case(&m.repo))
+            })
+        {
+            continue;
+        }
+        let moves = registries
+            .entry(m.registry_handle.clone())
+            .or_insert_with(|| {
+                let dir = resolve::registry_dir(&m.registry_handle).ok()?;
+                if !dir.is_dir() {
+                    return None;
+                }
+                Some(RegistryMoves {
+                    replacing: zoi_resolver::moved::replacing_packages(&dir),
+                    obsolete: zoi_resolver::moved::load_obsolete(&dir)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}: {e}", "Warning".yellow());
+                            Vec::new()
+                        })
+                })
+            });
+        let Some(moves) = moves else {
+            continue;
+        };
+        let sub = m.sub_package.as_deref();
+        let old_id = package_id(&m.repo, &m.name, sub);
+        let in_range = |matcher: &zoi_resolver::moved::PackageMatcher| {
+            matcher.names(&m.registry_handle, Some(&m.repo), &m.name, sub)
+                && version_in_range(&m.version, matcher.version_req.as_deref())
+        };
+        let package_dir = local::get_package_dir(
+            m.scope,
+            &m.registry_handle,
+            &m.repo,
+            &m.name
+        )?;
+
+        if let Some(obsolete) = moves.obsolete.iter().find(|o| in_range(&o.matcher))
+        {
+            println!(
+                "{} {} {} is obsolete{}: {}",
+                "::".bold().yellow(),
+                old_id.cyan(),
+                m.version,
+                obsolete
+                    .date
+                    .as_deref()
+                    .map(|d| format!(" since {d}"))
+                    .unwrap_or_default(),
+                obsolete.reason
+            );
+            let dependents = local::get_dependents(&package_dir)?;
+            if !dependents.is_empty() {
+                println!(
+                    "   Kept, as other packages depend on it: {}",
+                    dependents.join(", ")
+                );
+            } else if dry_run {
+                println!("   Would remove it.");
+            } else if crate::pkg::utils::ask_for_confirmation(
+                &format!("Remove {old_id}?"),
+                yes
+            ) {
+                crate::pkg::uninstall::run(
+                    &local::installed_manifest_source(&m),
+                    Some(m.scope),
+                    yes,
+                    false,
+                    false
+                )?;
+            }
+            continue;
+        }
+
+        let replacements: Vec<&types::Package> = moves
+            .replacing
+            .iter()
+            .filter(|(pkg, _, matchers)| {
+                !(pkg.name.eq_ignore_ascii_case(&m.name)
+                    && pkg.repo.eq_ignore_ascii_case(&m.repo))
+                    && matchers.iter().any(&in_range)
+            })
+            .map(|(pkg, _, _)| pkg)
+            .collect();
+        let new_pkg = match replacements.as_slice() {
+            [] => continue,
+            [pkg] => *pkg,
+            several => {
+                println!(
+                    "{} {} {} was replaced by several packages: {}. Install \
+                     the one you need, then remove it.",
+                    "::".bold().yellow(),
+                    old_id.cyan(),
+                    m.version,
+                    several
+                        .iter()
+                        .map(|p| package_id(&p.repo, &p.name, sub))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                continue;
+            }
+        };
+        let new_id = package_id(&new_pkg.repo, &new_pkg.name, sub);
+        println!(
+            "{} {} {} was moved to {}.",
+            "::".bold().yellow(),
+            old_id.cyan(),
+            m.version,
+            new_id.green()
+        );
+        if dry_run {
+            println!("   Would install {new_id} and remove {old_id}.");
+            continue;
+        }
+        if !crate::pkg::utils::ask_for_confirmation(
+            &format!("Replace {old_id} with {new_id}?"),
+            yes
+        ) {
+            continue;
+        }
+
+        // 1. Install the replacement into the same scope. Its `replaces`
+        //    lets it take over the old package's files.
+        let source = format!("#{}{}", m.registry_handle, new_id);
+        let install_scope = match m.scope {
+            types::Scope::User => crate::cli::InstallScope::User,
+            types::Scope::System => crate::cli::InstallScope::System,
+            types::Scope::Project => crate::cli::InstallScope::Project
+        };
+        crate::cmd::install::run(
+            std::slice::from_ref(&source),
+            None,
+            false,
+            false,
+            yes,
+            Some(install_scope),
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            3,
+            false,
+            false,
+            None
+        )?;
+
+        // 2. Hand over its dependents and install reason.
+        let new_dir = local::get_package_dir(
+            m.scope,
+            &m.registry_handle,
+            &new_pkg.repo,
+            &new_pkg.name
+        )?;
+        for dependent in local::get_dependents(&package_dir)? {
+            local::add_dependent(&new_dir, &dependent)?;
+        }
+        if !matches!(m.reason, types::InstallReason::Direct)
+            && let Some(new_manifest) = local::find_installed_manifests_matching(
+                &resolve::parse_source_string(&source)?,
+                m.scope
+            )?
+            .into_iter()
+            .next()
+        {
+            local::update_manifest_reason(&new_manifest, m.reason.clone())?;
+            if let Ok(conn) = db::open_connection("local") {
+                let mut db_pkg = new_pkg.clone();
+                db_pkg.scope = m.scope;
+                db_pkg.sub_package.clone_from(&new_manifest.sub_package);
+                let _ = db::update_package(
+                    &conn,
+                    &db_pkg,
+                    &m.registry_handle,
+                    Some(m.scope),
+                    new_manifest.sub_package.as_deref(),
+                    Some(&m.reason)
+                );
+            }
+            let _ =
+                crate::pkg::recorder::update_package_reason(&new_manifest, &m.reason);
+        }
+
+        // 3. Remove the old package; files the replacement owns are kept.
+        crate::pkg::uninstall::remove_replaced(&m, yes, false)?;
+    }
+    Ok(())
+}
+
 /// Drops every package that is already installed from an upgrade's
 /// dependency graph, except the one being upgraded.
 ///
@@ -140,6 +384,17 @@ pub fn run_scoped(
     verbose: bool,
     interactive: bool
 ) -> Result<()> {
+    // Packages that were moved, renamed or retired are dealt with first, so
+    // the update below sees their replacements.
+    if !plan_json {
+        apply_moves_and_obsoletes(
+            scope,
+            (!all).then_some(package_names),
+            yes,
+            dry_run
+        )?;
+    }
+
     if all {
         return run_update_all_logic(
             scope,

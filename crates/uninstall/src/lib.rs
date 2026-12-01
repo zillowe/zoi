@@ -1061,6 +1061,35 @@ pub fn rollback_to_stored_version(
     Ok(())
 }
 
+/// Removes a package that another package now replaces (it was moved,
+/// renamed or merged; see `zoi_resolver::moved`).
+///
+/// Its dependents do not block it: the caller has handed them to the
+/// replacing package. Files the replacing package installed over it are
+/// kept, as files another package owns always are.
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be removed.
+pub fn remove_replaced(
+    manifest: &types::InstallManifest,
+    yes: bool,
+    quiet: bool
+) -> anyhow::Result<()> {
+    run_with_options(
+        &local::installed_manifest_source(manifest),
+        Some(manifest.scope),
+        yes,
+        quiet,
+        false,
+        &RunOptions {
+            keep_dependents: true,
+            activate_version: None
+        }
+    )
+    .map(|_| ())
+}
+
 /// Internal knobs for [`run_with_options`].
 #[derive(Debug, Default)]
 struct RunOptions<'a> {

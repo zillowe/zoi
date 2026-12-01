@@ -108,7 +108,7 @@ LOCATION = {}
 ---@field alternatives AlternativeEntry[]? Alternative implementations this package registers (e.g. awk, vi).
 ---@field conflicts string[]? Conflicting packages: `name` (every sub-package) or `name:sub` (one sub-package). Checked both ways.
 ---@field provides string[]? List of virtual packages provided.
----@field replaces string[]? List of packages this one replaces.
+---@field replaces string[]? Packages this one replaces (moved, renamed or merged): IDs with an optional version range, such as `"@core/perl-error<=0.17031"`. `zoi update` moves installed ones to this package, and their old IDs resolve to it.
 ---@field backup string[]? List of config files to preserve during upgrades.
 ---@field zoios boolean? Whether the package is ZoiOS-only (true), non-ZoiOS-only (false), or universal (nil).
 ---@field zsa boolean? Whether source archive bundling (.zsa) is enabled (defaults to true). Set to false to disable.

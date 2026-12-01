@@ -211,6 +211,18 @@ impl Display for SemVersion {
     }
 }
 
+/// Whether `version` is in the range `req` (dependency syntax, such as
+/// `<=0.17031` or `>=1, <2`); `None` is every version. A version Zoi cannot
+/// order is in no range.
+#[must_use]
+pub fn version_in_range(version: &str, req: Option<&str>) -> bool {
+    let Some(req) = req else {
+        return true;
+    };
+    SemVersion::parse(version)
+        .is_ok_and(|v| semver_to_range(req.trim()).contains(&v))
+}
+
 /// Sanitizes non-standard version strings into valid `SemVer` format.
 ///
 /// Logic:

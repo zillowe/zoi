@@ -755,6 +755,9 @@ pub fn run(
             {
                 owned_files.extend(manifest.installed_files);
             }
+            for replaced in replaced_manifests(metadata, scope) {
+                owned_files.extend(replaced.installed_files);
+            }
 
             let pkgstore_src = sub_data_dir.join("pkgstore");
             if pkgstore_src.exists() {
@@ -1227,6 +1230,12 @@ fn extract_pooled_zpa(
                 previous_digests.extend(digests);
             }
         }
+        for replaced in replaced_manifests(metadata, scope) {
+            owned_files.extend(replaced.installed_files);
+            if let Some(digests) = replaced.file_digests {
+                previous_digests.extend(digests);
+            }
+        }
 
         if let Some(sub_mapping) = pooled_manifest.mappings.get(sub)
             && let Some(scope_mapping) = sub_mapping.scopes.get(&scope)
@@ -1679,6 +1688,42 @@ fn place_version_dir(
         ));
     }
     Ok(Some(ReplacedVersionDir { holder }))
+}
+
+/// The installed packages `metadata` replaces (its `replaces` entries, within
+/// their version ranges). Their files become this package's own: installing
+/// over them is not a conflict, and their recorded digests tell changed
+/// configuration files from untouched ones.
+fn replaced_manifests(
+    metadata: &types::Package,
+    scope: types::Scope
+) -> Vec<types::InstallManifest> {
+    let Some(entries) = &metadata.replaces else {
+        return Vec::new();
+    };
+    let installed =
+        local::get_installed_manifests_in_scope(scope).unwrap_or_default();
+    entries
+        .iter()
+        .filter_map(|e| zoi_resolver::moved::PackageMatcher::parse(e).ok())
+        .flat_map(|matcher| {
+            installed
+                .iter()
+                .filter(move |m| {
+                    matcher.names(
+                        &m.registry_handle,
+                        Some(&m.repo),
+                        &m.name,
+                        m.sub_package.as_deref()
+                    ) && crate::pubgrub::version_in_range(
+                        &m.version,
+                        matcher.version_req.as_deref()
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Whether a configuration (`backup`) file at `dest` must be kept instead of

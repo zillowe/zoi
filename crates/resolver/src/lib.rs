@@ -6,4 +6,5 @@
 
 pub mod local;
 pub mod mini_resolve;
+pub mod moved;
 pub mod resolve;
