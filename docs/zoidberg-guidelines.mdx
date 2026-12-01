@@ -244,3 +244,20 @@ core/<name>/
 - **`hooks/`:** Hook definitions, staged with `zcp("${pkgluadir}/hooks/<file>", "${pkgstore}/hooks/<file>")`.
 - **`files/`:** Everything else: systemd units, PAM files, `tmpfiles`/`sysusers` files (named `<name>.tmpfiles`, `<name>.sysusers`), configuration files, scripts, kernel configs, READMEs, and license texts committed because upstream ships none (`LICENSE.<SPDX-id>`).
 - Recipes refer to these paths explicitly (`"$PKGLUADIR/patches/0001-fix.patch"`, `"${pkgluadir}/files/sshd.pam"`). Files that no recipe uses **MUST NOT** be committed.
+
+---
+
+## 7. Moving, Renaming and Retiring Packages
+
+See [Moving, Renaming and Retiring Packages](/docs/zds/zoi/guides/moving-packages) for how Zoi applies these.
+
+### 7.1. Moves, Renames and Merges
+
+- **Declared by the New Recipe:** A package that takes over another package's ID (moved to another repository, renamed, or merged into it) **MUST** list the old ID in `replaces`.
+- **Version Range:** The entry **SHOULD** give the range of versions published under the old ID (`"@core/perl-error<=0.17031"`), so the old ID can be reused later.
+- **One Change:** The old recipe **MUST** be deleted in the same change that adds the replacing recipe, and recipes that depend on the old ID **SHOULD** be updated to the new one.
+
+### 7.2. Retirement
+
+- **Listed in `obsolete.yaml`:** A package removed without a successor **MUST** be listed in `obsolete.yaml` at the root of the registry, with the version range that was published, a `reason` users will understand, and the `date` it was retired, and its recipe **MUST** be deleted in the same change.
+- **No Silent Removal:** A recipe **MUST NOT** be deleted from the registry without either a `replaces` entry in another recipe or an `obsolete.yaml` entry, so installed copies are not left without updates.

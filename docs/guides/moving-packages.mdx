@@ -1,0 +1,87 @@
+---
+title: Moving, Renaming and Retiring Packages
+description: How a registry moves a package to a new ID, merges it into another, or retires it, and what Zoi does for the systems that have it installed.
+---
+
+Packages change IDs: they are renamed, moved to another repository (`@core/perl-error` to `@core/perl/error`), or merged into another package. Others are retired with no successor. Zoi handles both for the systems that already have them installed, the way pacman's `replaces` and RPM's `Obsoletes` do.
+
+## Moving or Renaming a Package
+
+The **new** recipe declares the package it replaces in `replaces`, and the old recipe is deleted from the registry:
+
+```lua
+-- core/perl/error/error.pkg.lua
+metadata({
+  name = "error",
+  repo = "core/perl",
+  version = "0.17031",
+  -- Versions up to 0.17031 of @core/perl-error are this package now.
+  replaces = { "@core/perl-error<=0.17031" },
+  -- ...
+})
+```
+
+An entry is a package ID with an optional version range, in the [dependency syntax](/docs/zds/zoi/dependencies):
+
+| Entry                         | Replaces                                              |
+| :---------------------------- | :---------------------------------------------------- |
+| `"@core/perl-error<=0.17031"` | `@core/perl-error`, versions up to 0.17031            |
+| `"@core/perl-error"`          | `@core/perl-error`, every version                     |
+| `"@core/foo:docs"`            | Only the `docs` sub-package of `@core/foo`            |
+| `"#zoidberg@core/foo"`        | `@core/foo` from the `zoidberg` registry only         |
+| `"legacy-tool"`               | A package named `legacy-tool`, in any repository      |
+
+Give the range when you can: it covers the versions published under the old ID, and leaves the old ID free to be used again later without the new package claiming it.
+
+Several packages can be merged into one by listing all of them; a package split into several is not a move (list the old ID in only one of them, the one that takes its place).
+
+### What Zoi Does
+
+- **`zoi update`** finds installed packages that another package replaces (within the version range) before it updates anything:
+
+  ```text
+  :: @core/perl-error 0.17031 was moved to @core/perl/error.
+  Replace @core/perl-error with @core/perl/error? [y/N]:
+  ```
+
+  It installs the new package into the same scope, hands over the old one's dependents and install reason (a dependency stays a dependency), then removes the old package. Files the new package installs over the old one's are not conflicts; they are kept when the old package is removed, and an untouched configuration file is updated instead of being saved as `.zoinew` (see [Configuration Merging](/docs/zds/zoi/guides/config-merging)). `--dry-run` shows what would be moved, and `-y` agrees to every move.
+
+- **Resolution:** an old ID that is no longer in the registry resolves to its replacement, so `zoi install @core/perl-error`, and recipes that still depend on `zoi:@core/perl-error`, get `@core/perl/error`:
+
+  ```text
+  :: @core/perl-error was moved to @core/perl/error.
+  ```
+
+If more than one package replaces the same installed package, Zoi does not guess: it names them, and leaves the choice to you.
+
+## Retiring a Package
+
+A package retired with no successor is listed in `obsolete.yaml` at the root of the registry, next to `repo.yaml`, and its recipe is deleted:
+
+```yaml
+obsolete:
+  - package: "@core/foo<=1.2"
+    reason: "Unmaintained upstream; use @core/bar instead"
+    date: "2026-12-01"
+```
+
+- **`package`** (required): the package ID, with an optional version range as in `replaces`.
+- **`reason`** (required): shown to users.
+- **`date`** (optional): when it was retired.
+
+### What Zoi Does
+
+- **`zoi update`** warns about installed obsolete packages and offers to remove them:
+
+  ```text
+  :: @core/foo 1.2 is obsolete since 2026-12-01: Unmaintained upstream; use @core/bar instead
+  Remove @core/foo? [y/N]:
+  ```
+
+  A package that other installed packages still depend on is kept, and Zoi lists what depends on it.
+
+- **`zoi install @core/foo`** fails with the reason.
+
+## Requirements
+
+Both need the synced registry (`zoi sync`). Updates read the replacing recipes and `obsolete.yaml` from it, so a registry announces a move by publishing the new recipe and deleting the old one in the same change.

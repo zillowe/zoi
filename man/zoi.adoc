@@ -138,6 +138,13 @@ impact and safety blocks. *--plan-json*:: Machine-readable plan (requires
   help and exits. The command exits with a non-zero status if any package
   fails to update.
 +
+Before updating, installed packages that another package now replaces
+(its *replaces*, within the version range) are moved to it: the new package
+is installed, takes over the old one's dependents and install reason, and
+the old package is removed. Installed packages listed in the registry's
+`obsolete.yaml` are reported with their reason and, if nothing depends on
+them, offered for removal. Each asks for confirmation unless *-y* is given.
++
 *--all*:: Update all installed packages (conflicts with package list).
 *--scope*=_SCOPE_:: Only update packages installed in _SCOPE_ (*user*,
 *system* or *project*).
@@ -498,6 +505,13 @@ instead of writing.
 
 *check*, *lint*, *audit*::
   Validate registry integrity and package definitions.
+
+A registry retires packages without a successor by listing them in
+`obsolete.yaml` at its root, each with a *package* ID (optionally with a
+version range, such as `@core/foo<=1.2`), a *reason* and an optional
+*date*. Installing such a package fails with the reason, and *update*
+offers to remove installed copies. Moved or renamed packages are declared
+in the new recipe's *replaces* instead.
 
 *add-package*, *add-pkg* [_NAME_] [*-r*, *--repo*=_TIER_]::
   Add a package to the registry.

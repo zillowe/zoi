@@ -113,7 +113,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Virtual Packages (`provides`):** Declare that a package provides a certain feature or virtual package, allowing other packages to depend on it.
 
-- **Package Replacement (`replaces`):** Explicitly declare that a package replaces another, prompting for the removal of the old package upon installation.
+- **Package Replacement (`replaces`) and Obsolete Packages:** A package can declare that it replaces another (moved, renamed or merged, optionally for a version range); `zoi update` moves installed copies to it and the old ID resolves to it. Packages retired without a successor are listed in the registry's `obsolete.yaml`, and `zoi update` offers to remove them. See [Moving, Renaming and Retiring Packages](/docs/zds/zoi/guides/moving-packages).
 
 - **Smart Provider Selection:** When multiple packages provide the same virtual dependency (e.g. `mariadb` and `mysql` both providing `sql-server`), Zoi presents an interactive comparison table showing licenses, sizes, and descriptions, allowing you to choose the best provider for your needs.
 

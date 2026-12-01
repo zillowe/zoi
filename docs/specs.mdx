@@ -390,3 +390,21 @@ The `zoi.lock` file records enough information to reproduce a project environmen
 - Reproduction: declared `dependencies`, exact `resolved_dependencies`, `chosen_options`, `chosen_optionals`, `git_sha`, and `required_by`.
 
 `--frozen` validates the lock format and platform, reconstructs pinned registry and import revisions, and uses the recorded source and package state instead of re-resolving the mutable `zoi.lua` graph.
+
+## 6. obsolete.yaml
+
+An optional file at the root of a registry, next to `repo.yaml`, listing packages retired without a successor. Packages that were moved, renamed or merged are declared in the new recipe's `replaces` instead. See [Moving, Renaming and Retiring Packages](/docs/zds/zoi/guides/moving-packages).
+
+```yaml
+obsolete:
+  - package: "@core/foo<=1.2"
+    reason: "Unmaintained upstream; use @core/bar instead"
+    date: "2026-12-01"
+```
+
+| Field     | Type     | Description                                                                                                  |
+| :-------- | :------- | :----------------------------------------------------------------------------------------------------------- |
+| `package` | `string` | **Required.** The package ID (`@repo/name[:sub]`, or a bare name for any repository), with an optional version range in the dependency syntax. |
+| `reason`  | `string` | **Required.** Why it was retired, shown to users.                                                            |
+| `date`    | `string` | When it was retired.                                                                                         |
+

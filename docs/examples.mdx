@@ -843,7 +843,7 @@ metadata({
 
 ## 28. Package Replacement (`replaces`)
 
-Smoothly transition users from an old package name to a new one.
+Smoothly transition users from an old package name to a new one. `zoi update` replaces installed `legacy-tool` with `modern-tool`, and `legacy-tool` resolves to `modern-tool`. See [Moving, Renaming and Retiring Packages](/docs/zds/zoi/guides/moving-packages).
 
 ```lua
 -- modern-tool.pkg.lua
@@ -852,8 +852,8 @@ metadata({
   repo = "main",
   version = "2.0",
   description = "The modern successor to 'legacy-tool'",
-  -- Automatically offer to uninstall the old package
-  replaces = { "legacy-tool" },
+  -- Versions up to 1.9 of @main/legacy-tool are this package now.
+  replaces = { "@main/legacy-tool<=1.9" },
   types = { "pre-compiled" }
 })
 ```
