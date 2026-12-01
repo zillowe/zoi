@@ -31,11 +31,13 @@ enum UpdateOutcome {
 
 /// The packages a registry replaces and retires, read once per update.
 struct RegistryMoves {
+    /// Recipes that declare `replaces`, with their parsed entries.
     replacing: Vec<(
         types::Package,
         std::path::PathBuf,
         Vec<zoi_resolver::moved::PackageMatcher>
     )>,
+    /// The entries of the registry's `obsolete.yaml`.
     obsolete: Vec<zoi_resolver::moved::Obsolete>
 }
 
