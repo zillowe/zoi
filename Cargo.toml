@@ -139,15 +139,15 @@ reqwest = { version = "0.13.5", default-features = false, features = [
 ] }
 self-replace = "1.5.1"
 semver = "1.0.28"
-sequoia-openpgp = { version = "2.5.0", default-features = false, features = [
+sequoia-openpgp = { version = "2.5.1", default-features = false, features = [
     "crypto-openssl",
 ] }
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 serde_json = "1.0.154"
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 zbsdiff = { version = "1.6.7", features = ["zdelta"] }
-zbus = { version = "6.5.0", default-features = false, features = [
+zbus = { version = "6.6.0", default-features = false, features = [
     "default-rt",
     "service",
 ] }
