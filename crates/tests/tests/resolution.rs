@@ -26,6 +26,23 @@ fn test_parse_source_string_repo() {
 }
 
 #[test]
+fn test_parse_source_string_nested_repo() {
+    // The name is the last component; the rest is the nested repository, as
+    // installed manifests and lockfiles record it.
+    let req = resolve::parse_source_string("#zoidberg@core/python/six:dev@1.17.0")
+        .expect("unwrap failed");
+    assert_eq!(req.name, "six");
+    assert_eq!(req.repo, Some("core/python".to_string()));
+    assert_eq!(req.sub_package, Some("dev".to_string()));
+    assert_eq!(req.version_spec, Some("1.17.0".to_string()));
+
+    // A package named like a nested repository stays a package.
+    let req = resolve::parse_source_string("@core/python").expect("unwrap failed");
+    assert_eq!(req.name, "python");
+    assert_eq!(req.repo, Some("core".to_string()));
+}
+
+#[test]
 fn test_parse_source_string_handle() {
     let req = resolve::parse_source_string("#zoidberg@core/hello")
         .expect("unwrap failed");

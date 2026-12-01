@@ -309,8 +309,11 @@ pub fn parse_source_string(source_str: &str) -> Result<PackageRequest> {
     let version_spec =
         caps_main.name("version").map(|m| m.as_str().to_string());
 
+    // The name is the last path component: `@core/python/six` is `six` in the
+    // nested repository `core/python`, as installed manifests and lockfiles
+    // record it.
     let (repo, name_and_sub) = if main_part.starts_with('@') {
-        if let Some(slash_pos) = repo_and_name.find('/') {
+        if let Some(slash_pos) = repo_and_name.rfind('/') {
             let (repo_str, name_str) = repo_and_name.split_at(slash_pos);
             (Some(repo_str.to_lowercase()), &name_str[1..])
         } else {

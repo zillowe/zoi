@@ -198,6 +198,8 @@ You can specify which repository or registry to install a package from using spe
   zoi install @core/linux/amd64/nvidia-driver
   ```
 
+  The last component is the package name and the rest is its repository: this is `nvidia-driver` from `core/linux/amd64` (its recipe is `core/linux/amd64/nvidia-driver/nvidia-driver.pkg.lua`, with `repo = "core/linux/amd64"`). Packages in different repositories may share a name, such as `@core/python/build` and another `build` elsewhere; Zoi tells them apart by repository.
+
 - **From a specific registry:**
 
   If you have multiple registries configured (see `zoi sync list`), you can target one using its handle. This installs `my-package` from the `my-repo` repository within the `my-registry` registry.
