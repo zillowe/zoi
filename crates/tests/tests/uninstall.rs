@@ -313,9 +313,14 @@ fn test_uninstall_versioned_last_version_removes_package_completely() {
     .expect("unwrap failed");
 
     assert!(
-        local::is_package_installed("lastver-pkg", None, None, types::Scope::User)
-            .expect("unwrap failed")
-            .is_none()
+        local::is_package_installed(
+            "lastver-pkg",
+            None,
+            None,
+            types::Scope::User
+        )
+        .expect("unwrap failed")
+        .is_none()
     );
 }
 

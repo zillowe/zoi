@@ -40,7 +40,7 @@ fn an_entry_names_one_package_in_one_repository() {
 #[test]
 fn obsolete_entries_carry_a_reason_and_a_range() {
     let entries = parse_obsolete(
-        "obsolete:\n  - package: \"@core/foo<=1.2\"\n    reason: gone\n",
+        "obsolete:\n  - package: \"@core/foo<=1.2\"\n    reason: gone\n"
     )
     .expect("parses");
     let e = entries.first().expect("one entry");

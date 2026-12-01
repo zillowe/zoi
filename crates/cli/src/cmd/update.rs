@@ -83,22 +83,25 @@ fn apply_moves_and_obsoletes(
         {
             continue;
         }
-        let moves = registries
-            .entry(m.registry_handle.clone())
-            .or_insert_with(|| {
-                let dir = resolve::registry_dir(&m.registry_handle).ok()?;
-                if !dir.is_dir() {
-                    return None;
-                }
-                Some(RegistryMoves {
-                    replacing: zoi_resolver::moved::replacing_packages(&dir),
-                    obsolete: zoi_resolver::moved::load_obsolete(&dir)
-                        .unwrap_or_else(|e| {
-                            eprintln!("{}: {e}", "Warning".yellow());
-                            Vec::new()
-                        })
-                })
-            });
+        let moves =
+            registries
+                .entry(m.registry_handle.clone())
+                .or_insert_with(|| {
+                    let dir = resolve::registry_dir(&m.registry_handle).ok()?;
+                    if !dir.is_dir() {
+                        return None;
+                    }
+                    Some(RegistryMoves {
+                        replacing: zoi_resolver::moved::replacing_packages(
+                            &dir
+                        ),
+                        obsolete: zoi_resolver::moved::load_obsolete(&dir)
+                            .unwrap_or_else(|e| {
+                                eprintln!("{}: {e}", "Warning".yellow());
+                                Vec::new()
+                            })
+                    })
+                });
         let Some(moves) = moves else {
             continue;
         };
@@ -115,7 +118,8 @@ fn apply_moves_and_obsoletes(
             &m.name
         )?;
 
-        if let Some(obsolete) = moves.obsolete.iter().find(|o| in_range(&o.matcher))
+        if let Some(obsolete) =
+            moves.obsolete.iter().find(|o| in_range(&o.matcher))
         {
             println!(
                 "{} {} {} is obsolete{}: {}",
@@ -200,8 +204,8 @@ fn apply_moves_and_obsoletes(
             continue;
         }
 
-        // 1. Install the replacement into the same scope. Its `replaces`
-        //    lets it take over the old package's files.
+        // 1. Install the replacement into the same scope. Its `replaces` lets
+        //    it take over the old package's files.
         let source = format!("#{}{}", m.registry_handle, new_id);
         let install_scope = match m.scope {
             types::Scope::User => crate::cli::InstallScope::User,
@@ -244,12 +248,13 @@ fn apply_moves_and_obsoletes(
             local::add_dependent(&new_dir, &dependent)?;
         }
         if !matches!(m.reason, types::InstallReason::Direct)
-            && let Some(new_manifest) = local::find_installed_manifests_matching(
-                &resolve::parse_source_string(&source)?,
-                m.scope
-            )?
-            .into_iter()
-            .next()
+            && let Some(new_manifest) =
+                local::find_installed_manifests_matching(
+                    &resolve::parse_source_string(&source)?,
+                    m.scope
+                )?
+                .into_iter()
+                .next()
         {
             local::update_manifest_reason(&new_manifest, m.reason.clone())?;
             if let Ok(conn) = db::open_connection("local") {
@@ -265,8 +270,10 @@ fn apply_moves_and_obsoletes(
                     Some(&m.reason)
                 );
             }
-            let _ =
-                crate::pkg::recorder::update_package_reason(&new_manifest, &m.reason);
+            let _ = crate::pkg::recorder::update_package_reason(
+                &new_manifest,
+                &m.reason
+            );
         }
 
         // 3. Remove the old package; files the replacement owns are kept.

@@ -745,14 +745,12 @@ pub fn run(
             } else {
                 Some(sub.as_str())
             };
-            if let Ok(Some(manifest)) =
-                local::is_package_installed(
+            if let Ok(Some(manifest)) = local::is_package_installed(
                 &metadata.name,
                 Some(&metadata.repo),
                 sub_opt,
                 scope
-            )
-            {
+            ) {
                 owned_files.extend(manifest.installed_files);
             }
             for replaced in replaced_manifests(&metadata, scope) {
@@ -1217,14 +1215,12 @@ fn extract_pooled_zpa(
         } else {
             Some(sub.as_str())
         };
-        if let Ok(Some(manifest)) =
-            local::is_package_installed(
-                &metadata.name,
-                Some(&metadata.repo),
-                sub_opt,
-                scope
-            )
-        {
+        if let Ok(Some(manifest)) = local::is_package_installed(
+            &metadata.name,
+            Some(&metadata.repo),
+            sub_opt,
+            scope
+        ) {
             owned_files.extend(manifest.installed_files);
             if let Some(digests) = manifest.file_digests {
                 previous_digests.extend(digests);

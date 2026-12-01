@@ -762,7 +762,11 @@ fn find_package_in_db(
                     several
                         .iter()
                         .map(|r| {
-                            crate::moved::package_id(&r.pkg.repo, &r.pkg.name, sub)
+                            crate::moved::package_id(
+                                &r.pkg.repo,
+                                &r.pkg.name,
+                                sub
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join(", ")

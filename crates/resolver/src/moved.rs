@@ -1,12 +1,12 @@
 //! Packages that were moved, renamed, merged or retired.
 //!
 //! - A recipe that supersedes another package declares it in `replaces`,
-//!   optionally limited to the old package's versions:
-//!   `replaces = { "@core/perl-error<=0.17031" }`. Versions in that range,
-//!   under the old ID, are moved to the replacing package; the old ID can be
-//!   reused for later versions.
-//! - A package retired without a successor is listed in `obsolete.yaml` at
-//!   the root of its registry:
+//!   optionally limited to the old package's versions: `replaces = {
+//!   "@core/perl-error<=0.17031" }`. Versions in that range, under the old ID,
+//!   are moved to the replacing package; the old ID can be reused for later
+//!   versions.
+//! - A package retired without a successor is listed in `obsolete.yaml` at the
+//!   root of its registry:
 //!
 //! ```yaml
 //! obsolete:
@@ -85,17 +85,16 @@ impl PackageMatcher {
                 .handle
                 .as_deref()
                 .is_none_or(|h| h.eq_ignore_ascii_case(handle))
-            && self
-                .sub_package
-                .as_deref()
-                .is_none_or(|s| sub == Some(s))
+            && self.sub_package.as_deref().is_none_or(|s| sub == Some(s))
     }
 
     /// The ID it names, as `@repo/name[:sub]` (or `name[:sub]`).
     #[must_use]
     pub fn id(&self) -> String {
         match &self.repo {
-            Some(repo) => package_id(repo, &self.name, self.sub_package.as_deref()),
+            Some(repo) => {
+                package_id(repo, &self.name, self.sub_package.as_deref())
+            }
             None => match &self.sub_package {
                 Some(sub) => format!("{}:{sub}", self.name),
                 None => self.name.clone()
@@ -150,7 +149,8 @@ pub fn replacing_packages(
         {
             continue;
         }
-        let Ok(pkg) = zoi_lua::parser::parse_lua_package(path, None, None, true)
+        let Ok(pkg) =
+            zoi_lua::parser::parse_lua_package(path, None, None, true)
         else {
             continue;
         };
@@ -186,8 +186,9 @@ pub fn find_replacements(
         {
             continue;
         }
-        if let Some(matcher) =
-            matchers.into_iter().find(|m| m.names(handle, repo, name, sub))
+        if let Some(matcher) = matchers
+            .into_iter()
+            .find(|m| m.names(handle, repo, name, sub))
         {
             out.push(Replacement {
                 pkg: pkg.clone(),
@@ -291,8 +292,8 @@ mod tests {
 
     #[test]
     fn entries_name_a_package_and_an_optional_version_range() {
-        let m = PackageMatcher::parse("@core/perl-error<=0.17031")
-            .expect("parses");
+        let m =
+            PackageMatcher::parse("@core/perl-error<=0.17031").expect("parses");
         assert_eq!(m.repo.as_deref(), Some("core"));
         assert_eq!(m.name, "perl-error");
         assert_eq!(m.sub_package, None);
