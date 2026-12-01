@@ -755,7 +755,7 @@ pub fn run(
             {
                 owned_files.extend(manifest.installed_files);
             }
-            for replaced in replaced_manifests(metadata, scope) {
+            for replaced in replaced_manifests(&metadata, scope) {
                 owned_files.extend(replaced.installed_files);
             }
 

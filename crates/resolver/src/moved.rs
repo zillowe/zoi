@@ -210,16 +210,22 @@ pub struct Obsolete {
     pub date: Option<String>
 }
 
+/// The `obsolete.yaml` document.
 #[derive(Debug, Deserialize)]
 struct ObsoleteFile {
+    /// The retired packages.
     #[serde(default)]
     obsolete: Vec<ObsoleteEntry>
 }
 
+/// One entry of `obsolete.yaml`, as written.
 #[derive(Debug, Deserialize)]
 struct ObsoleteEntry {
+    /// The package ID, with an optional version range.
     package: String,
+    /// Why it was retired.
     reason: String,
+    /// When it was retired.
     #[serde(default)]
     date: Option<String>
 }
