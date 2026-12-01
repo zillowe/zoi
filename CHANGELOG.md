@@ -4,6 +4,18 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.29.30](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.30) - 2026-12-01
+
+### 🧪 Testing
+
+- [`1932366c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/1932366ca55333ee1d7dd52b2ef223da78e4ba47) *(package)* Check build()'s output with cmd(), as Lua's io library is not available
+
+### 🩹 Bug Fixes
+
+- [`97ea1754`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/97ea1754af1e6f139de0effb0bb4c84a52018ed1) *(package)* Copy the host's registries into a --pure sysroot, so its packages install from their archives instead of being built from source
+- [`8325c62f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8325c62f5a7ed3477d4b9ecf7933c7e7dc000033) *(system)* Copy each registry from the host's system or user database, whichever was synced last, so distro build works as root
+- [`78037474`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7803747444da32a61a906489a8796a4ec36d9780) *(package)* Run build() in zoi package test, before package()
+
 ## [Prod. Release 1.29.29](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.29) - 2026-11-30
 
 ### 🎯 UX
