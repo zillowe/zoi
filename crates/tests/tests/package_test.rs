@@ -140,13 +140,9 @@ function package()
 end
 
 function test()
-    local f = io.open(LOCATION.PKGSTORE .. "/out.txt")
-    if not f then
-        return false
-    end
-    local content = f:read("*a")
-    f:close()
-    return content == "built"
+    cmd([[test "$(cat "$PKGSTORE_DIR/out.txt")" = built]],
+        { check = true, env = { PKGSTORE_DIR = LOCATION.PKGSTORE } })
+    return true
 end
 "#
     )
