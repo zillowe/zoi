@@ -205,6 +205,7 @@ metadata({
         local::is_package_installed(
             "broken-registry-ext",
             None,
+            None,
             types::Scope::User
         )
         .expect("unwrap failed")

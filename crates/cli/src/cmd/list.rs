@@ -312,16 +312,19 @@ fn run_list_installed(
         for pkg in packages {
             let manifest = local::is_package_installed(
                 &pkg.name,
+                Some(&pkg.repo),
                 pkg.sub_package.as_deref(),
                 types::Scope::User
             )?
             .or(local::is_package_installed(
                 &pkg.name,
+                Some(&pkg.repo),
                 pkg.sub_package.as_deref(),
                 types::Scope::System
             )?)
             .or(local::is_package_installed(
                 &pkg.name,
+                Some(&pkg.repo),
                 pkg.sub_package.as_deref(),
                 types::Scope::Project
             )?);

@@ -92,7 +92,7 @@ fn test_rollback_restores_shims() {
     transaction::rollback(&id).expect("unwrap failed");
 
     let installed =
-        local::is_package_installed(pkg_name, None, types::Scope::User)
+        local::is_package_installed(pkg_name, None, None, types::Scope::User)
             .expect("unwrap failed");
     assert!(installed.is_some(), "Manifest should be restored");
 

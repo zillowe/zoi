@@ -40,12 +40,14 @@ enum UpdateOutcome {
 fn drop_installed_dependencies(
     graph: &mut install::resolver::DependencyGraph,
     target_name: &str,
+    target_repo: &str,
     target_sub: Option<&str>,
     scope: types::Scope
 ) -> Result<()> {
     let mut to_remove = Vec::new();
     for (pkg_id, node) in &graph.nodes {
         if node.pkg.name == target_name
+            && node.pkg.repo == target_repo
             && node.sub_package.as_deref() == target_sub
         {
             continue;
@@ -314,6 +316,7 @@ fn run_update_single_logic(
     drop_installed_dependencies(
         &mut graph,
         &new_pkg.name,
+        &new_pkg.repo,
         old_manifest.sub_package.as_deref(),
         old_manifest.scope
     )?;
@@ -1186,6 +1189,7 @@ fn run_update_all_logic(
             if let Err(e) = drop_installed_dependencies(
                 &mut graph,
                 &candidate.new_pkg.name,
+                &candidate.new_pkg.repo,
                 candidate.old_manifest.sub_package.as_deref(),
                 candidate.old_manifest.scope
             ) {

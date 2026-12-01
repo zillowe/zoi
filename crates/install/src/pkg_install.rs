@@ -746,7 +746,12 @@ pub fn run(
                 Some(sub.as_str())
             };
             if let Ok(Some(manifest)) =
-                local::is_package_installed(&metadata.name, sub_opt, scope)
+                local::is_package_installed(
+                &metadata.name,
+                Some(&metadata.repo),
+                sub_opt,
+                scope
+            )
             {
                 owned_files.extend(manifest.installed_files);
             }
@@ -1210,7 +1215,12 @@ fn extract_pooled_zpa(
             Some(sub.as_str())
         };
         if let Ok(Some(manifest)) =
-            local::is_package_installed(&metadata.name, sub_opt, scope)
+            local::is_package_installed(
+                &metadata.name,
+                Some(&metadata.repo),
+                sub_opt,
+                scope
+            )
         {
             owned_files.extend(manifest.installed_files);
             if let Some(digests) = manifest.file_digests {

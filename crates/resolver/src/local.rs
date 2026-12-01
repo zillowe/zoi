@@ -241,12 +241,16 @@ pub fn get_installed_packages_with_type() -> Result<Vec<InstalledPackage>> {
 /// Checks if a package is installed in a given scope and returns its manifest
 /// if found.
 ///
+/// `repo` (such as `core` or the nested `core/python`) tells apart packages
+/// of the same name from different repositories; `None` matches any.
+///
 /// # Errors
 ///
 /// Returns an error if the store cannot be accessed or manifests cannot be
 /// read.
 pub fn is_package_installed(
     package_name: &str,
+    repo: Option<&str>,
     sub_package_name: Option<&str>,
     scope: Scope
 ) -> Result<Option<InstallManifest>> {
@@ -279,6 +283,9 @@ pub fn is_package_installed(
                         if manifest.name == package_name
                             && manifest.sub_package.as_deref()
                                 == sub_package_name
+                            && repo.is_none_or(|r| {
+                                manifest.repo.eq_ignore_ascii_case(r)
+                            })
                         {
                             return Ok(Some(manifest));
                         }

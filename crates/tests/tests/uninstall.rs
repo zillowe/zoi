@@ -313,7 +313,7 @@ fn test_uninstall_versioned_last_version_removes_package_completely() {
     .expect("unwrap failed");
 
     assert!(
-        local::is_package_installed("lastver-pkg", None, types::Scope::User)
+        local::is_package_installed("lastver-pkg", None, None, types::Scope::User)
             .expect("unwrap failed")
             .is_none()
     );
@@ -451,12 +451,12 @@ fn test_cmd_uninstall_respects_scope_override_when_names_overlap() {
     .expect("unwrap failed");
 
     assert!(
-        local::is_package_installed("shared", None, types::Scope::User)
+        local::is_package_installed("shared", None, None, types::Scope::User)
             .expect("unwrap failed")
             .is_none()
     );
     assert!(
-        local::is_package_installed("shared", None, types::Scope::System)
+        local::is_package_installed("shared", None, None, types::Scope::System)
             .expect("unwrap failed")
             .is_some()
     );

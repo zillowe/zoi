@@ -80,7 +80,7 @@ fn test_transaction_rollback_uninstall() {
     transaction::rollback(&id).expect("unwrap failed");
 
     let installed =
-        local::is_package_installed(pkg_name, None, types::Scope::User)
+        local::is_package_installed(pkg_name, None, None, types::Scope::User)
             .expect("unwrap failed");
     assert!(installed.is_some());
     assert_eq!(installed.expect("unwrap failed").version, version);

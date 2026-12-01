@@ -179,6 +179,7 @@ pub fn resolve_to_installed_bin(
         .find_map(|scope| {
             local::is_package_installed(
                 pkg_name,
+                Some(&provider.repo),
                 provider.sub_package.as_deref(),
                 scope
             )

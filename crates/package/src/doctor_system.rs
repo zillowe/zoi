@@ -238,6 +238,7 @@ pub fn validate_lockfile_integrity() -> Result<Vec<String>> {
         .filter_map(|pkg_record| {
             let manifest = local::is_package_installed(
                 &pkg_record.name,
+                Some(&pkg_record.repo),
                 pkg_record.sub_package.as_deref(),
                 Scope::User
             )
@@ -246,6 +247,7 @@ pub fn validate_lockfile_integrity() -> Result<Vec<String>> {
             .or_else(|| {
                 local::is_package_installed(
                     &pkg_record.name,
+                    Some(&pkg_record.repo),
                     pkg_record.sub_package.as_deref(),
                     Scope::System
                 )
@@ -255,6 +257,7 @@ pub fn validate_lockfile_integrity() -> Result<Vec<String>> {
             .or_else(|| {
                 local::is_package_installed(
                     &pkg_record.name,
+                    Some(&pkg_record.repo),
                     pkg_record.sub_package.as_deref(),
                     Scope::Project
                 )
