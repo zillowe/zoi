@@ -1081,7 +1081,7 @@ fn host_resolv_conf_copy(
 /// # Errors
 ///
 /// Returns an error if the host has no synced registry, or copying fails.
-fn seed_target_registries() -> Result<()> {
+pub(crate) fn seed_target_registries() -> Result<()> {
     let target = zoi_resolver::resolve::get_db_root()?;
     let mut hosts = vec![
         zoi_core::utils::get_host_system_data_dir()

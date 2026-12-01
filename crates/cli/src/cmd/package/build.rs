@@ -148,6 +148,15 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
         _pure_guard = Some(PureEnvGuard);
         _temp_root = Some(temp);
 
+        // The sysroot starts without a registry: packages would still be
+        // found through the host's, but not their prebuilt archives, so each
+        // dependency of the root package was built from source, and failed
+        // on its first non-Zoi build dependency. Copy the host's synced
+        // registries in, and the built-in keys their archives are signed
+        // with, as `zoi system distro build` does.
+        crate::cmd::system::seed_target_registries()?;
+        crate::pkg::pgp::ensure_builtin_keys()?;
+
         // Resolve dependencies in the target (ZoiOS sysroot) context, so
         // `SYSTEM.DISTRO` and friends match what the build will see. Fail
         // before populating the sysroot if any would come from the host.
