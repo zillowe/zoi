@@ -101,7 +101,10 @@ fn installed_dependencies_are_not_installed_again() {
 
     assert!(is_installed_exactly(&node(Some("main"), "1"), &installed));
     // Another sub-package, revision or nothing installed: install it.
-    assert!(!is_installed_exactly(&node(Some("locales"), "1"), &installed));
+    assert!(!is_installed_exactly(
+        &node(Some("locales"), "1"),
+        &installed
+    ));
     assert!(!is_installed_exactly(&node(Some("main"), "2"), &installed));
     assert!(!is_installed_exactly(&node(Some("main"), "1"), &[]));
 }
