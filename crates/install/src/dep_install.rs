@@ -322,6 +322,39 @@ fn install_aur_dependency(dep: &Dependency, yes: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether `node` is already installed exactly as resolved: the same
+/// registry, package, sub-package, version and revision, with its store
+/// directory present.
+///
+/// A dependency's graph covers its whole closure, much of which is usually
+/// installed already (in a `--pure` sysroot, by the root package). Without
+/// this check every node was installed again: each archive re-extracted and
+/// each hook re-run.
+pub fn is_installed_exactly(
+    node: &crate::resolver::InstallNode,
+    installed: &[types::InstallManifest]
+) -> bool {
+    let ident = local::package_source_string(
+        &node.registry_handle,
+        &node.pkg.repo,
+        &node.pkg.name,
+        node.sub_package.as_deref(),
+        &node.version
+    );
+    installed.iter().any(|manifest| {
+        manifest.scope == node.pkg.scope
+            && manifest.revision == node.revision
+            && local::installed_manifest_source(manifest) == ident
+    }) && local::get_package_version_dir(
+        node.pkg.scope,
+        &node.registry_handle,
+        &node.pkg.repo,
+        &node.pkg.name,
+        &node.version
+    )
+    .is_ok_and(|dir| dir.exists())
+}
+
 /// Installs a Zoi-native dependency.
 fn install_zoi_dependency<S: std::hash::BuildHasher>(
     dep: &Dependency,
@@ -392,6 +425,7 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
             }
         };
 
+    let installed = local::get_installed_packages().unwrap_or_default();
     let stages = graph.toposort()?;
     for stage in stages {
         for id in stage {
@@ -399,6 +433,9 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
                 .nodes
                 .get(&id)
                 .ok_or_else(|| anyhow!("Package not found in graph: {id}"))?;
+            if is_installed_exactly(node, &installed) {
+                continue;
+            }
             let action = install_plan.get(&id).ok_or_else(|| {
                 anyhow!("Could not find install action for {id}")
             })?;
