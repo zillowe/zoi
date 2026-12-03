@@ -355,6 +355,13 @@ enum Commands {
         #[arg(long)]
         force: bool,
 
+        /// Clone registries with their full Git history, and deepen existing
+        /// shallow clones, instead of fetching only the latest commit.
+        /// `--pure` builds use the history to fall back to a package's last
+        /// published version.
+        #[arg(long, conflicts_with = "local")]
+        full_history: bool,
+
         /// Sync registries to the project's local .zoi/pkgs/db/ using
         /// revisions from zoi.lua
         #[arg(long)]
@@ -1262,6 +1269,7 @@ pub fn run() -> anyhow::Result<()> {
                 fallback,
                 no_package_managers,
                 force,
+                full_history,
                 local,
                 frozen,
                 scope
@@ -1287,6 +1295,7 @@ pub fn run() -> anyhow::Result<()> {
                     res
                 } else {
                     plugin_manager.trigger_hook("on_pre_sync", None)?;
+                    crate::pkg::sync::set_full_history(full_history);
                     let res = cmd::sync::run(
                         verbose,
                         fallback,

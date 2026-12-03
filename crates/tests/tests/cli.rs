@@ -64,3 +64,27 @@ fn bare_zoi_is_a_help_request_not_a_usage_error() {
         .expect_err("missing system subcommand");
     assert!(!zoi::cli::is_bare_invocation(&err, 2));
 }
+
+#[test]
+fn test_cli_parsing_sync_full_history() {
+    let mut cmd = Cli::command();
+    let matches = cmd
+        .try_get_matches_from_mut(vec!["zoi", "sync", "--full-history"])
+        .expect("Parsing sync --full-history failed");
+    let (subcommand, sub_matches) =
+        matches.subcommand().expect("unwrap failed");
+    assert_eq!(subcommand, "sync");
+    assert!(sub_matches.get_flag("full_history"));
+
+    // Project-local syncs check out pinned revisions; the flag is only for
+    // the registry clones.
+    let err = Cli::command()
+        .try_get_matches_from_mut(vec![
+            "zoi",
+            "sync",
+            "--full-history",
+            "--local",
+        ])
+        .expect_err("--full-history conflicts with --local");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+}

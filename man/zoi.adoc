@@ -325,7 +325,10 @@ file when available, and from a Git clone otherwise.
 +
 *-v*, *--verbose*:: Show underlying git output. *--fallback*:: Fall
 back to other mirrors if the default one fails. *--no-pm*:: Skip the native package-manager check.
-*--force*:: Force a fresh clone. *--local*:: Sync into ./.zoi/pkgs/db
+*--force*:: Force a fresh clone. *--full-history*:: Clone registries
+with their full Git history (and deepen shallow clones) instead of only
+the latest commit; `--pure` builds use it to find a package's last
+published version. *--local*:: Sync into ./.zoi/pkgs/db
 from zoi.lua. *--frozen*:: With *--local*, use zoi.lock.
 *--scope*=_user|system_:: Sync scope (conflicts with *--local*).
 +
@@ -433,7 +436,7 @@ with the host's network and DNS configuration for fetching sources.
 A dependency whose current version has no published archive yet (such as
 the package being built, after a version bump) is installed at its last
 published version instead, found in the recipe's Git history (registries
-synced as a Git clone with history only).
+synced as a Git clone with full history, `zoi sync --full-history`).
 *--root-package*=_PKG_:: Root package for the build environment
 (default `@core/base:dev`).
 *--no-zsa*:: Skip writing the .zsa source bundle.

@@ -67,7 +67,8 @@ pub fn previous_versions(
     if repo.is_shallow() {
         eprintln!(
             "{} The registry at {} is a shallow clone, so the earlier \
-             versions of {} cannot be looked up.",
+             versions of {} cannot be looked up. Run `zoi sync \
+             --full-history` to fetch its history.",
             "Note:".yellow(),
             repo.workdir().unwrap_or(dir).display(),
             recipe.display()

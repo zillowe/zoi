@@ -27,6 +27,52 @@ use zoi_lua::parser as lua_parser;
 
 pub mod zrepo;
 
+/// Whether registries are cloned with their full Git history; see
+/// [`set_full_history`].
+static FULL_HISTORY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// libgit2's fetch depth that turns a shallow clone into a full one
+/// (`GIT_FETCH_DEPTH_UNSHALLOW`).
+const DEPTH_UNSHALLOW: i32 = i32::MAX;
+
+/// Makes the registry syncs that follow clone registries with their full Git
+/// history, and deepen an existing shallow clone, instead of fetching only
+/// the latest commit. A registry's history is what `--pure` builds use to find
+/// a package's last published version; other uses need only the latest
+/// commit.
+pub fn set_full_history(full: bool) {
+    FULL_HISTORY.store(full, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the registry syncs clone full history ([`set_full_history`]).
+fn full_history() -> bool {
+    FULL_HISTORY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Deepens the shallow clone at `db_path` to its full history with system
+/// git, when full history was asked for.
+fn unshallow_with_git(db_path: &Path, quiet: bool) -> Result<()> {
+    if !full_history()
+        || !Repository::open(db_path).is_ok_and(|repo| repo.is_shallow())
+    {
+        return Ok(());
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(db_path).arg("fetch").arg("--unshallow");
+    if quiet {
+        cmd.arg("--quiet");
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Failed to fetch the full history of the registry. {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Rebuilds the `SQLite` metadata database from the raw registry files.
 ///
 /// This is the "Indexing Phase" of a sync. It:
@@ -659,6 +705,7 @@ fn sync_git_repos(verbose: bool, scope: types::Scope) -> Result<()> {
 /// Syncs a repository at a path using system git with verbose output.
 fn run_verbose_at_path(db_url: &str, db_path: &Path) -> Result<()> {
     if db_path.exists() {
+        unshallow_with_git(db_path, false)?;
         let status = Command::new("git")
             .arg("-C")
             .arg(db_path)
@@ -672,9 +719,12 @@ fn run_verbose_at_path(db_url: &str, db_path: &Path) -> Result<()> {
             ));
         }
     } else {
-        let status = Command::new("git")
-            .arg("clone")
-            .arg("--depth=1")
+        let mut clone = Command::new("git");
+        clone.arg("clone");
+        if !full_history() {
+            clone.arg("--depth=1");
+        }
+        let status = clone
             .arg("--progress")
             .arg("--")
             .arg(db_url)
@@ -692,6 +742,7 @@ fn run_verbose_at_path(db_url: &str, db_path: &Path) -> Result<()> {
 /// Syncs a repository at a path using system git with minimal output.
 fn run_quiet_git_at_path(db_url: &str, db_path: &Path) -> Result<()> {
     if db_path.exists() {
+        unshallow_with_git(db_path, true)?;
         let output = Command::new("git")
             .arg("-C")
             .arg(db_path)
@@ -705,9 +756,12 @@ fn run_quiet_git_at_path(db_url: &str, db_path: &Path) -> Result<()> {
             ));
         }
     } else {
-        let output = Command::new("git")
-            .arg("clone")
-            .arg("--depth=1")
+        let mut clone = Command::new("git");
+        clone.arg("clone");
+        if !full_history() {
+            clone.arg("--depth=1");
+        }
+        let output = clone
             .arg("--quiet")
             .arg("--")
             .arg(db_url)
@@ -783,6 +837,9 @@ fn run_non_verbose_at_path(
 
         let mut fo = FetchOptions::new();
         fo.remote_callbacks(cb);
+        if full_history() && repo.is_shallow() {
+            fo.depth(DEPTH_UNSHALLOW);
+        }
         pb_to_use.set_message(format!("Fetching {}", db_url.cyan()));
         remote.fetch(&[short_branch_name], Some(&mut fo), None)?;
 
@@ -831,6 +888,10 @@ fn run_non_verbose_at_path(
 
         let mut fo = FetchOptions::new();
         fo.remote_callbacks(cb);
+        // Only the latest commit, unless the full history was asked for.
+        if !full_history() {
+            fo.depth(1);
+        }
 
         let mut checkout_builder = CheckoutBuilder::new();
         let pb_clone = pb_to_use.clone();
