@@ -434,6 +434,9 @@ the tests and the build all run inside the sysroot, never on the host.
 *--no-zsa*:: Skip writing the .zsa source bundle.
 *--keep-zsa*:: Keep the .zsa source bundle in the output directory
 instead of discarding it (not with *--no-zsa*).
++
+Packages with `zpa = false` (or `no_zpa = true`) are only distributed as
+their package file: *build* skips them without producing anything.
 
 *bundle* _FILE_ [_OPTIONS_]::
   Bundle a package definition and its local assets into a .zsa source

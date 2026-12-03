@@ -557,6 +557,16 @@ pub struct Package {
     /// Explicit flag to disable ZSA source archiving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_zsa: Option<bool>,
+    /// Whether this package may be distributed as a prebuilt ZPA archive.
+    /// If false (or if `no_zpa` is true), only the package file is
+    /// distributed: `zoi package build` refuses to produce archives for it,
+    /// installs always build it on the installing machine, and no `.zsa` is
+    /// bundled either, since that would redistribute the fetched sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zpa: Option<bool>,
+    /// Explicit flag to disable prebuilt ZPA archives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_zpa: Option<bool>,
 
     /// The estimated size of the package after installation (in bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -738,9 +748,20 @@ impl Package {
         }
     }
 
-    /// Returns true if ZSA source archiving is disabled for this package.
+    /// Returns true if ZSA source archiving is disabled for this package,
+    /// either explicitly or because the package is only distributed as its
+    /// package file (see [`Self::is_zpa_disabled`]).
     pub fn is_zsa_disabled(&self) -> bool {
-        self.zsa == Some(false) || self.no_zsa == Some(true)
+        self.zsa == Some(false)
+            || self.no_zsa == Some(true)
+            || self.is_zpa_disabled()
+    }
+
+    /// Returns true if prebuilt ZPA archives are disabled for this package:
+    /// only its package file is distributed, and every installation builds
+    /// it locally.
+    pub fn is_zpa_disabled(&self) -> bool {
+        self.zpa == Some(false) || self.no_zpa == Some(true)
     }
 
     /// Returns true if the specified lifecycle stage should be run quietly.

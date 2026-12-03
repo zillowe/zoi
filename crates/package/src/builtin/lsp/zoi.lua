@@ -113,6 +113,8 @@ LOCATION = {}
 ---@field zoios boolean? Whether the package is ZoiOS-only (true), non-ZoiOS-only (false), or universal (nil).
 ---@field zsa boolean? Whether source archive bundling (.zsa) is enabled (defaults to true). Set to false to disable.
 ---@field no_zsa boolean? Explicitly disable source archive bundling (.zsa).
+---@field zpa boolean? Whether prebuilt archives (.zpa) may be distributed (defaults to true). Set to false to ship only the package file: no .zpa or .zsa is built, and installs always build it locally.
+---@field no_zpa boolean? Explicitly ship only the package file (no .zpa or .zsa).
 ---@field types string[] Required. Supported build methods (e.g. "source", "pre-compiled").
 ---@field platforms string[]? Supported platforms (e.g. "linux", "macos", "windows", "ci:windows-amd64:linux" for cross-build).
 ---@field ci CiConfig? CI runner configuration for build pipelines.

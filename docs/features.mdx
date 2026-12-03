@@ -559,7 +559,7 @@ Build, create, and manage Zoi packages.
 **Subcommands:**
 
 - `build <package_file>`: Build a package from a `.pkg.lua` file.
-  - By default, Zoi uses a two-stage build: it first bundles the package into a source archive (`.zsa`) in a temporary location, then builds the distributable archive (`.zpa`) from that bundle. The intermediate `.zsa` is discarded after the build unless `--keep-zsa` is given; use `zoi package bundle --sign` if you need a signed, distributable `.zsa`.
+  - By default, Zoi uses a two-stage build: it first bundles the package into a source archive (`.zsa`) in a temporary location, then builds the distributable archive (`.zpa`) from that bundle. The intermediate `.zsa` is discarded after the build unless `--keep-zsa` is given; use `zoi package bundle --sign` if you need a signed, distributable `.zsa`. Packages with `zpa = false` are only distributed as their `.pkg.lua` file, so `build` skips them.
   - `--type <TYPE>`: The type of package to build (e.g. `source`, `pre-compiled`). If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type.
   - `-p`, `--platform <PLATFORM>`: The platform to build for (default: `current`).
   - `-o`, `--output-dir <DIR>`: Directory to output the built package to.

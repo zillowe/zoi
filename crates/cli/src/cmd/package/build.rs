@@ -114,6 +114,30 @@ pub struct BuildCommand {
 /// Returns an error if the build fails, dependencies cannot be installed, or
 /// the pure environment cannot be initialized.
 pub fn run(mut args: BuildCommand) -> Result<()> {
+    // A package distributed only as its package file (`zpa = false`) has no
+    // archives to publish: whoever installs it builds it on their own
+    // machine (through `zoi install`, which does not go through this
+    // command).
+    if let Some(path) = args.package_file.to_str()
+        && path.ends_with(".pkg.lua")
+        && let Ok(pkg) = crate::pkg::lua::parser::parse_lua_package(
+            path,
+            args.version_override.as_deref(),
+            None,
+            true
+        )
+        && pkg.is_zpa_disabled()
+    {
+        println!(
+            "{} Skipping '{}': it is only distributed as its package file \
+             (zpa = false), so no archives are built for it. Installing it \
+             builds it on the installing machine.",
+            "::".bold().yellow(),
+            pkg.name
+        );
+        return Ok(());
+    }
+
     // Declared before the guard so the sysroot directory outlives it: the
     // guard (dropped first) clears the global sysroot, then the directory is
     // removed.

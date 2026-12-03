@@ -135,8 +135,11 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
   *provides*,
   *tags*, *bins*, *versions* (channel map), *rollback*, *zoios*, *zsa*
   (boolean; set to `false` or set `no_zsa = true` to disable `.zsa` source
-  bundling for large repositories), and *quiet* (boolean, list of stage
-  names such as `{"prepare", "build"}`, or a table of booleans like
+  bundling for large repositories), *zpa* (boolean; set to `false` or set
+  `no_zpa = true` to distribute only the package file, for software that
+  may not be redistributed in built form: no `.zpa` or `.zsa` is built,
+  and installing it always builds it locally), and *quiet* (boolean, list
+  of stage names such as `{"prepare", "build"}`, or a table of booleans like
   `{build = true}` to silence command output during lifecycle functions).
 +
 Further optional keys: *readme* (URL or path),

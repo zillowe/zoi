@@ -135,9 +135,13 @@ pub fn run(
         .map_err(|e| anyhow!(e.to_string()))?;
 
     if early_pkg_meta.is_zsa_disabled() {
+        let reason = if early_pkg_meta.is_zpa_disabled() {
+            "the package is only distributed as its package file (zpa = false)"
+        } else {
+            "source bundling disabled in package metadata (zsa = false)"
+        };
         println!(
-            "{} Skipping ZSA bundle for '{}': source bundling disabled in \
-             package metadata (zsa = false).",
+            "{} Skipping ZSA bundle for '{}': {reason}.",
             "::".bold().yellow(),
             early_pkg_meta.name
         );
