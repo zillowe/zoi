@@ -949,11 +949,14 @@ impl DependencyProvider for ZoiDependencyProvider {
         let mut all_req = Vec::new();
 
         if let Some(dependencies) = package_deps {
-            let mut groups = Vec::new();
-            groups.push(&dependencies.runtime);
-            for b in &dependencies.build {
-                groups.push(&b.packages);
-            }
+            // Runtime dependencies only. A package installed from its
+            // archive never needs its build dependencies, and one built here
+            // installs them itself before the build (`build_archive`). With
+            // them in the graph, every install also resolved the whole build
+            // closure, and failed on its cycles (gcc builds with gcc,
+            // Python's build tools run on Python) as soon as build
+            // dependencies were Zoi packages.
+            let groups = [&dependencies.runtime];
 
             for group_pkgs in groups {
                 for dep_str in group_pkgs {

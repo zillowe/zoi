@@ -150,13 +150,10 @@ impl DependencyGraph {
 fn extract_zoi_dependencies(deps: &types::DependenciesV2) -> Vec<String> {
     let mut zoi_deps = Vec::new();
 
-    let mut to_process = deps.runtime.clone();
-    for b in &deps.build {
-        to_process.extend(b.packages.clone());
-    }
-
-    for dep_str in to_process {
-        if let Ok(dep) = dependencies::parse_dependency_string(&dep_str)
+    // Runtime dependencies only, as the solver does: build dependencies are
+    // installed by the build that needs them, not by an install.
+    for dep_str in &deps.runtime {
+        if let Ok(dep) = dependencies::parse_dependency_string(dep_str)
             && dep.manager == "zoi"
         {
             let mut source = dep.package.to_string();
