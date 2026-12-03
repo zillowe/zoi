@@ -177,7 +177,10 @@ fn archive_installs_link_only_their_sub_packages_bins() {
     };
 
     // A library sub-package declared with `libs = {}` links nothing.
-    assert!(bins_for(&[Some("libs".to_string())]).is_empty());
+    assert_eq!(
+        bins_for(&[Some("libs".to_string())]),
+        [] as [std::string::String; 0]
+    );
     assert_eq!(bins_for(&[Some("daemon".to_string())]), vec!["splitd"]);
     // A sub-package without its own `sub_bins` keeps the package's `bins`,
     // and so does the main archive (no sub-package requested).

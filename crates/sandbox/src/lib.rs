@@ -484,7 +484,10 @@ fn bind_host_resolver(bwrap: &mut Command, sysroot: &Path) {
             return;
         }
     }
-    bwrap.arg("--ro-bind").arg(host_resolv).arg("/etc/resolv.conf");
+    bwrap
+        .arg("--ro-bind")
+        .arg(host_resolv)
+        .arg("/etc/resolv.conf");
 }
 
 /// Reports whether an environment variable name looks like it carries a secret
