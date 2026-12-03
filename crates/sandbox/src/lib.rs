@@ -421,7 +421,13 @@ fn wrap_in_root<S: std::hash::BuildHasher>(
         }
     }
     bwrap.arg("--tmpfs").arg("/run");
-    bwrap.arg("--tmpfs").arg("/tmp");
+    // A build keeps the sysroot's own /tmp, which is on the host's disk (a
+    // build sysroot is temporary): builds put their whole build tree under
+    // /tmp, and a tmpfs there held it in memory, so big builds such as rust
+    // ran out of space. Everything else gets a fresh, empty /tmp.
+    if matches!(profile, RootProfile::System) {
+        bwrap.arg("--tmpfs").arg("/tmp");
+    }
     // Most roots make /var/run a symlink to /run (Parlex's filesystem
     // package does), which then already points at the tmpfs above.
     // bwrap refuses to mount onto a symlink, and that failure used to stop

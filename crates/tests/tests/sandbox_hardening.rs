@@ -129,14 +129,23 @@ fn sysroot_builds_get_no_host_devices_and_read_only_sys() {
         "{build:?}"
     );
     assert!(build.iter().any(|a| a == "--share-net"));
+    // Builds keep the sysroot's /tmp, on disk: a tmpfs there held whole
+    // build trees in memory (rust ran out of space).
+    let tmpfs_tmp = |args: &[String]| {
+        args.windows(2).any(
+            |w| matches!(w, [flag, dir] if flag == "--tmpfs" && dir == "/tmp")
+        )
+    };
+    assert!(!tmpfs_tmp(&build), "{build:?}");
 
-    // Hooks/exec/shell keep hardware access.
+    // Hooks/exec/shell keep hardware access, and get a fresh /tmp.
     let system = args_of(RootProfile::System);
     assert!(system.windows(3).any(|w| matches!(
         w,
         [flag, src, dst]
             if flag == "--dev-bind" && src == "/dev" && dst == "/dev"
     )));
+    assert!(tmpfs_tmp(&system), "{system:?}");
 }
 
 /// A root whose /var/run is a symlink (to /run, as Parlex's filesystem
