@@ -23,13 +23,13 @@ metadata({
 
 An entry is a package ID with an optional version range, in the [dependency syntax](/docs/zds/zoi/dependencies):
 
-| Entry                         | Replaces                                              |
-| :---------------------------- | :---------------------------------------------------- |
-| `"@core/perl-error<=0.17031"` | `@core/perl-error`, versions up to 0.17031            |
-| `"@core/perl-error"`          | `@core/perl-error`, every version                     |
-| `"@core/foo:docs"`            | Only the `docs` sub-package of `@core/foo`            |
-| `"#zoidberg@core/foo"`        | `@core/foo` from the `zoidberg` registry only         |
-| `"legacy-tool"`               | A package named `legacy-tool`, in any repository      |
+| Entry                         | Replaces                                         |
+| :---------------------------- | :----------------------------------------------- |
+| `"@core/perl-error<=0.17031"` | `@core/perl-error`, versions up to 0.17031       |
+| `"@core/perl-error"`          | `@core/perl-error`, every version                |
+| `"@core/foo:docs"`            | Only the `docs` sub-package of `@core/foo`       |
+| `"#zoidberg@core/foo"`        | `@core/foo` from the `zoidberg` registry only    |
+| `"legacy-tool"`               | A package named `legacy-tool`, in any repository |
 
 Give the range when you can: it covers the versions published under the old ID, and leaves the old ID free to be used again later without the new package claiming it.
 

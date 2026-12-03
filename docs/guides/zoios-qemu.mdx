@@ -124,14 +124,14 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 2 \
   -vga virtio -display gtk -serial vc
 ```
 
-| Option | Purpose |
-| --- | --- |
-| `-kernel`, `-initrd` | Boot the kernel directly, so the image needs no bootloader. |
-| `-append` | The kernel command line: the root filesystem by label, and kernel messages on both the screen (`tty0`) and the serial port (`ttyS0`). |
-| `-drive …,if=virtio` | The disk image, as a virtio disk (`/dev/vda` in the VM). |
-| `-nic user,model=virtio-net-pci` | A network card behind QEMU's built-in NAT. The VM can reach the internet; the host reaches it only through port forwards. |
-| `-vga virtio -display gtk` | A graphical window. |
-| `-serial vc` | Adds the serial port as a text view in the same window (see below). |
+| Option                           | Purpose                                                                                                                               |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `-kernel`, `-initrd`             | Boot the kernel directly, so the image needs no bootloader.                                                                           |
+| `-append`                        | The kernel command line: the root filesystem by label, and kernel messages on both the screen (`tty0`) and the serial port (`ttyS0`). |
+| `-drive …,if=virtio`             | The disk image, as a virtio disk (`/dev/vda` in the VM).                                                                              |
+| `-nic user,model=virtio-net-pci` | A network card behind QEMU's built-in NAT. The VM can reach the internet; the host reaches it only through port forwards.             |
+| `-vga virtio -display gtk`       | A graphical window.                                                                                                                   |
+| `-serial vc`                     | Adds the serial port as a text view in the same window (see below).                                                                   |
 
 After a few seconds the window shows a login prompt. Log in as `root` with
 the password from Step 3.
@@ -166,17 +166,17 @@ reboot.
 `scripts/distro-check/` in the Zoi repository checks a system against the
 specifications programs and users rely on, section by section:
 
-| Section | Checked against |
-| --- | --- |
-| os-release | freedesktop.org `os-release(5)`: syntax, ID rules, URLs, `ANSI_COLOR`, and that `LOGO` names an installed icon |
-| System identity files | `machine-id(5)`, `hostname(5)`, `machine-info(5)`, `locale.conf(5)` (and that `LANG` is generated), `vconsole.conf(5)` (and that the keymap exists), `localtime(5)` |
-| Filesystem layout | FHS 3.0: required and optional directories, `/tmp` and `/var/tmp` permissions, `/var/run` and `/var/lock` links, the dynamic loader |
-| systemd hierarchy | systemd `file-hierarchy(7)` |
-| freedesktop.org desktop | XDG Base Directory, Icon Theme (`hicolor`), Shared MIME-info, Desktop Entry, the D-Bus system bus |
-| POSIX utilities | POSIX.1-2024: the utilities of each option group, and the shell's built-in utilities |
-| POSIX behaviour | about 40 checks that run the shell and utilities and compare their output with what POSIX requires |
+| Section                 | Checked against                                                                                                                                                                                   |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| os-release              | freedesktop.org `os-release(5)`: syntax, ID rules, URLs, `ANSI_COLOR`, and that `LOGO` names an installed icon                                                                                    |
+| System identity files   | `machine-id(5)`, `hostname(5)`, `machine-info(5)`, `locale.conf(5)` (and that `LANG` is generated), `vconsole.conf(5)` (and that the keymap exists), `localtime(5)`                               |
+| Filesystem layout       | FHS 3.0: required and optional directories, `/tmp` and `/var/tmp` permissions, `/var/run` and `/var/lock` links, the dynamic loader                                                               |
+| systemd hierarchy       | systemd `file-hierarchy(7)`                                                                                                                                                                       |
+| freedesktop.org desktop | XDG Base Directory, Icon Theme (`hicolor`), Shared MIME-info, Desktop Entry, the D-Bus system bus                                                                                                 |
+| POSIX utilities         | POSIX.1-2024: the utilities of each option group, and the shell's built-in utilities                                                                                                              |
+| POSIX behaviour         | about 40 checks that run the shell and utilities and compare their output with what POSIX requires                                                                                                |
 | POSIX system interfaces | the C library's POSIX and X/Open versions, mandatory and optional options, limits against the POSIX minimums, the locales and clocks (through the C helper), and that every POSIX header compiles |
-| Common practice | accounts, system configuration, boot files, common Linux utilities and, on a running system, mounts, devices, cgroup v2, NSS and failed systemd units |
+| Common practice         | accounts, system configuration, boot files, common Linux utilities and, on a running system, mounts, devices, cgroup v2, NSS and failed systemd units                                             |
 
 Each result is `PASS`, `FAIL`, `WARN` or `INFO`, with a summary per section.
 It checks presence, validity and a set of behaviours; it is not a POSIX
@@ -251,26 +251,25 @@ sudo rm -rf ./zoios-vm zoios-vm.img vmlinuz-linux initramfs-linux.img
 ## Troubleshooting
 
 <Callout title="Kernel panic: unable to mount root fs">
-  The kernel did not find a filesystem labelled `zoios`. Check that
-  `mkfs.ext4` was given `-L zoios`, that the command line says
-  `root=LABEL=zoios`, and that the disk is attached with `if=virtio` (the
-  initramfs includes the virtio drivers).
+  The kernel did not find a filesystem labelled `zoios`. Check that `mkfs.ext4`
+  was given `-L zoios`, that the command line says `root=LABEL=zoios`, and that
+  the disk is attached with `if=virtio` (the initramfs includes the virtio
+  drivers).
 </Callout>
 
 <Callout title="No login prompt on the screen">
   Check the serial view (**View → serial0**). If neither has a prompt, enable
-  the console login in the folder and create the image again:
-  `sudo zoi system distro chroot ./zoios-vm --run "systemctl enable
-  getty@tty1.service"`.
+  the console login in the folder and create the image again: `sudo zoi system
+  distro chroot ./zoios-vm --run "systemctl enable getty@tty1.service"`.
 </Callout>
 
 <Callout title="No network in the VM">
   Run `networkctl`. The interface (usually `ens3`) should be `routable` and
   `configured`. If it is `unmanaged`, check
-  `/etc/systemd/network/20-wired.network`. `resolvectl query gitlab.com`
-  checks DNS. If names resolve but downloads fail now and then with TLS
-  errors, the connection itself is unreliable; retry `zoi sync`, which
-  resumes where it stopped.
+  `/etc/systemd/network/20-wired.network`. `resolvectl query gitlab.com` checks
+  DNS. If names resolve but downloads fail now and then with TLS errors, the
+  connection itself is unreliable; retry `zoi sync`, which resumes where it
+  stopped.
 </Callout>
 
 <Callout title="QEMU cannot read the initramfs">

@@ -574,7 +574,7 @@ Build, create, and manage Zoi packages.
   - `--method <native|bwrap|docker>`: The build method to use (default: `native`). `bwrap` runs the build inside a bubblewrap sandbox.
   - `--image <IMAGE>`: The Docker image to use for the build (required for `--method docker`).
   - `--fakeroot`: Force root ownership (UID/GID 0) in the built archive.
-  - `--pure`: Build in a clean, isolated sysroot (implies `bwrap`). The base package (`--root-package`) and the package's build dependencies are installed into the sysroot, and everything that runs package code (bundling the `.zsa`, so `prepare()`, the tests and the build) runs inside it. Only `zoi:` dependencies are allowed, including nested ones; host package managers are rejected. A dependency whose current version is not published yet (such as the package being built, after a version bump) is installed at its last published version, found in the registry's Git history.
+  - `--pure`: Build in a clean, isolated sysroot (implies `bwrap`). The base package (`--root-package`) and the package's build dependencies are installed into the sysroot, and everything that runs package code (bundling the `.zsa`, so `prepare()`, the tests and the build) runs inside it. Only `zoi:` dependencies are allowed, including nested ones; host package managers are rejected.
   - `--root-package <PACKAGE>`: The base package to install into the sysroot when using `--pure` (default: `@core/base:dev`).
 - `test <package_file>`: Run tests for a package. This command accepts the same arguments as `build`.
   - `--type <TYPE>`: The build type to use for testing. If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type.
@@ -787,7 +787,7 @@ If the package is installed more than once across scopes or registries, Zoi will
 
 Downloads or updates the package database from the remote repository.
 
-A registry synced from Git is cloned with only its latest commit, unless `--full-history` is given. Indexing is incremental: a recipe that has not changed since the last sync is left as it is, so a sync only parses, looks up (archive file lists and sizes, per sub-package for split packages, which the install conflict check then reads locally) and rewrites the packages whose recipe changed, for example through a version or revision bump, and removes packages whose recipe is gone. Lookups that failed are retried on the next sync, and all of them are refreshed after a day. A registry's signing keys are downloaded again at most once a week.
+Indexing is incremental: a recipe that has not changed since the last sync is left as it is, so a sync only parses, looks up (archive file lists and sizes, per sub-package for split packages, which the install conflict check then reads locally) and rewrites the packages whose recipe changed, for example through a version or revision bump, and removes packages whose recipe is gone. Lookups that failed are retried on the next sync, and all of them are refreshed after a day. A registry's signing keys are downloaded again at most once a week.
 
 **Flags:**
 
@@ -795,7 +795,6 @@ A registry synced from Git is cloned with only its latest commit, unless `--full
 - `--fallback`: Fallback to other mirrors if the default one fails.
 - `--no-pm`: Do not check for installed native package managers.
 - `--force`: Rebuild all registry databases from scratch by removing existing caches, git clones, and re-cloning. Installed packages and their records are preserved.
-- `--full-history`: Clone registries with their full Git history, and deepen existing shallow clones. By default a registry synced from Git is cloned with only its latest commit. `--pure` builds use the history to fall back to a package's last published version, so build machines (such as CI) should sync with this flag.
 - `--local`: Sync registries to the project's local `.zoi/pkgs/db/` using revisions from `zoi.lua`.
 - `--frozen`: Sync using revisions from `zoi.lock` instead of `zoi.lua`. Requires `--local`.
 - `--scope <user|system>`: The scope to sync the registries to. Cannot be combined with `--local`.

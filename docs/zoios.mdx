@@ -137,12 +137,12 @@ ZoiOS uses two primary Lua files to manage its state:
 
 A functional ZoiOS system is defined by `collection` packages. Parlex Linux uses two layers:
 
-| Collection       | Contents                                                                                                                                    |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@core/base`     | The minimal userland: C library, shell, POSIX tools (including `diff`, `ed`, `bc` and `vi`), compression tools, networking utilities and Zoi itself. No kernel, bootloader or init. |
-| `@core/base:dev` | `@core/base` plus the standard build toolchain (GCC, binutils, make, autotools, pkgconf, ...). Used as the root of `--pure` package builds. |
-| `@core/base:docs` | `@core/base` plus `man` (man-db and groff). Included in `@core/parlex`.                                                     |
-| `@core/parlex`   | A bootable system: `@core/base` and `@core/base:docs` plus the kernel, dracut, GRUB, systemd, sudo, `zoid`, inetutils (`hostname`), vim, OpenSSH and dosfstools. Firmware is chosen separately (see below). |
+| Collection        | Contents                                                                                                                                                                                                    |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@core/base`      | The minimal userland: C library, shell, POSIX tools (including `diff`, `ed`, `bc` and `vi`), compression tools, networking utilities and Zoi itself. No kernel, bootloader or init.                         |
+| `@core/base:dev`  | `@core/base` plus the standard build toolchain (GCC, binutils, make, autotools, pkgconf, ...). Used as the root of `--pure` package builds.                                                                 |
+| `@core/base:docs` | `@core/base` plus `man` (man-db and groff). Included in `@core/parlex`.                                                                                                                                     |
+| `@core/parlex`    | A bootable system: `@core/base` and `@core/base:docs` plus the kernel, dracut, GRUB, systemd, sudo, `zoid`, inetutils (`hostname`), vim, OpenSSH and dosfstools. Firmware is chosen separately (see below). |
 
 ### Choosing Firmware
 

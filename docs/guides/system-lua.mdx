@@ -11,20 +11,20 @@ The `/etc/zoi/system.lua` file is the primary configuration file for ZoiOS. It a
 
 Defines global system metadata and the settings an installer would ask for. Every field is optional; a field that is not set leaves that part of the system as it is.
 
-| Field             | Type      | Description                                                                                                                                                                  |
-| :---------------- | :-------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hostname`        | `string`  | The host name. Written to `/etc/hostname`, with a `127.0.1.1` entry in `/etc/hosts`.                                                                                         |
-| `timezone`        | `string`  | Time zone from `/usr/share/zoneinfo` (e.g. `"UTC"`, `"Europe/Berlin"`). `/etc/localtime` links to it. Needs `@core/tzdata`.                                                  |
-| `locale`          | `string`  | Default locale, `LANG` in `/etc/locale.conf` (e.g. `"en_US.UTF-8"`).                                                                                                         |
-| `locales`         | `list`    | Locales to generate. Defaults to `locale` plus every locale used in `locale_settings`. Selected in `/etc/locale.gen` and compiled with `locale-gen`.                          |
-| `locale_settings` | `table`   | Other `/etc/locale.conf` variables: `LANGUAGE` and `LC_*` (e.g. `{ LC_TIME = "en_GB.UTF-8" }`).                                                                               |
-| `keymap`          | `string`  | Console keymap, `KEYMAP` in `/etc/vconsole.conf` (e.g. `"de"`, `"us"`). Needs `@core/kbd`.                                                                                   |
-| `console_font`    | `string`  | Console font, `FONT` in `/etc/vconsole.conf` (e.g. `"ter-v16n"`). Needs `@core/kbd`.                                                                                         |
-| `keyboard`        | `table`   | Graphical keyboard layout: `layout`, `variant`, `model`, `options` (XKB names). Written to `/etc/X11/xorg.conf.d/00-keyboard.conf`, as `localectl set-x11-keymap` does.      |
-| `ntp`             | `boolean` | `true` enables network time synchronisation (`systemd-timesyncd`); `false` disables it.                                                                                      |
+| Field             | Type      | Description                                                                                                                                                                                   |
+| :---------------- | :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hostname`        | `string`  | The host name. Written to `/etc/hostname`, with a `127.0.1.1` entry in `/etc/hosts`.                                                                                                          |
+| `timezone`        | `string`  | Time zone from `/usr/share/zoneinfo` (e.g. `"UTC"`, `"Europe/Berlin"`). `/etc/localtime` links to it. Needs `@core/tzdata`.                                                                   |
+| `locale`          | `string`  | Default locale, `LANG` in `/etc/locale.conf` (e.g. `"en_US.UTF-8"`).                                                                                                                          |
+| `locales`         | `list`    | Locales to generate. Defaults to `locale` plus every locale used in `locale_settings`. Selected in `/etc/locale.gen` and compiled with `locale-gen`.                                          |
+| `locale_settings` | `table`   | Other `/etc/locale.conf` variables: `LANGUAGE` and `LC_*` (e.g. `{ LC_TIME = "en_GB.UTF-8" }`).                                                                                               |
+| `keymap`          | `string`  | Console keymap, `KEYMAP` in `/etc/vconsole.conf` (e.g. `"de"`, `"us"`). Needs `@core/kbd`.                                                                                                    |
+| `console_font`    | `string`  | Console font, `FONT` in `/etc/vconsole.conf` (e.g. `"ter-v16n"`). Needs `@core/kbd`.                                                                                                          |
+| `keyboard`        | `table`   | Graphical keyboard layout: `layout`, `variant`, `model`, `options` (XKB names). Written to `/etc/X11/xorg.conf.d/00-keyboard.conf`, as `localectl set-x11-keymap` does.                       |
+| `ntp`             | `boolean` | `true` enables network time synchronisation (`systemd-timesyncd`); `false` disables it.                                                                                                       |
 | `network`         | `string`  | `"networkd"`: DHCP on every wired interface with `systemd-networkd`, and name resolution through `systemd-resolved` (`/etc/resolv.conf` links to its stub). `"none"`: leave networking alone. |
-| `kernel_params`   | `string`  | Appended to the kernel command line in the bootloader.                                                                                                                       |
-| `desktop`         | `string`  | The desired desktop environment (e.g. `"kde"`, `"gnome"`, `"sway"`).                                                                                                         |
+| `kernel_params`   | `string`  | Appended to the kernel command line in the bootloader.                                                                                                                                        |
+| `desktop`         | `string`  | The desired desktop environment (e.g. `"kde"`, `"gnome"`, `"sway"`).                                                                                                                          |
 
 ```lua
 system({
@@ -119,12 +119,12 @@ packages({
 
 Manages system user accounts.
 
-| Field           | Type     | Description                                           |
-| :-------------- | :------- | :---------------------------------------------------- |
+| Field           | Type     | Description                                                                                                                                                                                                                  |
+| :-------------- | :------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `password_hash` | `string` | A one-way hash generated by `zoi system secret hash` (yescrypt, `$y$...`). Any hash PAM can check works, such as one from `mkpasswd` or `openssl passwd -6`. Argon2 hashes do not: libxcrypt, which PAM uses, has no Argon2. |
-| `groups`        | `list`   | Supplementary groups for the user.                    |
-| `shell`         | `string` | Path to the login shell (e.g. `"/usr/bin/zsh"`).      |
-| `home`          | `string` | Custom path for the home directory.                   |
+| `groups`        | `list`   | Supplementary groups for the user.                                                                                                                                                                                           |
+| `shell`         | `string` | Path to the login shell (e.g. `"/usr/bin/zsh"`).                                                                                                                                                                             |
+| `home`          | `string` | Custom path for the home directory.                                                                                                                                                                                          |
 
 ```lua
 users({
@@ -177,8 +177,8 @@ GIDs and memberships that a declarative file would otherwise fight on every appl
 
 Controls system-wide background services.
 
-| Field    | Type      | Description                                              |
-| :------- | :-------- | :------------------------------------------------------- |
+| Field    | Type      | Description                                                                        |
+| :------- | :-------- | :--------------------------------------------------------------------------------- |
 | `enable` | `boolean` | Whether to enable the service (and, on the live system, start it) via `systemctl`. |
 
 ```lua
