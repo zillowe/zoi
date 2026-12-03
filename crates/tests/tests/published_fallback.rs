@@ -31,7 +31,9 @@ fn commit(repo: &git2::Repository, root: &Path, content: &str, message: &str) {
     fs::write(&path, content).expect("write recipe");
 
     let mut index = repo.index().expect("index");
-    index.add_path(Path::new("core/tool/tool.pkg.lua")).expect("add");
+    index
+        .add_path(Path::new("core/tool/tool.pkg.lua"))
+        .expect("add");
     index.write().expect("write index");
     let tree_id = index.write_tree().expect("write tree");
     let tree = repo.find_tree(tree_id).expect("tree");
@@ -57,10 +59,20 @@ fn earlier_versions_come_from_git_history_newest_first() {
     let repo = git2::Repository::init(root).expect("git init");
 
     commit(&repo, root, &recipe("1.0.0", "first"), "Add tool 1.0.0");
-    commit(&repo, root, &recipe("1.1.0", "first"), "Update tool to 1.1.0");
+    commit(
+        &repo,
+        root,
+        &recipe("1.1.0", "first"),
+        "Update tool to 1.1.0"
+    );
     // A change that keeps the version is not another version.
     commit(&repo, root, &recipe("1.1.0", "second"), "Reword tool");
-    commit(&repo, root, &recipe("2.0.0", "second"), "Update tool to 2.0.0");
+    commit(
+        &repo,
+        root,
+        &recipe("2.0.0", "second"),
+        "Update tool to 2.0.0"
+    );
 
     let recipe_path = root.join("core/tool/tool.pkg.lua");
     let versions: Vec<String> =
