@@ -417,6 +417,7 @@ fn wrap_in_root<S: std::hash::BuildHasher>(
             bwrap.arg("--dev").arg("/dev");
             bwrap.arg("--proc").arg("/proc");
             bwrap.arg("--ro-bind").arg("/sys").arg("/sys");
+            bind_host_resolver(&mut bwrap, &actual_sysroot);
         }
     }
     bwrap.arg("--tmpfs").arg("/run");
@@ -456,6 +457,34 @@ fn wrap_in_root<S: std::hash::BuildHasher>(
     bwrap.args(args);
 
     Ok(bwrap)
+}
+
+/// Gives a build sandbox the host's DNS configuration.
+///
+/// Builds share the host's network (`--share-net`) so they can fetch sources,
+/// but a sysroot has its own `/etc/resolv.conf`: none at all, or the
+/// placeholder of its `filesystem` package, which a running system replaces.
+/// Either way it names no nameserver and every lookup fails. The host's file
+/// is bound read-only over it. bwrap can only mount onto an existing regular
+/// file, so a missing file or a symlink there is first replaced by an empty
+/// file; build sysroots are temporary.
+fn bind_host_resolver(bwrap: &mut Command, sysroot: &Path) {
+    let host_resolv = Path::new("/etc/resolv.conf");
+    if !host_resolv.exists() {
+        return;
+    }
+    let dest = sysroot.join("etc/resolv.conf");
+    let is_file = std::fs::symlink_metadata(&dest)
+        .is_ok_and(|meta| meta.file_type().is_file());
+    if !is_file {
+        let _ = std::fs::remove_file(&dest);
+        if std::fs::create_dir_all(sysroot.join("etc")).is_err()
+            || std::fs::write(&dest, b"").is_err()
+        {
+            return;
+        }
+    }
+    bwrap.arg("--ro-bind").arg(host_resolv).arg("/etc/resolv.conf");
 }
 
 /// Reports whether an environment variable name looks like it carries a secret

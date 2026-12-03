@@ -219,3 +219,70 @@ fn only_interactive_commands_keep_the_terminal() {
         "{interactive:?}"
     );
 }
+
+/// Build sandboxes share the host's network, so they must also get the
+/// host's resolver configuration: the sysroot's own `/etc/resolv.conf` (the
+/// `filesystem` package's placeholder, or a symlink) names no nameserver,
+/// and every download in `prepare()` failed to resolve its host.
+#[test]
+fn build_sandboxes_get_the_hosts_resolver() {
+    if !zoi_core::utils::command_exists("bwrap") {
+        eprintln!("skipping: bwrap not installed");
+        return;
+    }
+    if !Path::new("/etc/resolv.conf").exists() {
+        eprintln!("skipping: the host has no /etc/resolv.conf");
+        return;
+    }
+    let root = tempdir().expect("tempdir");
+    fs::create_dir_all(root.path().join("etc")).expect("mkdir");
+    // bwrap cannot mount onto a symlink: it must be replaced by a file.
+    std::os::unix::fs::symlink(
+        "../run/systemd/resolve/stub-resolv.conf",
+        root.path().join("etc/resolv.conf")
+    )
+    .expect("symlink");
+    let env: HashMap<String, String> = HashMap::new();
+
+    let args_of = |profile| -> Vec<String> {
+        wrap_command_in_root_with_profile(
+            root.path(),
+            Path::new("/bin/true"),
+            &[],
+            &env,
+            &[],
+            false,
+            profile
+        )
+        .expect("command should be built")
+        .get_args()
+        .map(OsStr::to_string_lossy)
+        .map(std::borrow::Cow::into_owned)
+        .collect()
+    };
+    let binds_resolver = |args: &[String]| {
+        args.windows(3).any(|w| {
+            matches!(
+                w,
+                [flag, src, dst]
+                    if flag == "--ro-bind"
+                        && src == "/etc/resolv.conf"
+                        && dst == "/etc/resolv.conf"
+            )
+        })
+    };
+
+    let build = args_of(RootProfile::Build);
+    assert!(binds_resolver(&build), "{build:?}");
+    assert!(
+        fs::symlink_metadata(root.path().join("etc/resolv.conf"))
+            .expect("resolv.conf")
+            .file_type()
+            .is_file(),
+        "the symlink must be replaced by a file bwrap can mount onto"
+    );
+
+    // Hooks, exec and shell run in the system itself, with its own DNS.
+    let system = args_of(RootProfile::System);
+    assert!(!binds_resolver(&system), "{system:?}");
+}
