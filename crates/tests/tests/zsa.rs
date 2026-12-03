@@ -156,7 +156,8 @@ fn test_build_command_bundles_zsa_then_builds_from_it() {
         fakeroot: false,
         pure: false,
         root_package: "@core/base:dev".to_string(),
-        no_zsa: false
+        no_zsa: false,
+        keep_zsa: false
     };
 
     zoi::cmd::package::build::run(args).expect("two-stage build failed");
@@ -210,7 +211,8 @@ fn test_build_command_no_zsa_skips_bundling() {
         fakeroot: false,
         pure: false,
         root_package: "@core/base:dev".to_string(),
-        no_zsa: true
+        no_zsa: true,
+        keep_zsa: false
     };
 
     zoi::cmd::package::build::run(args)
@@ -225,5 +227,49 @@ fn test_build_command_no_zsa_skips_bundling() {
     assert!(
         !root.join("my-pkg-1.0.0.zsa").exists(),
         "--no-zsa must not produce a .zsa bundle"
+    );
+}
+
+#[test]
+fn test_build_command_keep_zsa_keeps_bundle() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_current_dir(&root);
+    ctx.set_env_var("HOME", &root);
+
+    let pkg_lua = write_simple_pkg(&root);
+
+    let args = zoi::cmd::package::build::BuildCommand {
+        package_file: pkg_lua.clone(),
+        r#type: Some("source".to_string()),
+        platform: vec!["current".to_string()],
+        sub: None,
+        sign: None,
+        sign_mode: zoi::cmd::package::build::SignModeArg::Embed,
+        test: false,
+        output_dir: Some(root.clone()),
+        install_deps: false,
+        version_override: None,
+        method: "native".to_string(),
+        image: None,
+        fakeroot: false,
+        pure: false,
+        root_package: "@core/base:dev".to_string(),
+        no_zsa: false,
+        keep_zsa: true
+    };
+
+    zoi::cmd::package::build::run(args)
+        .expect("two-stage build with --keep-zsa failed");
+
+    let platform = zoi::utils::get_platform().expect("unwrap failed");
+    assert!(
+        root.join(format!("my-pkg-1.0.0-{platform}.zpa")).exists(),
+        ".zpa archive should still be built"
+    );
+    assert!(
+        root.join("my-pkg-1.0.0.zsa").exists(),
+        "--keep-zsa must copy the .zsa bundle into the output dir"
     );
 }

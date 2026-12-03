@@ -84,7 +84,8 @@ fn pure_args(package_file: PathBuf) -> BuildCommand {
         fakeroot: false,
         pure: true,
         root_package: "@core/base:dev".to_string(),
-        no_zsa: false
+        no_zsa: false,
+        keep_zsa: false
     }
 }
 
@@ -290,4 +291,39 @@ fn pure_build_still_rejects_docker_method() {
 
     let err = run(args).expect_err("docker + pure should be rejected");
     assert!(err.to_string().contains("--method docker"));
+}
+
+#[test]
+fn run_pure_requires_a_prepared_sysroot() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    sysroot::clear_sysroot();
+
+    let pkg = write_package(tmp.path(), &[]);
+    let err = zoi::pkg::package::bwrap::run_pure(
+        zoi::pkg::package::bwrap::PureBuild {
+            package_file: &pkg,
+            build_type: Some("source"),
+            platforms: &["current".to_string()],
+            sign_key: None,
+            sign_mode: zoi::pkg::types::SignMode::Embed,
+            output_dir: Some(tmp.path()),
+            version_override: None,
+            sub_packages: None,
+            fakeroot: false,
+            test: false,
+            no_zsa: false,
+            keep_zsa: true
+        }
+    )
+    .expect_err("a pure build without its sysroot must be refused");
+
+    // On Linux the missing sysroot is reported; elsewhere Bubblewrap itself
+    // is unavailable. Either way nothing may run on the host.
+    let msg = err.to_string();
+    assert!(
+        msg.contains("sysroot") || msg.contains("only supported on Linux"),
+        "unexpected error: {msg}"
+    );
 }

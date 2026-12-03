@@ -59,7 +59,8 @@ fn test_args(package_file: PathBuf) -> zoi::cmd::package::build::BuildCommand {
         fakeroot: false,
         pure: false,
         root_package: "@core/base:dev".to_string(),
-        no_zsa: false
+        no_zsa: false,
+        keep_zsa: false
     }
 }
 

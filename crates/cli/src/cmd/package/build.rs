@@ -99,7 +99,12 @@ pub struct BuildCommand {
     /// Skip creating an intermediate source bundle (.zsa) and build directly
     /// from the .pkg.lua file.
     #[arg(long)]
-    pub no_zsa: bool
+    pub no_zsa: bool,
+
+    /// Keep the intermediate source bundle (.zsa) in the output directory
+    /// instead of discarding it after the build.
+    #[arg(long, conflicts_with = "no_zsa")]
+    pub keep_zsa: bool
 }
 
 /// Run the package build command.
@@ -194,6 +199,27 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
         // build dependencies are always installed into it, with or without
         // --install-deps.
         install_dependency_sets(&dep_sets)?;
+
+        // Everything else, including bundling the `.zsa` (whose `prepare()`
+        // fetches, patches and vendors the sources) and the tests, runs
+        // inside the sysroot: on the host, `prepare()` would only find the
+        // host's tools, not the build dependencies just installed.
+        return crate::pkg::package::bwrap::run_pure(
+            crate::pkg::package::bwrap::PureBuild {
+                package_file: &args.package_file,
+                build_type: args.r#type.as_deref(),
+                platforms: &args.platform,
+                sign_key: args.sign.clone(),
+                sign_mode: args.sign_mode.into(),
+                output_dir: args.output_dir.as_deref(),
+                version_override: args.version_override.as_deref(),
+                sub_packages: args.sub.clone(),
+                fakeroot: args.fakeroot,
+                test: args.test,
+                no_zsa: args.no_zsa,
+                keep_zsa: args.keep_zsa
+            }
+        );
     } else if args.install_deps {
         install_dependencies_for_build(&args, args.test)?;
     }
@@ -207,8 +233,10 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
     // Two-stage build: bundle the package into a .zsa source archive first,
     // then build the distributable .zpa from that archive. The bundle is
     // temporary and discarded after the build. --no-zsa opts out and keeps
-    // the legacy direct-from-source behavior.
+    // the legacy direct-from-source behavior; --keep-zsa copies the bundle
+    // to the output directory once the build succeeds.
     let mut _temp_zsa_bundle = None;
+    let mut kept_zsa = None;
     if !args.no_zsa && args.package_file.to_string_lossy().ends_with(".pkg.lua")
     {
         let temp = tempfile::Builder::new()
@@ -234,6 +262,9 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
             }
 
             println!("{} Building from source bundle...", "::".bold().blue());
+            if args.keep_zsa {
+                kept_zsa = Some(zsa_path.clone());
+            }
             args.package_file = zsa_path;
             _temp_zsa_bundle = Some(temp);
         }
@@ -254,7 +285,21 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
         args.fakeroot,
         args.install_deps,
         args.test
-    )
+    )?;
+
+    if let (Some(zsa), Some(dir)) = (kept_zsa, args.output_dir.as_deref())
+        && let Some(name) = zsa.file_name()
+    {
+        let dest = dir.join(name);
+        std::fs::copy(&zsa, &dest)?;
+        println!(
+            "{} Kept source bundle: {}",
+            "::".bold().blue(),
+            dest.display()
+        );
+    }
+
+    Ok(())
 }
 
 /// Clears the global sysroot and the host package manager restriction set up

@@ -106,8 +106,10 @@ pub fn run(
         // package code, so the key and GPG_PASSWORD stay on the host and the
         // produced archives are signed after the sandbox exits.
         let archives_before = super::docker::snapshot_archives(&abs_output_dir);
+        // An absolute path: a sysroot sandbox starts in `/`, not in the
+        // package directory, so a bare file name would not be found there.
         let build_args = build_command_args(
-            package_filename,
+            format!("{container_workdir}/{package_filename}"),
             build_type,
             platforms,
             container_output_dir,
@@ -121,37 +123,19 @@ pub fn run(
         // Base bwrap arguments
         let sysroot = zoi_core::sysroot::get_sysroot();
 
-        let mut envs = std::collections::HashMap::new();
-        envs.insert(
-            "PATH".to_string(),
-            "/zoi_bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
-        );
-        envs.insert("ZOI_SKIP_LOCK".to_string(), "1".to_string());
-        envs.insert("HOME".to_string(), home_dir.display().to_string());
-
         let status = if let Some(root) = &sysroot {
-            println!(
-                "{} Isolated build using sysroot: {}",
-                "::".bold().yellow(),
-                root.display()
-            );
-
             let extra_binds = vec![
                 (package_dir.to_path_buf(), PathBuf::from(container_workdir)),
                 (abs_output_dir.clone(), PathBuf::from(container_output_dir)),
                 (zoi_exe_dir.to_path_buf(), PathBuf::from("/zoi_bin")),
             ];
-
-            let mut cmd = zoi_sandbox::wrap_command_in_root_with_profile(
+            run_in_sysroot(
                 root,
-                &PathBuf::from("/zoi_bin/zoi"),
+                &home_dir,
                 &build_args,
-                &envs,
                 &extra_binds,
-                fakeroot,
-                zoi_sandbox::RootProfile::Build
-            )?;
-            cmd.env_remove("GPG_PASSWORD").status()?
+                fakeroot
+            )?
         } else {
             // Base bwrap arguments for non-sysroot build
             let mut bwrap_args = vec![
@@ -273,6 +257,196 @@ pub fn run(
 
         Ok(())
     }
+}
+
+/// Options for [`run_pure`].
+pub struct PureBuild<'a> {
+    /// The `.pkg.lua` (or `.zsa`) file to build.
+    pub package_file: &'a Path,
+    /// The build type (e.g. `source`).
+    pub build_type: Option<&'a str>,
+    /// The platforms to build for.
+    pub platforms: &'a [String],
+    /// The key to sign the produced archives with, on the host.
+    pub sign_key: Option<String>,
+    /// How to attach the signatures.
+    pub sign_mode: zoi_core::types::SignMode,
+    /// Where to write the archives (defaults to the package's directory).
+    pub output_dir: Option<&'a Path>,
+    /// Overrides the package version.
+    pub version_override: Option<&'a str>,
+    /// The sub-packages to build.
+    pub sub_packages: Option<Vec<String>>,
+    /// Force root ownership in the built archives.
+    pub fakeroot: bool,
+    /// Run the package's tests before building.
+    pub test: bool,
+    /// Build directly from the `.pkg.lua`, without a `.zsa` bundle.
+    pub no_zsa: bool,
+    /// Keep the `.zsa` bundle in the output directory.
+    pub keep_zsa: bool
+}
+
+/// Runs a whole `--pure` build inside the sysroot: bundling the source
+/// archive (which runs `prepare()`, so fetching, patching and vendoring) as
+/// well as building and packaging. Nothing of the package runs on the host,
+/// so it only sees the sysroot's packages, never the host's tools.
+///
+/// The sysroot must already be set up (`zoi_core::sysroot::set_sysroot`)
+/// with the root package and the build dependencies installed.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - Not running on Linux, or no sysroot is set.
+/// - The build fails inside the sandbox.
+/// - Signing the produced archives fails.
+pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = opts;
+        return Err(anyhow!(
+            "Bubblewrap ('bwrap') is only supported on Linux."
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::path::PathBuf;
+
+        use colored::Colorize;
+
+        let root = zoi_core::sysroot::get_sysroot().ok_or_else(|| {
+            anyhow!("A --pure build needs its sysroot to be set up first.")
+        })?;
+
+        println!(
+            "{} Bundling and building inside the pure sysroot...",
+            "::".bold().blue()
+        );
+
+        let abs_package_file = opts.package_file.canonicalize()?;
+        let package_dir = abs_package_file.parent().ok_or_else(|| {
+            anyhow!("Could not get parent directory of package file")
+        })?;
+        let abs_output_dir = if let Some(dir) = opts.output_dir {
+            if !dir.exists() {
+                std::fs::create_dir_all(dir)?;
+            }
+            dir.canonicalize()?
+        } else {
+            package_dir.to_path_buf()
+        };
+
+        let container_workdir = "/work";
+        let container_output_dir = "/output";
+
+        let zoi_exe = std::env::current_exe()?;
+        let zoi_exe_dir = zoi_exe
+            .parent()
+            .ok_or_else(|| anyhow!("Could not get zoi executable directory"))?;
+        let home_dir = zoi_core::utils::get_user_home()
+            .ok_or_else(|| anyhow!("Could not get home directory"))?;
+
+        let package_filename = abs_package_file
+            .file_name()
+            .ok_or_else(|| anyhow!("Invalid package file name"))?
+            .to_string_lossy()
+            .into_owned();
+
+        let archives_before = super::docker::snapshot_archives(&abs_output_dir);
+        // The inner build is the plain two-stage `zoi package build`: given
+        // the `.pkg.lua`, it bundles the `.zsa` itself, inside the sandbox.
+        // The dependencies are already in the sysroot.
+        let mut build_args = build_command_args(
+            format!("{container_workdir}/{package_filename}"),
+            opts.build_type,
+            opts.platforms,
+            container_output_dir,
+            opts.version_override,
+            opts.sub_packages,
+            opts.fakeroot,
+            false,
+            opts.test
+        );
+        if opts.no_zsa {
+            build_args.push("--no-zsa".to_string());
+        }
+        if opts.keep_zsa {
+            build_args.push("--keep-zsa".to_string());
+        }
+
+        let extra_binds = vec![
+            (package_dir.to_path_buf(), PathBuf::from(container_workdir)),
+            (abs_output_dir.clone(), PathBuf::from(container_output_dir)),
+            (zoi_exe_dir.to_path_buf(), PathBuf::from("/zoi_bin")),
+        ];
+        let status = run_in_sysroot(
+            &root,
+            &home_dir,
+            &build_args,
+            &extra_binds,
+            opts.fakeroot
+        )?;
+
+        if !status.success() {
+            return Err(anyhow!(
+                "Bubblewrap build failed with exit code {:?}",
+                status.code()
+            ));
+        }
+
+        println!("{}", "Bubblewrap build successful!".green());
+
+        if let Some(key_id) = opts.sign_key {
+            super::docker::sign_new_archives(
+                &abs_output_dir,
+                &archives_before,
+                &key_id,
+                opts.sign_mode
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Runs `zoi` with `args` inside the sysroot `root`, with the package and
+/// output directories and the Zoi binary bound in by `extra_binds`.
+#[cfg(target_os = "linux")]
+fn run_in_sysroot(
+    root: &Path,
+    home_dir: &Path,
+    args: &[String],
+    extra_binds: &[(std::path::PathBuf, std::path::PathBuf)],
+    fakeroot: bool
+) -> Result<std::process::ExitStatus> {
+    use colored::Colorize;
+
+    println!(
+        "{} Isolated build using sysroot: {}",
+        "::".bold().yellow(),
+        root.display()
+    );
+
+    let mut envs = std::collections::HashMap::new();
+    envs.insert(
+        "PATH".to_string(),
+        "/zoi_bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
+    );
+    envs.insert("ZOI_SKIP_LOCK".to_string(), "1".to_string());
+    envs.insert("HOME".to_string(), home_dir.display().to_string());
+
+    let mut cmd = zoi_sandbox::wrap_command_in_root_with_profile(
+        root,
+        Path::new("/zoi_bin/zoi"),
+        args,
+        &envs,
+        extra_binds,
+        fakeroot,
+        zoi_sandbox::RootProfile::Build
+    )?;
+    Ok(cmd.env_remove("GPG_PASSWORD").status()?)
 }
 
 #[cfg(any(target_os = "linux", test))]
