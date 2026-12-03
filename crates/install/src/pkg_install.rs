@@ -629,7 +629,7 @@ pub fn run(
     };
 
     let platform = utils::get_platform()?;
-    let metadata = zoi_lua::parser::parse_lua_package_for_platform(
+    let mut metadata = zoi_lua::parser::parse_lua_package_for_platform(
         pkg_lua_path.to_str().ok_or_else(|| {
             anyhow!(
                 "Path contains invalid UTF-8 characters: {}",
@@ -641,6 +641,7 @@ pub fn run(
         Some(scope),
         true
     )?;
+    narrow_bins_to_subs(&mut metadata, &own_subs);
 
     // Only the root `manifest.json` recorded during extraction counts; a file
     // that merely ended up at that path some other way is ignored.
@@ -1115,6 +1116,31 @@ fn finalize_installation(
     }
 
     Ok(())
+}
+
+/// Narrows `metadata.bins` to the programs of the sub-packages this install
+/// produces (`subs`), as [`types::Package::apply_sub_package`] does for each:
+/// the package file in an archive declares the whole package, so without
+/// this a library sub-package such as `gcc:libgcc` tried to link all of
+/// gcc's programs, which only `gcc:main` ships, and warned about each.
+pub fn narrow_bins_to_subs(
+    metadata: &mut types::Package,
+    subs: &[Option<String>]
+) {
+    if metadata.sub_bins.is_none() || subs.is_empty() {
+        return;
+    }
+    let mut bins: Vec<String> = Vec::new();
+    for sub in subs {
+        let mut narrowed = metadata.clone();
+        narrowed.apply_sub_package(sub.as_deref());
+        for bin in narrowed.bins.unwrap_or_default() {
+            if !bins.contains(&bin) {
+                bins.push(bin);
+            }
+        }
+    }
+    metadata.bins = Some(bins);
 }
 
 /// Extracts and installs a pooled ZPA package using its manifest

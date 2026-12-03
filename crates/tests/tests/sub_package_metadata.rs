@@ -161,3 +161,35 @@ fn a_bare_request_is_the_same_solver_package_as_its_default_sub_package() {
         "a package without sub-packages has no sub-package"
     );
 }
+
+/// Installing a sub-package from an archive links only that sub-package's
+/// programs: the archive's package file declares the whole package, and
+/// `gcc:libgcc` used to warn about every one of gcc's programs.
+#[test]
+fn archive_installs_link_only_their_sub_packages_bins() {
+    use zoi::pkg::install::pkg_install::narrow_bins_to_subs;
+
+    let pkg = parse(SPLIT);
+    let bins_for = |subs: &[Option<String>]| {
+        let mut narrowed = pkg.clone();
+        narrow_bins_to_subs(&mut narrowed, subs);
+        narrowed.bins.unwrap_or_default()
+    };
+
+    // A library sub-package declared with `libs = {}` links nothing.
+    assert!(bins_for(&[Some("libs".to_string())]).is_empty());
+    assert_eq!(bins_for(&[Some("daemon".to_string())]), vec!["splitd"]);
+    // A sub-package without its own `sub_bins` keeps the package's `bins`,
+    // and so does the main archive (no sub-package requested).
+    assert_eq!(bins_for(&[Some("main".to_string())]), vec!["split"]);
+    assert_eq!(bins_for(&[None]), vec!["split"]);
+    // Several sub-packages at once link the union, once each.
+    assert_eq!(
+        bins_for(&[
+            Some("main".to_string()),
+            Some("daemon".to_string()),
+            Some("libs".to_string())
+        ]),
+        vec!["split", "splitd"]
+    );
+}
