@@ -9,6 +9,8 @@ pub mod archive_trust;
 pub mod create;
 /// Module for installing dependencies.
 pub mod dep_install;
+/// Falling back to a package's last published build in `--pure` sysroots.
+pub mod published;
 /// Module for the main installer logic.
 pub mod installer;
 /// Module for managing lockfiles.

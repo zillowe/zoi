@@ -29,6 +29,7 @@ zoi-project.workspace = true
 zoi-resolver.workspace = true
 zoi-telemetry.workspace = true
 anyhow.workspace = true
+git2.workspace = true
 colored.workspace = true
 indicatif.workspace = true
 pubgrub.workspace = true

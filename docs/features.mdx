@@ -574,7 +574,7 @@ Build, create, and manage Zoi packages.
   - `--method <native|bwrap|docker>`: The build method to use (default: `native`). `bwrap` runs the build inside a bubblewrap sandbox.
   - `--image <IMAGE>`: The Docker image to use for the build (required for `--method docker`).
   - `--fakeroot`: Force root ownership (UID/GID 0) in the built archive.
-  - `--pure`: Build in a clean, isolated sysroot (implies `bwrap`). The base package (`--root-package`) and the package's build dependencies are installed into the sysroot, and everything that runs package code (bundling the `.zsa`, so `prepare()`, the tests and the build) runs inside it. Only `zoi:` dependencies are allowed, including nested ones; host package managers are rejected.
+  - `--pure`: Build in a clean, isolated sysroot (implies `bwrap`). The base package (`--root-package`) and the package's build dependencies are installed into the sysroot, and everything that runs package code (bundling the `.zsa`, so `prepare()`, the tests and the build) runs inside it. Only `zoi:` dependencies are allowed, including nested ones; host package managers are rejected. A dependency whose current version is not published yet (such as the package being built, after a version bump) is installed at its last published version, found in the registry's Git history.
   - `--root-package <PACKAGE>`: The base package to install into the sysroot when using `--pure` (default: `@core/base:dev`).
 - `test <package_file>`: Run tests for a package. This command accepts the same arguments as `build`.
   - `--type <TYPE>`: The build type to use for testing. If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type.

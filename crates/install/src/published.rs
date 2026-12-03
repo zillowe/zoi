@@ -1,0 +1,216 @@
+//! Falling back to a package's last published build in `--pure` sysroots.
+//!
+//! A `--pure` build starts from an empty sysroot and installs `@core/base:dev`
+//! and the build dependencies into it from their prebuilt archives. When one
+//! of those packages gets a new version, its recipe reaches the registry
+//! before CI has built and published the archive for it, and that archive is
+//! sometimes what the very build needs: building a new Zoi, glibc or Rust
+//! needs the previous one in the sysroot. Downloading the new version's
+//! archive then fails, and the build can never start.
+//!
+//! A distribution builds such a package with its previous build installed.
+//! For registries synced as a Git clone, Zoi finds that build in the recipe's
+//! history: the versions the recipe had before, newest first, and the first of
+//! them whose archive the registry has published. Shallow clones and `.zrepo`
+//! snapshots carry no history, so they keep failing as before.
+
+use std::path::Path;
+
+use colored::Colorize;
+use zoi_core::{types, utils};
+
+use crate::plan::{InstallAction, PrebuiltDetails};
+use crate::resolver::InstallNode;
+
+/// How many earlier versions of a recipe are tried at most.
+const MAX_PREVIOUS_VERSIONS: usize = 5;
+
+/// How many commits of the registry's history are searched at most.
+const MAX_COMMITS: usize = 5000;
+
+/// Whether the archive `info` names is known to be missing from the registry:
+/// its small `.hash` file (or, without one, the archive) answers 404 Not
+/// Found.
+///
+/// Anything else, a network error included, counts as published, so this
+/// never stands in the way of a download that would have worked.
+#[must_use]
+pub fn archive_missing(info: &types::PrebuiltInfo) -> bool {
+    let Ok(client) = utils::get_http_client() else {
+        return false;
+    };
+    let response = match info.hash_url.as_deref() {
+        Some(hash_url) => client.get(hash_url).send(),
+        None => client.head(&info.final_url).send()
+    };
+    response.is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND)
+}
+
+/// The packages the recipe at `recipe` described in its registry's Git
+/// history, newest first: one per earlier version other than `current`, at
+/// most `limit` of them. Empty when the recipe is not in a Git clone with
+/// history (a shallow clone, a `.zrepo` snapshot, a local file).
+#[must_use]
+pub fn previous_versions(
+    recipe: &Path,
+    platform: &str,
+    current: &str,
+    limit: usize
+) -> Vec<types::Package> {
+    let mut found: Vec<types::Package> = Vec::new();
+    let Some(dir) = recipe.parent() else {
+        return found;
+    };
+    let Ok(repo) = git2::Repository::discover(dir) else {
+        return found;
+    };
+    if repo.is_shallow() {
+        eprintln!(
+            "{} The registry at {} is a shallow clone, so the earlier \
+             versions of {} cannot be looked up.",
+            "Note:".yellow(),
+            repo.workdir().unwrap_or(dir).display(),
+            recipe.display()
+        );
+        return found;
+    }
+    let (Some(workdir), Some(file_name)) = (repo.workdir(), recipe.file_name())
+    else {
+        return found;
+    };
+    let (Ok(workdir), Ok(recipe_abs)) =
+        (workdir.canonicalize(), recipe.canonicalize())
+    else {
+        return found;
+    };
+    let Ok(relative) = recipe_abs.strip_prefix(&workdir) else {
+        return found;
+    };
+    let Ok(mut walk) = repo.revwalk() else {
+        return found;
+    };
+    // Newest first; topological order keeps commits made in the same second
+    // in history order.
+    if walk.push_head().is_err()
+        || walk
+            .set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
+            .is_err()
+    {
+        return found;
+    }
+    let Ok(scratch) = tempfile::Builder::new().prefix("zoi-history-").tempdir()
+    else {
+        return found;
+    };
+    let scratch_recipe = scratch.path().join(file_name);
+
+    let mut last_blob = None;
+    for oid in walk.flatten().take(MAX_COMMITS) {
+        let Some(blob_id) = repo
+            .find_commit(oid)
+            .and_then(|commit| commit.tree())
+            .and_then(|tree| tree.get_path(relative))
+            .ok()
+            .map(|entry| entry.id())
+        else {
+            continue;
+        };
+        // Most commits leave the recipe alone: only parse each copy once.
+        if last_blob == Some(blob_id) {
+            continue;
+        }
+        last_blob = Some(blob_id);
+        let Ok(blob) = repo.find_blob(blob_id) else {
+            continue;
+        };
+        if std::fs::write(&scratch_recipe, blob.content()).is_err() {
+            continue;
+        }
+        let Some(path) = scratch_recipe.to_str() else {
+            break;
+        };
+        // An old recipe may not evaluate on its own (it may read a file next
+        // to it that has since changed); such a version is skipped.
+        let Ok(pkg) = zoi_lua::parser::parse_lua_package_for_platform(
+            path, platform, None, None, true
+        ) else {
+            continue;
+        };
+        let Some(version) = pkg.version.clone() else {
+            continue;
+        };
+        if version == current
+            || found.iter().any(|p| p.version.as_deref() == Some(&version))
+        {
+            continue;
+        }
+        found.push(pkg);
+        if found.len() >= limit {
+            break;
+        }
+    }
+    found
+}
+
+/// For a `--pure` sysroot: when `node`'s archive is missing from the
+/// registry, the node and action that install its last published version
+/// instead, found in the recipe's Git history (see the module documentation).
+///
+/// `None` when the archive is there, when `action` does not download one, or
+/// when no earlier published version is found; the caller then installs
+/// `node` as planned.
+#[must_use]
+pub fn last_published_fallback(
+    node: &InstallNode,
+    action: &InstallAction
+) -> Option<(InstallNode, InstallAction)> {
+    let InstallAction::DownloadAndInstall(details) = action else {
+        return None;
+    };
+    if !archive_missing(&details.info) {
+        return None;
+    }
+    let platform = utils::get_platform().ok()?;
+    let previous = previous_versions(
+        Path::new(&node.source),
+        &platform,
+        &node.version,
+        MAX_PREVIOUS_VERSIONS
+    );
+    for old in previous {
+        let version = old.version.clone()?;
+        let mut candidate = node.clone();
+        candidate.version.clone_from(&version);
+        candidate.revision.clone_from(&old.revision);
+        candidate.pkg.version = Some(version.clone());
+        candidate.pkg.revision.clone_from(&old.revision);
+        let Ok(Some(info)) = crate::util::find_prebuilt_info(&candidate) else {
+            continue;
+        };
+        if archive_missing(&info) {
+            continue;
+        }
+        println!(
+            "{} {} {} is not published yet; installing its last published \
+             version, {}, to build with.",
+            "::".bold().yellow(),
+            node.pkg.name.cyan(),
+            node.version,
+            version.green()
+        );
+        let (download_size, installed_size) = crate::util::get_package_sizes(
+            &candidate.pkg,
+            &candidate.registry_handle,
+            &version
+        );
+        return Some((
+            candidate,
+            InstallAction::DownloadAndInstall(PrebuiltDetails {
+                info,
+                download_size,
+                installed_size
+            })
+        ));
+    }
+    None
+}

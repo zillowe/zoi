@@ -439,6 +439,17 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
             let action = install_plan.get(&id).ok_or_else(|| {
                 anyhow!("Could not find install action for {id}")
             })?;
+            // A `--pure` sysroot can need a package whose new version is not
+            // built yet (to build that very version): install the last
+            // published one instead.
+            let fallback = if zoi_core::sysroot::host_managers_denied() {
+                crate::published::last_published_fallback(node, action)
+            } else {
+                None
+            };
+            let (node, action) = fallback
+                .as_ref()
+                .map_or((node, action), |(node, action)| (node, action));
             crate::installer::install_node(
                 node, action, m, None, yes, true, true, false, false
             )?;
