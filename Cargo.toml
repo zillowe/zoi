@@ -29,7 +29,7 @@ members = [
 default-members = ["crates/zoi-rs"]
 
 [workspace.package]
-version = "1.29.39"
+version = "1.29.40"
 edition = "2024"
 rust-version = "1.95.0"
 description = "Advanced Package Manager & Environment Orchestrator"
@@ -196,27 +196,27 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "ge
 yescrypt = { version = "0.1.0", default-features = false, features = ["getrandom"] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 
-zoi-common = { path = "crates/common", version = "1.29.39" }
-zoi-core = { path = "crates/core", version = "1.29.39" }
-zoi-hooks = { path = "crates/hooks", version = "1.29.39" }
-zoi-lua = { path = "crates/lua", version = "1.29.39" }
-zoi-purl = { path = "crates/purl", version = "1.29.39" }
-zoi-resolver = { path = "crates/resolver", version = "1.29.39" }
-zoi-sandbox = { path = "crates/sandbox", version = "1.29.39" }
-zoi-telemetry = { path = "crates/telemetry", version = "1.29.39" }
-zoi-project = { path = "crates/project", version = "1.29.39" }
-zoi-cli = { path = "crates/cli", version = "1.29.39" }
-zoi-db = { path = "crates/db", version = "1.29.39" }
-zoi-audit = { path = "crates/audit", version = "1.29.39" }
-zoi-deps = { path = "crates/dependencies", version = "1.29.39" }
-zoi-install = { path = "crates/install", version = "1.29.39" }
-zoi-package = { path = "crates/package", version = "1.29.39" }
-zoi-sync = { path = "crates/sync", version = "1.29.39" }
-zoi-uninstall = { path = "crates/uninstall", version = "1.29.39" }
-zoi-transaction = { path = "crates/transaction", version = "1.29.39" }
-zoi-plugins = { path = "crates/plugins", version = "1.29.39" }
-zoi-system = { path = "crates/system", version = "1.29.39" }
-zoi = { path = "crates/zoi-rs", version = "1.29.39", package = "zoi-rs" }
+zoi-common = { path = "crates/common", version = "1.29.40" }
+zoi-core = { path = "crates/core", version = "1.29.40" }
+zoi-hooks = { path = "crates/hooks", version = "1.29.40" }
+zoi-lua = { path = "crates/lua", version = "1.29.40" }
+zoi-purl = { path = "crates/purl", version = "1.29.40" }
+zoi-resolver = { path = "crates/resolver", version = "1.29.40" }
+zoi-sandbox = { path = "crates/sandbox", version = "1.29.40" }
+zoi-telemetry = { path = "crates/telemetry", version = "1.29.40" }
+zoi-project = { path = "crates/project", version = "1.29.40" }
+zoi-cli = { path = "crates/cli", version = "1.29.40" }
+zoi-db = { path = "crates/db", version = "1.29.40" }
+zoi-audit = { path = "crates/audit", version = "1.29.40" }
+zoi-deps = { path = "crates/dependencies", version = "1.29.40" }
+zoi-install = { path = "crates/install", version = "1.29.40" }
+zoi-package = { path = "crates/package", version = "1.29.40" }
+zoi-sync = { path = "crates/sync", version = "1.29.40" }
+zoi-uninstall = { path = "crates/uninstall", version = "1.29.40" }
+zoi-transaction = { path = "crates/transaction", version = "1.29.40" }
+zoi-plugins = { path = "crates/plugins", version = "1.29.40" }
+zoi-system = { path = "crates/system", version = "1.29.40" }
+zoi = { path = "crates/zoi-rs", version = "1.29.40", package = "zoi-rs" }
 
 [workspace.dependencies.winreg]
 version = "0.56.0"
