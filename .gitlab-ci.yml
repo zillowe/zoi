@@ -447,9 +447,10 @@ sentry:release:
     GIT_DEPTH: 0
     SENTRY_URL: "https://de.sentry.io"
   before_script:
-    # sentry-cli 4 links against libatomic, which ubuntu:latest lacks.
+    # The Sentry CLI 4 binary links against libatomic, which ubuntu:latest lacks.
     - apt-get update -yq && apt-get install -yq git curl libatomic1
     - curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_INSTALL_DIR=/usr/local/bin bash
+    - sentry --version
   script:
     - |
       set -euo pipefail
@@ -457,10 +458,10 @@ sentry:release:
       COMMIT=$(git rev-parse --short=10 HEAD)
       export SENTRY_RELEASE="zoi@${APP_VERSION}+${COMMIT}"
       echo "Creating Sentry release $SENTRY_RELEASE..."
-      sentry-cli releases new "$SENTRY_RELEASE"
-      sentry-cli releases set-commits --auto "$SENTRY_RELEASE" || echo "set-commits skipped (link the GitLab repo under Sentry Organization Settings > Integrations for automatic commit matching)"
-      sentry-cli releases finalize "$SENTRY_RELEASE"
-      sentry-cli releases deploys "$SENTRY_RELEASE" new -e production
+      sentry release create "$SENTRY_RELEASE"
+      sentry release set-commits "$SENTRY_RELEASE" --auto || echo "set-commits skipped (link the GitLab repo under Sentry Organization Settings > Integrations for automatic commit matching)"
+      sentry release finalize "$SENTRY_RELEASE"
+      sentry release deploy "$SENTRY_RELEASE" production
   rules:
     - if: $CI_COMMIT_TAG
 
