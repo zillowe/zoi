@@ -274,7 +274,7 @@ pub fn build_with_options(
                         "build",
                         zoi_core::types::Scope::User,
                         true,
-                        true,
+                        false,
                         &processed,
                         &mut installed,
                         None

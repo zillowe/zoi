@@ -213,7 +213,7 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
             "pure-root",
             crate::pkg::types::Scope::System,
             true,
-            true,
+            false,
             &std::sync::Mutex::new(std::collections::HashSet::new()),
             &mut Vec::new(),
             None
@@ -375,12 +375,15 @@ fn install_dependency_sets(dep_sets: &[Vec<String>]) -> Result<()> {
         for dep_str in dep_strings {
             let dep =
                 crate::pkg::dependencies::parse_dependency_string(dep_str)?;
+            // Optional dependencies stay out: a build gets exactly what it
+            // declares, and an optional entry can point back at its own
+            // package (`glib2:main` -> `glib2:devel` -> `glib2:main`).
             crate::pkg::install::dep_install::install_dependency(
                 &dep,
                 "build",
                 scope,
                 true,
-                true,
+                false,
                 &processed,
                 &mut installed,
                 None

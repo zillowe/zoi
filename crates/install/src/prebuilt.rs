@@ -107,7 +107,7 @@ pub fn build_archive(
                 &pkg.name,
                 pkg.scope,
                 true,
-                true,
+                false,
                 &processed,
                 &mut installed,
                 None
