@@ -381,9 +381,15 @@ generate_notes:
   variables:
     GIT_DEPTH: 0
     GCT_API_KEY: $GCT_API_KEY_GOOGLE
+  # Use the Zoi this pipeline just built, not the previous release, so a
+  # release never depends on a bug that it is the one to fix.
+  needs:
+    - job: build:linux-amd64
+      artifacts: true
   before_script:
     - apt-get update -y && apt-get install -y curl git tar zstd grep sed gnupg coreutils
-    - curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash
+    - install -m 755 target/x86_64-unknown-linux-gnu/release/zoi /usr/local/bin/zoi
+    - zoi --version
     - export PATH="$HOME/.local/bin:$PATH"
     # The job runs as root, where Zoi's default database is the system one;
     # syncing there lets released Zoi versions resolve the package.
