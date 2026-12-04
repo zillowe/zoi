@@ -37,7 +37,9 @@ pub enum PgpCommands {
     /// Verify a file's detached signature
     Verify(VerifySig),
     /// Generate a post-quantum (ML-DSA-87+Ed448) signing key
-    Generate(GenerateKey)
+    Generate(GenerateKey),
+    /// Sign a file with one or more secret keys (detached signature)
+    Sign(SignFile)
 }
 
 /// Arguments for the add-key command.
@@ -135,6 +137,24 @@ pub struct GenerateKey {
     pub no_passphrase: bool
 }
 
+/// Arguments for the sign command.
+#[derive(Parser, Debug)]
+pub struct SignFile {
+    /// Path to the file to sign
+    #[arg(long)]
+    pub file: String,
+
+    /// Secret key file(s) to sign with, comma-separated (or env:VAR); add
+    /// `#VAR` to a key whose passphrase is in VAR instead of
+    /// `ZOI_SIGNING_PASSWORD`
+    #[arg(long)]
+    pub key: String,
+
+    /// Where to write the detached signature (defaults to <FILE>.sig)
+    #[arg(long, short = 'o')]
+    pub output: Option<String>
+}
+
 /// Run the PGP management command.
 ///
 /// # Errors
@@ -200,6 +220,17 @@ pub fn run(args: PgpCommand) -> Result<()> {
         }
         PgpCommands::Generate(generate_args) => {
             generate_key(&generate_args)?;
+        }
+        PgpCommands::Sign(sign_args) => {
+            let output = sign_args
+                .output
+                .unwrap_or_else(|| format!("{}.sig", sign_args.file));
+            pkg::pgp::sign_detached(
+                Path::new(&sign_args.file),
+                Path::new(&output),
+                &sign_args.key
+            )?;
+            println!("Signed {} -> {output}", sign_args.file);
         }
     }
     Ok(())

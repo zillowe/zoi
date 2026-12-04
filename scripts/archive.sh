@@ -96,10 +96,19 @@ function append_source_archive_checksum() {
         >>"$destination"
 }
 
+# Every published file gets a classical signature (`<file>.asc`, gpg with
+# zillowe-main) and, when ZOI_PQ_SIGNING_KEY_FILE is set, a post-quantum one
+# (`<file>.sig.pq`, ML-DSA-87+Ed448 with zillowe-main-pq) made by the Zoi this
+# pipeline built ($ZOI_BIN). `zoi upgrade` checks the .sig.pq first.
 function sign_file() {
     local file_to_sign=$1
     echo -e "${CYAN}  -> Signing ${file_to_sign}...${NC}"
     echo "${GPG_PASSPHRASE_B32}" | base32 -d | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign "$file_to_sign"
+    if [ -n "${ZOI_PQ_SIGNING_KEY_FILE:-}" ]; then
+        "${ZOI_BIN:-zoi}" pgp sign --file "$file_to_sign" \
+            --key "${ZOI_PQ_SIGNING_KEY_FILE}#ZOI_PQ_SIGNING_PASSWORD" \
+            --output "${file_to_sign}.sig.pq" >/dev/null
+    fi
 }
 
 check_command "7z"
@@ -329,7 +338,7 @@ echo -e "${CYAN}🔐 Generating sha512 checksums...${NC}"
 (
     cd "$ARCHIVE_DIR" || exit 1
     find . -maxdepth 1 -type f -not -name "checksums.txt" \
-        -not -name "checksums-256.txt" -not -name "*.asc" \
+        -not -name "checksums-256.txt" -not -name "*.asc" -not -name "*.sig.pq" \
         -exec sha512sum {} +
 ) >"$CHECKSUM_FILE"
 cat "$BIN_CHECKSUMS" >>"$CHECKSUM_FILE"
@@ -352,7 +361,7 @@ echo -e "${CYAN}🔐 Generating sha256 checksums...${NC}"
 (
     cd "$ARCHIVE_DIR" || exit 1
     find . -maxdepth 1 -type f -not -name "checksums-256.txt" \
-        -not -name "checksums.txt" -not -name "*.asc" \
+        -not -name "checksums.txt" -not -name "*.asc" -not -name "*.sig.pq" \
         -exec sha256sum {} +
 ) >"$CHECKSUM_SHA256_FILE"
 

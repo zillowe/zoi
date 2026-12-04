@@ -13,6 +13,8 @@ use openpgp::parse::Parse;
 use openpgp::policy::StandardPolicy;
 use openpgp::serialize::SerializeInto;
 use openpgp::types::PublicKeyAlgorithm;
+
+mod common;
 use tempfile::tempdir;
 use zoi_core::pgp::{self, sequoia_openpgp as openpgp};
 
@@ -253,5 +255,35 @@ fn public_key_cannot_sign_and_missing_keys_are_reported() {
         pgp::sign_detached_with_password(&data_path, &sig_path, " , ", None)
             .is_err(),
         "an empty key list must fail"
+    );
+}
+
+#[test]
+fn each_key_can_have_its_own_passphrase() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempdir().expect("tempdir");
+    let classic = classical_key(dir.path(), "classic");
+    let pq = post_quantum_key(dir.path(), "pq", Some("pq passphrase"));
+    ctx.set_env_var("ZOI_TEST_PQ_PASSWORD", "pq passphrase");
+
+    // The classical key is unencrypted; the post-quantum key names the
+    // variable that holds its own passphrase.
+    let keys = format!(
+        "{},{}#ZOI_TEST_PQ_PASSWORD",
+        classic.secret_path.display(),
+        pq.secret_path.display()
+    );
+    let signature = sign(dir.path(), &keys, Some("unused default"));
+    verify(&signature, &[&classic], false).expect("classical signature");
+    verify(&signature, &[&pq], true).expect("post-quantum signature");
+
+    let missing =
+        format!("{}#ZOI_TEST_UNSET_PASSWORD", pq.secret_path.display());
+    let data_path = dir.path().join("data");
+    let sig_path = dir.path().join("data.sig");
+    assert!(
+        pgp::sign_detached_with_password(&data_path, &sig_path, &missing, None)
+            .is_err(),
+        "an unset passphrase variable must fail"
     );
 }

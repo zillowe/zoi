@@ -39,6 +39,13 @@ struct GitLabRelease {
 /// formatting a borrowed slice of the dependency.
 const BRANCH_NAMES: [&str; 4] = ["Prod", "Dev", "Spec", "Pub"];
 
+/// Built-in key that makes the post-quantum release signatures
+/// (`<asset>.sig.pq`, ML-DSA-87+Ed448).
+const RELEASE_PQ_KEY: &str = "zillowe-main-pq";
+
+/// Built-in key that makes the classical release signatures (`<asset>.asc`).
+const RELEASE_KEY: &str = "zillowe-main";
+
 /// Projects a ZFVM version onto the `SemVer` string used for the bsdiff patch
 /// naming that `scripts/archive.sh` writes.
 ///
@@ -262,6 +269,82 @@ fn get_platform_info() -> Result<(&'static str, &'static str)> {
         }
     };
     Ok((os, arch))
+}
+
+/// Verifies the release's `checksums.txt` against Zoi's built-in release keys.
+///
+/// The post-quantum signature (`checksums.txt.sig.pq`) is tried first. If it
+/// is missing or does not verify, the classical one (`checksums.txt.asc`) is
+/// checked instead, unless the policy requires post-quantum signatures
+/// (`require_post_quantum`), in which case the upgrade stops.
+fn verify_checksums_signature(base_url: &str, checksums: &[u8]) -> Result<()> {
+    let require_pq = crate::pgp::post_quantum_required();
+    match verify_release_signature(
+        base_url,
+        checksums,
+        "checksums.txt.sig.pq",
+        RELEASE_PQ_KEY,
+        true
+    ) {
+        Ok(()) => {
+            println!(
+                "{} checksums.txt signature verified (post-quantum, {})",
+                "::".bold().green(),
+                RELEASE_PQ_KEY
+            );
+            return Ok(());
+        }
+        Err(e) if require_pq => {
+            return Err(anyhow!(
+                "The post-quantum signature of checksums.txt could not be \
+                 verified, and post-quantum signatures are required: {e}"
+            ));
+        }
+        Err(e) => println!(
+            "{} Post-quantum signature not verified ({e}); checking the \
+             classical signature.",
+            "::".bold().yellow()
+        )
+    }
+    verify_release_signature(
+        base_url,
+        checksums,
+        "checksums.txt.asc",
+        RELEASE_KEY,
+        false
+    )
+    .map_err(|e| {
+        anyhow!("The signature of checksums.txt could not be verified: {e}")
+    })?;
+    println!(
+        "{} checksums.txt signature verified (classical, {})",
+        "::".bold().green(),
+        RELEASE_KEY
+    );
+    Ok(())
+}
+
+/// Downloads `<base_url>/<signature_name>` and verifies it over `data` with
+/// the built-in key `key_name`.
+fn verify_release_signature(
+    base_url: &str,
+    data: &[u8],
+    signature_name: &str,
+    key_name: &str,
+    require_post_quantum: bool
+) -> Result<()> {
+    let url = format!("{base_url}/{signature_name}");
+    let signature = reqwest::blocking::get(&url)?
+        .error_for_status()
+        .map_err(|e| anyhow!("could not download {signature_name}: {e}"))?
+        .bytes()?;
+    let cert = crate::pgp::builtin_cert(key_name)?;
+    crate::pgp::verify_signature_bytes_with_policy(
+        data,
+        &signature,
+        vec![cert],
+        require_post_quantum
+    )
 }
 
 /// Performs a full upgrade by downloading the entire binary archive.
@@ -526,10 +609,15 @@ pub fn run(
     println!("Downloading archive and checksums from: {checksums_txt_url}");
     // - An error page must never be parsed as a checksum list: a 404 body
     // - would simply fail to match, but failing loudly is clearer.
-    let checksums_txt_content = reqwest::blocking::get(&checksums_txt_url)?
+    let checksums_txt_bytes = reqwest::blocking::get(&checksums_txt_url)?
         .error_for_status()
         .map_err(|e| anyhow!("Failed to download checksums.txt: {e}"))?
-        .text()?;
+        .bytes()?;
+    // - Every hash below comes from this file, so its signature is what
+    // - makes the upgrade trustworthy beyond HTTPS.
+    verify_checksums_signature(&base_url, &checksums_txt_bytes)?;
+    let checksums_txt_content = String::from_utf8(checksums_txt_bytes.to_vec())
+        .map_err(|_| anyhow!("checksums.txt is not valid UTF-8"))?;
 
     let (new_binary_path, _temp_dir_guard) = if force {
         fallback_full_upgrade(&base_url, &checksums_txt_content, os, arch)?

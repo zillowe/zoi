@@ -359,6 +359,15 @@ package:archive:
       ls -lR ./scripts/release/
       echo "Importing GPG key..."
       echo "$GPG_PRIVATE_KEY_B32" | base32 -d | gpg --batch --import
+      # Post-quantum release signatures (.sig.pq), made by the zoi this
+      # pipeline built. Skipped while ZOI_PQ_SIGNING_KEY_B32 is unset.
+      export ZOI_BIN="$PWD/target/x86_64-unknown-linux-gnu/release/zoi"
+      if [ -n "${ZOI_PQ_SIGNING_KEY_B32:-}" ]; then
+        export ZOI_PQ_SIGNING_KEY_FILE="$(mktemp -d)/zillowe-main-pq.pgp"
+        (umask 077; echo "$ZOI_PQ_SIGNING_KEY_B32" | base32 -d > "$ZOI_PQ_SIGNING_KEY_FILE")
+        export ZOI_PQ_SIGNING_PASSWORD="$(echo "$ZOI_PQ_SIGNING_PASSWORD_B32" | base32 -d)"
+        "$ZOI_BIN" --version
+      fi
       echo "Rendering man pages..."
       chmod +x ./scripts/man.sh
       ./scripts/man.sh

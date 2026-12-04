@@ -952,7 +952,9 @@ fn armor_signature(
 /// - `env:NAME`, an armored secret key held in the environment variable `NAME`.
 ///
 /// Encrypted keys are unlocked with the passphrase in
-/// [`SIGNING_PASSWORD_ENV`] (or the older `GPG_PASSWORD`).
+/// [`SIGNING_PASSWORD_ENV`] (or the older `GPG_PASSWORD`). A key with its own
+/// passphrase names the variable holding it after a `#`, for example
+/// `classic.pgp,pq.pgp#ZOI_PQ_SIGNING_PASSWORD`.
 ///
 /// # Errors
 ///
@@ -991,8 +993,12 @@ pub fn sign_detached_with_password(
     use sequoia_openpgp::serialize::stream::{Message, Signer};
 
     let mut keypairs = Vec::new();
-    for spec in keys.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        keypairs.push(load_signing_keypair(spec, password)?);
+    for entry in keys.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (spec, own_password) = split_password_env(entry)?;
+        keypairs.push(load_signing_keypair(
+            spec,
+            own_password.as_deref().or(password)
+        )?);
     }
     let mut keypairs = keypairs.into_iter();
     let first = keypairs
@@ -1023,6 +1029,37 @@ pub fn sign_detached_with_password(
         )
     })?;
     Ok(())
+}
+
+/// Splits a `keys` entry of [`sign_detached`] into the key and, when it ends
+/// in `#VAR`, the passphrase held in the environment variable `VAR`.
+fn split_password_env(entry: &str) -> Result<(&str, Option<String>)> {
+    let Some((spec, var)) = entry.rsplit_once('#') else {
+        return Ok((entry, None));
+    };
+    let is_env_name = !var.is_empty()
+        && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !is_env_name {
+        return Ok((entry, None));
+    }
+    let password = std::env::var(var).map_err(|_| {
+        anyhow!("Passphrase environment variable '{var}' is not set.")
+    })?;
+    Ok((spec, Some(password)))
+}
+
+/// Returns the certificate of a key built into the Zoi binary, by name (the
+/// file name of the key under `src/builtin/pgp`, without `.asc`).
+///
+/// # Errors
+///
+/// Returns an error if no built-in key has that name or it does not parse.
+pub fn builtin_cert(name: &str) -> Result<Cert> {
+    let (_, bytes) = BUILTIN_KEYS
+        .iter()
+        .find(|(key_name, _)| *key_name == name)
+        .ok_or_else(|| anyhow!("No built-in key named '{name}'."))?;
+    Cert::from_bytes(bytes)
 }
 
 /// Loads the signing key named by one `keys` entry of [`sign_detached`] and
