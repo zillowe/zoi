@@ -331,13 +331,53 @@ pub fn download_and_cache_archive(
                 }
                 .cyan()
             ));
-            fs::remove_file(&cached_archive_path).ok();
-            fs::remove_file(
-                archive_cache_root.join(format!("{archive_filename}.part"))
-            )
-            .ok();
-            archive_path = download_full()?;
-            if !util::verify_file_hash(&archive_path, &hash, pb)? {
+            // A registry that is publishing a new build of this package
+            // uploads the archive and its `.hash` one after the other, so for
+            // a moment one can be from the new build and the other from the
+            // old. Each attempt therefore fetches the hash again as well, and
+            // the later attempts wait a little for the upload to finish.
+            let retry_delays_secs: [u64; 3] = [0, 3, 10];
+            let mut hash = hash;
+            let mut verified = false;
+            for (attempt, delay) in retry_delays_secs.into_iter().enumerate() {
+                if delay > 0 {
+                    report(format!(
+                        "{} Still no match; trying again in {delay}s (the \
+                         registry may be publishing a new build).",
+                        "::".bold().yellow()
+                    ));
+                    std::thread::sleep(std::time::Duration::from_secs(delay));
+                }
+                if attempt > 0 || !from_cache {
+                    match util::get_expected_hash(
+                        hash_url,
+                        Some(archive_filename)
+                    ) {
+                        Ok(fresh) => hash = fresh,
+                        Err(error) => {
+                            if verbose {
+                                println!(
+                                    "{} could not fetch the checksum again \
+                                     ({error}); keeping the one already \
+                                     fetched.",
+                                    "Warning:".yellow()
+                                );
+                            }
+                        }
+                    }
+                }
+                fs::remove_file(&cached_archive_path).ok();
+                fs::remove_file(
+                    archive_cache_root.join(format!("{archive_filename}.part"))
+                )
+                .ok();
+                archive_path = download_full()?;
+                if util::verify_file_hash(&archive_path, &hash, pb)? {
+                    verified = true;
+                    break;
+                }
+            }
+            if !verified {
                 return Err(anyhow!(
                     "Hash verification failed for {archive_filename} ({})",
                     node.pkg.name
