@@ -173,6 +173,49 @@ fn relocate_file(path: &Path, staging_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Fails if any package-store ELF file under `staging_dir` has a `PT_LOAD`
+/// segment whose file offset and address disagree modulo its alignment. The
+/// kernel and the dynamic loader refuse to load such a file, so packaging it
+/// would ship a program that crashes on start.
+///
+/// # Errors
+///
+/// Returns an error naming the broken files, or if the directory cannot be
+/// walked.
+pub fn check_load_alignment(staging_dir: &Path) -> Result<()> {
+    let mut broken = Vec::new();
+    for entry in WalkDir::new(staging_dir).into_iter().filter_map(Result::ok) {
+        // Only the package store is relocated; other files are as the
+        // package built them (firmware, for one, is ELF but not loaded by
+        // Linux).
+        if !entry.file_type().is_file()
+            || !in_package_store(entry.path(), staging_dir)
+            || !is_elf(entry.path())?
+        {
+            continue;
+        }
+        if !load_segments_aligned(&fs::read(entry.path())?) {
+            broken.push(
+                entry
+                    .path()
+                    .strip_prefix(staging_dir)
+                    .unwrap_or(entry.path())
+                    .display()
+                    .to_string()
+            );
+        }
+    }
+    if broken.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "These ELF files have a misaligned load segment and could not be \
+             loaded: {}",
+            broken.join(", ")
+        ))
+    }
+}
+
 /// Whether every `PT_LOAD` segment of an ELF image satisfies
 /// `p_offset % p_align == p_vaddr % p_align`, which the kernel and the
 /// dynamic loader require. A file whose headers cannot be read counts as
@@ -325,6 +368,37 @@ mod tests {
         header.extend_from_slice(&0u64.to_le_bytes()); // p_memsz
         header.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
         header
+    }
+
+    #[test]
+    fn misaligned_package_store_elf_fails_the_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging = dir.path();
+        fs::create_dir_all(staging.join("pkgstore/bin")).expect("mkdir");
+        fs::create_dir_all(staging.join("usrroot/lib/firmware"))
+            .expect("mkdir");
+        fs::write(
+            staging.join("pkgstore/bin/ok"),
+            elf_with_load(0x1000, 0x1000)
+        )
+        .expect("write");
+        // Firmware outside the package store is not checked.
+        fs::write(
+            staging.join("usrroot/lib/firmware/fw.elf"),
+            elf_with_load(0x1e0, 0x3000)
+        )
+        .expect("write");
+        check_load_alignment(staging).expect("only aligned files so far");
+
+        // The layout `strip` left in Zoidberg's `zfvm`.
+        fs::write(
+            staging.join("pkgstore/bin/zfvm"),
+            elf_with_load(0x5f1e0, 0x63000)
+        )
+        .expect("write");
+        let error = check_load_alignment(staging)
+            .expect_err("a misaligned binary must fail the build");
+        assert!(error.to_string().contains("zfvm"));
     }
 
     #[test]

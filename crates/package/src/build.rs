@@ -852,22 +852,12 @@ fn build_for_platform(
                 true
             )?;
 
-            // Relocate ELFs before pooling so hashes and sizes are recorded
-            // from the final relocated bytes. If we relocated after pooling,
-            // the manifest sizes/hashes would refer to pre-relocation content
-            // and installation would fail its integrity checks.
-            if platform.starts_with("linux")
-                && let Err(e) =
-                    super::relocate::relocate_elfs(v_staging.path(), quiet)
-            {
-                eprintln!(
-                    "{} Failed to relocate ELF binaries in staging: {e}",
-                    "Warning:".yellow(),
-                );
-            }
-
-            // Strip after relocation (which rewrites the dynamic section)
-            // and before pooling, so the archive records the final bytes.
+            // Strip before relocation, and both before pooling, so the
+            // archive records the final bytes. Relocating can move the
+            // program headers into a new segment that holds no section;
+            // binutils `strip` rewrites the file without keeping that
+            // segment's alignment, which left binaries the kernel refuses
+            // to start (Zoidberg's `zfvm` crashed on launch).
             if strip_enabled {
                 let debug_dir = if debug_sub {
                     let dir = match debug_stagings.entry(*scope) {
@@ -891,6 +881,23 @@ fn build_for_platform(
                     debug_dir.as_deref(),
                     is_package_quiet
                 )?;
+            }
+
+            // Relocate ELFs before pooling so hashes and sizes are recorded
+            // from the final relocated bytes. If we relocated after pooling,
+            // the manifest sizes/hashes would refer to pre-relocation content
+            // and installation would fail its integrity checks.
+            if platform.starts_with("linux") {
+                if let Err(e) =
+                    super::relocate::relocate_elfs(v_staging.path(), quiet)
+                {
+                    eprintln!(
+                        "{} Failed to relocate ELF binaries in staging: {e}",
+                        "Warning:".yellow(),
+                    );
+                }
+                // Never package a binary that cannot be loaded.
+                super::relocate::check_load_alignment(v_staging.path())?;
             }
 
             let mut scope_mapping = ScopeMapping::default();
