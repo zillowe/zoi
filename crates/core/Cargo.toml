@@ -14,6 +14,10 @@ categories.workspace = true
 [lib]
 name = "zoi_core"
 
+[package.metadata.cargo-machete]
+# Only here to enable its `prefer-post-quantum` feature for reqwest.
+ignored = ["rustls"]
+
 [lints]
 workspace = true
 
@@ -34,6 +38,7 @@ hex.workspace = true
 home.workspace = true
 indicatif.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 self-replace.workspace = true
 sequoia-openpgp.workspace = true
 serde.workspace = true

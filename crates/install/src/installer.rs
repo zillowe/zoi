@@ -516,18 +516,14 @@ pub fn download_and_cache_archive(
             println!("Verifying signature...");
         }
         let trusted_certs = pgp::get_certs_by_name_or_fingerprint(identifiers)?;
-        pgp::verify_detached_signature_multi_key(
-            &archive_path,
-            &sig_path,
-            trusted_certs
-        )
-        .map_err(|e| {
-            anyhow!(
-                "Signature verification failed for {archive_filename} ({}): \
-                 {e}",
-                node.pkg.name
-            )
-        })?;
+        pgp::verify_trusted_signature(&archive_path, &sig_path, trusted_certs)
+            .map_err(|e| {
+                anyhow!(
+                    "Signature verification failed for {archive_filename} \
+                     ({}): {e}",
+                    node.pkg.name
+                )
+            })?;
         signature_checked = true;
         report(format!(
             "{} Signature verified: {} (detached)",
@@ -691,7 +687,7 @@ fn fetch_and_apply_delta(
             ));
         }
         let trusted_certs = pgp::get_certs_by_name_or_fingerprint(identifiers)?;
-        pgp::verify_detached_signature_multi_key(
+        pgp::verify_trusted_signature(
             &delta_path,
             &temp_sig_path,
             trusted_certs

@@ -35,7 +35,9 @@ pub enum PgpCommands {
     /// Show the public key of a stored PGP key
     Show(ShowKey),
     /// Verify a file's detached signature
-    Verify(VerifySig)
+    Verify(VerifySig),
+    /// Generate a post-quantum (ML-DSA-87+Ed448) signing key
+    Generate(GenerateKey)
 }
 
 /// Arguments for the add-key command.
@@ -112,6 +114,27 @@ pub struct VerifySig {
     pub key: String
 }
 
+/// Arguments for the generate-key command.
+#[derive(Parser, Debug)]
+pub struct GenerateKey {
+    /// User ID of the key, e.g. "Zoidberg Signing <signing@example.org>"
+    #[arg(required = true)]
+    pub userid: String,
+
+    /// Directory to write the key files to
+    #[arg(long, default_value = ".")]
+    pub output: String,
+
+    /// Base name of the key files (defaults to "zoi-signing")
+    #[arg(long, default_value = "zoi-signing")]
+    pub name: String,
+
+    /// Leave the secret key unencrypted instead of protecting it with the
+    /// passphrase in `ZOI_SIGNING_PASSWORD`
+    #[arg(long)]
+    pub no_passphrase: bool
+}
+
 /// Run the PGP management command.
 ///
 /// # Errors
@@ -175,6 +198,74 @@ pub fn run(args: PgpCommand) -> Result<()> {
                 &verify_args.key
             )?;
         }
+        PgpCommands::Generate(generate_args) => {
+            generate_key(&generate_args)?;
+        }
     }
+    Ok(())
+}
+
+/// Generates a post-quantum signing key and writes its secret key, public
+/// key and revocation signature next to each other.
+fn generate_key(args: &GenerateKey) -> Result<()> {
+    let password = if args.no_passphrase {
+        None
+    } else {
+        Some(std::env::var(pkg::pgp::SIGNING_PASSWORD_ENV).map_err(|_| {
+            anyhow!(
+                "Set {} to the passphrase that should protect the secret key, \
+                 or pass --no-passphrase.",
+                pkg::pgp::SIGNING_PASSWORD_ENV
+            )
+        })?)
+    };
+
+    let dir = Path::new(&args.output);
+    std::fs::create_dir_all(dir)?;
+    let secret_path = dir.join(format!("{}.secret.asc", args.name));
+    let public_path = dir.join(format!("{}.asc", args.name));
+    let revocation_path = dir.join(format!("{}.rev.asc", args.name));
+    for path in [&secret_path, &public_path, &revocation_path] {
+        if path.exists() {
+            return Err(anyhow!(
+                "{} already exists; not overwriting it.",
+                path.display()
+            ));
+        }
+    }
+
+    println!("Generating an ML-DSA-87+Ed448 key (v6, RFC 9980)...");
+    let key =
+        pkg::pgp::generate_post_quantum_key(&args.userid, password.as_deref())?;
+
+    write_private(&secret_path, &key.secret_key)?;
+    std::fs::write(&public_path, &key.public_key)?;
+    write_private(&revocation_path, &key.revocation)?;
+
+    println!("Fingerprint: {}", key.fingerprint);
+    println!("Secret key:  {}", secret_path.display());
+    println!("Public key:  {}", public_path.display());
+    println!("Revocation:  {}", revocation_path.display());
+    println!(
+        "Keep the secret key and the revocation signature private. Sign with \
+         `--sign {}` (several keys can be given, separated by commas).",
+        secret_path.display()
+    );
+    Ok(())
+}
+
+/// Writes `contents` to a new file that only its owner can read.
+fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
     Ok(())
 }

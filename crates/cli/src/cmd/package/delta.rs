@@ -23,7 +23,8 @@ pub struct DeltaCommand {
     #[arg(long, short = 'o')]
     pub output: Option<PathBuf>,
 
-    /// Sign the delta patch with a PGP key from the Zoi keyring.
+    /// Sign the delta patch. Secret key file(s) to sign with, comma-separated
+    /// (or env:VAR); encrypted keys are unlocked with `ZOI_SIGNING_PASSWORD`
     #[arg(long)]
     pub sign: Option<String>
 }

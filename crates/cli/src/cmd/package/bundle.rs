@@ -16,7 +16,8 @@ pub struct BundleCommand {
     #[arg(long, short = 'o')]
     pub output_dir: Option<PathBuf>,
 
-    /// Sign the bundle with a PGP key
+    /// Sign the bundle. Secret key file(s) to sign with, comma-separated (or
+    /// env:VAR); encrypted keys are unlocked with `ZOI_SIGNING_PASSWORD`
     #[arg(long)]
     pub sign: Option<String>,
 

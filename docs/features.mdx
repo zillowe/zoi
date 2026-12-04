@@ -565,7 +565,7 @@ Build, create, and manage Zoi packages.
   - `-o`, `--output-dir <DIR>`: Directory to output the built package to.
   - `--no-zsa`: Skip creating the intermediate source bundle and build directly from the `.pkg.lua` file.
   - `--keep-zsa`: Keep the intermediate source bundle in the output directory instead of discarding it.
-  - `--sign <KEY>`: Sign the package with the given PGP key.
+  - `--sign <KEYS>`: Sign the package with one or more secret key files (comma-separated, or `env:VAR`), classical or post-quantum. Zoi signs by itself; `gpg` is not needed.
   - `--sign-mode <embed|file>`: How to attach the signature when `--sign` is used (default: `embed`). `embed` stores a `manifest.sig` entry inside the archive so authenticity travels with it; `file` writes a legacy `<archive>.sig` sidecar.
   - `--sub <SUB_PACKAGES...>`: For a split package, build only the specified sub-packages.
   - `--test`: Run package tests before building.
@@ -600,7 +600,7 @@ Build, create, and manage Zoi packages.
   - `--json`: Output results as JSON.
 - `delta <old_archive> <new_archive>`: Generate a `.zdelta` patch between an older and a newer `.zpa` archive. The delta contains only the changed content as bsdiff patches, transferred through a zstd-compressed tar container. Also generates `.zdelta.hash`, `.zdelta.size`, and optionally `.zdelta.sig` sidecar files.
   - `-o, --output <PATH>`: Output path for the `.zdelta` file (defaults to `<new_archive>.zdelta`).
-  - `--sign <KEY>`: Sign the delta patch with a PGP key from your Zoi keyring. Generates a `.zdelta.sig` file.
+  - `--sign <KEYS>`: Sign the delta patch with one or more secret key files (comma-separated, or `env:VAR`). Generates a `.zdelta.sig` file.
 - `migrate scoop <input>`: Convert an external package manifest (such as Scoop `.json`/JSON5) into a Zoi `.pkg.lua` package file with broad field coverage.
   - `-o`, `--output <PATH>`: Output path for generated `.pkg.lua`.
   - `--repo <REPO>`: Value for `metadata.repo` in generated package.
@@ -633,6 +633,10 @@ Manage PGP keys for package signature verification.
   - `--file <FILE>`: Path to the file to verify.
   - `--sig <SIG>`: Path to the detached signature file.
   - `--key <KEY>`: Name of the key in the local store to use for verification.
+- `generate <userid>`: Generate a post-quantum signing key (ML-DSA-87+Ed448, v6, RFC 9980). The secret key is protected with the passphrase in `ZOI_SIGNING_PASSWORD`.
+  - `--output <DIR>`: Directory to write the key files to (default: the current directory).
+  - `--name <NAME>`: Base name of the key files (default: `zoi-signing`). Writes `<NAME>.secret.asc`, `<NAME>.asc` and `<NAME>.rev.asc`.
+  - `--no-passphrase`: Leave the secret key unencrypted.
 
 ---
 

@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::SystemTime;
 
 use anyhow::{Result, anyhow};
@@ -691,7 +690,9 @@ use sequoia_openpgp::parse::stream::{
 /// trusted certificates.
 struct MultiCertHelper {
     /// The list of trusted certificates to use for verification.
-    certs: Vec<Cert>
+    certs: Vec<Cert>,
+    /// Whether only a signature made with a post-quantum key counts.
+    require_post_quantum: bool
 }
 
 impl VerificationHelper for MultiCertHelper {
@@ -703,7 +704,24 @@ impl VerificationHelper for MultiCertHelper {
         if let Some(layer) = structure.into_iter().next() {
             match layer {
                 MessageLayer::SignatureGroup { results } => {
-                    if results.iter().any(Result::is_ok) {
+                    let mut good =
+                        results.iter().filter_map(|r| r.as_ref().ok());
+                    if self.require_post_quantum {
+                        // Classical signatures are ignored here: accepting
+                        // them would let an attacker who can forge them
+                        // strip the post-quantum one.
+                        if good
+                            .any(|g| is_post_quantum_algo(g.ka.key().pk_algo()))
+                        {
+                            return Ok(());
+                        }
+                        return Err(anyhow!(
+                            "No valid post-quantum signature found from any \
+                             trusted key, and post-quantum signatures are \
+                             required."
+                        ));
+                    }
+                    if good.next().is_some() {
                         return Ok(());
                     }
                     return Err(anyhow!(
@@ -822,120 +840,244 @@ pub fn verify_detached_signature_raw(
     Ok(())
 }
 
-/// Signs a file using `GnuPG`.
+/// The environment variable that holds the passphrase of encrypted signing
+/// keys.
+pub const SIGNING_PASSWORD_ENV: &str = "ZOI_SIGNING_PASSWORD";
+
+/// Older name of [`SIGNING_PASSWORD_ENV`], from when signing went through
+/// `gpg`. Still read so existing CI setups keep working.
+const LEGACY_SIGNING_PASSWORD_ENV: &str = "GPG_PASSWORD";
+
+/// Returns whether `algo` is one of the post-quantum signature algorithms of
+/// RFC 9980: ML-DSA (paired with Ed25519 or Ed448) or SLH-DSA.
+pub fn is_post_quantum_algo(
+    algo: sequoia_openpgp::types::PublicKeyAlgorithm
+) -> bool {
+    use sequoia_openpgp::types::PublicKeyAlgorithm as A;
+    matches!(
+        algo,
+        A::MLDSA65_Ed25519
+            | A::MLDSA87_Ed448
+            | A::SLHDSA128s
+            | A::SLHDSA128f
+            | A::SLHDSA256s
+    )
+}
+
+/// Returns whether the merged configuration requires post-quantum
+/// signatures (`policy.signature_enforcement.require_post_quantum`).
 ///
-/// This function calls the external `gpg` command to create a detached
-/// signature. It can take an optional `GPG_PASSWORD` environment variable for
-/// password-protected keys.
+/// A configuration that cannot be read counts as not requiring them, like
+/// every other optional policy.
+pub fn post_quantum_required() -> bool {
+    crate::config::read_config()
+        .ok()
+        .and_then(|config| config.policy.signature_enforcement)
+        .is_some_and(|policy| policy.require_post_quantum)
+}
+
+/// Generates a post-quantum signing certificate: a v6 (RFC 9580) key whose
+/// certification-only primary key and signing subkey both use the composite
+/// `ML-DSA-87+Ed448` algorithm of RFC 9980.
+///
+/// Returns the armored secret key (protected with `password` when one is
+/// given), the armored public key, and an armored revocation signature to
+/// keep offline.
 ///
 /// # Errors
 ///
-/// Returns an error if `gpg` is not installed, the file cannot be read, or
-/// signing fails.
+/// Returns an error if key generation or serialization fails.
+pub fn generate_post_quantum_key(
+    userid: &str,
+    password: Option<&str>
+) -> Result<GeneratedKey> {
+    use sequoia_openpgp::Profile;
+    use sequoia_openpgp::cert::{CertBuilder, CipherSuite};
+    use sequoia_openpgp::serialize::SerializeInto;
+    use sequoia_openpgp::types::KeyFlags;
+
+    let (cert, revocation) = CertBuilder::new()
+        .add_userid(userid)
+        .set_profile(Profile::RFC9580)?
+        .set_cipher_suite(CipherSuite::MLDSA87_Ed448)
+        .set_primary_key_flags(KeyFlags::empty().set_certification())
+        .add_signing_subkey()
+        .set_password(password.map(|p| p.to_string().into()))
+        .generate()?;
+
+    Ok(GeneratedKey {
+        fingerprint: cert.fingerprint().to_hex(),
+        secret_key: cert.as_tsk().armored().to_vec()?,
+        public_key: cert.armored().to_vec()?,
+        revocation: armor_signature(revocation)?
+    })
+}
+
+/// A newly generated key, as returned by [`generate_post_quantum_key`].
+#[derive(Debug)]
+pub struct GeneratedKey {
+    /// The primary key's full fingerprint, in upper-case hex.
+    pub fingerprint: String,
+    /// The armored secret key (transferable secret key).
+    pub secret_key: Vec<u8>,
+    /// The armored public key.
+    pub public_key: Vec<u8>,
+    /// An armored revocation signature for the key.
+    pub revocation: Vec<u8>
+}
+
+/// Serializes a signature as an ASCII-armored signature block.
+fn armor_signature(
+    signature: sequoia_openpgp::packet::Signature
+) -> Result<Vec<u8>> {
+    use sequoia_openpgp::Packet;
+    use sequoia_openpgp::armor::{Kind, Writer};
+    use sequoia_openpgp::serialize::Serialize;
+
+    let mut writer = Writer::new(Vec::new(), Kind::Signature)?;
+    Packet::from(signature).serialize(&mut writer)?;
+    // The armor writer's `finalize` returns an `io::Result`.
+    Ok(writer.finalize()?)
+}
+
+/// Signs a file, writing a detached binary signature to `signature_path`.
+///
+/// Signing happens in Zoi itself, with Sequoia. `keys` is one or more
+/// signing keys separated by commas; the signature then carries one
+/// signature per key, so a file can be signed with a classical and a
+/// post-quantum key at once (older Zoi versions accept it through the
+/// classical one). Each entry is either:
+///
+/// - a path to an `OpenPGP` secret key file (armored or binary), or
+/// - `env:NAME`, an armored secret key held in the environment variable `NAME`.
+///
+/// Encrypted keys are unlocked with the passphrase in
+/// [`SIGNING_PASSWORD_ENV`] (or the older `GPG_PASSWORD`).
+///
+/// # Errors
+///
+/// Returns an error if a key cannot be read or unlocked, has no usable
+/// signing key, or signing fails.
 pub fn sign_detached(
     data_path: &Path,
     signature_path: &Path,
-    key_id: &str
+    keys: &str
 ) -> Result<()> {
-    if !crate::utils::command_exists("gpg") {
-        return Err(anyhow!(
-            "gpg command not found. Please install GnuPG and ensure it's in \
-             your PATH."
-        ));
+    let password = std::env::var(SIGNING_PASSWORD_ENV)
+        .or_else(|_| std::env::var(LEGACY_SIGNING_PASSWORD_ENV))
+        .ok();
+    sign_detached_with_password(
+        data_path,
+        signature_path,
+        keys,
+        password.as_deref()
+    )
+}
+
+/// Like [`sign_detached`], with the passphrase for encrypted keys given
+/// explicitly instead of read from the environment.
+///
+/// # Errors
+///
+/// See [`sign_detached`].
+pub fn sign_detached_with_password(
+    data_path: &Path,
+    signature_path: &Path,
+    keys: &str,
+    password: Option<&str>
+) -> Result<()> {
+    use std::io::Write as _;
+
+    use sequoia_openpgp::serialize::stream::{Message, Signer};
+
+    let mut keypairs = Vec::new();
+    for spec in keys.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        keypairs.push(load_signing_keypair(spec, password)?);
     }
+    let mut keypairs = keypairs.into_iter();
+    let first = keypairs
+        .next()
+        .ok_or_else(|| anyhow!("No signing key was given."))?;
 
-    let data_path_str = data_path
-        .to_str()
-        .ok_or_else(|| anyhow!("Invalid data path for signing."))?;
-    let signature_path_str = signature_path
-        .to_str()
-        .ok_or_else(|| anyhow!("Invalid signature path for signing."))?;
+    let mut file = fs::File::open(data_path).map_err(|e| {
+        anyhow!("Failed to open '{}' for signing: {e}", data_path.display())
+    })?;
 
-    let mut command = Command::new("gpg");
-    command
-        .arg("--batch")
-        .arg("--no-tty")
-        .arg("--yes")
-        .arg("--detach-sign");
-
-    // The passphrase is handed to gpg over stdin (`--passphrase-fd 0`) rather
-    // than on the command line, where any local user could read it from the
-    // process list. It is also never left in gpg's environment.
-    let password = std::env::var("GPG_PASSWORD").ok();
-    command.env_remove("GPG_PASSWORD");
-    if password.is_some() {
-        command
-            .arg("--pinentry-mode")
-            .arg("loopback")
-            .arg("--passphrase-fd")
-            .arg("0");
-    }
-
-    command
-        .arg("--local-user")
-        .arg(key_id)
-        .arg("--output")
-        .arg(signature_path_str)
-        .arg("--")
-        .arg(data_path_str);
-
-    let output = if let Some(password) = password {
-        use std::io::Write as _;
-        use std::process::Stdio;
-
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        {
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| anyhow!("Failed to open stdin for gpg."))?;
-            // gpg reads a single line from the passphrase fd. A write error
-            // (e.g. gpg exited early) is surfaced through gpg's own status.
-            let _ = stdin.write_all(password.as_bytes());
-            let _ = stdin.write_all(b"\n");
+    let mut signature = Vec::new();
+    {
+        let message = Message::new(&mut signature);
+        let mut signer = Signer::new(message, first)?;
+        for keypair in keypairs {
+            signer = signer.add_signer(keypair)?;
         }
-        child.wait_with_output()?
-    } else {
-        command.output()?
-    };
-
-    if !output.status.success() {
-        use std::fmt::Write;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut error_message =
-            format!("gpg signing failed with status: {}.\n", output.status);
-        if stderr.contains("No secret key") {
-            let _ = writeln!(
-                error_message,
-                "The secret key for '{key_id}' was not found in your GPG \
-                 keychain."
-            );
-            error_message.push_str(
-                "Please ensure the key is imported into GPG and is trusted."
-            );
-        } else if stderr.contains("bad passphrase")
-            || stderr.contains("Passphrase check failed")
-        {
-            error_message.push_str(
-                "Incorrect passphrase provided, or the agent could not get \
-                 the passphrase.\n"
-            );
-            error_message.push_str(
-                "Ensure your GPG agent is running and configured correctly if \
-                 the key is password-protected."
-            );
-        } else {
-            let _ = write!(error_message, "Stderr: {stderr}");
-        }
-
-        return Err(anyhow!(error_message));
+        let mut message = signer.detached().build()?;
+        std::io::copy(&mut file, &mut message)?;
+        message.flush()?;
+        message.finalize()?;
     }
 
+    fs::write(signature_path, signature).map_err(|e| {
+        anyhow!(
+            "Failed to write signature '{}': {e}",
+            signature_path.display()
+        )
+    })?;
     Ok(())
+}
+
+/// Loads the signing key named by one `keys` entry of [`sign_detached`] and
+/// returns its usable signing (sub)key, unlocked.
+fn load_signing_keypair(
+    spec: &str,
+    password: Option<&str>
+) -> Result<sequoia_openpgp::crypto::KeyPair> {
+    let bytes = if let Some(var) = spec.strip_prefix("env:") {
+        std::env::var(var)
+            .map_err(|_| {
+                anyhow!("Signing key environment variable '{var}' is not set.")
+            })?
+            .into_bytes()
+    } else {
+        fs::read(spec)
+            .map_err(|e| anyhow!("Failed to read signing key '{spec}': {e}"))?
+    };
+    let cert = Cert::from_bytes(&bytes)
+        .map_err(|e| anyhow!("'{spec}' is not an OpenPGP key: {e}"))?;
+
+    let policy = StandardPolicy::new();
+    let key = cert
+        .keys()
+        .secret()
+        .with_policy(&policy, None)
+        .supported()
+        .alive()
+        .revoked(false)
+        .for_signing()
+        .next()
+        .ok_or_else(|| {
+            anyhow!(
+                "'{spec}' has no usable secret signing key (it may be a \
+                 public key, expired, or revoked)."
+            )
+        })?
+        .key()
+        .clone();
+
+    let key = if key.has_unencrypted_secret() {
+        key
+    } else {
+        let password = password.ok_or_else(|| {
+            anyhow!(
+                "The signing key '{spec}' is encrypted; set \
+                 {SIGNING_PASSWORD_ENV} to its passphrase."
+            )
+        })?;
+        key.decrypt_secret(&password.to_string().into())
+            .map_err(|_| {
+                anyhow!("Wrong passphrase for the signing key '{spec}'.")
+            })?
+    };
+    key.into_keypair()
 }
 
 /// Normalizes `identifier` to a compact upper-case fingerprint if it is a full
@@ -1020,7 +1162,8 @@ pub fn verify_detached_signature_multi_key(
     let signature = fs::read(signature_path)?;
 
     let helper = MultiCertHelper {
-        certs: trusted_certs
+        certs: trusted_certs,
+        require_post_quantum: false
     };
 
     let mut verifier = DetachedVerifierBuilder::from_bytes(&signature)?
@@ -1028,5 +1171,70 @@ pub fn verify_detached_signature_multi_key(
 
     verifier.verify_bytes(&data)?;
 
+    Ok(())
+}
+
+/// Verifies a detached signature over a file against trusted certificates,
+/// for Zoi's own chain of trust: packages, registry snapshots and registry
+/// commits.
+///
+/// Unlike [`verify_detached_signature_multi_key`], this applies
+/// [`post_quantum_required`]: when the policy asks for it, only a valid
+/// post-quantum signature counts. Signatures of upstream sources checked by
+/// package definitions do not go through here.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be read or no acceptable signature is
+/// found.
+pub fn verify_trusted_signature(
+    data_path: &Path,
+    signature_path: &Path,
+    trusted_certs: Vec<Cert>
+) -> Result<()> {
+    let data = fs::read(data_path)?;
+    let signature = fs::read(signature_path)?;
+    verify_trusted_signature_bytes(&data, &signature, trusted_certs)
+}
+
+/// Like [`verify_trusted_signature`], for data and a signature in memory.
+///
+/// # Errors
+///
+/// Returns an error if no acceptable signature is found.
+pub fn verify_trusted_signature_bytes(
+    data: &[u8],
+    signature: &[u8],
+    trusted_certs: Vec<Cert>
+) -> Result<()> {
+    verify_signature_bytes_with_policy(
+        data,
+        signature,
+        trusted_certs,
+        post_quantum_required()
+    )
+}
+
+/// Verifies a detached signature over `data` against `trusted_certs`,
+/// accepting only a post-quantum signature when `require_post_quantum` is
+/// set.
+///
+/// # Errors
+///
+/// Returns an error if no acceptable signature is found.
+pub fn verify_signature_bytes_with_policy(
+    data: &[u8],
+    signature: &[u8],
+    trusted_certs: Vec<Cert>,
+    require_post_quantum: bool
+) -> Result<()> {
+    let policy = &StandardPolicy::new();
+    let helper = MultiCertHelper {
+        certs: trusted_certs,
+        require_post_quantum
+    };
+    let mut verifier = DetachedVerifierBuilder::from_bytes(signature)?
+        .with_policy(policy, None, helper)?;
+    verifier.verify_bytes(data)?;
     Ok(())
 }

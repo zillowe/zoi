@@ -23,6 +23,8 @@ mod common;
 fn secret_looking_env_vars_are_never_forwarded() {
     for name in [
         "GPG_PASSWORD",
+        "ZOI_SIGNING_PASSWORD",
+        "ZOI_SIGNING_KEY",
         "GITHUB_TOKEN",
         "NPM_TOKEN",
         "AWS_ACCESS_KEY_ID",

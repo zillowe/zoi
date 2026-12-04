@@ -57,7 +57,9 @@ pub enum RegistryCommands {
         /// Where to write the .zrepo. Defaults to <handle>.zrepo
         #[arg(long, short = 'o')]
         output: Option<std::path::PathBuf>,
-        /// Sign the snapshot with a PGP key from the Zoi keyring
+        /// Sign the snapshot. Secret key file(s) to sign with, comma-separated
+        /// (or env:VAR); encrypted keys are unlocked with
+        /// `ZOI_SIGNING_PASSWORD`
         #[arg(long)]
         sign: Option<String>
     }

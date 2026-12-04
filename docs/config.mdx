@@ -336,6 +336,7 @@ By default, Zoi automatically verifies PGP signatures on pre-built packages when
 - **Fields:**
   - `enable`: (boolean) If `true`, Zoi will _only_ install pre-built packages (`.zpa` archives) that are signed by a trusted PGP key. It will fail on unsigned packages and will not fall back to building from source.
   - `trusted_keys`: (list of string) A list of trusted PGP keys, as exact key names or full 40/64-character fingerprints (short IDs and prefixes are not accepted). These keys must already be present in the Zoi PGP keyring (see `zoi pgp list`).
+  - `require_post_quantum`: (boolean, default `false`) If `true`, a package archive, source bundle, delta, registry snapshot or registry commit is only accepted when it carries a valid **post-quantum** signature (ML-DSA or SLH-DSA, RFC 9980) from a trusted key. Valid classical signatures alone are rejected, so an attacker who can forge them cannot strip the post-quantum one. This applies whenever such a signature is checked, whether or not `enable` is set. Signatures on upstream sources that package definitions check are not affected.
 
 ### Example Policy
 

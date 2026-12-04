@@ -1674,7 +1674,15 @@ pub struct SignatureEnforcementPolicy {
     pub enable: bool,
     /// List of trusted PGP keys.
     #[serde(default)]
-    pub trusted_keys: Vec<String>
+    pub trusted_keys: Vec<String>,
+    /// Whether a package, registry snapshot or registry commit must carry a
+    /// valid post-quantum signature (ML-DSA or SLH-DSA, RFC 9980) from a
+    /// trusted key. A file that is only signed with classical keys is then
+    /// rejected, even if those signatures are valid, so an attacker who can
+    /// forge classical signatures cannot downgrade the check. This applies
+    /// whenever such a signature is checked, whether or not `enable` is set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_post_quantum: bool
 }
 
 /// Helper function for serde to skip serializing false booleans.

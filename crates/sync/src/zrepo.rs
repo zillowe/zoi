@@ -420,7 +420,7 @@ fn verify_signature(
     }
 
     let certs = pgp::get_certs_by_name_or_fingerprint(authorities)?;
-    pgp::verify_detached_signature_multi_key(artifact, &sig_path, certs)?;
+    pgp::verify_trusted_signature(artifact, &sig_path, certs)?;
     if verbose {
         println!("{}", "Registry snapshot signature verified.".green());
     }

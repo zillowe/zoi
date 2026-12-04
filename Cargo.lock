@@ -4597,6 +4597,7 @@ dependencies = [
  "openssl",
  "regex",
  "reqwest",
+ "rustls",
  "self-replace",
  "semver",
  "sequoia-openpgp",

@@ -306,11 +306,7 @@ fn verify_bytes(
     let sig_path = temp_dir.path().join("data.sig");
     fs::write(&data_path, data)?;
     fs::write(&sig_path, signature)?;
-    pgp::verify_detached_signature_multi_key(
-        &data_path,
-        &sig_path,
-        trusted_certs
-    )
+    pgp::verify_trusted_signature(&data_path, &sig_path, trusted_certs)
 }
 
 /// Verifies an embedded `manifest.sig` inside a pooled `.zpa` archive.

@@ -78,7 +78,8 @@ pub struct BuildOptions<'a> {
     /// Target platforms to build for. Use platform strings such as
     /// `linux-amd64`.
     pub platforms: Vec<String>,
-    /// Optional PGP key name or fingerprint used to sign the output archive.
+    /// Optional secret key file(s) used to sign the output archive,
+    /// comma-separated (see `zoi_core::pgp::sign_detached`).
     pub sign_key: Option<String>,
     /// How to attach the signature when `sign_key` is set. Defaults to
     /// embedding the signature inside the archive.
@@ -493,7 +494,8 @@ pub fn bundle_package(
 ///   "pre-compiled").
 /// * `platforms`: A slice of platform strings to build for (e.g.
 ///   `["linux-amd64"]`).
-/// * `sign_key`: An optional PGP key name or fingerprint to sign the package.
+/// * `sign_key`: Optional secret key file(s) to sign the package with,
+///   comma-separated (see `zoi_core::pgp::sign_detached`).
 ///
 /// # Errors
 ///

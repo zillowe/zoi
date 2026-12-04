@@ -729,7 +729,7 @@ zoi package build --type <build-type> --test /path/to/your-package.pkg.lua
 - `--no-zsa`: Skip creating the intermediate source bundle and build directly from the `.pkg.lua` file.
 - `--keep-zsa`: Keep the intermediate source bundle, copying it to the output directory next to the built archives, instead of discarding it. Not compatible with `--no-zsa`.
 - `--sub <SUB_PACKAGE...>`: For a split package, build only the specified sub-packages.
-- `--sign <KEY>`: Sign the resulting archive with a PGP key from your Zoi keyring. With `--method docker` or `bwrap` (including `--pure`), signing happens on the host after the build: the build environment never sees your GnuPG home directory or `GPG_PASSWORD`, so `gpg` must be installed on the host.
+- `--sign <KEYS>`: Sign the resulting archive. `<KEYS>` is one or more secret key files separated by commas, or `env:VAR` for an armored secret key held in the environment variable `VAR`. Zoi signs by itself (no `gpg` needed) and puts one signature per key into the same signature, so you can sign with a classical and a post-quantum key at once. Encrypted keys are unlocked with the passphrase in `ZOI_SIGNING_PASSWORD` (`GPG_PASSWORD` is still read). With `--method docker` or `bwrap` (including `--pure`), signing happens on the host after the build, so the build environment never sees the keys or the passphrase. See [Post-quantum signing](#post-quantum-signing).
 - `--sign-mode <embed|file>`: How to attach the signature when `--sign` is used. Default: `embed`. The `embed` mode stores a `manifest.sig` entry inside the archive so the signature travels with it. The `file` mode writes a detached `<archive>.sig` sidecar file (legacy behavior).
 - `--test`: Run the `test()` function before building the archive.
 - `--install-deps`: Automatically install build-time dependencies from other package managers (e.g. Pacman, APT, Cargo) before building.
@@ -891,3 +891,22 @@ A manual selection is deliberately sticky: installing a higher-priority package 
 ## Next Steps
 
 Once you have created and tested your package, the next step is to make it available to others. See the [Publishing Packages](/docs/zds/zoi/publishing-packages) guide for details.
+
+## Post-quantum signing
+
+Zoi can sign with post-quantum keys as defined by RFC 9980. `zoi pgp generate` creates an ML-DSA-87+Ed448 key: a v6 OpenPGP key whose signatures combine the lattice-based ML-DSA-87 with the classical Ed448, so a forger has to break both.
+
+```sh
+export ZOI_SIGNING_PASSWORD='a long passphrase'
+zoi pgp generate "My Registry Signing <signing@example.org>" --output keys --name my-registry
+```
+
+This writes `keys/my-registry.secret.asc` (the secret key, protected with the passphrase), `keys/my-registry.asc` (the public key to publish and to list in a registry's `authorities`), and `keys/my-registry.rev.asc` (a revocation signature to keep offline). Use `--no-passphrase` for an unencrypted secret key.
+
+To move a registry over without breaking older Zoi versions, sign with both the existing key and the new one:
+
+```sh
+zoi package build my-package.pkg.lua --sign old.secret.asc,keys/my-registry.secret.asc
+```
+
+Older Zoi versions accept the classical signature, newer ones the post-quantum one. Once your users run a Zoi version that verifies post-quantum signatures, set `policy.signature_enforcement.require_post_quantum` (see the configuration docs) so that classical signatures alone are no longer accepted.

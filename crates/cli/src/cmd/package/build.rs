@@ -47,7 +47,8 @@ pub struct BuildCommand {
     #[arg(long, num_args = 1..)]
     pub sub: Option<Vec<String>>,
 
-    /// Sign the package with the given PGP key (name or fingerprint)
+    /// Sign the package. Secret key file(s) to sign with, comma-separated (or
+    /// env:VAR); encrypted keys are unlocked with `ZOI_SIGNING_PASSWORD`
     #[arg(long)]
     pub sign: Option<String>,
 

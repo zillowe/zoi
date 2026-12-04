@@ -139,6 +139,10 @@ reqwest = { version = "0.13.5", default-features = false, features = [
 ] }
 self-replace = { version = "1.5.1", default-features = false }
 semver = { version = "1.0.28", default-features = false, features = ["std"] }
+# Not used directly: reqwest turns off rustls's default features, which drops
+# `prefer-post-quantum`, so TLS 1.3 handshakes would settle on classical
+# X25519. Enabling it here makes X25519MLKEM768 the preferred key exchange.
+rustls = { version = "0.23.48", default-features = false, features = ["prefer-post-quantum"] }
 sequoia-openpgp = { version = "2.5.1", default-features = false, features = [
     "crypto-openssl",
 ] }

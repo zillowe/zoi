@@ -592,15 +592,14 @@ fn verify_registry_signature(
 
     let trusted_certs = pgp::get_certs_by_name_or_fingerprint(authorities)?;
 
-    let mut verified = false;
-    for cert in trusted_certs {
-        if pgp::verify_detached_signature_raw(data_bytes, sig_bytes, &cert)
-            .is_ok()
-        {
-            verified = true;
-            break;
-        }
-    }
+    // One check against all authorities, so a post-quantum requirement
+    // applies across them (see `pgp::verify_trusted_signature_bytes`).
+    let verified = pgp::verify_trusted_signature_bytes(
+        data_bytes,
+        sig_bytes,
+        trusted_certs
+    )
+    .is_ok();
 
     if verified {
         if verbose {
