@@ -4,7 +4,89 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
-## [Prod. Release 1.29.30](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.30) - 2026-12-01
+## [Prod. Release 1.29.40](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.40) - 2026-12-04
+
+### ✨ Features
+
+- [`001ef5e6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/001ef5e605650c9610d6f151234201d128910b13) *(pgp)* Post-quantum release signatures, verified by zoi upgrade
+- [`7f546d19`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7f546d196858b4313a93a5318545bc918f5ef0ee) *(pgp)* Sign in-process with Sequoia and support post-quantum signatures
+
+### 🛡️ Dependencies
+
+- [`0a9ed710`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0a9ed710155ff8ad38dfc08a864acf1ec012bdc3) Update dependencies to their latest compatible versions
+
+### 🩹 Bug Fixes
+
+- [`d2200908`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d2200908e0839b1416a95654ae139fbe2044da60) *(package)* Strip before relocating ELFs, and refuse misaligned binaries
+- [`ea75a295`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ea75a29595a39ad59348647992402bf7335abaaf) *(install)* Fetch the checksum again when retrying a mismatched archive
+
+## [Prod. Release 1.29.39](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.39) - 2026-12-04
+
+### 🩹 Bug Fixes
+
+- [`b1a15706`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b1a15706ac1e9a18f51e1c5305b3e79022824c28) *(build)* Install only required build dependencies, not their optionals
+
+## [Prod. Release 1.29.37](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.37) - 2026-12-03
+
+### 🛡️ Dependencies
+
+- [`d9491a90`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d9491a9054c469745ffaf69a958e409823d345f0) Turn off default features and enable only the ones Zoi uses
+
+### 🩹 Bug Fixes
+
+- [`ff433c51`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ff433c51072b994e8bcb682b588eaef08984eb60) *(install)* Resolve only runtime dependencies for an install
+
+## [Prod. Release 1.29.36](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.36) - 2026-12-03
+
+### 🩹 Bug Fixes
+
+- [`52212481`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/522124815865a41d1c7f96cfc5ce680cb551846a) *(sandbox)* Keep build sandboxes' /tmp on disk instead of in a tmpfs
+
+## [Prod. Release 1.29.35](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.35) - 2026-12-03
+
+### ✨ Features
+
+- [`ce43af3d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ce43af3d06ee538212ddd33194033fd72e98f71e) *(sync)* Clone registries shallow, and add --full-history
+- [`7b32e6df`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7b32e6dfd14cc66e209c7545a76150d00bb3c053) *(install)* Build with a package's last published version in --pure sysroots
+
+### 🩹 Bug Fixes
+
+- [`a3209088`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a320908802ab70657d3352b1571a11b89f423176) *(install)* Skip dependencies that are already installed exactly as resolved
+
+## [Prod. Release 1.29.33](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.33) - 2026-12-03
+
+### 🩹 Bug Fixes
+
+- [`4a08c418`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4a08c418cc505ec4ef3a669ba4c7ab556bc8e061) *(install)* Link only the installed sub-packages' programs from an archive
+- [`c6b6d89a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c6b6d89a82ad46e889bb2e42f33350476325969d) *(sandbox)* Give build sandboxes the host's DNS configuration
+
+## [Prod. Release 1.29.32](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.32) - 2026-12-03
+
+### ✨ Features
+
+- [`20d368fb`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/20d368fb8a69e623f4efb3730af40966f4d5f838) *(package)* Add zpa = false for packages distributed only as their package file
+
+### 🛡️ Dependencies
+
+- [`af5eb612`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/af5eb612cf459f9c2d532d45fe65162a85d57a2b) Update
+
+### 🩹 Bug Fixes
+
+- [`8a7fee78`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8a7fee78ca848ee6395c0b983f7282aadab44be6) *(package)* Run all of a --pure build inside its sysroot, and add --keep-zsa
+
+## [Prod. Release 1.29.31](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.31) - 2026-12-01
+
+### ✨ Features
+
+- [`b402e445`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b402e4454ac9bc0e9b89d2a4a34743d96aff69cd) *(update)* Move installed packages to the package that replaces them, and offer to remove obsolete ones
+
+### 🩹 Bug Fixes
+
+- [`bd1522fc`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/bd1522fc63f4e34e885e1bae25eb53c0c4c08922) *(install)* Pass the package by reference to replaced_manifests, and document the obsolete.yaml structs
+- [`901dae14`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/901dae14da077797d59fdaa35f72de288a19cc39) *(install)* Tell installed packages of the same name apart by repository
+- [`517adfd4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/517adfd49865ff2234d29b81444879836a3b238e) *(resolve)* Read @core/python/six as six in the nested repository core/python, as manifests and lockfiles record it
+
+## [Prod. Release 1.29.30](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.30) - 2026-12-01
 
 ### 🧪 Testing
 
