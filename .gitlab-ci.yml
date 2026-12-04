@@ -447,7 +447,8 @@ sentry:release:
     GIT_DEPTH: 0
     SENTRY_URL: "https://de.sentry.io"
   before_script:
-    - apt-get update -yq && apt-get install -yq git curl
+    # sentry-cli 4 links against libatomic, which ubuntu:latest lacks.
+    - apt-get update -yq && apt-get install -yq git curl libatomic1
     - curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_INSTALL_DIR=/usr/local/bin bash
   script:
     - |
