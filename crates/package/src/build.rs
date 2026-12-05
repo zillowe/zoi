@@ -526,6 +526,56 @@ pub fn process_build_operations(
     Ok(())
 }
 
+/// Runs the recipe's `test()` for `sub_package` in `lua`, whose environment
+/// points `$ROOT` and the other locations at the sub-package's staging
+/// directory, after `package()` has staged it. `test()` must return a
+/// boolean; false or an error fails the build.
+///
+/// # Errors
+///
+/// Returns an error if `test()` fails, errors, or returns anything but true.
+pub fn run_test_function(
+    lua: &Lua,
+    args: Table,
+    package_file: &Path,
+    sub_package: &str,
+    pkg: &types::Package,
+    quiet: bool
+) -> Result<()> {
+    let is_test_quiet = pkg.is_stage_quiet("test", quiet);
+    zoi_lua::api::system::set_session_quiet(lua, is_test_quiet);
+    let Ok(test_fn) = lua.globals().get::<mlua::Function>("test") else {
+        if !sub_package.is_empty() && !quiet {
+            println!(
+                "No test() function found for sub-package '{sub_package}', \
+                 skipping."
+            );
+        }
+        return Ok(());
+    };
+    if !is_test_quiet {
+        println!("Running test()...");
+    }
+    match test_fn.call::<mlua::Value>(args) {
+        Ok(mlua::Value::Boolean(true)) => Ok(()),
+        Ok(mlua::Value::Boolean(false)) => Err(anyhow!(
+            "Package tests failed for sub-package '{sub_package}'."
+        )),
+        Ok(mlua::Value::Nil) => Err(anyhow!(
+            "The 'test' function in '{}' returned nil. It must explicitly \
+             return a boolean (true or false).",
+            package_file.display()
+        )),
+        Ok(v) => Err(anyhow!(
+            "The 'test' function in '{}' returned a non-boolean value of type \
+             {:?}. It must return true or false.",
+            package_file.display(),
+            v.type_name()
+        )),
+        Err(e) => Err(anyhow!(e.to_string()))
+    }
+}
+
 /// The sub-packages built when none are requested: every declared
 /// sub-package plus the main one, or just the main package when the package
 /// is not split.
@@ -556,7 +606,7 @@ fn build_for_platform(
     quiet: bool,
     fakeroot: bool,
     _install_deps: bool,
-    _test: bool
+    test: bool
 ) -> Result<()> {
     let pkg_lua_dir = package_file
         .parent()
@@ -791,6 +841,7 @@ fn build_for_platform(
             scopes: BTreeMap::new()
         };
 
+        let mut tested = false;
         for scope in &scopes_to_process {
             if !quiet {
                 println!(
@@ -858,6 +909,22 @@ fn build_for_platform(
                 v_staging.path(),
                 true
             )?;
+
+            // `--test` checks what package() staged, before strip and
+            // relocation (relocated binaries look for their interpreter in
+            // the store, so they may not run here). Once per sub-package:
+            // the scopes stage the same build.
+            if test && !tested {
+                tested = true;
+                run_test_function(
+                    &lua,
+                    args.clone(),
+                    package_file,
+                    sub_package,
+                    &pkg_for_meta,
+                    quiet
+                )?;
+            }
 
             // Strip before relocation, and both before pooling, so the
             // archive records the final bytes. Relocating can move the

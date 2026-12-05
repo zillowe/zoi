@@ -568,7 +568,7 @@ Build, create, and manage Zoi packages.
   - `--sign <KEYS>`: Sign the package with one or more secret key files (comma-separated, or `env:VAR`), classical or post-quantum. Zoi signs by itself; `gpg` is not needed.
   - `--sign-mode <embed|file>`: How to attach the signature when `--sign` is used (default: `embed`). `embed` stores a `manifest.sig` entry inside the archive so authenticity travels with it; `file` writes a legacy `<archive>.sig` sidecar.
   - `--sub <SUB_PACKAGES...>`: For a split package, build only the specified sub-packages.
-  - `--test`: Run package tests before building.
+  - `--test`: Run package tests during the build, on the staged files.
   - `--install-deps`: Automatically install build-time dependencies defined in the package before building.
   - `--version-override <VERSION>`: Override the package version.
   - `--method <native|bwrap|docker>`: The build method to use (default: `native`). `bwrap` runs the build inside a bubblewrap sandbox.

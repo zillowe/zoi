@@ -57,7 +57,8 @@ pub struct BuildCommand {
     #[arg(long, value_enum, default_value_t = SignModeArg::Embed)]
     pub sign_mode: SignModeArg,
 
-    /// Run tests before building
+    /// Run each sub-package's `test()` on what its `package()` staged, during
+    /// the build; a failing test fails the build
     #[arg(long)]
     pub test: bool,
 
@@ -249,11 +250,9 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
         install_dependencies_for_build(&args, args.test)?;
     }
 
-    if args.test {
-        println!("Running tests before building...");
-        crate::pkg::package::test::run(&args)?;
-        println!("Tests passed, proceeding with build...");
-    }
+    // --test runs each sub-package's test() inside the build, on what its
+    // package() staged, so the package is built once instead of a second
+    // time in a separate test run first.
 
     // Two-stage build: bundle the package into a .zsa source archive first,
     // then build the distributable .zpa from that archive. The bundle is

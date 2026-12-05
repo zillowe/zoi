@@ -177,44 +177,14 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
             true
         )?;
 
-        let is_test_quiet = pkg_for_meta.is_stage_quiet("test", false);
-        zoi_lua::api::system::set_session_quiet(&lua, is_test_quiet);
-        if let Ok(test_fn) = lua.globals().get::<mlua::Function>("test") {
-            if !is_test_quiet {
-                println!("Running test()...");
-            }
-            let success: bool = match test_fn
-                .call::<mlua::Value>(lua_args.clone())
-            {
-                Ok(mlua::Value::Boolean(b)) => b,
-                Ok(mlua::Value::Nil) => {
-                    return Err(anyhow!(
-                        "The 'test' function in '{}' returned nil. It must \
-                         explicitly return a boolean (true or false).",
-                        args.package_file.display()
-                    ));
-                }
-                Ok(v) => {
-                    return Err(anyhow!(
-                        "The 'test' function in '{}' returned a non-boolean \
-                         value of type {:?}. It must return true or false.",
-                        args.package_file.display(),
-                        v.type_name()
-                    ));
-                }
-                Err(e) => return Err(anyhow!(e.to_string()))
-            };
-            if !success {
-                return Err(anyhow!(
-                    "Package tests failed for sub-package '{sub_package}'."
-                ));
-            }
-        } else if !sub_package.is_empty() {
-            println!(
-                "No test() function found for sub-package '{sub_package}', \
-                 skipping."
-            );
-        }
+        crate::pkg::package::build::run_test_function(
+            &lua,
+            lua_args,
+            &args.package_file,
+            &sub_package,
+            &pkg_for_meta,
+            false
+        )?;
     }
 
     println!("{}", "All tests passed successfully.".green());

@@ -716,7 +716,7 @@ zoi package build --type <build-type> /path/to/your-package.pkg.lua
 zoi package build /path/to/your-package.zsa
 ```
 
-You can also combine testing and building in one step with the `--test` flag. The build will only proceed if the tests pass.
+You can also combine testing and building in one step with the `--test` flag. The package is built once: after `package()` stages each sub-package, its `test()` runs on those files, before they are stripped and relocated, and a failing test fails the build.
 
 ```sh
 zoi package build --type <build-type> --test /path/to/your-package.pkg.lua
@@ -731,7 +731,7 @@ zoi package build --type <build-type> --test /path/to/your-package.pkg.lua
 - `--sub <SUB_PACKAGE...>`: For a split package, build only the specified sub-packages.
 - `--sign <KEYS>`: Sign the resulting archive. `<KEYS>` is one or more secret key files separated by commas, or `env:VAR` for an armored secret key held in the environment variable `VAR`. Zoi signs by itself (no `gpg` needed) and puts one signature per key into the same signature, so you can sign with a classical and a post-quantum key at once. Encrypted keys are unlocked with the passphrase in `ZOI_SIGNING_PASSWORD` (`GPG_PASSWORD` is still read). With `--method docker` or `bwrap` (including `--pure`), signing happens on the host after the build, so the build environment never sees the keys or the passphrase. See [Post-quantum signing](#post-quantum-signing).
 - `--sign-mode <embed|file>`: How to attach the signature when `--sign` is used. Default: `embed`. The `embed` mode stores a `manifest.sig` entry inside the archive so the signature travels with it. The `file` mode writes a detached `<archive>.sig` sidecar file (legacy behavior).
-- `--test`: Run the `test()` function before building the archive.
+- `--test`: Run the `test()` function on each sub-package's staged files during the build; the archive is only written if it passes.
 - `--install-deps`: Automatically install build-time dependencies from other package managers (e.g. Pacman, APT, Cargo) before building.
 - `--version-override <VERSION>`: Override the package version defined in the `.pkg.lua` file.
 - `--method <native|docker>`: The build method to use. Defaults to `native`. Use `docker` for containerized builds.
