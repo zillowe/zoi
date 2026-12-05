@@ -64,6 +64,28 @@ fn host_db_root_ignores_the_sysroot() {
     assert_eq!(host, home.path().join(".local/share/zoi/pkgs/db"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn host_db_roots_include_the_host_system_database() {
+    // `zoi sync` as root writes to the host's system database; installing
+    // into another root (`zoi --root`) must find it there, not only in the
+    // target's empty one or the user's.
+    let mut ctx = common::TestContextGuard::acquire();
+    let home = tempfile::tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", home.path());
+    ctx.set_env_var("XDG_DATA_HOME", home.path().join(".local/share"));
+    common::TestContextGuard::set_sysroot(PathBuf::from("/mnt/new-disk"));
+
+    let roots = zoi::pkg::resolve::get_host_db_roots().expect("host db roots");
+    assert_eq!(
+        roots,
+        vec![
+            PathBuf::from("/var/lib/zoi/pkgs/db"),
+            home.path().join(".local/share/zoi/pkgs/db")
+        ]
+    );
+}
+
 #[test]
 fn archive_cache_stays_on_the_host_while_building_into_a_sysroot() {
     // Downloads are kept outside the target, so a failed or repeated

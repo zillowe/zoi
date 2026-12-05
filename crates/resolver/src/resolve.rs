@@ -209,10 +209,10 @@ fn synced_registry_path(db_root: &Path, handle: &str) -> Result<PathBuf> {
     if path.exists() || !host_registry_fallback() {
         return Ok(path);
     }
-    let candidates = [
-        zoi_core::utils::get_db_base_dir(zoi_core::types::Scope::System)?,
-        get_host_db_root()?
-    ];
+    let mut candidates = vec![zoi_core::utils::get_db_base_dir(
+        zoi_core::types::Scope::System
+    )?];
+    candidates.extend(get_host_db_roots()?);
     Ok(candidates
         .iter()
         .map(|root| root.join(handle))
@@ -239,6 +239,24 @@ pub fn registry_dir(handle: &str) -> Result<PathBuf> {
 /// before `sudo zoi system distro build`).
 fn host_registry_fallback() -> bool {
     zoi_core::sysroot::get_sysroot().is_some() || zoi_core::utils::is_admin()
+}
+
+/// The host's databases a sysroot (or root) falls back to, ignoring any
+/// sysroot: the system one, where `zoi sync` as root writes, then the
+/// invoking user's.
+///
+/// # Errors
+///
+/// Returns an error if the home directory cannot be found.
+pub fn get_host_db_roots() -> Result<Vec<PathBuf>> {
+    let mut roots = vec![
+        zoi_core::utils::get_host_system_data_dir()
+            .join("pkgs")
+            .join("db"),
+        get_host_db_root()?,
+    ];
+    roots.dedup();
+    Ok(roots)
 }
 
 /// Returns the root directory of the package database on the host system.
@@ -497,9 +515,11 @@ fn find_package_in_db(
 
             if !default_path.exists() && host_registry_fallback() {
                 // Fallback to host metadata for resolution
-                let host_root = get_host_db_root()?;
-                let host_path = host_root.join(&default_handle);
-                if host_path.exists() {
+                if let Some(host_path) = get_host_db_roots()?
+                    .into_iter()
+                    .map(|root| root.join(&default_handle))
+                    .find(|path| path.exists())
+                {
                     default_path = host_path;
                 }
             }
@@ -518,13 +538,11 @@ fn find_package_in_db(
                     // When running inside a sysroot, sync targets the
                     // System scope, so the synced registry may live in the
                     // system DB root rather than the user DB root.
-                    let mut roots = vec![
-                        db_root.clone(),
-                        get_host_db_root()?,
-                        zoi_core::utils::get_db_base_dir(
-                            zoi_core::types::Scope::System
-                        )?,
-                    ];
+                    let mut roots = vec![db_root.clone()];
+                    roots.extend(get_host_db_roots()?);
+                    roots.push(zoi_core::utils::get_db_base_dir(
+                        zoi_core::types::Scope::System
+                    )?);
                     roots.dedup();
                     roots
                 } else {

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use zoi_core::types;
-use zoi_resolver::resolve::{get_db_root, get_host_db_root};
+use zoi_resolver::resolve::{get_db_root, get_host_db_roots};
 
 /// Gets the path to the database for a specific registry.
 ///
@@ -23,10 +23,12 @@ pub fn get_db_path(registry_handle: &str) -> Result<PathBuf> {
 
     if !target_path.exists() && zoi_core::sysroot::get_sysroot().is_some() {
         // Fallback to host metadata for bootstrapping
-        let host_root = get_host_db_root()?;
-        let host_path = host_root.join(format!("{registry_handle}.db"));
+        let host_path = get_host_db_roots()?
+            .into_iter()
+            .map(|root| root.join(format!("{registry_handle}.db")))
+            .find(|path| path.exists());
 
-        if host_path.exists() {
+        if let Some(host_path) = host_path {
             if let Some(parent) = target_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
