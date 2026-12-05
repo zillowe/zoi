@@ -48,7 +48,7 @@ end
     // Bundle
     zoi::bundle_package(&pkg_lua, Some(&root), None, None, None)
         .expect("bundling failed");
-    let zsa_path = root.join("my-pkg-1.0.0.zsa");
+    let zsa_path = root.join("my-pkg-1.0.0-1.zsa");
     assert!(zsa_path.exists(), ".zsa bundle should exist");
 
     // Inspect bundle contents

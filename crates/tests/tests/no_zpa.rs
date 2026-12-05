@@ -182,7 +182,7 @@ fn bundle_skips_recipe_only_packages() {
 
     assert!(bundle.as_os_str().is_empty(), "no .zsa may be written");
     assert!(
-        !out.join("recipe-only-1.0.0.zsa").exists(),
+        !out.join("recipe-only-1.0.0-1.zsa").exists(),
         "no .zsa may be written"
     );
 }
