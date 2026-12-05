@@ -102,7 +102,7 @@ fn owned_files(manifest: &InstallManifest) -> impl Iterator<Item = PathBuf> {
         &manifest.registry_handle,
         &manifest.repo,
         &manifest.name,
-        &manifest.version
+        &manifest.store_version()
     )
     .ok();
     let scope = manifest.scope;

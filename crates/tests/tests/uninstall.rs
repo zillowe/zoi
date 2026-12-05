@@ -284,7 +284,7 @@ fn test_uninstall_versioned_active_rolls_back_to_previous_stored_version() {
         "local",
         "core",
         "rollback-pkg",
-        "1.2.0"
+        "1.2.0-1"
     )
     .expect("unwrap failed");
     assert!(
@@ -352,7 +352,7 @@ fn test_uninstall_non_active_version_keeps_active_install() {
         "local",
         "core",
         "multi-pkg",
-        "1.1.0"
+        "1.1.0-1"
     )
     .expect("unwrap failed");
     assert!(

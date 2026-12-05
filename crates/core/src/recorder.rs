@@ -240,7 +240,14 @@ fn compute_package_hash(pkg: &types::Package, registry_handle: &str) -> String {
     );
     let package_dir_name =
         crate::utils::get_package_dir_name(&package_id, &pkg.name);
-    let version_dir = store_base.join(&package_dir_name).join(version);
+    let version_dir =
+        store_base
+            .join(&package_dir_name)
+            .join(crate::version::file_version(
+                pkg.epoch,
+                version,
+                &pkg.revision
+            ));
     if version_dir.exists() {
         format!(
             "sha512-{}",

@@ -61,7 +61,7 @@ fn test_owner_matches_expanded_pkgstore_file() {
         &manifest.registry_handle,
         &manifest.repo,
         &manifest.name,
-        &manifest.version
+        &manifest.store_version()
     )
     .expect("version dir");
 
@@ -107,7 +107,7 @@ fn test_owner_matches_subpackage() {
         &manifest.registry_handle,
         &manifest.repo,
         &manifest.name,
-        &manifest.version
+        &manifest.store_version()
     )
     .expect("version dir");
 

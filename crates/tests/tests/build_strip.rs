@@ -482,10 +482,11 @@ end
     )
     .expect("build");
 
-    let main =
-        read_manifest(&output.join(format!("striptest-1.0.0-{platform}.zpa")));
+    let main = read_manifest(
+        &output.join(format!("striptest-1.0.0-1-{platform}.zpa"))
+    );
     let debug = read_manifest(
-        &output.join(format!("striptest-1.0.0-{platform}.debug.zpa"))
+        &output.join(format!("striptest-1.0.0-1-{platform}.debug.zpa"))
     );
 
     // The main archive holds the stripped binary and no debug files.
@@ -593,30 +594,30 @@ fn source_builds_pick_the_archive_of_the_requested_sub_package() {
     let dir = tmp.path();
     let plat = "linux-amd64";
     let touch = |name: &str| fs::write(dir.join(name), "").expect("write");
-    touch("striptest-1.0.0-linux-amd64.zpa");
-    touch("striptest-1.0.0-linux-amd64.debug.zpa");
+    touch("striptest-1.0.0-1-linux-amd64.zpa");
+    touch("striptest-1.0.0-1-linux-amd64.debug.zpa");
 
     // `pkg:debug` of a plain package must not install the main archive.
     let plain = archive_pkg(None);
     assert_eq!(
         built_archive_path(dir, &plain, Some("debug"), "1.0.0", plat),
-        dir.join("striptest-1.0.0-linux-amd64.debug.zpa")
+        dir.join("striptest-1.0.0-1-linux-amd64.debug.zpa")
     );
     assert_eq!(
         built_archive_path(dir, &plain, None, "1.0.0", plat),
-        dir.join("striptest-1.0.0-linux-amd64.zpa")
+        dir.join("striptest-1.0.0-1-linux-amd64.zpa")
     );
 
     // A split package's main archive is `.main.zpa`.
-    touch("striptest-1.0.0-linux-amd64.main.zpa");
-    touch("striptest-1.0.0-linux-amd64.headers.zpa");
+    touch("striptest-1.0.0-1-linux-amd64.main.zpa");
+    touch("striptest-1.0.0-1-linux-amd64.headers.zpa");
     let split = archive_pkg(Some(vec!["headers"]));
     assert_eq!(
         built_archive_path(dir, &split, None, "1.0.0", plat),
-        dir.join("striptest-1.0.0-linux-amd64.main.zpa")
+        dir.join("striptest-1.0.0-1-linux-amd64.main.zpa")
     );
     assert_eq!(
         built_archive_path(dir, &split, Some("headers"), "1.0.0", plat),
-        dir.join("striptest-1.0.0-linux-amd64.headers.zpa")
+        dir.join("striptest-1.0.0-1-linux-amd64.headers.zpa")
     );
 }

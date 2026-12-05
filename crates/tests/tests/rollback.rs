@@ -26,7 +26,7 @@ fn test_transaction_rollback_uninstall() {
         handle,
         repo,
         pkg_name,
-        version
+        &format!("{version}-1")
     )
     .expect("unwrap failed");
     fs::create_dir_all(&version_dir).expect("unwrap failed");
@@ -190,7 +190,7 @@ fn test_store_manifest_json_roundtrip_with_yaml_fallback() {
         "local",
         "core",
         "json-pkg",
-        "1.0.0"
+        "1.0.0-1"
     )
     .expect("unwrap failed");
     fs::create_dir_all(&version_dir).expect("unwrap failed");

@@ -42,7 +42,7 @@ end
     // Bundle
     zoi::bundle_package(&pkg_lua, Some(&root), None, None, None)
         .expect("bundling failed");
-    let zsa_path = root.join("my-pkg-1.0.0.zsa");
+    let zsa_path = root.join("my-pkg-1.0.0-1.zsa");
     assert!(zsa_path.exists(), ".zsa bundle should exist");
 
     // Build from .zsa
@@ -55,7 +55,7 @@ end
         .expect("build from .zsa failed");
 
     let platform = zoi::utils::get_platform().expect("unwrap failed");
-    let zpa_path = root.join(format!("my-pkg-1.0.0-{platform}.zpa"));
+    let zpa_path = root.join(format!("my-pkg-1.0.0-1-{platform}.zpa"));
     assert!(
         zpa_path.exists(),
         ".zpa archive should exist after build from .zsa"
@@ -163,7 +163,7 @@ fn test_build_command_bundles_zsa_then_builds_from_it() {
     zoi::cmd::package::build::run(args).expect("two-stage build failed");
 
     let platform = zoi::utils::get_platform().expect("unwrap failed");
-    let zpa_path = root.join(format!("my-pkg-1.0.0-{platform}.zpa"));
+    let zpa_path = root.join(format!("my-pkg-1.0.0-1-{platform}.zpa"));
     assert!(
         zpa_path.exists(),
         ".zpa archive should be built into the output dir"
@@ -172,14 +172,14 @@ fn test_build_command_bundles_zsa_then_builds_from_it() {
     // The intermediate bundle is temporary and must not leak into any of the
     // user-visible directories.
     assert!(
-        !root.join("my-pkg-1.0.0.zsa").exists(),
+        !root.join("my-pkg-1.0.0-1.zsa").exists(),
         ".zsa must stay in a temporary location"
     );
     assert!(
         !pkg_lua
             .parent()
             .expect("unwrap failed")
-            .join("my-pkg-1.0.0.zsa")
+            .join("my-pkg-1.0.0-1.zsa")
             .exists(),
         ".zsa must not be written next to the .pkg.lua"
     );
@@ -219,13 +219,13 @@ fn test_build_command_no_zsa_skips_bundling() {
         .expect("direct build with --no-zsa failed");
 
     let platform = zoi::utils::get_platform().expect("unwrap failed");
-    let zpa_path = root.join(format!("my-pkg-1.0.0-{platform}.zpa"));
+    let zpa_path = root.join(format!("my-pkg-1.0.0-1-{platform}.zpa"));
     assert!(
         zpa_path.exists(),
         ".zpa archive should be built directly from source"
     );
     assert!(
-        !root.join("my-pkg-1.0.0.zsa").exists(),
+        !root.join("my-pkg-1.0.0-1.zsa").exists(),
         "--no-zsa must not produce a .zsa bundle"
     );
 }
@@ -265,11 +265,11 @@ fn test_build_command_keep_zsa_keeps_bundle() {
 
     let platform = zoi::utils::get_platform().expect("unwrap failed");
     assert!(
-        root.join(format!("my-pkg-1.0.0-{platform}.zpa")).exists(),
+        root.join(format!("my-pkg-1.0.0-1-{platform}.zpa")).exists(),
         ".zpa archive should still be built"
     );
     assert!(
-        root.join("my-pkg-1.0.0.zsa").exists(),
+        root.join("my-pkg-1.0.0-1.zsa").exists(),
         "--keep-zsa must copy the .zsa bundle into the output dir"
     );
 }

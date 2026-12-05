@@ -218,7 +218,7 @@ fn test_uninstall_without_stored_source_or_registry_still_succeeds() {
         "local",
         "core",
         "no-source",
-        "1.0.0"
+        "1.0.0-1"
     )
     .expect("unwrap failed");
     fs::create_dir_all(vdir.join("bin")).expect("unwrap failed");

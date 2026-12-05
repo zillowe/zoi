@@ -463,12 +463,14 @@ pub fn drop_already_installed<P, N>(
         }) else {
             return true;
         };
+        // The installed build's directory, which can be another revision than
+        // the registry's.
         let present = local::get_package_version_dir(
             node.pkg.scope,
             &node.registry_handle,
             &node.pkg.repo,
             &node.pkg.name,
-            &node.version
+            &manifest.store_version()
         )
         .is_ok_and(|dir| dir.exists());
         if !present {
@@ -601,7 +603,7 @@ pub fn enter_ephemeral_shell(
 
         let package_dir =
             local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name)?;
-        let version_dir = package_dir.join(&node.version);
+        let version_dir = package_dir.join(node.store_version());
         let bin_dir = version_dir.join("bin");
 
         if bin_dir.exists() {
@@ -886,6 +888,6 @@ fn get_version_dir_from_manifest(
         &manifest.registry_handle,
         &manifest.repo,
         &manifest.name,
-        &manifest.version
+        &manifest.store_version()
     )
 }

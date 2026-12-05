@@ -53,6 +53,18 @@ pub struct InstallNode {
     pub git_sha: Option<String>
 }
 
+impl InstallNode {
+    /// The name of this build's directory in the store: the full version,
+    /// `[epoch_]version-revision`.
+    pub fn store_version(&self) -> String {
+        zoi_core::version::file_version(
+            self.pkg.epoch,
+            &self.version,
+            &self.revision
+        )
+    }
+}
+
 /// A Directed Acyclic Graph (DAG) representing the installation plan.
 ///
 /// The graph ensures that dependencies are installed before the packages

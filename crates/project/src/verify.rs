@@ -78,7 +78,12 @@ pub fn run() -> Result<()> {
                 &lock_detail.repo,
                 &installed_pkg.name
             )?;
-            let version_dir = package_dir.join(&lock_detail.version);
+            let version_dir =
+                package_dir.join(zoi_core::version::file_version(
+                    lock_detail.epoch,
+                    &lock_detail.version,
+                    &lock_detail.revision
+                ));
             if !version_dir.exists() {
                 return Err(anyhow!(
                     "Package '{pkg_key}' is missing from the project's .zoi \

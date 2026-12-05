@@ -1496,7 +1496,7 @@ pub fn install_prepared_node(
             &node.registry_handle,
             &pkg.repo,
             &pkg.name,
-            &node.version
+            &node.store_version()
         )?;
         let manifest_path = local::find_store_manifest(
             &version_dir,

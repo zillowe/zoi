@@ -31,7 +31,7 @@ pub fn run(package_name: &str) -> Result<()> {
         &pkg.registry_handle,
         &pkg.repo,
         &pkg.name,
-        &pkg.version
+        &pkg.store_version()
     )?;
 
     if pkg.installed_files.is_empty() {

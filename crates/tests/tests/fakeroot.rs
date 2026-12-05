@@ -66,7 +66,7 @@ end
     )
     .expect("Build should succeed");
 
-    let archive_filename = format!("{pkg_name}-{version}-{platform}.zpa");
+    let archive_filename = format!("{pkg_name}-{version}-1-{platform}.zpa");
     let archive_path = output_dir.join(archive_filename);
     assert!(archive_path.exists());
 

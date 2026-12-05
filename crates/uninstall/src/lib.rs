@@ -456,8 +456,8 @@ fn find_active_manifest(
 /// Lists every stored version of a package that has a manifest for the given
 /// sub-package.
 ///
-/// Returns `(version, manifest)` pairs sorted by version ascending (semver
-/// when parseable, lexical fallback).
+/// Returns `(store directory, manifest)` pairs sorted oldest build first
+/// (epoch, version, revision).
 fn list_stored_version_manifests(
     package_dir: &std::path::Path,
     sub_package: Option<&str>
@@ -486,7 +486,11 @@ fn list_stored_version_manifests(
             out.push((name, manifest));
         }
     }
-    out.sort_by(|a, b| compare_versions(&a.0, &b.0));
+    out.sort_by(|a, b| {
+        manifest_full_version(&a.1)
+            .cmp(&manifest_full_version(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     out
 }
 
@@ -553,15 +557,29 @@ pub fn find_stored_version_anywhere(
     None
 }
 
-/// Compares two version strings with semver when possible.
-fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    match (
-        semver::Version::parse(a.trim_start_matches('v')),
-        semver::Version::parse(b.trim_start_matches('v'))
-    ) {
-        (Ok(va), Ok(vb)) => va.cmp(&vb),
-        _ => a.cmp(b)
-    }
+/// The full version (epoch, version, revision) a stored manifest records.
+fn manifest_full_version(
+    manifest: &types::InstallManifest
+) -> zoi_core::version::FullVersion<'_> {
+    zoi_core::version::FullVersion::new(
+        manifest.epoch,
+        &manifest.version,
+        &manifest.revision
+    )
+}
+
+/// Finds the stored build a user named: by its store directory, the full
+/// version (`1.2.3-2`, `1_1.2.3-2`), or else by the plain version
+/// (`1.2.3`), which picks the newest stored revision of that version.
+/// `stored` is sorted oldest first.
+fn find_stored_version<'a>(
+    stored: &'a [(String, types::InstallManifest)],
+    wanted: &str
+) -> Option<&'a (String, types::InstallManifest)> {
+    stored
+        .iter()
+        .find(|(dir, _)| dir == wanted)
+        .or_else(|| stored.iter().rev().find(|(_, m)| m.version == wanted))
 }
 
 /// Removes a non-active stored version directory without touching the active
@@ -925,7 +943,7 @@ pub fn activate_stored_manifest(
     activate_stored_version(
         &package_dir,
         manifest.scope,
-        &manifest.version,
+        &manifest.store_version(),
         manifest,
         quiet
     )
@@ -999,23 +1017,25 @@ pub fn rollback_to_stored_version(
         &current.repo,
         &current.name
     )?;
-    if target_version == current.version {
-        return Err(anyhow!(
-            "Version '{target_version}' of '{}' is already active.",
-            current.name
-        ));
-    }
     let stored = list_stored_version_manifests(
         &package_dir,
         current.sub_package.as_deref()
     );
-    let Some((_, target)) = stored.iter().find(|(v, _)| v == target_version)
+    let Some((target_dir, target)) =
+        find_stored_version(&stored, target_version)
     else {
         return Err(anyhow!(
             "Version '{target_version}' of '{}' is not in the store.",
             current.name
         ));
     };
+    if *target_dir == current.store_version() {
+        return Err(anyhow!(
+            "Version '{target_version}' of '{}' is already active.",
+            current.name
+        ));
+    }
+    let target_version = target_dir.as_str();
 
     let outside = files_outside_store(target);
     if !outside.is_empty() {
@@ -1407,6 +1427,7 @@ fn run_with_options(
     // active install.
     if let Some(version) = request.version_spec.clone()
         && version != manifest.version
+        && version != manifest.store_version()
     {
         let handle = manifest.registry_handle.as_str();
         let package_dir = local::get_package_dir(
@@ -1419,7 +1440,8 @@ fn run_with_options(
             &package_dir,
             manifest.sub_package.as_deref()
         );
-        if stored.iter().any(|(v, _)| v == &version) {
+        if let Some((stored_dir, _)) = find_stored_version(&stored, &version) {
+            let version = stored_dir.clone();
             if dry_run {
                 return Ok(manifest);
             }
@@ -1483,7 +1505,7 @@ fn run_with_options(
     let handle = manifest.registry_handle.as_str();
     let package_dir =
         local::get_package_dir(scope, handle, &pkg.repo, &pkg.name)?;
-    let version_dir = package_dir.join(&manifest.version);
+    let version_dir = package_dir.join(manifest.store_version());
 
     // Checked before a collection touches its dependencies, so a refused
     // uninstall leaves everything as it was.

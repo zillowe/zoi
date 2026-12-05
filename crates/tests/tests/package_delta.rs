@@ -61,7 +61,7 @@ end
     )
     .expect("Build should succeed");
 
-    output_dir.join(format!("{name}-{version}-{platform}.zpa"))
+    output_dir.join(format!("{name}-{version}-1-{platform}.zpa"))
 }
 
 #[test]
@@ -111,7 +111,7 @@ fn test_zpa_delta_roundtrip() {
         "local",
         "core",
         "delta-test",
-        "1.1.0"
+        "1.1.0-1"
     )
     .expect("unwrap failed");
     let installed_file = installed_files
@@ -184,7 +184,7 @@ fn test_zpa_delta_chain_roundtrip() {
         "local",
         "core",
         "delta-chain",
-        "1.2.0"
+        "1.2.0-1"
     )
     .expect("unwrap failed");
     let installed_file = installed_files

@@ -52,6 +52,8 @@ impl PartialOrd for FullVersion<'_> {
 /// syntax and with Windows file names. The revision is always included, so
 /// every build of a package has its own name.
 pub fn file_version(epoch: u32, version: &str, revision: &str) -> String {
+    // An empty revision is the default, `1`, as when a recipe sets none.
+    let revision = if revision.is_empty() { "1" } else { revision };
     if epoch > 0 {
         format!("{epoch}_{version}-{revision}")
     } else {
@@ -233,6 +235,7 @@ mod tests {
     fn file_and_display_versions() {
         assert_eq!(file_version(0, "1.29.26", "1"), "1.29.26-1");
         assert_eq!(file_version(1, "1.29.26", "2"), "1_1.29.26-2");
+        assert_eq!(file_version(0, "1.0", ""), "1.0-1");
         assert_eq!(display_version(0, "1.29.26", "1"), "1.29.26");
         assert_eq!(display_version(0, "1.29.26", "2"), "1.29.26-2");
         assert_eq!(display_version(2, "1.0", "1"), "2_1.0");

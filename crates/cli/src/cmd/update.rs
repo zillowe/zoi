@@ -1021,14 +1021,14 @@ fn perform_transaction(
                 &old_manifest_ref.registry_handle,
                 &old_manifest_ref.repo,
                 &old_manifest_ref.name,
-                &old_manifest_ref.version
+                &old_manifest_ref.store_version()
             )?;
             let new_version_dir = local::get_package_version_dir(
                 new_manifest.scope,
                 &new_manifest.registry_handle,
                 &new_manifest.repo,
                 &new_manifest.name,
-                &new_manifest.version
+                &new_manifest.store_version()
             )?;
 
             crate::pkg::merge::handle_backup_files(
@@ -1778,14 +1778,14 @@ fn run_update_all_logic(
                 &old_manifest.registry_handle,
                 &old_manifest.repo,
                 &old_manifest.name,
-                &old_manifest.version
+                &old_manifest.store_version()
             )?;
             let new_version_dir = local::get_package_version_dir(
                 new_manifest.scope,
                 &new_manifest.registry_handle,
                 &new_manifest.repo,
                 &new_manifest.name,
-                &new_manifest.version
+                &new_manifest.store_version()
             )?;
             handle_backup_files(
                 &old_version_dir,

@@ -137,7 +137,7 @@ fn test_corrupt_manifest_does_not_block_lookups() {
         "local",
         "core",
         "bad-pkg",
-        "1.0.0"
+        "1.0.0-1"
     )
     .expect("unwrap failed");
     fs::write(bad_dir.join("manifest.json"), "{ truncated")
@@ -178,7 +178,7 @@ fn test_write_manifest_is_atomic_and_leaves_no_temp_files() {
         "local",
         "core",
         "atomic-pkg",
-        "1.0.0"
+        "1.0.0-1"
     )
     .expect("unwrap failed");
     let names: Vec<String> = fs::read_dir(&version_dir)
@@ -233,7 +233,8 @@ fn latest_links_are_relative_and_found_under_a_relative_root() {
     assert!(package_dir.starts_with(&root), "{}", package_dir.display());
     assert_eq!(
         fs::read_link(package_dir.join("latest")).expect("latest link"),
-        Path::new("1.2.3")
+        // `latest` names the full-version directory, `version-revision`.
+        Path::new("1.2.3-1")
     );
     assert!(
         local::get_installed_packages()

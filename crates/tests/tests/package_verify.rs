@@ -61,7 +61,7 @@ end
     )
     .expect("Build should succeed");
 
-    output_dir.join(format!("{name}-{version}-{platform}.zpa"))
+    output_dir.join(format!("{name}-{version}-1-{platform}.zpa"))
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn test_verify_installed_detects_modification() {
         &manifest.registry_handle,
         &manifest.repo,
         &manifest.name,
-        &manifest.version
+        &manifest.store_version()
     )
     .expect("unwrap failed");
     let target = version_dir.join("share/test.txt");

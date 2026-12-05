@@ -346,6 +346,12 @@ pub struct ShellCompletion {
 }
 
 impl InstallManifest {
+    /// The name of this build's directory in the store: the full version,
+    /// `[epoch_]version-revision`, so each revision is kept apart.
+    pub fn store_version(&self) -> String {
+        crate::version::file_version(self.epoch, &self.version, &self.revision)
+    }
+
     /// Converts the `InstallManifest` back into a `Package` blueprint.
     pub fn into_package(self) -> Package {
         Package {

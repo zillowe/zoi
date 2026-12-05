@@ -123,7 +123,7 @@ policy:
         "my-registry",
         "main",
         pkg_name,
-        version_v1
+        &format!("{version_v1}-1")
     )
     .expect("unwrap failed");
     let config_path_v1 = store_dir.join(config_rel);
@@ -189,7 +189,7 @@ end
         "my-registry",
         "main",
         pkg_name,
-        version_v2
+        &format!("{version_v2}-1")
     )
     .expect("unwrap failed");
     let config_path_v2 = store_dir_v2.join(config_rel);

@@ -56,7 +56,7 @@ fn install_zoi_binary(
         "zoidberg",
         "core",
         "zoi",
-        "1.30.0"
+        "1.30.0-1"
     )
     .expect("version dir");
     let bin = version_dir.join("bin");

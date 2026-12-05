@@ -350,7 +350,7 @@ pub fn is_installed_exactly(
         &node.registry_handle,
         &node.pkg.repo,
         &node.pkg.name,
-        &node.version
+        &node.store_version()
     )
     .is_ok_and(|dir| dir.exists())
 }

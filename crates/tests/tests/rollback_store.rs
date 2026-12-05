@@ -85,12 +85,13 @@ end
 }
 
 fn version_dir(name: &str, version: &str) -> std::path::PathBuf {
+    // Store directories carry the full version (revision 1 here).
     local::get_package_version_dir(
         types::Scope::User,
         "local",
         "core",
         name,
-        version
+        &format!("{version}-1")
     )
     .expect("unwrap failed")
 }

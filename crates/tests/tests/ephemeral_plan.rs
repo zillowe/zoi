@@ -103,7 +103,8 @@ fn create_version_dir(ctx: &mut common::TestContextGuard) -> tempfile::TempDir {
         HANDLE,
         REPO,
         NAME,
-        VERSION
+        // Store directories carry the full version (revision 1 here).
+        &format!("{VERSION}-1")
     )
     .expect("version dir");
     fs::create_dir_all(dir).expect("create version dir");
@@ -158,7 +159,8 @@ fn version_dir() -> std::path::PathBuf {
         HANDLE,
         REPO,
         NAME,
-        VERSION
+        // Store directories carry the full version (revision 1 here).
+        &format!("{VERSION}-1")
     )
     .expect("version dir")
 }

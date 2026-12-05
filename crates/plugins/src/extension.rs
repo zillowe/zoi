@@ -37,7 +37,7 @@ fn get_extension_state_path(
         &manifest.registry_handle,
         &manifest.repo,
         &manifest.name,
-        &manifest.version
+        &manifest.store_version()
     )?;
     Ok(version_dir.join(EXTENSION_STATE_FILE))
 }

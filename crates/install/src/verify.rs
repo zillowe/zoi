@@ -190,7 +190,7 @@ pub fn verify_installed(manifest: &InstallManifest) -> Result<Vec<FileStatus>> {
         &manifest.registry_handle,
         &manifest.repo,
         &manifest.name,
-        &manifest.version
+        &manifest.store_version()
     )?;
 
     let Some(digests) =

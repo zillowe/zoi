@@ -1,6 +1,5 @@
 //! Rollback logic for Zoi transactions.
 
-use std::cmp::Ordering;
 use std::fs;
 use std::path::Path;
 
@@ -110,27 +109,27 @@ pub fn run(package_name: &str, yes: bool) -> Result<()> {
     Ok(())
 }
 
-/// Compares two version strings, using semver when both parse and plain
-/// string comparison otherwise.
-fn compare_versions(a: &str, b: &str) -> Ordering {
-    match (
-        semver::Version::parse(a.trim_start_matches('v')),
-        semver::Version::parse(b.trim_start_matches('v'))
-    ) {
-        (Ok(va), Ok(vb)) => va.cmp(&vb),
-        _ => a.cmp(b)
-    }
+/// The full version (epoch, version, revision) a manifest records.
+fn full_version(
+    manifest: &types::InstallManifest
+) -> zoi_core::version::FullVersion<'_> {
+    zoi_core::version::FullVersion::new(
+        manifest.epoch,
+        &manifest.version,
+        &manifest.revision
+    )
 }
 
-/// Finds the version to roll back to: the highest stored version that is
-/// lower than the active one.
+/// Finds the build to roll back to: the newest stored build (by epoch,
+/// version and revision) older than the active one, so an earlier revision
+/// of the same version counts too.
 ///
 /// Only real version directories are considered: entries that are not
 /// directories (such as `*.zoisave` backups), hidden directories (such as
 /// leftover `.tmp-install-*` staging directories), and directories without a
 /// readable install manifest for the same package, sub-package, repository
-/// and registry are skipped. The manifest's version must match its directory
-/// name.
+/// and registry are skipped. The manifest's full version must match its
+/// directory name.
 fn find_previous_version(
     package_dir: &Path,
     current: &types::InstallManifest
@@ -156,7 +155,7 @@ fn find_previous_version(
         let Ok(manifest) = local::read_store_manifest(&manifest_path) else {
             continue;
         };
-        if manifest.version != name
+        if manifest.store_version() != name
             || !manifest.name.eq_ignore_ascii_case(&current.name)
             || manifest.sub_package != current.sub_package
             || !manifest.repo.eq_ignore_ascii_case(&current.repo)
@@ -166,12 +165,12 @@ fn find_previous_version(
         {
             continue;
         }
-        if compare_versions(&name, &current.version) != Ordering::Less {
+        if full_version(&manifest) >= full_version(current) {
             continue;
         }
         candidates.push((name, manifest));
     }
     candidates
         .into_iter()
-        .max_by(|a, b| compare_versions(&a.0, &b.0))
+        .max_by(|a, b| full_version(&a.1).cmp(&full_version(&b.1)))
 }

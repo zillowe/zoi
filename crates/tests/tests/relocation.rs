@@ -124,7 +124,7 @@ end
     .expect("Build should succeed");
 
     let archive_path =
-        output_dir.join(format!("{pkg_name}-{version}-{platform}.zpa"));
+        output_dir.join(format!("{pkg_name}-{version}-1-{platform}.zpa"));
     assert!(archive_path.exists());
 
     let read_manifest = || -> PooledZpaManifest {

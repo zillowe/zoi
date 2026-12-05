@@ -159,7 +159,7 @@ pub fn run(
             &manifest.registry_handle,
             &manifest.repo,
             &manifest.name,
-            &manifest.version
+            &manifest.store_version()
         ) else {
             continue;
         };

@@ -526,7 +526,7 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
                     &manifest.registry_handle,
                     &manifest.repo,
                     &manifest.name,
-                    &manifest.version
+                    &manifest.store_version()
                 ) {
                     Ok(dir) => dir,
                     Err(e) => {
@@ -686,7 +686,7 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
                     &old_manifest.registry_handle,
                     &old_manifest.repo,
                     &old_manifest.name,
-                    &old_manifest.version
+                    &old_manifest.store_version()
                 ) {
                     Ok(dir) => dir,
                     Err(e) => {

@@ -734,7 +734,7 @@ pub fn check_file_conflicts(
                                 &p.registry_handle,
                                 &p.repo,
                                 &p.name,
-                                &p.version
+                                &p.store_version()
                             )
                             .unwrap_or_default(),
                             p.scope

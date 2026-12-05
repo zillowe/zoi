@@ -222,7 +222,7 @@ pub fn run(
         ) else {
             continue;
         };
-        let version_dir = pkg_dir.join(&gnode.version);
+        let version_dir = pkg_dir.join(gnode.store_version());
         let bin_dir = version_dir.join("bin");
         if bin_dir.exists() {
             for entry in fs::read_dir(bin_dir)? {
@@ -245,7 +245,7 @@ pub fn run(
         &node.pkg.repo,
         &node.pkg.name
     )?;
-    let version_dir = package_dir.join(&node.version);
+    let version_dir = package_dir.join(node.store_version());
     let actual_bin_path = version_dir.join("bin").join(&bin_name);
 
     if !actual_bin_path.exists() {

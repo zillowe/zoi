@@ -208,7 +208,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
         let pkg = &node.pkg;
         let package_dir =
             local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name)?;
-        let version_dir = package_dir.join(&node.version);
+        let version_dir = package_dir.join(node.store_version());
 
         let bin_dir = version_dir.join("bin");
         if bin_dir.exists() {

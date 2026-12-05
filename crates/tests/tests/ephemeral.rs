@@ -87,7 +87,7 @@ repos:
         handle,
         "core",
         pkg_name,
-        version
+        &format!("{version}-1")
     )
     .expect("unwrap failed");
     let bin_dir = version_dir.join("bin");

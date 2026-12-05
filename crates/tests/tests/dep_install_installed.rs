@@ -94,7 +94,7 @@ fn installed_dependencies_are_not_installed_again() {
         HANDLE,
         REPO,
         NAME,
-        VERSION
+        &format!("{VERSION}-1")
     )
     .expect("version dir");
     fs::create_dir_all(dir).expect("create version dir");

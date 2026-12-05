@@ -102,7 +102,7 @@ fn build_package(
         false
     )
     .expect("build should succeed");
-    output_dir.join(format!("{name}-{version}-{platform}.zpa"))
+    output_dir.join(format!("{name}-{version}-1-{platform}.zpa"))
 }
 
 fn install(archive: &Path, version: &str) -> Vec<String> {
@@ -290,7 +290,8 @@ fn reinstall_replaces_the_version_directory() {
         "local",
         "core",
         "replace-test",
-        "1.0.0"
+        // Store directories carry the full version, `version-revision`.
+        "1.0.0-1"
     )
     .expect("version dir");
     assert!(version_dir.join("share/b.txt").exists());

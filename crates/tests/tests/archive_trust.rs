@@ -105,7 +105,7 @@ end
         false
     )
     .expect("build should succeed");
-    output_dir.join(format!("{name}-{version}-{platform}.zpa"))
+    output_dir.join(format!("{name}-{version}-1-{platform}.zpa"))
 }
 
 /// Installs `archive` into the user scope of the current test context.

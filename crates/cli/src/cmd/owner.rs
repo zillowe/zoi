@@ -69,7 +69,7 @@ pub fn run(path: &Path) -> Result<()> {
             &pkg.registry_handle,
             &pkg.repo,
             &pkg.name,
-            &pkg.version
+            &pkg.store_version()
         )
         .unwrap_or_default();
 

@@ -108,7 +108,7 @@ pub fn elevate_uninstall(
     let scope = manifest.scope;
     let package_dir =
         local::get_package_dir(scope, handle, &manifest.repo, &manifest.name)?;
-    let version_dir = package_dir.join(&manifest.version);
+    let version_dir = package_dir.join(manifest.store_version());
 
     let pkg_lua_path = local::get_package_source_path(&manifest)?;
     let mut pkg_opt = None;

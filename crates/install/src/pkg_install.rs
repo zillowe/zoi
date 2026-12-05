@@ -691,7 +691,12 @@ pub fn run(
         .tempdir_in(&package_dir)?;
 
     let mut installed_files: Vec<String> = Vec::new();
-    let version_dir = package_dir.join(version);
+    // Each build gets its own directory: `[epoch_]version-revision`.
+    let version_dir = package_dir.join(zoi_core::version::file_version(
+        metadata.epoch,
+        version,
+        &metadata.revision
+    ));
 
     let data_dir = temp_dir.path().join("data");
     if data_dir.exists() {
@@ -1190,7 +1195,12 @@ fn extract_pooled_zpa(
     // verify`). Keyed by the same tracked path that goes into
     // installed_files.
     let mut file_digests: BTreeMap<String, String> = BTreeMap::new();
-    let version_dir = package_dir.join(version);
+    // Each build gets its own directory: `[epoch_]version-revision`.
+    let version_dir = package_dir.join(zoi_core::version::file_version(
+        metadata.epoch,
+        version,
+        &metadata.revision
+    ));
 
     let subs_to_install = if let Some(subs) = sub_packages {
         subs
