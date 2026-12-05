@@ -355,6 +355,54 @@ pub fn is_installed_exactly(
     .is_ok_and(|dir| dir.exists())
 }
 
+thread_local! {
+    /// The Zoi dependencies being installed on this thread, outermost
+    /// first. Installing one can build another from source, which installs
+    /// that one's build dependencies in turn.
+    static INSTALLING: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Removes the innermost entry of `INSTALLING` when an installation ends.
+struct InstallingGuard;
+
+impl Drop for InstallingGuard {
+    fn drop(&mut self) {
+        INSTALLING.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Marks `package` as being installed on this thread until the returned
+/// guard is dropped.
+///
+/// # Errors
+///
+/// Returns an error if `package` is already being installed further up:
+/// building it needs itself (for example curl, whose build downloads with
+/// curl), which used to recurse until the stack overflowed.
+fn enter_installation(package: &str) -> Result<InstallingGuard> {
+    let cycle = INSTALLING.with(|stack| {
+        let stack = stack.borrow();
+        stack
+            .iter()
+            .position(|p| p == package)
+            .and_then(|start| stack.get(start..))
+            .map(|chain| chain.join(" -> "))
+    });
+    if let Some(chain) = cycle {
+        return Err(anyhow!(
+            "Dependency cycle: installing '{package}' needs '{package}' \
+             itself ({chain} -> {package}). It has to be built from source \
+             because no prebuilt archive was found for it; check that the \
+             registry publishes one."
+        ));
+    }
+    INSTALLING.with(|stack| stack.borrow_mut().push(package.to_string()));
+    Ok(InstallingGuard)
+}
+
 /// Installs a Zoi-native dependency.
 fn install_zoi_dependency<S: std::hash::BuildHasher>(
     dep: &Dependency,
@@ -392,6 +440,7 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
     }
 
     println!("Not installed. Proceeding with zoi installation...");
+    let _installing = enter_installation(dep.package)?;
 
     let (graph, _) = match crate::resolver::resolve_dependency_graph(
         std::slice::from_ref(&zoi_dep_name),

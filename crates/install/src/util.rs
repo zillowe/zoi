@@ -632,8 +632,11 @@ pub fn find_registry_info_for_package(
         if zoi_core::utils::is_mini_mode() && registry_handle == "zoidberg" {
             zoi_resolver::mini_resolve::fetch_registry_config().ok()
         } else {
-            let db_path = zoi_resolver::resolve::get_db_root()?;
-            let repo_db_path = db_path.join(registry_handle);
+            // Where resolution finds the registry: on a sysroot that is
+            // still empty, the host's synced copy. The target's own
+            // (missing) one made every archive look unpublished.
+            let repo_db_path =
+                zoi_resolver::resolve::registry_dir(registry_handle)?;
             zoi_core::config::read_repo_config(&repo_db_path).ok()
         };
 
@@ -863,8 +866,11 @@ pub fn find_delta_info(
         if zoi_core::utils::is_mini_mode() && registry_handle == "zoidberg" {
             zoi_resolver::mini_resolve::fetch_registry_config().ok()
         } else {
-            let db_path = zoi_resolver::resolve::get_db_root()?;
-            let repo_db_path = db_path.join(registry_handle);
+            // Where resolution finds the registry: on a sysroot that is
+            // still empty, the host's synced copy. The target's own
+            // (missing) one made every archive look unpublished.
+            let repo_db_path =
+                zoi_resolver::resolve::registry_dir(registry_handle)?;
             zoi_core::config::read_repo_config(&repo_db_path).ok()
         };
 
