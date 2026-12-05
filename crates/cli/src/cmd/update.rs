@@ -553,9 +553,20 @@ fn run_update_single_logic(
         }
     })?;
 
-    if old_manifest.version == new_version
-        && old_manifest.revision == new_pkg.revision
-    {
+    // Only a newer build is an update: a registry that went back to an
+    // older version or revision (or a lower epoch) is not one.
+    if !zoi_core::version::is_newer(
+        zoi_core::version::FullVersion::new(
+            old_manifest.epoch,
+            &old_manifest.version,
+            &old_manifest.revision
+        ),
+        zoi_core::version::FullVersion::new(
+            new_pkg.epoch,
+            &new_version,
+            &new_pkg.revision
+        )
+    ) {
         if !plan_json {
             println!("\nPackage '{package_name}' is already up to date.");
         }
@@ -665,7 +676,18 @@ fn run_update_single_logic(
             };
             (
                 Some(display),
-                m.version != node.version || m.revision != node.revision
+                zoi_core::version::is_newer(
+                    zoi_core::version::FullVersion::new(
+                        m.epoch,
+                        &m.version,
+                        &m.revision
+                    ),
+                    zoi_core::version::FullVersion::new(
+                        node.pkg.epoch,
+                        &node.version,
+                        &node.revision
+                    )
+                )
             )
         };
 
@@ -1136,9 +1158,18 @@ fn run_update_all_logic(
                 }
             };
 
-        if manifest.version == new_version
-            && manifest.revision == new_pkg.revision
-        {
+        if !zoi_core::version::is_newer(
+            zoi_core::version::FullVersion::new(
+                manifest.epoch,
+                &manifest.version,
+                &manifest.revision
+            ),
+            zoi_core::version::FullVersion::new(
+                new_pkg.epoch,
+                &new_version,
+                &new_pkg.revision
+            )
+        ) {
             up_to_date_sources.push(source);
             pb.inc(1);
             continue;

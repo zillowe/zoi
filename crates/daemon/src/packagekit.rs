@@ -1506,7 +1506,7 @@ fn do_get_updates(reporter: &Reporter) -> Result<()> {
             continue;
         }
 
-        let Ok((_, new_version, _, _, _, _, _)) =
+        let Ok((new_pkg, new_version, _, _, _, _, _)) =
             zoi_resolver::resolve::resolve_package_and_version(
                 &source,
                 Some(manifest.scope),
@@ -1519,11 +1519,20 @@ fn do_get_updates(reporter: &Reporter) -> Result<()> {
             continue;
         };
 
-        if manifest.version == new_version && manifest.revision == new_version {
-            continue;
-        }
-
-        if manifest.version == new_version {
+        // Only a newer build is an update (epoch, then version, then
+        // revision). A new revision of the same version is one too.
+        if !zoi_core::version::is_newer(
+            zoi_core::version::FullVersion::new(
+                manifest.epoch,
+                &manifest.version,
+                &manifest.revision
+            ),
+            zoi_core::version::FullVersion::new(
+                new_pkg.epoch,
+                &new_version,
+                &new_pkg.revision
+            )
+        ) {
             continue;
         }
 

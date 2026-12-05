@@ -47,3 +47,5 @@ pub mod types;
 pub mod upgrade;
 /// General utility functions.
 pub mod utils;
+/// Ordering of full package versions (`[epoch_]version-revision`).
+pub mod version;

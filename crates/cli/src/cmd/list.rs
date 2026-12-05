@@ -141,8 +141,18 @@ fn run_list_outdated(
             crate::pkg::resolve::resolve_package_and_version(
                 &source, None, true, false
             )
-            && (manifest.version != new_version
-                || manifest.revision != pkg.revision)
+            && zoi_core::version::is_newer(
+                zoi_core::version::FullVersion::new(
+                    manifest.epoch,
+                    &manifest.version,
+                    &manifest.revision
+                ),
+                zoi_core::version::FullVersion::new(
+                    pkg.epoch,
+                    &new_version,
+                    &pkg.revision
+                )
+            )
         {
             let current_display = if manifest.revision == "1" {
                 manifest.version.clone()
