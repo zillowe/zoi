@@ -1767,7 +1767,39 @@ pub struct PurlPackageIndexV2 {
     /// Known vulnerabilities.
     pub vuln: Vec<MiniVulnerability>,
     /// Resolved dependencies.
-    pub dependencies: Option<DependenciesV2>
+    pub dependencies: Option<DependenciesV2>,
+    /// SPDX license expression. This and the fields below are for
+    /// displaying and searching packages (such as on a website); resolution
+    /// does not use them, and indexes without them stay valid.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub license: String,
+    /// Upstream homepage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<String>,
+    /// Upstream source repository.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub git: String,
+    /// Search tags.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Commands the package installs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bins: Vec<String>,
+    /// Commands each sub-package installs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sub_bins: BTreeMap<String, Vec<String>>,
+    /// Supported platforms (e.g. `linux-amd64`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
+    /// Build types (e.g. `source`, `pre-compiled`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
+    /// Maintainer's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub maintainer: String,
+    /// Upstream author's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>
 }
 
 /// Resolved dependencies in a simplified format (V2).

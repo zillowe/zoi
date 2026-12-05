@@ -780,7 +780,21 @@ pub fn generate_metadata(registry_root: &Path) -> Result<()> {
                         dependencies: dependencies_v2,
                         sub_packages: pkg.sub_packages.unwrap_or_default(),
                         main_sub_packages: pkg.main_subs.unwrap_or_default(),
-                        vuln: vulns
+                        vuln: vulns,
+                        license: pkg.license,
+                        website: pkg.website,
+                        git: pkg.git,
+                        tags: pkg.tags,
+                        bins: pkg.bins.unwrap_or_default(),
+                        sub_bins: pkg
+                            .sub_bins
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect(),
+                        platforms: pkg.platforms.unwrap_or_default(),
+                        types: pkg.types,
+                        maintainer: pkg.maintainer.name,
+                        author: pkg.author.map(|a| a.name)
                     }
                 );
             }
