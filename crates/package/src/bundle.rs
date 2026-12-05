@@ -331,7 +331,15 @@ pub fn run(
         .map(ToString::to_string)
         .or(pkg_meta.version)
         .unwrap_or_else(|| "unknown".to_string());
-    let output_filename = format!("{}-{}.zsa", pkg_meta.name, version);
+    let output_filename = format!(
+        "{}-{}.zsa",
+        pkg_meta.name,
+        zoi_core::version::file_version(
+            pkg_meta.epoch,
+            &version,
+            &pkg_meta.revision
+        )
+    );
     let output_base =
         output_dir.map_or_else(|| pkg_dir.to_path_buf(), Path::to_path_buf);
     let output_path = output_base.join(output_filename);

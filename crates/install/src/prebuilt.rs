@@ -222,6 +222,8 @@ pub fn built_archive_path(
     });
 
     let name = &pkg.name;
+    let version =
+        zoi_core::version::file_version(pkg.epoch, version, &pkg.revision);
     let plain = output_dir.join(format!("{name}-{version}-{platform}.zpa"));
     sub_id
         .map(|sub| {

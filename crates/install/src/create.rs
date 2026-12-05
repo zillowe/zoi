@@ -207,7 +207,11 @@ pub fn run(
     let archive_filename = format!(
         "{}-{}-{}.zpa",
         pkg.name,
-        pkg.version.as_deref().unwrap_or_default(),
+        zoi_core::version::file_version(
+            pkg.epoch,
+            pkg.version.as_deref().unwrap_or_default(),
+            &pkg.revision
+        ),
         utils::get_platform()?,
     );
     let archive_path = build_dir.path().join(archive_filename);

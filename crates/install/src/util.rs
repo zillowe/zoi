@@ -576,11 +576,15 @@ pub fn get_expected_size(size_url: &str) -> Result<(u64, u64)> {
 }
 
 /// Resolves placeholders in a URL with actual values.
+///
+/// `{version}` is the upstream version, `{revision}` the package revision
+/// and `{full_version}` the whole build, `[epoch_]version-revision`, as
+/// archive file names carry it.
 pub fn resolve_url_placeholders(
     url: &str,
     pkg_name: &str,
     repo: &str,
-    version: &str,
+    version: zoi_core::version::FullVersion<'_>,
     platform: &str
 ) -> String {
     let (os, arch) = (
@@ -594,9 +598,16 @@ pub fn resolve_url_placeholders(
         format!("{}.{}", repo.replace('/', "."), pkg_name)
     };
 
+    let full_version = zoi_core::version::file_version(
+        version.epoch,
+        version.version,
+        version.revision
+    );
     url.replace("{os}", os)
         .replace("{arch}", arch)
-        .replace("{version}", version)
+        .replace("{full_version}", &full_version)
+        .replace("{revision}", version.revision)
+        .replace("{version}", version.version)
         .replace("{repo}", repo)
         .replace("{name}", pkg_name)
         .replace("{id}", &id)
@@ -625,6 +636,14 @@ pub fn find_registry_info_for_package(
             let repo_db_path = db_path.join(registry_handle);
             zoi_core::config::read_repo_config(&repo_db_path).ok()
         };
+
+    let version =
+        zoi_core::version::FullVersion::new(pkg.epoch, version, &pkg.revision);
+    let full_version = zoi_core::version::file_version(
+        version.epoch,
+        version.version,
+        version.revision
+    );
 
     if let Some(repo_config) = repo_config {
         let main_type = if is_source { "source-main" } else { "main" };
@@ -685,16 +704,16 @@ pub fn find_registry_info_for_package(
                 adjust_sub(final_url_base)
             } else {
                 let archive_filename = if is_source {
-                    format!("{}-{}{}", pkg.name, version, extension)
+                    format!("{}-{}{}", pkg.name, full_version, extension)
                 } else if let Some(sub) = sub_opt {
                     format!(
                         "{}-{}-{}.{}{}",
-                        pkg.name, version, platform, sub, extension
+                        pkg.name, full_version, platform, sub, extension
                     )
                 } else {
                     format!(
                         "{}-{}-{}{}",
-                        pkg.name, version, platform, extension
+                        pkg.name, full_version, platform, extension
                     )
                 };
                 format!(
@@ -779,6 +798,11 @@ pub fn find_delta_info(
     to_version: &str
 ) -> Result<Option<types::DeltaInfo>> {
     let platform = zoi_core::utils::get_platform()?;
+    let to_version = zoi_core::version::FullVersion::new(
+        pkg.epoch,
+        to_version,
+        &pkg.revision
+    );
 
     let repo_config =
         if zoi_core::utils::is_mini_mode() && registry_handle == "zoidberg" {

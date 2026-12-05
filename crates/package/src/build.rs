@@ -614,6 +614,13 @@ fn build_for_platform(
     } else {
         resolve::get_default_version(&pkg_for_meta, None)?
     };
+    // Archives are named after the full build, `[epoch_]version-revision`,
+    // so each revision gets its own file and URL.
+    let file_version = zoi_core::version::file_version(
+        pkg_for_meta.epoch,
+        &version,
+        &pkg_for_meta.revision
+    );
 
     let build_dir = Builder::new()
         .prefix(&format!("zoi-build-{}-{platform}", pkg_for_meta.name))
@@ -945,7 +952,7 @@ fn build_for_platform(
             };
 
             let output_filename = format!(
-                "{}-{version}-{platform}.{sub_id}.zpa",
+                "{}-{file_version}-{platform}.{sub_id}.zpa",
                 pkg_for_meta.name
             );
             write_sub_archive(
@@ -982,7 +989,7 @@ fn build_for_platform(
         )?;
 
         let output_filename =
-            format!("{}-{version}-{platform}.zpa", pkg_for_meta.name);
+            format!("{}-{file_version}-{platform}.zpa", pkg_for_meta.name);
         let output_path = output_base.join(output_filename);
 
         package_single_zpa(
@@ -1028,7 +1035,7 @@ fn build_for_platform(
             }
         } else {
             let output_filename = format!(
-                "{}-{version}-{platform}.{DEBUG_SUB_PACKAGE}.zpa",
+                "{}-{file_version}-{platform}.{DEBUG_SUB_PACKAGE}.zpa",
                 pkg_for_meta.name
             );
             write_sub_archive(

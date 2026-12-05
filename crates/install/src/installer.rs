@@ -725,17 +725,14 @@ fn fetch_and_apply_delta(
     Ok(rebuilt_path)
 }
 
-/// Attempts to upgrade a package archive via a sequence of `.zdelta` patches
-/// from a cached older version up to the target version.
+/// Attempts to upgrade a package archive with a `.zdelta` patch from the
+/// newest cached build older than the target.
 ///
-/// When the cached version is more than one release behind the target (e.g.
-/// cached `149`, target `151`), each intermediate delta is tried in order:
-/// `149 -> 150`, then `150 -> 151`, rebuilding the archive step by step on
-/// top of the previously rebuilt output. Intermediate versions are read
-/// from the package database. The number of steps is limited by
-/// `max_delta_steps` from the user config (default `3`, since Zoidberg only
-/// keeps the last three versions as `.zpa`/`.zsa` and `.zdelta`); anything
-/// beyond that falls back to a full download.
+/// A registry publishes a delta only from the previous build of a package,
+/// so this is a single step; when it is unavailable or fails, the caller
+/// downloads the full archive. Builds are ordered by epoch, version and
+/// revision, read from the cached archives' names. `max_delta_steps = 0` in
+/// the user config turns deltas off.
 ///
 /// Returns `Ok(false)` whenever a delta is unavailable or cannot be applied
 /// so the caller can fall back to a full download.
@@ -748,14 +745,22 @@ fn try_delta_upgrade_sequence(
     pgp_identifiers: Option<&[String]>,
     max_delta_steps: u32
 ) -> Result<bool> {
-    let Ok(target_version) = semver::Version::parse(&node.version) else {
+    // A delta needs a cached archive of an earlier build and is published
+    // only from the previous build, so the upgrade is a single step from the
+    // newest cached build older than the target. `max_delta_steps = 0` turns
+    // deltas off.
+    if max_delta_steps == 0 {
         return Ok(false);
-    };
+    }
+    let target = zoi_core::version::FullVersion::new(
+        node.pkg.epoch,
+        &node.version,
+        &node.revision
+    );
 
-    // Find the newest cached archive of the same package on the same
-    // platform that is older than the target version. Archive names follow
-    // `{name}-{version}-{platform}.zpa` or
-    // `{name}-{version}-{platform}.{sub}.zpa`.
+    // Archive names follow `{name}-{full_version}-{platform}.zpa` or
+    // `{name}-{full_version}-{platform}.{sub}.zpa`, the full version being
+    // `[epoch_]version-revision`.
     let platform = zoi_core::utils::get_platform().unwrap_or_default();
     let prefix = format!("{}-", node.pkg.name);
     let sub_opt = node
@@ -783,7 +788,8 @@ fn try_delta_upgrade_sequence(
     } else {
         format!("-{platform}.zpa")
     };
-    let mut best: Option<(semver::Version, PathBuf)> = None;
+    // (epoch, version, revision, file version, path) of the best base.
+    let mut best: Option<(u32, String, String, String, PathBuf)> = None;
     let entries = std::fs::read_dir(archive_cache_root).ok();
     let Some(entries) = entries else {
         return Ok(false);
@@ -803,101 +809,64 @@ fn try_delta_upgrade_sequence(
         else {
             continue;
         };
-        let version_str = middle.trim_start_matches('v');
-        let Ok(version) = semver::Version::parse(version_str) else {
+        let (epoch, rest) = zoi_core::version::split_epoch(middle);
+        // Archives cached before file names carried the revision cannot be
+        // placed; they are not used as a base.
+        let (version, Some(revision)) = zoi_core::version::split_revision(rest)
+        else {
             continue;
         };
-        if version >= target_version {
+        let candidate =
+            zoi_core::version::FullVersion::new(epoch, version, revision);
+        if candidate >= target {
             continue;
         }
-        if best.as_ref().is_none_or(|(v, _)| version > *v) {
-            best = Some((version, entry.path()));
+        let better = best.as_ref().is_none_or(|(e, v, r, _, _)| {
+            candidate > zoi_core::version::FullVersion::new(*e, v, r)
+        });
+        if better {
+            best = Some((
+                epoch,
+                version.to_string(),
+                revision.to_string(),
+                middle.to_string(),
+                entry.path()
+            ));
         }
     }
-    let Some((base_version, base_path)) = best else {
+    let Some((_, _, _, base_version, base_path)) = best else {
         return Ok(false);
     };
-
-    // Determine the intermediate versions between the cached base and the
-    // target from the package database, e.g. base `149` and target `151`
-    // give steps [`150`, `151`].
-    let mut steps: Vec<(semver::Version, String)> = Vec::new();
-    if let Ok(db_versions) = db::get_all_versions(
-        &node.registry_handle,
-        &node.pkg.name,
-        &node.pkg.repo
-    ) {
-        for version_string in db_versions {
-            let parsed =
-                semver::Version::parse(&version_string).or_else(|_| {
-                    semver::Version::parse(
-                        version_string.trim_start_matches('v')
-                    )
-                });
-            let Ok(version) = parsed else {
-                continue;
-            };
-            if version > base_version && version <= target_version {
-                steps.push((version, version_string));
-            }
-        }
-        steps.sort_by(|a, b| a.0.cmp(&b.0));
-        steps.dedup_by(|a, b| a.0 == b.0);
-    }
-    // If the database knows nothing about the versions in between, fall
-    // back to a single direct delta attempt from the base to the target.
-    if steps.is_empty() {
-        steps.push((target_version.clone(), node.version.clone()));
-    }
-
-    if steps.len() as u32 > max_delta_steps {
-        if verbose {
-            println!(
-                "{} Upgrade spans {} versions but at most {max_delta_steps} \
-                 delta steps are configured; falling back to full download.",
-                "Warning:".yellow(),
-                steps.len()
-            );
-        }
-        return Ok(false);
-    }
 
     let work_dir = tempfile::Builder::new()
         .prefix("zoi-delta-")
         .tempdir_in(archive_cache_root)?;
-    let mut current_base = base_path;
-    let mut current_version = base_version.to_string();
-    for (_, step_string) in &steps {
-        match fetch_and_apply_delta(
-            node,
-            &current_base,
-            &current_version,
-            step_string,
-            work_dir.path(),
-            pb,
-            verbose,
-            pgp_identifiers
-        ) {
-            Ok(rebuilt) => {
-                current_base = rebuilt;
-                current_version.clone_from(step_string);
+    let current_base = match fetch_and_apply_delta(
+        node,
+        &base_path,
+        &base_version,
+        &node.version,
+        work_dir.path(),
+        pb,
+        verbose,
+        pgp_identifiers
+    ) {
+        Ok(rebuilt) => rebuilt,
+        Err(e) => {
+            if verbose {
+                println!(
+                    "{} {e}; falling back to full download.",
+                    "Warning:".yellow()
+                );
             }
-            Err(e) => {
-                if verbose {
-                    println!(
-                        "{} {e}; falling back to full download.",
-                        "Warning:".yellow()
-                    );
-                }
-                return Ok(false);
-            }
+            return Ok(false);
         }
-    }
+    };
 
-    // Every delta step verified and applied successfully:
-    // - Each delta patch was verified (hash, plus signature whenever trusted
+    // The delta verified and applied successfully:
+    // - The delta patch was verified (hash, plus signature whenever trusted
     //   keys are configured)
-    // - Each delta application does per-pool-entry structural verification
+    // - Applying it did per-pool-entry structural verification
     // We skip the whole-archive hash check since the tar+zstd stream differs
     // from the original but the content is verified.
     //

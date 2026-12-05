@@ -19,18 +19,23 @@ fn downgrade_parses_versions_from_cached_archive_names() {
     };
 
     assert_eq!(
-        parse("vim-9.1.0-linux-amd64.zpa", "vim").as_deref(),
-        Some("9.1.0")
+        parse("vim-9.1.0-1-linux-amd64.zpa", "vim").as_deref(),
+        Some("9.1.0-1")
     );
     // Pre-release versions contain dashes and must survive intact.
     assert_eq!(
-        parse("vim-9.1.0-rc.1-linux-amd64.zpa", "vim").as_deref(),
-        Some("9.1.0-rc.1")
+        parse("vim-9.1.0-rc.1-2-linux-amd64.zpa", "vim").as_deref(),
+        Some("9.1.0-rc.1-2")
+    );
+    // An epoch is part of the full version.
+    assert_eq!(
+        parse("vim-1_9.1.0-1-linux-amd64.zpa", "vim").as_deref(),
+        Some("1_9.1.0-1")
     );
     // Package names containing dashes.
     assert_eq!(
-        parse("git-lfs-3.5.1-linux-amd64.zpa", "git-lfs").as_deref(),
-        Some("3.5.1")
+        parse("git-lfs-3.5.1-1-linux-amd64.zpa", "git-lfs").as_deref(),
+        Some("3.5.1-1")
     );
 }
 
@@ -42,12 +47,14 @@ fn downgrade_ignores_other_packages_and_platforms() {
     };
 
     // `git` must not pick up `git-lfs` archives just because of the prefix.
-    assert_eq!(parse("git-lfs-3.5.1-linux-amd64.zpa", "git"), None);
+    assert_eq!(parse("git-lfs-3.5.1-1-linux-amd64.zpa", "git"), None);
     // Another platform's archive is not installable here.
-    assert_eq!(parse("vim-9.1.0-macos-arm64.zpa", "vim"), None);
+    assert_eq!(parse("vim-9.1.0-1-macos-arm64.zpa", "vim"), None);
+    // Archives cached before names carried the revision are skipped.
+    assert_eq!(parse("vim-9.1.0-linux-amd64.zpa", "vim"), None);
     // Sub-package archives and non-archives are skipped.
-    assert_eq!(parse("vim-9.1.0-linux-amd64.doc.zpa", "vim"), None);
-    assert_eq!(parse("vim-9.1.0-linux-amd64.zsa", "vim"), None);
+    assert_eq!(parse("vim-9.1.0-1-linux-amd64.doc.zpa", "vim"), None);
+    assert_eq!(parse("vim-9.1.0-1-linux-amd64.zsa", "vim"), None);
     // The old `split('-')` logic returned "linux" style garbage for these.
     assert_eq!(parse("vim-linux-amd64.zpa", "vim"), None);
 }

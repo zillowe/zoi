@@ -489,7 +489,7 @@ fn fetch_archive_info<'a>(
         template,
         &pkg.name,
         &pkg.repo,
-        version,
+        zoi_core::version::FullVersion::new(pkg.epoch, version, &pkg.revision),
         ctx.platform
     );
     // Sub-package archives are named `<name>-<version>-<platform>.<sub>.zpa`,
@@ -1774,7 +1774,7 @@ fn sync_registry(
                 db_url_template,
                 "",
                 "",
-                "",
+                zoi_core::version::FullVersion::new(0, "", ""),
                 &platform
             );
 

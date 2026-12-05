@@ -8,19 +8,19 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use dialoguer::Select;
 use dialoguer::theme::ColorfulTheme;
-use semver::Version;
 
 use crate::pkg::{cache, local, resolve, types};
 
-/// Extracts the version from a cached archive file name.
+/// Extracts the full version (`[epoch_]version-revision`) from a cached
+/// archive file name.
 ///
-/// Cached archives are named `{name}-{version}-{platform}.zpa`. Both the
+/// Cached archives are named `{name}-{full_version}-{platform}.zpa`. The
 /// version (pre-releases such as `1.0.0-rc.1`) and the platform
 /// (`linux-amd64`) may contain dashes, so the name is matched as an exact
 /// `{name}-` prefix and the platform is stripped from the right instead of
 /// splitting on `-`. Archives of other packages that merely share the prefix
-/// (`foo` vs `foo-bar`) and sub-package archives are rejected because what
-/// remains is not a valid semantic version.
+/// (`foo` vs `foo-bar`), sub-package archives, and archives cached before
+/// file names carried the revision are rejected.
 pub fn version_from_cached_archive(
     file_name: &str,
     package_name: &str,
@@ -28,9 +28,24 @@ pub fn version_from_cached_archive(
 ) -> Option<String> {
     let rest = file_name.strip_prefix(package_name)?.strip_prefix('-')?;
     let rest = rest.strip_suffix(".zpa")?;
-    let version = rest.strip_suffix(platform)?.strip_suffix('-')?;
-    Version::parse(version).ok()?;
-    Some(version.to_string())
+    let full = rest.strip_suffix(platform)?.strip_suffix('-')?;
+    parse_full_version(full)?;
+    Some(full.to_string())
+}
+
+/// Splits a full version (`[epoch_]version-revision`) into its parts. The
+/// version must start with a digit (after an optional `v`), which also
+/// tells a package's own archives from those of a longer-named one.
+fn parse_full_version(
+    full: &str
+) -> Option<zoi_core::version::FullVersion<'_>> {
+    let (epoch, rest) = zoi_core::version::split_epoch(full);
+    let (version, revision) = zoi_core::version::split_revision(rest);
+    let revision = revision?;
+    version
+        .trim_start_matches('v')
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then(|| zoi_core::version::FullVersion::new(epoch, version, revision))
 }
 
 /// Runs the `downgrade` command to switch to an older version of a package.
@@ -67,7 +82,7 @@ pub fn run(
                 && let Some(v_str) = path.file_name().and_then(|s| s.to_str())
                 && v_str != "latest"
                 && v_str != "dependents"
-                && Version::parse(v_str).is_ok()
+                && parse_full_version(v_str).is_some()
             {
                 versions.insert(v_str.to_string());
             }
@@ -104,12 +119,13 @@ pub fn run(
     }
 
     let mut sorted_versions: Vec<String> = versions.into_iter().collect();
+    // Newest build first; channels (`@nightly`) after the builds.
     sorted_versions.sort_by(|a, b| {
-        let va = Version::parse(a.trim_start_matches('@'));
-        let vb = Version::parse(b.trim_start_matches('@'));
-        match (va, vb) {
-            (Ok(a), Ok(b)) => b.cmp(&a),
-            _ => b.cmp(a)
+        match (parse_full_version(a), parse_full_version(b)) {
+            (Some(va), Some(vb)) => vb.cmp(&va),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.cmp(a)
         }
     });
 
@@ -139,12 +155,13 @@ pub fn run(
         return Ok(());
     }
 
-    let install_source = format!(
-        "{}@{}",
-        package_name
-            .split('@')
-            .next()
-            .ok_or_else(|| anyhow!("Invalid package name: '{package_name}'"))?,
+    // Built from the resolved parts: splitting the request on `@` cannot
+    // tell a version from the `@` of `@core/zoi` or `#zoidberg@core/zoi`.
+    let install_source = local::package_source_string(
+        handle,
+        &pkg.repo,
+        &pkg.name,
+        pkg.sub_package.as_deref(),
         selected_version
     );
 

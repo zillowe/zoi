@@ -46,6 +46,61 @@ impl PartialOrd for FullVersion<'_> {
     }
 }
 
+/// The full version used in file names, URLs and store directories:
+/// `version-revision`, with an `epoch_` prefix only when the epoch is above
+/// 0 (`1_2.0-1`). Not `epoch:`, which clashes with the `manager:package`
+/// syntax and with Windows file names. The revision is always included, so
+/// every build of a package has its own name.
+pub fn file_version(epoch: u32, version: &str, revision: &str) -> String {
+    if epoch > 0 {
+        format!("{epoch}_{version}-{revision}")
+    } else {
+        format!("{version}-{revision}")
+    }
+}
+
+/// The full version as shown to people: the revision only when it is not
+/// `1`, the epoch only when it is above 0.
+pub fn display_version(epoch: u32, version: &str, revision: &str) -> String {
+    let base = if revision == "1" || revision.is_empty() {
+        version.to_string()
+    } else {
+        format!("{version}-{revision}")
+    };
+    if epoch > 0 {
+        format!("{epoch}_{base}")
+    } else {
+        base
+    }
+}
+
+/// Splits a trailing `-<revision>` (an integer) off `s`, reading from the
+/// right because versions may contain `-` themselves. Returns `s` unchanged
+/// and no revision when it does not end in `-<digits>`.
+pub fn split_revision(s: &str) -> (&str, Option<&str>) {
+    match s.rsplit_once('-') {
+        Some((version, revision))
+            if !version.is_empty()
+                && !revision.is_empty()
+                && revision.bytes().all(|c| c.is_ascii_digit()) =>
+        {
+            (version, Some(revision))
+        }
+        _ => (s, None)
+    }
+}
+
+/// Splits a leading `epoch_` (an integer) off a file version.
+pub fn split_epoch(s: &str) -> (u32, &str) {
+    if let Some((epoch, rest)) = s.split_once('_')
+        && let Ok(epoch) = epoch.parse::<u32>()
+        && !rest.is_empty()
+    {
+        return (epoch, rest);
+    }
+    (0, s)
+}
+
 /// Whether `available` is a newer build than `installed`, so an update
 /// should move to it. A registry that went back to an older build is not an
 /// update.
@@ -172,6 +227,30 @@ mod tests {
         assert_eq!(vercmp("1.0", "1.0"), Ordering::Equal);
         assert_eq!(vercmp("01.2", "1.2"), Ordering::Equal);
         assert_eq!(vercmp("1.0", "1_0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn file_and_display_versions() {
+        assert_eq!(file_version(0, "1.29.26", "1"), "1.29.26-1");
+        assert_eq!(file_version(1, "1.29.26", "2"), "1_1.29.26-2");
+        assert_eq!(display_version(0, "1.29.26", "1"), "1.29.26");
+        assert_eq!(display_version(0, "1.29.26", "2"), "1.29.26-2");
+        assert_eq!(display_version(2, "1.0", "1"), "2_1.0");
+    }
+
+    #[test]
+    fn revision_and_epoch_split_from_the_ends() {
+        assert_eq!(split_revision("1.29.26-2"), ("1.29.26", Some("2")));
+        assert_eq!(
+            split_revision("2026.12.03-1-3"),
+            ("2026.12.03-1", Some("3"))
+        );
+        assert_eq!(split_revision("1.0-rc1"), ("1.0-rc1", None));
+        assert_eq!(split_revision("1.29.26"), ("1.29.26", None));
+        assert_eq!(split_revision("-2"), ("-2", None));
+        assert_eq!(split_epoch("1_1.29.26-2"), (1, "1.29.26-2"));
+        assert_eq!(split_epoch("1.29.26-2"), (0, "1.29.26-2"));
+        assert_eq!(split_epoch("abc_1.0"), (0, "abc_1.0"));
     }
 
     #[test]
