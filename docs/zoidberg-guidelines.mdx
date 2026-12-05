@@ -95,6 +95,7 @@ Some software cannot reasonably be built from source in Zoidberg yet, for exampl
 - **No Changes to the Binary:** The recipe stages the binary as upstream ships it and **MUST NOT** patch or rebuild it; only files around it (completions, manual pages, license, desktop files) may be added. Zoi's own processing of staged files (such as ELF relocation) applies as to every package.
 - **Platforms:** `platforms` **MUST** list only the platforms upstream publishes a binary for, each with its own pinned hash.
 - **Labelled:** The recipe **MUST** state in a comment at the top why the software is not built from source, so it can move to a source build (and possibly another tier) once that becomes possible.
+- **Prebuilt Components in Source Builds:** A `source` build in the `extra` tier **MAY** keep prebuilt components that upstream's own build pulls in and that cannot be built yet, such as native addons installed from npm or a runtime embedded into the program (`bun build --compile`). Everything else **MUST** be built from source, the components **MUST** come from upstream's pinned dependency set (its lockfile), and the recipe **MUST** list each of them in a comment, so the label `source` stays honest about what was built and what was not.
 
 ---
 
