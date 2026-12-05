@@ -683,7 +683,8 @@ pub fn get_all_local_certs() -> Result<Vec<Cert>> {
 
 use sequoia_openpgp::KeyHandle;
 use sequoia_openpgp::parse::stream::{
-    DetachedVerifierBuilder, MessageLayer, MessageStructure, VerificationHelper
+    DetachedVerifierBuilder, MessageLayer, MessageStructure, VerificationError,
+    VerificationHelper
 };
 
 /// A Sequoia verification helper that allows verification against multiple
@@ -719,6 +720,30 @@ impl VerificationHelper for MultiCertHelper {
                             "No valid post-quantum signature found from any \
                              trusted key, and post-quantum signatures are \
                              required."
+                        ));
+                    }
+                    // A post-quantum signature takes precedence: when one from
+                    // a trusted key is present it must verify, whatever the
+                    // classical signatures say.
+                    let pq_good = results.iter().any(|r| {
+                        r.as_ref().is_ok_and(|g| {
+                            is_post_quantum_algo(g.ka.key().pk_algo())
+                        })
+                    });
+                    if pq_good {
+                        return Ok(());
+                    }
+                    let pq_bad = results.iter().any(|r| match r {
+                        Err(
+                            VerificationError::BadSignature { ka, .. }
+                            | VerificationError::BadKey { ka, .. }
+                        ) => is_post_quantum_algo(ka.key().pk_algo()),
+                        _ => false
+                    });
+                    if pq_bad {
+                        return Err(anyhow!(
+                            "The post-quantum signature from a trusted key \
+                             does not verify."
                         ));
                     }
                     if good.next().is_some() {

@@ -287,3 +287,35 @@ fn each_key_can_have_its_own_passphrase() {
         "an unset passphrase variable must fail"
     );
 }
+
+#[test]
+fn a_bad_post_quantum_signature_wins_over_a_good_classical_one() {
+    let dir = tempdir().expect("tempdir");
+    let classic = classical_key(dir.path(), "classic");
+    let pq = post_quantum_key(dir.path(), "pq", None);
+
+    // A good classical signature of DATA, followed by a post-quantum
+    // signature made over different data: one signature file, the
+    // post-quantum half invalid for DATA.
+    let mut signature =
+        sign(dir.path(), &classic.secret_path.to_string_lossy(), None);
+    let other_path = dir.path().join("other");
+    let other_sig = dir.path().join("other.sig");
+    fs::write(&other_path, b"something else\n").expect("write");
+    pgp::sign_detached_with_password(
+        &other_path,
+        &other_sig,
+        &pq.secret_path.to_string_lossy(),
+        None
+    )
+    .expect("signing should succeed");
+    signature.extend(fs::read(&other_sig).expect("read"));
+
+    assert!(
+        verify(&signature, &[&classic, &pq], false).is_err(),
+        "a trusted post-quantum signature that does not verify must fail"
+    );
+    // Without the post-quantum key trusted, its signature is just unknown.
+    verify(&signature, &[&classic], false)
+        .expect("the classical signature alone still verifies");
+}
