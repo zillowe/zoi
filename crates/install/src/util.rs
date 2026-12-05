@@ -639,16 +639,10 @@ pub fn find_registry_info_for_package(
 
     let version =
         zoi_core::version::FullVersion::new(pkg.epoch, version, &pkg.revision);
-    let full_version = zoi_core::version::file_version(
-        version.epoch,
-        version.version,
-        version.revision
-    );
 
     if let Some(repo_config) = repo_config {
         let main_type = if is_source { "source-main" } else { "main" };
         let mirror_type = if is_source { "source-mirror" } else { "mirror" };
-        let extension = if is_source { ".zsa" } else { ".zpa" };
 
         let mut pkg_links_to_try = Vec::new();
         if let Some(main_pkg) =
@@ -665,99 +659,160 @@ pub fn find_registry_info_for_package(
         );
 
         if let Some(pkg_link) = pkg_links_to_try.into_iter().next() {
-            let final_url_base = resolve_url_placeholders(
-                &pkg_link.url,
-                &pkg.name,
-                &pkg.repo,
-                version,
-                &platform
+            let info = info_from_link(
+                &pkg_link, pkg, version, &platform, is_source, false
             );
-
-            let sub_opt = if is_source {
-                None
-            } else {
-                pkg.sub_package.as_deref().or_else(|| {
-                    if pkg
-                        .sub_packages
-                        .as_ref()
-                        .is_some_and(|subs| !subs.is_empty())
-                    {
-                        pkg.main_subs
-                            .as_ref()
-                            .and_then(|ms| ms.first().map(String::as_str))
-                            .or(Some("main"))
-                    } else {
-                        None
-                    }
-                })
-            };
-
-            let adjust_sub = |url: String| -> String {
-                if let Some(sub) = sub_opt {
-                    url.replace(".zpa", &format!(".{sub}.zpa"))
-                } else {
-                    url
-                }
-            };
-
-            let final_url = if final_url_base.ends_with(extension) {
-                adjust_sub(final_url_base)
-            } else {
-                let archive_filename = if is_source {
-                    format!("{}-{}{}", pkg.name, full_version, extension)
-                } else if let Some(sub) = sub_opt {
-                    format!(
-                        "{}-{}-{}.{}{}",
-                        pkg.name, full_version, platform, sub, extension
-                    )
-                } else {
-                    format!(
-                        "{}-{}-{}{}",
-                        pkg.name, full_version, platform, extension
-                    )
-                };
-                format!(
-                    "{}/{}",
-                    final_url_base.trim_end_matches('/'),
-                    archive_filename
+            return Ok(Some(with_legacy_fallback(info, || {
+                info_from_link(
+                    &pkg_link, pkg, version, &platform, is_source, true
                 )
-            };
-
-            let pgp_url = Some(pkg_link.pgp.as_ref().map_or_else(
-                || format!("{final_url}.sig"),
-                |url| {
-                    adjust_sub(resolve_url_placeholders(
-                        url, &pkg.name, &pkg.repo, version, &platform
-                    ))
-                }
-            ));
-            let hash_url = pkg_link.hash.as_ref().map(|url| {
-                adjust_sub(resolve_url_placeholders(
-                    url, &pkg.name, &pkg.repo, version, &platform
-                ))
-            });
-            let size_url = pkg_link.size.as_ref().map(|url| {
-                adjust_sub(resolve_url_placeholders(
-                    url, &pkg.name, &pkg.repo, version, &platform
-                ))
-            });
-            let files_url = pkg_link.files.as_ref().map(|url| {
-                adjust_sub(resolve_url_placeholders(
-                    url, &pkg.name, &pkg.repo, version, &platform
-                ))
-            });
-
-            return Ok(Some(types::PrebuiltInfo {
-                final_url,
-                pgp_url,
-                hash_url,
-                size_url,
-                files_url
-            }));
+            })));
         }
     }
 
     Ok(None)
+}
+
+/// Whether the archive at `info` is known to be missing, asked once per
+/// process for each archive.
+fn archive_missing_cached(info: &types::PrebuiltInfo) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static MISSING: LazyLock<Mutex<HashMap<String, bool>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = info
+        .hash_url
+        .clone()
+        .unwrap_or_else(|| info.final_url.clone());
+    if let Some(missing) =
+        MISSING.lock().ok().and_then(|m| m.get(&key).copied())
+    {
+        return missing;
+    }
+    let missing = crate::published::archive_missing(info);
+    if let Ok(mut m) = MISSING.lock() {
+        m.insert(key, missing);
+    }
+    missing
+}
+
+/// Falls back to the names registries published under before builds carried
+/// their revision, `{name}-{version}-…`, when the full-version archive is
+/// not published but the old one is. Builds move to the new names as they
+/// are rebuilt.
+///
+/// Only a 404 counts as missing, so offline or on network errors the
+/// full-version names are kept.
+fn with_legacy_fallback(
+    info: types::PrebuiltInfo,
+    legacy: impl FnOnce() -> types::PrebuiltInfo
+) -> types::PrebuiltInfo {
+    let legacy = legacy();
+    if legacy.final_url == info.final_url
+        || zoi_core::offline::is_offline()
+        || !archive_missing_cached(&info)
+        || archive_missing_cached(&legacy)
+    {
+        return info;
+    }
+    legacy
+}
+
+/// The archive URLs a registry link names for a package. `legacy` uses the
+/// plain version where the link (or the default file name) has the full
+/// version.
+fn info_from_link(
+    pkg_link: &types::PkgLink,
+    pkg: &types::Package,
+    version: zoi_core::version::FullVersion<'_>,
+    platform: &str,
+    is_source: bool,
+    legacy: bool
+) -> types::PrebuiltInfo {
+    let extension = if is_source { ".zsa" } else { ".zpa" };
+    let full_version = if legacy {
+        version.version.to_string()
+    } else {
+        zoi_core::version::file_version(
+            version.epoch,
+            version.version,
+            version.revision
+        )
+    };
+    let resolve = |template: &str| -> String {
+        let template = if legacy {
+            template.replace("{full_version}", "{version}")
+        } else {
+            template.to_string()
+        };
+        resolve_url_placeholders(
+            &template, &pkg.name, &pkg.repo, version, platform
+        )
+    };
+    let final_url_base = resolve(&pkg_link.url);
+
+    let sub_opt = if is_source {
+        None
+    } else {
+        pkg.sub_package.as_deref().or_else(|| {
+            if pkg
+                .sub_packages
+                .as_ref()
+                .is_some_and(|subs| !subs.is_empty())
+            {
+                pkg.main_subs
+                    .as_ref()
+                    .and_then(|ms| ms.first().map(String::as_str))
+                    .or(Some("main"))
+            } else {
+                None
+            }
+        })
+    };
+
+    let adjust_sub = |url: String| -> String {
+        if let Some(sub) = sub_opt {
+            url.replace(".zpa", &format!(".{sub}.zpa"))
+        } else {
+            url
+        }
+    };
+
+    let final_url = if final_url_base.ends_with(extension) {
+        adjust_sub(final_url_base)
+    } else {
+        let archive_filename = if is_source {
+            format!("{}-{}{}", pkg.name, full_version, extension)
+        } else if let Some(sub) = sub_opt {
+            format!(
+                "{}-{}-{}.{}{}",
+                pkg.name, full_version, platform, sub, extension
+            )
+        } else {
+            format!("{}-{}-{}{}", pkg.name, full_version, platform, extension)
+        };
+        format!(
+            "{}/{}",
+            final_url_base.trim_end_matches('/'),
+            archive_filename
+        )
+    };
+
+    let pgp_url = Some(pkg_link.pgp.as_ref().map_or_else(
+        || format!("{final_url}.sig"),
+        |url| adjust_sub(resolve(url))
+    ));
+    let hash_url = pkg_link.hash.as_ref().map(|url| adjust_sub(resolve(url)));
+    let size_url = pkg_link.size.as_ref().map(|url| adjust_sub(resolve(url)));
+    let files_url = pkg_link.files.as_ref().map(|url| adjust_sub(resolve(url)));
+
+    types::PrebuiltInfo {
+        final_url,
+        pgp_url,
+        hash_url,
+        size_url,
+        files_url
+    }
 }
 
 /// Finds prebuilt info for a prebuilt package.
@@ -993,7 +1048,56 @@ pub fn get_package_sizes(
 
 #[cfg(test)]
 mod tests {
-    use super::{get_download_retry_attempts, set_download_retry_attempts};
+    use zoi_core::types;
+
+    use super::{
+        get_download_retry_attempts, info_from_link,
+        set_download_retry_attempts
+    };
+
+    #[test]
+    fn legacy_names_use_the_plain_version() {
+        let base = "https://example.org/{id}/{full_version}";
+        let link = types::PkgLink {
+            link_type: "main".to_string(),
+            url: base.to_string(),
+            pgp: None,
+            hash: Some(format!("{base}/{{name}}-{{full_version}}.zpa.hash")),
+            size: None,
+            files: None
+        };
+        let pkg = types::Package {
+            name: "tool".to_string(),
+            repo: "core".to_string(),
+            version: Some("1.2.0".to_string()),
+            revision: "3".to_string(),
+            ..Default::default()
+        };
+        let version = zoi_core::version::FullVersion::new(1, "1.2.0", "3");
+
+        let info =
+            info_from_link(&link, &pkg, version, "linux-amd64", false, false);
+        assert_eq!(
+            info.final_url,
+            "https://example.org/core.tool/1_1.2.0-3/\
+             tool-1_1.2.0-3-linux-amd64.zpa"
+        );
+        assert_eq!(
+            info.hash_url.as_deref(),
+            Some("https://example.org/core.tool/1_1.2.0-3/tool-1_1.2.0-3.zpa.hash")
+        );
+
+        let legacy =
+            info_from_link(&link, &pkg, version, "linux-amd64", false, true);
+        assert_eq!(
+            legacy.final_url,
+            "https://example.org/core.tool/1.2.0/tool-1.2.0-linux-amd64.zpa"
+        );
+        assert_eq!(
+            legacy.hash_url.as_deref(),
+            Some("https://example.org/core.tool/1.2.0/tool-1.2.0.zpa.hash")
+        );
+    }
 
     #[test]
     fn download_retry_attempts_are_clamped_to_minimum_one() {

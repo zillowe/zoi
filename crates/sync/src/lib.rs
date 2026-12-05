@@ -485,20 +485,33 @@ fn fetch_archive_info<'a>(
         return Ok(None);
     };
     let version = pkg.version.as_deref().unwrap_or("latest");
-    let url = install_util::resolve_url_placeholders(
-        template,
-        &pkg.name,
-        &pkg.repo,
-        zoi_core::version::FullVersion::new(pkg.epoch, version, &pkg.revision),
-        ctx.platform
-    );
-    // Sub-package archives are named `<name>-<version>-<platform>.<sub>.zpa`,
-    // as the installer downloads them.
-    let url = match sub {
-        Some(sub) => url.replace(".zpa", &format!(".{sub}.zpa")),
-        None => url
+    let full =
+        zoi_core::version::FullVersion::new(pkg.epoch, version, &pkg.revision);
+    let resolve = |template: &str| {
+        let url = install_util::resolve_url_placeholders(
+            template,
+            &pkg.name,
+            &pkg.repo,
+            full,
+            ctx.platform
+        );
+        // Sub-package archives are named
+        // `<name>-<version>-<platform>.<sub>.zpa`, as the installer downloads
+        // them.
+        match sub {
+            Some(sub) => url.replace(".zpa", &format!(".{sub}.zpa")),
+            None => url
+        }
     };
-    let response = client.get(&url).send().map_err(|_| ())?;
+    let mut response = client.get(resolve(template)).send().map_err(|_| ())?;
+    // Builds published before archives carried the revision are named after
+    // the plain version until they are rebuilt.
+    if response.status() == reqwest::StatusCode::NOT_FOUND
+        && template.contains("{full_version}")
+    {
+        let legacy = template.replace("{full_version}", "{version}");
+        response = client.get(resolve(&legacy)).send().map_err(|_| ())?;
+    }
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
