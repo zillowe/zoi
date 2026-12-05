@@ -14,7 +14,7 @@ Zoidberg is dedicated to providing high-quality free and open-source software.
 ### 1.1. Tier Scope
 
 - **`core` and `main` tiers**: These tiers **MUST** follow all guidelines in this document without exception. Software in these tiers **MUST** be Free Software (FOSS).
-- **`extra` tier**: Guidelines in this tier are relaxed. It is intended for niche, specialized, or less stable packages where strict adherence to all FHS or bundling policies is not always practical. The source and verification rules in [section 5](#5-upstream-sources) still apply.
+- **`extra` tier**: Guidelines in this tier are relaxed. It is intended for niche, specialized, or less stable packages where strict adherence to all FHS or bundling policies is not always practical. It is the only tier that **MAY** repackage upstream's pre-built binaries (see [3.4](#34-repackaged-upstream-binaries-extra-only)). The source and verification rules in [section 5](#5-upstream-sources) still apply.
 
 ### 1.2. Free Software Requirement
 
@@ -74,6 +74,7 @@ For packages providing a `source` build type, all binaries and libraries **MUST*
 
 - **Prohibition:** Maintainers **MUST NOT** include pre-compiled `.o`, `.so`, or `.exe` files in a source build.
 - **Exception:** This rule does not apply to content files (e.g. `.png`, `.pdf`) or "bootstrap" binaries required to build a compiler, provided those binaries are themselves open-source and temporary.
+- **Not Source Builds:** Packages in the `extra` tier that repackage upstream's binaries are `pre-compiled` packages, not source builds, and follow [3.4](#34-repackaged-upstream-binaries-extra-only) instead.
 
 ### 3.3. Impermissible Content
 
@@ -82,6 +83,18 @@ Zoidberg **SHALL NOT** host content that is:
 - Legally questionable (patent-encumbered formats in certain jurisdictions).
 - Offensive, discriminatory, or derogatory.
 - Proprietary binary blobs (excluding permissible firmware for `core` hardware support).
+
+### 3.4. Repackaged Upstream Binaries (`extra` only)
+
+Some software cannot reasonably be built from source in Zoidberg yet, for example because building it needs an earlier build of itself that Zoidberg does not have. Such software **MAY** be packaged in the `extra` tier by repackaging the binaries upstream publishes. It **MUST NOT** be done in the `core` or `main` tiers.
+
+- **Build Type:** The recipe **MUST** declare `types = { "pre-compiled" }` and nothing else. It **MUST NOT** also claim a `source` build.
+- **Official Releases Only:** The binary **MUST** be the release asset upstream publishes for the exact `version` (a GitHub, GitLab or Codeberg release asset, or upstream's own download server), never a CI artifact, a nightly, or a third party's build.
+- **Verification:** The rules of [section 5](#5-upstream-sources) apply to the binary as to a source archive: its `sha512` is pinned in the recipe, and an OpenPGP signature or checksum file that upstream signs **MUST** be checked when upstream publishes one.
+- **Redistribution:** The license **MUST** permit redistributing the binary. Software in this tier **SHOULD** still be Free Software; proprietary binaries remain impermissible ([3.3](#33-impermissible-content)).
+- **No Changes to the Binary:** The recipe stages the binary as upstream ships it and **MUST NOT** patch or rebuild it; only files around it (completions, manual pages, license, desktop files) may be added. Zoi's own processing of staged files (such as ELF relocation) applies as to every package.
+- **Platforms:** `platforms` **MUST** list only the platforms upstream publishes a binary for, each with its own pinned hash.
+- **Labelled:** The recipe **MUST** state in a comment at the top why the software is not built from source, so it can move to a source build (and possibly another tier) once that becomes possible.
 
 ---
 
