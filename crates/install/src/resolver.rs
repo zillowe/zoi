@@ -214,6 +214,19 @@ pub fn build_graph_from_locked_packages(
                 yes
             )?;
 
+        // zoi.lock pins a build, not just a version: a registry that has
+        // moved on to another revision cannot reproduce it.
+        if !locked.revision.is_empty() && locked.revision != pkg.revision {
+            return Err(anyhow!(
+                "zoi.lock pins revision {} of '{}' {version_str}, but the \
+                 registry has revision {}. Update the lockfile (install \
+                 without --frozen) to move to it.",
+                locked.revision,
+                pkg.name,
+                pkg.revision
+            ));
+        }
+
         let mut pkg = pkg;
         if let Some(scope) = scope_override {
             pkg.scope = scope;

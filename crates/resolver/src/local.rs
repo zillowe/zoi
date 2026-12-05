@@ -469,10 +469,10 @@ pub fn find_installed_manifests_matching(
                     .repo
                     .as_ref()
                     .is_none_or(|repo| manifest.repo.eq_ignore_ascii_case(repo))
-                && request
-                    .version_spec
-                    .as_ref()
-                    .is_none_or(|version| manifest.version == *version)
+                && request.version_spec.as_ref().is_none_or(|version| {
+                    manifest.version == *version
+                        || manifest.store_version() == *version
+                })
         })
         .collect())
 }

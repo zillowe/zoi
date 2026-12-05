@@ -1302,6 +1302,65 @@ fn get_version_for_install(
     get_default_version(pkg, registry_handle)
 }
 
+/// A version request split into the version to evaluate the recipe with and
+/// the build it pins, read from the right: `1.29.26-2` pins revision 2 of
+/// 1.29.26 and `1_2.0-1` also epoch 1.
+struct VersionPin {
+    /// The upstream version.
+    version: String,
+    /// The pinned revision, if the request named one.
+    revision: Option<String>,
+    /// The pinned epoch, if the request named one.
+    epoch: Option<u32>
+}
+
+/// Splits an explicit version request into version, revision and epoch.
+///
+/// A trailing `-<integer>` is a revision unless the whole request is a
+/// version the package already offers (its current version or one of its
+/// channels), so versions that end in `-N` themselves still work. Channels
+/// (`@nightly`) are never split.
+fn split_version_pin(
+    pkg: &types::Package,
+    spec: &str,
+    resolved: &str,
+    registry_handle: Option<&str>
+) -> VersionPin {
+    let plain = VersionPin {
+        version: resolved.to_string(),
+        revision: None,
+        epoch: None
+    };
+    let is_channel = spec.starts_with('@')
+        || pkg.versions.as_ref().is_some_and(|v| v.contains_key(spec));
+    if is_channel {
+        return plain;
+    }
+    let offered = get_default_version(pkg, registry_handle)
+        .ok()
+        .into_iter()
+        .chain(pkg.versions.iter().flat_map(|v| v.values().cloned()))
+        .any(|v| v == spec);
+    if offered {
+        return plain;
+    }
+    let (epoch, rest) = zoi_core::version::split_epoch(spec);
+    // Pinned only when the request carried an `epoch_` prefix.
+    let epoch = (rest.len() != spec.len()).then_some(epoch);
+    match zoi_core::version::split_revision(rest) {
+        (version, Some(revision)) => VersionPin {
+            version: version.to_string(),
+            revision: Some(revision.to_string()),
+            epoch
+        },
+        (version, None) => VersionPin {
+            version: version.to_string(),
+            revision: None,
+            epoch
+        }
+    }
+}
+
 /// Resolves the requested version specification from a source string.
 ///
 /// # Errors
@@ -1336,12 +1395,25 @@ pub fn resolve_requested_version_spec(
         pkg.repo = repo_name;
     }
 
-    get_version_for_install(
+    let resolved = get_version_for_install(
         &pkg,
         request.version_spec.as_ref(),
         resolved_source.registry_handle.as_deref()
-    )
-    .map(Some)
+    )?;
+    // A pinned build (`1.29.26-2`) still names the version 1.29.26.
+    let version = match request.version_spec.as_deref() {
+        Some(spec) => {
+            split_version_pin(
+                &pkg,
+                spec,
+                &resolved,
+                resolved_source.registry_handle.as_deref()
+            )
+            .version
+        }
+        None => resolved
+    };
+    Ok(Some(version))
 }
 
 /// Resolves a source identifier into a concrete local path to a `.pkg.lua`
@@ -1510,11 +1582,27 @@ fn resolve_package_and_version_uncached(
         pkg_with_repo.repo = repo_name;
     }
 
-    let version_string = get_version_for_install(
+    let resolved_version = get_version_for_install(
         &pkg_with_repo,
         request.version_spec.as_ref(),
         registry_handle.as_deref()
     )?;
+    // `@pkg@1.29.26-2` pins a build: the recipe sees the version, and the
+    // registry's revision (and epoch) must match the pin.
+    let pin = match request.version_spec.as_deref() {
+        Some(spec) => split_version_pin(
+            &pkg_with_repo,
+            spec,
+            &resolved_version,
+            registry_handle.as_deref()
+        ),
+        None => VersionPin {
+            version: resolved_version,
+            revision: None,
+            epoch: None
+        }
+    };
+    let version_string = pin.version.clone();
 
     let mut pkg = zoi_lua::parser::parse_lua_package(
         resolved_source.path.to_str().ok_or_else(|| {
@@ -1531,6 +1619,27 @@ fn resolve_package_and_version_uncached(
         pkg.repo = repo_name;
     }
     pkg.version = Some(version_string.clone());
+
+    let revision_mismatch =
+        pin.revision.as_ref().filter(|r| **r != pkg.revision);
+    let epoch_mismatch = pin.epoch.filter(|e| *e != pkg.epoch);
+    if revision_mismatch.is_some() || epoch_mismatch.is_some() {
+        return Err(anyhow!(
+            "'{source_str}' asks for build {} of '{}', but the registry has \
+             {}.",
+            zoi_core::version::file_version(
+                pin.epoch.unwrap_or(pkg.epoch),
+                &version_string,
+                pin.revision.as_deref().unwrap_or(&pkg.revision)
+            ),
+            pkg.name,
+            zoi_core::version::file_version(
+                pkg.epoch,
+                &version_string,
+                &pkg.revision
+            )
+        ));
+    }
 
     let registry_handle = resolved_source.registry_handle.clone();
 
@@ -1940,7 +2049,50 @@ fn resolve_source_recursive(
 
 #[cfg(test)]
 mod tests {
-    use super::download_source_for_explicit_path;
+    use super::{download_source_for_explicit_path, split_version_pin};
+
+    /// A package whose current version is `version`.
+    fn pkg(version: &str) -> zoi_core::types::Package {
+        zoi_core::types::Package {
+            name: "tool".to_string(),
+            version: Some(version.to_string()),
+            revision: "1".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn version_pins_read_revision_and_epoch_from_the_right() {
+        let p = pkg("1.29.30");
+        let pin = split_version_pin(&p, "1.29.26-2", "1.29.26-2", None);
+        assert_eq!(pin.version, "1.29.26");
+        assert_eq!(pin.revision.as_deref(), Some("2"));
+        assert_eq!(pin.epoch, None);
+
+        let pin = split_version_pin(&p, "1_2.0-3", "1_2.0-3", None);
+        assert_eq!(pin.version, "2.0");
+        assert_eq!(pin.revision.as_deref(), Some("3"));
+        assert_eq!(pin.epoch, Some(1));
+
+        // No trailing integer: the whole request is the version.
+        let pin = split_version_pin(&p, "1.0-rc1", "1.0-rc1", None);
+        assert_eq!(pin.version, "1.0-rc1");
+        assert_eq!(pin.revision, None);
+    }
+
+    #[test]
+    fn a_version_the_package_offers_is_not_split() {
+        // The current version itself ends in `-1`.
+        let p = pkg("2026.12.03-1");
+        let pin = split_version_pin(&p, "2026.12.03-1", "2026.12.03-1", None);
+        assert_eq!(pin.version, "2026.12.03-1");
+        assert_eq!(pin.revision, None);
+        // Naming its revision explicitly still works.
+        let pin =
+            split_version_pin(&p, "2026.12.03-1-1", "2026.12.03-1-1", None);
+        assert_eq!(pin.version, "2026.12.03-1");
+        assert_eq!(pin.revision.as_deref(), Some("1"));
+    }
 
     #[test]
     fn test_download_source_for_explicit_http_channel_uses_base_url() {
