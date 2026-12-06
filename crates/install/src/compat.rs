@@ -1,0 +1,333 @@
+//! Dependencies a host system provides itself.
+//!
+//! Many registry packages are built for `ZoiOS` (`zoios = true`): a C
+//! library, a compiler runtime. A portable program that depends on them
+//! (`@extra/bun` on `@core/glibc`) could still run on another distribution,
+//! which ships its own copies. A `ZoiOS`-only package describes, in its
+//! `compat` table, what such a host must have to stand in for it; when the
+//! host has it, the dependency is left out of the installation, together
+//! with the dependencies only it needed. When it does not, the error says
+//! how to get it: the host package manager's command, or a Zoi package to
+//! use instead.
+//!
+//! On `ZoiOS` the registry's packages are always installed.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use zoi_core::types::{self, Compat};
+
+use crate::resolver::DependencyGraph;
+
+/// A dependency the host provides, so it is not installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostProvided {
+    /// `@repo/name` or `@repo/name:sub`.
+    pub name: String,
+    /// What pulled it in.
+    pub needed_by: Option<String>
+}
+
+/// The `compat` table for `pkg`, or for its sub-package `sub` when that has
+/// its own.
+#[must_use]
+pub fn spec_for<'a>(
+    pkg: &'a types::Package,
+    sub: Option<&str>
+) -> Option<&'a Compat> {
+    sub.and_then(|sub| pkg.sub_compat.as_ref()?.get(sub))
+        .or(pkg.compat.as_ref())
+}
+
+/// Why the host does not provide a package, one entry per missing item
+/// (empty when it does).
+#[must_use]
+pub fn missing(spec: &Compat) -> Vec<String> {
+    let mut missing = Vec::new();
+    let lib_dirs = library_dirs();
+    for lib in &spec.libs {
+        if !lib_dirs.iter().any(|dir| dir.join(lib).exists()) {
+            missing.push(format!("library {lib}"));
+        }
+    }
+    for command in &spec.commands {
+        if !zoi_core::utils::command_exists(command) {
+            missing.push(format!("command {command}"));
+        }
+    }
+    for file in &spec.files {
+        if !Path::new(file).exists() {
+            missing.push(format!("file {file}"));
+        }
+    }
+    if let Some(version) = &spec.version {
+        match host_version(version) {
+            Some(found)
+                if zoi_core::version::vercmp(&found, &version.min)
+                    != std::cmp::Ordering::Less => {}
+            Some(found) => missing.push(format!(
+                "version {} or newer (found {found})",
+                version.min
+            )),
+            None => missing.push(format!(
+                "version {} or newer (could not read it from `{}`)",
+                version.min, version.command
+            ))
+        }
+    }
+    missing
+}
+
+/// The version `version.command` reports: the regex's first capture group,
+/// or the first `N.N[.N...]` in its output.
+fn host_version(version: &types::CompatVersion) -> Option<String> {
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&version.command)
+        .output()
+        .ok()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pattern = version.regex.as_deref().unwrap_or(r"(\d+(?:\.\d+)+)");
+    let re = regex::Regex::new(pattern).ok()?;
+    let captures = re.captures(&text)?;
+    captures
+        .get(1)
+        .or_else(|| captures.get(0))
+        .map(|m| m.as_str().to_string())
+}
+
+/// The directories the host's dynamic linker searches: the usual ones and
+/// those listed in `/etc/ld.so.conf` and the files it includes.
+fn library_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu"
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    let mut seen = HashSet::new();
+    read_ld_so_conf(Path::new("/etc/ld.so.conf"), &mut dirs, &mut seen);
+    dirs
+}
+
+/// Adds the directories `conf` lists, following its `include` lines.
+fn read_ld_so_conf(
+    conf: &Path,
+    dirs: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>
+) {
+    if !seen.insert(conf.to_path_buf()) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(conf) else {
+        return;
+    };
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if let Some(pattern) = line.strip_prefix("include ") {
+            let pattern = pattern.trim();
+            let pattern = if Path::new(pattern).is_absolute() {
+                pattern.to_string()
+            } else {
+                conf.parent()
+                    .unwrap_or(Path::new("/"))
+                    .join(pattern)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            for entry in glob::glob(&pattern).into_iter().flatten().flatten() {
+                read_ld_so_conf(&entry, dirs, seen);
+            }
+        } else if line.starts_with('/') {
+            dirs.push(PathBuf::from(line));
+        }
+    }
+}
+
+/// The command that installs the host package `spec` names, for the host's
+/// own package manager only (`sudo dnf install -y glibc` on Fedora).
+#[must_use]
+pub fn host_hint(spec: &Compat) -> Option<String> {
+    let manager = zoi_core::utils::get_native_package_manager()?;
+    // Recipes may use the short names.
+    let aliases: Vec<&str> = match manager.as_str() {
+        "xbps-install" => vec!["xbps-install", "xbps"],
+        "apt" => vec!["apt", "apt-get"],
+        "dnf" => vec!["dnf", "yum"],
+        other => vec![other]
+    };
+    let package = aliases.iter().find_map(|name| spec.hints.get(*name))?;
+    let template = zoi_deps::MANAGERS
+        .get(manager.as_str())
+        .map_or("{package}", |commands| commands.install);
+    let command = template
+        .replace("{package_with_version}", package)
+        .replace("{package}", package);
+    let sudo = zoi_deps::MANAGERS
+        .get(manager.as_str())
+        .is_some_and(|commands| commands.sudo_install);
+    Some(if sudo {
+        format!("sudo {command}")
+    } else {
+        command
+    })
+}
+
+/// Leaves out of `graph` every `ZoiOS`-only dependency the host provides
+/// (never a package that was asked for), and the dependencies only they
+/// needed. Does nothing on `ZoiOS`.
+pub fn prune_host_provided(graph: &mut DependencyGraph) -> Vec<HostProvided> {
+    prune_host_provided_with(graph, zoi_core::utils::is_zoios(), |spec| {
+        missing(spec).is_empty()
+    })
+}
+
+/// [`prune_host_provided`] for a system that is (`is_zoios`) or is not
+/// `ZoiOS`, with `host_satisfies` deciding whether the host satisfies a
+/// `compat` table.
+pub fn prune_host_provided_with(
+    graph: &mut DependencyGraph,
+    is_zoios: bool,
+    host_satisfies: impl Fn(&Compat) -> bool
+) -> Vec<HostProvided> {
+    if is_zoios {
+        return Vec::new();
+    }
+    let mut provided = Vec::new();
+    let mut removed = HashSet::new();
+    for (id, node) in &graph.nodes {
+        if node.pkg.zoios != Some(true)
+            || matches!(node.reason, types::InstallReason::Direct)
+        {
+            continue;
+        }
+        let Some(spec) = spec_for(&node.pkg, node.sub_package.as_deref())
+        else {
+            continue;
+        };
+        if host_satisfies(spec) {
+            removed.insert(id.clone());
+            provided.push(HostProvided {
+                name: display_name(node),
+                needed_by: match &node.reason {
+                    types::InstallReason::Dependency { parent } => {
+                        Some(parent.clone())
+                    }
+                    types::InstallReason::Direct => None
+                }
+            });
+        }
+    }
+    if removed.is_empty() {
+        return provided;
+    }
+
+    // Everything still reachable from the requested packages without
+    // passing through a provided one stays; the rest was only needed by
+    // what the host provides.
+    let mut keep: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|(id, node)| {
+            matches!(node.reason, types::InstallReason::Direct)
+                && !removed.contains(*id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    stack.extend(
+        graph
+            .adj
+            .get("$root")
+            .into_iter()
+            .flatten()
+            .filter(|id| !removed.contains(*id))
+            .cloned()
+    );
+    while let Some(id) = stack.pop() {
+        if !keep.insert(id.clone()) {
+            continue;
+        }
+        for child in graph.adj.get(&id).into_iter().flatten() {
+            if !removed.contains(child) && !keep.contains(child) {
+                stack.push(child.clone());
+            }
+        }
+    }
+    let dropped: Vec<String> = graph
+        .nodes
+        .keys()
+        .filter(|id| !keep.contains(*id))
+        .cloned()
+        .collect();
+    for id in &dropped {
+        graph.nodes.remove(id);
+        graph.adj.remove(id);
+    }
+    for children in graph.adj.values_mut() {
+        children.retain(|child| !dropped.contains(child));
+    }
+    provided.sort_by(|a, b| a.name.cmp(&b.name));
+    provided
+}
+
+/// `@repo/name` or `@repo/name:sub`.
+fn display_name(node: &crate::resolver::InstallNode) -> String {
+    node.sub_package.as_ref().map_or_else(
+        || format!("@{}/{}", node.pkg.repo, node.pkg.name),
+        |sub| format!("@{}/{}:{sub}", node.pkg.repo, node.pkg.name)
+    )
+}
+
+/// What to tell the user about a `ZoiOS`-only dependency the host lacks:
+/// what is missing, and how to get it (indented lines, empty when the
+/// package has no `compat` table).
+#[must_use]
+pub fn advice(pkg: &types::Package, sub: Option<&str>) -> Vec<String> {
+    let Some(spec) = spec_for(pkg, sub) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let missing = missing(spec);
+    if !missing.is_empty() {
+        lines.push(format!("missing: {}", missing.join(", ")));
+    }
+    if let Some(command) = host_hint(spec) {
+        lines.push(format!("install it with: {command}"));
+    }
+    if let Some(instead) = &spec.instead {
+        lines.push(format!("or use {instead} instead"));
+    }
+    lines
+}
+
+/// The `ZoiOS`-only packages left in `graph` that have advice for this
+/// host, by display name.
+#[must_use]
+pub fn advice_for_graph(
+    graph: &DependencyGraph
+) -> HashMap<String, Vec<String>> {
+    graph
+        .nodes
+        .values()
+        .filter(|node| node.pkg.zoios == Some(true))
+        .map(|node| {
+            (
+                display_name(node),
+                advice(&node.pkg, node.sub_package.as_deref())
+            )
+        })
+        .filter(|(_, lines)| !lines.is_empty())
+        .collect()
+}

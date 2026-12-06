@@ -65,6 +65,8 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `replaces`       | `list`                         | Packages this one replaces (moved, renamed or merged), each an ID with an optional version range, such as `"@core/perl-error<=0.17031"`. `zoi update` moves installed ones to this package, and their old IDs resolve to it. See [Moving, Renaming and Retiring Packages](/docs/zds/zoi/guides/moving-packages).                                                                                     |
 | `backup`         | `list`                         | A list of configuration files to preserve during upgrades. Zoi will create `.zoinew` and `.zoisave` files for these. Supports placeholders like `${pkgstore}`, `${usrroot}`, `${usrhome}`, and `${applications}`.                                                                                                                                                                                    |
 | `zoios`          | `boolean`                      | Restricts installation to ZoiOS systems (`true`), non-ZoiOS systems (`false`), or both (`nil`/unset).                                                                                                                                                                                                                                                                                                |
+| `compat`         | `table`                        | For a ZoiOS-only package (`zoios = true`): how another system can provide it itself, so packages that depend on it install there without it. See [Host-provided Dependencies](#host-provided-dependencies).                                                                                                                                                                                          |
+| `sub_compat`     | `table`                        | `compat` for individual sub-packages, keyed by sub-package name (e.g. `libgcc = { libs = { "libgcc_s.so.1" } }`).                                                                                                                                                                                                                                                                                    |
 | `zsa`            | `boolean`                      | Whether source archive bundling (`.zsa`) is enabled (defaults to `true`). Set to `false` (or set `no_zsa = true`) to skip bundling and publishing `.zsa` source archives for huge repositories (e.g. Linux kernel, GCC, or firmware).                                                                                                                                                                |
 | `zpa`            | `boolean`                      | Whether the package may be distributed as prebuilt archives (`.zpa`, defaults to `true`). Set to `false` (or set `no_zpa = true`) to distribute only the `.pkg.lua` file, for software that may not be redistributed in built form: `zoi package build` builds nothing for it (and CI publishes nothing), no `.zsa` is bundled either, and `zoi install` always builds it on the installing machine. |
 | `types`          | `list`                         | **Required for buildable packages.** A list of supported build methods (e.g. `source`, `pre-compiled`).                                                                                                                                                                                                                                                                                              |
@@ -85,6 +87,29 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `quiet`          | `boolean` \| `list` \| `table` | Silence command output during lifecycle functions. Can be a boolean (`true`), a list of stage names (`{ "prepare", "build" }`), or a map (`{ build = true }`).                                                                                                                                                                                                                                       |
 | `sandbox`        | `table`                        | Configuration for Linux-native Bubblewrap isolation. See the [Sandboxing Apps](/docs/zds/zoi/guides/sandboxing) guide.                                                                                                                                                                                                                                                                               |
 | `debug`          | `table`                        | How ELF files are stripped at build time, and whether the removed debug information ships as a `<name>:debug` sub-package. See [Stripping and Debug Sub-packages](#stripping-and-debug-sub-packages).                                                                                                                                                                                                |
+
+### Host-provided Dependencies
+
+Packages built for ZoiOS (`zoios = true`), such as its C library, cannot be installed on other systems. A portable package that depends on one can still install there when the host provides that dependency itself. The dependency's recipe says what the host must have, in `compat`:
+
+```lua
+metadata({
+  name = "glibc",
+  -- ...
+  zoios = true,
+  compat = {
+    libs = { "libc.so.6", "libm.so.6" },     -- found in the host's library directories
+    commands = { "ldd" },                     -- found on PATH
+    files = { "/etc/ld.so.conf" },            -- absolute paths that must exist
+    version = { command = "ldd --version", min = "2.35" },
+    hints = { dnf = "glibc", apt = "libc6", pacman = "glibc" },
+  },
+})
+```
+
+On a system other than ZoiOS, Zoi checks every `compat` table among the dependencies it resolved. A dependency the host satisfies (everything listed is present, and the version is at least `min`) is not installed, nor is anything only it needed; Zoi lists it as provided by the system. When the host lacks something, the error names what is missing and shows the install command for the host's own package manager only (`sudo dnf install -y glibc` on Fedora). `instead = "@repo/name"` points to a Zoi package to use on such systems. A package that was asked for directly is always installed from the registry, and on ZoiOS nothing changes.
+
+`version.regex` can pick the version out of the command's output (its first capture group); by default it is the first `N.N[.N...]`. Versions compare like package versions.
 
 ### Licensing
 

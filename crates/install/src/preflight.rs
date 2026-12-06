@@ -224,13 +224,20 @@ pub fn check_zoios_compliance_for(
             || format!("@{}/{}", node.pkg.repo, node.pkg.name),
             |sub| format!("@{}/{}:{sub}", node.pkg.repo, node.pkg.name)
         );
-        let line = match &node.reason {
+        let mut line = match &node.reason {
             types::InstallReason::Dependency { parent } => {
                 format!("{name} (needed by {parent})")
             }
             types::InstallReason::Direct => name
         };
         if required {
+            // What the host lacks to provide it itself, and how to get it.
+            for advice in
+                crate::compat::advice(&node.pkg, node.sub_package.as_deref())
+            {
+                line.push_str("\n      ");
+                line.push_str(&advice);
+            }
             only_zoios.push(line);
         } else {
             not_on_zoios.push(line);
@@ -245,8 +252,9 @@ pub fn check_zoios_compliance_for(
             message,
             "These packages are built for ZoiOS and cannot be installed on \
              {system}:\n  {}\nThey are ZoiOS distribution packages (built \
-             against ZoiOS's own libraries); use packages that support other \
-             systems instead.",
+             against ZoiOS's own libraries). Where a package says how this \
+             system can provide it, install that and try again; otherwise use \
+             packages that support other systems.",
             only_zoios.join("\n  ")
         );
     }

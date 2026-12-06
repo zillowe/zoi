@@ -794,7 +794,9 @@ pub fn generate_metadata(registry_root: &Path) -> Result<()> {
                         platforms: pkg.platforms.unwrap_or_default(),
                         types: pkg.types,
                         maintainer: pkg.maintainer.name,
-                        author: pkg.author.map(|a| a.name)
+                        author: pkg.author.map(|a| a.name),
+                        compat: pkg.compat,
+                        sub_compat: pkg.sub_compat.unwrap_or_default()
                     }
                 );
             }

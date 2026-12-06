@@ -595,6 +595,24 @@ impl<'a> Orchestrator<'a> {
             );
         }
 
+        // On a system other than ZoiOS, ZoiOS-only dependencies the host
+        // provides itself (its C library, say) are left out, with whatever
+        // only they needed.
+        let host_provided =
+            zoi_install::compat::prune_host_provided(&mut graph);
+        if !host_provided.is_empty() && !options.plan_json {
+            println!("{} Provided by this system:", "::".bold().blue());
+            for provided in &host_provided {
+                match &provided.needed_by {
+                    Some(parent) => println!(
+                        "  {} (needed by {parent})",
+                        provided.name.cyan()
+                    ),
+                    None => println!("  {}", provided.name.cyan())
+                }
+            }
+        }
+
         if graph.nodes.is_empty() && non_zoi_deps.is_empty() {
             println!("\nAll requested packages are already installed.");
 

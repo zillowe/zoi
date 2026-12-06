@@ -555,6 +555,16 @@ pub struct Package {
     /// Some(true): `ZoiOS` only.
     /// Some(false): Non-ZoiOS only.
     pub zoios: Option<bool>,
+    /// How a system other than `ZoiOS` can provide this (`ZoiOS`-only)
+    /// package itself, so packages that depend on it install there without
+    /// it: what to look for on the host, and what to tell the user when it
+    /// is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<Compat>,
+    /// `compat` for individual sub-packages (e.g. `gcc:libgcc`), used
+    /// instead of `compat` for that sub-package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_compat: Option<BTreeMap<String, Compat>>,
     /// Whether this package allows bundling a ZSA source archive.
     /// If false (or if `no_zsa` is true), source archiving (`zoi package
     /// bundle`) is skipped.
@@ -650,6 +660,47 @@ impl<'de> Deserialize<'de> for StripMode {
             }
         }
     }
+}
+
+/// What a host system must have for it to provide a package itself
+/// (`compat = { ... }` in the metadata block). Every listed library,
+/// command and file must be present, and the version (when given) new
+/// enough.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct Compat {
+    /// Shared libraries by file name (e.g. `libc.so.6`), looked up in the
+    /// host's library directories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libs: Vec<String>,
+    /// Commands that must be on `PATH`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    /// Absolute paths that must exist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// A minimum version, read from the output of a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<CompatVersion>,
+    /// The host package that provides it, per package manager (`dnf`,
+    /// `apt`, `pacman`, ...). Only the host's own manager's entry is shown.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hints: BTreeMap<String, String>,
+    /// A Zoi package to use instead on systems other than `ZoiOS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<String>
+}
+
+/// A minimum version a host must have, read from a command's output.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct CompatVersion {
+    /// The command to run (through the shell), e.g. `ldd --version`.
+    pub command: String,
+    /// A regular expression whose first capture group is the version; by
+    /// default the first `N.N[.N...]` in the output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    /// The lowest acceptable version, compared like package versions.
+    pub min: String
 }
 
 /// Debug-information handling for a package build (`debug = { ... }` in the
@@ -1799,7 +1850,13 @@ pub struct PurlPackageIndexV2 {
     pub maintainer: String,
     /// Upstream author's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>
+    pub author: Option<String>,
+    /// How a system other than `ZoiOS` can provide the package itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<Compat>,
+    /// `compat` for individual sub-packages.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sub_compat: BTreeMap<String, Compat>
 }
 
 /// Resolved dependencies in a simplified format (V2).
