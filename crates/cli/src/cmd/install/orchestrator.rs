@@ -631,8 +631,9 @@ impl<'a> Orchestrator<'a> {
             for provided in &host_provided {
                 match &provided.needed_by {
                     Some(parent) => println!(
-                        "  {} (needed by {parent})",
-                        provided.name.cyan()
+                        "  {} (needed by {})",
+                        provided.name.cyan(),
+                        zoi_install::compat::parent_name(parent)
                     ),
                     None => println!("  {}", provided.name.cyan())
                 }

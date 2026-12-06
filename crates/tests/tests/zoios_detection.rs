@@ -204,7 +204,7 @@ fn zoios_errors_list_every_package_and_what_pulled_it_in() {
         .expect_err("ZoiOS packages on another system");
     let message = err.to_string();
     assert!(
-        message.contains("cannot be installed on NixOS 26.05"),
+        message.contains("cannot be installed on\nNixOS 26.05:"),
         "{message}"
     );
     assert!(message.contains("@extra/fastfetch"), "{message}");
@@ -217,4 +217,19 @@ fn zoios_errors_list_every_package_and_what_pulled_it_in() {
         check_zoios_compliance_for(&graph, true, "ZoiOS").is_ok(),
         "the same packages on ZoiOS"
     );
+}
+
+/// Parents read as the user names packages, without the registry handle
+/// and the version the resolver adds.
+#[test]
+fn parent_names_drop_the_registry_handle_and_version() {
+    use zoi::pkg::install::compat::parent_name;
+
+    assert_eq!(parent_name("#zoidberg@core/pam@1.7.3"), "@core/pam");
+    assert_eq!(
+        parent_name("#zoidberg@core/audit:main@4.2.1"),
+        "@core/audit:main"
+    );
+    assert_eq!(parent_name("#zoidberg@core/pam"), "@core/pam");
+    assert_eq!(parent_name("fastfetch"), "fastfetch");
 }

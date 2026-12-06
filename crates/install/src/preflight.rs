@@ -239,17 +239,18 @@ pub fn check_zoios_compliance_for(
             |sub| format!("@{}/{}:{sub}", node.pkg.repo, node.pkg.name)
         );
         let mut line = match &node.reason {
-            types::InstallReason::Dependency { parent } => {
-                format!("{name} (needed by {parent})")
-            }
-            types::InstallReason::Direct => name
+            types::InstallReason::Dependency { parent } => format!(
+                "  {name} (needed by {})",
+                crate::compat::parent_name(parent)
+            ),
+            types::InstallReason::Direct => format!("  {name}")
         };
         if required {
             // What the host lacks to provide it itself, and how to get it.
             for advice in
                 crate::compat::advice(&node.pkg, node.sub_package.as_deref())
             {
-                line.push_str("\n      ");
+                line.push_str("\n    ");
                 line.push_str(&advice);
             }
             only_zoios.push(line);
@@ -264,23 +265,23 @@ pub fn check_zoios_compliance_for(
     if !only_zoios.is_empty() {
         let _ = write!(
             message,
-            "These packages are built for ZoiOS and cannot be installed on \
-             {system}:\n  {}\nThey are ZoiOS distribution packages (built \
-             against ZoiOS's own libraries). Where a package says how this \
-             system can provide it, install that and try again; otherwise use \
-             packages that support other systems.",
-            only_zoios.join("\n  ")
+            "These packages are built for ZoiOS and cannot be installed \
+             on\n{system}:\n\n{}\n\nThey are ZoiOS distribution packages, \
+             built against ZoiOS's own libraries.\nWhere a package says how \
+             this system can provide it, install that and\ntry again; \
+             otherwise use packages that support other systems.",
+            only_zoios.join("\n")
         );
     }
     if !not_on_zoios.is_empty() {
         if !message.is_empty() {
-            message.push('\n');
+            message.push_str("\n\n");
         }
         let _ = write!(
             message,
-            "These packages are not meant for ZoiOS:\n  {}\nInstall their \
+            "These packages are not meant for ZoiOS:\n\n{}\n\nInstall their \
              ZoiOS counterparts instead.",
-            not_on_zoios.join("\n  ")
+            not_on_zoios.join("\n")
         );
     }
     if message.is_empty() {

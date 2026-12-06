@@ -1287,6 +1287,10 @@ pub fn get_default_version(
     ))
 }
 
+/// The `name@channel` requests already reported as channels.
+static REPORTED_CHANNELS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// Returns the specific version to install based on a version specification.
 fn get_version_for_install(
     pkg: &types::Package,
@@ -1310,7 +1314,14 @@ fn get_version_for_install(
         if let Some(versions) = &pkg.versions
             && versions.contains_key(spec)
         {
-            println!("Found '{}' as a channel, resolving...", spec.cyan());
+            // A package is resolved more than once (the request, then the
+            // solved graph): say so the first time only.
+            let first = REPORTED_CHANNELS.lock().map_or(true, |mut seen| {
+                seen.insert(format!("{}@{spec}", pkg.name))
+            });
+            if first {
+                println!("Found '{}' as a channel, resolving...", spec.cyan());
+            }
             return resolve_channel(versions, spec);
         }
 

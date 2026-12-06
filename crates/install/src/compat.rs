@@ -282,6 +282,28 @@ pub fn prune_host_provided_with(
     provided
 }
 
+/// A dependency's parent as the user knows it: the resolver's
+/// `#zoidberg@core/pam@1.7.3` becomes `@core/pam`; other forms (a bare
+/// name) are kept.
+#[must_use]
+pub fn parent_name(parent: &str) -> String {
+    let mut name = parent.trim_start_matches('#');
+    // A registry handle before the package (`zoidberg@core/pam`).
+    if let Some(at) = name.find('@')
+        && at > 0
+        && !name.get(..at).unwrap_or_default().contains('/')
+    {
+        name = name.get(at..).unwrap_or(name);
+    }
+    // The version after the package (`@core/pam@1.7.3`).
+    if let Some(at) = name.rfind('@')
+        && at > 0
+    {
+        name = name.get(..at).unwrap_or(name);
+    }
+    name.to_string()
+}
+
 /// `@repo/name` or `@repo/name:sub`.
 fn display_name(node: &crate::resolver::InstallNode) -> String {
     node.sub_package.as_ref().map_or_else(
