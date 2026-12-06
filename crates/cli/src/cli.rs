@@ -1,4 +1,4 @@
-use std::io::{self};
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use clap::builder::styling;
@@ -1263,7 +1263,14 @@ pub fn run() -> anyhow::Result<()> {
             Commands::GenerateCompletions { shell } => {
                 let mut cmd = Cli::command();
                 let bin_name = cmd.get_name().to_string();
-                generate(shell, &mut cmd, bin_name, &mut io::stdout());
+                let mut script = Vec::new();
+                generate(shell, &mut cmd, bin_name, &mut script);
+                // With package completion, as `zoi shell` installs it.
+                let script = cmd::shell::post_process_completions(
+                    shell,
+                    String::from_utf8_lossy(&script).into_owned()
+                );
+                io::stdout().write_all(script.as_bytes())?;
                 Ok(())
             }
             Commands::Complete {

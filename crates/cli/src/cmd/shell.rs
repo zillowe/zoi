@@ -138,8 +138,13 @@ fn install_completions(
     Ok(())
 }
 
-/// Post-processes a completion script for a given shell.
-fn post_process_completions(shell: Shell, mut script: String) -> String {
+/// Adds package completion to a generated completion script: package
+/// arguments complete from `zoi complete`, which lists packages with their
+/// descriptions. Used by `zoi shell` and `zoi generate-completions` alike.
+pub(crate) fn post_process_completions(
+    shell: Shell,
+    mut script: String
+) -> String {
     match shell {
         Shell::Zsh => {
             let helper = r#"
@@ -192,16 +197,44 @@ _zoi_installed_packages() {
         }
         Shell::Bash => {
             let helpers = r#"
-_zoi_all_packages_comp() {
-    local cur=${COMP_WORDS[COMP_CWORD]}
-    local pkgs=$(zoi list -a --names 2>/dev/null)
-    COMPREPLY=( $(compgen -W "${pkgs}" -- "$cur") )
-}
+# Packages for the word being completed, as "name - description" lines when
+# there are several, so bash lists them with their descriptions, and as the
+# name alone when there is one.
+_zoi_packages_comp() {
+    # The whole word: bash splits words at characters such as ':' and '@'.
+    local line=${COMP_LINE:0:COMP_POINT}
+    local cur=${line##*[[:space:]]}
+    local cmd=${COMP_WORDS[1]}
+    local IFS=$'\n'
+    local -a entries=( $(zoi complete bash 3 zoi "$cmd" "$cur" 2>/dev/null) )
+    COMPREPLY=()
+    (( ${#entries[@]} == 0 )) && return 0
 
-_zoi_installed_packages_comp() {
-    local cur=${COMP_WORDS[COMP_CWORD]}
-    local pkgs=$(zoi list --names 2>/dev/null)
-    COMPREPLY=( $(compgen -W "${pkgs}" -- "$cur") )
+    # The part of the word bash already split off, which a candidate must
+    # not repeat.
+    local prefix="" i
+    for (( i=${#cur}-1; i>=0; i-- )); do
+        if [[ "$COMP_WORDBREAKS" == *"${cur:i:1}"* ]]; then
+            prefix=${cur:0:i+1}
+            break
+        fi
+    done
+
+    local entry name desc width=0
+    if (( ${#entries[@]} == 1 )); then
+        name=${entries[0]%%$'\t'*}
+        COMPREPLY=( "${name#"$prefix"}" )
+        return 0
+    fi
+    for entry in "${entries[@]}"; do
+        name=${entry%%$'\t'*}
+        (( ${#name} > width )) && width=${#name}
+    done
+    for entry in "${entries[@]}"; do
+        name=${entry%%$'\t'*}
+        desc=${entry#*$'\t'}
+        COMPREPLY+=( "$(printf '%-*s - %s' "$width" "${name#"$prefix"}" "$desc")" )
+    done
 }
 
 _zoi_wrapper() {
@@ -209,18 +242,15 @@ _zoi_wrapper() {
     local prev="${COMP_WORDS[COMP_CWORD-1]}"
     local cmd="${COMP_WORDS[1]}"
 
-    if [[ "$prev" == -* ]]; then
+    if [[ "$prev" == -* || "$cur" == -* || $COMP_CWORD -lt 2 ]]; then
         _zoi
         return 0
     fi
 
     case $cmd in
-        install|i|in|add|show|exec|x|create|clone|use|tree|man|shell)
-            _zoi_all_packages_comp
-            return 0
-            ;;
+        install|i|in|add|show|exec|x|create|clone|use|tree|man|shell|\
         uninstall|un|rm|remove|mark|m|update|up|why|files|pin|unpin|downgrade|dg|rollback)
-            _zoi_installed_packages_comp
+            _zoi_packages_comp
             return 0
             ;;
     esac
@@ -228,6 +258,13 @@ _zoi_wrapper() {
     _zoi
 }
 complete -F _zoi_wrapper zoi
+"#;
+            script = format!("{script}\n{helpers}");
+        }
+        Shell::Fish => {
+            let helpers = r#"
+# Packages, with their descriptions, for the package commands.
+complete -c zoi -n "__fish_seen_subcommand_from install i in add show exec x create clone use tree man shell uninstall un rm remove mark m update up why files pin unpin downgrade dg rollback" -f -a "(zoi complete fish (math (count (commandline -opc)) + 1) (commandline -opc) (commandline -ct))"
 "#;
             script = format!("{script}\n{helpers}");
         }

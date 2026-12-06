@@ -142,7 +142,11 @@ pub fn print_repo_warning(repo_name: &str) {
     }
 }
 
-/// Gets all packages for shell completion.
+/// Every package the registries offer, for shell completion: `@repo/name`
+/// from the default registry, `#handle@repo/name` from added ones, and the
+/// bare `name` of packages in the active repositories (which resolve without
+/// their repository, the first active repository winning). Sub-packages
+/// appear as `name:sub`.
 pub fn get_all_packages_for_completion() -> Vec<PackageCompletion> {
     let mut completions = Vec::new();
     let Ok(config) = crate::pkg::config::read_config() else {
@@ -158,36 +162,56 @@ pub fn get_all_packages_for_completion() -> Vec<PackageCompletion> {
     }
 
     let default_handle = config.default_registry.as_ref().map(|r| &r.handle);
+    // Bare names, in the order the active repositories are searched.
+    let mut bare: Vec<(usize, PackageCompletion)> = Vec::new();
 
     for handle in registries {
         if handle.is_empty() {
             continue;
         }
-        if let Ok(entries) =
-            crate::pkg::db::get_packages_for_completion(&handle)
-        {
-            let is_default = default_handle == Some(&handle);
-            for entry in entries {
-                let base_name = if is_default {
-                    format!("@{}/{}", entry.repo, entry.name)
-                } else {
-                    format!("#{}@{}/{}", handle, entry.repo, entry.name)
-                };
-
-                let display = if let Some(sub) = entry.sub_package {
-                    format!("{base_name}:{sub}")
-                } else {
-                    base_name
-                };
-
-                completions.push(PackageCompletion {
-                    display,
-                    repo: entry.repo,
-                    description: entry.description
-                });
+        let Ok(entries) = crate::pkg::db::get_packages_for_completion(&handle)
+        else {
+            continue;
+        };
+        let is_default = default_handle == Some(&handle);
+        for entry in entries {
+            let sub = entry
+                .sub_package
+                .as_ref()
+                .map_or_else(String::new, |sub| format!(":{sub}"));
+            let display = if is_default {
+                format!("@{}/{}{sub}", entry.repo, entry.name)
+            } else {
+                format!("#{}@{}/{}{sub}", handle, entry.repo, entry.name)
+            };
+            if is_default
+                && let Some(rank) =
+                    config.repos.iter().position(|r| *r == entry.repo)
+            {
+                bare.push((
+                    rank,
+                    PackageCompletion {
+                        display: format!("{}{sub}", entry.name),
+                        repo: entry.repo.clone(),
+                        description: entry.description.clone()
+                    }
+                ));
             }
+            completions.push(PackageCompletion {
+                display,
+                repo: entry.repo,
+                description: entry.description
+            });
         }
     }
+
+    bare.sort_by_key(|(rank, _)| *rank);
+    let mut seen = std::collections::HashSet::new();
+    completions.extend(
+        bare.into_iter()
+            .map(|(_, completion)| completion)
+            .filter(|completion| seen.insert(completion.display.clone()))
+    );
 
     completions.sort_by(|a, b| a.display.cmp(&b.display));
     completions
@@ -195,7 +219,8 @@ pub fn get_all_packages_for_completion() -> Vec<PackageCompletion> {
 
 /// Represents a package completion entry.
 pub struct PackageCompletion {
-    /// The display name for the completion.
+    /// What the shell inserts: `@repo/name`, `#handle@repo/name` or `name`,
+    /// with `:sub` for a sub-package.
     pub display: String,
     /// The repository name.
     pub repo: String,

@@ -1,4 +1,9 @@
 //! Implementation of the `complete` command for shell autocompletion.
+//!
+//! The completion scripts (`zoi generate-completions`, `zoi shell`) call
+//! `zoi complete <shell> <index> <words...>` for package arguments. `words`
+//! is the command line with `zoi` first, and `index` the 1-based position
+//! of the word being completed in it.
 
 use anyhow::Result;
 use clap_complete::Shell;
@@ -6,50 +11,129 @@ use zoi_resolver::local;
 
 use crate::utils;
 
-/// Runs the `complete` command to provide shell autocompletion suggestions.
+/// Subcommands whose arguments are packages from the registries.
+const REGISTRY_COMMANDS: &[&str] = &[
+    "install", "i", "in", "add", "show", "exec", "x", "create", "clone", "use",
+    "tree", "man", "shell"
+];
+
+/// Subcommands whose arguments are installed packages.
+const INSTALLED_COMMANDS: &[&str] = &[
+    "uninstall",
+    "un",
+    "rm",
+    "remove",
+    "mark",
+    "m",
+    "update",
+    "up",
+    "why",
+    "files",
+    "pin",
+    "unpin",
+    "downgrade",
+    "dg",
+    "rollback"
+];
+
+/// Runs the `complete` command: prints the packages that can complete the
+/// word at `index`, each with its description, in `shell`'s format.
 ///
 /// # Errors
 ///
 /// This function is currently infallible but returns `Result` for consistency.
 pub fn run(shell: Shell, index: usize, words: &[String]) -> Result<()> {
-    if index <= 1 {
+    if index <= 2 {
         return Ok(());
     }
-
     let Some(subcmd) = words.get(1) else {
         return Ok(());
     };
-
-    match subcmd.as_str() {
-        "install" | "i" | "in" | "add" | "show" | "exec" | "x" | "create"
-        | "clone" | "use" | "tree" | "man" | "shell" => {
-            let pkgs = utils::get_all_packages_for_completion();
-            for pkg in pkgs {
-                if shell == Shell::Zsh {
-                    println!("{}:{}", pkg.display, pkg.description);
-                } else {
-                    println!("{}", pkg.display);
-                }
-            }
-        }
-        "uninstall" | "un" | "rm" | "remove" | "mark" | "m" | "update"
-        | "up" | "why" | "files" | "pin" | "unpin" | "downgrade" | "dg"
-        | "rollback" => {
-            if let Ok(installed) = local::get_installed_packages() {
-                for pkg in installed {
-                    let display = local::installed_manifest_source(&pkg);
-                    if shell == Shell::Zsh {
-                        println!("{}:{}", display, pkg.description);
-                    } else {
-                        println!("{display}");
-                    }
-                }
-            }
-        }
-        _ => {
-            // Future: add more contexts (e.g. registry handles, scopes, etc.)
-        }
+    let current = index
+        .checked_sub(1)
+        .and_then(|i| words.get(i))
+        .map_or("", String::as_str);
+    // Options are completed by the generated script.
+    if current.starts_with('-') {
+        return Ok(());
     }
 
+    let candidates = if REGISTRY_COMMANDS.contains(&subcmd.as_str()) {
+        utils::get_all_packages_for_completion()
+            .into_iter()
+            .map(|pkg| (pkg.display, pkg.description))
+            .collect()
+    } else if INSTALLED_COMMANDS.contains(&subcmd.as_str()) {
+        installed_candidates()
+    } else {
+        Vec::new()
+    };
+
+    for (value, description) in filter(candidates, current) {
+        println!("{}", format_candidate(shell, &value, &description));
+    }
     Ok(())
+}
+
+/// Installed packages: their full source (`@repo/name`,
+/// `#handle@repo/name`) and their bare name, which also finds them.
+fn installed_candidates() -> Vec<(String, String)> {
+    let Ok(installed) = local::get_installed_packages() else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for pkg in installed {
+        let source = local::installed_manifest_source(&pkg);
+        let bare = pkg.sub_package.as_ref().map_or_else(
+            || pkg.name.clone(),
+            |sub| format!("{}:{sub}", pkg.name)
+        );
+        if seen.insert(bare.clone()) {
+            candidates.push((bare, pkg.description.clone()));
+        }
+        if seen.insert(source.clone()) {
+            candidates.push((source, pkg.description.clone()));
+        }
+    }
+    candidates.sort();
+    candidates
+}
+
+/// The candidates for `current`: full `@repo/name` sources once it starts
+/// with `@`, `#handle@...` sources once it starts with `#`, and bare names
+/// otherwise; each must start with what was typed.
+#[must_use]
+pub fn filter(
+    candidates: Vec<(String, String)>,
+    current: &str
+) -> Vec<(String, String)> {
+    candidates
+        .into_iter()
+        .filter(|(value, _)| {
+            let kind_matches = match current.chars().next() {
+                Some('@') => value.starts_with('@'),
+                Some('#') => value.starts_with('#'),
+                _ => !value.starts_with('@') && !value.starts_with('#')
+            };
+            kind_matches && value.starts_with(current)
+        })
+        .collect()
+}
+
+/// One candidate line for `shell`: `value:description` for zsh (with the
+/// colons of the value escaped, as `_describe` splits on the first one),
+/// `value<TAB>description` for the others, whose scripts lay it out.
+#[must_use]
+pub fn format_candidate(
+    shell: Shell,
+    value: &str,
+    description: &str
+) -> String {
+    // A line break in a description would start a new candidate.
+    let description = description.replace(['\n', '\r', '\t'], " ");
+    match shell {
+        Shell::Zsh => format!("{}:{description}", value.replace(':', "\\:")),
+        _ => format!("{value}\t{description}")
+    }
 }
