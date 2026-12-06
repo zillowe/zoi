@@ -148,13 +148,21 @@ pub(crate) fn post_process_completions(
     match shell {
         Shell::Zsh => {
             let helper = r#"
+# Packages for a package argument. `words` and `CURRENT` only cover the
+# positional arguments here, so the subcommand comes from the context
+# (`...:zoi-command-install:`) and the typed word from PREFIX. After `name:`
+# only the sub-package is completed (compset moves `name:` aside), so no
+# candidate contains a colon, which _describe would split on. `_zoi_cmd` is
+# the Zoi being completed, set by _zoi.
 _zoi_packages() {
     local -a entries
-    local line
+    local line word=$PREFIX
+    local cmd=${${curcontext#*:zoi-command-}%%:*}
+    [[ $PREFIX == *:* ]] && compset -P '*:'
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         entries+=("$line")
-    done < <(zoi complete zsh $CURRENT "${words[@]}" 2>/dev/null)
+    done < <("${_zoi_cmd[@]:-zoi}" complete zsh 3 zoi "$cmd" "$word" 2>/dev/null)
     _describe -t packages 'packages' entries
 }
 
@@ -166,6 +174,15 @@ _zoi_installed_packages() {
     _zoi_packages
 }
 "#;
+            // The command being completed (`zoi`, a path to it, or an alias
+            // such as `zoi-dev`), recorded before `_arguments` narrows
+            // `words`, so package completion asks that same Zoi.
+            script = script.replacen(
+                "\n_zoi() {\n",
+                "\n_zoi() {\n    local -a _zoi_cmd\n    \
+                 _zoi_cmd=(${(Q)${(z)${aliases[${words[1]}]:-${words[1]}}}})\n",
+                1
+            );
             let mut parts = script.splitn(2, '\n');
             let header = parts.next().unwrap_or("");
             let body = parts.next().unwrap_or("");
@@ -179,21 +196,28 @@ _zoi_installed_packages() {
             script = script
                 .replace("':INST_PACKAGES: '", "':package:(_zoi_packages)'");
 
-            let desc_marker =
-                " -- Package identifier (e.g. @repo/name, path, or URL):";
-            let mut search_start = 0;
-            while let Some(pos) = script[search_start..].find(desc_marker) {
-                let abs_pos = search_start + pos;
-                let after_colon = abs_pos + desc_marker.len();
-                if let Some(quote_pos) = script[after_colon..].find('\'') {
-                    let action_end = after_colon + quote_pos;
-                    script.replace_range(
-                        after_colon..action_end,
-                        ":_zoi_packages"
-                    );
-                }
-                search_start = after_colon;
-            }
+            // Package arguments complete from `zoi complete`. They are the
+            // positional arguments documented as package identifiers
+            // (`PKG_SOURCE_HELP`), whose action clap leaves at `_default`.
+            script = script
+                .lines()
+                .map(|line| {
+                    if line.contains(" -- Package identifier")
+                        && let Some(pos) = line.rfind(":_default'")
+                    {
+                        let mut line = line.to_string();
+                        line.replace_range(
+                            pos..pos + ":_default'".len(),
+                            ":_zoi_packages'"
+                        );
+                        line
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            script.push('\n');
         }
         Shell::Bash => {
             let helpers = r#"
@@ -206,7 +230,8 @@ _zoi_packages_comp() {
     local cur=${line##*[[:space:]]}
     local cmd=${COMP_WORDS[1]}
     local IFS=$'\n'
-    local -a entries=( $(zoi complete bash 3 zoi "$cmd" "$cur" 2>/dev/null) )
+    # Asks the Zoi being completed (zoi, or a path to another build).
+    local -a entries=( $("${COMP_WORDS[0]}" complete bash 3 zoi "$cmd" "$cur" 2>/dev/null) )
     COMPREPLY=()
     (( ${#entries[@]} == 0 )) && return 0
 
@@ -263,8 +288,13 @@ complete -F _zoi_wrapper zoi
         }
         Shell::Fish => {
             let helpers = r#"
-# Packages, with their descriptions, for the package commands.
-complete -c zoi -n "__fish_seen_subcommand_from install i in add show exec x create clone use tree man shell uninstall un rm remove mark m update up why files pin unpin downgrade dg rollback" -f -a "(zoi complete fish (math (count (commandline -opc)) + 1) (commandline -opc) (commandline -ct))"
+# Packages, with their descriptions, for the package commands, from the Zoi
+# being completed.
+function __zoi_complete_packages
+    set -l tokens (commandline -opc)
+    $tokens[1] complete fish (math (count $tokens) + 1) $tokens (commandline -ct)
+end
+complete -c zoi -n "__fish_seen_subcommand_from install i in add show exec x create clone use tree man shell uninstall un rm remove mark m update up why files pin unpin downgrade dg rollback" -f -a "(__zoi_complete_packages)"
 "#;
             script = format!("{script}\n{helpers}");
         }

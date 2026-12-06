@@ -27,12 +27,19 @@ fn values(current: &str) -> Vec<String> {
 #[test]
 fn the_typed_prefix_picks_the_kind_of_name() {
     // Bare names (active repositories) unless a source form is typed.
-    assert_eq!(values(""), ["zoi", "gcc:libgcc"]);
     assert_eq!(values("zo"), ["zoi"]);
-    assert_eq!(values("@"), ["@core/zoi", "@core/gcc:libgcc"]);
-    assert_eq!(values("@core/gcc:"), ["@core/gcc:libgcc"]);
+    assert_eq!(values("@"), ["@core/zoi"]);
     assert_eq!(values("#"), ["#other@main/zoi"]);
     assert_eq!(values("@nothing"), Vec::<String>::new());
+}
+
+#[test]
+fn sub_packages_appear_once_a_colon_is_typed() {
+    // Each package once in the list, not once per sub-package.
+    assert_eq!(values(""), ["zoi"]);
+    assert_eq!(values("gcc:"), ["gcc:libgcc"]);
+    assert_eq!(values("@core/gcc:"), ["@core/gcc:libgcc"]);
+    assert_eq!(values("@core/gcc:x"), Vec::<String>::new());
 }
 
 #[test]

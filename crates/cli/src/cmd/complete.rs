@@ -70,7 +70,15 @@ pub fn run(shell: Shell, index: usize, words: &[String]) -> Result<()> {
     };
 
     for (value, description) in filter(candidates, current) {
-        println!("{}", format_candidate(shell, &value, &description));
+        // zsh completes a sub-package after the colon on its own (the script
+        // moves `name:` out of the word), so it gets the sub-package alone.
+        let value = match (shell, current.contains(':')) {
+            (Shell::Zsh, true) => value
+                .rsplit_once(':')
+                .map_or(value.as_str(), |(_, sub)| sub),
+            _ => value.as_str()
+        };
+        println!("{}", format_candidate(shell, value, &description));
     }
     Ok(())
 }
@@ -102,12 +110,15 @@ fn installed_candidates() -> Vec<(String, String)> {
 
 /// The candidates for `current`: full `@repo/name` sources once it starts
 /// with `@`, `#handle@...` sources once it starts with `#`, and bare names
-/// otherwise; each must start with what was typed.
+/// otherwise; each must start with what was typed. Sub-packages (`name:sub`)
+/// only once a colon is typed, so the list shows each package once and
+/// `name:` continues with its sub-packages.
 #[must_use]
 pub fn filter(
     candidates: Vec<(String, String)>,
     current: &str
 ) -> Vec<(String, String)> {
+    let want_subs = current.contains(':');
     candidates
         .into_iter()
         .filter(|(value, _)| {
@@ -116,7 +127,9 @@ pub fn filter(
                 Some('#') => value.starts_with('#'),
                 _ => !value.starts_with('@') && !value.starts_with('#')
             };
-            kind_matches && value.starts_with(current)
+            kind_matches
+                && value.contains(':') == want_subs
+                && value.starts_with(current)
         })
         .collect()
 }
