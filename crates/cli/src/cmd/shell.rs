@@ -152,13 +152,19 @@ pub(crate) fn post_process_completions(
 # positional arguments here, so the subcommand comes from the context
 # (`...:zoi-command-install:`) and the typed word from PREFIX. After `name:`
 # only the sub-package is completed (compset moves `name:` aside), so no
-# candidate contains a colon, which _describe would split on. `_zoi_cmd` is
-# the Zoi being completed, set by _zoi.
+# candidate contains a colon, which _describe would split on. Likewise after
+# `name@` only the version is completed (not after the `@` of `@repo/name`
+# or `#handle@`). `_zoi_cmd` is the Zoi being completed, set by _zoi.
 _zoi_packages() {
     local -a entries
     local line word=$PREFIX
     local cmd=${${curcontext#*:zoi-command-}%%:*}
-    [[ $PREFIX == *:* ]] && compset -P '*:'
+    local package=${PREFIX%@*}
+    if [[ $PREFIX == *@* && -n $package && ( $package != \#* || $package == *@* ) ]]; then
+        compset -P '*@'
+    elif [[ $PREFIX == *:* ]]; then
+        compset -P '*:'
+    fi
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         entries+=("$line")

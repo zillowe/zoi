@@ -2,7 +2,7 @@
 //! being typed, and how each shell receives them.
 
 use clap_complete::Shell;
-use zoi::cmd::complete::{filter, format_candidate};
+use zoi::cmd::complete::{filter, format_candidate, split_version};
 
 fn candidates() -> Vec<(String, String)> {
     [
@@ -58,4 +58,20 @@ fn each_shell_gets_its_own_format() {
         format_candidate(Shell::Bash, "zoi", "line one\nline two"),
         "zoi\tline one line two"
     );
+}
+
+/// An `@` after the package starts its version; the `@` of `@repo/name`
+/// and the one after `#handle` do not.
+#[test]
+fn an_at_after_the_package_completes_its_version() {
+    assert_eq!(split_version("rust@"), Some(("rust", "")));
+    assert_eq!(split_version("rust@ni"), Some(("rust", "ni")));
+    assert_eq!(split_version("@core/rust@n"), Some(("@core/rust", "n")));
+    assert_eq!(
+        split_version("#zoidberg@core/rust@"),
+        Some(("#zoidberg@core/rust", ""))
+    );
+    assert_eq!(split_version("@core/rust"), None);
+    assert_eq!(split_version("#zoidberg@core/rust"), None);
+    assert_eq!(split_version("rust"), None);
 }

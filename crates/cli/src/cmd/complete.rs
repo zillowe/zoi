@@ -58,6 +58,25 @@ pub fn run(shell: Shell, index: usize, words: &[String]) -> Result<()> {
         return Ok(());
     }
 
+    // `name@` continues with the package's release channels and version.
+    if REGISTRY_COMMANDS.contains(&subcmd.as_str())
+        && let Some((package, typed)) = split_version(current)
+    {
+        for (version, description) in version_candidates(package) {
+            if !version.starts_with(typed) {
+                continue;
+            }
+            // zsh completes the version alone (the script moves `name@`
+            // out of the word); the others insert the whole word.
+            let value = match shell {
+                Shell::Zsh => version,
+                _ => format!("{package}@{version}")
+            };
+            println!("{}", format_candidate(shell, &value, &description));
+        }
+        return Ok(());
+    }
+
     let candidates = if REGISTRY_COMMANDS.contains(&subcmd.as_str()) {
         utils::get_all_packages_for_completion()
             .into_iter()
@@ -81,6 +100,55 @@ pub fn run(shell: Shell, index: usize, words: &[String]) -> Result<()> {
         println!("{}", format_candidate(shell, value, &description));
     }
     Ok(())
+}
+
+/// `(package, typed version)` when `current` is a package followed by `@`
+/// and (part of) a version, as in `rust@ni` or `@core/rust@`. The `@` that
+/// starts `@repo/name` and the one after `#handle` are not version
+/// separators.
+#[must_use]
+pub fn split_version(current: &str) -> Option<(&str, &str)> {
+    let (package, version) = current.rsplit_once('@')?;
+    if package.is_empty()
+        || (package.starts_with('#') && !package.contains('@'))
+    {
+        return None;
+    }
+    Some((package, version))
+}
+
+/// The versions `package` (as completed: `name`, `@repo/name` or
+/// `#handle@repo/name`, maybe with `:sub`) can be asked for: its release
+/// channels, described with the version each stands for, and its current
+/// version.
+fn version_candidates(package: &str) -> Vec<(String, String)> {
+    let base = package.split_once(':').map_or(package, |(base, _)| base);
+    let Some(entry) = utils::get_all_packages_for_completion()
+        .into_iter()
+        .find(|entry| entry.display == base)
+    else {
+        return Vec::new();
+    };
+    let Ok(Some(pkg)) = crate::pkg::db::get_indexed_package(
+        &entry.handle,
+        &entry.repo,
+        &entry.name
+    ) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(String, String)> = pkg
+        .versions
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(channel, version)| (channel, format!("channel: {version}")))
+        .collect();
+    candidates.sort();
+    if let Some(version) = pkg.version.filter(|v| !v.is_empty())
+        && !candidates.iter().any(|(value, _)| *value == version)
+    {
+        candidates.push((version, "current version".to_string()));
+    }
+    candidates
 }
 
 /// Installed packages: their full source (`@repo/name`,

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use zoi_core::types;
 use zoi_resolver::resolve::{get_db_root, get_host_db_roots};
 
@@ -1833,6 +1833,32 @@ pub fn list_all_packages(registry_handle: &str) -> Result<Vec<types::Package>> {
         pkgs.push(row?);
     }
     Ok(pkgs)
+}
+
+/// The package `repo/name` as the last sync indexed it (its recipe's
+/// `index_cache` entry, with every field the recipe sets, such as its
+/// release channels), if there is one.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn get_indexed_package(
+    registry_handle: &str,
+    repo: &str,
+    name: &str
+) -> Result<Option<types::Package>> {
+    let conn = open_connection(registry_handle)?;
+    let path = format!("{repo}/{name}/{name}.pkg.lua");
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT package_json FROM index_cache WHERE path = ?1 OR path \
+             LIKE ?2 LIMIT 1",
+            params![path, format!("%/{path}")],
+            |row| row.get(0)
+        )
+        .optional()?;
+    Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
 /// Retrieves all versions of a specific package from the database.

@@ -192,6 +192,8 @@ pub fn get_all_packages_for_completion() -> Vec<PackageCompletion> {
                     rank,
                     PackageCompletion {
                         display: format!("{}{sub}", entry.name),
+                        handle: handle.clone(),
+                        name: entry.name.clone(),
                         repo: entry.repo.clone(),
                         description: entry.description.clone()
                     }
@@ -199,6 +201,8 @@ pub fn get_all_packages_for_completion() -> Vec<PackageCompletion> {
             }
             completions.push(PackageCompletion {
                 display,
+                handle: handle.clone(),
+                name: entry.name,
                 repo: entry.repo,
                 description: entry.description
             });
@@ -222,6 +226,10 @@ pub struct PackageCompletion {
     /// What the shell inserts: `@repo/name`, `#handle@repo/name` or `name`,
     /// with `:sub` for a sub-package.
     pub display: String,
+    /// The handle of the registry the package is in.
+    pub handle: String,
+    /// The package name, without repository or sub-package.
+    pub name: String,
     /// The repository name.
     pub repo: String,
     /// The package description.
