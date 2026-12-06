@@ -165,6 +165,20 @@ pub fn check_scope_compliance(
         if let Some(allowed_scopes) = &node.pkg.scopes
             && !allowed_scopes.contains(&node.pkg.scope)
         {
+            if !matches!(node.reason, types::InstallReason::Direct)
+                && let Some(scope) = allowed_scopes.first()
+            {
+                let scope = format!("{scope:?}").to_lowercase();
+                return Err(anyhow!(
+                    "Dependency '{}' cannot be installed in scope {:?} \
+                     (allowed: {:?}). Install it first: zoi install --scope \
+                     {scope} {}",
+                    node.pkg.name,
+                    node.pkg.scope,
+                    allowed_scopes,
+                    node.pkg.name
+                ));
+            }
             return Err(anyhow!(
                 "Package '{}' is not allowed to be installed in scope {:?}. \
                  Allowed scopes: {:?}",

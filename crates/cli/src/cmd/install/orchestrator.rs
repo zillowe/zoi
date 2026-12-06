@@ -444,6 +444,32 @@ impl<'a> Orchestrator<'a> {
                 };
 
                 let target_scope = scope_override.unwrap_or(node.pkg.scope);
+
+                // A dependency that cannot live in the requested scope (a
+                // system library under a user install) is satisfied by its
+                // install in a scope it allows.
+                if !matches!(node.reason, types::InstallReason::Direct)
+                    && let Some(allowed) = &node.pkg.scopes
+                    && !allowed.contains(&target_scope)
+                {
+                    let mut found = false;
+                    for scope in allowed {
+                        if !local::find_installed_manifests_matching(
+                            &request_base,
+                            *scope
+                        )?
+                        .is_empty()
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        to_remove.push(pkg_id.clone());
+                        continue;
+                    }
+                }
+
                 let installed = local::find_installed_manifests_matching(
                     &request_base,
                     target_scope

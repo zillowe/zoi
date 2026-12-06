@@ -111,6 +111,50 @@ fn test_scope_compliance_validation() {
     );
 }
 
+/// A dependency limited to the system scope, under a user install, asks to
+/// be installed system-wide first.
+#[test]
+fn scope_compliance_tells_how_to_install_a_system_only_dependency() {
+    use zoi::pkg::install::preflight::check_scope_compliance;
+    use zoi::pkg::install::resolver::{DependencyGraph, InstallNode};
+    use zoi::pkg::types::{InstallReason, Package, Scope};
+
+    let mut graph = DependencyGraph::default();
+    graph.nodes.insert(
+        "glibc@2.43".to_string(),
+        InstallNode {
+            pkg: Package {
+                name: "glibc".to_string(),
+                scopes: Some(vec![Scope::System]),
+                scope: Scope::User,
+                ..Default::default()
+            },
+            version: "2.43".to_string(),
+            revision: "1".to_string(),
+            sub_package: None,
+            repo_type: "official".to_string(),
+            description: "test".to_string(),
+            reason: InstallReason::Dependency {
+                parent: "bun".to_string()
+            },
+            source: "local".to_string(),
+            registry_handle: "zoidberg".to_string(),
+            chosen_options: vec![],
+            chosen_optionals: vec![],
+            dependencies: vec![],
+            git_sha: None
+        }
+    );
+
+    let message = check_scope_compliance(&graph)
+        .expect_err("a user-scope glibc must be refused")
+        .to_string();
+    assert!(
+        message.contains("zoi install --scope system glibc"),
+        "{message}"
+    );
+}
+
 #[test]
 fn zoios_errors_list_every_package_and_what_pulled_it_in() {
     use zoi::pkg::install::preflight::check_zoios_compliance_for;
