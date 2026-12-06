@@ -207,9 +207,13 @@ fn parse_lua_package_from_file_for_platform(
             )
         })?;
 
-    // Manually extract zoios field to handle boolean/nil correctly if needed,
-    // though from_value should handle it.
-    package.zoios = final_pkg_meta.get("zoios").ok();
+    // `zoios` unset means the package works on every system. Read as an
+    // optional boolean: as a plain `bool`, Lua's nil converts to false,
+    // which made every package without it "not for ZoiOS".
+    package.zoios = final_pkg_meta
+        .get::<Option<bool>>("zoios")
+        .ok()
+        .flatten();
 
     package.dependencies = if final_pkg_deps.is_empty() {
         None

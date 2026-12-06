@@ -209,3 +209,43 @@ metadata({
         Some("@main/other")
     );
 }
+
+/// A recipe with `zoios = <value>` (or none), parsed.
+fn parse_zoios(value: Option<&str>) -> Option<bool> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let recipe = dir.path().join("tool.pkg.lua");
+    let line = value.map_or_else(String::new, |v| format!("zoios = {v},"));
+    std::fs::write(
+        &recipe,
+        format!(
+            r#"
+metadata({{
+    name = "tool",
+    repo = "core",
+    version = "1.0",
+    description = "Test package",
+    maintainer = {{ name = "test", email = "test@example.com" }},
+    types = {{ "source" }},
+    {line}
+}})
+"#
+        )
+    )
+    .expect("write recipe");
+    zoi::pkg::lua::parser::parse_lua_package(
+        recipe.to_str().expect("utf-8 path"),
+        None,
+        None,
+        true
+    )
+    .expect("parse recipe")
+    .zoios
+}
+
+#[test]
+fn a_recipe_without_zoios_works_on_every_system() {
+    // Not "non-ZoiOS only": Lua's nil used to become false.
+    assert_eq!(parse_zoios(None), None);
+    assert_eq!(parse_zoios(Some("true")), Some(true));
+    assert_eq!(parse_zoios(Some("false")), Some(false));
+}
