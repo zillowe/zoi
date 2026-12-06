@@ -4,6 +4,55 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.29.44](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.44) - 2026-12-06
+
+### ✨ Features
+
+- [`cb218849`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/cb2188496067e326a17f3ce8352fccac6fcfc252) *(install)* Let a host system provide ZoiOS-only dependencies itself
+
+### 🛡️ Dependencies
+
+- [`5b9ce0f9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5b9ce0f90f140ba657d7073c09bf08775211ea8e) Update
+
+### 🩹 Bug Fixes
+
+- [`f73d0d4d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f73d0d4d800b27ad56b83169e5b3f9fb88118c30) *(lua)* Treat a recipe without zoios as working on every system
+
+## [Prod. Release 1.29.43](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.43) - 2026-12-05
+
+### ✨ Features
+
+- [`3268f7f5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3268f7f5295372da9755ea28779c319755758238) *(registry)* List license, links, tags, commands, platforms and build types in packages.json
+
+### 🩹 Bug Fixes
+
+- [`c0fc5236`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c0fc52364b0b82773b742728d2a5d4a9ac7756b7) *(install)* Look up archives in the host's registry when installing into another root, and stop on a dependency cycle
+
+## [Prod. Release 1.29.42](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.42) - 2026-12-05
+
+### 🧪 Testing
+
+- [`aa5e01b7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/aa5e01b724daca58e09f9a5b3bd8501a2ce7be02) Expect bundles named after the full version
+
+### 🩹 Bug Fixes
+
+- [`9d5ea398`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9d5ea3989173073430d305c0cbef457265998112) *(package)* Run --test inside the build instead of building twice
+- [`203d305d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/203d305d3209440a3aede37eb83f1a8597aba376) *(resolve)* Find a registry synced as root when installing into another root
+
+## [Prod. Release 1.29.41](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.41) - 2026-12-05
+
+### ✨ Features
+
+- [`2c7656bc`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2c7656bc4de2bddfc601b3a9771adb4f820c2dc2) Fall back to version-named archives until a package is rebuilt
+- [`917e7054`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/917e7054af8c808532af929cce3ebb0ab7906d72) Pin a package build with @name@version-revision
+- [`91d1682e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/91d1682e627c78cbdf559cdec943c335e441c3ef) Keep each build in its own store directory, named after the full version
+- [`00f055a3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/00f055a3d0eb0ae2afdf27cd4f871b487c60b89b) Name archives and URLs after the full version, [epoch_]version-revision
+- [`8e4023ee`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8e4023ee71e409006fa2e26a25b0827e9261b599) *(pgp)* Prefer a post-quantum signature when one is present
+
+### 🩹 Bug Fixes
+
+- [`a66702b4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a66702b4214771f2b97b34f6a30cfd82c678e438) *(update)* Only update to a newer build, ordered by epoch, version and revision
+
 ## [Prod. Release 1.29.40](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.40) - 2026-12-04
 
 ### ✨ Features
@@ -26,7 +75,7 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 
 - [`b1a15706`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b1a15706ac1e9a18f51e1c5305b3e79022824c28) *(build)* Install only required build dependencies, not their optionals
 
-## [Prod. Release 1.29.37](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.37) - 2026-12-03
+## [Prod. Release 1.29.37](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.29.37) - 2026-12-03
 
 ### 🛡️ Dependencies
 
