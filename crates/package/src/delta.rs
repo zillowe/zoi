@@ -28,7 +28,7 @@ use zoi_core::types::PooledZpaManifest;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 /// Everything needed from a `.zpa` to diff or rebuild it.
-struct ZpaContents {
+pub(crate) struct ZpaContents {
     /// The pooled manifest describing content hashes and file mappings.
     manifest: PooledZpaManifest,
     /// The exact `manifest.json` bytes from the archive. These are what an
@@ -37,7 +37,7 @@ struct ZpaContents {
     /// verbatim rather than be re-serialized.
     manifest_raw: Vec<u8>,
     /// Pool hash (without prefix) to raw bytes.
-    pool: BTreeMap<String, Vec<u8>>,
+    pub(crate) pool: BTreeMap<String, Vec<u8>>,
     /// Non-pool, non-manifest entries (e.g. `.pkg.lua`), by entry name.
     extras: BTreeMap<String, Vec<u8>>,
     /// Embedded `manifest.sig` signature, if present.
@@ -46,7 +46,7 @@ struct ZpaContents {
 
 /// Streams a `.zpa` archive and collects its manifest, pool contents and
 /// extra entries.
-fn read_zpa(path: &Path) -> Result<ZpaContents> {
+pub(crate) fn read_zpa(path: &Path) -> Result<ZpaContents> {
     let file = File::open(path)?;
     let decoder = ZstdDecoder::new(file)?;
     let mut archive = Archive::new(decoder);

@@ -42,6 +42,10 @@ pub mod registry {
 pub mod delta {
     pub use zoi_package::delta::*;
 }
+/// Shared-library compatibility between two builds of a package.
+pub mod abi {
+    pub use zoi_package::abi::*;
+}
 /// System doctor utilities.
 pub mod doctor {
     pub use zoi_package::doctor_system::*;

@@ -6,6 +6,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+/// ABI comparison command module.
+pub mod abi_diff;
 /// Build command module.
 pub mod build;
 /// Bundle command module.
@@ -46,6 +48,9 @@ enum Commands {
     Install(install::InstallCommand),
     /// Generate a delta patch between two package archives
     Delta(delta::DeltaCommand),
+    /// Report libraries a new build no longer provides, or that lost
+    /// symbol versions, compared with the previous build
+    AbiDiff(abi_diff::AbiDiffCommand),
     /// Verify the integrity of installed packages or an archive
     Verify(verify::VerifyCommand),
     /// Lint and validate a package definition for maintainers
@@ -70,6 +75,7 @@ pub fn run(args: PackageCommand) -> Result<()> {
         Commands::Test(cmd) => test::run(&cmd),
         Commands::Install(cmd) => install::run(cmd),
         Commands::Delta(cmd) => delta::run(&cmd),
+        Commands::AbiDiff(cmd) => abi_diff::run(&cmd),
         Commands::Verify(cmd) => verify::run(&cmd),
         Commands::Doctor(cmd) => doctor::run(&cmd),
         Commands::InitLsp(cmd) => init_lsp::run(&cmd),

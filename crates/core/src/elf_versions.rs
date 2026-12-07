@@ -7,141 +7,84 @@
 //! `GLIBC_2.38` not found"). Recording what a package needs lets Zoi tell
 //! before installing it.
 //!
-//! Only 64-bit little-endian ELF files (x86-64, AArch64) are read; anything
-//! else reads as having no version information.
+//! Files that are not ELF, or that `goblin` cannot parse, read as having no
+//! version information, shared object name or symbols.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// `SHT_GNU_verdef`: the versions a library defines.
-const SHT_GNU_VERDEF: u32 = 0x6fff_fffd;
-/// `SHT_GNU_verneed`: the versions a file needs from its libraries.
-const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
-/// `VER_FLG_BASE`: the verdef entry naming the library itself.
-const VER_FLG_BASE: u16 = 0x1;
+use goblin::elf::Elf;
+use goblin::elf::section_header::SHT_DYNAMIC;
+use goblin::elf::sym::{STB_GLOBAL, STB_WEAK};
+use goblin::elf::symver::VER_FLG_BASE;
 
-/// A little-endian `u16` at `at`.
-fn u16_at(data: &[u8], at: usize) -> Option<u16> {
-    let bytes = data.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes(bytes.try_into().ok()?))
-}
+/// `SHN_UNDEF`: the section index of a symbol a file imports.
+const SHN_UNDEF: usize = 0;
 
-/// A little-endian `u32` at `at`.
-fn u32_at(data: &[u8], at: usize) -> Option<u32> {
-    let bytes = data.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes(bytes.try_into().ok()?))
-}
-
-/// A little-endian `u64` at `at`, as a `usize`.
-fn usize_at(data: &[u8], at: usize) -> Option<usize> {
-    let bytes = data.get(at..at.checked_add(8)?)?;
-    usize::try_from(u64::from_le_bytes(bytes.try_into().ok()?)).ok()
-}
-
-/// The NUL-terminated string at `offset` in the string table at `table`.
-fn str_at(data: &[u8], table: usize, offset: u32) -> Option<String> {
-    let start = table.checked_add(usize::try_from(offset).ok()?)?;
-    let rest = data.get(start..)?;
-    let end = rest.iter().position(|&b| b == 0)?;
-    Some(String::from_utf8_lossy(rest.get(..end)?).into_owned())
-}
-
-/// One section header's type, file offset, entry count (`sh_info`) and
-/// linked section index (`sh_link`).
-struct Section {
-    /// `sh_type`.
-    kind: u32,
-    /// `sh_offset`.
-    offset: usize,
-    /// `sh_link`: here, the section of the version strings.
-    link: u32,
-    /// `sh_info`: here, the number of entries.
-    count: u32
-}
-
-/// The section headers of a 64-bit little-endian ELF file.
-fn sections(data: &[u8]) -> Option<Vec<Section>> {
-    // \x7fELF, ELFCLASS64, ELFDATA2LSB.
-    if data.get(..4)? != b"\x7fELF" || *data.get(4)? != 2 || *data.get(5)? != 1
-    {
+/// `data` parsed as an ELF file, or `None` when it is not one.
+fn parse(data: &[u8]) -> Option<Elf<'_>> {
+    if data.get(..4)? != b"\x7fELF" {
         return None;
     }
-    let shoff = usize_at(data, 0x28)?;
-    let shentsize = usize::from(u16_at(data, 0x3a)?);
-    let shnum = usize::from(u16_at(data, 0x3c)?);
-    if shoff == 0 || shentsize < 64 {
-        return None;
-    }
-    (0..shnum)
-        .map(|i| {
-            let at = shoff.checked_add(i.checked_mul(shentsize)?)?;
-            Some(Section {
-                kind: u32_at(data, at.checked_add(4)?)?,
-                offset: usize_at(data, at.checked_add(24)?)?,
-                link: u32_at(data, at.checked_add(40)?)?,
-                count: u32_at(data, at.checked_add(44)?)?
-            })
-        })
-        .collect()
+    Elf::parse(data).ok()
 }
 
-/// The file offset of the string table linked from `section`.
-fn linked_strings(all: &[Section], section: &Section) -> Option<usize> {
-    all.get(usize::try_from(section.link).ok()?)
-        .map(|strings| strings.offset)
+/// Whether `elf` has a dynamic section with contents. Split debug files keep
+/// the section header but not its data (`SHT_NOBITS`), so what they seem to
+/// say about the library is not to be trusted.
+fn has_dynamic_section(elf: &Elf<'_>) -> bool {
+    elf.section_headers.iter().any(|s| s.sh_type == SHT_DYNAMIC)
 }
 
 /// The symbol versions `data` (an ELF file) needs, by library file name
 /// (`libc.so.6` -> `{GLIBC_2.34, GLIBC_2.38}`). Empty for files without
-/// version requirements or that are not 64-bit little-endian ELF.
+/// version requirements or that are not ELF.
 #[must_use]
 pub fn needed_versions(data: &[u8]) -> BTreeMap<String, BTreeSet<String>> {
     let mut needed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let Some(all) = sections(data) else {
+    let Some(elf) = parse(data) else {
         return needed;
     };
-    for section in all.iter().filter(|s| s.kind == SHT_GNU_VERNEED) {
-        let Some(strings) = linked_strings(&all, section) else {
+    let Some(verneed) = &elf.verneed else {
+        return needed;
+    };
+    for need in verneed {
+        let Some(library) = elf.dynstrtab.get_at(need.vn_file) else {
             continue;
         };
-        let mut at = section.offset;
-        // Verneed: vn_version, vn_cnt, vn_file, vn_aux, vn_next.
-        for _ in 0..section.count {
-            let (Some(cnt), Some(file), Some(aux), Some(next)) = (
-                u16_at(data, at + 2),
-                u32_at(data, at + 4),
-                u32_at(data, at + 8),
-                u32_at(data, at + 12)
-            ) else {
-                break;
-            };
-            let Some(library) = str_at(data, strings, file) else {
-                break;
-            };
-            let versions = needed.entry(library).or_default();
-            // Vernaux: vna_hash, vna_flags, vna_other, vna_name, vna_next.
-            let mut aux_at = at + aux as usize;
-            for _ in 0..cnt {
-                let (Some(name), Some(aux_next)) =
-                    (u32_at(data, aux_at + 8), u32_at(data, aux_at + 12))
-                else {
-                    break;
-                };
-                if let Some(version) = str_at(data, strings, name) {
-                    versions.insert(version);
-                }
-                if aux_next == 0 {
-                    break;
-                }
-                aux_at += aux_next as usize;
-            }
-            if next == 0 {
-                break;
-            }
-            at += next as usize;
+        let versions: BTreeSet<String> = need
+            .iter()
+            .filter_map(|aux| elf.dynstrtab.get_at(aux.vna_name))
+            .map(str::to_string)
+            .collect();
+        if !versions.is_empty() {
+            needed
+                .entry(library.to_string())
+                .or_default()
+                .extend(versions);
         }
     }
-    needed.retain(|_, versions| !versions.is_empty());
     needed
+}
+
+/// The version names `elf` defines, by version index (`vd_ndx`), without
+/// the entry naming the library itself.
+fn version_names(elf: &Elf<'_>) -> BTreeMap<u16, String> {
+    let mut names = BTreeMap::new();
+    let Some(verdef) = &elf.verdef else {
+        return names;
+    };
+    for def in verdef {
+        if def.vd_flags & VER_FLG_BASE != 0 {
+            continue;
+        }
+        // The first Verdaux names the version; later ones its parents.
+        if let Some(aux) = def.iter().next()
+            && let Some(name) = elf.dynstrtab.get_at(aux.vda_name)
+        {
+            names.insert(def.vd_ndx, name.to_string());
+        }
+    }
+    names
 }
 
 /// The symbol versions `data` (a shared library) defines, such as
@@ -149,36 +92,60 @@ pub fn needed_versions(data: &[u8]) -> BTreeMap<String, BTreeSet<String>> {
 /// libraries without version definitions.
 #[must_use]
 pub fn defined_versions(data: &[u8]) -> BTreeSet<String> {
-    let mut defined = BTreeSet::new();
-    let Some(all) = sections(data) else {
-        return defined;
+    parse(data)
+        .map(|elf| version_names(&elf).into_values().collect())
+        .unwrap_or_default()
+}
+
+/// The shared object name (`DT_SONAME`, e.g. `libassuan.so.9`) of `data`, a
+/// shared library. `None` for files without one: programs, plugins, split
+/// debug files and files that are not ELF.
+#[must_use]
+pub fn soname(data: &[u8]) -> Option<String> {
+    let elf = parse(data)?;
+    if !has_dynamic_section(&elf) {
+        return None;
+    }
+    elf.soname.map(str::to_string)
+}
+
+/// The symbols `data` (a shared library) exports: defined, global or weak
+/// dynamic symbols, as `name@version` when they carry a version and `name`
+/// otherwise. Symbols hidden behind a version (`name@VERS_1` next to the
+/// default `name@@VERS_2`) count too: programs linked against the older
+/// version still use them. Empty for files that are not ELF or have no
+/// dynamic section with contents.
+#[must_use]
+pub fn exported_symbols(data: &[u8]) -> BTreeSet<String> {
+    let mut exported = BTreeSet::new();
+    let Some(elf) = parse(data) else {
+        return exported;
     };
-    for section in all.iter().filter(|s| s.kind == SHT_GNU_VERDEF) {
-        let Some(strings) = linked_strings(&all, section) else {
+    if !has_dynamic_section(&elf) {
+        return exported;
+    }
+    let versions = version_names(&elf);
+    for (index, sym) in elf.dynsyms.iter().enumerate() {
+        if sym.st_shndx == SHN_UNDEF
+            || !matches!(sym.st_bind(), STB_GLOBAL | STB_WEAK)
+        {
+            continue;
+        }
+        let Some(name) = elf.dynstrtab.get_at(sym.st_name) else {
             continue;
         };
-        let mut at = section.offset;
-        // Verdef: vd_version, vd_flags, vd_ndx, vd_cnt, vd_hash, vd_aux,
-        // vd_next. Its first Verdaux (vda_name, vda_next) is the version.
-        for _ in 0..section.count {
-            let (Some(flags), Some(aux), Some(next)) = (
-                u16_at(data, at + 2),
-                u32_at(data, at + 12),
-                u32_at(data, at + 16)
-            ) else {
-                break;
-            };
-            if flags & VER_FLG_BASE == 0
-                && let Some(name) = u32_at(data, at + aux as usize)
-                && let Some(version) = str_at(data, strings, name)
-            {
-                defined.insert(version);
-            }
-            if next == 0 {
-                break;
-            }
-            at += next as usize;
+        if name.is_empty() {
+            continue;
         }
+        let version = elf
+            .versym
+            .as_ref()
+            .and_then(|versym| versym.get_at(index))
+            .and_then(|v| versions.get(&v.version()));
+        exported.insert(match version {
+            Some(version) => format!("{name}@{version}"),
+            None => name.to_string()
+        });
     }
-    defined
+    exported
 }

@@ -4,6 +4,8 @@
 //! packages and registries. It handles the lifecycle of a package from its
 //! `.pkg.lua` definition to a distributable `.zpa` or `.zsa` archive.
 
+/// Shared-library compatibility between two builds of a package.
+pub mod abi;
 /// Package build orchestration.
 pub mod build;
 /// Source bundling into `.zsa` archives.

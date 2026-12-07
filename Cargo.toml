@@ -93,17 +93,46 @@ cast_precision_loss = "allow"
 cast_possible_wrap = "allow"
 
 [workspace.dependencies]
+goblin = { version = "0.10.7", default-features = false, features = [
+    "std",
+    "elf32",
+    "elf64",
+    "endian_fd",
+] }
 anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
 elb = { version = "0.4.1", default-features = false, features = ["std"] }
-jiff = { version = "1.1.0", default-features = false, features = ["std", "serde", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
-clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "color", "help", "usage", "error-context", "suggestions"] }
+jiff = { version = "1.1.0", default-features = false, features = [
+    "std",
+    "serde",
+    "tz-system",
+    "tzdb-bundle-platform",
+    "tzdb-zoneinfo",
+    "tzdb-concatenated",
+] }
+clap = { version = "4.6.10", default-features = false, features = [
+    "std",
+    "derive",
+    "color",
+    "help",
+    "usage",
+    "error-context",
+    "suggestions",
+] }
 clap_complete = { version = "4.6.12", default-features = false }
 colored = { version = "3.1.1", default-features = false }
-comfy-table = { version = "8.0.1", default-features = false, features = ["tty"] }
-crossterm = { version = "0.29.0", default-features = false, features = ["events", "windows"] }
+comfy-table = { version = "8.0.1", default-features = false, features = [
+    "tty",
+] }
+crossterm = { version = "0.29.0", default-features = false, features = [
+    "events",
+    "windows",
+] }
 dialoguer = { version = "0.12.1", default-features = false }
 dirs = { version = "7.0.0", default-features = false }
-flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend", "runtime_detection"] }
+flate2 = { version = "1.1.11", default-features = false, features = [
+    "rust_backend",
+    "runtime_detection",
+] }
 fs2 = { version = "0.4.3", default-features = false }
 git2 = { version = "0.21.0", default-features = false, features = [
     "https",
@@ -112,8 +141,12 @@ git2 = { version = "0.21.0", default-features = false, features = [
 ] }
 hex = { version = "0.4.3", default-features = false, features = ["std"] }
 home = { version = "0.5.12", default-features = false }
-indicatif = { version = "0.18.6", default-features = false, features = ["unicode-width"] }
-junction = { version = "2.1.0", default-features = false, features = ["unstable_admin"] }
+indicatif = { version = "0.18.6", default-features = false, features = [
+    "unicode-width",
+] }
+junction = { version = "2.1.0", default-features = false, features = [
+    "unstable_admin",
+] }
 mlua = { version = "0.12.3", default-features = false, features = [
     "luau",
     "serde",
@@ -131,7 +164,11 @@ ratatui = { version = "0.30.2", default-features = false, features = [
     "crossterm",
 ] }
 rayon = { version = "1.12.0", default-features = false }
-regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
+regex = { version = "1.13.2", default-features = false, features = [
+    "std",
+    "perf",
+    "unicode",
+] }
 reqwest = { version = "0.13.5", default-features = false, features = [
     "blocking",
     "json",
@@ -142,13 +179,19 @@ semver = { version = "1.0.28", default-features = false, features = ["std"] }
 # Not used directly: reqwest turns off rustls's default features, which drops
 # `prefer-post-quantum`, so TLS 1.3 handshakes would settle on classical
 # X25519. Enabling it here makes X25519MLKEM768 the preferred key exchange.
-rustls = { version = "0.23.48", default-features = false, features = ["prefer-post-quantum"] }
+rustls = { version = "0.23.48", default-features = false, features = [
+    "prefer-post-quantum",
+] }
 sequoia-openpgp = { version = "2.5.1", default-features = false, features = [
     "crypto-openssl",
 ] }
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
-serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
-serde_yaml = { package = "yaml_serde", version = "0.10.7", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", default-features = false, features = [
+    "std",
+] }
+serde_yaml = { package = "yaml_serde", version = "0.10.7", default-features = false, features = [
+    "std",
+] }
 sha2 = { version = "0.11.3", default-features = false, features = ["alloc"] }
 zbsdiff = { version = "1.6.7", default-features = false, features = ["zdelta"] }
 zbus = { version = "6.6.0", default-features = false, features = [
@@ -159,8 +202,14 @@ async-io = { version = "2.6.0", default-features = false }
 zfvm = { version = "0.1.0", default-features = false }
 spdx = { version = "0.13.8", default-features = false }
 tar = { version = "0.4.46", default-features = false, features = ["xattr"] }
-tempfile = { version = "3.27.0", default-features = false, features = ["getrandom"] }
-toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
+tempfile = { version = "3.27.0", default-features = false, features = [
+    "getrandom",
+] }
+toml = { version = "1.2.3", default-features = false, features = [
+    "std",
+    "serde",
+    "parse",
+] }
 urlencoding = { version = "2.1.3", default-features = false }
 uuid = { version = "1.29.3", default-features = false, features = ["v7"] }
 walkdir = { version = "2.5.1", default-features = false }
@@ -173,7 +222,12 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 zstd = { version = "0.14.5", default-features = false }
 zync-rs = { version = "0.1.2", default-features = false }
 ar = { version = "0.9.0", default-features = false }
-sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["aes256", "bzip2", "ppmd", "util"] }
+sevenz-rust2 = { version = "0.27.0", default-features = false, features = [
+    "aes256",
+    "bzip2",
+    "ppmd",
+    "util",
+] }
 phf = { version = "0.14.0", default-features = false, features = ["std"] }
 rusqlite = { version = "0.43.0", default-features = false, features = [
     "bundled",
@@ -184,16 +238,30 @@ thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 rustc-hash = { version = "2.1.4", default-features = false, features = ["std"] }
 json5 = { version = "1.3.8", default-features = false }
 purl = { version = "0.1.6", default-features = false, features = [
-    "package-type"
+    "package-type",
 ] }
 dotenvy = { version = "0.15.7", default-features = false }
 phf_codegen = { version = "0.14.0", default-features = false }
 diffy = { version = "0.5.2", default-features = false }
 ignore = { version = "0.4.35", default-features = false }
-aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
-rand = { version = "0.10.4", default-features = false, features = ["std", "std_rng", "sys_rng", "thread_rng"] }
-argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "getrandom", "password-hash"] }
-yescrypt = { version = "0.1.0", default-features = false, features = ["getrandom"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = [
+    "aes",
+    "alloc",
+] }
+rand = { version = "0.10.4", default-features = false, features = [
+    "std",
+    "std_rng",
+    "sys_rng",
+    "thread_rng",
+] }
+argon2 = { version = "0.6.0", default-features = false, features = [
+    "alloc",
+    "getrandom",
+    "password-hash",
+] }
+yescrypt = { version = "0.1.0", default-features = false, features = [
+    "getrandom",
+] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 
 zoi-common = { path = "crates/common", version = "1.30.1" }
