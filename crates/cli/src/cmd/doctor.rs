@@ -5,6 +5,54 @@ use colored::Colorize;
 
 use crate::pkg;
 
+/// The dependencies recorded as provided by this system (`host_provided` in
+/// zoi.lock) that it no longer provides: one entry per dependency, with
+/// what is missing, which packages need it and how to get it back.
+///
+/// # Errors
+///
+/// Returns an error if the lockfiles cannot be read.
+fn host_provided_issues() -> Result<Vec<String>> {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    // Each dependency once, with every package that relies on it.
+    let mut needed: BTreeMap<String, (pkg::types::Compat, Vec<String>)> =
+        BTreeMap::new();
+    for detail in pkg::recorder::get_recorded_packages()? {
+        let parent = detail.sub_package.as_ref().map_or_else(
+            || format!("@{}/{}", detail.repo, detail.name),
+            |sub| format!("@{}/{}:{sub}", detail.repo, detail.name)
+        );
+        for dep in detail.host_provided {
+            needed
+                .entry(dep.name)
+                .or_insert_with(|| (dep.compat, Vec::new()))
+                .1
+                .push(parent.clone());
+        }
+    }
+
+    let mut issues = Vec::new();
+    for (name, (compat, parents)) in needed {
+        let missing = pkg::install::compat::missing(&compat);
+        if missing.is_empty() {
+            continue;
+        }
+        let mut issue = format!(
+            "  - {} (needed by {})\n      missing: {}",
+            name.cyan(),
+            parents.join(", "),
+            missing.join(", ")
+        );
+        if let Some(command) = pkg::install::compat::host_hint(&compat) {
+            let _ = write!(issue, "\n      install it with: {command}");
+        }
+        issues.push(issue);
+    }
+    Ok(issues)
+}
+
 /// Runs the `doctor` command to diagnose system issues.
 ///
 /// # Errors
@@ -318,6 +366,41 @@ pub fn run() -> Result<()> {
         Err(e) => {
             eprintln!("{}: Failed to check registry drift: {e}", "Error".red());
             issues_found += 1;
+        }
+    }
+
+    if !pkg::utils::is_zoios() {
+        println!(
+            "\n{} Checking dependencies this system provides...",
+            "->".bold().cyan()
+        );
+        match host_provided_issues() {
+            Ok(issues) if issues.is_empty() => {
+                println!(
+                    "{}",
+                    "This system still provides every dependency it did at \
+                     install time."
+                        .green()
+                );
+            }
+            Ok(issues) => {
+                issues_found += issues.len();
+                println!(
+                    "{}: This system no longer provides dependencies that \
+                     installed packages rely on:",
+                    "Warning".yellow()
+                );
+                for issue in issues {
+                    println!("{issue}");
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}: Failed to check host-provided dependencies: {e}",
+                    "Error".red()
+                );
+                issues_found += 1;
+            }
         }
     }
 

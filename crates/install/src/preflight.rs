@@ -247,9 +247,7 @@ pub fn check_zoios_compliance_for(
         };
         if required {
             // What the host lacks to provide it itself, and how to get it.
-            for advice in
-                crate::compat::advice(&node.pkg, node.sub_package.as_deref())
-            {
+            for advice in crate::compat::advice_for_node(node) {
                 line.push_str("\n    ");
                 line.push_str(&advice);
             }

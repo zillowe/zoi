@@ -1280,6 +1280,33 @@ fn extract_pooled_zpa(
             }
         }
 
+        // On another distribution, the system's base libraries (glibc,
+        // the GCC runtime) must provide every symbol version the package
+        // was built against, or its programs would not start.
+        if let Some(sub_mapping) = pooled_manifest.mappings.get(sub)
+            && !utils::is_zoios()
+            && zoi_core::sysroot::get_sysroot().is_none()
+        {
+            let missing = crate::compat::missing_host_versions(
+                &sub_mapping.needs_versions
+            );
+            if !missing.is_empty() {
+                let lacking: Vec<String> = missing
+                    .iter()
+                    .map(|(library, versions)| {
+                        format!("  {library}: {}", versions.join(", "))
+                    })
+                    .collect();
+                return Err(anyhow!(
+                    "'{}' was built for a newer system: this system's \
+                     libraries lack symbol versions it needs:\n{}\nUpdate \
+                     this system, or use a package built for it.",
+                    metadata.name,
+                    lacking.join("\n")
+                ));
+            }
+        }
+
         if let Some(sub_mapping) = pooled_manifest.mappings.get(sub)
             && let Some(scope_mapping) = sub_mapping.scopes.get(&scope)
         {

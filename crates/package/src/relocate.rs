@@ -173,6 +173,43 @@ fn relocate_file(path: &Path, staging_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// The symbol versions the ELF files staged under `staging_dir` need from
+/// libraries the package does not ship itself, by library file name
+/// (`libc.so.6` -> `GLIBC_2.38`, ...). Recorded in the archive, so an
+/// install on another system can tell whether its libraries are new enough.
+///
+/// # Errors
+///
+/// Returns an error if the staging directory cannot be walked.
+pub fn needed_versions(
+    staging_dir: &Path
+) -> Result<
+    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>
+> {
+    let mut needed: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<String>
+    > = std::collections::BTreeMap::new();
+    let mut shipped = std::collections::HashSet::new();
+    for entry in WalkDir::new(staging_dir).into_iter().filter_map(Result::ok) {
+        // Symlinks too: libfoo.so.1 is usually a link to libfoo.so.1.2.3.
+        shipped.insert(entry.file_name().to_string_lossy().into_owned());
+        if !entry.file_type().is_file() || !is_elf(entry.path())? {
+            continue;
+        }
+        let Ok(data) = fs::read(entry.path()) else {
+            continue;
+        };
+        for (library, versions) in
+            zoi_core::elf_versions::needed_versions(&data)
+        {
+            needed.entry(library).or_default().extend(versions);
+        }
+    }
+    needed.retain(|library, _| !shipped.contains(library));
+    Ok(needed)
+}
+
 /// Fails if any package-store ELF file under `staging_dir` has a `PT_LOAD`
 /// segment whose file offset and address disagree modulo its alignment. The
 /// kernel and the dynamic loader refuse to load such a file, so packaging it

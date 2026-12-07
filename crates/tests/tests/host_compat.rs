@@ -94,7 +94,8 @@ fn a_provided_dependency_and_what_only_it_needed_are_left_out() {
         provided,
         [HostProvided {
             name: "@core/glibc:main".to_string(),
-            needed_by: Some("tool".to_string())
+            needed_by: Some("tool".to_string()),
+            compat: libc_compat()
         }]
     );
     let mut left: Vec<_> = graph.nodes.keys().cloned().collect();
@@ -248,4 +249,46 @@ fn a_recipe_without_zoios_works_on_every_system() {
     assert_eq!(parse_zoios(None), None);
     assert_eq!(parse_zoios(Some("true")), Some(true));
     assert_eq!(parse_zoios(Some("false")), Some(false));
+}
+
+/// The test binary is itself a glibc program: it needs `GLIBC_2.*` symbol
+/// versions from `libc.so.6`, and that library defines what it needs.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn elf_symbol_versions_are_read_from_real_files() {
+    use zoi_core::elf_versions::{defined_versions, needed_versions};
+
+    let exe = std::env::current_exe().expect("test binary");
+    let needed = needed_versions(&std::fs::read(exe).expect("read binary"));
+    let from_libc = needed.get("libc.so.6").expect("needs libc.so.6");
+    assert!(
+        from_libc.iter().any(|v| v.starts_with("GLIBC_2.")),
+        "{needed:?}"
+    );
+
+    // The libc this binary runs against defines them all.
+    let missing = zoi::pkg::install::compat::missing_host_versions(&needed);
+    assert!(missing.is_empty(), "{missing:?}");
+    let libc = [
+        "/lib64/libc.so.6",
+        "/usr/lib/libc.so.6",
+        "/lib/x86_64-linux-gnu/libc.so.6"
+    ]
+    .iter()
+    .find(|p| std::path::Path::new(p).exists());
+    if let Some(libc) = libc {
+        let defined =
+            defined_versions(&std::fs::read(libc).expect("read libc"));
+        assert!(defined.is_superset(from_libc), "{defined:?}");
+    }
+}
+
+/// Files that are not 64-bit little-endian ELF have no version information.
+#[test]
+fn non_elf_files_have_no_symbol_versions() {
+    use zoi_core::elf_versions::{defined_versions, needed_versions};
+
+    assert!(needed_versions(b"#!/bin/sh\necho hi\n").is_empty());
+    assert!(defined_versions(b"\x7fELF").is_empty());
+    assert!(needed_versions(&[]).is_empty());
 }

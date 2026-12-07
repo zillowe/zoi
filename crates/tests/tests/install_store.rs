@@ -227,7 +227,13 @@ fn pooled_install_leaves_existing_dirs_alone_and_masks_modes() {
     let mut scopes = BTreeMap::new();
     scopes.insert(Scope::User, scope_mapping);
     let mut mappings = BTreeMap::new();
-    mappings.insert(String::new(), SubPackageMapping { scopes });
+    mappings.insert(
+        String::new(),
+        SubPackageMapping {
+            scopes,
+            ..Default::default()
+        }
+    );
     let manifest = PooledZpaManifest {
         version: "2".to_string(),
         pool,
@@ -550,7 +556,13 @@ fn system_installs_keep_setuid_and_sticky_bits() {
     let mut scopes = BTreeMap::new();
     scopes.insert(Scope::System, scope_mapping);
     let mut mappings = BTreeMap::new();
-    mappings.insert(String::new(), SubPackageMapping { scopes });
+    mappings.insert(
+        String::new(),
+        SubPackageMapping {
+            scopes,
+            ..Default::default()
+        }
+    );
     let manifest = PooledZpaManifest {
         version: "2".to_string(),
         pool,

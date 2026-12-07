@@ -25,7 +25,9 @@ pub struct HostProvided {
     /// `@repo/name` or `@repo/name:sub`.
     pub name: String,
     /// What pulled it in.
-    pub needed_by: Option<String>
+    pub needed_by: Option<String>,
+    /// The `compat` table the host satisfied.
+    pub compat: Compat
 }
 
 /// The `compat` table for `pkg`, or for its sub-package `sub` when that has
@@ -155,6 +157,64 @@ fn read_ld_so_conf(
     }
 }
 
+/// The base runtime libraries every Linux system supplies itself (glibc's
+/// and the GCC runtime's). Only their symbol versions are checked before an
+/// install: other libraries a package links may be Zoi's own copies, which
+/// it loads ahead of the system's.
+const BASE_LIBRARIES: &[&str] = &[
+    "libc.so.6",
+    "libm.so.6",
+    "libpthread.so.0",
+    "libdl.so.2",
+    "librt.so.1",
+    "libutil.so.1",
+    "libresolv.so.2",
+    "libanl.so.1",
+    "ld-linux-x86-64.so.2",
+    "ld-linux-aarch64.so.1",
+    "libgcc_s.so.1",
+    "libstdc++.so.6"
+];
+
+/// The symbol versions in `needs` (library file name -> versions, as an
+/// archive records them) that this system's base libraries lack, per
+/// library. A library the system does not have, or that is not a base
+/// library, is not checked.
+#[must_use]
+pub fn missing_host_versions(
+    needs: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<String>
+    >
+) -> Vec<(String, Vec<String>)> {
+    let dirs = library_dirs();
+    let mut missing = Vec::new();
+    for (library, versions) in needs {
+        if !BASE_LIBRARIES.contains(&library.as_str()) {
+            continue;
+        }
+        let Some(data) = dirs
+            .iter()
+            .map(|dir| dir.join(library))
+            .find(|path| path.exists())
+            .and_then(|path| std::fs::read(path).ok())
+        else {
+            continue;
+        };
+        let defined = zoi_core::elf_versions::defined_versions(&data);
+        // A library without version definitions cannot be judged.
+        if defined.is_empty() {
+            continue;
+        }
+        let lacking: Vec<String> =
+            versions.difference(&defined).cloned().collect();
+        if !lacking.is_empty() {
+            missing.push((library.clone(), lacking));
+        }
+    }
+    missing
+}
+
 /// The command that installs the host package `spec` names, for the host's
 /// own package manager only (`sudo dnf install -y glibc` on Fedora).
 #[must_use]
@@ -212,14 +272,19 @@ pub fn prune_host_provided_with(
         {
             continue;
         }
+        let empty = Compat::default();
+        // A recipe may check the host with a compat() function, with or
+        // without a table; both must pass.
         let Some(spec) = spec_for(&node.pkg, node.sub_package.as_deref())
+            .or_else(|| node.pkg.compat_fn.then_some(&empty))
         else {
             continue;
         };
-        if host_satisfies(spec) {
+        if host_satisfies(spec) && compat_fn_reason(node).is_none() {
             removed.insert(id.clone());
             provided.push(HostProvided {
                 name: display_name(node),
+                compat: spec.clone(),
                 needed_by: match &node.reason {
                     types::InstallReason::Dependency { parent } => {
                         Some(parent.clone())
@@ -334,6 +399,126 @@ pub fn advice(pkg: &types::Package, sub: Option<&str>) -> Vec<String> {
     lines
 }
 
+/// Why `node`'s recipe `compat(args)` function says the host does not
+/// provide it, or `None` when it does (or the recipe has no such function).
+/// A function that fails counts as "not provided", with its error.
+#[must_use]
+pub fn compat_fn_reason(node: &crate::resolver::InstallNode) -> Option<String> {
+    if !node.pkg.compat_fn {
+        return None;
+    }
+    match run_compat_fn(Path::new(&node.source), node.sub_package.as_deref()) {
+        Ok(reason) => reason,
+        Err(e) => Some(format!("its compat() check failed: {e}"))
+    }
+}
+
+/// Runs the `compat(args)` function of the recipe at `recipe` for
+/// sub-package `sub`. `Ok(None)` when it returns `true` (the host provides
+/// the package); otherwise the reason it gave, or a generic one.
+///
+/// The recipe is evaluated as for reading its metadata (nothing that runs
+/// commands or writes is available). `args` holds `sub` and three host
+/// checks: `has_lib(name)` (a shared library in the host's library
+/// directories), `has_command(name)` (on `PATH`) and
+/// `version(command, regex)` (the version a command reports, as a `compat`
+/// table's `version` reads it; `nil` when none is found).
+///
+/// # Errors
+///
+/// Returns an error if the recipe cannot be read or evaluated, or its
+/// `compat` function fails.
+pub fn run_compat_fn(
+    recipe: &Path,
+    sub: Option<&str>
+) -> anyhow::Result<Option<String>> {
+    use mlua::{Function, Lua};
+
+    let code = std::fs::read_to_string(recipe)?;
+    let path = recipe.to_string_lossy();
+    let lua = Lua::new();
+    let platform = zoi_core::utils::get_platform()?;
+    zoi_lua::functions::setup_lua_environment_with_mode(
+        &lua,
+        zoi_lua::functions::LuaEnvMode::Metadata,
+        &platform,
+        None,
+        Some(&path),
+        None,
+        None,
+        None,
+        sub,
+        None,
+        None,
+        true
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    lua.load(&code)
+        .exec()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let check: Function = lua
+        .globals()
+        .get("compat")
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    let args = lua
+        .create_table()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let setup = || -> mlua::Result<()> {
+        args.set("sub", sub)?;
+        args.set(
+            "has_lib",
+            lua.create_function(|_, name: String| {
+                Ok(library_dirs().iter().any(|dir| dir.join(&name).exists()))
+            })?
+        )?;
+        args.set(
+            "has_command",
+            lua.create_function(|_, name: String| {
+                Ok(zoi_core::utils::command_exists(&name))
+            })?
+        )?;
+        args.set(
+            "version",
+            lua.create_function(
+                |_, (command, regex): (String, Option<String>)| {
+                    Ok(host_version(&types::CompatVersion {
+                        command,
+                        regex,
+                        min: String::new()
+                    }))
+                }
+            )?
+        )?;
+        Ok(())
+    };
+    setup().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    let (provided, reason): (Option<bool>, Option<String>) =
+        check
+            .call(args)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    if provided == Some(true) {
+        Ok(None)
+    } else {
+        Ok(Some(reason.unwrap_or_else(|| {
+            "its compat() check says this system does not provide it"
+                .to_string()
+        })))
+    }
+}
+
+/// [`advice`] for a graph node, adding what its recipe's `compat()`
+/// function reports.
+#[must_use]
+pub fn advice_for_node(node: &crate::resolver::InstallNode) -> Vec<String> {
+    let mut lines = advice(&node.pkg, node.sub_package.as_deref());
+    if let Some(reason) = compat_fn_reason(node) {
+        lines.insert(0, format!("missing: {reason}"));
+    }
+    lines
+}
+
 /// The `ZoiOS`-only packages left in `graph` that have advice for this
 /// host, by display name.
 #[must_use]
@@ -344,12 +529,7 @@ pub fn advice_for_graph(
         .nodes
         .values()
         .filter(|node| node.pkg.zoios == Some(true))
-        .map(|node| {
-            (
-                display_name(node),
-                advice(&node.pkg, node.sub_package.as_deref())
-            )
-        })
+        .map(|node| (display_name(node), advice_for_node(node)))
         .filter(|(_, lines)| !lines.is_empty())
         .collect()
 }

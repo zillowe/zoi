@@ -212,6 +212,10 @@ fn parse_lua_package_from_file_for_platform(
     // which made every package without it "not for ZoiOS".
     package.zoios = final_pkg_meta.get::<Option<bool>>("zoios").ok().flatten();
 
+    // A `compat(args)` function checks the host at install time (see
+    // `compat` in the install crate).
+    package.compat_fn = lua.globals().get::<mlua::Function>("compat").is_ok();
+
     package.dependencies = if final_pkg_deps.is_empty() {
         None
     } else {

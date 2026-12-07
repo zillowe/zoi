@@ -111,6 +111,25 @@ On a system other than ZoiOS, Zoi checks every `compat` table among the dependen
 
 `version.regex` can pick the version out of the command's output (its first capture group); by default it is the first `N.N[.N...]`. Versions compare like package versions.
 
+For checks a table cannot express, the recipe can define a `compat(args)` function, with or without a `compat` table (when it has both, both must pass). It returns `true` when the host provides the package, or `false` and the reason to show. It runs like the metadata block, without `cmd` or anything that writes; `args` gives `sub` (the sub-package asked for) and three host checks:
+
+```lua
+function compat(args)
+  -- has_lib(name): a shared library in the host's library directories.
+  -- has_command(name): a command on PATH.
+  -- version(command [, regex]): the version a command reports, or nil.
+  -- Either library name will do, which a table cannot say.
+  if args.has_lib("libssl.so.3") or args.has_lib("libssl.so.4") then
+    return true
+  end
+  return false, "OpenSSL 3 or 4 is not installed"
+end
+```
+
+Zoi records the dependencies the host provided in `zoi.lock`, on the entry of the package that needed them, together with the table they were checked against. `zoi doctor` checks them again and warns when the host no longer provides one (a library removed with the host's package manager, say), with the same install command.
+
+`zoi package build` also records, in each archive, the symbol versions its programs and libraries need from libraries they do not ship (such as `GLIBC_2.38` from `libc.so.6`). Before installing on a system other than ZoiOS, Zoi compares those of the base runtime libraries (glibc's, `libgcc_s` and `libstdc++`) with the host's copies, and stops with the libraries and versions missing when the package was built for a newer system than the host. Archives built before this was recorded install as before.
+
 ### Licensing
 
 The `license` field in Zoi metadata is used for both documentation and policy enforcement. It supports the following formats:

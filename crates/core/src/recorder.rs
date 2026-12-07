@@ -204,7 +204,8 @@ pub fn record_package(
         chosen_options: chosen_options.to_vec(),
         chosen_optionals: chosen_optionals.to_vec(),
         git_sha: git_sha.map(ToString::to_string),
-        required_by: Vec::new()
+        required_by: Vec::new(),
+        host_provided: Vec::new()
     };
 
     lockfile.installed_packages.insert(package_key, detail);
@@ -338,6 +339,34 @@ pub fn update_package_reason(
     } else {
         Err(anyhow!("Package '{}' not found in record.", manifest.name))
     }
+}
+
+/// Records, on the lockfile entry `package_key` (`@repo/name[:sub]`) of
+/// `scope`, the dependencies the host system provided for it. Does nothing
+/// when the package is not recorded.
+///
+/// # Errors
+///
+/// Returns an error if the lockfile cannot be read or written, or if the
+/// lockfile mutex is poisoned.
+pub fn record_host_provided(
+    scope: types::Scope,
+    package_key: &str,
+    host_provided: Vec<types::HostProvidedDep>
+) -> Result<()> {
+    let _lock = RECORD_MUTEX
+        .lock()
+        .map_err(|e| anyhow!("Mutex poisoned: {e}"))?;
+    let mut lockfile = read_lockfile(scope)?;
+    let Some(detail) = lockfile.installed_packages.get_mut(package_key) else {
+        return Ok(());
+    };
+    if detail.host_provided == host_provided {
+        return Ok(());
+    }
+    detail.host_provided = host_provided;
+    lockfile.version = "2".to_string();
+    write_lockfile(&mut lockfile, scope)
 }
 
 /// Removes a package from the lockfile record.

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
@@ -154,10 +154,16 @@ pub struct PoolFileEntry {
 }
 
 /// Mappings for a sub-package across different scopes.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct SubPackageMapping {
     /// Mappings for each scope.
-    pub scopes: BTreeMap<Scope, ScopeMapping> // scope -> mapping
+    pub scopes: BTreeMap<Scope, ScopeMapping>, // scope -> mapping
+    /// The symbol versions this sub-package's ELF files need from libraries
+    /// it does not ship itself, by library file name (`libc.so.6` ->
+    /// `GLIBC_2.38`, ...). Checked against the host's libraries before
+    /// installing on a system other than `ZoiOS`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub needs_versions: BTreeMap<String, BTreeSet<String>>
 }
 
 /// Mappings of files, symlinks, and directories within a specific scope.
@@ -565,6 +571,11 @@ pub struct Package {
     /// instead of `compat` for that sub-package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_compat: Option<BTreeMap<String, Compat>>,
+    /// Whether the recipe defines a `compat(args)` function, a host check
+    /// beyond what a `compat` table can say. Set by the parser, not the
+    /// metadata block.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compat_fn: bool,
     /// Whether this package allows bundling a ZSA source archive.
     /// If false (or if `no_zsa` is true), source archiving (`zoi package
     /// bundle`) is skipped.
@@ -701,6 +712,18 @@ pub struct CompatVersion {
     pub regex: Option<String>,
     /// The lowest acceptable version, compared like package versions.
     pub min: String
+}
+
+/// A `ZoiOS`-only dependency the host system provided instead of Zoi, as
+/// recorded in `zoi.lock` for the package that needed it.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct HostProvidedDep {
+    /// `@repo/name` or `@repo/name:sub`.
+    pub name: String,
+    /// The `compat` table the host satisfied, kept so it can be checked
+    /// again without the registry.
+    #[serde(default)]
+    pub compat: Compat
 }
 
 /// Debug-information handling for a package build (`debug = { ... }` in the
@@ -2090,7 +2113,12 @@ pub struct LockPackageDetailV2 {
     pub git_sha: Option<String>,
     /// The package identifiers that require this package.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_by: Vec<String>
+    pub required_by: Vec<String>,
+    /// Dependencies the host system provided when this package was
+    /// installed (their `compat` tables were satisfied), so Zoi installed
+    /// none of them. `zoi doctor` checks the host still has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_provided: Vec<HostProvidedDep>
 }
 
 /// A link to a Git repository in a repository configuration.

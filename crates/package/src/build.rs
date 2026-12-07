@@ -837,9 +837,7 @@ fn build_for_platform(
             }
         }
 
-        let mut sub_mapping = SubPackageMapping {
-            scopes: BTreeMap::new()
-        };
+        let mut sub_mapping = SubPackageMapping::default();
 
         let mut tested = false;
         for scope in &scopes_to_process {
@@ -972,6 +970,17 @@ fn build_for_platform(
                 }
                 // Never package a binary that cannot be loaded.
                 super::relocate::check_load_alignment(v_staging.path())?;
+                // What it needs from the system's libraries, checked when
+                // installing on another distribution.
+                for (library, versions) in
+                    super::relocate::needed_versions(v_staging.path())?
+                {
+                    sub_mapping
+                        .needs_versions
+                        .entry(library)
+                        .or_default()
+                        .extend(versions);
+                }
             }
 
             let mut scope_mapping = ScopeMapping::default();
@@ -1076,9 +1085,7 @@ fn build_for_platform(
         let debug_pool_dir = build_dir.path().join("debug-pool");
         fs::create_dir_all(&debug_pool_dir)?;
         let mut debug_pool: BTreeMap<String, PoolFileEntry> = BTreeMap::new();
-        let mut debug_mapping = SubPackageMapping {
-            scopes: BTreeMap::new()
-        };
+        let mut debug_mapping = SubPackageMapping::default();
         for (scope, dir) in &debug_stagings {
             let mut scope_mapping = ScopeMapping::default();
             super::pool::pool_files(

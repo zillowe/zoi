@@ -23,6 +23,8 @@ pub mod config;
 pub mod delta;
 /// Dependency resolution and management.
 pub mod dependency;
+/// Symbol versions ELF files need and libraries provide.
+pub mod elf_versions;
 /// Management of frozen/locked package states.
 pub mod frozen;
 /// Hash calculation and verification.

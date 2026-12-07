@@ -186,7 +186,8 @@ fn test_complete_lockfile_round_trip_preserves_reproducibility_state() {
         chosen_options: vec!["docs".to_string()],
         chosen_optionals: vec!["tests".to_string()],
         git_sha: source.revision.clone(),
-        required_by: Vec::new()
+        required_by: Vec::new(),
+        host_provided: Vec::new()
     };
     detail.required_by.push("app@1.0.0".to_string());
     let lock = ZoiLockV2 {

@@ -1403,6 +1403,46 @@ impl<'a> Orchestrator<'a> {
             .lock()
             .expect("Installed manifests mutex poisoned")
             .clone();
+
+        // Each installed package's dependencies the host provided go into
+        // its zoi.lock entry, so `zoi doctor` can tell when the host stops
+        // providing them.
+        if !host_provided.is_empty() {
+            for manifest in &installed_manifests_vec {
+                let base = format!("@{}/{}", manifest.repo, manifest.name);
+                let key = manifest.sub_package.as_ref().map_or_else(
+                    || base.clone(),
+                    |sub| format!("{base}:{sub}")
+                );
+                let deps: Vec<types::HostProvidedDep> = host_provided
+                    .iter()
+                    .filter(|provided| {
+                        provided.needed_by.as_deref().is_some_and(|parent| {
+                            let parent =
+                                zoi_install::compat::parent_name(parent);
+                            parent == key || parent == base
+                        })
+                    })
+                    .map(|provided| types::HostProvidedDep {
+                        name: provided.name.clone(),
+                        compat: provided.compat.clone()
+                    })
+                    .collect();
+                if !deps.is_empty()
+                    && let Err(e) = crate::pkg::recorder::record_host_provided(
+                        manifest.scope,
+                        &key,
+                        deps
+                    )
+                {
+                    eprintln!(
+                        "{} Could not record what this system provides for \
+                         {key}: {e}",
+                        "Warning:".yellow()
+                    );
+                }
+            }
+        }
         for manifest in &installed_manifests_vec {
             if let Some(pm) = options.plugin_manager {
                 let pkg_val = pm
