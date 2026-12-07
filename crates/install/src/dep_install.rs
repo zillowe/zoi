@@ -482,6 +482,19 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
     let installed = local::get_installed_packages().unwrap_or_default();
     let stages = graph.toposort()?;
 
+    // As many at a time as `zoi install` runs (the `jobs` setting, 3 by
+    // default), whichever command got here: rayon's default pool has a
+    // thread per CPU, too many downloads at once on a slow connection.
+    let jobs = zoi_core::config::read_config()
+        .ok()
+        .and_then(|config| config.jobs)
+        .unwrap_or(3)
+        .max(1);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .map_err(|e| anyhow!("Failed to start {jobs} install jobs: {e}"))?;
+
     // What each missing package installs as: its planned action, or in a
     // `--pure` sysroot its last published build when the new version is not
     // built yet (to build that very version). Each may ask the registry, so
@@ -496,55 +509,65 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
                 .is_some_and(|node| !is_installed_exactly(node, &installed))
         })
         .collect();
-    let resolved: HashMap<String, (InstallNode, InstallAction)> = pending
-        .par_iter()
-        .map(|id| -> Result<(String, (InstallNode, InstallAction))> {
-            let node = graph
-                .nodes
-                .get(*id)
-                .ok_or_else(|| anyhow!("Package not found in graph: {id}"))?;
-            let action = install_plan.get(*id).ok_or_else(|| {
-                anyhow!("Could not find install action for {id}")
-            })?;
-            let fallback = if zoi_core::sysroot::host_managers_denied() {
-                crate::published::last_published_fallback(node, action)
-            } else {
-                None
-            };
-            Ok((
-                (*id).clone(),
-                fallback.unwrap_or_else(|| (node.clone(), action.clone()))
-            ))
-        })
-        .collect::<Result<_>>()?;
+    let resolved: HashMap<String, (InstallNode, InstallAction)> = pool
+        .install(|| {
+            pending
+                .par_iter()
+                .map(|id| -> Result<(String, (InstallNode, InstallAction))> {
+                    let node = graph.nodes.get(*id).ok_or_else(|| {
+                        anyhow!("Package not found in graph: {id}")
+                    })?;
+                    let action = install_plan.get(*id).ok_or_else(|| {
+                        anyhow!("Could not find install action for {id}")
+                    })?;
+                    let fallback = if zoi_core::sysroot::host_managers_denied()
+                    {
+                        crate::published::last_published_fallback(node, action)
+                    } else {
+                        None
+                    };
+                    Ok((
+                        (*id).clone(),
+                        fallback
+                            .unwrap_or_else(|| (node.clone(), action.clone()))
+                    ))
+                })
+                .collect::<Result<_>>()
+        })?;
 
     // As `zoi install`: every archive is downloaded and verified, in
     // parallel, before anything is installed. Packages built from source
     // are prepared when they are installed, on this thread: building one
     // installs its own dependencies, and the cycle check follows this
     // thread.
-    let prepared: HashMap<String, PreparedNode> = resolved
-        .par_iter()
-        .filter(|(_, (_, action))| {
-            matches!(action, InstallAction::DownloadAndInstall(_))
-        })
-        .map(|(id, (node, action))| {
-            crate::installer::prepare_node(node, action, m, None, false, false)
+    let prepared: HashMap<String, PreparedNode> = pool.install(|| {
+        resolved
+            .par_iter()
+            .filter(|(_, (_, action))| {
+                matches!(action, InstallAction::DownloadAndInstall(_))
+            })
+            .map(|(id, (node, action))| {
+                crate::installer::prepare_node(
+                    node, action, m, None, false, false
+                )
                 .map(|prepared| (id.clone(), prepared))
-        })
-        .collect::<Result<_>>()?;
+            })
+            .collect::<Result<_>>()
+    })?;
 
     for stage in &stages {
         // The packages of a stage do not depend on each other.
-        stage
-            .par_iter()
-            .filter_map(|id| Some((resolved.get(id)?, prepared.get(id)?)))
-            .try_for_each(|((node, _), prepared)| -> Result<()> {
-                crate::installer::install_prepared_node(
-                    node, prepared, m, yes, true, true, false
-                )
-                .map(|_| ())
-            })?;
+        pool.install(|| {
+            stage
+                .par_iter()
+                .filter_map(|id| Some((resolved.get(id)?, prepared.get(id)?)))
+                .try_for_each(|((node, _), prepared)| -> Result<()> {
+                    crate::installer::install_prepared_node(
+                        node, prepared, m, yes, true, true, false
+                    )
+                    .map(|_| ())
+                })
+        })?;
         for id in stage {
             if prepared.contains_key(id) {
                 continue;
