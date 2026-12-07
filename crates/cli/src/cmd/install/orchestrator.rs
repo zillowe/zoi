@@ -741,6 +741,23 @@ impl<'a> Orchestrator<'a> {
             options.build
         )?;
 
+        // The index can offer a version whose archive CI has not uploaded
+        // yet; say so now instead of failing at the download after the
+        // user confirmed.
+        let unpublished = zoi_install::published::unpublished_downloads(
+            &graph.nodes,
+            &install_plan
+        );
+        if !unpublished.is_empty() {
+            return Err(anyhow!(
+                "Not published yet: {}.\nThe registry has the new recipe, but \
+                 its build has not been uploaded (it is usually still being \
+                 built). Try again later, or build it on this machine with \
+                 --build.",
+                unpublished.join(", ")
+            ));
+        }
+
         let mut total_download_size: u64 = 0;
         let mut total_installed_size: u64 = 0;
         let mut unique_downloads = HashSet::new();

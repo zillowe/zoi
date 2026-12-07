@@ -678,7 +678,7 @@ pub fn find_registry_info_for_package(
 
 /// Whether the archive at `info` is known to be missing, asked once per
 /// process for each archive.
-fn archive_missing_cached(info: &types::PrebuiltInfo) -> bool {
+pub(crate) fn archive_missing_cached(info: &types::PrebuiltInfo) -> bool {
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
     static MISSING: LazyLock<Mutex<HashMap<String, bool>>> =
@@ -1032,7 +1032,12 @@ pub fn get_package_sizes(
     match find_prebuilt_info_for_package(pkg, registry_handle, version) {
         Ok(Some(info)) => {
             if let Some(size_url) = &info.size_url {
-                if zoi_core::offline::is_offline() {
+                // An unpublished archive has no size file either; the
+                // install command reports it as unpublished instead of
+                // warning about the size file.
+                if zoi_core::offline::is_offline()
+                    || archive_missing_cached(&info)
+                {
                     (download_size, installed_size)
                 } else {
                     get_expected_size(size_url).unwrap_or_else(|e| {

@@ -46,6 +46,53 @@ pub fn archive_missing(info: &types::PrebuiltInfo) -> bool {
     response.is_ok_and(|r| r.status() == reqwest::StatusCode::NOT_FOUND)
 }
 
+/// The packages `plan` would download whose archive the registry has not
+/// published (yet), as `name version (registry)` labels in name order.
+///
+/// A recipe reaches the registry before CI has built and uploaded its
+/// archive, so for a while the index offers a version that cannot be
+/// downloaded. The install command checks this before asking to proceed
+/// instead of failing at the download. Only a 404 counts as missing (see
+/// [`archive_missing`]), and the answers are the ones planning already asked
+/// for, so this rarely makes a request of its own. Offline, nothing is
+/// reported.
+#[must_use]
+pub fn unpublished_downloads<
+    S: std::hash::BuildHasher,
+    T: std::hash::BuildHasher
+>(
+    nodes: &std::collections::HashMap<String, InstallNode, S>,
+    plan: &std::collections::HashMap<String, InstallAction, T>
+) -> Vec<String> {
+    if zoi_core::offline::is_offline() {
+        return Vec::new();
+    }
+    let mut missing: Vec<String> = plan
+        .iter()
+        .filter_map(|(id, action)| {
+            let InstallAction::DownloadAndInstall(details) = action else {
+                return None;
+            };
+            if !crate::util::archive_missing_cached(&details.info) {
+                return None;
+            }
+            let node = nodes.get(id)?;
+            let name = node.sub_package.as_ref().map_or_else(
+                || node.pkg.name.clone(),
+                |sub| format!("{}:{sub}", node.pkg.name)
+            );
+            Some(format!(
+                "{name} {} ({})",
+                node.store_version(),
+                node.registry_handle
+            ))
+        })
+        .collect();
+    missing.sort();
+    missing.dedup();
+    missing
+}
+
 /// The packages the recipe at `recipe` described in its registry's Git
 /// history, newest first: one per earlier version other than `current`, at
 /// most `limit` of them. Empty when the recipe is not in a Git clone with

@@ -1,11 +1,14 @@
 //! Looking up a recipe's earlier versions in its registry's Git history, for
-//! the `--pure` fallback to a package's last published build.
+//! the `--pure` fallback to a package's last published build, and the
+//! install command's check for versions whose archive is not published yet.
 
 use std::fs;
 use std::path::Path;
 
 use tempfile::tempdir;
-use zoi::pkg::install::published::previous_versions;
+use zoi::pkg::install::published::{previous_versions, unpublished_downloads};
+
+mod common;
 
 const PLATFORM: &str = "linux-amd64";
 
@@ -98,4 +101,127 @@ fn recipes_outside_git_have_no_earlier_versions() {
     fs::write(&path, recipe("2.0.0", "local")).expect("write recipe");
 
     assert!(previous_versions(&path, PLATFORM, "2.0.0", 5).is_empty());
+}
+
+/// Serves `.hash` files on a background thread: `200` for paths ending in
+/// `published.zpa.hash`, `404` for everything else.
+fn serve_hashes() -> String {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind an ephemeral port");
+    let address = listener.local_addr().expect("read the bound address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader =
+                BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err()
+                    || header.trim().is_empty()
+                {
+                    break;
+                }
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("");
+            let response = if path.ends_with("published.zpa.hash") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: \
+                 close\r\n\r\nabcd"
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: \
+                 close\r\n\r\n"
+            };
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A node for `name` at `version` and the plan action that downloads its
+/// archive, whose `.hash` is at `{base}/{archive}.hash`.
+fn download_node(
+    base: &str,
+    name: &str,
+    version: &str,
+    archive: &str
+) -> (
+    zoi::pkg::install::resolver::InstallNode,
+    zoi::pkg::install::plan::InstallAction
+) {
+    use zoi::pkg::install::plan::{InstallAction, PrebuiltDetails};
+    use zoi::pkg::install::resolver::InstallNode;
+    use zoi::pkg::types::{InstallReason, Package, PrebuiltInfo};
+
+    let node = InstallNode {
+        pkg: Package {
+            name: name.to_string(),
+            repo: "main".to_string(),
+            version: Some(version.to_string()),
+            revision: "2".to_string(),
+            ..Default::default()
+        },
+        version: version.to_string(),
+        revision: "2".to_string(),
+        sub_package: None,
+        repo_type: "main".to_string(),
+        description: String::new(),
+        reason: InstallReason::Direct,
+        source: format!("@main/{name}"),
+        registry_handle: "testreg".to_string(),
+        chosen_options: Vec::new(),
+        chosen_optionals: Vec::new(),
+        dependencies: Vec::new(),
+        git_sha: None
+    };
+    let url = format!("{base}/{archive}");
+    let action = InstallAction::DownloadAndInstall(PrebuiltDetails {
+        info: PrebuiltInfo {
+            final_url: url.clone(),
+            pgp_url: None,
+            hash_url: Some(format!("{url}.hash")),
+            size_url: None,
+            files_url: None
+        },
+        download_size: 0,
+        installed_size: 0
+    });
+    (node, action)
+}
+
+/// The install command refuses, before asking to proceed, a version whose
+/// archive the registry answers 404 for (pnpm 12.26.0-2 was offered while CI
+/// was still building it, and only its download failed).
+#[test]
+fn unpublished_archives_are_reported_before_installing() {
+    let _ctx = common::TestContextGuard::acquire();
+    common::TestContextGuard::set_offline(false);
+    let base = serve_hashes();
+
+    let mut nodes = std::collections::HashMap::new();
+    let mut plan = std::collections::HashMap::new();
+    for (name, archive) in [
+        ("tool", "tool-1.0-2-published.zpa"),
+        ("fresh", "fresh-2.0-2-unbuilt.zpa")
+    ] {
+        let version = if name == "tool" { "1.0" } else { "2.0" };
+        let (node, action) = download_node(&base, name, version, archive);
+        nodes.insert(name.to_string(), node);
+        plan.insert(name.to_string(), action);
+    }
+
+    assert_eq!(
+        unpublished_downloads(&nodes, &plan),
+        vec!["fresh 2.0-2 (testreg)".to_string()]
+    );
+
+    common::TestContextGuard::set_offline(true);
+    assert!(
+        unpublished_downloads(&nodes, &plan).is_empty(),
+        "offline, nothing can be known to be missing"
+    );
 }
