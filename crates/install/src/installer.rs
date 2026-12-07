@@ -1484,9 +1484,14 @@ pub fn install_prepared_node(
             cmd.arg("--link-bins");
         }
 
-        let status = cmd
-            .status()
-            .map_err(|e| anyhow!("Failed to spawn privilege escalator: {e}"))?;
+        // The progress bars stay hidden while it runs: their redraws would
+        // hide the escalator's password prompt and garble its output.
+        let mut run = || cmd.status();
+        let status = match step_pb.as_ref().or(main_pb.as_ref()) {
+            Some(pb) => pb.suspend(run),
+            None => run()
+        }
+        .map_err(|e| anyhow!("Failed to spawn privilege escalator: {e}"))?;
         if !status.success() {
             return Err(anyhow!("Escalated installation failed."));
         }

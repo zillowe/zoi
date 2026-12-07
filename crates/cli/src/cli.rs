@@ -1180,7 +1180,11 @@ pub fn run() -> anyhow::Result<()> {
     }
     crate::pkg::pkgdir::set_pkg_dirs(all_pkg_dirs);
 
-    utils::check_path();
+    // The helper runs for another Zoi process (as root, through sudo), whose
+    // PATH is not the user's.
+    if !matches!(cli.command, Some(Commands::Helper(_))) {
+        utils::check_path();
+    }
 
     if let Err(e) = crate::pkg::pgp::ensure_builtin_keys() {
         eprintln!(
