@@ -70,6 +70,7 @@ dependencies({{
 fn pure_args(package_file: PathBuf) -> BuildCommand {
     BuildCommand {
         package_file,
+        verbose: false,
         r#type: None,
         platform: vec!["linux-amd64".to_string()],
         sub: None,

@@ -34,6 +34,11 @@ pub struct BuildCommand {
     #[arg(required = true)]
     pub package_file: PathBuf,
 
+    /// Report every dependency installed for the build on its own lines
+    /// (downloaded, verified, installed) instead of summary progress bars
+    #[arg(long)]
+    pub verbose: bool,
+
     /// The type of package to build (e.g. 'source', 'pre-compiled').
     #[arg(long)]
     pub r#type: Option<String>,
@@ -206,25 +211,14 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
             ));
         }
 
-        // Install the root base environment package
-        let root_dep = crate::pkg::dependencies::parse_dependency_string(
-            &args.root_package
+        // The root package (the base build environment) and the checked
+        // build dependencies are installed into the sysroot together, as one
+        // dependency graph, with or without --install-deps.
+        install_dependency_sets(
+            &dep_sets,
+            Some(&args.root_package),
+            args.verbose
         )?;
-        crate::pkg::install::dep_install::install_dependency(
-            &root_dep,
-            "pure-root",
-            crate::pkg::types::Scope::System,
-            true,
-            false,
-            &std::sync::Mutex::new(std::collections::HashSet::new()),
-            &mut Vec::new(),
-            None
-        )?;
-
-        // A pure sysroot starts with only the root package, so the checked
-        // build dependencies are always installed into it, with or without
-        // --install-deps.
-        install_dependency_sets(&dep_sets)?;
 
         // Everything else, including bundling the `.zsa` (whose `prepare()`
         // fetches, patches and vendors the sources) and the tests, runs
@@ -347,21 +341,33 @@ pub fn install_dependencies_for_build(
     args: &BuildCommand,
     include_test: bool
 ) -> Result<()> {
-    install_dependency_sets(&collect_build_dependencies(args, include_test)?)
+    install_dependency_sets(
+        &collect_build_dependencies(args, include_test)?,
+        None,
+        args.verbose
+    )
 }
 
-/// Install per-platform dependency sets.
+/// Install per-platform dependency sets, each as one dependency graph
+/// together with `root` (a `--pure` build's base environment), when given.
 ///
-/// Each platform gets its own de-duplication state, so a package required
-/// with different versions on different platforms is checked against every
-/// requirement instead of only the first one seen.
-fn install_dependency_sets(dep_sets: &[Vec<String>]) -> Result<()> {
-    if dep_sets.iter().all(Vec::is_empty) {
+/// Each platform is resolved on its own, so a package required with
+/// different versions on different platforms is checked against every
+/// requirement instead of only the first one seen. Optional dependencies
+/// stay out: a build gets exactly what it declares, and an optional entry
+/// can point back at its own package (`glib2:main` -> `glib2:devel` ->
+/// `glib2:main`).
+fn install_dependency_sets(
+    dep_sets: &[Vec<String>],
+    root: Option<&str>,
+    verbose: bool
+) -> Result<()> {
+    if root.is_none() && dep_sets.iter().all(Vec::is_empty) {
         return Ok(());
     }
 
     println!(
-        "{} Installing build/test dependencies...",
+        "{} Installing the build environment and build dependencies...",
         "::".bold().blue()
     );
     let scope = if crate::pkg::sysroot::get_sysroot().is_some() {
@@ -369,26 +375,26 @@ fn install_dependency_sets(dep_sets: &[Vec<String>]) -> Result<()> {
     } else {
         crate::pkg::types::Scope::User
     };
-    for dep_strings in dep_sets {
-        let processed = std::sync::Mutex::new(std::collections::HashSet::new());
-        let mut installed = Vec::new();
-        for dep_str in dep_strings {
-            let dep =
-                crate::pkg::dependencies::parse_dependency_string(dep_str)?;
-            // Optional dependencies stay out: a build gets exactly what it
-            // declares, and an optional entry can point back at its own
-            // package (`glib2:main` -> `glib2:devel` -> `glib2:main`).
-            crate::pkg::install::dep_install::install_dependency(
-                &dep,
-                "build",
-                scope,
-                true,
-                false,
-                &processed,
-                &mut installed,
-                None
-            )?;
-        }
+    let empty = [Vec::new()];
+    let sets: &[Vec<String>] = if dep_sets.is_empty() {
+        &empty
+    } else {
+        dep_sets
+    };
+    for dep_strings in sets {
+        let strings: Vec<&str> = root
+            .into_iter()
+            .chain(dep_strings.iter().map(String::as_str))
+            .collect();
+        let deps = strings
+            .iter()
+            .map(|dep_str| {
+                crate::pkg::dependencies::parse_dependency_string(dep_str)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        crate::pkg::install::dep_install::install_zoi_dependencies(
+            &deps, "build", scope, true, verbose
+        )?;
     }
     Ok(())
 }

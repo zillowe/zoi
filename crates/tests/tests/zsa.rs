@@ -142,6 +142,7 @@ fn test_build_command_bundles_zsa_then_builds_from_it() {
 
     let args = zoi::cmd::package::build::BuildCommand {
         package_file: pkg_lua.clone(),
+        verbose: false,
         r#type: Some("source".to_string()),
         platform: vec!["current".to_string()],
         sub: None,
@@ -197,6 +198,7 @@ fn test_build_command_no_zsa_skips_bundling() {
 
     let args = zoi::cmd::package::build::BuildCommand {
         package_file: pkg_lua.clone(),
+        verbose: false,
         r#type: Some("source".to_string()),
         platform: vec!["current".to_string()],
         sub: None,
@@ -242,6 +244,7 @@ fn test_build_command_keep_zsa_keeps_bundle() {
 
     let args = zoi::cmd::package::build::BuildCommand {
         package_file: pkg_lua.clone(),
+        verbose: false,
         r#type: Some("source".to_string()),
         platform: vec!["current".to_string()],
         sub: None,

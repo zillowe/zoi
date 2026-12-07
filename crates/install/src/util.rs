@@ -433,16 +433,19 @@ pub fn verify_file_hash(
 
     let result = actual_clean == expected_clean;
     if result {
-        let msg = format!(
-            "{} Hash verified: {} ({})",
-            "::".bold().blue(),
-            name.cyan(),
-            expected_clean.get(..12).unwrap_or_default().dimmed()
-        );
-        if let Some(p) = pb {
-            p.println(msg);
-        } else {
-            println!("{msg}");
+        // Condensed output shows only failures.
+        if !crate::installer::is_quiet() {
+            let msg = format!(
+                "{} Hash verified: {} ({})",
+                "::".bold().blue(),
+                name.cyan(),
+                expected_clean.get(..12).unwrap_or_default().dimmed()
+            );
+            if let Some(p) = pb {
+                p.println(msg);
+            } else {
+                println!("{msg}");
+            }
         }
     } else {
         let mut msg = format!(

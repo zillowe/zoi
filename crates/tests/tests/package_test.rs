@@ -45,6 +45,7 @@ end
 fn test_args(package_file: PathBuf) -> zoi::cmd::package::build::BuildCommand {
     zoi::cmd::package::build::BuildCommand {
         package_file,
+        verbose: false,
         r#type: Some("source".to_string()),
         platform: vec!["current".to_string()],
         sub: None,

@@ -15,6 +15,41 @@ use zoi_resolver::local;
 use crate::resolver::InstallNode;
 use crate::{manifest, plan, prebuilt, util};
 
+/// Whether progress output is condensed: archives that verified, and
+/// packages that installed, leave no line of their own (warnings and errors
+/// still do). Set by [`quiet_progress`] while a caller shows its own
+/// summary.
+static QUIET_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Restores the previous [`quiet_progress`] setting when dropped.
+pub struct QuietProgressGuard {
+    /// The setting before this guard changed it.
+    previous: bool
+}
+
+impl Drop for QuietProgressGuard {
+    fn drop(&mut self) {
+        QUIET_PROGRESS
+            .store(self.previous, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Condenses progress output (see [`QUIET_PROGRESS`]) until the returned
+/// guard is dropped.
+#[must_use]
+pub fn quiet_progress(enabled: bool) -> QuietProgressGuard {
+    QuietProgressGuard {
+        previous: QUIET_PROGRESS
+            .swap(enabled, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Whether progress output is condensed (see [`quiet_progress`]).
+pub(crate) fn is_quiet() -> bool {
+    QUIET_PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The lock serialising work on one cached archive file within this
 /// process.
 fn archive_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
@@ -291,7 +326,7 @@ pub fn download_and_cache_archive(
         // one-line note, not the full mismatch report.
         let matches = if from_cache {
             let ok = util::file_hash_matches(&archive_path, &hash)?;
-            if ok {
+            if ok && !is_quiet() {
                 report(format!(
                     "{} Hash verified: {} ({})",
                     "::".bold().blue(),
@@ -415,16 +450,18 @@ pub fn download_and_cache_archive(
         };
         match result {
             Ok(true) => {
-                report(format!(
-                    "{} Signature verified: {} ({})",
-                    "::".bold().green(),
-                    archive_filename.cyan(),
-                    if delta_applied {
-                        "embedded, rebuilt from delta"
-                    } else {
-                        "embedded"
-                    }
-                ));
+                if !is_quiet() {
+                    report(format!(
+                        "{} Signature verified: {} ({})",
+                        "::".bold().green(),
+                        archive_filename.cyan(),
+                        if delta_applied {
+                            "embedded, rebuilt from delta"
+                        } else {
+                            "embedded"
+                        }
+                    ));
+                }
                 embedded_verified = true;
                 signature_checked = true;
             }
@@ -525,11 +562,13 @@ pub fn download_and_cache_archive(
                 )
             })?;
         signature_checked = true;
-        report(format!(
-            "{} Signature verified: {} (detached)",
-            "::".bold().green(),
-            archive_filename.cyan()
-        ));
+        if !is_quiet() {
+            report(format!(
+                "{} Signature verified: {} (detached)",
+                "::".bold().green(),
+                archive_filename.cyan()
+            ));
+        }
     } else if !embedded_verified
         && details.info.pgp_url.is_none()
         && has_authorities
@@ -1658,11 +1697,13 @@ pub fn install_prepared_node(
         )?;
     }
 
-    if let Some(pb) = main_pb {
-        pb.finish();
-    }
-    if let Some(pb) = step_pb {
-        pb.finish();
+    // Condensed output leaves no line per installed package.
+    for pb in [main_pb, step_pb].into_iter().flatten() {
+        if is_quiet() {
+            pb.finish_and_clear();
+        } else {
+            pb.finish();
+        }
     }
 
     util::send_telemetry("install", pkg, handle, Some(install_method));

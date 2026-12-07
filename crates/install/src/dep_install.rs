@@ -479,6 +479,165 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
             }
         };
 
+    // The package's own cycle guard is held above.
+    install_graph(&graph, &install_plan, yes, m, false, false).map(|_| ())
+}
+
+/// Installs the Zoi packages `deps` names, and everything they need, as one
+/// dependency graph: one download phase and one install phase, instead of
+/// one of each per dependency. Dependencies from other package managers are
+/// installed one by one, as [`install_dependency`] does. Packages already
+/// installed are linked to `parent_id` as before.
+///
+/// On a terminal, unless `verbose`, progress is shown as summary bars (the
+/// archives being downloaded, how many are ready, how many are installed)
+/// instead of a few lines per package; warnings and errors still show.
+///
+/// # Errors
+///
+/// Returns an error if a dependency cannot be parsed, resolved, downloaded,
+/// verified or installed.
+pub fn install_zoi_dependencies(
+    deps: &[Dependency],
+    parent_id: &str,
+    scope: types::Scope,
+    yes: bool,
+    verbose: bool
+) -> Result<()> {
+    let processed = Mutex::new(HashSet::new());
+    let mut installed_ids = Vec::new();
+    let mut names = Vec::new();
+    for dep in deps {
+        if dep.manager != "zoi" {
+            install_dependency(
+                dep,
+                parent_id,
+                scope,
+                yes,
+                false,
+                &processed,
+                &mut installed_ids,
+                None
+            )?;
+            continue;
+        }
+        let name = dep.version_str.as_ref().map_or_else(
+            || dep.package.to_string(),
+            |v| format!("{}@{v}", dep.package)
+        );
+        let req = resolve::parse_source_string(&name)?;
+        let mut manifests =
+            local::find_installed_manifests_matching(&req, scope)?;
+        if manifests.len() == 1
+            && let Some(manifest) = manifests.pop()
+        {
+            if verbose {
+                println!(
+                    "Zoi package '{}' is already installed (version {}). \
+                     Skipping.",
+                    dep.package, manifest.version
+                );
+            }
+            let package_dir = local::get_package_dir(
+                scope,
+                &manifest.registry_handle,
+                &manifest.repo,
+                &manifest.name
+            )?;
+            local::add_dependent(&package_dir, parent_id)?;
+            continue;
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+
+    let (graph, _) = crate::resolver::resolve_dependency_graph(
+        &names,
+        Some(scope),
+        false,
+        yes,
+        false,
+        None,
+        true,
+        None
+    )
+    .map_err(|e| {
+        anyhow!("Failed to resolve dependencies {}: {e}", names.join(", "))
+    })?;
+    if graph.nodes.is_empty() {
+        return Ok(());
+    }
+    let install_plan =
+        crate::plan::create_install_plan(&graph.nodes, None, false)
+            .map_err(|e| anyhow!("Failed to create install plan: {e}"))?;
+
+    let summary =
+        !verbose && std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if !summary {
+        return install_graph(&graph, &install_plan, yes, None, false, true)
+            .map(|_| ());
+    }
+    let started = std::time::Instant::now();
+    let multi = MultiProgress::new();
+    let _quiet = crate::installer::quiet_progress(true);
+    let count =
+        install_graph(&graph, &install_plan, yes, Some(&multi), true, true)?;
+    if count > 0 {
+        println!(
+            "{} Installed {count} package{} in {:.0?}",
+            "::".bold().green(),
+            if count == 1 { "" } else { "s" },
+            started.elapsed()
+        );
+    }
+    Ok(())
+}
+
+/// A bar counting `len` items, labelled `label`, for the summary view.
+fn summary_bar(
+    multi: &MultiProgress,
+    len: usize,
+    label: &str
+) -> Result<ProgressBar> {
+    let bar = multi.add(ProgressBar::new(u64::try_from(len).unwrap_or(0)));
+    bar.set_style(
+        ProgressStyle::default_bar()
+            .template(&format!(
+                "   [{{bar:30.cyan/blue}}] {{pos}}/{{len}} {label} \
+                 {{msg:.dim}}"
+            ))?
+            .progress_chars("=>-")
+    );
+    Ok(bar)
+}
+
+/// The `@repo/name[:sub]` of `node`, as dependency strings name it (and so
+/// the cycle check in [`enter_installation`]).
+fn dependency_name(node: &InstallNode) -> String {
+    node.sub_package.as_ref().map_or_else(
+        || format!("@{}/{}", node.pkg.repo, node.pkg.name),
+        |sub| format!("@{}/{}:{sub}", node.pkg.repo, node.pkg.name)
+    )
+}
+
+/// Installs the packages of `graph` that are not installed yet, following
+/// `install_plan`, and returns how many it installed. With `summary` (and a
+/// `m` to draw on), prints a heading per phase and shows summary bars;
+/// otherwise every package reports itself as it goes. With `guard_builds`,
+/// each package built from source holds the cycle guard while it builds
+/// (callers installing a single package hold it for that package already).
+fn install_graph(
+    graph: &crate::resolver::DependencyGraph,
+    install_plan: &HashMap<String, InstallAction>,
+    yes: bool,
+    m: Option<&MultiProgress>,
+    summary: bool,
+    guard_builds: bool
+) -> Result<usize> {
     let installed = local::get_installed_packages().unwrap_or_default();
     let stages = graph.toposort()?;
 
@@ -540,6 +699,26 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
     // are prepared when they are installed, on this thread: building one
     // installs its own dependencies, and the cycle check follows this
     // thread.
+    let downloads = resolved
+        .values()
+        .filter(|(_, action)| {
+            matches!(action, InstallAction::DownloadAndInstall(_))
+        })
+        .count();
+    let summary = summary.then_some(m).flatten();
+    if summary.is_some() && downloads > 0 {
+        println!(
+            "{} Downloading and verifying {downloads} archive{}",
+            "::".bold().blue(),
+            if downloads == 1 { "" } else { "s" }
+        );
+    }
+    let ready_bar = match summary {
+        Some(multi) if downloads > 0 => {
+            Some(summary_bar(multi, downloads, "archives ready")?)
+        }
+        _ => None
+    };
     let prepared: HashMap<String, PreparedNode> = pool.install(|| {
         resolved
             .par_iter()
@@ -547,13 +726,46 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
                 matches!(action, InstallAction::DownloadAndInstall(_))
             })
             .map(|(id, (node, action))| {
-                crate::installer::prepare_node(
+                let prepared = crate::installer::prepare_node(
                     node, action, m, None, false, false
                 )
-                .map(|prepared| (id.clone(), prepared))
+                .map(|prepared| (id.clone(), prepared));
+                if let Some(bar) = &ready_bar {
+                    bar.inc(1);
+                }
+                prepared
             })
             .collect::<Result<_>>()
     })?;
+    if let Some(bar) = &ready_bar {
+        bar.finish_and_clear();
+        let signed = prepared.values().filter(|p| p.signature_verified).count();
+        let checks = if signed == prepared.len() {
+            "hash and signature".to_string()
+        } else {
+            format!("hash; signature for {signed}")
+        };
+        println!(
+            "{} Verified {} archive{} ({checks})",
+            "::".bold().green(),
+            prepared.len(),
+            if prepared.len() == 1 { "" } else { "s" }
+        );
+    }
+    if summary.is_some() && !resolved.is_empty() {
+        println!(
+            "{} Installing {} package{}",
+            "::".bold().blue(),
+            resolved.len(),
+            if resolved.len() == 1 { "" } else { "s" }
+        );
+    }
+    let install_bar = match summary {
+        Some(multi) if !resolved.is_empty() => {
+            Some(summary_bar(multi, resolved.len(), "installed")?)
+        }
+        _ => None
+    };
 
     for stage in &stages {
         // The packages of a stage do not depend on each other.
@@ -562,10 +774,16 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
                 .par_iter()
                 .filter_map(|id| Some((resolved.get(id)?, prepared.get(id)?)))
                 .try_for_each(|((node, _), prepared)| -> Result<()> {
+                    if let Some(bar) = &install_bar {
+                        bar.set_message(node.pkg.name.clone());
+                    }
                     crate::installer::install_prepared_node(
                         node, prepared, m, yes, true, true, false
-                    )
-                    .map(|_| ())
+                    )?;
+                    if let Some(bar) = &install_bar {
+                        bar.inc(1);
+                    }
+                    Ok(())
                 })
         })?;
         for id in stage {
@@ -574,12 +792,28 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
             }
             // Already installed when it is not in `resolved`.
             if let Some((node, action)) = resolved.get(id) {
+                if let Some(bar) = &install_bar {
+                    bar.set_message(node.pkg.name.clone());
+                }
+                // Building it may need it again: a cycle (see
+                // `enter_installation`).
+                let _building = if guard_builds {
+                    Some(enter_installation(&dependency_name(node))?)
+                } else {
+                    None
+                };
                 crate::installer::install_node(
                     node, action, m, None, yes, true, true, false, false
                 )?;
+                if let Some(bar) = &install_bar {
+                    bar.inc(1);
+                }
             }
         }
     }
 
-    Ok(())
+    if let Some(bar) = &install_bar {
+        bar.finish_and_clear();
+    }
+    Ok(resolved.len())
 }
