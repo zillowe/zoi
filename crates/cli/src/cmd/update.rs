@@ -907,7 +907,7 @@ fn perform_transaction(
     // Preserve the current kernel before any file is removed. Must precede the
     // install loop: upgrading the kernel package deletes the previous version,
     // and with it the last copy of the kernel this machine booted from.
-    if old_manifest_ref.scope == types::Scope::System {
+    if updates_running_kernel(old_manifest_ref) {
         retain_kernels_before_upgrade();
     }
     // Hooks that must see the old version before it is replaced.
@@ -1612,7 +1612,7 @@ fn run_update_all_logic(
             // upgrading the kernel package deletes the previous
             // version's files, and with them the only copy of the kernel
             // this machine is currently running.
-            if candidate.old_manifest.scope == types::Scope::System {
+            if updates_running_kernel(&candidate.old_manifest) {
                 retain_kernels_before_upgrade();
             }
 
@@ -1884,8 +1884,21 @@ fn advisory_counts(
     Ok((old_count, new_count))
 }
 
-/// Removes old versions of a package, keeping a limited number for potential
-/// rollbacks.
+/// Whether updating the package `manifest` records can replace the kernel
+/// this machine runs, so the current one must be kept bootable first: a
+/// system-scope kernel package (one that installs modules) on `ZoiOS` itself.
+/// Another distribution's kernel is not Zoi's, and a sysroot is not the
+/// running system.
+fn updates_running_kernel(manifest: &types::InstallManifest) -> bool {
+    manifest.scope == types::Scope::System
+        && zoi_core::utils::is_zoios()
+        && zoi_core::sysroot::get_sysroot().is_none()
+        && manifest
+            .installed_files
+            .iter()
+            .any(|file| file.contains("/usr/lib/modules/"))
+}
+
 /// Snapshots the installed kernels so an upgrade cannot leave the machine
 /// without a bootable fallback.
 ///
