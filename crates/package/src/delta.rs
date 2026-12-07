@@ -142,6 +142,19 @@ pub(crate) fn read_zpa(path: &Path) -> Result<ZpaContents> {
     })
 }
 
+/// The pooled manifest of the `.zpa` at `path`, and its pool: digest
+/// (`sha512-<hex>`) to contents.
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be read or has no valid manifest.
+pub fn read_manifest_and_pool(
+    path: &Path
+) -> Result<(PooledZpaManifest, BTreeMap<String, Vec<u8>>)> {
+    let contents = read_zpa(path)?;
+    Ok((contents.manifest, contents.pool))
+}
+
 /// Returns an archive entry's path the way extraction places it: root,
 /// prefix and `.` components dropped, `/`-joined. `None` when the path holds
 /// a `..` component.

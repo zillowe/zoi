@@ -639,6 +639,18 @@ impl<'a> Orchestrator<'a> {
                 }
             }
         }
+        // The ZoiOS-only libraries left that may be installed privately,
+        // for the programs that need them.
+        let private = zoi_install::compat::mark_private(&mut graph);
+        if !private.is_empty() && !options.plan_json {
+            println!(
+                "{} Installed privately (libraries only, in lib/zoi-private):",
+                "::".bold().blue()
+            );
+            for name in &private {
+                println!("  {}", name.cyan());
+            }
+        }
 
         if graph.nodes.is_empty() && non_zoi_deps.is_empty() {
             println!("\nAll requested packages are already installed.");

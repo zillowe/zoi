@@ -162,6 +162,11 @@ pub fn check_scope_compliance(
     graph: &crate::resolver::DependencyGraph
 ) -> Result<()> {
     for node in graph.nodes.values() {
+        // A private install only puts libraries in the private library
+        // directory, which every scope has.
+        if node.pkg.install_private {
+            continue;
+        }
         if let Some(allowed_scopes) = &node.pkg.scopes
             && !allowed_scopes.contains(&node.pkg.scope)
         {
@@ -231,6 +236,10 @@ pub fn check_zoios_compliance_for(
         let Some(required) = node.pkg.zoios else {
             continue;
         };
+        // Its libraries are installed privately, not as a system package.
+        if node.pkg.install_private {
+            continue;
+        }
         if required == is_zoios {
             continue;
         }

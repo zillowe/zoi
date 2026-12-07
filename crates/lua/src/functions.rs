@@ -265,6 +265,10 @@ pub fn setup_lua_environment_with_mode(
         zoi_table.set("CREATE_PKG_DIR", dir)?;
     }
 
+    // The RUNPATH entry programs in `usr/bin` link with to find libraries
+    // installed privately (zoi_install::private_lib::PRIVATE_RPATH).
+    zoi_table.set("PRIVATE_RPATH", "$ORIGIN/../lib/zoi-private")?;
+
     if let Some(sub) = sub_package {
         lua.globals().set("SUBPKG", sub)?;
     }

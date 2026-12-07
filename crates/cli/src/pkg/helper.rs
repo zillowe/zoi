@@ -48,7 +48,11 @@ pub fn elevate_install_node(
     let handle = &node.registry_handle;
     let sub_packages_vec = node.sub_package.clone().map(|s| vec![s]);
 
-    let (installed_files, file_digests) =
+    // A ZoiOS-only library the host lacks: only its shared libraries, in the
+    // private library directory.
+    let (installed_files, file_digests) = if pkg.install_private {
+        crate::pkg::install::private_lib::install(&cmd.archive, &node)?
+    } else {
         crate::pkg::install::pkg_install::run(
             &cmd.archive,
             Some(pkg.scope),
@@ -58,7 +62,8 @@ pub fn elevate_install_node(
             sub_packages_vec,
             cmd.link_bins,
             None
-        )?;
+        )?
+    };
 
     // Same linking as the non-elevated install path: record the display
     // parent (never the "unknown" placeholder), then link this package as a

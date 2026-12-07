@@ -227,6 +227,8 @@ fn parse_lua_package_from_file_for_platform(
     // A `compat(args)` function checks the host at install time (see
     // `compat` in the install crate).
     package.compat_fn = lua.globals().get::<mlua::Function>("compat").is_ok();
+    // Only install planning marks a package for a private install.
+    package.install_private = false;
 
     package.dependencies = if final_pkg_deps.is_empty() {
         None

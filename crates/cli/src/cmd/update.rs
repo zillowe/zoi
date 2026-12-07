@@ -615,6 +615,7 @@ fn run_update_single_logic(
         install::preflight::check_policy_compliance(&graph)?;
         // ZoiOS-only dependencies the host provides are not installed.
         let _ = install::compat::prune_host_provided(&mut graph);
+        let _ = install::compat::mark_private(&mut graph);
         install::preflight::check_zoios_compliance(&graph)?;
         install::preflight::check_scope_compliance(&graph)?;
         install::preflight::check_for_vulnerabilities(&graph, yes)?;
@@ -1521,6 +1522,7 @@ fn run_update_all_logic(
 
             // ZoiOS-only dependencies the host provides are not installed.
             let _ = zoi_install::compat::prune_host_provided(&mut graph);
+            let _ = zoi_install::compat::mark_private(&mut graph);
             if let Err(e) =
                 zoi_install::preflight::check_zoios_compliance(&graph)
             {

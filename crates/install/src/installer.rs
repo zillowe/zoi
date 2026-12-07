@@ -1428,7 +1428,11 @@ pub fn install_prepared_node(
         None => pkg.name.clone()
     };
 
-    if let Some(hooks) = &pkg.hooks {
+    // A private install only places libraries: the package's hooks are for
+    // installing it as itself.
+    if !pkg.install_private
+        && let Some(hooks) = &pkg.hooks
+    {
         if let Some(pb) = &step_pb {
             pb.set_message("Running pre-install hooks...");
         }
@@ -1519,16 +1523,37 @@ pub fn install_prepared_node(
             pb.set_message(format!("Installing {}...", label.cyan()));
         }
 
-        let (installed_files, file_digests) = crate::pkg_install::run(
-            archive_path,
-            Some(pkg.scope),
-            &node.registry_handle,
-            Some(&node.version),
-            yes,
-            sub_packages_vec,
-            link_bins,
-            step_pb.as_ref().or(main_pb.as_ref())
-        )?;
+        let (installed_files, file_digests) = if pkg.install_private {
+            crate::private_lib::install(archive_path, node)?
+        } else {
+            let installed = crate::pkg_install::run(
+                archive_path,
+                Some(pkg.scope),
+                &node.registry_handle,
+                Some(&node.version),
+                yes,
+                sub_packages_vec,
+                link_bins,
+                step_pb.as_ref().or(main_pb.as_ref())
+            )?;
+            // Its programs find the scope's private libraries through
+            // their store directory.
+            if let Ok(version_dir) = local::get_package_version_dir(
+                pkg.scope,
+                &node.registry_handle,
+                &pkg.repo,
+                &pkg.name,
+                &node.store_version()
+            ) && let Err(e) =
+                crate::private_lib::link_into(&version_dir, pkg.scope)
+            {
+                eprintln!(
+                    "Warning: could not link {} to the private libraries: {e}",
+                    pkg.name
+                );
+            }
+            installed
+        };
 
         // The resolver's reason only names one parent (for display); a
         // dependency shared by several parents, or one installed during an
@@ -1614,7 +1639,9 @@ pub fn install_prepared_node(
         }
     }
 
-    if let Some(hooks) = &pkg.hooks {
+    if !pkg.install_private
+        && let Some(hooks) = &pkg.hooks
+    {
         if let Some(pb) = &step_pb {
             pb.set_message("Running post-install hooks...");
         }

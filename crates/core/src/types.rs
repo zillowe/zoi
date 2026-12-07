@@ -576,6 +576,13 @@ pub struct Package {
     /// metadata block.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compat_fn: bool,
+    /// Whether this install puts only the package's shared libraries into
+    /// the private library directory (`lib/zoi-private`) for the programs
+    /// that need them, because the host lacks them (see [`Compat::private`]).
+    /// Set while planning an install, never by a recipe: the parser clears
+    /// it. Serialized so an elevated install sees it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub install_private: bool,
     /// Whether this package allows bundling a ZSA source archive.
     /// If false (or if `no_zsa` is true), source archiving (`zoi package
     /// bundle`) is skipped.
@@ -698,10 +705,17 @@ pub struct Compat {
     pub hints: BTreeMap<String, String>,
     /// A Zoi package to use instead on systems other than `ZoiOS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instead: Option<String>
+    pub instead: Option<String>,
+    /// Whether, on a host that does not provide it, the package's shared
+    /// libraries may be installed privately for the programs that depend on
+    /// it (into `lib/zoi-private`, never the system's library directories),
+    /// instead of the install failing. Only for library packages whose
+    /// libraries can be loaded next to the host's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool
 }
 
-/// A minimum version a host must have, read from a command's output.
+/// A version a host must have, read from a command's output.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct CompatVersion {
     /// The command to run (through the shell), e.g. `ldd --version`.
@@ -710,8 +724,15 @@ pub struct CompatVersion {
     /// default the first `N.N[.N...]` in the output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex: Option<String>,
-    /// The lowest acceptable version, compared like package versions.
-    pub min: String
+    /// The lowest acceptable version, compared like package versions. Empty
+    /// for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub min: String,
+    /// A version requirement: comma-separated comparisons that must all
+    /// hold, such as `">=1.9, <1.10"` (operators `>=`, `>`, `<=`, `<`, `=`
+    /// and `!=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub req: Option<String>
 }
 
 /// A `ZoiOS`-only dependency the host system provided instead of Zoi, as

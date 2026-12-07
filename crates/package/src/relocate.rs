@@ -173,6 +173,62 @@ fn relocate_file(path: &Path, staging_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Puts `runpath` first in the RUNPATH of the installed ELF file at `path`,
+/// keeping any entries it had after it. Used for libraries installed into
+/// the private library directory, which must find the private libraries
+/// next to them (`$ORIGIN`): a program's RUNPATH only applies to the
+/// libraries it links itself, not to theirs.
+///
+/// Returns `Ok(false)`, leaving the file alone, for a file that loads no
+/// libraries.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or patched, or patching it
+/// would make it unloadable (the original is then kept).
+pub fn set_runpath(path: &Path, runpath: &str) -> Result<bool> {
+    let original = fs::read(path)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| anyhow!("Failed to open ELF for writing: {e}"))?;
+    let elf = Elf::read(&mut file, 4096)
+        .map_err(|e| anyhow!("Failed to read ELF: {e}"))?;
+    let mut patcher = ElfPatcher::new(elf, file);
+    let Some(table) = patcher
+        .read_dynamic_table()
+        .map_err(|e| anyhow!("Failed to read dynamic table: {e}"))?
+    else {
+        return Ok(false);
+    };
+    if !table.iter().any(|(tag, _)| *tag == DynamicTag::Needed) {
+        return Ok(false);
+    }
+    let mut entries = vec![runpath.to_string()];
+    for entry in existing_runpath(&mut patcher, &table).split(':') {
+        if !entry.is_empty() && !entries.iter().any(|e| e == entry) {
+            entries.push(entry.to_string());
+        }
+    }
+    let c_runpath = CString::new(entries.join(":"))
+        .map_err(|e| anyhow!("Invalid RUNPATH: {e}"))?;
+    patcher
+        .set_dynamic_tag(DynamicTag::Runpath, c_runpath.as_c_str())
+        .map_err(|e| anyhow!("Failed to set RUNPATH: {e}"))?;
+    patcher
+        .finish()
+        .map_err(|e| anyhow!("Failed to write ELF: {e}"))?;
+    if !load_segments_aligned(&fs::read(path)?) {
+        fs::write(path, &original)?;
+        return Err(anyhow!(
+            "setting RUNPATH produced a misaligned load segment; left \
+             unchanged"
+        ));
+    }
+    Ok(true)
+}
+
 /// The symbol versions the ELF files staged under `staging_dir` need from
 /// libraries the package does not ship itself, by library file name
 /// (`libc.so.6` -> `GLIBC_2.38`, ...). Recorded in the archive, so an

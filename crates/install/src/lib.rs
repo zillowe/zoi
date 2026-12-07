@@ -25,6 +25,8 @@ pub mod plan;
 pub mod prebuilt;
 /// Module for preflight checks.
 pub mod preflight;
+/// Private installs of `ZoiOS`-only libraries on other systems.
+pub mod private_lib;
 /// Module for the `PubGrub` dependency resolver.
 pub mod pubgrub;
 /// Falling back to a package's last published build in `--pure` sysroots.

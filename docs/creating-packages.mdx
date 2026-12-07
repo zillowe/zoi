@@ -109,7 +109,7 @@ metadata({
 
 On a system other than ZoiOS, Zoi checks every `compat` table among the dependencies it resolved. A dependency the host satisfies (everything listed is present, and the version is at least `min`) is not installed, nor is anything only it needed; Zoi lists it as provided by the system. When the host lacks something, the error names what is missing and shows the install command for the host's own package manager only (`sudo dnf install -y glibc` on Fedora). `instead = "@repo/name"` points to a Zoi package to use on such systems. A package that was asked for directly is always installed from the registry, and on ZoiOS nothing changes.
 
-`version.regex` can pick the version out of the command's output (its first capture group); by default it is the first `N.N[.N...]`. Versions compare like package versions.
+`version.regex` can pick the version out of the command's output (its first capture group); by default it is the first `N.N[.N...]`. Versions compare like package versions. Instead of (or with) `min`, `version.req` gives a requirement as comma-separated comparisons that must all hold, with the operators `>=`, `>`, `<=`, `<`, `=` and `!=`: `version = { command = "git --version", req = ">=2.40, <3" }`.
 
 For checks a table cannot express, the recipe can define a `compat(args)` function, with or without a `compat` table (when it has both, both must pass). It returns `true` when the host provides the package, or `false` and the reason to show. It runs like the metadata block, without `cmd` or anything that writes; `args` gives `sub` (the sub-package asked for) and three host checks:
 
@@ -127,6 +127,33 @@ end
 ```
 
 Zoi records the dependencies the host provided in `zoi.lock`, on the entry of the package that needed them, together with the table they were checked against. `zoi doctor` checks them again and warns when the host no longer provides one (a library removed with the host's package manager, say), with the same install command.
+
+#### Private libraries
+
+A ZoiOS-only library is often missing from a host under the exact shared object name a program was linked against (`libgit2.so.1.9` where the host has `libgit2.so.1.8`). A version requirement cannot help with that. When the library can be loaded next to the host's own libraries, its `compat` table can allow a **private install** with `private = true`:
+
+```lua
+compat = {
+  libs = { "libgit2.so.1.9" },
+  hints = { dnf = "libgit2", pacman = "libgit2" },
+  private = true,
+},
+```
+
+On a host without it, Zoi then installs only the package's shared libraries (`.so` files and links directly in `usr/lib`) into a private directory, instead of stopping: `/usr/lib/zoi-private` in system scope, and a directory in the scope's store otherwise. Nothing else of the package is installed, its hooks do not run, and the host's own library directories are never touched. Zoi lists these packages as installed privately. Each private library gets a RUNPATH of `$ORIGIN`, so the private libraries it needs are found next to it; a dependency of a private library that the host provides is still left out, as above.
+
+Programs find the private directory through their RUNPATH, so a portable package that uses such libraries links its programs with `ZOI.PRIVATE_RPATH` (`$ORIGIN/../lib/zoi-private`, relative to `usr/bin`) and installs them to `$DEST/usr/bin`:
+
+```lua
+-- Cargo passes the flag to the linker as it is, so `$ORIGIN` arrives intact.
+cmd([[cargo build --release --locked]], {
+  env = { RUSTFLAGS = "-C link-arg=-Wl,-rpath," .. ZOI.PRIVATE_RPATH },
+})
+```
+
+Build systems that run the linker through a shell or expand `$` themselves need `$ORIGIN` escaped for them: `'$$ORIGIN/../lib/zoi-private'` in a Makefile, and `-Wl,-rpath,\$ORIGIN/../lib/zoi-private` (or `install_rpath`) with Meson or CMake. `readelf -d` on the built program shows whether the RUNPATH came out right.
+
+On ZoiOS, and on hosts that provide the library, the directory stays empty and the program uses the system's copy. Only mark libraries `private` when loading them next to the host's other libraries is safe: a library the host's own libraries also load under another version can end up twice in one program.
 
 `zoi package build` also records, in each archive, the symbol versions its programs and libraries need from libraries they do not ship (such as `GLIBC_2.38` from `libc.so.6`). Before installing on a system other than ZoiOS, Zoi compares those of the base runtime libraries (glibc's, `libgcc_s` and `libstdc++`) with the host's copies, and stops with the libraries and versions missing when the package was built for a newer system than the host. Archives built before this was recorded install as before.
 

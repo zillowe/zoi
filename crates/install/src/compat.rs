@@ -63,21 +63,92 @@ pub fn missing(spec: &Compat) -> Vec<String> {
         }
     }
     if let Some(version) = &spec.version {
+        let wanted = wanted_version(version);
         match host_version(version) {
-            Some(found)
-                if zoi_core::version::vercmp(&found, &version.min)
-                    != std::cmp::Ordering::Less => {}
-            Some(found) => missing.push(format!(
-                "version {} or newer (found {found})",
-                version.min
-            )),
+            Some(found) => {
+                if let Err(unmet) = version_satisfies(&found, version) {
+                    missing.push(format!(
+                        "version {wanted} (found {found}, which is not \
+                         {unmet})"
+                    ));
+                }
+            }
             None => missing.push(format!(
-                "version {} or newer (could not read it from `{}`)",
-                version.min, version.command
+                "version {wanted} (could not read it from `{}`)",
+                version.command
             ))
         }
     }
     missing
+}
+
+/// How `version` describes the version it wants, for messages:
+/// `>=1.9, <1.10`.
+fn wanted_version(version: &types::CompatVersion) -> String {
+    let mut parts = Vec::new();
+    if !version.min.is_empty() {
+        parts.push(format!(">={}", version.min));
+    }
+    if let Some(req) = &version.req {
+        parts.push(req.trim().to_string());
+    }
+    if parts.is_empty() {
+        "any".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Whether `found` meets `version`'s minimum and requirement. `Err` names
+/// the first comparison it fails (`>=1.9`), or the part of the requirement
+/// that could not be read.
+///
+/// # Errors
+///
+/// Returns the unmet (or unreadable) comparison.
+pub fn version_satisfies(
+    found: &str,
+    version: &types::CompatVersion
+) -> Result<(), String> {
+    use std::cmp::Ordering;
+
+    let mut comparisons: Vec<String> = Vec::new();
+    if !version.min.is_empty() {
+        comparisons.push(format!(">={}", version.min));
+    }
+    if let Some(req) = &version.req {
+        comparisons.extend(
+            req.split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+        );
+    }
+    for comparison in comparisons {
+        // Two-character operators first, so `>=` is not read as `>`.
+        let (op, wanted) = ["!=", ">=", "<=", "==", ">", "<", "="]
+            .iter()
+            .find_map(|op| {
+                comparison.strip_prefix(op).map(|rest| (*op, rest.trim()))
+            })
+            .ok_or_else(|| comparison.clone())?;
+        if wanted.is_empty() {
+            return Err(comparison);
+        }
+        let order = zoi_core::version::vercmp(found, wanted);
+        let holds = match op {
+            ">=" => order != Ordering::Less,
+            ">" => order == Ordering::Greater,
+            "<=" => order != Ordering::Greater,
+            "<" => order == Ordering::Less,
+            "!=" => order != Ordering::Equal,
+            _ => order == Ordering::Equal
+        };
+        if !holds {
+            return Err(comparison);
+        }
+    }
+    Ok(())
 }
 
 /// The version `version.command` reports: the regex's first capture group,
@@ -347,6 +418,41 @@ pub fn prune_host_provided_with(
     provided
 }
 
+/// Marks every `ZoiOS`-only dependency left in `graph` whose `compat` table
+/// allows it (`private = true`) for a private install: its shared libraries
+/// go into the private library directory for the programs that need them,
+/// instead of the install failing because the host lacks it. Run after
+/// [`prune_host_provided`], so what the host provides is already gone.
+/// Returns the marked packages' display names. Does nothing on `ZoiOS`.
+pub fn mark_private(graph: &mut DependencyGraph) -> Vec<String> {
+    mark_private_with(graph, zoi_core::utils::is_zoios())
+}
+
+/// [`mark_private`] for a system that is (`is_zoios`) or is not `ZoiOS`.
+pub fn mark_private_with(
+    graph: &mut DependencyGraph,
+    is_zoios: bool
+) -> Vec<String> {
+    let mut marked = Vec::new();
+    if is_zoios {
+        return marked;
+    }
+    for node in graph.nodes.values_mut() {
+        // A package asked for directly is installed as itself or not at all.
+        if node.pkg.zoios != Some(true)
+            || matches!(node.reason, types::InstallReason::Direct)
+            || !spec_for(&node.pkg, node.sub_package.as_deref())
+                .is_some_and(|spec| spec.private)
+        {
+            continue;
+        }
+        node.pkg.install_private = true;
+        marked.push(display_name(node));
+    }
+    marked.sort();
+    marked
+}
+
 /// A dependency's parent as the user knows it: the resolver's
 /// `#zoidberg@core/pam@1.7.3` becomes `@core/pam`; other forms (a bare
 /// name) are kept.
@@ -485,7 +591,7 @@ pub fn run_compat_fn(
                     Ok(host_version(&types::CompatVersion {
                         command,
                         regex,
-                        min: String::new()
+                        ..types::CompatVersion::default()
                     }))
                 }
             )?
