@@ -109,7 +109,7 @@ pub fn private_entries(
 /// The sub-packages of `node` to take libraries from: its own, or for a
 /// package installed whole, the main sub-packages (all of them when it names
 /// none), or the archive's only mapping.
-fn subs_for(
+pub(crate) fn subs_for(
     node: &crate::resolver::InstallNode,
     manifest: &types::PooledZpaManifest
 ) -> Vec<String> {

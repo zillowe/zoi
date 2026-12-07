@@ -240,3 +240,73 @@ fn recipes_cannot_set_install_private() {
     .expect("parse recipe");
     assert!(!pkg.install_private);
 }
+
+/// The copy a program would load is checked: the private directory first,
+/// then the system's library directories.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn library_versions_are_checked_where_the_library_is_loaded_from() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use zoi::pkg::install::compat::missing_library_versions;
+
+    let Some(libc) = [
+        "/lib64/libc.so.6",
+        "/usr/lib/libc.so.6",
+        "/lib/x86_64-linux-gnu/libc.so.6"
+    ]
+    .iter()
+    .find(|p| std::path::Path::new(p).exists()) else {
+        println!("Skipping: no libc.so.6 found");
+        return;
+    };
+    let needs = |library: &str, versions: &[&str]| {
+        BTreeMap::from([(
+            library.to_string(),
+            versions
+                .iter()
+                .map(|v| (*v).to_string())
+                .collect::<BTreeSet<String>>()
+        )])
+    };
+
+    // The system's libc has GLIBC_2.2.5 (x86-64) or GLIBC_2.17 (AArch64),
+    // and no GLIBC_99.0.
+    let old = if cfg!(target_arch = "aarch64") {
+        "GLIBC_2.17"
+    } else {
+        "GLIBC_2.2.5"
+    };
+    assert_eq!(
+        missing_library_versions(&needs("libc.so.6", &[old]), &[]),
+        [] as [(std::string::String, std::vec::Vec<std::string::String>); 0]
+    );
+    assert_eq!(
+        missing_library_versions(
+            &needs("libc.so.6", &[old, "GLIBC_99.0"]),
+            &[]
+        ),
+        [("libc.so.6".to_string(), vec!["GLIBC_99.0".to_string()])]
+    );
+
+    // A library only in the private directory is found there.
+    let private = tempfile::tempdir().expect("tempdir");
+    std::fs::copy(libc, private.path().join("libzoitest.so.1"))
+        .expect("copy libc");
+    let first = [private.path().to_path_buf()];
+    assert_eq!(
+        missing_library_versions(
+            &needs("libzoitest.so.1", &["GLIBC_99.0"]),
+            &first
+        ),
+        [(
+            "libzoitest.so.1".to_string(),
+            vec!["GLIBC_99.0".to_string()]
+        )]
+    );
+    // A library found nowhere cannot be judged.
+    assert_eq!(
+        missing_library_versions(&needs("libnowhere.so.7", &["X_1"]), &first),
+        [] as [(std::string::String, std::vec::Vec<std::string::String>); 0]
+    );
+}

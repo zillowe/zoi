@@ -1280,15 +1280,19 @@ fn extract_pooled_zpa(
             }
         }
 
-        // On another distribution, the system's base libraries (glibc,
-        // the GCC runtime) must provide every symbol version the package
-        // was built against, or its programs would not start.
+        // On another distribution, the libraries the package's programs
+        // load (the private ones first, then the system's) must provide
+        // every symbol version it was built against, or they would not
+        // start.
         if let Some(sub_mapping) = pooled_manifest.mappings.get(sub)
             && !utils::is_zoios()
             && zoi_core::sysroot::get_sysroot().is_none()
         {
-            let missing = crate::compat::missing_host_versions(
-                &sub_mapping.needs_versions
+            let first: Vec<std::path::PathBuf> =
+                crate::private_lib::private_dir(scope).into_iter().collect();
+            let missing = crate::compat::missing_library_versions(
+                &sub_mapping.needs_versions,
+                &first
             );
             if !missing.is_empty() {
                 let lacking: Vec<String> = missing

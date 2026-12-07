@@ -267,7 +267,8 @@ fn elf_symbol_versions_are_read_from_real_files() {
     );
 
     // The libc this binary runs against defines them all.
-    let missing = zoi::pkg::install::compat::missing_host_versions(&needed);
+    let missing =
+        zoi::pkg::install::compat::missing_library_versions(&needed, &[]);
     assert!(missing.is_empty(), "{missing:?}");
     let libc = [
         "/lib64/libc.so.6",

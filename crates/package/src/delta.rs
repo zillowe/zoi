@@ -142,6 +142,31 @@ pub(crate) fn read_zpa(path: &Path) -> Result<ZpaContents> {
     })
 }
 
+/// The pooled manifest of the `.zpa` at `path`, without keeping its pool in
+/// memory (the archive is still read up to the manifest).
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be read or has no valid
+/// `manifest.json` at its root.
+pub fn read_manifest(path: &Path) -> Result<PooledZpaManifest> {
+    let file = File::open(path)?;
+    let mut archive = Archive::new(ZstdDecoder::new(file)?);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_path = entry.path()?.into_owned();
+        if normalized_entry_name(&entry_path).as_deref()
+            == Some("manifest.json")
+            && entry.header().entry_type().is_file()
+        {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            return Ok(serde_json::from_slice(&data)?);
+        }
+    }
+    Err(anyhow!("No manifest.json found in '{}'", path.display()))
+}
+
 /// The pooled manifest of the `.zpa` at `path`, and its pool: digest
 /// (`sha512-<hex>`) to contents.
 ///

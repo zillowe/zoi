@@ -155,7 +155,7 @@ Build systems that run the linker through a shell or expand `$` themselves need 
 
 On ZoiOS, and on hosts that provide the library, the directory stays empty and the program uses the system's copy. Only mark libraries `private` when loading them next to the host's other libraries is safe: a library the host's own libraries also load under another version can end up twice in one program.
 
-`zoi package build` also records, in each archive, the symbol versions its programs and libraries need from libraries they do not ship (such as `GLIBC_2.38` from `libc.so.6`). Before installing on a system other than ZoiOS, Zoi compares those of the base runtime libraries (glibc's, `libgcc_s` and `libstdc++`) with the host's copies, and stops with the libraries and versions missing when the package was built for a newer system than the host. Archives built before this was recorded install as before.
+`zoi package build` also records, in each archive, the symbol versions its programs and libraries need from libraries they do not ship (such as `GLIBC_2.38` from `libc.so.6`). On a system other than ZoiOS, once every archive is downloaded and before anything is installed, Zoi checks each needed library where the programs would load it from (the private library directory first, then the host's library directories): that copy must define every version recorded. Otherwise it stops and lists the packages, libraries and missing versions, with the command to update the host's package where a `compat` table names it. This also catches a host library that kept its file name but changed its versions. A library Zoi cannot find, or that defines no versions, is not judged. Archives built before this was recorded install as before.
 
 ### Licensing
 

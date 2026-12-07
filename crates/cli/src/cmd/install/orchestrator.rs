@@ -1179,6 +1179,19 @@ impl<'a> Orchestrator<'a> {
                 Ok(())
             })?;
 
+        // Before anything is installed: the libraries this system would load
+        // must define every symbol version the downloaded packages need.
+        {
+            let prepared = prepared_nodes.lock().map_err(|e| {
+                anyhow!("Prepared nodes mutex poisoned after preparation: {e}")
+            })?;
+            zoi_install::compat::check_prepared(
+                &graph.nodes,
+                &prepared,
+                &host_provided
+            )?;
+        }
+
         if !dependencies.is_empty() || !non_zoi_deps.is_empty() {
             println!("\n{} Installing dependencies...", "::".bold().blue());
             let m_deps = MultiProgress::new();

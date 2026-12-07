@@ -13,6 +13,7 @@
 //! On `ZoiOS` the registry's packages are always installed.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use zoi_core::types::{self, Compat};
@@ -228,42 +229,24 @@ fn read_ld_so_conf(
     }
 }
 
-/// The base runtime libraries every Linux system supplies itself (glibc's
-/// and the GCC runtime's). Only their symbol versions are checked before an
-/// install: other libraries a package links may be Zoi's own copies, which
-/// it loads ahead of the system's.
-const BASE_LIBRARIES: &[&str] = &[
-    "libc.so.6",
-    "libm.so.6",
-    "libpthread.so.0",
-    "libdl.so.2",
-    "librt.so.1",
-    "libutil.so.1",
-    "libresolv.so.2",
-    "libanl.so.1",
-    "ld-linux-x86-64.so.2",
-    "ld-linux-aarch64.so.1",
-    "libgcc_s.so.1",
-    "libstdc++.so.6"
-];
-
 /// The symbol versions in `needs` (library file name -> versions, as an
-/// archive records them) that this system's base libraries lack, per
-/// library. A library the system does not have, or that is not a base
-/// library, is not checked.
+/// archive records them) that the copies of those libraries a program would
+/// load lack, per library. Each library is looked up in `first` (the private
+/// library directory) and then the host's library directories; the first
+/// copy found is checked. A library that is not found, or that defines no
+/// versions (so cannot be judged), is not reported.
 #[must_use]
-pub fn missing_host_versions(
+pub fn missing_library_versions(
     needs: &std::collections::BTreeMap<
         String,
         std::collections::BTreeSet<String>
-    >
+    >,
+    first: &[PathBuf]
 ) -> Vec<(String, Vec<String>)> {
-    let dirs = library_dirs();
+    let dirs: Vec<PathBuf> =
+        first.iter().cloned().chain(library_dirs()).collect();
     let mut missing = Vec::new();
     for (library, versions) in needs {
-        if !BASE_LIBRARIES.contains(&library.as_str()) {
-            continue;
-        }
         let Some(data) = dirs
             .iter()
             .map(|dir| dir.join(library))
@@ -273,7 +256,6 @@ pub fn missing_host_versions(
             continue;
         };
         let defined = zoi_core::elf_versions::defined_versions(&data);
-        // A library without version definitions cannot be judged.
         if defined.is_empty() {
             continue;
         }
@@ -284,6 +266,95 @@ pub fn missing_host_versions(
         }
     }
     missing
+}
+
+/// Checks, before anything is installed, that the libraries this system
+/// would load for each downloaded archive in `prepared` (by graph node id)
+/// define every symbol version the archive's programs were built against
+/// (see [`missing_library_versions`]). `provided` (the dependencies the host
+/// provides) names the host package to update where it can. Does nothing on
+/// `ZoiOS` or when installing into a sysroot.
+///
+/// # Errors
+///
+/// Returns an error listing every package, library and missing version.
+pub fn check_prepared<S, T>(
+    nodes: &HashMap<String, crate::resolver::InstallNode, S>,
+    prepared: &HashMap<String, crate::installer::PreparedNode, T>,
+    provided: &[HostProvided]
+) -> anyhow::Result<()>
+where
+    S: std::hash::BuildHasher,
+    T: std::hash::BuildHasher
+{
+    if zoi_core::utils::is_zoios() || zoi_core::sysroot::get_sysroot().is_some()
+    {
+        return Ok(());
+    }
+    let mut lines = Vec::new();
+    let mut ids: Vec<&String> = prepared.keys().collect();
+    ids.sort();
+    for id in ids {
+        let (Some(node), Some(prepared)) = (nodes.get(id), prepared.get(id))
+        else {
+            continue;
+        };
+        if prepared
+            .archive_path
+            .extension()
+            .is_none_or(|ext| ext != "zpa")
+        {
+            continue;
+        }
+        // An archive that cannot be read fails at its install instead.
+        let Ok(manifest) =
+            zoi_package::delta::read_manifest(&prepared.archive_path)
+        else {
+            continue;
+        };
+        let mut needs: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeSet<String>
+        > = std::collections::BTreeMap::new();
+        for sub in crate::private_lib::subs_for(node, &manifest) {
+            if let Some(mapping) = manifest.mappings.get(&sub) {
+                for (library, versions) in &mapping.needs_versions {
+                    needs
+                        .entry(library.clone())
+                        .or_default()
+                        .extend(versions.iter().cloned());
+                }
+            }
+        }
+        let first: Vec<PathBuf> =
+            crate::private_lib::private_dir(node.pkg.scope)
+                .into_iter()
+                .collect();
+        for (library, versions) in missing_library_versions(&needs, &first) {
+            let mut line = format!(
+                "  {}: {library} lacks {}",
+                display_name(node),
+                versions.join(", ")
+            );
+            if let Some(command) = provided
+                .iter()
+                .find(|p| p.compat.libs.contains(&library))
+                .and_then(|p| host_hint(&p.compat))
+            {
+                let _ = write!(line, "\n    update it with: {command}");
+            }
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow::anyhow!(
+        "These packages were built against newer libraries than this system \
+         has:\n{}\nUpdate those libraries with this system's package manager, \
+         or use packages built for it.",
+        lines.join("\n")
+    ))
 }
 
 /// The command that installs the host package `spec` names, for the host's
