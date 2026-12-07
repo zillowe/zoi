@@ -356,3 +356,30 @@ fn the_system_state_directory_is_under_var_lib_zoi_in_the_sysroot() {
         );
     }
 }
+
+/// `${usrroot}/usr/...` expands to `/usr/...`, and under a sysroot to
+/// `<sysroot>/usr/...`, never with a doubled separator.
+#[cfg(unix)]
+#[test]
+fn usrroot_paths_expand_without_a_doubled_slash() {
+    let _ctx = common::TestContextGuard::acquire();
+    let store = tempfile::tempdir().expect("temp dir");
+    zoi::pkg::sysroot::clear_sysroot();
+    let expand = |path: &str| {
+        utils::expand_placeholders(
+            path,
+            store.path(),
+            zoi::pkg::types::Scope::System
+        )
+        .expect("expand")
+    };
+    assert_eq!(expand("${usrroot}/usr/bin/zoi"), "/usr/bin/zoi");
+    assert_eq!(expand("${usrroot}"), "/");
+
+    let root = tempfile::tempdir().expect("temp dir");
+    common::TestContextGuard::set_sysroot(root.path().to_path_buf());
+    assert_eq!(
+        expand("${usrroot}/usr/bin/zoi"),
+        format!("{}/usr/bin/zoi", root.path().display())
+    );
+}

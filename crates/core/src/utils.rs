@@ -1890,10 +1890,16 @@ pub fn expand_placeholders(
 
     let mut expanded = path.to_string();
     expanded = expanded.replace("${pkgstore}", &version_dir.to_string_lossy());
-    expanded = expanded.replace(
-        "${usrroot}",
-        &crate::sysroot::apply_sysroot(PathBuf::from("/")).to_string_lossy()
-    );
+    // Recorded paths go on with "/usr/...": without its trailing separator
+    // the root ("/", or a sysroot) does not double it ("//usr/...").
+    let root = crate::sysroot::apply_sysroot(PathBuf::from("/"))
+        .to_string_lossy()
+        .into_owned();
+    expanded =
+        expanded.replace("${usrroot}", root.trim_end_matches(['/', '\\']));
+    if expanded.is_empty() {
+        expanded = root;
+    }
     if let Some(home_dir) = get_user_home() {
         expanded = expanded.replace("${usrhome}", &home_dir.to_string_lossy());
     }
