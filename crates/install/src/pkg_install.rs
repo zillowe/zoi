@@ -583,6 +583,27 @@ pub fn run(
         entry.unpack_in(&unpack_path).map_err(|e| {
             anyhow!("Failed to unpack file '{}': {}", path.display(), e)
         })?;
+        // Pool entries carry their installed mode, which can leave the owner
+        // unable to read them (dbus-daemon-launch-helper is 4110). Root
+        // reads them anyway; any other user, unpacking for a sysroot it
+        // owns, could not copy them into place. The installed mode is applied
+        // from the manifest, not taken from this copy.
+        #[cfg(unix)]
+        if is_regular_file {
+            use std::os::unix::fs::PermissionsExt;
+            let unpacked = unpack_path.join(&path);
+            if let Ok(meta) = fs::symlink_metadata(&unpacked)
+                && meta.is_file()
+                && meta.permissions().mode() & 0o400 == 0
+            {
+                fs::set_permissions(
+                    &unpacked,
+                    fs::Permissions::from_mode(
+                        (meta.permissions().mode() & 0o777) | 0o600
+                    )
+                )?;
+            }
+        }
         if let Some((kind, top_level)) = trust_entry {
             // Root trust entries are read back right after they are written.
             // With overwriting disabled nothing later in the stream can
