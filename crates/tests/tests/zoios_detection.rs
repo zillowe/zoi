@@ -233,3 +233,64 @@ fn parent_names_drop_the_registry_handle_and_version() {
     assert_eq!(parent_name("#zoidberg@core/pam"), "@core/pam");
     assert_eq!(parent_name("fastfetch"), "fastfetch");
 }
+
+/// A ZoiOS-only package asked for directly is never left to the host, so
+/// the error does not list what the host lacks to provide it, as it does
+/// for a dependency.
+#[test]
+fn zoios_errors_list_what_the_host_lacks_only_for_dependencies() {
+    use zoi::pkg::install::preflight::check_zoios_compliance_for;
+    use zoi::pkg::install::resolver::{DependencyGraph, InstallNode};
+    use zoi::pkg::types::{Compat, InstallReason, Package};
+
+    fn node(name: &str, reason: InstallReason) -> InstallNode {
+        InstallNode {
+            pkg: Package {
+                name: name.to_string(),
+                repo: "main".to_string(),
+                zoios: Some(true),
+                compat: Some(Compat {
+                    libs: vec!["libzoi-test-nowhere.so.9".to_string()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            version: "1.0".to_string(),
+            revision: "1".to_string(),
+            sub_package: None,
+            repo_type: "official".to_string(),
+            description: "test".to_string(),
+            reason,
+            source: "local".to_string(),
+            registry_handle: "zoidberg".to_string(),
+            chosen_options: vec![],
+            chosen_optionals: vec![],
+            dependencies: vec![],
+            git_sha: None
+        }
+    }
+
+    let mut graph = DependencyGraph::default();
+    graph
+        .nodes
+        .insert("tool".to_string(), node("tool", InstallReason::Direct));
+    graph.nodes.insert(
+        "lib".to_string(),
+        node(
+            "lib",
+            InstallReason::Dependency {
+                parent: "tool".to_string()
+            }
+        )
+    );
+
+    let message = check_zoios_compliance_for(&graph, false, "NixOS 26.05")
+        .expect_err("ZoiOS packages on another system")
+        .to_string();
+    let missing = "missing: library libzoi-test-nowhere.so.9";
+    assert_eq!(message.matches(missing).count(), 1, "{message}");
+    assert!(
+        message.contains(&format!("@main/lib (needed by tool)\n    {missing}")),
+        "{message}"
+    );
+}

@@ -246,8 +246,26 @@ pub fn check_zoios_compliance_for(
             types::InstallReason::Direct => format!("  {name}")
         };
         if required {
-            // What the host lacks to provide it itself, and how to get it.
+            let direct = matches!(node.reason, types::InstallReason::Direct);
+            // A dependency: what the host lacks to provide it itself, and
+            // how to get it. A package asked for directly is never left to
+            // the host, so its compat table only points to the system's own
+            // package as an alternative.
             for advice in crate::compat::advice_for_node(node) {
+                let advice = if !direct {
+                    advice
+                } else if advice.starts_with("missing: ") {
+                    continue;
+                } else if let Some(command) =
+                    advice.strip_prefix("install it with: ")
+                {
+                    format!(
+                        "this system's own package can be used instead: \
+                         {command}"
+                    )
+                } else {
+                    advice
+                };
                 line.push_str("\n    ");
                 line.push_str(&advice);
             }
