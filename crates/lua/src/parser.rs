@@ -217,7 +217,10 @@ fn parse_lua_package_from_file_for_platform(
     // reads it (installing an archive, say) has one.
     if package.version.is_none() {
         package.version = version_override.map(str::to_string).or_else(|| {
-            package.versions.as_ref().and_then(|v| v.get("stable").cloned())
+            package
+                .versions
+                .as_ref()
+                .and_then(|v| v.get("stable").cloned())
         });
     }
 
