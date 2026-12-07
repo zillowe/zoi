@@ -4,6 +4,21 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.30.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.30.0) - 2026-12-07
+
+### ✨ Features
+
+- [`e605cc30`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e605cc30f03b8d376c3479654c323858ae85422b) *(install)* Check hosts more closely: compat() in recipes, host-provided deps in zoi.lock, glibc symbol versions
+- [`8fdb99b8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8fdb99b8e904302ff7c921a1fa14f5bf43e8365b) *(cli)* Complete versions and release channels after name@
+- [`36393ab4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/36393ab4fae42be8a81e417daf27eaf18ee5dc12) *(cli)* Complete package names with their descriptions in zsh, bash and fish
+
+### 🩹 Bug Fixes
+
+- [`722abb57`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/722abb576101a0dd7eaab8cc7d93d52ec226bd61) *(install)* Point a user install that writes system files to a system install
+- [`f16e5db4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f16e5db484e550d4591447bac4fe69a6db566105) *(install)* Lay out the ZoiOS-only error readably, and name parents as users do
+- [`5bb62fc4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5bb62fc42522693b72dc8b1d8c8cd4c894bba688) *(install)* Reuse a dependency's install in a scope it allows
+- [`57cfdd70`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/57cfdd70564ef042b777afe0b28401cb24aafc6e) *(cli)* Complete sub-packages after the colon, from the Zoi being completed
+
 ## [Prod. Release 1.29.44](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.29.44) - 2026-12-06
 
 ### ✨ Features
