@@ -257,8 +257,46 @@ pub fn wrap_command_in_root_with_profile<S: std::hash::BuildHasher>(
         args,
         env,
         extra_binds,
+        &[],
         fakeroot,
         profile,
+        true
+    )
+}
+
+/// Wraps a package build (`--pure`) in a sysroot with
+/// [`RootProfile::Build`].
+///
+/// `extra_binds` are writable (the package and output directories);
+/// `ro_binds` are read-only, for host files the build may run but must not
+/// change, such as the Zoi binary. Bind single files there, not their
+/// directories: a directory such as the host's `/usr/bin` would put every
+/// host tool in front of the sysroot's.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - Bubblewrap (`bwrap`) is not found.
+/// - The sysroot path cannot be canonicalized.
+/// - Essential directories cannot be created in the sysroot.
+pub fn wrap_build_command_in_root<S: std::hash::BuildHasher>(
+    sysroot: &Path,
+    exe_inside_root: &Path,
+    args: &[String],
+    env: &std::collections::HashMap<String, String, S>,
+    extra_binds: &[(PathBuf, PathBuf)],
+    ro_binds: &[(PathBuf, PathBuf)],
+    fakeroot: bool
+) -> Result<Command> {
+    wrap_in_root(
+        sysroot,
+        exe_inside_root,
+        args,
+        env,
+        extra_binds,
+        ro_binds,
+        fakeroot,
+        RootProfile::Build,
         true
     )
 }
@@ -292,6 +330,7 @@ pub fn wrap_interactive_command_in_root<S: std::hash::BuildHasher>(
         args,
         env,
         extra_binds,
+        &[],
         false,
         RootProfile::System,
         false
@@ -299,6 +338,7 @@ pub fn wrap_interactive_command_in_root<S: std::hash::BuildHasher>(
 }
 
 /// The Bubblewrap command shared by the `wrap_*_in_root` functions;
+/// `extra_binds` are bound writable and `ro_binds` read-only, and
 /// `new_session` starts the command in a new session without a controlling
 /// terminal.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
@@ -308,6 +348,7 @@ fn wrap_in_root<S: std::hash::BuildHasher>(
     args: &[String],
     env: &std::collections::HashMap<String, String, S>,
     extra_binds: &[(PathBuf, PathBuf)],
+    ro_binds: &[(PathBuf, PathBuf)],
     fakeroot: bool,
     profile: RootProfile,
     new_session: bool
@@ -445,6 +486,9 @@ fn wrap_in_root<S: std::hash::BuildHasher>(
     // Additional binds (e.g. for ephemeral package symlinks)
     for (host_path, guest_path) in extra_binds {
         bwrap.arg("--bind").arg(host_path).arg(guest_path);
+    }
+    for (host_path, guest_path) in ro_binds {
+        bwrap.arg("--ro-bind").arg(host_path).arg(guest_path);
     }
 
     // Set environment variables

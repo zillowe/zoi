@@ -297,3 +297,51 @@ fn build_sandboxes_get_the_hosts_resolver() {
     let system = args_of(RootProfile::System);
     assert!(!binds_resolver(&system), "{system:?}");
 }
+
+/// A `--pure` build binds the host's Zoi binary read-only, alone. Binding its
+/// directory (`/usr/bin` in CI) put every host tool ahead of the sysroot's on
+/// `PATH`, so gpgme's tests ran the host's `gpg` against the sysroot's
+/// libraries, and the writable bind let a build change host binaries.
+#[test]
+fn build_sandbox_binds_read_only_files_read_only() {
+    if !zoi_core::utils::command_exists("bwrap") {
+        println!("Skipping: bwrap not installed");
+        return;
+    }
+    let root = tempdir().expect("tempdir");
+    let host = tempdir().expect("tempdir");
+    let zoi = host.path().join("zoi");
+    fs::write(&zoi, "").expect("write");
+    let work = host.path().join("work");
+    fs::create_dir_all(&work).expect("mkdir");
+
+    let command = zoi_sandbox::wrap_build_command_in_root(
+        root.path(),
+        Path::new("/zoi_bin/zoi"),
+        &[],
+        &HashMap::<String, String>::new(),
+        &[(work.clone(), "/work".into())],
+        &[(zoi.clone(), "/zoi_bin/zoi".into())],
+        false
+    )
+    .expect("command should be built");
+    let args: Vec<String> = command
+        .get_args()
+        .map(OsStr::to_string_lossy)
+        .map(std::borrow::Cow::into_owned)
+        .collect();
+    let bound = |flag: &str, src: &Path, dst: &str| {
+        args.windows(3).any(|w| {
+            matches!(w, [f, s, d]
+                if f == flag && Path::new(s) == src && d == dst)
+        })
+    };
+
+    assert!(bound("--ro-bind", &zoi, "/zoi_bin/zoi"), "{args:?}");
+    assert!(!bound("--bind", &zoi, "/zoi_bin/zoi"), "{args:?}");
+    assert!(bound("--bind", &work, "/work"), "{args:?}");
+    assert!(
+        !args.iter().any(|a| a == "/zoi_bin"),
+        "no directory is bound at /zoi_bin: {args:?}"
+    );
+}

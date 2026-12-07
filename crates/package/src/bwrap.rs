@@ -127,13 +127,13 @@ pub fn run(
             let extra_binds = vec![
                 (package_dir.to_path_buf(), PathBuf::from(container_workdir)),
                 (abs_output_dir.clone(), PathBuf::from(container_output_dir)),
-                (zoi_exe_dir.to_path_buf(), PathBuf::from("/zoi_bin")),
             ];
             run_in_sysroot(
                 root,
                 &home_dir,
                 &build_args,
                 &extra_binds,
+                &zoi_exe,
                 fakeroot
             )?
         } else {
@@ -342,9 +342,6 @@ pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
         let container_output_dir = "/output";
 
         let zoi_exe = std::env::current_exe()?;
-        let zoi_exe_dir = zoi_exe
-            .parent()
-            .ok_or_else(|| anyhow!("Could not get zoi executable directory"))?;
         let home_dir = zoi_core::utils::get_user_home()
             .ok_or_else(|| anyhow!("Could not get home directory"))?;
 
@@ -379,13 +376,13 @@ pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
         let extra_binds = vec![
             (package_dir.to_path_buf(), PathBuf::from(container_workdir)),
             (abs_output_dir.clone(), PathBuf::from(container_output_dir)),
-            (zoi_exe_dir.to_path_buf(), PathBuf::from("/zoi_bin")),
         ];
         let status = run_in_sysroot(
             &root,
             &home_dir,
             &build_args,
             &extra_binds,
+            &zoi_exe,
             opts.fakeroot
         )?;
 
@@ -412,13 +409,19 @@ pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
 }
 
 /// Runs `zoi` with `args` inside the sysroot `root`, with the package and
-/// output directories and the Zoi binary bound in by `extra_binds`.
+/// output directories bound in by `extra_binds`.
+///
+/// The Zoi binary `zoi_exe` is bound read-only as `/zoi_bin/zoi`, alone: its
+/// directory (`/usr/bin` on most hosts) would put every host tool in front of
+/// the sysroot's on `PATH`, and a writable bind would let the build change
+/// them.
 #[cfg(target_os = "linux")]
 fn run_in_sysroot(
     root: &Path,
     home_dir: &Path,
     args: &[String],
     extra_binds: &[(std::path::PathBuf, std::path::PathBuf)],
+    zoi_exe: &Path,
     fakeroot: bool
 ) -> Result<std::process::ExitStatus> {
     use colored::Colorize;
@@ -437,14 +440,18 @@ fn run_in_sysroot(
     envs.insert("ZOI_SKIP_LOCK".to_string(), "1".to_string());
     envs.insert("HOME".to_string(), home_dir.display().to_string());
 
-    let mut cmd = zoi_sandbox::wrap_command_in_root_with_profile(
+    let ro_binds = [(
+        zoi_exe.to_path_buf(),
+        std::path::PathBuf::from("/zoi_bin/zoi")
+    )];
+    let mut cmd = zoi_sandbox::wrap_build_command_in_root(
         root,
         Path::new("/zoi_bin/zoi"),
         args,
         &envs,
         extra_binds,
-        fakeroot,
-        zoi_sandbox::RootProfile::Build
+        &ro_binds,
+        fakeroot
     )?;
     Ok(cmd.env_remove("GPG_PASSWORD").status()?)
 }
