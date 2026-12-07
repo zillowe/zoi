@@ -1,15 +1,20 @@
 //! Dependency installation logic.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use rayon::prelude::*;
 pub use zoi_core::dependency::Dependency;
 use zoi_core::{types, utils};
 use zoi_deps::MANAGERS;
 use zoi_resolver::{local, resolve};
+
+use crate::installer::PreparedNode;
+use crate::plan::InstallAction;
+use crate::resolver::InstallNode;
 
 /// Installs a dependency using the appropriate package manager.
 ///
@@ -476,32 +481,80 @@ fn install_zoi_dependency<S: std::hash::BuildHasher>(
 
     let installed = local::get_installed_packages().unwrap_or_default();
     let stages = graph.toposort()?;
-    for stage in stages {
-        for id in stage {
+
+    // What each missing package installs as: its planned action, or in a
+    // `--pure` sysroot its last published build when the new version is not
+    // built yet (to build that very version). Each may ask the registry, so
+    // they are worked out in parallel.
+    let pending: Vec<&String> = stages
+        .iter()
+        .flatten()
+        .filter(|id| {
+            graph
+                .nodes
+                .get(*id)
+                .is_some_and(|node| !is_installed_exactly(node, &installed))
+        })
+        .collect();
+    let resolved: HashMap<String, (InstallNode, InstallAction)> = pending
+        .par_iter()
+        .map(|id| -> Result<(String, (InstallNode, InstallAction))> {
             let node = graph
                 .nodes
-                .get(&id)
+                .get(*id)
                 .ok_or_else(|| anyhow!("Package not found in graph: {id}"))?;
-            if is_installed_exactly(node, &installed) {
-                continue;
-            }
-            let action = install_plan.get(&id).ok_or_else(|| {
+            let action = install_plan.get(*id).ok_or_else(|| {
                 anyhow!("Could not find install action for {id}")
             })?;
-            // A `--pure` sysroot can need a package whose new version is not
-            // built yet (to build that very version): install the last
-            // published one instead.
             let fallback = if zoi_core::sysroot::host_managers_denied() {
                 crate::published::last_published_fallback(node, action)
             } else {
                 None
             };
-            let (node, action) = fallback
-                .as_ref()
-                .map_or((node, action), |(node, action)| (node, action));
-            crate::installer::install_node(
-                node, action, m, None, yes, true, true, false, false
-            )?;
+            Ok((
+                (*id).clone(),
+                fallback.unwrap_or_else(|| (node.clone(), action.clone()))
+            ))
+        })
+        .collect::<Result<_>>()?;
+
+    // As `zoi install`: every archive is downloaded and verified, in
+    // parallel, before anything is installed. Packages built from source
+    // are prepared when they are installed, on this thread: building one
+    // installs its own dependencies, and the cycle check follows this
+    // thread.
+    let prepared: HashMap<String, PreparedNode> = resolved
+        .par_iter()
+        .filter(|(_, (_, action))| {
+            matches!(action, InstallAction::DownloadAndInstall(_))
+        })
+        .map(|(id, (node, action))| {
+            crate::installer::prepare_node(node, action, m, None, false, false)
+                .map(|prepared| (id.clone(), prepared))
+        })
+        .collect::<Result<_>>()?;
+
+    for stage in &stages {
+        // The packages of a stage do not depend on each other.
+        stage
+            .par_iter()
+            .filter_map(|id| Some((resolved.get(id)?, prepared.get(id)?)))
+            .try_for_each(|((node, _), prepared)| -> Result<()> {
+                crate::installer::install_prepared_node(
+                    node, prepared, m, yes, true, true, false
+                )
+                .map(|_| ())
+            })?;
+        for id in stage {
+            if prepared.contains_key(id) {
+                continue;
+            }
+            // Already installed when it is not in `resolved`.
+            if let Some((node, action)) = resolved.get(id) {
+                crate::installer::install_node(
+                    node, action, m, None, yes, true, true, false, false
+                )?;
+            }
         }
     }
 
