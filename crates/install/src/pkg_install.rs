@@ -257,19 +257,30 @@ fn incoming_files_from_dir(
     Ok(incoming)
 }
 
-/// Fails unless the caller may write `${usrroot}` files.
+/// Fails unless the caller may write `${usrroot}` files for `package`,
+/// installed in `scope`.
 ///
 /// Writing to the real system root needs administrator rights. With a
 /// sysroot configured the files land in that tree instead, which the caller
 /// may legitimately own, so the filesystem's own permission checks decide.
-fn ensure_can_write_usrroot() -> Result<()> {
-    if zoi_core::sysroot::get_sysroot().is_none() && !utils::is_admin() {
+/// A user or project install that writes there is the package's doing
+/// (running it as root would install into root's own scope), so that error
+/// points to a system-wide install instead of sudo.
+fn ensure_can_write_usrroot(package: &str, scope: types::Scope) -> Result<()> {
+    if zoi_core::sysroot::get_sysroot().is_some() || utils::is_admin() {
+        return Ok(());
+    }
+    if scope == types::Scope::System {
         return Err(anyhow!(
             "Administrator privileges required to install system-wide files. \
              Please run with sudo or as an administrator."
         ));
     }
-    Ok(())
+    Err(anyhow!(
+        "'{package}' installs files outside your home directory even in \
+         {scope:?} scope, which needs administrator rights. Install it \
+         system-wide instead: sudo zoi install --scope system {package}"
+    ))
 }
 
 /// Checks incoming files against what already exists on disk, prompting the
@@ -780,7 +791,7 @@ pub fn run(
 
             let usrroot_src = sub_data_dir.join("usrroot");
             if usrroot_src.exists() {
-                ensure_can_write_usrroot()?;
+                ensure_can_write_usrroot(&metadata.name, scope)?;
                 let root_dest =
                     zoi_core::sysroot::apply_sysroot(PathBuf::from("/"));
                 check_and_handle_file_conflicts(
@@ -1314,7 +1325,7 @@ fn extract_pooled_zpa(
     // Same admission and ownership checks as the legacy `data/` layout, so
     // both archive formats behave alike.
     if writes_usrroot {
-        ensure_can_write_usrroot()?;
+        ensure_can_write_usrroot(&metadata.name, scope)?;
     }
     let mut all_entries = incoming.clone();
     all_entries.append(&mut links);
