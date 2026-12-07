@@ -212,6 +212,15 @@ fn parse_lua_package_from_file_for_platform(
     // which made every package without it "not for ZoiOS".
     package.zoios = final_pkg_meta.get::<Option<bool>>("zoios").ok().flatten();
 
+    // A recipe with release channels may set only `versions`: its version is
+    // then the one being evaluated, or else its stable channel, so whoever
+    // reads it (installing an archive, say) has one.
+    if package.version.is_none() {
+        package.version = version_override.map(str::to_string).or_else(|| {
+            package.versions.as_ref().and_then(|v| v.get("stable").cloned())
+        });
+    }
+
     // A `compat(args)` function checks the host at install time (see
     // `compat` in the install crate).
     package.compat_fn = lua.globals().get::<mlua::Function>("compat").is_ok();
