@@ -7,7 +7,41 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
+/// Loads the repository's `.env` (or `.env.local`) into this build script's
+/// environment, without overriding variables already set (CI exports them).
+///
+/// Cargo runs build scripts in the crate's own directory, so a relative
+/// `.env` was never found: the file sits at the workspace root, and local
+/// builds came out without the registry's signing authorities. The crate's
+/// directory and its ancestors up to the workspace root are searched
+/// instead.
+fn load_dotenv() {
+    let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
+        return;
+    };
+    for dir in Path::new(&manifest_dir).ancestors() {
+        for name in [".env", ".env.local"] {
+            let path = dir.join(name);
+            if path.is_file() {
+                println!("cargo:rerun-if-changed={}", path.display());
+                if dotenvy::from_path(&path).is_err() {
+                    println!(
+                        "cargo:warning=failed to load env file: {}",
+                        path.display()
+                    );
+                }
+                return;
+            }
+        }
+        // The workspace root: an .env further up belongs to something else.
+        if dir.join("Cargo.lock").is_file() {
+            return;
+        }
+    }
+}
+
 fn main() {
+    load_dotenv();
     println!("cargo:rerun-if-env-changed=ZOI_COMMIT_HASH");
     println!("cargo:rerun-if-env-changed=ZOI_DEFAULT_REGISTRY");
     println!("cargo:rerun-if-env-changed=ZOI_BUILTIN_AUTHORITIES");

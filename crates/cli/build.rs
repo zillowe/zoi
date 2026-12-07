@@ -33,6 +33,39 @@ fn forward_env_var(var: &str) {
     }
 }
 
+/// Loads the repository's `.env` (or `.env.local`) into this build script's
+/// environment, without overriding variables already set (CI exports them).
+///
+/// Cargo runs build scripts in the crate's own directory, so a relative
+/// `.env` was never found: the file sits at the workspace root, and local
+/// builds came out without the registry's signing authorities. The crate's
+/// directory and its ancestors up to the workspace root are searched
+/// instead.
+fn load_dotenv() {
+    let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
+        return;
+    };
+    for dir in Path::new(&manifest_dir).ancestors() {
+        for name in [".env", ".env.local"] {
+            let path = dir.join(name);
+            if path.is_file() {
+                println!("cargo:rerun-if-changed={}", path.display());
+                if dotenvy::from_path(&path).is_err() {
+                    println!(
+                        "cargo:warning=failed to load env file: {}",
+                        path.display()
+                    );
+                }
+                return;
+            }
+        }
+        // The workspace root: an .env further up belongs to something else.
+        if dir.join("Cargo.lock").is_file() {
+            return;
+        }
+    }
+}
+
 fn main() {
     for var in BUILD_ENV_VARS {
         println!("cargo:rerun-if-env-changed={var}");
@@ -41,20 +74,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed=ZOI_AUTHORITIES_KEY_{i}");
     }
 
-    let env_path = if Path::new(".env").exists() {
-        Some(".env")
-    } else if Path::new(".env.local").exists() {
-        Some(".env.local")
-    } else {
-        None
-    };
-
-    if let Some(path) = env_path {
-        println!("cargo:rerun-if-changed={path}");
-        if dotenvy::from_filename(path).is_err() {
-            println!("cargo:warning=failed to load env file: {path}");
-        }
-    }
+    load_dotenv();
 
     for var in BUILD_ENV_VARS
         .iter()

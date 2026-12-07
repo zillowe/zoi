@@ -4623,6 +4623,7 @@ dependencies = [
  "colored",
  "crossterm",
  "dirs",
+ "dotenvy",
  "fs2",
  "goblin",
  "hex",

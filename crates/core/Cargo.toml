@@ -18,6 +18,9 @@ name = "zoi_core"
 # Only here to enable its `prefer-post-quantum` feature for reqwest.
 ignored = ["rustls"]
 
+[build-dependencies]
+dotenvy.workspace = true
+
 [lints]
 workspace = true
 
