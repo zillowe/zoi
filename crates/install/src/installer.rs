@@ -1452,7 +1452,7 @@ pub fn install_prepared_node(
     let install_method = &prepared.install_method;
 
     let needs_escalation =
-        pkg.scope == types::Scope::System && !zoi_core::utils::is_admin();
+        zoi_core::utils::system_scope_needs_escalation(pkg.scope);
 
     let install_manifest = if needs_escalation {
         let escalator =
@@ -1477,6 +1477,10 @@ pub fn install_prepared_node(
 
         let mut cmd = std::process::Command::new(escalator);
         cmd.arg(std::env::current_exe()?);
+        // The helper installs into the same root as this process.
+        if let Some(root) = zoi_core::sysroot::get_sysroot() {
+            cmd.arg("--root").arg(root);
+        }
         cmd.arg("helper").arg("elevate-install-node");
         cmd.arg("--node-json").arg(temp_path);
         cmd.arg("--archive").arg(archive_path);

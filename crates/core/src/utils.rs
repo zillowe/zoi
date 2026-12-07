@@ -1431,6 +1431,21 @@ pub fn is_admin() -> bool {
     }
 }
 
+/// Whether changing a package in `scope` needs root through `sudo` or `doas`:
+/// system scope, not already root, and a target this user cannot write. The
+/// target is the sysroot when one is set, otherwise `/`. A `--pure` build's
+/// sysroot is a temporary directory the user owns, so installing into it
+/// needs no root; escalating there installed into the real system instead,
+/// as the root helper did not know the sysroot.
+#[must_use]
+pub fn system_scope_needs_escalation(scope: crate::types::Scope) -> bool {
+    if scope != crate::types::Scope::System || is_admin() {
+        return false;
+    }
+    crate::sysroot::get_sysroot()
+        .is_none_or(|root| tempfile::tempfile_in(root).is_err())
+}
+
 /// Checks whether the current process runs with an effective UID of 0.
 ///
 /// Unlike [`is_admin`], which inspects the real UID, this reflects the

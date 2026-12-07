@@ -1059,7 +1059,7 @@ pub fn rollback_to_stored_version(
         ));
     }
 
-    if scope == types::Scope::System && !core_utils::is_admin() {
+    if core_utils::system_scope_needs_escalation(scope) {
         return Err(anyhow!(
             "Rolling back the system package '{}' requires root privileges. \
              Re-run the command with sudo or doas.",
@@ -1533,8 +1533,7 @@ fn run_with_options(
         );
     }
 
-    let needs_escalation =
-        scope == types::Scope::System && !core_utils::is_admin();
+    let needs_escalation = core_utils::system_scope_needs_escalation(scope);
 
     if needs_escalation {
         let escalator =
@@ -1559,6 +1558,10 @@ fn run_with_options(
 
         let mut cmd = std::process::Command::new(escalator);
         cmd.arg(std::env::current_exe()?);
+        // The helper removes from the same root as this process.
+        if let Some(root) = zoi_core::sysroot::get_sysroot() {
+            cmd.arg("--root").arg(root);
+        }
         cmd.arg("helper").arg("elevate-uninstall");
         cmd.arg("--manifest-json").arg(temp_path);
         if yes {
