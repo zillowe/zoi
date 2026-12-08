@@ -67,6 +67,8 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `zoios`          | `boolean`                      | Restricts installation to ZoiOS systems (`true`), non-ZoiOS systems (`false`), or both (`nil`/unset).                                                                                                                                                                                                                                                                                                |
 | `compat`         | `table`                        | For a ZoiOS-only package (`zoios = true`): how another system can provide it itself, so packages that depend on it install there without it. See [Host-provided Dependencies](#host-provided-dependencies).                                                                                                                                                                                          |
 | `sub_compat`     | `table`                        | `compat` for individual sub-packages, keyed by sub-package name (e.g. `libgcc = { libs = { "libgcc_s.so.1" } }`).                                                                                                                                                                                                                                                                                    |
+| `sub_zoios`      | `table`                        | `zoios` for individual sub-packages, keyed by sub-package name: `true`, `false` or `"any"` (e.g. `cli = "any"`). See [Split Packages](#6-split-packages).                                                                                                                                                                                                                                                                       |
+| `sub_scopes`     | `table`                        | `scopes` for individual sub-packages, keyed by sub-package name (e.g. `cli = { "system", "user", "project" }`). See [Split Packages](#6-split-packages).                                                                                                                                                                                                                                            |
 | `zsa`            | `boolean`                      | Whether source archive bundling (`.zsa`) is enabled (defaults to `true`). Set to `false` (or set `no_zsa = true`) to skip bundling and publishing `.zsa` source archives for huge repositories (e.g. Linux kernel, GCC, or firmware).                                                                                                                                                                |
 | `zpa`            | `boolean`                      | Whether the package may be distributed as prebuilt archives (`.zpa`, defaults to `true`). Set to `false` (or set `no_zpa = true`) to distribute only the `.pkg.lua` file, for software that may not be redistributed in built form: `zoi package build` builds nothing for it (and CI publishes nothing), no `.zsa` is bundled either, and `zoi install` always builds it on the installing machine. |
 | `types`          | `list`                         | **Required for buildable packages.** A list of supported build methods (e.g. `source`, `pre-compiled`).                                                                                                                                                                                                                                                                                              |
@@ -447,6 +449,22 @@ You use the `sub_packages` and `main_subs` fields in your `metadata`:
 - `sub_bins` (optional): The binaries of individual sub-packages, keyed by sub-package name. A sub-package listed here links exactly these binaries; one that is not uses `bins`.
 - `sub_provides` (optional): The virtual names individual sub-packages provide, in the same way. A virtual name (such as a dependency on `awk`) installs a package without naming a sub-package, so only the default sub-package's entry can satisfy it.
 - `sub_conflicts` and `sub_backup` (optional): The `conflicts` and `backup` of individual sub-packages, in the same way. Use `sub_conflicts` for sub-packages that cannot be installed together (`legacy = { "iptables:main" }`), and `sub_backup` so each sub-package's manifest lists only the configuration files it installs: removing one sub-package then leaves the others' files alone.
+- `sub_zoios` and `sub_scopes` (optional, Zoi 1.32+): The `zoios` and `scopes` of individual sub-packages, in the same way. A `sub_zoios` value is `true`, `false`, or `"any"` for a sub-package that works on every system. A ZoiOS-only split package can then ship a portable tool: keep `zoios = true` (and the library's `sub_compat`, `private = true` included), set the tool's sub-package to `"any"` and let it allow every scope. Builds stage each sub-package only for the scopes it allows. Older Zoi reads neither, so it keeps treating the whole package as ZoiOS-only.
+
+```lua
+metadata({
+  name = "tree-sitter",
+  sub_packages = { "main", "cli" },
+  main_subs = { "main" },
+  scopes = { "system" },
+  zoios = true,
+  sub_zoios = { cli = "any" },
+  sub_scopes = { cli = { "system", "user", "project" } },
+  sub_compat = {
+    main = { libs = { "libtree-sitter.so.0.27" }, private = true },
+  },
+})
+```
 
 ```lua
 metadata({

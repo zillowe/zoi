@@ -752,11 +752,15 @@ fn build_for_platform(
         default_subs_to_build(&pkg_for_meta)
     };
 
-    let scopes_to_process = pkg_for_meta.scopes.clone().unwrap_or(vec![
-        Scope::User,
-        Scope::System,
-        Scope::Project,
-    ]);
+    // Each sub-package is staged for the scopes it allows (`sub_scopes`, or
+    // the package's `scopes`), every scope when it names none.
+    let scopes_for = |sub: Option<&str>| {
+        pkg_for_meta.scopes_for(sub).cloned().unwrap_or(vec![
+            Scope::User,
+            Scope::System,
+            Scope::Project,
+        ])
+    };
 
     let lua_code = fs::read_to_string(package_file)?;
 
@@ -840,7 +844,7 @@ fn build_for_platform(
         let mut sub_mapping = SubPackageMapping::default();
 
         let mut tested = false;
-        for scope in &scopes_to_process {
+        for scope in &scopes_for(sub_pkg_name) {
             if !quiet {
                 println!(
                     "  {} Staging for scope: {scope:?}",

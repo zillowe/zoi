@@ -486,6 +486,11 @@ pub struct Package {
     /// the package is only installed into one of these targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<Scope>>,
+    /// `scopes` for individual sub-packages, used instead of `scopes` for
+    /// that sub-package (see [`Package::apply_sub_package`]); builds make an
+    /// archive mapping for each scope a sub-package allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_scopes: Option<BTreeMap<String, Vec<Scope>>>,
     /// Handle of the registry this package was resolved from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_handle: Option<String>,
@@ -561,6 +566,17 @@ pub struct Package {
     /// Some(true): `ZoiOS` only.
     /// Some(false): Non-ZoiOS only.
     pub zoios: Option<bool>,
+    /// `zoios` for individual sub-packages, used instead of `zoios` for that
+    /// sub-package (see [`Package::apply_sub_package`]): `true`, `false`,
+    /// or `"any"` (`None`) for one that works on every system. A `ZoiOS`-only
+    /// split package can so ship a portable command line tool, while Zoi
+    /// before `sub_zoios` keeps treating the whole package as `ZoiOS`-only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "sub_zoios_serde"
+    )]
+    pub sub_zoios: Option<BTreeMap<String, Option<bool>>>,
     /// How a system other than `ZoiOS` can provide this (`ZoiOS`-only)
     /// package itself, so packages that depend on it install there without
     /// it: what to look for on the host, and what to tell the user when it
@@ -799,6 +815,70 @@ impl QuietOption {
     }
 }
 
+/// Reads and writes [`Package::sub_zoios`]: each value is `true`, `false` or
+/// `"any"` (every system, `None`).
+mod sub_zoios_serde {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// One sub-package's value as written in a recipe or manifest.
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        /// `ZoiOS` only (`true`) or other systems only (`false`).
+        Only(bool),
+        /// `"any"`: every system.
+        Any(String)
+    }
+
+    /// The word for a sub-package that works on every system.
+    const ANY: &str = "any";
+
+    /// Writes the values, `None` as `"any"`.
+    #[allow(clippy::ref_option)] // serde's `with` passes `&Option<_>`.
+    pub(super) fn serialize<S: Serializer>(
+        map: &Option<BTreeMap<String, Option<bool>>>,
+        serializer: S
+    ) -> Result<S::Ok, S::Error> {
+        map.as_ref()
+            .map(|map| {
+                map.iter()
+                    .map(|(sub, zoios)| {
+                        let value = zoios.map_or_else(
+                            || Value::Any(ANY.to_string()),
+                            Value::Only
+                        );
+                        (sub.clone(), value)
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .serialize(serializer)
+    }
+
+    /// Reads the values; a string other than `"any"` is an error.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D
+    ) -> Result<Option<BTreeMap<String, Option<bool>>>, D::Error> {
+        let Some(map) =
+            Option::<BTreeMap<String, Value>>::deserialize(deserializer)?
+        else {
+            return Ok(None);
+        };
+        map.into_iter()
+            .map(|(sub, value)| match value {
+                Value::Only(only) => Ok((sub, Some(only))),
+                Value::Any(word) if word == ANY => Ok((sub, None)),
+                Value::Any(word) => Err(serde::de::Error::custom(format!(
+                    "sub_zoios.{sub}: expected true, false or \"any\", got \
+                     \"{word}\""
+                )))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+}
+
 impl Package {
     /// The sub-package `sub` stands for: `sub` itself, or for a split
     /// package requested without one, its first `main_subs` entry (or
@@ -821,15 +901,30 @@ impl Package {
         })
     }
 
-    /// Narrows `bins`, `provides`, `conflicts` and `backup` to sub-package
-    /// `sub` (see [`Package::effective_sub_package`]) where `sub_bins`,
-    /// `sub_provides`, `sub_conflicts` or `sub_backup` declare its own;
-    /// otherwise they stay the package-wide lists.
+    /// The scopes sub-package `sub` may be installed in: its `sub_scopes`
+    /// entry, or else the package's `scopes` (`None`: every scope).
+    #[must_use]
+    pub fn scopes_for(&self, sub: Option<&str>) -> Option<&Vec<Scope>> {
+        sub.and_then(|sub| self.sub_scopes.as_ref()?.get(sub))
+            .or(self.scopes.as_ref())
+    }
+
+    /// Narrows `bins`, `provides`, `conflicts`, `backup`, `zoios` and
+    /// `scopes` to sub-package `sub` (see
+    /// [`Package::effective_sub_package`]) where `sub_bins`, `sub_provides`,
+    /// `sub_conflicts`, `sub_backup`, `sub_zoios` or `sub_scopes` declare
+    /// its own; otherwise they stay the package-wide values.
     pub fn apply_sub_package(&mut self, sub: Option<&str>) {
         let Some(sub) = self.effective_sub_package(sub).map(str::to_string)
         else {
             return;
         };
+        if let Some(zoios) = self.sub_zoios.as_ref().and_then(|m| m.get(&sub)) {
+            self.zoios = *zoios;
+        }
+        if let Some(scopes) = self.scopes_for(Some(&sub)).cloned() {
+            self.scopes = Some(scopes);
+        }
         if let Some(bins) = self.sub_bins.as_ref().and_then(|m| m.get(&sub)) {
             self.bins = Some(bins.clone());
         }
@@ -1855,6 +1950,9 @@ pub struct PurlPackageIndexV2 {
     /// Allowed scopes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<Scope>>,
+    /// Allowed scopes of individual sub-packages, where they differ.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sub_scopes: BTreeMap<String, Vec<Scope>>,
     /// Available sub-packages.
     pub sub_packages: Vec<String>,
     /// Main sub-packages.

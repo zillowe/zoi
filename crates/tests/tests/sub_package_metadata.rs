@@ -105,6 +105,75 @@ fn a_bare_request_stands_for_the_first_main_sub_package() {
     assert_eq!(for_sub(&pkg, None).bins, Some(vec!["splitd".to_string()]));
 }
 
+/// A `ZoiOS`-only library with a portable command line tool (tree-sitter):
+/// `zoios` and `scopes` follow the sub-package. The package stays
+/// `zoios = true`, so Zoi without `sub_zoios` treats all of it as before.
+#[test]
+fn sub_packages_have_their_own_zoios_and_scopes() {
+    use zoi::pkg::types::Scope;
+
+    let pkg = parse(
+        r#"
+    sub_packages = { "main", "cli", "other" },
+    main_subs = { "main" },
+    scopes = { "system" },
+    zoios = true,
+    sub_zoios = { cli = "any", other = false },
+    sub_scopes = { cli = { "system", "user", "project" } },
+"#
+    );
+    assert_eq!(pkg.zoios, Some(true));
+
+    // A bare request stands for `main`, which has no entries of its own.
+    for sub in [Some("main"), None] {
+        let main = for_sub(&pkg, sub);
+        assert_eq!(main.zoios, Some(true), "{sub:?}");
+        assert_eq!(main.scopes, Some(vec![Scope::System]), "{sub:?}");
+    }
+
+    let cli = for_sub(&pkg, Some("cli"));
+    assert_eq!(cli.zoios, None, "\"any\": every system");
+    assert_eq!(
+        cli.scopes,
+        Some(vec![Scope::System, Scope::User, Scope::Project])
+    );
+    assert_eq!(for_sub(&pkg, Some("other")).zoios, Some(false));
+
+    // Builds stage each sub-package for the scopes it allows.
+    assert_eq!(pkg.scopes_for(Some("cli")).map(Vec::len), Some(3));
+    assert_eq!(pkg.scopes_for(Some("main")), Some(&vec![Scope::System]));
+}
+
+/// `sub_zoios` takes only `true`, `false` and `"any"`.
+#[test]
+fn sub_zoios_rejects_other_words() {
+    let tmp = tempdir().expect("tempdir");
+    let path = tmp.path().join("bad.pkg.lua");
+    fs::write(
+        &path,
+        r#"metadata({
+    name = "bad",
+    repo = "core",
+    version = "1.0.0",
+    description = "bad",
+    maintainer = { name = "test", email = "test@example.com" },
+    types = { "source" },
+    sub_packages = { "main", "cli" },
+    sub_zoios = { cli = "everywhere" },
+})
+"#
+    )
+    .expect("write pkg.lua");
+    let err = parser::parse_lua_package(
+        path.to_str().expect("utf-8 path"),
+        None,
+        None,
+        true
+    )
+    .expect_err("an unknown word is an error");
+    assert!(err.to_string().contains("sub_zoios"), "{err}");
+}
+
 #[test]
 fn packages_without_sub_packages_are_unchanged() {
     let pkg = parse(r#"bins = { "plain" },"#);

@@ -777,6 +777,7 @@ pub fn generate_metadata(registry_root: &Path) -> Result<()> {
                         description: pkg.description,
                         scope: Some(pkg.scope),
                         scopes: pkg.scopes.clone(),
+                        sub_scopes: pkg.sub_scopes.unwrap_or_default(),
                         dependencies: dependencies_v2,
                         sub_packages: pkg.sub_packages.unwrap_or_default(),
                         main_sub_packages: pkg.main_subs.unwrap_or_default(),
