@@ -466,3 +466,55 @@ fn test_cmd_uninstall_respects_scope_override_when_names_overlap() {
             .is_some()
     );
 }
+
+/// Completions a recipe stages with `zshell()` are linked at install but not
+/// listed in the manifest: uninstalling removes the links into its store
+/// (and their directory once empty), and leaves links into other stores.
+#[cfg(unix)]
+#[test]
+fn test_uninstall_removes_staged_completion_links() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("unwrap failed");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", &root);
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    stage_stored_version("comp-pkg", "core", "1.0.0", &root);
+    let version_dir = local::get_package_version_dir(
+        types::Scope::User,
+        "local",
+        "core",
+        "comp-pkg",
+        "1.0.0-1"
+    )
+    .expect("unwrap failed");
+    let staged = version_dir.join("shell").join("zsh").join("_comp-pkg");
+    fs::create_dir_all(staged.parent().expect("parent")).expect("mkdir");
+    fs::write(&staged, "#compdef comp-pkg\n").expect("write completion");
+
+    let links = zoi_core::utils::get_user_completions_dir("zsh")
+        .expect("unwrap failed")
+        .join("comp-pkg");
+    fs::create_dir_all(&links).expect("mkdir");
+    std::os::unix::fs::symlink(&staged, links.join("_comp-pkg")).expect("link");
+
+    uninstall::run("comp-pkg", Some(types::Scope::User), true, false, false)
+        .expect("unwrap failed");
+    assert!(
+        fs::symlink_metadata(links.join("_comp-pkg")).is_err(),
+        "the link into the removed store should be gone"
+    );
+    assert!(!links.exists(), "its empty directory should be gone");
+
+    // A link into another package's store stays.
+    stage_stored_version("comp-pkg", "core", "1.0.0", &root);
+    fs::create_dir_all(staged.parent().expect("parent")).expect("mkdir");
+    fs::write(&staged, "#compdef comp-pkg\n").expect("write completion");
+    let elsewhere = root.join("elsewhere-_comp-pkg");
+    fs::write(&elsewhere, "#compdef other\n").expect("write other");
+    fs::create_dir_all(&links).expect("mkdir");
+    std::os::unix::fs::symlink(&elsewhere, links.join("_other")).expect("link");
+    uninstall::run("comp-pkg", Some(types::Scope::User), true, false, false)
+        .expect("unwrap failed");
+    assert!(fs::symlink_metadata(links.join("_other")).is_ok());
+}

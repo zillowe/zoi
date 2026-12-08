@@ -713,6 +713,56 @@ fn restore_version_shims(
     }
 }
 
+/// Removes the completion links install made for the files a package staged
+/// in its store (`<version_dir>/shell/<shell>/`, from `zshell()`): the links
+/// in `<completions root>/<package>/` that point into `version_dir`. The
+/// manifest only lists completions declared in the recipe's `completions`,
+/// so these were left behind, pointing at a removed store. Links into another
+/// package's store stay; a directory left empty goes.
+///
+/// # Errors
+///
+/// Returns an error if a completion root cannot be determined or a link
+/// cannot be removed.
+fn remove_staged_completion_links(
+    version_dir: &std::path::Path,
+    scope: types::Scope,
+    package: &str,
+    quiet: bool
+) -> anyhow::Result<()> {
+    let Ok(shells) = fs::read_dir(version_dir.join("shell")) else {
+        return Ok(());
+    };
+    for shell in shells.flatten() {
+        let shell_name = shell.file_name().to_string_lossy().to_string();
+        let pkg_dir = get_completions_root(scope, &shell_name)?.join(package);
+        let Ok(links) = fs::read_dir(&pkg_dir) else {
+            continue;
+        };
+        for link in links.flatten() {
+            let path = link.path();
+            let Ok(target) = fs::read_link(&path) else {
+                continue;
+            };
+            if !target.starts_with(version_dir) {
+                continue;
+            }
+            if !quiet {
+                println!(
+                    "Removing {} completion {}...",
+                    shell_name.cyan(),
+                    path.display()
+                );
+            }
+            fs::remove_file(&path)?;
+        }
+        if fs::read_dir(&pkg_dir).is_ok_and(|mut e| e.next().is_none()) {
+            let _ = fs::remove_dir(&pkg_dir);
+        }
+    }
+    Ok(())
+}
+
 /// Re-creates shell completion symlinks for a stored manifest.
 fn restore_version_completions(
     manifest: &types::InstallManifest,
@@ -1823,6 +1873,7 @@ fn run_with_options(
                 }
             }
         }
+        remove_staged_completion_links(&version_dir, scope, &pkg.name, quiet)?;
 
         let pkg_id_opt = db_conn.as_ref().and_then(|conn| {
             db::get_package_id_scoped(
