@@ -4,6 +4,40 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.31.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.31.0) - 2026-12-08
+
+### ✨ Features
+
+- [`667e1161`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/667e1161be2ccd4b87fc1040c7e5976ee9b628d8) *(package)* Install a build's dependencies as one set, with summary progress
+- [`e1abd42b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e1abd42b7f63b2bb09e15902670ee4ef0469c620) *(install)* Download and install Zoi dependencies in parallel
+- [`e71f84b1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e71f84b1f438238a6cfd8ecd9f42a0eeada48dfc) *(install)* Check every library's symbol versions where programs load it
+- [`85754f70`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/85754f708f1ccd8606e2c84b5047aa828248bb38) *(install)* Install ZoiOS-only libraries privately where the host lacks them
+- [`160eafbd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/160eafbd18f046a5d024b4a892e916d59a6d0ea3) *(package)* Add zoi package abi-diff, and read ELF files with goblin
+
+### 🩹 Bug Fixes
+
+- [`a4ad0b4e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a4ad0b4ed3742153a6058f0ca056b757caa6428f) *(package)* Keep pure sysroots on disk and remove them, read-only directories included
+- [`335c5a27`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/335c5a27d0ed196c4c7bb9105bc96dfc1f75ab27) *(install)* Install Zoi dependencies as many at a time as zoi install
+- [`9ffbf7a6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9ffbf7a63ae8309f847a574a92ce99eeabb45035) *(install)* Unpack pool files the installing user can read
+- [`79b0747b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/79b0747be33caa685df518d27845971f6439e134) *(install)* Never escalate into the real system while installing into a sysroot
+- [`a9e3c855`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a9e3c855c9c0aa5c2217f7bbdd4a5eb4a41faef0) *(build)* Find the repository's .env from every build script
+- [`3256560f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3256560f3918337a1a5603f426b65b8d80341c58) *(install)* Report versions whose archive is not published yet before installing
+- [`89d88420`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/89d88420ebf05d8c0b96df664747e12ac15c75b2) *(package)* Bind only the Zoi binary, read-only, into pure build sandboxes
+
+## [Prod. Release 1.30.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.30.1) - 2026-12-07
+
+### 🛡️ Dependencies
+
+- [`296dd50f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/296dd50fe2f671685922b7ee63522f0c38229edc) Update
+
+### 🩹 Bug Fixes
+
+- [`5afe265e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5afe265e27d21da705dfb953aa1e75e75bbfce44) *(lua)* Give a recipe with only release channels the version being evaluated
+- [`a171dd5c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a171dd5c599f743ed8f2e91ac7ed4c8ccdc5af0b) *(update)* Keep the running kernel only when a ZoiOS kernel package is updated
+- [`2c6b6fa0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2c6b6fa0a74ed7abfeb11b7bb5d00e2c0fe62985) *(install)* Offer a requested ZoiOS-only package's host equivalent as an alternative
+- [`4c55e358`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4c55e358931331cf1c820846e92a46ebeb251b81) *(core)* Expand ${usrroot} paths without a doubled slash
+- [`8e20953e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8e20953eda815e5bfc9ac270e3d5351ea16c359b) *(install)* Show sudo's password prompt during a system install
+
 ## [Prod. Release 1.30.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.30.0) - 2026-12-07
 
 ### ✨ Features
