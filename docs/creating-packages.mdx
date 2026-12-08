@@ -140,7 +140,7 @@ compat = {
 },
 ```
 
-On a host without it, Zoi then installs only the package's shared libraries (`.so` files and links directly in `usr/lib`) into a private directory, instead of stopping: `/usr/lib/zoi-private` in system scope, and a directory in the scope's store otherwise. Nothing else of the package is installed, its hooks do not run, and the host's own library directories are never touched. Zoi lists these packages as installed privately. Each private library gets a RUNPATH of `$ORIGIN`, so the private libraries it needs are found next to it; a dependency of a private library that the host provides is still left out, as above.
+On a host without it, Zoi then installs only the package's shared libraries (`.so` files and links directly in `usr/lib`, without the unversioned `libfoo.so` links that only the linker reads) into a private directory, instead of stopping: `/usr/lib/zoi-private` in system scope, and a directory in the scope's store otherwise. Nothing else of the package is installed, its hooks do not run, and the host's own library directories are never touched. Zoi lists these packages as installed privately. Each private library gets a RUNPATH of `$ORIGIN`, so the private libraries it needs are found next to it; a dependency of a private library that the host provides is still left out, as above.
 
 Programs find the private directory through their RUNPATH, so a portable package that uses such libraries links its programs with `ZOI.PRIVATE_RPATH` (`$ORIGIN/../lib/zoi-private`, relative to `usr/bin`) and installs them to `$DEST/usr/bin`:
 

@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use zoi::pkg::install::compat::{mark_private_with, version_satisfies};
 use zoi::pkg::install::preflight::check_zoios_compliance_for;
-use zoi::pkg::install::private_lib::{library_name, private_entries};
+use zoi::pkg::install::private_lib::{
+    library_name, private_entries, skips_link
+};
 use zoi::pkg::install::resolver::{DependencyGraph, InstallNode};
 use zoi::pkg::types;
 
@@ -210,6 +212,23 @@ fn only_shared_libraries_directly_in_usr_lib_are_installed_privately() {
     assert_eq!(names, ["libgit2.so.1.9.7"]);
     // A link leaving the directory is left out.
     assert_eq!(links, [("libgit2.so.1.9", "libgit2.so.1.9.7")]);
+}
+
+/// Unversioned development links are not installed privately, unless a
+/// library's shared object name is unversioned.
+#[test]
+fn private_installs_skip_development_links() {
+    let sonames: HashSet<String> = [
+        "libtree-sitter.so.0.27".to_string(),
+        "libplain.so".to_string()
+    ]
+    .into_iter()
+    .collect();
+    assert!(skips_link("libtree-sitter.so", &sonames));
+    assert!(!skips_link("libtree-sitter.so.0.27", &sonames));
+    assert!(!skips_link("libgit2.so.1.9", &sonames));
+    // Programs load this one by its unversioned name.
+    assert!(!skips_link("libplain.so", &sonames));
 }
 
 /// A recipe cannot mark itself for a private install.

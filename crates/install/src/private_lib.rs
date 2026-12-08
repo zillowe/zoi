@@ -16,7 +16,7 @@
 //! themselves get a RUNPATH of `$ORIGIN`, so the private libraries they need
 //! are found next to them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -106,6 +106,21 @@ pub fn private_entries(
     (files, links)
 }
 
+/// Whether a private install skips the link `name`: an unversioned
+/// development link (`libgit2.so`) that only the linker reads when building
+/// against the library. Programs load the shared object name instead
+/// (`libgit2.so.1.9`), so the link is kept when it is one of `sonames`, the
+/// names of the libraries being installed (a library with an unversioned
+/// `DT_SONAME`).
+#[must_use]
+pub fn skips_link<S: std::hash::BuildHasher>(
+    name: &str,
+    sonames: &HashSet<String, S>
+) -> bool {
+    Path::new(name).extension().is_some_and(|ext| ext == "so")
+        && !sonames.contains(name)
+}
+
 /// The sub-packages of `node` to take libraries from: its own, or for a
 /// package installed whole, the main sub-packages (all of them when it names
 /// none), or the archive's only mapping.
@@ -159,6 +174,7 @@ pub fn install(
             continue;
         };
         let (files, links) = private_entries(mapping);
+        let mut sonames = HashSet::new();
         for (name, file) in files {
             let data = pool.get(&file.hash).ok_or_else(|| {
                 anyhow!("'{}' has no {} in its archive", node.pkg.name, name)
@@ -168,6 +184,9 @@ pub fn install(
                     "{name} in '{}' does not match its digest",
                     node.pkg.name
                 ));
+            }
+            if let Some(soname) = zoi_core::elf_versions::soname(data) {
+                sonames.insert(soname);
             }
             let path = dir.join(name);
             // Replaced, never written through: it may be a link.
@@ -191,6 +210,9 @@ pub fn install(
             installed.push(tracked_path(scope, &dir, name));
         }
         for (name, target) in links {
+            if skips_link(name, &sonames) {
+                continue;
+            }
             let path = dir.join(name);
             let _ = fs::remove_file(&path);
             #[cfg(unix)]
