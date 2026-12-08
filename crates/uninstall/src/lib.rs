@@ -1857,7 +1857,7 @@ fn run_with_options(
                 if !quiet {
                     println!(
                         "Keeping {} as it is still owned by other packages.",
-                        file_path_str.dimmed()
+                        file_path.display().to_string().dimmed()
                     );
                 }
                 continue;

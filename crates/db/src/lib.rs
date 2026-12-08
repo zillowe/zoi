@@ -1022,7 +1022,18 @@ pub fn clear_package_files(conn: &Connection, package_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Whether `path` is recorded inside a package's own store directory.
+///
+/// `${pkgstore}` expands to a different directory for every package, so the
+/// same recorded string (`${pkgstore}/LICENSE.txt`) never names a file that
+/// two packages share.
+fn is_package_store_path(path: &str) -> bool {
+    path.starts_with("${pkgstore}")
+}
+
 /// Checks if a file path is owned by any package other than the specified one.
+///
+/// Paths in a package's own store directory (`${pkgstore}`) never are.
 ///
 /// # Errors
 ///
@@ -1032,6 +1043,9 @@ pub fn has_other_owners(
     path: &str,
     current_package_id: i64
 ) -> Result<bool> {
+    if is_package_store_path(path) {
+        return Ok(false);
+    }
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM package_files WHERE path = ?1 AND package_id != \
          ?2",
@@ -1052,6 +1066,8 @@ pub fn has_other_owners(
 /// `current_package_id` is excluded so that reinstalling or upgrading a
 /// package does not report the package as its own competitor. Pass `None` when
 /// the package is not installed yet and therefore has no row to exclude.
+/// Paths in a package's own store directory (`${pkgstore}`) have no other
+/// owners.
 ///
 /// # Errors
 ///
@@ -1061,6 +1077,9 @@ pub fn get_other_owners(
     path: &str,
     current_package_id: Option<i64>
 ) -> Result<Vec<String>> {
+    if is_package_store_path(path) {
+        return Ok(Vec::new());
+    }
     // One statement with the exclusion folded into the WHERE clause rather
     // than two round trips, because this runs once per incoming file and a
     // system-scope package can contribute thousands of them.

@@ -201,3 +201,52 @@ fn test_shared_path_reports_the_other_owning_package() {
             .expect("has_other_owners")
     );
 }
+
+/// `${pkgstore}` expands to each package's own store directory, so two
+/// packages recording `${pkgstore}/LICENSE.txt` do not share a file: uninstall
+/// removes it, and install reports no conflict.
+#[test]
+fn test_package_store_paths_are_never_shared() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    common::TestContextGuard::set_sysroot(tmp.path().to_path_buf());
+
+    let registry = "conflict-pkgstore-test-registry";
+    let conn = zoi_db::open_connection(registry).expect("Failed to open db");
+    let license = "${pkgstore}/LICENSE.txt";
+
+    let mut ids = Vec::new();
+    for name in ["store-a", "store-b"] {
+        let pkg = Package {
+            name: name.to_string(),
+            repo: "main".to_string(),
+            version: Some("1.0.0".to_string()),
+            description: "store files".to_string(),
+            ..Default::default()
+        };
+        let id = zoi_db::update_package(
+            &conn,
+            &pkg,
+            registry,
+            Some(Scope::User),
+            None,
+            Some(&zoi::pkg::types::InstallReason::Direct)
+        )
+        .expect("Failed to insert package");
+        zoi_db::index_package_files(&conn, id, &[license.to_string()])
+            .expect("Failed to index files");
+        ids.push(id);
+    }
+
+    for id in ids {
+        assert!(
+            !zoi_db::has_other_owners(&conn, license, id)
+                .expect("has_other_owners")
+        );
+        assert_eq!(
+            zoi_db::get_other_owners(&conn, license, Some(id))
+                .expect("get_other_owners"),
+            Vec::<String>::new()
+        );
+    }
+}
