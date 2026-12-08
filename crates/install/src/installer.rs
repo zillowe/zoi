@@ -67,6 +67,26 @@ fn archive_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
     std::sync::Arc::clone(locks.entry(path.to_path_buf()).or_default())
 }
 
+/// The lock serialising installs into one package's store directory within
+/// this process. Sub-packages of a split package (`llvm:lld`,
+/// `llvm:compiler-rt`) share that directory, its version directory, its
+/// `latest` link and its dependents, and the same stage of a parallel
+/// install may hold several of them.
+fn package_lock(package_dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                PathBuf,
+                std::sync::Arc<std::sync::Mutex<()>>
+            >
+        >
+    > = std::sync::LazyLock::new(Default::default);
+    let mut locks = LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(locks.entry(package_dir.to_path_buf()).or_default())
+}
+
 /// Downloads and caches a package archive.
 ///
 /// This function handles:
@@ -1421,6 +1441,15 @@ pub fn install_prepared_node(
     let version = &node.version;
     let handle = &node.registry_handle;
     let is_direct = matches!(node.reason, types::InstallReason::Direct);
+
+    // One sub-package of a package at a time (see `package_lock`); other
+    // packages go on installing in parallel.
+    let package_dir =
+        local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name)?;
+    let package_lock = package_lock(&package_dir);
+    let _installing = package_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let pb_style = ProgressStyle::default_spinner()
         .template("{spinner:.green} {msg:30.cyan}")?
