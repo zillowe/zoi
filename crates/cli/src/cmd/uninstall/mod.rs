@@ -182,7 +182,7 @@ pub fn run(
                     .into_iter()
                     .filter_map(std::result::Result::ok)
                     .filter_map(|e| e.metadata().ok())
-                    .filter(std::fs::Metadata::is_file)
+                    .filter(walkdir::Metadata::is_file)
                     .map(|m| m.len())
                     .sum::<u64>();
             } else if let Ok(metadata) = fs::metadata(path) {

@@ -430,7 +430,10 @@ fn remove_tree(path: &std::path::Path) {
         .filter_map(std::result::Result::ok)
         .filter(|entry| entry.file_type().is_dir())
     {
-        use std::os::unix::fs::PermissionsExt;
+        // walkdir 3 has its own `Permissions`, with its own extension trait.
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use walkdir::os::unix::PermissionsExt as _;
         if let Ok(meta) = entry.metadata() {
             let mode = meta.permissions().mode();
             if mode & 0o700 != 0o700 {
