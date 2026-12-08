@@ -990,9 +990,7 @@ pub fn sign_detached(
     signature_path: &Path,
     keys: &str
 ) -> Result<()> {
-    let password = std::env::var(SIGNING_PASSWORD_ENV)
-        .or_else(|_| std::env::var(LEGACY_SIGNING_PASSWORD_ENV))
-        .ok();
+    let password = signing_password();
     sign_detached_with_password(
         data_path,
         signature_path,
@@ -1013,9 +1011,37 @@ pub fn sign_detached_with_password(
     keys: &str,
     password: Option<&str>
 ) -> Result<()> {
+    let mut file = fs::File::open(data_path).map_err(|e| {
+        anyhow!("Failed to open '{}' for signing: {e}", data_path.display())
+    })?;
+    let signature = sign_reader(&mut file, keys, password, false)?;
+    fs::write(signature_path, signature).map_err(|e| {
+        anyhow!(
+            "Failed to write signature '{}': {e}",
+            signature_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Signs everything `data` yields with `keys` (as in [`sign_detached`]) and
+/// returns the detached signature, ASCII-armored with `armor` (as Git
+/// stores commit signatures). `password` unlocks encrypted keys that name
+/// no passphrase variable of their own.
+///
+/// # Errors
+///
+/// See [`sign_detached`]; also fails if `data` cannot be read.
+pub fn sign_reader(
+    data: &mut dyn std::io::Read,
+    keys: &str,
+    password: Option<&str>,
+    armor: bool
+) -> Result<Vec<u8>> {
     use std::io::Write as _;
 
-    use sequoia_openpgp::serialize::stream::{Message, Signer};
+    use sequoia_openpgp::armor::Kind;
+    use sequoia_openpgp::serialize::stream::{Armorer, Message, Signer};
 
     let mut keypairs = Vec::new();
     for entry in keys.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -1030,30 +1056,31 @@ pub fn sign_detached_with_password(
         .next()
         .ok_or_else(|| anyhow!("No signing key was given."))?;
 
-    let mut file = fs::File::open(data_path).map_err(|e| {
-        anyhow!("Failed to open '{}' for signing: {e}", data_path.display())
-    })?;
-
     let mut signature = Vec::new();
     {
-        let message = Message::new(&mut signature);
+        let mut message = Message::new(&mut signature);
+        if armor {
+            message = Armorer::new(message).kind(Kind::Signature).build()?;
+        }
         let mut signer = Signer::new(message, first)?;
         for keypair in keypairs {
             signer = signer.add_signer(keypair)?;
         }
         let mut message = signer.detached().build()?;
-        std::io::copy(&mut file, &mut message)?;
+        std::io::copy(data, &mut message)?;
         message.flush()?;
         message.finalize()?;
     }
+    Ok(signature)
+}
 
-    fs::write(signature_path, signature).map_err(|e| {
-        anyhow!(
-            "Failed to write signature '{}': {e}",
-            signature_path.display()
-        )
-    })?;
-    Ok(())
+/// The passphrase [`sign_detached`] unlocks encrypted keys with:
+/// [`SIGNING_PASSWORD_ENV`], or the older `GPG_PASSWORD`.
+#[must_use]
+pub fn signing_password() -> Option<String> {
+    std::env::var(SIGNING_PASSWORD_ENV)
+        .or_else(|_| std::env::var(LEGACY_SIGNING_PASSWORD_ENV))
+        .ok()
 }
 
 /// Splits a `keys` entry of [`sign_detached`] into the key and, when it ends

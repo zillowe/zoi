@@ -140,7 +140,7 @@ pub struct GenerateKey {
 /// Arguments for the sign command.
 #[derive(Parser, Debug)]
 pub struct SignFile {
-    /// Path to the file to sign
+    /// Path to the file to sign (`-`: standard input)
     #[arg(long)]
     pub file: String,
 
@@ -150,9 +150,15 @@ pub struct SignFile {
     #[arg(long)]
     pub key: String,
 
-    /// Where to write the detached signature (defaults to <FILE>.sig)
+    /// Where to write the detached signature (defaults to <FILE>.sig; `-`:
+    /// standard output, the default when signing standard input)
     #[arg(long, short = 'o')]
-    pub output: Option<String>
+    pub output: Option<String>,
+
+    /// Write an ASCII-armored signature (as Git stores commit signatures)
+    /// instead of a binary one
+    #[arg(long, short = 'a')]
+    pub armor: bool
 }
 
 /// Run the PGP management command.
@@ -221,17 +227,46 @@ pub fn run(args: PgpCommand) -> Result<()> {
         PgpCommands::Generate(generate_args) => {
             generate_key(&generate_args)?;
         }
-        PgpCommands::Sign(sign_args) => {
-            let output = sign_args
-                .output
-                .unwrap_or_else(|| format!("{}.sig", sign_args.file));
-            pkg::pgp::sign_detached(
-                Path::new(&sign_args.file),
-                Path::new(&output),
-                &sign_args.key
-            )?;
-            println!("Signed {} -> {output}", sign_args.file);
+        PgpCommands::Sign(sign_args) => sign_file(&sign_args)?
+    }
+    Ok(())
+}
+
+/// Signs a file, or standard input, for `zoi pgp sign`. A signature written
+/// to standard output is all that is printed there, so programs (Git's
+/// `gpg.program`) can read it.
+fn sign_file(args: &SignFile) -> Result<()> {
+    use std::io::Write as _;
+
+    let output = args.output.clone().unwrap_or_else(|| {
+        if args.file == "-" {
+            "-".to_string()
+        } else {
+            format!("{}.sig", args.file)
         }
+    });
+    let mut input: Box<dyn std::io::Read> = if args.file == "-" {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(&args.file).map_err(|e| {
+            anyhow::anyhow!("Failed to open '{}' for signing: {e}", args.file)
+        })?)
+    };
+    let signature = pkg::pgp::sign_reader(
+        &mut input,
+        &args.key,
+        pkg::pgp::signing_password().as_deref(),
+        args.armor
+    )?;
+    if output == "-" {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&signature)?;
+        stdout.flush()?;
+    } else {
+        std::fs::write(&output, signature).map_err(|e| {
+            anyhow::anyhow!("Failed to write signature '{output}': {e}")
+        })?;
+        println!("Signed {} -> {output}", args.file);
     }
     Ok(())
 }

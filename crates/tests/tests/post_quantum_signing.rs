@@ -319,3 +319,62 @@ fn a_bad_post_quantum_signature_wins_over_a_good_classical_one() {
     verify(&signature, &[&classic], false)
         .expect("the classical signature alone still verifies");
 }
+
+/// A registry commit signed the way Git signs through Zoi (`gpg.program`
+/// running `zoi pgp sign --armor`): libgit2 stores and extracts the armored
+/// signature, and it verifies as `zoi sync` checks a registry's HEAD.
+#[test]
+fn armored_signature_signs_a_git_commit() {
+    let dir = tempdir().expect("tempdir");
+    let classic = classical_key(dir.path(), "classic");
+    let pq = post_quantum_key(dir.path(), "pq", None);
+    let keys = format!(
+        "{},{}",
+        classic.secret_path.display(),
+        pq.secret_path.display()
+    );
+
+    let repo =
+        git2::Repository::init(dir.path().join("repo")).expect("git init");
+    let tree_id = repo
+        .index()
+        .expect("index")
+        .write_tree()
+        .expect("write tree");
+    let tree = repo.find_tree(tree_id).expect("tree");
+    let author =
+        git2::Signature::now("test", "test@example.com").expect("signature");
+    let buffer = repo
+        .commit_create_buffer(&author, &author, "Signed commit", &tree, &[])
+        .expect("commit buffer");
+    let content = buffer.as_str().expect("utf-8 commit");
+
+    let signature =
+        pgp::sign_reader(&mut content.as_bytes(), &keys, None, true)
+            .expect("signing should succeed");
+    let armored = String::from_utf8(signature).expect("armor is text");
+    assert!(armored.starts_with("-----BEGIN PGP SIGNATURE-----"));
+
+    let id = repo
+        .commit_signed(content, &armored, None)
+        .expect("signed commit");
+    let (extracted, data) =
+        repo.extract_signature(&id, None).expect("commit is signed");
+    let certs = |keys: &[&TestKey]| -> Vec<openpgp::Cert> {
+        keys.iter().map(|k| k.cert.clone()).collect()
+    };
+    pgp::verify_signature_bytes_with_policy(
+        &data,
+        &extracted,
+        certs(&[&classic, &pq]),
+        true
+    )
+    .expect("the post-quantum signature verifies");
+    pgp::verify_signature_bytes_with_policy(
+        &data,
+        &extracted,
+        certs(&[&classic]),
+        false
+    )
+    .expect("older verifiers check the classical one");
+}
