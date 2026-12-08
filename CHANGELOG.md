@@ -4,6 +4,18 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.32.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.32.0) - 2026-12-08
+
+### ✨ Features
+
+- [`3f8a0807`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3f8a08074495e85919d3c73d334347ba407f206f) *(core)* Give sub-packages their own zoios and scopes
+
+### 🩹 Bug Fixes
+
+- [`5151a294`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5151a294326a6678cfbdcc7d560c9ca33d67e61a) *(install)* Install the sub-packages of one package one at a time
+- [`0870dee2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0870dee28e1a99862fae40dfd6fca5fc4d74d9f3) *(install)* Leave unversioned development links out of private library installs
+- [`201f1c0b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/201f1c0bff3f615ad81cc71e42babd3119effac9) *(uninstall)* Never treat package store files as shared, and show the real path of kept files
+
 ## [Prod. Release 1.31.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.31.0) - 2026-12-08
 
 ### ✨ Features
