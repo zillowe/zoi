@@ -588,13 +588,23 @@ pub fn install_zoi_dependencies(
         install_graph(&graph, &install_plan, yes, Some(&multi), true, true)?;
     if count > 0 {
         println!(
-            "{} Installed {count} package{} in {:.0?}",
+            "{} Installed {count} package{} in {}",
             "::".bold().green(),
             if count == 1 { "" } else { "s" },
-            started.elapsed()
+            human_duration(started.elapsed())
         );
     }
     Ok(())
+}
+
+/// `duration` as people read it: `42s`, `6m 4s`, `1h 2m`.
+fn human_duration(duration: std::time::Duration) -> String {
+    let secs = duration.as_secs();
+    match (secs / 3600, secs % 3600 / 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, m, _) => format!("{h}h {m}m")
+    }
 }
 
 /// A bar counting `len` items, labelled `label`, for the summary view.
@@ -816,4 +826,18 @@ fn install_graph(
         bar.finish_and_clear();
     }
     Ok(resolved.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::human_duration;
+
+    #[test]
+    fn durations_read_as_people_say_them() {
+        assert_eq!(human_duration(Duration::from_secs(42)), "42s");
+        assert_eq!(human_duration(Duration::from_secs(364)), "6m 4s");
+        assert_eq!(human_duration(Duration::from_mins(62)), "1h 2m");
+    }
 }

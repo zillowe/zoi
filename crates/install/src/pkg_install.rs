@@ -580,8 +580,10 @@ pub fn run(
             .to_path_buf();
         let is_regular_file = entry.header().entry_type().is_file();
         let trust_entry = crate::archive_trust::classify_entry(&path);
+        // Kept as a cause: tar's own message names the file but not why.
         entry.unpack_in(&unpack_path).map_err(|e| {
-            anyhow!("Failed to unpack file '{}': {}", path.display(), e)
+            anyhow::Error::new(e)
+                .context(format!("Failed to unpack file '{}'", path.display()))
         })?;
         // Pool entries carry their installed mode, which can leave the owner
         // unable to read them (dbus-daemon-launch-helper is 4110). Root

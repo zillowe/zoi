@@ -1181,9 +1181,7 @@ pub fn prepare_node(
     let mut signature_verified = false;
     let (archive_path, install_method, is_build) = match action {
         plan::InstallAction::DownloadAndInstall(details) => {
-            if let Some(p) = &pb {
-                p.set_message("Downloading package...");
-            }
+            // The bar keeps the package's name while it downloads.
             let (archive_path, verified) = download_and_cache_archive(
                 node,
                 details,

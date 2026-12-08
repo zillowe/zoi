@@ -96,14 +96,16 @@ fn main() {
             Some(&plugin_manager),
             Some(&auto_install)
         ) {
-            eprintln!("{}: {}", "Shim Error".red().bold(), e);
+            eprintln!("{}: {e:#}", "Shim Error".red().bold());
             std::process::exit(1);
         }
         return;
     }
 
+    // `{:#}` prints every cause ("failed to unpack x: No space left on
+    // device"), not only the outermost.
     if let Err(e) = zoi_cli::cli::run() {
-        eprintln!("{}: {}", "Error".red().bold(), e);
+        eprintln!("{}: {e:#}", "Error".red().bold());
         std::process::exit(1);
     }
 }

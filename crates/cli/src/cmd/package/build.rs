@@ -159,7 +159,7 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
         }
         args.method = "bwrap".to_string();
 
-        let temp = tempfile::Builder::new().prefix("zoi-pure-").tempdir()?;
+        let temp = PureSysroot::create()?;
         println!(
             "{} Initializing pure build environment in {}...",
             "::".bold().blue(),
@@ -324,6 +324,126 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
 /// for a `--pure` build, on every exit path.
 struct PureEnvGuard;
 
+/// The name of the file in a `--pure` sysroot recording the process that
+/// made it, so a later build can tell an abandoned one (Ctrl-C) from one in
+/// use.
+const PURE_OWNER_FILE: &str = ".zoi-pure-owner";
+
+/// A `--pure` build's sysroot directory, removed when dropped.
+///
+/// Packages install read-only directories (`ca-certificates`' extracted
+/// `cadir`), which a plain recursive removal cannot empty, so the sysroot
+/// was left behind after every build; this makes directories writable
+/// first.
+struct PureSysroot {
+    /// The sysroot directory.
+    path: PathBuf
+}
+
+impl PureSysroot {
+    /// Creates a sysroot directory: in `$TMPDIR` when set, otherwise in
+    /// `/var/tmp`, on disk (a sysroot and the build tree inside it can take
+    /// gigabytes, and `/tmp` is often in memory). Sysroots of earlier builds
+    /// whose process is gone are removed first.
+    fn create() -> Result<Self> {
+        let base = pure_sysroot_base();
+        remove_abandoned_sysroots(&base);
+        let path = tempfile::Builder::new()
+            .prefix("zoi-pure-")
+            .tempdir_in(&base)?
+            .keep();
+        std::fs::write(
+            path.join(PURE_OWNER_FILE),
+            std::process::id().to_string()
+        )?;
+        Ok(Self { path })
+    }
+
+    /// The sysroot directory.
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for PureSysroot {
+    fn drop(&mut self) {
+        remove_tree(&self.path);
+    }
+}
+
+/// Where `--pure` sysroots are made (see [`PureSysroot::create`]).
+fn pure_sysroot_base() -> PathBuf {
+    if std::env::var_os("TMPDIR").is_some() {
+        return std::env::temp_dir();
+    }
+    let var_tmp = PathBuf::from("/var/tmp");
+    if tempfile::tempfile_in(&var_tmp).is_ok() {
+        return var_tmp;
+    }
+    std::env::temp_dir()
+}
+
+/// Removes the sysroots in `base` that earlier `--pure` builds of this user
+/// left behind (interrupted with Ctrl-C, say): those whose recorded process
+/// no longer runs. Ones in use, or without a record, are left alone.
+fn remove_abandoned_sysroots(base: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("zoi-pure-") {
+            continue;
+        }
+        let Some(pid) = std::fs::read_to_string(path.join(PURE_OWNER_FILE))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+        else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mine = entry
+                .metadata()
+                .is_ok_and(|meta| meta.uid() == nix::unistd::getuid().as_raw());
+            let gone = matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                Err(nix::errno::Errno::ESRCH)
+            );
+            if mine && gone {
+                remove_tree(&path);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
+}
+
+/// Removes `path` and everything in it, first making its directories
+/// writable (and searchable) by their owner, which a read-only directory
+/// otherwise prevents. Errors are ignored: this is cleanup.
+fn remove_tree(path: &std::path::Path) {
+    #[cfg(unix)]
+    for entry in walkdir::WalkDir::new(path)
+        .into_iter()
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_type().is_dir())
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = entry.metadata() {
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                let _ = std::fs::set_permissions(
+                    entry.path(),
+                    std::fs::Permissions::from_mode(mode | 0o700)
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(path);
+}
+
 impl Drop for PureEnvGuard {
     fn drop(&mut self) {
         crate::pkg::sysroot::set_host_managers_denied(false);
@@ -452,4 +572,65 @@ pub fn collect_build_dependencies(
         dep_sets.push(unique);
     }
     Ok(dep_sets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PURE_OWNER_FILE, remove_abandoned_sysroots, remove_tree};
+
+    /// A read-only directory (as `ca-certificates`' `cadir`) is removed with
+    /// the rest; a plain recursive removal left it behind.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_directories_are_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let root = base.path().join("zoi-pure-test");
+        let cadir = root.join("etc/ca-certificates/extracted/cadir");
+        std::fs::create_dir_all(&cadir).expect("mkdir");
+        std::fs::write(cadir.join("cert.pem"), "cert").expect("write");
+        std::fs::set_permissions(
+            &cadir,
+            std::fs::Permissions::from_mode(0o555)
+        )
+        .expect("chmod");
+
+        remove_tree(&root);
+        assert!(!root.exists());
+    }
+
+    /// Sysroots whose build process is gone are removed; one in use, and
+    /// anything else in the directory, are left alone.
+    #[cfg(unix)]
+    #[test]
+    fn only_abandoned_sysroots_are_removed() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let abandoned = base.path().join("zoi-pure-abandoned");
+        let in_use = base.path().join("zoi-pure-in-use");
+        let unrecorded = base.path().join("zoi-pure-unrecorded");
+        let other = base.path().join("something-else");
+        for dir in [&abandoned, &in_use, &unrecorded, &other] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        // A process that has exited.
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let gone = child.id();
+        child.wait().expect("wait");
+        std::fs::write(abandoned.join(PURE_OWNER_FILE), gone.to_string())
+            .expect("write");
+        std::fs::write(
+            in_use.join(PURE_OWNER_FILE),
+            std::process::id().to_string()
+        )
+        .expect("write");
+
+        remove_abandoned_sysroots(base.path());
+        assert!(!abandoned.exists());
+        assert!(in_use.exists());
+        assert!(unrecorded.exists());
+        assert!(other.exists());
+    }
 }
