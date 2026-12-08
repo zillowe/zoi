@@ -4,6 +4,16 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.32.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.32.1) - 2026-12-08
+
+### ✨ Features
+
+- [`92d3a433`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/92d3a433e2c0508c2b25ec6fe398342002a7fbb6) *(pgp)* Sign standard input and write armored signatures to standard output
+
+### 🩹 Bug Fixes
+
+- [`3a571fbd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3a571fbd248572b7ba4957e18b23420b99ad3fbf) *(uninstall)* Remove the completion links of completions a recipe staged
+
 ## [Prod. Release 1.32.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.32.0) - 2026-12-08
 
 ### ✨ Features
