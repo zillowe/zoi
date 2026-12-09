@@ -42,5 +42,7 @@ pub fn run(
         pm.set_context(chosen.scope)?;
         pm.trigger_hook("on_rollback", None)?;
     }
-    pkg::rollback::run(&pkg::local::installed_manifest_source(&chosen), yes)
+    // The installation chosen above, in its own scope: a source string
+    // would be looked up in every scope again.
+    pkg::rollback::run_installed(&chosen, yes)
 }

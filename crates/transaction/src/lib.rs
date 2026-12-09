@@ -685,6 +685,8 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
                             e
                         );
                         rollback_failed = true;
+                    } else {
+                        rollback::restore_saved_configs(manifest);
                     }
                     continue;
                 }
@@ -845,6 +847,8 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
                             e
                         );
                         rollback_failed = true;
+                    } else {
+                        rollback::restore_saved_configs(old_manifest);
                     }
                     continue;
                 }

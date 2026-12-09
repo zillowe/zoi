@@ -65,16 +65,42 @@ pub fn run(
         package_name.cyan().bold()
     );
 
-    let _request = resolve::parse_source_string(package_name)?;
-    let (pkg, current_version, _, _, registry_handle, _, _) =
-        resolve::resolve_package_and_version(package_name, None, true, false)?;
+    // The installation to downgrade, in whichever scope it is: its store
+    // holds the versions to offer, and the downgrade installs there.
+    let request = resolve::parse_source_string(package_name)?;
+    let mut candidates = Vec::new();
+    for scope in [
+        types::Scope::User,
+        types::Scope::System,
+        types::Scope::Project
+    ] {
+        candidates
+            .extend(local::find_installed_manifests_matching(&request, scope)?);
+    }
+    if candidates.is_empty() {
+        return Err(anyhow!(
+            "Package '{package_name}' is not installed. Use 'zoi install' \
+             instead."
+        ));
+    }
+    let installed = crate::cmd::installed_select::choose_installed_manifest(
+        package_name,
+        &candidates,
+        yes
+    )?;
+    // The full version (`[epoch_]version-revision`), as the store and the
+    // cache name versions.
+    let current_version = installed.store_version();
+    let handle = installed.registry_handle.as_str();
 
     let mut versions = HashSet::new();
 
-    let handle = registry_handle.as_deref().unwrap_or("local");
-    if let Ok(package_dir) =
-        local::get_package_dir(types::Scope::User, handle, &pkg.repo, &pkg.name)
-        && let Ok(entries) = fs::read_dir(package_dir)
+    if let Ok(package_dir) = local::get_package_dir(
+        installed.scope,
+        handle,
+        &installed.repo,
+        &installed.name
+    ) && let Ok(entries) = fs::read_dir(package_dir)
     {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -83,6 +109,12 @@ pub fn run(
                 && v_str != "latest"
                 && v_str != "dependents"
                 && parse_full_version(v_str).is_some()
+                // Other sub-packages' builds are not this one's.
+                && local::find_store_manifest(
+                    &path,
+                    installed.sub_package.as_deref()
+                )
+                .is_some()
             {
                 versions.insert(v_str.to_string());
             }
@@ -95,15 +127,30 @@ pub fn run(
     {
         for entry in entries.flatten() {
             let filename = entry.file_name().to_string_lossy().to_string();
-            if let Some(v_str) =
-                version_from_cached_archive(&filename, &pkg.name, &platform)
-            {
+            if let Some(v_str) = version_from_cached_archive(
+                &filename,
+                &installed.name,
+                &platform
+            ) {
                 versions.insert(v_str);
             }
         }
     }
 
-    if let Some(versions_map) = &pkg.versions {
+    // The recipe's channels, when it is still in a registry.
+    let recipe = resolve::resolve_package_and_version(
+        &local::installed_manifest_source(&installed)
+            .rsplit_once('@')
+            .map_or_else(String::new, |(source, _)| source.to_string()),
+        Some(installed.scope),
+        true,
+        false
+    )
+    .ok()
+    .map(|resolved| resolved.0);
+    if let Some(versions_map) =
+        recipe.as_ref().and_then(|p| p.versions.as_ref())
+    {
         for channel in versions_map.keys() {
             if channel != "stable" {
                 versions.insert(format!("@{channel}"));
@@ -114,7 +161,7 @@ pub fn run(
     if versions.is_empty() {
         return Err(anyhow!(
             "No other versions found for '{}' in local store or cache.",
-            pkg.name
+            installed.name
         ));
     }
 
@@ -135,7 +182,7 @@ pub fn run(
         return Err(anyhow!(
             "Downgrade requires interactive version selection. Use 'zoi \
              install {}@<version>' for non-interactive scripts.",
-            pkg.name
+            installed.name
         ));
     }
 
@@ -159,9 +206,9 @@ pub fn run(
     // tell a version from the `@` of `@core/zoi` or `#zoidberg@core/zoi`.
     let install_source = local::package_source_string(
         handle,
-        &pkg.repo,
-        &pkg.name,
-        pkg.sub_package.as_deref(),
+        &installed.repo,
+        &installed.name,
+        installed.sub_package.as_deref(),
         selected_version
     );
 
@@ -177,7 +224,11 @@ Initiating install for {}...",
         true,
         false,
         yes,
-        Some(crate::cli::InstallScope::User),
+        Some(match installed.scope {
+            types::Scope::User => crate::cli::InstallScope::User,
+            types::Scope::System => crate::cli::InstallScope::System,
+            types::Scope::Project => crate::cli::InstallScope::Project
+        }),
         false,
         false,
         false,

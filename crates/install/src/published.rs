@@ -200,6 +200,28 @@ pub fn previous_versions(
     found
 }
 
+/// `node` at the earlier build `old`, which the recipe's history evaluated:
+/// the whole recipe of that build (epoch, sub-packages, binaries,
+/// dependencies...), not the newer recipe with another version number,
+/// which would name an archive with the wrong epoch or contents. What the
+/// resolver decided for the node (its repository, scope, sub-package and
+/// whether it is a private install) is kept.
+fn node_for_previous(node: &InstallNode, old: types::Package) -> InstallNode {
+    let mut candidate = node.clone();
+    let mut pkg = old;
+    pkg.repo.clone_from(&node.pkg.repo);
+    pkg.scope = node.pkg.scope;
+    pkg.sub_package.clone_from(&node.pkg.sub_package);
+    pkg.install_private = node.pkg.install_private;
+    if let Some(version) = &pkg.version {
+        candidate.version.clone_from(version);
+    }
+    candidate.revision.clone_from(&pkg.revision);
+    candidate.description.clone_from(&pkg.description);
+    candidate.pkg = pkg;
+    candidate
+}
+
 /// For a `--pure` sysroot: when `node`'s archive is missing from the
 /// registry, the node and action that install its last published version
 /// instead, found in the recipe's Git history (see the module documentation).
@@ -227,11 +249,7 @@ pub fn last_published_fallback(
     );
     for old in previous {
         let version = old.version.clone()?;
-        let mut candidate = node.clone();
-        candidate.version.clone_from(&version);
-        candidate.revision.clone_from(&old.revision);
-        candidate.pkg.version = Some(version.clone());
-        candidate.pkg.revision.clone_from(&old.revision);
+        let candidate = node_for_previous(node, old);
         let Ok(Some(info)) = crate::util::find_prebuilt_info(&candidate) else {
             continue;
         };
@@ -261,4 +279,65 @@ pub fn last_published_fallback(
         ));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_previous_build_keeps_its_own_recipe() {
+        let newer = types::Package {
+            name: "glibc".to_string(),
+            repo: "core".to_string(),
+            version: Some("2.41".to_string()),
+            revision: "1".to_string(),
+            epoch: 1,
+            bins: Some(vec!["ldd".to_string(), "new-tool".to_string()]),
+            sub_packages: Some(vec!["dev".to_string(), "libs".to_string()]),
+            sub_package: Some("dev".to_string()),
+            scope: types::Scope::System,
+            ..Default::default()
+        };
+        let node = InstallNode {
+            pkg: newer,
+            version: "2.41".to_string(),
+            revision: "1".to_string(),
+            sub_package: Some("dev".to_string()),
+            repo_type: "official".to_string(),
+            description: "new".to_string(),
+            reason: types::InstallReason::Direct,
+            source: String::new(),
+            registry_handle: "zoidberg".to_string(),
+            chosen_options: Vec::new(),
+            chosen_optionals: Vec::new(),
+            dependencies: Vec::new(),
+            git_sha: None
+        };
+        let older = types::Package {
+            name: "glibc".to_string(),
+            repo: "somewhere-else".to_string(),
+            version: Some("2.40".to_string()),
+            revision: "3".to_string(),
+            epoch: 0,
+            description: "old".to_string(),
+            bins: Some(vec!["ldd".to_string()]),
+            sub_packages: Some(vec!["dev".to_string()]),
+            ..Default::default()
+        };
+
+        let candidate = node_for_previous(&node, older);
+
+        assert_eq!(candidate.version, "2.40");
+        assert_eq!(candidate.revision, "3");
+        assert_eq!(candidate.pkg.epoch, 0, "the old build's epoch");
+        assert_eq!(candidate.pkg.bins, Some(vec!["ldd".to_string()]));
+        assert_eq!(candidate.pkg.sub_packages, Some(vec!["dev".to_string()]));
+        assert_eq!(candidate.description, "old");
+        // What the resolver decided is kept.
+        assert_eq!(candidate.pkg.repo, "core");
+        assert_eq!(candidate.pkg.scope, types::Scope::System);
+        assert_eq!(candidate.pkg.sub_package.as_deref(), Some("dev"));
+        assert_eq!(candidate.store_version(), "2.40-3");
+    }
 }

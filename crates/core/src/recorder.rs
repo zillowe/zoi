@@ -10,14 +10,25 @@ use crate::types;
 /// the lockfile.
 static RECORD_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-/// Returns the path to the lockfile for the given scope.
+/// The user scope's lockfile, in the user's state directory. Before system
+/// packages had their own, it recorded those too.
+fn user_lockfile_path() -> Result<PathBuf> {
+    Ok(crate::utils::get_user_state_dir()?
+        .join("pkgs")
+        .join("zoi.lock"))
+}
+
+/// Returns the path to the lockfile for the given scope: `zoi.lock` in the
+/// project for project packages, next to the system store
+/// (`/var/lib/zoi/pkgs/zoi.lock` on Linux) for system packages, and in the
+/// user's state directory for user packages.
 fn get_lockfile_path(scope: types::Scope) -> Result<PathBuf> {
-    let path = if scope == types::Scope::Project {
-        std::env::current_dir()?.join("zoi.lock")
-    } else {
-        crate::utils::get_user_state_dir()?
+    let path = match scope {
+        types::Scope::Project => std::env::current_dir()?.join("zoi.lock"),
+        types::Scope::System => crate::utils::get_system_data_dir()
             .join("pkgs")
-            .join("zoi.lock")
+            .join("zoi.lock"),
+        types::Scope::User => user_lockfile_path()?
     };
 
     if let Some(parent) = path.parent() {
@@ -26,18 +37,87 @@ fn get_lockfile_path(scope: types::Scope) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Reads and parses the lockfile for the given scope.
-fn read_lockfile(scope: types::Scope) -> Result<types::ZoiLockV2> {
-    let path = get_lockfile_path(scope)?;
-    if !path.exists() || fs::read_to_string(&path)?.trim().is_empty() {
-        return Ok(types::ZoiLockV2 {
-            version: "2".to_string(),
-            ..Default::default()
-        });
+/// Reads and parses the lockfile at `path`; `None` when there is none (or
+/// it is empty).
+fn read_lockfile_at(path: &Path) -> Result<Option<types::ZoiLockV2>> {
+    if !path.exists() {
+        return Ok(None);
     }
     let content = fs::read_to_string(path)?;
-    let lockfile = serde_json::from_str(&content)?;
-    Ok(lockfile)
+    if content.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_str(&content)?))
+}
+
+/// Whether the package a lockfile entry records has an active build in the
+/// store of `scope`.
+fn installed_in(
+    scope: types::Scope,
+    detail: &types::LockPackageDetailV2
+) -> bool {
+    let Ok(store_base) = crate::utils::get_store_base_dir(scope) else {
+        return false;
+    };
+    let package_id = crate::utils::generate_package_id(
+        &detail.registry,
+        &detail.repo,
+        &detail.name
+    );
+    let latest = store_base
+        .join(crate::utils::get_package_dir_name(
+            &package_id,
+            &detail.name
+        ))
+        .join("latest");
+    latest.is_dir()
+}
+
+/// Reads and parses the lockfile for the given scope.
+///
+/// System packages used to be recorded in the user's lockfile. Until the
+/// system scope has a lockfile of its own, the entries of the user's that
+/// are installed in the system store are read as the system's; the first
+/// write moves them over (see [`write_lockfile`]).
+fn read_lockfile(scope: types::Scope) -> Result<types::ZoiLockV2> {
+    let empty = || types::ZoiLockV2 {
+        version: "2".to_string(),
+        ..Default::default()
+    };
+    if let Some(lockfile) = read_lockfile_at(&get_lockfile_path(scope)?)? {
+        return Ok(lockfile);
+    }
+    if scope != types::Scope::System {
+        return Ok(empty());
+    }
+    let Ok(Some(mut legacy)) =
+        user_lockfile_path().and_then(|path| read_lockfile_at(&path))
+    else {
+        return Ok(empty());
+    };
+    legacy
+        .installed_packages
+        .retain(|_, detail| installed_in(types::Scope::System, detail));
+    Ok(legacy)
+}
+
+/// After the system scope's lockfile was first written, drops the entries
+/// it took over from the user's lockfile (see [`read_lockfile`]) from the
+/// latter, unless the package is installed in the user scope as well.
+fn drop_migrated_entries(system: &types::ZoiLockV2) -> Result<()> {
+    let path = user_lockfile_path()?;
+    let Some(mut user) = read_lockfile_at(&path)? else {
+        return Ok(());
+    };
+    let before = user.installed_packages.len();
+    user.installed_packages.retain(|key, detail| {
+        !system.installed_packages.contains_key(key)
+            || installed_in(types::Scope::User, detail)
+    });
+    if user.installed_packages.len() != before {
+        fs::write(path, serde_json::to_string_pretty(&user)?)?;
+    }
+    Ok(())
 }
 
 /// Persists the state of the Zoi environment into the lockfile (`zoi.lock`).
@@ -82,8 +162,16 @@ fn write_lockfile(
         ));
     }
 
+    let first_system_write =
+        scope == types::Scope::System && read_lockfile_at(&path)?.is_none();
     let content = serde_json::to_string_pretty(lockfile)?;
     fs::write(path, content)?;
+    if first_system_write && let Err(e) = drop_migrated_entries(lockfile) {
+        eprintln!(
+            "Warning: could not remove the system packages from the user \
+             lockfile: {e}"
+        );
+    }
     Ok(())
 }
 
@@ -406,14 +494,26 @@ pub fn remove_package_from_record(
 /// Returns an error if reading the lockfile for any scope fails.
 pub fn get_recorded_packages() -> Result<Vec<types::LockPackageDetailV2>> {
     let mut all_packages = Vec::new();
-    for scope in [
-        types::Scope::User,
-        types::Scope::System,
-        types::Scope::Project
-    ] {
-        if let Ok(lockfile) = read_lockfile(scope) {
-            all_packages.extend(lockfile.installed_packages.into_values());
-        }
+    let system = read_lockfile(types::Scope::System).ok();
+    if let Ok(user) = read_lockfile(types::Scope::User) {
+        // A user lockfile from before system packages had their own may
+        // still hold them: they are the system's (read above) unless the
+        // package is installed for the user as well.
+        all_packages.extend(user.installed_packages.into_iter().filter_map(
+            |(key, detail)| {
+                let systems = system.as_ref().is_some_and(|system| {
+                    system.installed_packages.contains_key(&key)
+                });
+                (!systems || installed_in(types::Scope::User, &detail))
+                    .then_some(detail)
+            }
+        ));
+    }
+    if let Some(system) = system {
+        all_packages.extend(system.installed_packages.into_values());
+    }
+    if let Ok(project) = read_lockfile(types::Scope::Project) {
+        all_packages.extend(project.installed_packages.into_values());
     }
     Ok(all_packages)
 }

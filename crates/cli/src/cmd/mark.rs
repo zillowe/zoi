@@ -8,12 +8,17 @@ use crate::pkg::{db, local, recorder, resolve, types};
 
 /// Runs the `mark` command.
 ///
+/// Only the installed package is consulted: its manifest, database row and
+/// lockfile entry get the new reason, and nothing else about them changes,
+/// so a package whose recipe has since changed (or left the registry) is
+/// marked as it is installed.
+///
 /// # Errors
 ///
 /// Returns an error if:
 /// - Neither `--as-dependency` nor `--as-explicit` is provided.
-/// - Package name parsing or resolution fails.
-/// - Updating the manifest reason or database fails.
+/// - Package name parsing fails.
+/// - Updating the manifest reason fails.
 pub fn run(
     package_names: &[String],
     as_dependency: bool,
@@ -41,27 +46,6 @@ pub fn run(
         println!("Marking '{}' as {}...", name.blue().bold(), reason_str);
 
         let request = resolve::parse_source_string(name)?;
-        let (pkg, _, _, _, registry_handle, _, _) =
-            resolve::resolve_package_and_version(name, None, true, false)?;
-        let installed_source = if let Some(sub) = request.sub_package.as_deref()
-        {
-            format!(
-                "#{}@{}/{}:{}",
-                registry_handle.as_deref().unwrap_or("local"),
-                pkg.repo,
-                pkg.name,
-                sub
-            )
-        } else {
-            format!(
-                "#{}@{}/{}",
-                registry_handle.as_deref().unwrap_or("local"),
-                pkg.repo,
-                pkg.name
-            )
-        };
-        let installed_request =
-            resolve::parse_source_string(&installed_source)?;
         let mut candidates = Vec::new();
         for scope in [
             types::Scope::User,
@@ -69,9 +53,15 @@ pub fn run(
             types::Scope::Project
         ] {
             candidates.extend(local::find_installed_manifests_matching(
-                &installed_request,
-                scope
+                &request, scope
             )?);
+        }
+        if candidates.is_empty() {
+            eprintln!(
+                "{}: Package '{name}' is not installed.",
+                "Error".red().bold()
+            );
+            continue;
         }
 
         let manifest =
@@ -86,36 +76,61 @@ pub fn run(
                     continue;
                 }
             };
-        let scope = manifest.scope;
 
         local::update_manifest_reason(&manifest, new_reason.clone())?;
-
-        let handle = registry_handle
-            .as_deref()
-            .unwrap_or(&manifest.registry_handle);
-        let mut db_pkg = pkg.clone();
-        db_pkg.repo.clone_from(&manifest.repo);
-        db_pkg.scope = manifest.scope;
-        db_pkg.sub_package.clone_from(&manifest.sub_package);
-        if let Ok(conn) = db::open_connection("local") {
-            let _ = db::update_package(
-                &conn,
-                &db_pkg,
-                handle,
-                Some(scope),
-                manifest.sub_package.as_deref(),
-                Some(&new_reason)
-            );
-        }
-
+        record_reason_in_db(&manifest, &new_reason);
         let _ = recorder::update_package_reason(&manifest, &new_reason);
 
         println!(
             "Successfully marked '{}' as {}.",
-            pkg.name.cyan(),
+            local::installed_manifest_source(&manifest).cyan(),
             reason_str
         );
     }
 
     Ok(())
+}
+
+/// Sets the install reason of the database row of the package `manifest`
+/// describes, leaving the rest of the row as it is. A package without a row
+/// gets one, written from its manifest.
+fn record_reason_in_db(
+    manifest: &types::InstallManifest,
+    reason: &types::InstallReason
+) {
+    let Ok(conn) = db::open_connection("local") else {
+        return;
+    };
+    let reason_str = match reason {
+        types::InstallReason::Direct => "direct".to_string(),
+        types::InstallReason::Dependency { parent } => {
+            format!("dependency:{parent}")
+        }
+    };
+    let scope = format!("{:?}", manifest.scope).to_lowercase();
+    let updated = conn.execute(
+        "UPDATE packages SET reason = ?1 WHERE name = ?2 AND sub_package IS \
+         ?3 AND repo = ?4 AND scope IS ?5 AND registry IS ?6",
+        (
+            reason_str,
+            &manifest.name,
+            manifest.sub_package.as_deref(),
+            &manifest.repo,
+            scope,
+            &manifest.registry_handle
+        )
+    );
+    if matches!(updated, Ok(0)) {
+        let mut pkg = manifest.clone().into_package();
+        pkg.revision.clone_from(&manifest.revision);
+        pkg.description.clone_from(&manifest.description);
+        let _ = db::update_package(
+            &conn,
+            &pkg,
+            &manifest.registry_handle,
+            Some(manifest.scope),
+            manifest.sub_package.as_deref(),
+            Some(reason)
+        );
+    }
 }

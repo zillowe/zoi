@@ -281,27 +281,435 @@ fn apply_moves_and_obsoletes(
     Ok(())
 }
 
+/// The installed build among `targets` (the packages an upgrade replaces)
+/// that `node` is the new build of, if any.
+fn target_of<'a>(
+    node: &install::resolver::InstallNode,
+    targets: &'a [types::InstallManifest]
+) -> Option<&'a types::InstallManifest> {
+    targets.iter().find(|t| {
+        t.name.eq_ignore_ascii_case(&node.pkg.name)
+            && t.repo.eq_ignore_ascii_case(&node.pkg.repo)
+            && t.sub_package == node.sub_package
+    })
+}
+
+/// `name` or `name:sub`, for messages.
+fn manifest_label(manifest: &types::InstallManifest) -> String {
+    match &manifest.sub_package {
+        Some(sub) => format!("{}:{sub}", manifest.name),
+        None => manifest.name.clone()
+    }
+}
+
+/// The installations an upgrade of the installed package `manifest`
+/// replaces: `manifest` itself and, for a sub-package of a split package,
+/// every other sub-package of that package installed in the same scope that
+/// `new_pkg` (its new version, at `new_version`) still provides and is
+/// newer for.
+///
+/// The sub-packages of a package share its store directory and its single
+/// `latest` link, so they are upgraded together: upgrading one alone would
+/// point `latest` at a version directory without the others, hiding them.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages of the scope cannot be read.
+pub fn upgrade_targets(
+    manifest: &types::InstallManifest,
+    new_pkg: &types::Package,
+    new_version: &str
+) -> Result<Vec<types::InstallManifest>> {
+    let mut targets = vec![manifest.clone()];
+    if manifest.sub_package.is_none() {
+        return Ok(targets);
+    }
+    for sibling in local::get_installed_manifests_in_scope(manifest.scope)? {
+        let Some(sub) = &sibling.sub_package else {
+            continue;
+        };
+        if sibling.sub_package == manifest.sub_package
+            || !sibling.name.eq_ignore_ascii_case(&manifest.name)
+            || !sibling.repo.eq_ignore_ascii_case(&manifest.repo)
+            || !sibling
+                .registry_handle
+                .eq_ignore_ascii_case(&manifest.registry_handle)
+            || new_pkg
+                .sub_packages
+                .as_ref()
+                .is_some_and(|subs| !subs.contains(sub))
+            || !zoi_core::version::is_newer(
+                zoi_core::version::FullVersion::new(
+                    sibling.epoch,
+                    &sibling.version,
+                    &sibling.revision
+                ),
+                zoi_core::version::FullVersion::new(
+                    new_pkg.epoch,
+                    new_version,
+                    &new_pkg.revision
+                )
+            )
+        {
+            continue;
+        }
+        targets.push(sibling);
+    }
+    Ok(targets)
+}
+
+/// The request for the installed package `manifest`, without a version:
+/// `#handle@repo/name[:sub]`.
+fn unversioned_source(manifest: &types::InstallManifest) -> String {
+    match &manifest.sub_package {
+        Some(sub) => format!(
+            "#{}@{}/{}:{sub}",
+            manifest.registry_handle, manifest.repo, manifest.name
+        ),
+        None => format!(
+            "#{}@{}/{}",
+            manifest.registry_handle, manifest.repo, manifest.name
+        )
+    }
+}
+
+/// Keeps the install reason of the build an upgrade replaced (`old`) on
+/// the new build `new`: in its manifest, its lockfile entry and `new`
+/// itself. The installer records the resolver's reason, and the resolver
+/// makes every package it is asked for a direct install, which would turn
+/// each upgraded dependency into an explicitly installed package.
+pub fn keep_install_reason(
+    old: &types::InstallManifest,
+    new: &mut types::InstallManifest
+) {
+    if new.reason == old.reason {
+        return;
+    }
+    new.reason = old.reason.clone();
+    // Without root the system store is written by `zoi helper
+    // finish-upgrade` (see `finish_upgrades`).
+    if zoi_core::utils::system_scope_needs_escalation(new.scope) {
+        return;
+    }
+    write_install_reason(new, &old.reason);
+}
+
+/// Writes `new`'s (kept) install reason to its manifest and lockfile entry.
+fn write_install_reason(
+    new: &types::InstallManifest,
+    reason: &types::InstallReason
+) {
+    if let Err(e) = local::write_manifest(new) {
+        eprintln!(
+            "{}: could not keep the install reason of '{}': {e}",
+            "Warning".yellow(),
+            manifest_label(new)
+        );
+    }
+    let _ = crate::pkg::recorder::update_package_reason(new, reason);
+}
+
+/// Removes the dependent links the replaced build `old` recorded on its
+/// dependencies (`#handle@repo/name[:sub]@old-version`); the new build
+/// linked itself when it was installed. A build of the same version (a new
+/// revision) has the same link, which is kept.
+pub fn unlink_old_build(
+    old: &types::InstallManifest,
+    new: &types::InstallManifest
+) {
+    let old_id = local::installed_manifest_source(old);
+    if old_id.eq_ignore_ascii_case(&local::installed_manifest_source(new)) {
+        return;
+    }
+    for dependency in &old.installed_dependencies {
+        let Some(source) = dependency.strip_prefix("zoi:") else {
+            continue;
+        };
+        let Ok(mut request) = resolve::parse_source_string(source) else {
+            continue;
+        };
+        request.version_spec = None;
+        let Ok(installed) =
+            local::find_installed_manifests_matching(&request, old.scope)
+        else {
+            continue;
+        };
+        for dep in installed {
+            if let Ok(dir) = local::get_package_dir(
+                dep.scope,
+                &dep.registry_handle,
+                &dep.repo,
+                &dep.name
+            ) {
+                let _ = local::remove_dependent(&dir, &old_id);
+            }
+        }
+    }
+}
+
+/// Installs an upgrade's dependency graph in `transaction`.
+///
+/// Each node is recorded as pending before it is installed, then as an
+/// operation: an upgrade of the installed build among `targets` it
+/// replaces, or an install for a package the upgrade adds (a new
+/// dependency), so rolling the transaction back removes what it added as
+/// well as restoring what it replaced. Upgraded packages keep their install
+/// reason (see [`keep_install_reason`]).
+///
+/// Returns each replaced build with its new one.
+///
+/// # Errors
+///
+/// Returns an error if a package fails to install, the transaction log
+/// cannot be written, or a target got no new build; what was installed is
+/// recorded, for the caller to roll back.
+fn install_upgrade_graph(
+    graph: &install::resolver::DependencyGraph,
+    install_plan: &HashMap<String, install::plan::InstallAction>,
+    targets: &[types::InstallManifest],
+    transaction: &Mutex<types::Transaction>,
+    m: &MultiProgress,
+    yes: bool,
+    verbose: bool
+) -> Result<Vec<(types::InstallManifest, types::InstallManifest)>> {
+    let lock = || {
+        transaction
+            .lock()
+            .map_err(|e| anyhow!("mutex poisoned: {e}"))
+    };
+    let mut upgrades = Vec::new();
+    for stage in graph.toposort()? {
+        for pkg_id in stage {
+            let node = graph.nodes.get(&pkg_id).ok_or_else(|| {
+                anyhow!("Package node '{pkg_id}' missing from graph")
+            })?;
+            let Some(action) = install_plan.get(&pkg_id) else {
+                continue;
+            };
+            let target = target_of(node, targets);
+            let intent = if target.is_some() {
+                "upgrade"
+            } else {
+                "install"
+            };
+            transaction::record_pending(&mut *lock()?, node.pending(intent)?)?;
+            let mut installed = install::installer::install_node(
+                node,
+                action,
+                Some(m),
+                None,
+                yes,
+                true,
+                true,
+                verbose,
+                false
+            )?;
+            if let Some(old) = target {
+                keep_install_reason(old, &mut installed);
+                transaction::record_operation(
+                    &mut *lock()?,
+                    types::TransactionOperation::Upgrade {
+                        old_manifest: Box::new(old.clone()),
+                        new_manifest: Box::new(installed.clone())
+                    }
+                )?;
+                upgrades.push((old.clone(), installed));
+            } else {
+                transaction::record_operation(
+                    &mut *lock()?,
+                    types::TransactionOperation::Install {
+                        manifest: Box::new(installed)
+                    }
+                )?;
+            }
+        }
+    }
+    if let Some(missing) = targets.iter().find(|t| {
+        !upgrades.iter().any(|(old, _)| {
+            old.name == t.name
+                && old.repo == t.repo
+                && old.sub_package == t.sub_package
+        })
+    }) {
+        return Err(anyhow!(
+            "no new version of '{}' was installed",
+            manifest_label(missing)
+        ));
+    }
+    Ok(upgrades)
+}
+
+/// What is left to do once an upgrade of one package (its sub-packages
+/// included) is committed: the changed configuration is carried over, the
+/// replaced builds' dependent links are removed, the database records the
+/// new builds with their old install reasons, old versions are cleaned up
+/// and the post-upgrade hooks run.
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be carried over, old
+/// versions cannot be cleaned up, or a post-upgrade hook fails.
+fn finish_upgrades(
+    upgrades: &[(types::InstallManifest, types::InstallManifest)],
+    new_pkg: &types::Package,
+    quiet: bool
+) -> Result<()> {
+    let store_work = FinishUpgrade {
+        upgrades: upgrades.to_vec(),
+        rollback: new_pkg.rollback,
+        hooks: new_pkg.hooks.clone(),
+        quiet,
+        write_reasons: false
+    };
+    let escalate = upgrades.iter().any(|(_, new)| {
+        zoi_core::utils::system_scope_needs_escalation(new.scope)
+    });
+    if escalate {
+        crate::pkg::helper::run_helper_as_root(
+            "finish-upgrade",
+            &FinishUpgrade {
+                write_reasons: true,
+                ..store_work
+            }
+        )?;
+    } else {
+        finish_upgrades_in_store(&store_work)?;
+    }
+
+    for (old_manifest, new_manifest) in upgrades {
+        if let Ok(conn) = db::open_connection("local") {
+            let _ = db::update_package(
+                &conn,
+                new_pkg,
+                &new_manifest.registry_handle,
+                Some(new_manifest.scope),
+                new_manifest.sub_package.as_deref(),
+                Some(&old_manifest.reason)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The store side of finishing an upgrade, run as root through `zoi helper
+/// finish-upgrade` when the system store needs it.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FinishUpgrade {
+    /// Each replaced build with its new one.
+    pub upgrades: Vec<(types::InstallManifest, types::InstallManifest)>,
+    /// The recipe's `rollback` flag (keep previous versions; unset means
+    /// the global setting).
+    pub rollback: Option<bool>,
+    /// The new recipe's hooks (post-upgrade runs here).
+    pub hooks: Option<types::Hooks>,
+    /// Print less.
+    pub quiet: bool,
+    /// Write the kept install reasons too (they could not be written
+    /// without root).
+    pub write_reasons: bool
+}
+
+/// Carries changed configuration over, removes the replaced builds'
+/// dependent links, cleans old versions up and runs the post-upgrade hooks:
+/// everything that writes the store.
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be carried over, old
+/// versions cannot be cleaned up, or a post-upgrade hook fails.
+pub fn finish_upgrades_in_store(work: &FinishUpgrade) -> Result<()> {
+    let quiet = work.quiet;
+    for (old_manifest, new_manifest) in &work.upgrades {
+        if work.write_reasons {
+            write_install_reason(new_manifest, &old_manifest.reason);
+        }
+        if let Some(backup_files) = &old_manifest.backup {
+            if !quiet {
+                println!(
+                    "Restoring configuration for {}...",
+                    manifest_label(old_manifest).cyan()
+                );
+            }
+            let old_version_dir = local::get_package_version_dir(
+                old_manifest.scope,
+                &old_manifest.registry_handle,
+                &old_manifest.repo,
+                &old_manifest.name,
+                &old_manifest.store_version()
+            )?;
+            let new_version_dir = local::get_package_version_dir(
+                new_manifest.scope,
+                &new_manifest.registry_handle,
+                &new_manifest.repo,
+                &new_manifest.name,
+                &new_manifest.store_version()
+            )?;
+            handle_backup_files(
+                &old_version_dir,
+                &new_version_dir,
+                backup_files,
+                old_manifest.scope
+            )?;
+        }
+
+        unlink_old_build(old_manifest, new_manifest);
+    }
+
+    let Some((_, new_manifest)) = work.upgrades.first() else {
+        return Ok(());
+    };
+    cleanup_old_versions(
+        &new_manifest.name,
+        new_manifest.scope,
+        &new_manifest.repo,
+        &new_manifest.registry_handle,
+        work.rollback
+    )?;
+
+    if let Some(hooks) = &work.hooks {
+        hooks::run_hooks(
+            hooks,
+            hooks::HookType::PostUpgrade,
+            new_manifest.scope
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs a package's pre-upgrade hooks, as root through `zoi helper
+/// pre-upgrade-hooks` when a system package is upgraded without root.
+///
+/// # Errors
+///
+/// Returns an error if a hook fails.
+fn run_pre_upgrade_hooks(
+    hooks: &types::Hooks,
+    scope: types::Scope
+) -> Result<()> {
+    if zoi_core::utils::system_scope_needs_escalation(scope) {
+        crate::pkg::helper::run_helper_as_root("pre-upgrade-hooks", hooks)
+    } else {
+        hooks::run_hooks(hooks, hooks::HookType::PreUpgrade, scope)
+    }
+}
+
 /// Drops every package that is already installed from an upgrade's
-/// dependency graph, except the one being upgraded.
+/// dependency graph, except the ones being upgraded (`targets`).
 ///
 /// The resolver returns the whole dependency tree; without this, upgrading
 /// one package reinstalled every dependency, as `zoi install` would never
-/// do. A dependency that is out of date is upgraded as its own candidate.
-/// Edges from a dropped package are moved to the root, as `zoi install`
-/// does, so the remaining packages still install in order.
+/// do. A dependency that is out of date is upgraded as its own candidate
+/// (unless it is pinned). Edges from a dropped package are moved to the
+/// root, as `zoi install` does, so the remaining packages still install in
+/// order.
 fn drop_installed_dependencies(
     graph: &mut install::resolver::DependencyGraph,
-    target_name: &str,
-    target_repo: &str,
-    target_sub: Option<&str>,
+    targets: &[types::InstallManifest],
     scope: types::Scope
 ) -> Result<()> {
     let mut to_remove = Vec::new();
     for (pkg_id, node) in &graph.nodes {
-        if node.pkg.name == target_name
-            && node.pkg.repo == target_repo
-            && node.sub_package.as_deref() == target_sub
-        {
+        if target_of(node, targets).is_some() {
             continue;
         }
         let request = zoi_resolver::resolve::PackageRequest {
@@ -419,8 +827,24 @@ pub fn run_scoped(
         return Err(anyhow!("--plan-json requires --dry-run"));
     }
 
-    let expanded_package_names =
-        cmd_utils::expand_split_packages(package_names, "Updating")?;
+    // Each sub-package upgrade takes its installed siblings along (see
+    // `upgrade_targets`), so one is enough per package.
+    let mut seen_split_packages = HashSet::new();
+    let expanded_package_names: Vec<String> =
+        cmd_utils::expand_split_packages(package_names, "Updating")?
+            .into_iter()
+            .filter(|name| {
+                let Ok(request) = resolve::parse_source_string(name) else {
+                    return true;
+                };
+                request.sub_package.is_none()
+                    || seen_split_packages.insert((
+                        request.handle,
+                        request.repo,
+                        request.name.to_lowercase()
+                    ))
+            })
+            .collect();
 
     let mut succeeded = 0usize;
     let mut skipped = 0usize;
@@ -495,7 +919,9 @@ fn run_update_single_logic(
     let (new_pkg, new_version, _, _, registry_handle, _, _) =
         resolve::resolve_package_and_version(package_name, None, true, yes)?;
 
-    if pin::is_pinned(package_name)? {
+    // `zoi pin` records the package's name: the request may be `@repo/name`,
+    // `name:sub` or another spelling of it.
+    if pin::is_pinned(&new_pkg.name)? {
         if !plan_json {
             println!(
                 "Package '{}' is pinned. Skipping update.",
@@ -576,9 +1002,13 @@ fn run_update_single_logic(
         println!("{} Looking for conflicts...", "::".bold().blue());
     }
 
+    let targets = upgrade_targets(&old_manifest, &new_pkg, &new_version)?;
+    let sources: Vec<String> = std::iter::once(package_name.to_string())
+        .chain(targets.iter().skip(1).map(unversioned_source))
+        .collect();
     let (mut graph, non_zoi_deps) =
         install::resolver::resolve_dependency_graph(
-            &[package_name.to_string()],
+            &sources,
             Some(old_manifest.scope),
             true,
             yes,
@@ -587,13 +1017,7 @@ fn run_update_single_logic(
             true,
             None
         )?;
-    drop_installed_dependencies(
-        &mut graph,
-        &new_pkg.name,
-        &new_pkg.repo,
-        old_manifest.sub_package.as_deref(),
-        old_manifest.scope
-    )?;
+    drop_installed_dependencies(&mut graph, &targets, old_manifest.scope)?;
 
     if !plan_json {
         println!("{} Checking available disk space...", "::".bold().blue());
@@ -637,8 +1061,8 @@ fn run_update_single_logic(
     let config = config::read_config().unwrap_or_default();
 
     for (pkg_id, node) in &graph.nodes {
-        let is_requested = node.pkg.name == new_pkg.name
-            && node.sub_package == old_manifest.sub_package;
+        let target = target_of(node, &targets);
+        let is_requested = target.is_some();
 
         let request_source = local::package_source_string(
             &node.registry_handle,
@@ -654,14 +1078,11 @@ fn run_update_single_logic(
         )?;
 
         let (current_version_display, needs_update) = if installed.is_empty() {
-            if is_requested {
-                let display = if old_manifest.revision == "1" {
-                    old_manifest.version.clone()
+            if let Some(target) = target {
+                let display = if target.revision == "1" {
+                    target.version.clone()
                 } else {
-                    format!(
-                        "{}-{}",
-                        old_manifest.version, old_manifest.revision
-                    )
+                    format!("{}-{}", target.version, target.revision)
                 };
                 (Some(display), true)
             } else {
@@ -883,8 +1304,7 @@ fn run_update_single_logic(
         old_manifest.scope,
         yes,
         verbose,
-        &new_pkg.name,
-        &old_manifest,
+        &targets,
         &new_pkg,
         plan_json
     )?;
@@ -893,8 +1313,10 @@ fn run_update_single_logic(
 
 /// Executes the transactional part of the update process.
 ///
-/// This involves creating a transaction, installing new package versions,
-/// recording the operations, and committing the transaction.
+/// This involves creating a transaction, installing the new versions of
+/// `targets` (and the dependencies they newly need), recording the
+/// operations, and committing the transaction. A failure rolls everything
+/// back.
 fn perform_transaction(
     graph: &install::resolver::DependencyGraph,
     install_plan: &HashMap<String, install::plan::InstallAction>,
@@ -902,30 +1324,35 @@ fn perform_transaction(
     scope: types::Scope,
     yes: bool,
     verbose: bool,
-    target_pkg_name: &str,
-    old_manifest_ref: &types::InstallManifest,
+    targets: &[types::InstallManifest],
     new_pkg_ref: &types::Package,
     plan_json: bool
 ) -> Result<()> {
-    let mut transaction = transaction::begin()?;
-    let stages = graph.toposort()?;
-    let mut new_manifest_option: Option<types::InstallManifest> = None;
+    let transaction = Mutex::new(transaction::begin()?);
+    let transaction_id = transaction
+        .lock()
+        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+        .id
+        .clone();
     let m = MultiProgress::new();
 
     // Preserve the current kernel before any file is removed. Must precede the
     // install loop: upgrading the kernel package deletes the previous version,
     // and with it the last copy of the kernel this machine booted from.
-    if updates_running_kernel(old_manifest_ref) {
+    if targets.iter().any(updates_running_kernel) {
         retain_kernels_before_upgrade();
     }
     // Hooks that must see the old version before it is replaced.
     let _ = crate::pkg::hooks::global::run_pre_transaction_hooks(
-        &[old_manifest_ref],
+        &targets.iter().collect::<Vec<_>>(),
         "upgrade",
         scope
     );
     if plan_json {
         m.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+    if let Some(hooks) = &new_pkg_ref.hooks {
+        run_pre_upgrade_hooks(hooks, scope)?;
     }
 
     // Pre-install dependencies (non-zoi)
@@ -948,121 +1375,31 @@ fn perform_transaction(
         }
     }
 
-    for stage in stages {
-        for pkg_id in stage {
-            let node = graph.nodes.get(&pkg_id).ok_or_else(|| {
-                anyhow!("Package node '{pkg_id}' missing from graph")
-            })?;
-            if let Some(action) = install_plan.get(&pkg_id) {
-                let intent = if node.pkg.name == target_pkg_name {
-                    "upgrade"
-                } else {
-                    "install"
-                };
-                transaction::record_pending(
-                    &mut transaction,
-                    node.pending(intent)?
-                )?;
-                match install::installer::install_node(
-                    node,
-                    action,
-                    Some(&m),
-                    None,
-                    yes,
-                    true,
-                    true,
-                    verbose,
-                    false
-                ) {
-                    Ok(m) => {
-                        if m.name == target_pkg_name {
-                            new_manifest_option = Some(m);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("\nError: Update failed. Rolling back...");
-                        transaction::rollback(&transaction.id)?;
-                        return Err(anyhow!("Update failed: {e}"));
-                    }
-                }
-            }
+    let upgrades = match install_upgrade_graph(
+        graph,
+        install_plan,
+        targets,
+        &transaction,
+        &m,
+        yes,
+        verbose
+    ) {
+        Ok(upgrades) => upgrades,
+        Err(e) => {
+            eprintln!("\nError: Update failed. Rolling back...");
+            transaction::rollback(&transaction_id)?;
+            return Err(anyhow!("Update failed: {e}"));
         }
-    }
+    };
 
-    // Steps after the upgrade that failed: the command fails with them.
-    let mut problems = Vec::new();
-    if let Some(new_manifest) = new_manifest_option {
-        // Record and commit
-        transaction::record_operation(
-            &mut transaction,
-            types::TransactionOperation::Upgrade {
-                old_manifest: Box::new(old_manifest_ref.clone()),
-                new_manifest: Box::new(new_manifest.clone())
-            }
-        )?;
+    // Global hooks, alternatives and, for a kernel, its initramfs and boot
+    // entries. Steps after the upgrade that failed: the command fails with
+    // them.
+    let problems =
+        crate::cmd::post_transaction::run(&transaction_id, "upgrade", scope);
+    transaction::commit(&transaction_id)?;
 
-        // Global hooks, alternatives and, for a kernel, its initramfs and
-        // boot entries.
-        problems = crate::cmd::post_transaction::run(
-            &transaction.id,
-            "upgrade",
-            scope
-        );
-
-        transaction::commit(&transaction.id)?;
-
-        if let Some(backup_files) = &old_manifest_ref.backup {
-            println!("Restoring configuration files...");
-            let old_version_dir = local::get_package_version_dir(
-                old_manifest_ref.scope,
-                &old_manifest_ref.registry_handle,
-                &old_manifest_ref.repo,
-                &old_manifest_ref.name,
-                &old_manifest_ref.store_version()
-            )?;
-            let new_version_dir = local::get_package_version_dir(
-                new_manifest.scope,
-                &new_manifest.registry_handle,
-                &new_manifest.repo,
-                &new_manifest.name,
-                &new_manifest.store_version()
-            )?;
-
-            crate::pkg::merge::handle_backup_files(
-                &old_version_dir,
-                &new_version_dir,
-                backup_files,
-                old_manifest_ref.scope
-            )?;
-        }
-
-        // Cleanup and finish
-        cleanup_old_versions(
-            &new_manifest.name,
-            scope,
-            &new_manifest.repo,
-            &new_manifest.registry_handle
-        )?;
-
-        if let Ok(conn) = db::open_connection("local") {
-            let _ = db::update_package(
-                &conn,
-                new_pkg_ref,
-                &new_manifest.registry_handle,
-                Some(new_manifest.scope),
-                new_manifest.sub_package.as_deref(),
-                Some(&types::InstallReason::Direct)
-            );
-        }
-
-        if let Some(hooks) = &new_pkg_ref.hooks {
-            crate::pkg::hooks::run_hooks(
-                hooks,
-                crate::pkg::hooks::HookType::PostUpgrade,
-                new_manifest.scope
-            )?;
-        }
-    }
+    finish_upgrades(&upgrades, new_pkg_ref, plan_json)?;
 
     if !problems.is_empty() {
         return Err(crate::cmd::post_transaction::failure(
@@ -1138,9 +1475,9 @@ fn run_update_all_logic(
             )
         };
 
-        if pin::is_pinned(&source).unwrap_or(false)
-            || pin::is_pinned(&manifest.name).unwrap_or(false)
-        {
+        // `zoi pin` records the package's name; a pin covers every
+        // sub-package.
+        if pin::is_pinned(&manifest.name).unwrap_or(false) {
             pinned_sources.push(source);
             pb.inc(1);
             continue;
@@ -1429,16 +1766,41 @@ fn run_update_all_logic(
     }
 
     // --- Phase 2: Transactional Upgrade ---
+    // The sub-packages of one package are upgraded together, in one graph,
+    // so its `latest` link moves once (see `upgrade_targets`).
+    let mut groups: Vec<Vec<UpdateCandidate>> = Vec::new();
+    for candidate in candidates {
+        let m = &candidate.old_manifest;
+        let same_package = |other: &UpdateCandidate| {
+            let o = &other.old_manifest;
+            o.sub_package.is_some()
+                && m.sub_package.is_some()
+                && o.scope == m.scope
+                && o.registry_handle.eq_ignore_ascii_case(&m.registry_handle)
+                && o.repo.eq_ignore_ascii_case(&m.repo)
+                && o.name.eq_ignore_ascii_case(&m.name)
+        };
+        match groups
+            .iter_mut()
+            .find(|group| group.first().is_some_and(same_package))
+        {
+            Some(group) => group.push(candidate),
+            None => groups.push(vec![candidate])
+        }
+    }
+
     // Hooks that must see the old versions before they are replaced, once
     // for the whole upgrade (the same scope the PostTransaction run uses).
     let _ = crate::pkg::hooks::global::run_pre_transaction_hooks(
-        &candidates
+        &groups
             .iter()
+            .flatten()
             .map(|c| &c.old_manifest)
             .collect::<Vec<_>>(),
         "upgrade",
-        candidates
+        groups
             .first()
+            .and_then(|g| g.first())
             .map_or(types::Scope::User, |c| c.old_manifest.scope)
     );
     let transaction = Mutex::new(transaction::begin()?);
@@ -1448,297 +1810,109 @@ fn run_update_all_logic(
 
     let m = MultiProgress::new();
 
-    let upgraded =
-        candidates
-            .par_iter()
-            .try_for_each(|candidate| -> Result<()> {
-                println!(
-                    "\n{} Upgrading {} to {}...",
-                    "::".bold().blue(),
-                    candidate.source.cyan(),
-                    candidate.new_version.green()
-                );
+    let upgraded = groups.par_iter().try_for_each(|group| -> Result<()> {
+        let Some(first) = group.first() else {
+            return Ok(());
+        };
+        let sources: Vec<String> =
+            group.iter().map(|c| c.source.clone()).collect();
+        let targets: Vec<types::InstallManifest> =
+            group.iter().map(|c| c.old_manifest.clone()).collect();
+        let scope = first.old_manifest.scope;
+        let label = sources.join(", ");
+        let fail = |what: &str, e: &dyn std::fmt::Display| -> Result<()> {
+            eprintln!("{}: {what} for '{label}': {e}", "Error".red().bold());
+            failed_updates
+                .lock()
+                .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                .extend(sources.iter().cloned());
+            Ok(())
+        };
 
-                if let Some(hooks) = &candidate.new_pkg.hooks {
-                    hooks::run_hooks(
-                        hooks,
-                        hooks::HookType::PreUpgrade,
-                        candidate.old_manifest.scope
-                    )?;
-                }
+        println!(
+            "\n{} Upgrading {} to {}...",
+            "::".bold().blue(),
+            label.cyan(),
+            first.new_version.green()
+        );
 
-                let (mut graph, _) =
-                    match install::resolver::resolve_dependency_graph(
-                        std::slice::from_ref(&candidate.source),
-                        Some(candidate.old_manifest.scope),
-                        true,
-                        yes,
-                        false,
-                        None,
-                        false,
-                        None
-                    ) {
-                        Ok(res) => res,
-                        Err(e) => {
-                            eprintln!(
-                                "{}: Failed to resolve dependencies for '{}': \
-                                 {}",
-                                "Error".red().bold(),
-                                candidate.source,
-                                e
-                            );
-                            failed_updates
-                                .lock()
-                                .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                                .push(candidate.source.clone());
-                            return Ok(());
-                        }
-                    };
-                if let Err(e) = drop_installed_dependencies(
-                    &mut graph,
-                    &candidate.new_pkg.name,
-                    &candidate.new_pkg.repo,
-                    candidate.old_manifest.sub_package.as_deref(),
-                    candidate.old_manifest.scope
-                ) {
-                    eprintln!(
-                        "{}: Failed to read installed packages for '{}': {}",
-                        "Error".red().bold(),
-                        candidate.source,
-                        e
-                    );
-                    failed_updates
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push(candidate.source.clone());
-                    return Ok(());
-                }
+        if let Some(hooks) = &first.new_pkg.hooks {
+            run_pre_upgrade_hooks(hooks, scope)?;
+        }
 
-                if let Err(e) =
-                    zoi_install::preflight::check_policy_compliance(&graph)
-                {
-                    eprintln!(
-                        "{}: Policy check failed for '{}': {}",
-                        "Error".red().bold(),
-                        candidate.source,
-                        e
-                    );
-                    failed_updates
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push(candidate.source.clone());
-                    return Ok(());
-                }
+        let (mut graph, _) = match install::resolver::resolve_dependency_graph(
+            &sources,
+            Some(scope),
+            true,
+            yes,
+            false,
+            None,
+            false,
+            None
+        ) {
+            Ok(res) => res,
+            Err(e) => return fail("Failed to resolve dependencies", &e)
+        };
+        if let Err(e) = drop_installed_dependencies(&mut graph, &targets, scope)
+        {
+            return fail("Failed to read installed packages", &e);
+        }
+        if let Err(e) = zoi_install::preflight::check_policy_compliance(&graph)
+        {
+            return fail("Policy check failed", &e);
+        }
 
-                // ZoiOS-only dependencies the host provides are not installed.
-                let _ = zoi_install::compat::prune_host_provided(&mut graph);
-                let _ = zoi_install::compat::mark_private(&mut graph);
-                if let Err(e) =
-                    zoi_install::preflight::check_zoios_compliance(&graph)
-                {
-                    eprintln!(
-                        "{}: ZoiOS check failed for '{}': {}",
-                        "Error".red().bold(),
-                        candidate.source,
-                        e
-                    );
-                    failed_updates
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push(candidate.source.clone());
-                    return Ok(());
-                }
+        // ZoiOS-only dependencies the host provides are not installed.
+        let _ = zoi_install::compat::prune_host_provided(&mut graph);
+        let _ = zoi_install::compat::mark_private(&mut graph);
+        if let Err(e) = zoi_install::preflight::check_zoios_compliance(&graph) {
+            return fail("ZoiOS check failed", &e);
+        }
+        if let Err(e) = zoi_install::preflight::check_scope_compliance(&graph) {
+            return fail("Scope check failed", &e);
+        }
+        if let Err(e) =
+            zoi_install::preflight::check_for_vulnerabilities(&graph, yes)
+        {
+            return fail("Security check failed", &e);
+        }
 
-                if let Err(e) =
-                    zoi_install::preflight::check_scope_compliance(&graph)
-                {
-                    eprintln!(
-                        "{}: Scope check failed for '{}': {}",
-                        "Error".red().bold(),
-                        candidate.source,
-                        e
-                    );
-                    failed_updates
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push(candidate.source.clone());
-                    return Ok(());
-                }
+        let install_plan =
+            match install::plan::create_install_plan(&graph.nodes, None, false)
+            {
+                Ok(plan) => plan,
+                Err(e) => return fail("Failed to create install plan", &e)
+            };
 
-                if let Err(e) =
-                    zoi_install::preflight::check_for_vulnerabilities(
-                        &graph, yes
-                    )
-                {
-                    eprintln!(
-                        "{}: Security check failed for '{}': {}",
-                        "Error".red().bold(),
-                        candidate.source,
-                        e
-                    );
-                    failed_updates
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push(candidate.source.clone());
-                    return Ok(());
-                }
+        // Preserve the current kernel before anything removes it. This has
+        // to happen before the first package is installed, because upgrading
+        // the kernel package deletes the previous version's files, and with
+        // them the only copy of the kernel this machine is currently running.
+        if targets.iter().any(updates_running_kernel) {
+            retain_kernels_before_upgrade();
+        }
 
-                let install_plan = match install::plan::create_install_plan(
-                    &graph.nodes,
-                    None,
-                    false
-                ) {
-                    Ok(plan) => plan,
-                    Err(e) => {
-                        eprintln!(
-                            "{}: Failed to create install plan for '{}': {}",
-                            "Error".red().bold(),
-                            candidate.source,
-                            e
-                        );
-                        failed_updates
-                            .lock()
-                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                            .push(candidate.source.clone());
-                        return Ok(());
-                    }
-                };
-
-                let stages = match graph.toposort() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!(
-                            "{}: Failed to sort dependency graph for '{}': {}",
-                            "Error".red().bold(),
-                            candidate.source,
-                            e
-                        );
-                        failed_updates
-                            .lock()
-                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                            .push(candidate.source.clone());
-                        return Ok(());
-                    }
-                };
-
-                // Preserve the current kernel before anything removes it. This
-                // has to happen before the first package is installed, because
-                // upgrading the kernel package deletes the previous
-                // version's files, and with them the only copy of the kernel
-                // this machine is currently running.
-                if updates_running_kernel(&candidate.old_manifest) {
-                    retain_kernels_before_upgrade();
-                }
-
-                let mut new_manifest_option: Option<types::InstallManifest> =
-                    None;
-                for stage in stages {
-                    for pkg_id in stage {
-                        let node =
-                            graph.nodes.get(&pkg_id).ok_or_else(|| {
-                                anyhow!(
-                                    "Package node '{pkg_id}' missing from \
-                                     graph during update"
-                                )
-                            })?;
-                        if let Some(action) = install_plan.get(&pkg_id) {
-                            let intent =
-                                if node.pkg.name == candidate.new_pkg.name {
-                                    "upgrade"
-                                } else {
-                                    "install"
-                                };
-                            transaction::record_pending(
-                                &mut *transaction.lock().map_err(|e| {
-                                    anyhow!("mutex poisoned: {e}")
-                                })?,
-                                node.pending(intent)?
-                            )?;
-                            match install::installer::install_node(
-                                node,
-                                action,
-                                Some(&m),
-                                None,
-                                yes,
-                                true,
-                                true,
-                                false,
-                                false
-                            ) {
-                                Ok(m) => {
-                                    if m.name == candidate.new_pkg.name
-                                        && m.sub_package
-                                            == candidate
-                                                .old_manifest
-                                                .sub_package
-                                    {
-                                        new_manifest_option = Some(m);
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "{}: Failed to upgrade '{}': {}",
-                                        "Error".red().bold(),
-                                        candidate.source,
-                                        e
-                                    );
-                                    failed_updates
-                                        .lock()
-                                        .map_err(|e| {
-                                            anyhow!("mutex poisoned: {e}")
-                                        })?
-                                        .push(candidate.source.clone());
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(new_manifest) = new_manifest_option {
-                    if let Err(e) = transaction::record_operation(
-                        &mut *transaction
-                            .lock()
-                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?,
-                        types::TransactionOperation::Upgrade {
-                            old_manifest: Box::new(
-                                candidate.old_manifest.clone()
-                            ),
-                            new_manifest: Box::new(new_manifest.clone())
-                        }
-                    ) {
-                        eprintln!(
-                            "Error: Failed to record transaction for {}: {}",
-                            candidate.source, e
-                        );
-                        failed_updates
-                            .lock()
-                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                            .push(candidate.source.clone());
-                    } else {
-                        successful_upgrades
-                            .lock()
-                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                            .push((
-                                candidate.old_manifest.clone(),
-                                new_manifest.clone(),
-                                candidate.new_pkg.clone()
-                            ));
-                    }
-                } else {
-                    eprintln!(
-                        "Failed to get new manifest for {}",
-                        candidate.source
-                    );
-                    failed_updates
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push(candidate.source.clone());
-                }
+        match install_upgrade_graph(
+            &graph,
+            &install_plan,
+            &targets,
+            &transaction,
+            &m,
+            yes,
+            false
+        ) {
+            Ok(upgrades) => {
+                successful_upgrades
+                    .lock()
+                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                    .push((upgrades, first.new_pkg.clone()));
                 Ok(())
-            });
+            }
+            Err(e) => fail("Failed to upgrade", &e)
+        }
+    });
     // An error other than a package failing to upgrade (a poisoned lock, a
-    // node missing from the graph) still undoes what was already upgraded.
+    // failing pre-upgrade hook) still undoes what was already upgraded.
     if let Err(e) = upgraded {
         eprintln!("\nError: The upgrade stopped. Rolling back all changes...");
         transaction::rollback(&transaction_id)?;
@@ -1768,11 +1942,13 @@ fn run_update_all_logic(
         return Err(anyhow!("Update failed for some packages."));
     }
 
+    let successful_upgrades = successful_upgrades
+        .into_inner()
+        .map_err(|e| anyhow!("mutex poisoned: {e}"))?;
     let first_scope = successful_upgrades
-        .lock()
-        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-        .first()
-        .map_or(types::Scope::User, |(old, _, _)| old.scope);
+        .iter()
+        .find_map(|(upgrades, _)| upgrades.first())
+        .map_or(types::Scope::User, |(old, _)| old.scope);
     // Global hooks, alternatives and, on a ZoiOS system upgrading its kernel,
     // the initramfs and boot entries: `zoi update --all` is its rolling
     // upgrade path.
@@ -1786,73 +1962,12 @@ fn run_update_all_logic(
     if !plan_json {
         println!("\n{} The upgrade was committed.", "Success:".green());
     }
-    let successful_upgrades = successful_upgrades
-        .into_inner()
-        .map_err(|e| anyhow!("mutex poisoned: {e}"))?;
-    for (old_manifest, new_manifest, new_pkg) in &successful_upgrades {
-        if let Some(backup_files) = &old_manifest.backup {
-            if !plan_json {
-                println!(
-                    "Restoring configuration for {}...",
-                    old_manifest.name.cyan()
-                );
-            }
-            let old_version_dir = local::get_package_version_dir(
-                old_manifest.scope,
-                &old_manifest.registry_handle,
-                &old_manifest.repo,
-                &old_manifest.name,
-                &old_manifest.store_version()
-            )?;
-            let new_version_dir = local::get_package_version_dir(
-                new_manifest.scope,
-                &new_manifest.registry_handle,
-                &new_manifest.repo,
-                &new_manifest.name,
-                &new_manifest.store_version()
-            )?;
-            handle_backup_files(
-                &old_version_dir,
-                &new_version_dir,
-                backup_files,
-                old_manifest.scope
-            )?;
-        }
-
-        if let Err(e) = cleanup_old_versions(
-            &new_manifest.name,
-            new_manifest.scope,
-            &new_manifest.repo,
-            &new_manifest.registry_handle
-        ) {
+    for (upgrades, new_pkg) in &successful_upgrades {
+        if let Err(e) = finish_upgrades(upgrades, new_pkg, plan_json) {
             eprintln!(
-                "Failed to clean up old versions for {}: {}",
-                new_manifest.name, e
-            );
-        }
-
-        if let Ok(conn) = db::open_connection("local") {
-            let _ = db::update_package(
-                &conn,
-                new_pkg,
-                &new_manifest.registry_handle,
-                Some(new_manifest.scope),
-                new_manifest.sub_package.as_deref(),
-                Some(&old_manifest.reason)
-            );
-        }
-
-        if let Some(hooks) = &new_pkg.hooks
-            && let Err(e) = hooks::run_hooks(
-                hooks,
-                hooks::HookType::PostUpgrade,
-                new_manifest.scope
-            )
-        {
-            eprintln!(
-                "{}: Post-upgrade hook failed for '{}': {}",
+                "{}: Failed to finish upgrading '{}': {}",
                 "Error".red().bold(),
-                new_manifest.name,
+                new_pkg.name,
                 e
             );
         }
@@ -1861,7 +1976,10 @@ fn run_update_all_logic(
     if !plan_json {
         ux::print_transaction_summary(&ux::TransactionSummary {
             command: "update".to_string(),
-            success: successful_upgrades.len(),
+            success: successful_upgrades
+                .iter()
+                .map(|(upgrades, _)| upgrades.len())
+                .sum(),
             failed: 0,
             skipped: pinned_sources.len()
                 + skipped_sources.len()
@@ -1953,41 +2071,66 @@ fn retain_kernels_before_upgrade() {
     }
 }
 
-/// Removes store directories for versions the package no longer uses.
+/// Removes store directories for versions of a package that are no longer
+/// needed after an upgrade.
 ///
-/// Only the versions that are not referenced by the newly installed manifest
-/// are removed, so a rollback source that is still wanted survives.
-fn cleanup_old_versions(
+/// Every build directory holding an install manifest counts, whatever its
+/// version looks like (`nightly-1` as much as `1.2.0-1`). Kept are:
+/// - the builds still in use: for each sub-package with a manifest in the
+///   store, its newest build (a sub-package that was not upgraded is still
+///   installed in an older directory);
+/// - the newest builds, as many as rollbacks need: three when
+///   `rollback_enabled` is set and the recipe does not say `rollback = false`
+///   (`package_rollback`), otherwise only the newest.
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be read or the package
+/// directory cannot be determined.
+pub fn cleanup_old_versions(
     package_name: &str,
     scope: types::Scope,
     repo: &str,
-    registry_handle: &str
+    registry_handle: &str,
+    package_rollback: Option<bool>
 ) -> Result<()> {
     let config = config::read_config()?;
-    let rollback_enabled = config.rollback_enabled;
+    let keep_previous =
+        config.rollback_enabled && package_rollback != Some(false);
     let package_dir =
         local::get_package_dir(scope, registry_handle, repo, package_name)?;
 
-    let mut versions = Vec::new();
+    // (directory, its manifests)
+    let mut builds: Vec<(String, Vec<types::InstallManifest>)> = Vec::new();
     if let Ok(entries) = fs::read_dir(&package_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir()
-                && let Some(version_str) =
-                    path.file_name().and_then(|s| s.to_str())
-                && version_str != "latest"
-                && version_str.starts_with(|c: char| c.is_ascii_digit())
+            let Some(dir_name) = path.file_name().and_then(|s| s.to_str())
+            else {
+                continue;
+            };
+            if dir_name == "latest"
+                || dir_name == "dependents"
+                || dir_name.starts_with('.')
+                || path.is_symlink()
+                || !path.is_dir()
             {
-                versions.push(version_str.to_string());
+                continue;
             }
+            let manifests = store_manifests(&path);
+            if manifests.is_empty() {
+                continue;
+            }
+            builds.push((dir_name.to_string(), manifests));
         }
     }
-
-    if versions.is_empty() {
+    if builds.is_empty() {
         return Ok(());
     }
-    // Store directories are full versions (`[epoch_]version-revision`):
-    // ordered like updates order them, not as semver (`1.10-1`, `2026f-1`).
+
+    // Newest first. Store directories are full versions
+    // (`[epoch_]version-revision`): ordered like updates order them, not as
+    // semver (`1.10-1`, `2026f-1`).
     let full = |dir: &str| {
         let (epoch, rest) = zoi_core::version::split_epoch(dir);
         let (version, revision) = zoi_core::version::split_revision(rest);
@@ -1997,24 +2140,58 @@ fn cleanup_old_versions(
             revision.unwrap_or("1").to_string()
         )
     };
-    versions.sort_by(|a, b| {
+    builds.sort_by(|(a, _), (b, _)| {
         let (a, b) = (full(a), full(b));
-        zoi_core::version::FullVersion::new(a.0, &a.1, &a.2)
-            .cmp(&zoi_core::version::FullVersion::new(b.0, &b.1, &b.2))
+        zoi_core::version::FullVersion::new(b.0, &b.1, &b.2)
+            .cmp(&zoi_core::version::FullVersion::new(a.0, &a.1, &a.2))
     });
 
-    let versions_to_keep = if rollback_enabled { 3 } else { 1 };
-    if versions.len() > versions_to_keep {
-        let num_to_delete = versions.len() - versions_to_keep;
-        println!("Cleaning up old versions...");
-        let to_delete = versions
-            .get(..num_to_delete)
-            .ok_or_else(|| anyhow!("Version slice out of bounds"))?;
-        for version in to_delete {
-            let version_dir_to_delete = package_dir.join(version);
-            println!(" - Removing {}", version_dir_to_delete.display());
-            let _ = fs::remove_dir_all(version_dir_to_delete);
+    let mut keep: HashSet<&str> = builds
+        .iter()
+        .take(if keep_previous { 3 } else { 1 })
+        .map(|(dir, _)| dir.as_str())
+        .collect();
+    // The newest build of each sub-package is in use.
+    let mut seen_subs = HashSet::new();
+    for (dir, manifests) in &builds {
+        for manifest in manifests {
+            if seen_subs.insert(manifest.sub_package.clone()) {
+                keep.insert(dir.as_str());
+            }
         }
     }
+
+    let to_delete: Vec<&str> = builds
+        .iter()
+        .map(|(dir, _)| dir.as_str())
+        .filter(|dir| !keep.contains(dir))
+        .collect();
+    if !to_delete.is_empty() {
+        println!("Cleaning up old versions...");
+    }
+    for version in to_delete {
+        let version_dir_to_delete = package_dir.join(version);
+        println!(" - Removing {}", version_dir_to_delete.display());
+        let _ = fs::remove_dir_all(version_dir_to_delete);
+    }
     Ok(())
+}
+
+/// The install manifests in the build directory `dir` (one per installed
+/// sub-package of a split package).
+fn store_manifests(dir: &std::path::Path) -> Vec<types::InstallManifest> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            let extension = path.extension()?.to_str()?;
+            (name.starts_with("manifest")
+                && matches!(extension, "json" | "yaml"))
+            .then(|| local::read_store_manifest(&path).ok())?
+        })
+        .collect()
 }

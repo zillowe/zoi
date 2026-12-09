@@ -75,10 +75,17 @@ pub fn get_pinned_version(source: &str) -> Result<Option<String>, io::Error> {
 
 /// Checks if a source has a pinned version.
 ///
+/// `zoi pin` records the package's name, so `source` should be the resolved
+/// package name (`foo`, not `@core/foo` or `foo:bin`); a pin covers every
+/// sub-package of the package. Names are compared case-insensitively, as
+/// package requests are.
+///
 /// # Errors
 ///
 /// Returns an `io::Error` if loading the pinned packages fails.
 pub fn is_pinned(source: &str) -> Result<bool, io::Error> {
     let pinned_packages = get_pinned_packages()?;
-    Ok(pinned_packages.iter().any(|p| p.source == source))
+    Ok(pinned_packages
+        .iter()
+        .any(|p| p.source.eq_ignore_ascii_case(source)))
 }

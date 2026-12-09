@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -337,29 +337,6 @@ pub fn check_ghost_dependents() -> Result<Vec<(PathBuf, String)>> {
     let mut ghost_links = Vec::new();
 
     let all_installed = local::get_installed_packages()?;
-    let mut installed_ids = HashSet::new();
-    for manifest in all_installed {
-        let full_id = format!(
-            "#{}@{}/{}@{}",
-            manifest.registry_handle,
-            manifest.repo,
-            manifest.name,
-            manifest.version
-        );
-        installed_ids.insert(full_id);
-
-        if let Some(sub) = manifest.sub_package {
-            let full_id_sub = format!(
-                "#{}@{}/{}:{}@{}",
-                manifest.registry_handle,
-                manifest.repo,
-                manifest.name,
-                sub,
-                manifest.version
-            );
-            installed_ids.insert(full_id_sub);
-        }
-    }
 
     for scope in scopes {
         if let Ok(store_root) = local::get_store_base_dir(scope)
@@ -379,7 +356,9 @@ pub fn check_ghost_dependents() -> Result<Vec<(PathBuf, String)>> {
                                 && let Ok(decoded) = hex::decode(file_name)
                                 && let Ok(parent_id) =
                                     String::from_utf8(decoded)
-                                && !installed_ids.contains(&parent_id)
+                                && !all_installed
+                                    .iter()
+                                    .any(|m| dependent_id_names(&parent_id, m))
                             {
                                 ghost_links.push((dep_path, parent_id));
                             }
@@ -391,6 +370,47 @@ pub fn check_ghost_dependents() -> Result<Vec<(PathBuf, String)>> {
     }
 
     Ok(ghost_links)
+}
+
+/// Whether the recorded dependent link `id` names the installed package
+/// `manifest`, matched the way `local::remove_dependent` matches links: the
+/// `#handle@repo/name` part case-insensitively, the version only when the
+/// link records one (legacy links do not), and the sub-package only when the
+/// link records one (install-graph links drop it).
+fn dependent_id_names(
+    id: &str,
+    manifest: &zoi_core::types::InstallManifest
+) -> bool {
+    // The version separator is the first `@` after the last `/`; the `@`
+    // after `#handle` belongs to the prefix.
+    let split_pos = if let Some(pos) = id.rfind('/') {
+        pos + 1
+    } else if id.starts_with('#') {
+        id.find('@').map_or(0, |pos| pos + 1)
+    } else {
+        0
+    };
+    let (prefix, tail) = id.split_at(split_pos);
+    let (name_sub, version) = match tail.split_once('@') {
+        Some((name_sub, version)) => {
+            (name_sub, Some(version).filter(|v| !v.is_empty()))
+        }
+        None => (tail, None)
+    };
+    let (name, sub_package) = match name_sub.split_once(':') {
+        Some((name, sub)) => (name, Some(sub).filter(|s| !s.is_empty())),
+        None => (name_sub, None)
+    };
+    let base = format!(
+        "#{}@{}/{}",
+        manifest.registry_handle, manifest.repo, manifest.name
+    );
+    format!("{prefix}{name}").eq_ignore_ascii_case(&base)
+        && version.is_none_or(|v| {
+            v == manifest.version || v == manifest.store_version()
+        })
+        && sub_package
+            .is_none_or(|s| manifest.sub_package.as_deref() == Some(s))
 }
 
 /// Removes stale dependent links identified by `check_ghost_dependents`.

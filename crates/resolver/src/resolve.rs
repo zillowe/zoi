@@ -20,7 +20,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 use zoi_core::types::SourceType;
-use zoi_core::{cache, config, pin, types};
+use zoi_core::{cache, config, types};
 
 /// Represents a source that has been resolved to a local path.
 #[derive(Debug)]
@@ -1178,41 +1178,20 @@ pub fn resolve_channel<S: ::std::hash::BuildHasher>(
     }
 }
 
-/// Returns the default version for a package.
+/// Returns the default version for a package: its `stable` channel, or the
+/// first channel, or the version its recipe declares.
+///
+/// A pin (`zoi pin`) does not change it: pins only keep `zoi update` from
+/// upgrading a package and choose the version a shim launches.
+/// `_registry_handle` is kept for callers.
 ///
 /// # Errors
 ///
 /// Returns an error if the version cannot be determined.
 pub fn get_default_version(
     pkg: &types::Package,
-    registry_handle: Option<&str>
+    _registry_handle: Option<&str>
 ) -> Result<String> {
-    if let Some(handle) = registry_handle {
-        let source = format!("#{}@{}", handle, pkg.repo);
-
-        if let Some(pinned_version) = pin::get_pinned_version(&source)? {
-            println!(
-                "Using pinned version '{}' for {}.",
-                pinned_version.yellow(),
-                source.cyan()
-            );
-            return if pinned_version.starts_with('@') {
-                let channel = pinned_version.trim_start_matches('@');
-                let versions = pkg.versions.as_ref().ok_or_else(|| {
-                    anyhow!(
-                        "Package '{}' has no 'versions' map to resolve pinned \
-                         channel '{}'.",
-                        pkg.name,
-                        pinned_version
-                    )
-                })?;
-                resolve_channel(versions, channel)
-            } else {
-                Ok(pinned_version)
-            };
-        }
-    }
-
     if let Some(versions) = &pkg.versions {
         if versions.contains_key("stable") {
             return resolve_channel(versions, "stable");
