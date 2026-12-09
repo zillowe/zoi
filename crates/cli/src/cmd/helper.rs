@@ -20,8 +20,9 @@ pub enum HelperCommands {
     /// Get a hash of a local file or a file from a URL
     GetHash(GetHashCommand),
 
-    /// Validate a Zoi specification file (e.g. repo.yaml, a built-in
-    /// `<registry>.yaml`, a `<hook>.hook.yaml`, advisories.json)
+    /// Validate a Zoi specification file (a .pkg.lua recipe, repo.yaml, a
+    /// built-in `<registry>.yaml`, packages.json, advisories.json, a
+    /// `.sec.yaml` advisory or a `.hook.yaml` hook)
     #[command(alias = "val")]
     Validate(ValidateCommand),
 

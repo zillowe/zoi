@@ -159,6 +159,8 @@ Options:
 - `--save-dir <dir>`: where **Save configuration** writes by default.
 - `--list-disks`: list the disks an installation can go to, and exit.
 
+The `zoios-installer(8)` man page describes every option, the fields of `zoios-install.json` and `zoios-credentials.json`, and the distribution YAML.
+
 What it does (with the default target, `/mnt`):
 
 1. Partitions a whole disk (GPT: an EFI system partition, or a BIOS boot partition for GRUB on BIOS, then `/`, and `/home` if separate), optionally as LUKS2 volumes, and creates ext4, btrfs (with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`), XFS or F2FS filesystems. Or it uses filesystems you partitioned and mounted at `/mnt` yourself.

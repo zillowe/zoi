@@ -140,9 +140,11 @@ install-man:
     @echo "Installing man pages to {{ MANDIR }}..."
     @sudo install -d -m 755 "{{ MANDIR }}/man1" "{{ MANDIR }}/man3" "{{ MANDIR }}/man5" "{{ MANDIR }}/man8"
     @sudo install -m 644 "{{ DEV_MANDIR }}/zoi.1" "{{ MANDIR }}/man1/zoi.1"
+    @sudo install -m 644 "{{ DEV_MANDIR }}/zoi-mini.1" "{{ MANDIR }}/man1/zoi-mini.1"
     @sudo install -m 644 "{{ DEV_MANDIR }}/zoi-rs.3" "{{ MANDIR }}/man3/zoi-rs.3"
     @sudo install -m 644 "{{ DEV_MANDIR }}/zoi-lua.5" "{{ MANDIR }}/man5/zoi-lua.5"
     @sudo install -m 644 "{{ DEV_MANDIR }}/zoid.8" "{{ MANDIR }}/man8/zoid.8"
+    @sudo install -m 644 "{{ DEV_MANDIR }}/zoios-installer.8" "{{ MANDIR }}/man8/zoios-installer.8"
     @echo "Man pages installed."
 
 # Uninstall Zoi binary
@@ -152,6 +154,7 @@ uninstall:
     @rm -f "{{ BINDIR }}/{{ NAME }}{{ EXE_EXT }}"
     @rm -f "{{ BINDIR }}/{{ MINI_NAME }}{{ EXE_EXT }}"
     @rm -f "{{ BINDIR }}/{{ DAEMON_NAME }}{{ EXE_EXT }}"
+    @rm -f "{{ BINDIR }}/{{ INSTALLER_NAME }}{{ EXE_EXT }}"
     @if [ -f "/usr/lib/systemd/system/zoid.service" ]; then \
         sudo systemctl disable --now zoid 2>/dev/null || true; \
         sudo rm -f "/usr/lib/systemd/system/zoid.service"; \
@@ -165,9 +168,11 @@ uninstall:
 uninstall-man:
     @echo "Removing man pages from {{ MANDIR }}..."
     @sudo rm -f "{{ MANDIR }}/man1/zoi.1"
+    @sudo rm -f "{{ MANDIR }}/man1/zoi-mini.1"
     @sudo rm -f "{{ MANDIR }}/man3/zoi-rs.3"
     @sudo rm -f "{{ MANDIR }}/man5/zoi-lua.5"
     @sudo rm -f "{{ MANDIR }}/man8/zoid.8"
+    @sudo rm -f "{{ MANDIR }}/man8/zoios-installer.8"
     @echo "Man pages removed."
 
 # Generate man pages from the asciidoc sources in man/

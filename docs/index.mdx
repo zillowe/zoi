@@ -25,7 +25,7 @@ Zoi is an advanced package manager and environment orchestrator, designed to sim
 - **Rich Dependencies:** Define runtime and build dependencies with required, optional, and selectable options.
 - **Project Environments:** Manage project-specific commands and environments using a local `zoi.lua` file.
 - **Repository-Based:** Use official, community, or your own private/public Git-based repositories.
-- **Secure & Verifiable:** Verifies package integrity with checksums and authenticity with GPG signatures. Supports Git commit signature verification for entire registries (Chain of Trust) and includes a built-in PGP keyring for out-of-the-box security.
+- **Secure & Verifiable:** Verifies package integrity with checksums and authenticity with OpenPGP signatures (including post-quantum keys), checked by Zoi's built-in OpenPGP implementation. Supports Git commit signature verification for entire registries (Chain of Trust) and includes a built-in PGP keyring for out-of-the-box security.
 - **Decentralized Security Advisories:** Automated vulnerability tracking via `.sec.yaml` files co-located with packages. Zoi proactively warns you during installation or upgrades if a package has known security issues.
 - **Compliance & Audit Logging:** Maintain a persistent, tamper-evident audit log of all package operations (install, uninstall, upgrade), viewable via the `zoi history` command.
 - **Advanced Dependencies:** Supports virtual packages (`provides`) and package replacement (`replaces`).
@@ -46,7 +46,7 @@ Zoi is an advanced package manager and environment orchestrator, designed to sim
   - `zoi pin`: Pin a package to a specific version.
   - `zoi exec`: Run a package's binary without installing it.
   - `zoi dev`: Enter a project-specific development shell with all dependencies.
-- **Zoi Mini:** A lightweight, zero-sync version for quick, one-off installations via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list` commands.
+- **Zoi Mini:** A lightweight, zero-sync version for quick, one-off installations via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list` commands, and `-y` to answer prompts.
 - **Library Support:** Core functionality is available as a Rust library to be integrated into other applications.
 
 ## Getting Started
@@ -335,7 +335,7 @@ cargo install zoi-rs
 
 ### Build from Source
 
-If you prefer, you can build Zoi from source. You'll need [Rust](https://www.rust-lang.org) installed.
+If you prefer, you can build Zoi from source. You'll need [Rust](https://www.rust-lang.org), [just](https://just.systems), a C/C++ compiler and `clang` (for `bindgen`) installed; [`PACKAGING.md`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/PACKAGING.md) lists every build dependency.
 
 **Build the release binary:**
 
@@ -352,7 +352,7 @@ sudo just install
 
 ## Zoi Mini
 
-Zoi Mini is a lightweight, zero-sync version of Zoi that allows you to install packages from the official Zoidberg registry without installing the full Zoi suite. It's designed for quick, one-off installations and as-a-service scenarios. It supports basic package management commands: `install`, `update`, `uninstall`, and `list`.
+Zoi Mini is a lightweight, zero-sync version of Zoi that allows you to install packages from the official Zoidberg registry without installing the full Zoi suite. It's designed for quick, one-off installations and as-a-service scenarios. It supports basic package management commands: `install`, `update`, `uninstall`, and `list`, installing into the user scope; `-y` answers yes to prompts.
 
 ### Quick Start (Zero-Install)
 

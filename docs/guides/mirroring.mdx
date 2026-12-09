@@ -29,7 +29,7 @@ Zoi can download pre-compiled archives (`.zpa`) to avoid building from source on
 ### Directory Structure
 
 Your binary server should follow a predictable structure. A common pattern is:
-`https://bin.yourcorp.com/pkgs/{repo}/{os}/{arch}/{version}/{name}-{version}-{platform}.zpa`
+`https://bin.yourcorp.com/pkgs/{repo}/{os}/{arch}/{version}/{name}-{full_version}-{platform}.zpa`
 
 ### Metadata Generation
 
@@ -50,9 +50,9 @@ name: MyCorp-Registry
 pkg:
   - type: main
     url: https://bin.yourcorp.com/pkgs/{repo}/{os}/{arch}/{version}
-    hash: https://bin.yourcorp.com/pkgs/{repo}/{os}/{arch}/{version}/{name}-{version}-{platform}.zpa.hash
-    size: https://bin.yourcorp.com/pkgs/{repo}/{os}/{arch}/{version}/{name}-{version}-{platform}.zpa.size
-    files: https://bin.yourcorp.com/pkgs/{repo}/{os}/{arch}/{version}/{name}-{version}-{platform}.zpa.files
+    hash: https://bin.yourcorp.com/pkgs/{repo}/{os}/{arch}/{version}/{name}-{full_version}-{platform}.zpa.hash
+    size: https://bin.yourcorp.com/pkgs/{repo}/{os}/{arch}/{version}/{name}-{full_version}-{platform}.zpa.size
+    files: https://bin.yourcorp.com/pkgs/{repo}/{os}/{arch}/{version}/{name}-{full_version}-{platform}.zpa.files
 ```
 
 ## 4. Client Configuration

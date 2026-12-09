@@ -108,7 +108,7 @@ Zoi supports searching for files across all active registries, even for packages
 
 ## PGP Key Management
 
-Zoi uses a dedicated keyring for package and registry verification, separate from the system's GPG keyring.
+Zoi uses a dedicated keyring for package and registry verification, separate from the system's GnuPG keyring; Zoi does not use `gpg`.
 
 - **Key Storage:** the user data directory under `zoi/pgps/`
 - **Format:** Public keys are stored as standard ASCII-armored `.asc` files.

@@ -10,18 +10,19 @@ Zoi is packed with features designed to make package management and environment 
 - **Cross-Platform:** Works natively on Linux, macOS, and Windows, supporting `amd64` and `arm64` architectures. Write one package definition and let Zoi handle the platform differences.
   - **macOS Integration:** Automatically handles macOS `.app` bundles, stripping Gatekeeper quarantine flags and symlinking them to `~/Applications` or `/Applications`.
 
-- **Just-in-Time Privilege Escalation:** Automatically prompts for `sudo` password only when system-wide operations (like extracting to `/var/lib/zoi` or linking to `/usr/local/bin`) are required. This ensures your local package database and caches remain in your user-space, avoiding the need to run the entire CLI as root.
+- **Just-in-Time Privilege Escalation:** Automatically prompts for a `sudo` (or `doas`) password only when system-wide operations (like extracting to `/var/lib/zoi` or linking to `/usr/local/bin`) are required. This ensures your local package database and caches remain in your user-space, avoiding the need to run the entire CLI as root.
 
 - **ZoiOS Management (Exclusive):** Manage an entire operating system state declaratively via `/etc/zoi/system.lua`.
   - **Transaction-Linked Generations:** Every system change creates a versioned "Generation" record linked to the Zoi package transactions that made it, with a copy of the configuration. `zoi system rollback` undoes the later generations' transactions and applies the earlier configuration again (users, settings, services, boot entries).
   - **Direct FHS Installation:** ZoiOS installs packages directly into the system root (`/usr/bin`, `/usr/lib`, etc.), ensuring 100% compatibility with standard Linux software while maintaining a versioned store for safety.
   - **Universal Distro Builder:** Bootstrap an entire ZoiOS distribution onto a manually partitioned and formatted disk or directory with a single command (`zoi system distro build`).
+  - **Guided Installer:** `zoios-installer` installs a ZoiOS distribution (Parlex Linux by default) from its live system: disk layout and encryption, bootloader, accounts, network and packages, from a menu or a saved configuration. See [ZoiOS](/docs/zds/zoi/zoios#installing-with-zoios-installer).
   - **Native Distro Chroot:** Enter any ZoiOS root directory with `zoi system distro chroot`, which automatically sets up a secure sandbox with `/dev`, `/proc`, and `/sys` mounted from the host.
   - **Declarative Accounts:** `system.lua` declares users and groups, which are reconciled directly against `/etc/passwd`, `/etc/shadow`, `/etc/group` and `/etc/gshadow`. The reconciliation is idempotent and deterministic, so re-applying writes nothing and two machines end up with identical UIDs.
   - **Automatic Kernel Pipeline:** Any transaction touching kernel paths rebuilds the module index with `depmod`, regenerates the initramfs with `dracut`, `mkinitcpio` or `booster`, signs for UEFI Secure Boot with `sbsign` when the firmware is enforcing it, and writes boot entries. If the module index, the initramfs or the boot entries cannot be written, the command fails (the packages stay installed), so a kernel that may not boot is not reported as a success.
   - **Multiple Bootable Kernels:** Previous kernels are preserved before an upgrade removes them, so a bad kernel update is recovered from by selecting an earlier kernel. Controlled by `kernel_retention`.
   - **systemd-boot, GRUB 2 and Limine:** The bootloader is taken from `system.lua`'s `bootloader({...})` (`type`, `efi_dir`, `timeout`) or detected from the filesystem. Building a system into another root only ever touches that root's bootloader.
-  - **PackageKit D-Bus Service:** `zoid` implements `org.freedesktop.PackageKit`, the cross-desktop standard, so GNOME Software, KDE Discover and `pkcon` work on a ZoiOS system Its D-Bus policy (`/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf`, shipped with `zoid`) lets the daemon claim the name on the system bus.
+  - **PackageKit D-Bus Service:** `zoid` implements `org.freedesktop.PackageKit`, the cross-desktop standard, so GNOME Software, KDE Discover and `pkcon` work on a ZoiOS system. Its D-Bus policy (`/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf`, shipped with `zoid`) lets the daemon claim the name on the system bus.
 
 - **Explicit Scope Control:** Restrict package installation to specific scopes (`user`, `system`, or `project`) using the `scopes` metadata field. Zoi automatically enforces these constraints during installation and updates.
 
@@ -104,7 +105,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Secure and Verifiable:** Ensure the integrity and authenticity of your packages:
   - **Checksums:** Verify downloads against `SHA512` or `SHA256` hashes.
-    - **GPG Signatures:** Verify package archives against maintainer PGP keys. Manage keys easily with the `zoi pgp` command set.
+    - **OpenPGP Signatures:** Verify package archives against maintainer PGP keys. Manage keys easily with the `zoi pgp` command set.
     - **Built-in Keyring:** Supports baking trusted public keys directly into the Zoi binary for out-of-the-box registry verification.
     - **Enhanced File Conflict Detection:** Prevents packages from accidentally overwriting existing files. Supports checking conflicts via remote metadata **before** downloading the package and automatically handles safe upgrades by ignoring existing files owned by the same package.
     - **No Leftovers After Upgrades:** When a new version no longer ships a file the old one installed, the upgrade removes it, along with directories that leaves empty. It keeps files the new version installs under another path (`/usr/sbin/x` is `/usr/bin/x` when `/usr/sbin` links to `bin`), files another package owns, and configuration files (`backup`) that were changed since they were installed.
@@ -126,7 +127,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Package Testing:** An integrated testing framework (`zoi package test`) allows authors to define and run tests for their packages directly from the `.pkg.lua` file, ensuring package quality and correctness before publishing.
 
-- **Split Packages:** Define a package that produces multiple, independently installable sub-packages (`<pkgname>-<version>-<platform>.<subpkg>.zpa`). This is perfect for large projects like the Linux kernel or compilers, where you can separate the main binary, headers, and docs. Each sub-package only packages its own files and downloads its own small `.zpa` archive (or incremental `.<subpkg>.zdelta` patch) while sharing a single `.zsa` source archive. Users can install specific sub-packages with `zoi install <pkg>:<subpkg>`, and sub-packages can declare dependencies on each other.
+- **Split Packages:** Define a package that produces multiple, independently installable sub-packages (`<pkgname>-<full_version>-<platform>.<subpkg>.zpa`, where the full version is `[epoch_]version-revision`). This is perfect for large projects like the Linux kernel or compilers, where you can separate the main binary, headers, and docs. Each sub-package only packages its own files and downloads its own small `.zpa` archive (or incremental `.<subpkg>.zdelta` patch) while sharing a single `.zsa` source archive. Users can install specific sub-packages with `zoi install <pkg>:<subpkg>`, and sub-packages can declare dependencies on each other.
 
 - **Local Package Development:** A dedicated `zoi package` command set streamlines the creation and testing of packages locally:
   - `zoi package build`: Build a distributable package archive (`.zpa`). Automatically bundles the package into a source archive (`.zsa`) first and builds from it; use `--no-zsa` to build directly from the `.pkg.lua` file. Supports `--pure` for isolated builds using a clean sysroot.
@@ -139,6 +140,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi package verify`: Verify integrity. With no arguments it checks every installed package's files against the digests recorded at install time; with `verify archive --file <PATH>` it checks a `.zpa` against its internal pooled manifest.
   - `zoi package delta`: Generate a `.zdelta` patch between an older and a newer `.zpa`, transferring only changed content as bsdiff patches.
   - `zoi package init-lsp`: Initialize LSP support with EmmyLua type definitions and `.luarc.json`.
+  - `zoi package migrate scoop`: Convert a Scoop manifest into a `.pkg.lua` package file.
 
 - **Powerful CLI Tools:** Zoi offers a rich set of commands for package management and inspection:
   - `zoi about`: Show application information, credits, and build details.
@@ -171,6 +173,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi version`: Print concise version and build information.
   - `zoi why`: Understand why a specific package is installed (e.g. as a dependency).
   - `zoi doctor`: Checks for common issues with your Zoi installation and provides actionable suggestions. It performs the following checks:
+    - **External Tools:** Reports a missing `git` (essential) or `bwrap` (recommended, for sandboxed and pure builds).
     - **Broken Symlinks:** Scans for broken symbolic links in Zoi's binary directories.
     - **PATH Configuration:** Verifies that the Zoi binary directory is included in your system's `PATH`.
     - **Outdated Repositories:** Checks if your local package database has been synced recently.
@@ -187,7 +190,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Library Support:** Use `zoi` as a Rust library in your own applications to programmatically manage packages. The `zoi-rs` crate is available on [crates.io](https://crates.io/crates/zoi-rs), [learn more](/docs/zds/zoi/lib).
 
-- **Zoi Mini (Lightweight Service):** A minimal version of Zoi that operates without a local database, resolving package metadata and vulnerabilities on the fly from the Zoidberg registry. Perfect for one-liner installations via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list` commands with aliases (`i`, `up`, `un`, `ls`). `update` compares the installed build with the registry's and, when the registry has a newer one, reinstalls the package at it; otherwise it reports that the package is up to date.
+- **Zoi Mini (Lightweight Service):** A minimal version of Zoi that operates without a local database, resolving package metadata and vulnerabilities on the fly from the Zoidberg registry. Perfect for one-liner installations via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list` commands with aliases (`i`, `up`, `un`, `ls`), and `-y`/`--yes` to answer prompts (such as the one for a known vulnerability) with yes. Packages go to the user scope. See `zoi-mini(1)`. `update` compares the installed build with the registry's and, when the registry has a newer one, reinstalls the package at it; otherwise it reports that the package is up to date.
 
 ## Command Reference
 
@@ -240,13 +243,13 @@ Manage Zoi's local package archive cache.
 **Subcommands:**
 
 - `add <FILES...>`: Add `.zpa` archives to the local cache.
-- `ls`: List all archives currently in the cache.
+- `list` (alias: `ls`): List all archives currently in the cache.
 - `mirror add <URL>`: Add a binary/cache mirror base URL.
 - `mirror remove <URL>`: Remove a configured binary/cache mirror.
-- `mirror ls`: List configured binary/cache mirrors.
-- `clear`: Clear the entire Zoi cache, including downloaded archives and cached package definitions.
+- `mirror list` (alias: `ls`): List configured binary/cache mirrors.
+- `clear` (alias: `clean`): Clear the entire Zoi cache, including downloaded archives and cached package definitions. `--dry-run` only shows what would be removed.
 
-When run as root, `ls` and `clear` also cover the system-wide archive cache (`/var/cache/zoi/archives`) that `zoi system distro build` and other installs into a `--root` target use, so a failed build can be retried without downloading everything again.
+When run as root, `list` and `clear` also cover the system-wide archive cache (`/var/cache/zoi/archives`) that `zoi system distro build` and other installs into a `--root` target use, so a failed build can be retried without downloading everything again.
 
 ---
 
@@ -377,6 +380,9 @@ zoi alt set awk /usr/bin/mawk
 
 # Return to the highest-priority implementation
 zoi alt auto awk
+
+# Remove one implementation from a group, to correct a registration
+zoi alt remove awk /usr/bin/mawk
 ```
 
 See [Alternatives](/docs/zds/zoi/guides/alternatives) for the full guide.
@@ -597,7 +603,7 @@ Build, create, and manage Zoi packages.
   - `--fakeroot`: Use fakeroot for the test build.
 - `install <package_file>`: Install a package from a local archive.
   - `--scope <user|system>`: The scope to install the package to (default: `user`).
-  - `--sub <SUB_PACKAGES...>`: For a split package, install only the specified sub-packages from the archive.
+  - `-s`, `--sub <SUB_PACKAGES...>`: For a split package, install only the specified sub-packages from the archive.
   - `--yes`: Automatically answer yes to prompts.
 - `doctor <package_file>`: Lint and validate a `.pkg.lua` package definition. Performs consistency checks, including verifying that the metadata `repo` field matches the file's location in the registry.
   - `--platform <PLATFORM>`: Validate as a specific platform (defaults to current).
@@ -614,21 +620,21 @@ Build, create, and manage Zoi packages.
   - `--platform <PLATFORM>`: Resolve metadata for a specific platform.
   - `--version-override <VERSION>`: Override package version while inspecting.
 - `init-lsp`: Initialize LSP support with EmmyLua type definitions and `.luarc.json`.
-- `verify [installed|archive]`: Verify package integrity. Without arguments, checks every installed package's files against digests recorded at install time. With `archive --file <PATH>`, checks a `.zpa` archive against its internal pooled manifest.
+- `verify [installed|archive] [PACKAGES]...`: Verify package integrity. Without arguments, checks every installed package's files against digests recorded at install time; `verify installed <PACKAGES>...` checks only those. With `archive --file <PATH>`, checks a `.zpa` archive against its internal pooled manifest.
   - `--scope <user|system>`: Scope to verify (installed mode).
   - `--file <PATH>`: Path to the `.zpa` archive to verify (required in archive mode).
   - `--json`: Output results as JSON.
 - `delta <old_archive> <new_archive>`: Generate a `.zdelta` patch between an older and a newer `.zpa` archive. The delta contains only the changed content as bsdiff patches, transferred through a zstd-compressed tar container. Also generates `.zdelta.hash`, `.zdelta.size`, and optionally `.zdelta.sig` sidecar files.
-  - `-o, --output <PATH>`: Output path for the `.zdelta` file. Defaults to the new archive's name with `.zpa` replaced by `.zdelta` (`<name>-<version>-<platform>[.<sub>].zdelta`), the name a registry's delta URL template (`{name}-{version}-{platform}.zdelta`) uses.
+  - `-o, --output <PATH>`: Output path for the `.zdelta` file. Defaults to the new archive's name with `.zpa` replaced by `.zdelta` (`<name>-<full_version>-<platform>[.<sub>].zdelta`), the name a registry's delta URL template (`{name}-{full_version}-{platform}.zdelta`) uses.
   - Publish the delta next to the new archive, where the registry's `delta` URL template points: `zoi install` and `zoi update` fetch and apply it automatically when the previous build is in the archive cache.
   - `--sign <KEYS>`: Sign the delta patch with one or more secret key files (comma-separated, or `env:VAR`). Generates a `.zdelta.sig` file.
 - `migrate scoop <input>`: Convert an external package manifest (such as Scoop `.json`/JSON5) into a Zoi `.pkg.lua` package file with broad field coverage.
-  - `-o`, `--output <PATH>`: Output path for generated `.pkg.lua`.
-  - `--repo <REPO>`: Value for `metadata.repo` in generated package.
-  - `--name <NAME>`: Override output package name.
-  - `--version <VERSION>`: Override package version.
-  - `--maintainer-name <NAME>`: Maintainer name to set in metadata.
-  - `--maintainer-email <EMAIL>`: Maintainer email to set in metadata.
+  - `-o`, `--output <PATH>`: Output path for generated `.pkg.lua` (default: `<name>.pkg.lua`).
+  - `--repo <REPO>`: Value for `metadata.repo` in generated package (default: `community`).
+  - `--name <NAME>`: Override output package name (default: the input file's name).
+  - `--version <VERSION>`: Override package version (default: the manifest's).
+  - `--maintainer-name <NAME>`: Maintainer name to set in metadata (default: `Scoop Migration`).
+  - `--maintainer-email <EMAIL>`: Maintainer email to set in metadata (default: `noreply@example.com`).
   - `--dry-run`: Print generated `.pkg.lua` instead of writing a file.
 
 ---
@@ -654,7 +660,7 @@ Manage PGP keys for package signature verification.
   - `--file <FILE>`: Path to the file to verify.
   - `--sig <SIG>`: Path to the detached signature file.
   - `--key <KEY>`: Name of the key in the local store to use for verification.
-- `generate <userid>`: Generate a post-quantum signing key (ML-DSA-87+Ed448, v6, RFC 9980). The secret key is protected with the passphrase in `ZOI_SIGNING_PASSWORD`.
+- `generate <userid>`: Generate a post-quantum signing key (ML-DSA-87+Ed448, v6, RFC 9980). The secret key is protected with the passphrase in `ZOI_SIGNING_PASSWORD` (`GPG_PASSWORD` is still read when it is unset).
   - `--output <DIR>`: Directory to write the key files to (default: the current directory).
   - `--name <NAME>`: Base name of the key files (default: `zoi-signing`). Writes `<NAME>.secret.asc`, `<NAME>.asc` and `<NAME>.rev.asc`.
   - `--no-passphrase`: Leave the secret key unencrypted.
@@ -683,6 +689,25 @@ A pin names the package, so it covers all of its sub-packages and every way of w
 
 - `<package>`: The name of the package to pin.
 - `<version>`: The version to pin the package to.
+
+---
+
+### `zoi registry`
+
+(alias: `reg`)
+
+Manage and author Zoi registries. See [Registry Management](/docs/zds/zoi/guides/registry) for the full guide.
+
+**Subcommands:**
+
+- `init [path]`: Initialize a new registry (default: the current directory).
+- `generate-metadata` (alias: `gen-meta`): Generate `packages.json` and `advisories.json`.
+- `check` (aliases: `lint`, `audit`): Check registry integrity and validate its packages.
+- `add-package [name]` (alias: `add-pkg`): Add a package to the registry. `-r`, `--repo <TIER>` picks the repository tier; anything not given is asked for.
+- `add-advisory [package]` (alias: `sec`): Add a security advisory for a package (asked for when omitted). `-r`, `--repo <TIER>` picks the tier; without it the first package of that name in the registry is used.
+- `zrepo [path]` (alias: `snapshot`): Build a `.zrepo` snapshot of the registry (default: the current directory) and its `.zsync` control file, `.hash` and `.size` sidecars.
+  - `-o`, `--output <FILE>`: Where to write the snapshot (default: `<handle>.zrepo`).
+  - `--sign <KEYS>`: Sign the snapshot (writes `.sig`), with secret key files as for `zoi package build --sign`.
 
 ---
 
@@ -847,7 +872,7 @@ Indexing is incremental: a recipe that has not changed since the last sync is le
 
 - `add <url>`: Add a new registry.
 - `remove <handle>`: Remove a configured registry by its handle.
-- `list`: List configured registries.
+- `list` (alias: `ls`): List configured registries.
 - `set <handle-or-url>`: Set the default registry. Handles resolve against built-in registries; `default` sets the built-in `set: true` registry.
 
 ---
@@ -859,6 +884,31 @@ Manage telemetry settings.
 **Arguments:**
 
 - `<action>`: `status`, `enable`, `disable`, or `crash <list|show|send|clear>` for local crash reports.
+
+---
+
+### `zoi system`
+
+Manage the underlying ZoiOS system. Everything but `secret` and `distro` works on ZoiOS only and goes through the `zoid` daemon. See [ZoiOS](/docs/zds/zoi/zoios) for details.
+
+**Subcommands:**
+
+- `apply [file]`: Apply a declarative system configuration (default: `/etc/zoi/system.lua`).
+- `list`: List system generations.
+- `status`: Show the system status and the active generation.
+- `rollback <id>`: Roll back to a previous generation.
+- `pin <id>` / `unpin <id>`: Protect a generation from pruning, or allow it again.
+- `secret hash <password> [-a, --algorithm <yescrypt|argon2>]`: Hash a password for `system.lua` (default `yescrypt`, which logins can check).
+- `secret encrypt <value>` / `secret decrypt <secret>`: Encrypt a string for this machine, or decrypt one.
+- `secret export-key` / `secret import-key <key>`: Export or import the ZoiSEC master key (base64).
+- `distro build -t, --target <DEV|DIR> -c, --config <LUA> [--dry-run]`: Install a ZoiOS system into a target.
+- `distro chroot <target> [-r, --run <CMD>] [-v, --verbose]`: Enter a ZoiOS root with `/dev`, `/proc` and `/sys` mounted.
+
+---
+
+### `zoi home apply`
+
+Apply a declarative user environment from `home.lua` (ZoiOS only). `-f`, `--file <FILE>` uses another file than `~/.config/zoi/home.lua`. See [home.lua](/docs/zds/zoi/guides/home-lua).
 
 ---
 

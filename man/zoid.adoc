@@ -228,7 +228,7 @@ Run without claiming the PackageKit name on a headless system:
 
 == See also
 
-*zoi*(1), *systemd*(1), *pkcon*(1)
+*zoi*(1), *zoios-installer*(8), *systemd*(1), *pkcon*(1)
 
 Full online documentation: https://zillowe.qzz.io/docs/zds/zoi
 

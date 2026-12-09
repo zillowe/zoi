@@ -19,8 +19,8 @@ pub struct DeltaCommand {
 
     /// Where to write the `.zdelta`. Defaults to the new archive's name
     /// with `.zpa` replaced by `.zdelta`
-    /// (`<name>-<version>-<platform>[.<sub>].zdelta`), next to it: the name
-    /// registries' delta URL templates use.
+    /// (`<name>-<full_version>-<platform>[.<sub>].zdelta`), next to it: the
+    /// name registries' delta URL templates use.
     #[arg(long, short = 'o')]
     pub output: Option<PathBuf>,
 
@@ -58,9 +58,9 @@ pub fn run(cmd: &DeltaCommand) -> Result<()> {
 }
 
 /// Derives the default output path of a delta from the new archive's
-/// name: `<name>-<version>-<platform>[.<sub>].zpa` becomes
-/// `<name>-<version>-<platform>[.<sub>].zdelta`, matching the registry
-/// template `{name}-{version}-{platform}.zdelta`. A name without `.zpa`
+/// name: `<name>-<full_version>-<platform>[.<sub>].zpa` becomes
+/// `<name>-<full_version>-<platform>[.<sub>].zdelta`, matching the registry
+/// template `{name}-{full_version}-{platform}.zdelta`. A name without `.zpa`
 /// gets `.zdelta` appended.
 fn default_output(new_archive: &std::path::Path) -> PathBuf {
     let name = new_archive.file_name().map_or_else(

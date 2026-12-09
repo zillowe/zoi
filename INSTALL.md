@@ -231,7 +231,9 @@ cargo install zoi-rs
 ## Build from Source
 
 If you prefer, you can build Zoi from source.
-You'll need [Rust](https://www.rust-lang.org) installed.
+You'll need [Rust](https://www.rust-lang.org), [just](https://just.systems), a
+C/C++ compiler and `clang` (for `bindgen`) installed; see
+[`PACKAGING.md`](./PACKAGING.md) for the full list of build dependencies.
 
 **Build the release binary:**
 
@@ -239,6 +241,11 @@ You'll need [Rust](https://www.rust-lang.org) installed.
 ./configure
 just build
 ```
+
+`./configure --with-bin=zoi,zoi-mini,zoid,zoios-installer` (or `all`) also
+builds Zoi Mini, the ZoiOS daemon and the ZoiOS installer; the default is
+`zoi` alone. `sudo just install-man` renders and installs the man pages (it
+needs `asciidoctor`).
 
 **Install it locally:**
 

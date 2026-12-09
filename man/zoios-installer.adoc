@@ -1,0 +1,202 @@
+= zoios-installer(8)
+:doctype: manpage
+:manmanual: Zoi Manual
+:mansource: zoios-installer
+
+== Name
+
+zoios-installer - install a ZoiOS distribution from its live system
+
+== Synopsis
+
+*zoios-installer* [_OPTIONS_]
+
+*zoios-installer* *--config* _FILE|URL_ [*--creds* _FILE|URL_] *--silent*
+
+*zoios-installer* *--list-disks*
+
+== Description
+
+*zoios-installer* is the guided installer of a ZoiOS live system (Parlex
+Linux unless another distribution is configured). It shows a menu of every
+choice: keyboard layout, locale, disk layout and encryption, swap,
+bootloader, host name, root password, users, profile, network, extra
+packages, time zone, network time and firmware. Nothing is written to a
+disk until *Install* is confirmed; *Save configuration* writes the answers
+to files that *--config* and *--creds* read back.
+
+Installing needs root (a dry run does not). With the default target,
+_/mnt_, an installation:
+
+. Syncs the package registries: the official one, the distribution's and
+  the configuration's extra ones (*zoi sync add*, then *zoi sync*).
+. Sets up the disk. A whole disk gets a GPT with an EFI system partition
+  (UEFI) or a 1 MiB BIOS boot partition (GRUB on BIOS), then _/_, then
+  _/home_ when it is separate. _/_ (and _/home_) can be LUKS2 volumes. The
+  filesystem is ext4, btrfs (with subvolumes for _/_, _/home_,
+  _/var/log_, _/var/cache_ and _/.snapshots_, compressed with zstd), XFS or
+  F2FS. Alternatively, filesystems partitioned and mounted at the target
+  beforehand are used as they are.
+. Writes the new system's _/etc/zoi/system.lua_ from the answers (mode
+  0600: it holds password hashes), with *kernel_params* naming the root
+  filesystem and the LUKS volumes to unlock, plus what packages do not
+  provide: the sudoers rule for *wheel*, the zram-generator configuration,
+  systemd-networkd files, and the Wi-Fi networks iwd knows on the live
+  system. The configuration is kept as
+  _/etc/zoios-installer/zoios-install.json_ in the new system.
+. Runs *zoi system distro build* into the target.
+. Generates the initramfs and installs the bootloader from inside the new
+  system: systemd-boot (UEFI only; the ESP is _/boot_), GRUB (BIOS, or UEFI
+  with the ESP at _/boot/efi_) or Limine (BIOS or UEFI, with a FAT _/boot_).
+
+An encrypted disk needs systemd-boot or Limine. When the installation
+fails, the target is left mounted to look at.
+
+== Options
+
+*--config* _FILE|URL_::
+  Start from a saved configuration (_zoios-install.json_). URLs are
+  fetched with *curl*.
+
+*--creds* _FILE|URL_::
+  Start from saved credentials (_zoios-credentials.json_).
+
+*--silent*::
+  Install the *--config* and *--creds* without asking anything (requires
+  *--config*). An incomplete configuration is an error.
+
+*--dry-run*::
+  Show every step of the installation without changing anything.
+
+*--advanced*::
+  Also offer the choices most installations do not need: extra registries,
+  and on UEFI, installing the bootloader to the removable-media path
+  (_EFI/BOOT/BOOTX64.EFI_) without an EFI boot entry.
+
+*--distro* _FILE_::
+  The distribution definition to use (see *Distribution definition*).
+
+*--target* _DIR_::
+  Where the new system is mounted while installing (default _/mnt_).
+
+*--zoi* _PATH_::
+  The *zoi* binary to run (default: *$ZOI*, else *zoi* from *PATH*).
+
+*--save-dir* _DIR_::
+  Where *Save configuration* writes by default (default: the current
+  directory).
+
+*--list-disks*::
+  List the disks an installation can go to, and exit.
+
+*-h*, *--help*::
+  Print help.
+
+*-V*, *--version*::
+  Print the version.
+
+== Configuration files
+
+*zoios-install.json*::
+  Every answer but secrets: *version* (1), *distro* (the distribution id it
+  was made for; a mismatch is warned about), *hostname*, *timezone*,
+  *locale*, *keymap*, *ntp* (default true), *disk*, *bootloader*, *swap*
+  (*zram*, the default, or *none*), *network*, *profile*, *firmware*
+  (*detect*, the default, *all* or *none*), *users*, *packages*, *services*
+  (extra systemd units to enable) and *registries* (extra registry URLs).
++
+*disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
+"ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
+"encrypt": false}` or `{"mode": "pre_mounted"}`. *bootloader* is
+`{"type": "systemd-boot|grub|limine", "removable": false, "timeout": 3}`.
+*network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
+`{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
+"interface": ..., "address": "192.168.1.15/24", "gateway": ..., "dns":
+[...]}`. Each user is `{"name": ..., "sudo": false, "shell": "/usr/bin/bash"}`.
+
+*zoios-credentials.json*::
+  *root_password_hash* (yescrypt; absent leaves root locked), *users* (each
+  user's password hash, by login name) and *encryption_password* (the disk
+  encryption passphrase, which cannot be hashed). Written readable by its
+  owner only.
+
+An installation needs a disk setup, a bootloader, and a root password or a
+user who may use sudo.
+
+== Distribution definition
+
+What is specific to a distribution is a YAML file, read from *--distro*,
+else _/etc/zoios-installer/distro.yaml_, else
+_/usr/share/zoios-installer/distro.yaml_, else the built-in Parlex Linux
+definition. Its keys:
+
+*name*::
+  The name shown to people.
+*id*::
+  A short identifier (letters, digits, `-`, `_`), used for the EFI
+  directory and boot menu entries.
+*base_packages*::
+  Packages every installation gets.
+*registries*::
+  Registry URLs added before installing, beside the official one.
+*profiles*::
+  A list of `{name, description, packages, services}`; *services* are
+  systemd units the profile enables.
+*default_profile*::
+  The profile chosen unless another is picked (else the first).
+*features*::
+  The packages each installer choice needs, by key: *ext4*, *btrfs*,
+  *xfs*, *f2fs*, *vfat*, *luks*, *zram*, *wifi*, *networkmanager*, *grub*,
+  *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh*.
+*firmware*::
+  *all* (every firmware package), *pci_vendors* (packages by PCI vendor
+  id, such as `"0x8086"`) and *cpu_vendors* (microcode by CPU vendor, such
+  as `GenuineIntel`).
+*defaults*::
+  The starting answers: *hostname* (default `zoios`), *timezone* (`UTC`),
+  *locale* (`en_US.UTF-8`) and *keymap* (`us`).
+
+== Environment
+
+*ZOI*::
+  The *zoi* binary to run when *--zoi* is not given.
+
+== Files
+
+_/var/log/zoios-installer/install.log_::
+  The installation log (in a temporary directory for a dry run or without
+  root), copied into the new system at the same path.
+
+_/etc/zoios-installer/distro.yaml_, _/usr/share/zoios-installer/distro.yaml_::
+  Distribution definitions.
+
+== Exit status
+
+*0* when the installation (or dry run, or abort) finished, *1* on error.
+
+== Examples
+
+Install interactively:
+
+  zoios-installer
+
+Show what an installation would do:
+
+  zoios-installer --dry-run
+
+Repeat a saved installation without questions:
+
+  zoios-installer --config zoios-install.json --creds zoios-credentials.json --silent
+
+== See also
+
+*zoi*(1), *zoid*(8)
+
+Full online documentation: https://zillowe.qzz.io/docs/zds/zoi/zoios
+
+Project repository and issue tracker:
+https://gitlab.com/zillowe/zillwen/zusty/zoi
+
+== Copying
+
+Copyright (C) Zillowe Foundation. Licensed under Apache-2.0.

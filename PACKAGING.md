@@ -58,8 +58,8 @@ compiled in (see [Bundled libraries](#bundled-libraries)).
   - `git`: Used by `zoi clone`, git-based project imports and dependencies,
   external git repositories, and `zoi sync -v`. Registry sync itself uses the
   bundled libgit2 and only falls back to `git` if that fails.
-  - `gpg`: Only needed to *sign* packages (`zoi package build --sign`).
-  Verifying signatures uses Zoi's built-in OpenPGP implementation.
+  - `strip` and `objcopy` (binutils): Used by `zoi package build` to strip
+  binaries and split off debug information.
   - `bubblewrap`: The `bwrap` binary is required for building pure packages,
   running isolated apps, and running package hooks inside a target root
   (`zoi system distro build`, `--root`).
@@ -79,9 +79,13 @@ cargo build --bin zoi --release
 
 # Build zoid (ZoiOS daemon) in release mode
 cargo build --bin zoid --release
+
+# Build Zoi Mini and the ZoiOS installer
+cargo build -p zoi-mini -p zoios-installer --release
 ```
 
-This will produce the `zoi` and `zoid` binaries in `target/release/`.
+This will produce the `zoi`, `zoid`, `zoi-mini` and `zoios-installer`
+binaries in `target/release/`.
 
 ### Using the Justfile
 
@@ -90,7 +94,8 @@ and installing.
 
 ```sh
 # Configure build paths (creates config.just)
-# You can also specify which binaries to build: --with-bin=zoi|zoi-mini|zoid|all (default: zoi)
+# You can also specify which binaries to build, comma-separated:
+# --with-bin=zoi,zoi-mini,zoid,zoios-installer or all (default: zoi)
 ./configure --prefix=/usr/local --with-bin=zoi
 
 # Build release binaries
@@ -166,7 +171,7 @@ be embedded at build time.
 
 On startup, Zoi automatically imports these embedded keys into the user's
 local keyring (`<data-dir>/pgps/`, e.g. `~/.local/share/zoi/pgps/` on Linux;
-see [Storage Locations](https://zillowe.qzz.io/docs/zds/zoi/storage.mdx)).
+see [Storage Locations](https://zillowe.qzz.io/docs/zds/zoi/storage)).
 This is the recommended way to distribute "Root of Trust" keys for custom or internal registries.
 
 ## Built-in Registries
@@ -199,7 +204,7 @@ tasks triggered by file modifications.
 The build system will automatically embed these hooks.
 They are loaded on every transaction and can be overridden by users in
 `<data-dir>/hooks/` (e.g. `~/.local/share/zoi/hooks/` on Linux;
-see [Storage Locations](https://zillowe.qzz.io/docs/zds/zoi/storage.mdx)
+see [Storage Locations](https://zillowe.qzz.io/docs/zds/zoi/storage))
 if they use the same name.
 
 ## Completions and Man Pages
@@ -222,10 +227,12 @@ These should be included in the package.
 
 - **Man Pages:**
   The man page sources are AsciiDoc files in the `man/` directory
-  (`zoi.adoc`, `zoi-rs.adoc`, `zoi-lua.adoc`, and `zoid.adoc`).
-  The rendered section is taken from the page title, so `zoi.adoc`
-  renders `zoi.1`, `zoi-rs.adoc` renders `zoi-rs.3`, `zoi-lua.adoc`
-  renders `zoi-lua.5`, and `zoid.adoc` renders `zoid.8`.
+  (`zoi.adoc`, `zoi-mini.adoc`, `zoi-rs.adoc`, `zoi-lua.adoc`, `zoid.adoc`
+  and `zoios-installer.adoc`). The rendered section is taken from the page
+  title, so `zoi.adoc` renders `zoi.1`, `zoi-mini.adoc` renders
+  `zoi-mini.1`, `zoi-rs.adoc` renders `zoi-rs.3`, `zoi-lua.adoc` renders
+  `zoi-lua.5`, `zoid.adoc` renders `zoid.8`, and `zoios-installer.adoc`
+  renders `zoios-installer.8`. Ship each page with the binary it documents.
 
   Every release publishes the pre-rendered pages as signed release assets,
   so fetch them from the release like any other asset.
@@ -236,9 +243,11 @@ These should be included in the package.
 
   ```text
   <release>/downloads/zoi.1
+  <release>/downloads/zoi-mini.1
   <release>/downloads/zoi-rs.3
   <release>/downloads/zoi-lua.5
   <release>/downloads/zoid.8
+  <release>/downloads/zoios-installer.8
   <release>/downloads/LICENSE
   ```
 

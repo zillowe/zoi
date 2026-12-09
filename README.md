@@ -80,7 +80,12 @@ and caches cleanly in user-space.
 - **Dynamic Package Definitions:** Define packages with dynamic Lua scripts
 (`.pkg.lua`) for maximum flexibility.
 - **ZoiOS Distro Engine:** Bootstrap and manage entire Linux distributions
-declaratively.
+declaratively (`system.lua`, `home.lua`), with system generations and
+rollback, the `zoid` daemon (PackageKit for desktop software centers) and the
+guided `zoios-installer`.
+- **Services:** Packages can ship background services, which Zoi sets up at
+install and manages with `zoi service` through systemd, OpenRC, launchd or the
+Windows service manager.
 - **Extensive Dependency Management:** Integrates with over 40 system and
 language package managers (`apt`, `brew`, `cargo`, `npm`, `pip`, `go`,
 `bun`, etc.).
@@ -95,7 +100,8 @@ using a local `zoi.lua` file.
 - **Repository-Based:** Use official, community, or your own private/public
 Git-based repositories.
 - **Secure & Verifiable:** Verifies package integrity with checksums and
-authenticity with GPG signatures. Supports Git commit signature verification
+authenticity with OpenPGP signatures, including post-quantum keys, using a
+built-in OpenPGP implementation. Supports Git commit signature verification
 for entire registries (Chain of Trust) and includes a built-in PGP keyring for
 out-of-the-box security.
 - **Decentralized Security Advisories:** Automated vulnerability tracking via
@@ -112,21 +118,24 @@ package replacement (`replaces`).
   - `App`: A template for bootstrapping new projects (`zoi create`).
   - `Extension`: A package to extend Zoi's own functionality or configuration.
 - **Local Package Development:** A dedicated `zoi package` command set
-(`build`, `bundle`, `install`, `doctor`, `init-lsp`) to streamline creating,
-linting, and testing packages locally.
+(`build`, `bundle`, `test`, `install`, `delta`, `abi-diff`, `lint`, `verify`,
+`doctor`, `init-lsp`, `inspect`, `migrate`) to streamline creating, linting,
+and testing packages locally.
 - **Advanced CLI Tools:**
   - `zoi man`: Read package manuals in the terminal.
   - `zoi audit`: Scan installed packages for known security vulnerabilities.
   - `zoi clone`: Clone a package's git repository.
   - `zoi download`: Download a package archive (.zpa) or source bundle (.zsa).
   - `zoi why`: Understand why a package is installed.
-  - `zoi rollback`: Revert a package to its previous version or roll back the
-  newest remaining transaction log.
+  - `zoi rollback`: Revert a package to its previous version.
+  - `zoi transaction undo`: Undo a recorded transaction (the last one by
+  default).
   - `zoi pin`: Pin a package to a specific version.
   - `zoi exec`: Run a package's binary without installing it.
   - `zoi dev`: Enter a project-specific development shell with all dependencies.
 - **Zoi Mini:** A lightweight, zero-sync version for quick, one-off installations
-via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list` commands.
+via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list`
+commands, and `-y` to answer prompts.
 - **Library Support:** Core functionality is available as a Rust library to be
 integrated into other applications.
 
@@ -193,7 +202,9 @@ Don't see your preferred installation method here? It's probably in
 ### Build from Source
 
 If you prefer, you can build Zoi from source. You'll need
-[Rust](https://www.rust-lang.org) installed.
+[Rust](https://www.rust-lang.org), [just](https://just.systems), a C/C++
+compiler and `clang` (for `bindgen`) installed. See
+[`PACKAGING.md`](./PACKAGING.md) for the full list of build dependencies.
 
 **Build the release binary:**
 
@@ -213,7 +224,8 @@ sudo just install
 Zoi Mini is a lightweight, zero-sync version of Zoi that allows you to install
 packages from the official Zoidberg registry without installing the full Zoi
 suite. It's designed for quick, one-off installations and supports basic
-management commands: `install`, `update`, `uninstall`, and `list`.
+management commands: `install`, `update`, `uninstall`, and `list` (`-y`
+answers yes to prompts).
 
 #### Quick Start (Zero-Install)
 
@@ -311,13 +323,17 @@ Here are some common commands to get you started.
 - **Run a command without installing the package:**
 
   ```sh
-  zoi exec <package_name> -- <command>
+  # Everything after the package is passed to its binary
+  zoi exec <package_name> <args>...
+
+  # Pick the binary of a package that has several
+  zoi exec --bin <binary> <package_name> <args>...
   ```
 
 - **Enter an ephemeral shell with packages:**
 
   ```sh
-  zoi shell -p <package1> <package2>
+  zoi shell -p <package1> -p <package2>
   ```
 
 - **Create a new project from a template:**

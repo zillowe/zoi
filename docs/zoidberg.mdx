@@ -68,7 +68,7 @@ Each merged change to a `.pkg.lua` file is built per platform by the registry pi
 - the `.zsa` source bundle plus its sidecars,
 - a `.zdelta` patch against the previous published version plus `.hash`, `.size` and `.sig` sidecars (skipped when no previous version exists).
 
-Deltas follow the `{name}-{version}-{platform}.zdelta` naming from `repo.yaml` and power bandwidth-efficient upgrades as described in [Repositories](/docs/zds/zoi/repositories#delta-patches).
+Deltas follow the `{name}-{full_version}-{platform}.zdelta` naming from `repo.yaml` and power bandwidth-efficient upgrades as described in [Repositories](/docs/zds/zoi/repositories#delta-patches).
 
 Only the last three versions of each package are kept (plus the `latest` pointer). Older generic-package versions are pruned automatically on every platform.
 

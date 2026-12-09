@@ -38,11 +38,11 @@ zoi registry add-pkg my-tool --repo community
 zoi registry add-pkg
 ```
 
-### `zoi registry add-advisory <package-name>`
+### `zoi registry add-advisory [package] [--repo <tier>]`
 
 (alias: `sec`)
 
-Interactively creates a new security advisory for a package.
+Interactively creates a new security advisory for a package. The package name is asked for when omitted; without `-r`, `--repo <tier>` the first package of that name found in the registry is used.
 
 - **Creates:** A `[PREFIX]-[YEAR]-TEMP.sec.yaml` file. The `TEMP` placeholder is replaced with a permanent ID during metadata generation.
 - **Fields:** Summary, Severity, Affected Range, Fixed Version, Description, and Reference URL.

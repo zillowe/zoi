@@ -10,8 +10,10 @@ Zoi allows you to enter temporary, isolated development environments using the `
 To enter a shell with specific packages available in your `PATH` without installing them globally or to your project, use:
 
 ```sh
-zoi shell -p eza bat fd
+zoi shell -p eza -p bat -p fd
 ```
+
+Each package needs its own `-p`.
 
 This command will:
 

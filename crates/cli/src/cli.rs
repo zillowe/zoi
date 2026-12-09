@@ -326,10 +326,10 @@ enum Commands {
     /// Downloads or updates the package database from the remote repository
     #[command(
         alias = "sy",
-        long_about = "Clones the official package database from GitLab to \
-                      Zoi's user data directory. If the database already \
-                      exists, it verifies the remote URL and pulls the latest \
-                      changes."
+        long_about = "Syncs every configured registry into the scope's \
+                      database: from its .zrepo snapshot when it publishes \
+                      one, otherwise from its Git repository, then indexes \
+                      the recipes that changed."
     )]
     Sync {
         /// The sync subcommand to execute.

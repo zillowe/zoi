@@ -1,0 +1,93 @@
+= zoi-mini(1)
+:doctype: manpage
+:manmanual: Zoi Manual
+:mansource: zoi-mini
+
+== Name
+
+zoi-mini - install packages from the default Zoi registry without syncing
+
+== Synopsis
+
+*zoi-mini* [*-y*|*--yes*] _COMMAND_ [_PACKAGE_]
+
+*zoi-mini* *--help*
+
+*zoi-mini* *--version*
+
+== Description
+
+*zoi-mini* is a small build of Zoi for one-off installations. It keeps no
+local copy of the registry: each command fetches the default registry's
+`packages.json` and `repo.yaml` over HTTP (the official Zoidberg registry
+unless the build sets another), and installs with the same engine as
+*zoi*(1). Packages go to the user scope, so they are visible to *zoi* as
+well.
+
+A package in a repository that is not active by default must be named
+with its repository, as `@repo/name`. When the registry lists known
+vulnerabilities affecting the version to install, they are shown and
+*zoi-mini* asks before continuing (the default answer is no).
+
+*zoi-mini* never sends telemetry. When it is run under another name (a
+link named after a binary), it acts as that binary's shim, as *zoi*'s shims
+do.
+
+The *zm.sh* and *zm.ps1* scripts download *zoi-mini* to a temporary
+location and run it, so a package can be installed with one command
+without installing Zoi.
+
+== Commands
+
+*install*, *i* _PACKAGE_::
+  Install _PACKAGE_ (`name` or `@repo/name`) into the user scope.
+
+*update*, *up* _PACKAGE_::
+  Compare the installed build of _PACKAGE_ with the registry's and, when
+  the registry has a newer one, reinstall the package at it. Otherwise
+  report that it is up to date.
+
+*uninstall*, *un* _PACKAGE_::
+  Uninstall _PACKAGE_ from the user scope.
+
+*list*, *ls*::
+  List installed packages with their version and repository.
+
+== Options
+
+*-y*, *--yes*::
+  Answer yes to all prompts. Accepted before or after the command.
+
+*-h*, *--help*::
+  Print help.
+
+*-V*, *--version*::
+  Print the version.
+
+== Exit status
+
+*0* on success, *1* on any error. A failure suggests installing the full
+Zoi suite, since some packages need what only *zoi* provides.
+
+== Examples
+
+Install a package:
+
+  zoi-mini install @zillowe/hello
+
+Install without a local binary, through the bootstrap script:
+
+  curl -fsSL https://zillowe.pages.dev/zm.sh | sh -s -- i @zillowe/hello
+
+== See also
+
+*zoi*(1)
+
+Full online documentation: https://zillowe.qzz.io/docs/zds/zoi
+
+Project repository and issue tracker:
+https://gitlab.com/zillowe/zillwen/zusty/zoi
+
+== Copying
+
+Copyright (C) Zillowe Foundation. Licensed under Apache-2.0.

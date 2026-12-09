@@ -241,6 +241,8 @@ after it, flags included, is passed to the binary.
 *--registry*=_HANDLE_:: Filter by registry. *--repo*=_REPO_:: Filter by
 repository tier. *-t*, *--type*=_TYPE_:: Filter by package type.
 *-m*, *--foreign*:: Show packages not present in any registry.
+*-s*, *--sub-packages*:: With *--all*, list each sub-package of a split
+package (as `name:sub`) instead of one row per package.
 
 *show* _PACKAGE_ [_OPTIONS_]::
   Show detailed information about a package.
@@ -256,6 +258,8 @@ using the PURL specification.
 *--sort*=_FIELD_:: Sort field (default name).
 *-f*, *--files*:: Search within provided files.
 *-i*, *--interactive*:: Interactive TUI picker.
+*-s*, *--sub-packages*:: List each sub-package of a split package (as
+`name:sub`) instead of one result per package.
 
 *info*::
   Display detected operating system and architecture information, and the
@@ -341,7 +345,9 @@ to a file. *--ndjson*:: Export in NDJSON format (requires *--export*).
   Inspect recorded transactions.
 +
 *list*, *ls*:: List known transaction logs. *show* _ID_:: Show transaction
-details. *files* _ID_:: List files modified by a transaction. *undo*,
+details. *files* _ID_:: List files modified by a transaction. *commit*
+_ID_:: Keep the changes of an interrupted transaction, so it is no longer
+reported as unfinished. *undo*,
 *rollback* [_ID_] [*--yes*]:: Undo a transaction (default: the last one).
 Packages it installed are removed regardless of dependencies among them,
 packages installed before it are left alone, and an incomplete rollback can
@@ -465,8 +471,9 @@ file(s) _KEYS_ (comma-separated, or `env:VAR`), to _FILE_.sig unless
 
 *build* _FILE_ [_OPTIONS_]::
   Build a distributable archive from a `.pkg.lua` definition. Split packages
-  produce independent `<name>-<version>-<platform>.<subpkg>.zpa` archives for
-  each sub-package while sharing a single `.zsa` source bundle.
+  produce independent `<name>-<full_version>-<platform>.<subpkg>.zpa`
+  archives for each sub-package while sharing a single `.zsa` source bundle.
+  Archive names carry the full version, `[epoch_]version-revision`.
 +
 *--type*=_TYPE_:: Build type (default: `pre-compiled`, else `source`, else
 the first the package lists; resolved once for bundling and building).
@@ -536,7 +543,7 @@ their package file: *build* skips them without producing anything.
 +
 *-o*, *--output*=_FILE_:: Output path (default: _NEW_ with `.zpa`
 replaced by `.zdelta`, as in the registry template
-`{name}-{version}-{platform}.zdelta`). *--sign*=_KEYS_:: Also write a
+`{name}-{full_version}-{platform}.zdelta`). *--sign*=_KEYS_:: Also write a
 detached `.sig` sidecar, signed with secret key files as for *build*.
 +
 Publish the delta next to the new archive, where the registry's delta URL
@@ -734,9 +741,11 @@ a sysroot chroot with automatic mounts.
   Small utilities. *get-hash* _SOURCE_ [*--hash*=_sha512|sha256_]:: Hash
   a local file or URL. *validate* (*val*) _FILE_:: Validate a
   `.pkg.lua` recipe, `repo.yaml`, built-in registry, `packages.json`,
-  `*.hook.yaml`, `*.sec.yaml` or `advisories.json` file. The `elevate-*`
-  subcommands are internal helpers used for privilege escalation and are
-  not meant to be run directly.
+  `*.hook.yaml`, `*.sec.yaml` or `advisories.json` file. Hidden
+  subcommands (*elevate-install-node*, *elevate-uninstall*,
+  *activate-services*, *post-transaction*, *finish-upgrade*,
+  *pre-upgrade-hooks*) are what Zoi runs as root through *sudo* or
+  *doas*; they are not meant to be run directly.
 
 External subcommands (plugins)::
   Any unknown subcommand is forwarded to an installed plugin, so *zoi
@@ -815,6 +824,36 @@ a setting. See the online configuration reference for every key.
   scope's database directory. Read by package resolution and written by
   *zoi sync* (unless *--scope* is given).
 
+*ZOI_SIGNING_PASSWORD*::
+  Passphrase that unlocks encrypted secret keys for *--sign* (package
+  *build*, *bundle*, *delta*, registry *zrepo*) and *pgp sign*, and
+  protects the key *pgp generate* writes. *GPG_PASSWORD* is still read when
+  it is unset.
+
+*ZOI_<BIN>_VERSION*::
+  The version a binary's shim launches, for example *ZOI_RIPGREP_VERSION*
+  (the binary name upper-cased, `-` as `_`). Checked before plugins, the
+  project's zoi.lua and the configured *versions* map.
+
+*ZOI_SERVICE_MANAGER*::
+  Forces the service manager for package services: *systemd*, *openrc*,
+  *launchd* or *windows*, instead of detecting it.
+
+*ZOI_INIT*::
+  Overrides the init system recipes see as *ZOI.SYSTEM.INIT*.
+
+*STRIP*, *OBJCOPY*::
+  The *strip* and *objcopy* programs *package build* uses to strip
+  binaries (for cross toolchains).
+
+*TMPDIR*::
+  When set, *--pure* build sysroots are made in it instead of _/var/tmp_.
+
+*POSTHOG_API_KEY*, *POSTHOG_API_HOST*, *SENTRY_DSN*, *SENTRY_ENVIRONMENT*::
+  Override the telemetry keys and endpoints built into the binary; an empty
+  *POSTHOG_API_KEY* or *SENTRY_DSN* disables that service. Only used when
+  telemetry is enabled.
+
 *NO_COLOR*::
   When set, colorized terminal output is disabled.
 
@@ -825,6 +864,10 @@ a setting. See the online configuration reference for every key.
 
 *1*::
   An error occurred during the operation.
+
+*2*::
+  Invalid command-line usage, or *package abi-diff* found a library the
+  new build no longer provides.
 
 == Examples
 
@@ -863,7 +906,7 @@ https://gitlab.com/zillowe/zillwen/zusty/zoi.
 
 == See also
 
-*zoi-rs*(3), *zoi-lua*(5), *zoid*(8)
+*zoi-rs*(3), *zoi-lua*(5), *zoi-mini*(1), *zoios-installer*(8), *zoid*(8)
 
 Full online documentation: https://zillowe.qzz.io/docs/zds/zoi
 
