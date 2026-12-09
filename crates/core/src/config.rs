@@ -21,6 +21,19 @@ pub fn get_default_registry() -> String {
         .to_string()
 }
 
+/// Whether two Git URLs name the same repository: compared without a
+/// trailing `/` or `.git`, ignoring case.
+#[must_use]
+pub fn same_git_url(a: &str, b: &str) -> bool {
+    let normalize = |url: &str| {
+        url.trim()
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .to_ascii_lowercase()
+    };
+    normalize(a) == normalize(b)
+}
+
 /// Returns the built-in PGP authorities for the default registry.
 pub fn get_builtin_authorities() -> Vec<String> {
     let auth_str = option_env!("ZOI_BUILTIN_AUTHORITIES").unwrap_or_default();
@@ -403,12 +416,24 @@ pub fn read_config() -> Result<Config> {
             signing_keys: None
         });
     } else if let Some(ref mut reg) = merged_cfg.default_registry
-        && reg.url == get_default_registry()
-        && reg.authorities.as_ref().is_none_or(Vec::is_empty)
+        && same_git_url(&reg.url, &get_default_registry())
     {
+        // The official registry always trusts the keys built into this Zoi,
+        // also when its entry was saved by an older Zoi that had fewer (the
+        // post-quantum key came later): a saved list only adds keys.
         let builtin = get_builtin_authorities();
-        if !builtin.is_empty() {
-            reg.authorities = Some(builtin);
+        let authorities = reg.authorities.get_or_insert_with(Vec::new);
+        for key in builtin {
+            let known = authorities.iter().any(|a| {
+                a.replace(' ', "")
+                    .eq_ignore_ascii_case(&key.replace(' ', ""))
+            });
+            if !known {
+                authorities.push(key);
+            }
+        }
+        if authorities.is_empty() {
+            reg.authorities = None;
         }
     }
 

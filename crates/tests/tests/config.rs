@@ -129,3 +129,53 @@ allow_deny_lists_unoverridable: true
         vec!["evil-pkg".to_string()]
     );
 }
+
+#[test]
+fn git_urls_match_without_suffix_or_case() {
+    assert!(config::same_git_url(
+        "https://gitlab.com/zillowe/zillwen/zusty/zoidberg",
+        "https://gitlab.com/zillowe/zillwen/zusty/zoidberg.git"
+    ));
+    assert!(config::same_git_url(
+        "https://Example.com/r.git/",
+        "https://example.com/r"
+    ));
+    assert!(!config::same_git_url(
+        "https://example.com/r",
+        "https://example.com/other"
+    ));
+}
+
+/// An official registry entry saved by an older Zoi, with fewer trusted keys
+/// and its URL without `.git`, still trusts every key built into this Zoi,
+/// and keeps the ones it saved.
+#[test]
+fn official_registry_gains_built_in_keys_missing_from_its_saved_list() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir should be created");
+    ctx.set_env_var("HOME", tmp.path());
+    ctx.set_env_var("XDG_CONFIG_HOME", tmp.path().join(".config"));
+
+    let saved = "0123456789ABCDEF0123456789ABCDEF01234567".to_string();
+    let url = config::get_default_registry();
+    let cfg = Config {
+        default_registry: Some(zoi::pkg::types::Registry {
+            handle: "zoidberg".to_string(),
+            url: url.trim_end_matches(".git").to_string(),
+            authorities: Some(vec![saved.clone()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    config::write_user_config(&cfg).expect("config should write");
+
+    let read = config::read_config().expect("config should read");
+    let authorities = read
+        .default_registry
+        .and_then(|r| r.authorities)
+        .expect("authorities are kept");
+    assert!(authorities.contains(&saved));
+    for key in config::get_builtin_authorities() {
+        assert!(authorities.contains(&key), "built-in key {key} is trusted");
+    }
+}
