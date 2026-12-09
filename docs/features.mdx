@@ -107,6 +107,7 @@ Zoi is packed with features designed to make package management and environment 
     - **GPG Signatures:** Verify package archives against maintainer PGP keys. Manage keys easily with the `zoi pgp` command set.
     - **Built-in Keyring:** Supports baking trusted public keys directly into the Zoi binary for out-of-the-box registry verification.
     - **Enhanced File Conflict Detection:** Prevents packages from accidentally overwriting existing files. Supports checking conflicts via remote metadata **before** downloading the package and automatically handles safe upgrades by ignoring existing files owned by the same package.
+    - **No Leftovers After Upgrades:** When a new version no longer ships a file the old one installed, the upgrade removes it, along with directories that leaves empty. It keeps files the new version installs under another path (`/usr/sbin/x` is `/usr/bin/x` when `/usr/sbin` links to `bin`), files another package owns, and configuration files (`backup`) that were changed since they were installed.
     - **Configuration File Handling:** Automatically handles updates to configuration files, creating `.zoinew` files for new versions and `.zoisave` files for user-modified configurations upon removal.
 
 ## Advanced Capabilities

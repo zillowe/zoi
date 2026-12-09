@@ -37,6 +37,8 @@ pub mod resolver;
 pub mod service;
 /// Module for creating shims.
 pub mod shim;
+/// Files an upgrade no longer installs.
+pub mod stale_files;
 /// Utility functions.
 pub mod util;
 /// Module for integrity verification of packages and archives.

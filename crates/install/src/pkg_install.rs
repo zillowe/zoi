@@ -154,7 +154,7 @@ fn installed_mode(mode: u32, scope: types::Scope) -> u32 {
 /// Only the directory is resolved. The entry itself may legitimately be a
 /// symlink, and resolving it would make `libfoo.so -> libfoo.so.1` look like
 /// the same path as `libfoo.so.1`.
-fn real_location(path: &Path) -> PathBuf {
+pub(crate) fn real_location(path: &Path) -> PathBuf {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return path.to_path_buf();
     };

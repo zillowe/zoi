@@ -1593,6 +1593,20 @@ pub fn install_prepared_node(
             pb.set_message(format!("Installing {}...", label.cyan()));
         }
 
+        // The build being replaced, read before its manifest is: what it
+        // installed and the new build does not is removed afterwards.
+        let previous_manifest = if pkg.install_private {
+            None
+        } else {
+            local::is_package_installed(
+                &pkg.name,
+                Some(&pkg.repo),
+                sub_package_to_install.as_deref(),
+                pkg.scope
+            )
+            .ok()
+            .flatten()
+        };
         let (installed_files, file_digests) = if pkg.install_private {
             crate::private_lib::install(archive_path, node)?
         } else {
@@ -1662,6 +1676,11 @@ pub fn install_prepared_node(
                 &install_manifest,
                 Path::new(&node.source)
             )?;
+            crate::stale_files::remove_dropped_after_install(
+                previous_manifest.as_ref(),
+                &install_manifest,
+                is_quiet() || step_pb.is_some() || main_pb.is_some()
+            );
         }
 
         install_manifest

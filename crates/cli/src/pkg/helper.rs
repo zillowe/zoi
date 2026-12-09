@@ -48,6 +48,21 @@ pub fn elevate_install_node(
     let handle = &node.registry_handle;
     let sub_packages_vec = node.sub_package.clone().map(|s| vec![s]);
 
+    // The build being replaced, read before its manifest is: what it
+    // installed and the new build does not is removed afterwards.
+    let previous_manifest = if pkg.install_private {
+        None
+    } else {
+        local::is_package_installed(
+            &pkg.name,
+            Some(&pkg.repo),
+            node.sub_package.as_deref(),
+            pkg.scope
+        )
+        .ok()
+        .flatten()
+    };
+
     // A ZoiOS-only library the host lacks: only its shared libraries, in the
     // private library directory.
     let (installed_files, file_digests) = if pkg.install_private {
@@ -93,6 +108,11 @@ pub fn elevate_install_node(
 
     local::write_manifest(&manifest)?;
     local::persist_package_source(&manifest, Path::new(&node.source))?;
+    crate::pkg::install::stale_files::remove_dropped_after_install(
+        previous_manifest.as_ref(),
+        &manifest,
+        false
+    );
 
     Ok(())
 }
