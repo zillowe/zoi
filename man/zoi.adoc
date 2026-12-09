@@ -324,13 +324,23 @@ one in its `repo.yaml`, transferred incrementally through its `.zsync` control
 file when available, and from a Git clone otherwise.
 +
 *-v*, *--verbose*:: Show underlying git output. *--fallback*:: Fall
-back to other mirrors if the default one fails. *--no-pm*:: Skip the native package-manager check.
+back to other mirrors (or from a snapshot to the Git repository) if the
+default one fails, for this sync only. *--no-pm*:: Skip detecting the
+installed package managers (recorded in the cache, never in the
+configuration).
 *--force*:: Force a fresh clone. *--full-history*:: Clone registries
 with their full Git history (and deepen shallow clones) instead of only
 the latest commit; `--pure` builds use it to find a package's last
 published version. *--local*:: Sync into ./.zoi/pkgs/db
 from zoi.lua. *--frozen*:: With *--local*, use zoi.lock.
 *--scope*=_user|system_:: Sync scope (conflicts with *--local*).
++
+A global sync syncs every registry the merged system, user and project
+configuration names, writes to the scope's database (or *ZOI_DB_DIR*),
+never to a project's ./.zoi/pkgs/db, and writes back to the user
+configuration only what it learned about the user's own registries
+(handle, pinned signing keys). Offline, registries already on disk are
+used as they are.
 +
 Registry management subcommands: *add* _URL_:: Add a registry. A URL to a
 `repo.yaml` document is resolved immediately to its handle and metadata;
@@ -379,9 +389,12 @@ a target root (such as by *system distro build*) are kept.
 *repo*, *repositories* _SUBCOMMAND_::
   Manage package repositories.
 +
+*-y*, *--yes*:: Answer yes to all prompts (*add* then needs a
+repository or URL).
++
 *add*, *a* [_REPO-OR-URL_]:: Enable an official repository or clone a git
-URL. *remove*, *rm* _REPO_:: Remove a repository from the active
-configuration. *list*, *ls* [*all*]:: List active repositories (`all`
+URL; the repositories active before stay active. *remove*, *rm* _REPO_::
+Remove a repository from the active configuration. *list*, *ls* [*all*]:: List active repositories (`all`
 also shows discovered ones). *git list* (*ls*):: Show cloned git
 repositories. *git rm* _REPO_:: Remove a cloned git repository.
 
@@ -395,6 +408,14 @@ filename stem and is required with *--fingerprint*.
 *list*, *ls*:: List imported keys. *search* _TERM_:: Search keys by user
 ID or fingerprint. *show* _NAME_:: Print a public key. *verify*:: Verify
 a detached signature (*--file*, *--sig*, and *--key* are required).
+*generate* _USERID_ [*--output*=_DIR_] [*--name*=_NAME_]
+[*--no-passphrase*]:: Generate a post-quantum (ML-DSA-87+Ed448) signing
+key; the secret key is protected with *ZOI_SIGNING_PASSWORD* unless
+*--no-passphrase* is given.
+*sign* *--file*=_FILE_ *--key*=_KEYS_ [*-o* _SIG_] [*-a*]:: Write a
+detached signature of _FILE_ (`-`: standard input) with the secret key
+file(s) _KEYS_ (comma-separated, or `env:VAR`), to _FILE_.sig unless
+*-o* is given; *-a* writes it ASCII-armored.
 
 *telemetry* _ACTION_::
   Manage opt-in anonymous telemetry (disabled by default). _ACTION_ is
@@ -415,17 +436,29 @@ a detached signature (*--file*, *--sig*, and *--key* are required).
   produce independent `<name>-<version>-<platform>.<subpkg>.zpa` archives for
   each sub-package while sharing a single `.zsa` source bundle.
 +
-*--type*=_TYPE_:: Build type. *-p*, *--platform*=_P_:: Target platforms,
-repeatable (default: current; accepts values such as `linux-amd64` or
-`all`). *--sub*=_SUBS_:: Sub-packages to build, repeatable.
-*--sign*=_KEY_:: Sign with a PGP key from the keyring (name or
-fingerprint). *--sign-mode*=_embed|file_ (default embed).
-*--test*:: Run the package test phase. *-o*, *--output-dir*=_DIR_::
-Output directory. *--install-deps*:: Install build dependencies first.
+*--type*=_TYPE_:: Build type (default: `pre-compiled`, else `source`, else
+the first the package lists; resolved once for bundling and building).
+*-p*, *--platform*=_P_:: Target platforms,
+repeatable (default: `current`; accepts values such as `linux-amd64`, or
+`all` for every platform the package declares in *platforms*).
+*--sub*=_SUBS_:: Sub-packages to build, repeatable.
+*--sign*=_KEYS_:: Sign with one or more secret key files, comma-separated,
+or `env:VAR` for an armored key held in the environment variable _VAR_.
+Encrypted keys are unlocked with *ZOI_SIGNING_PASSWORD* (*GPG_PASSWORD* is
+still read); `key#PASSVAR` unlocks one key with the passphrase in
+_PASSVAR_ instead. *--sign-mode*=_embed|file_ (default embed).
+*--test*:: Run each sub-package's `test()` on what its `package()` staged.
+*-o*, *--output-dir*=_DIR_:: Output directory (created if missing).
+*--install-deps*:: Install build dependencies first.
+*--verbose*:: Report every dependency installed for the build on its own
+lines instead of summary progress bars.
 *--version-override*=_V_:: Override the package version.
 *--method*=_M_:: Build method: `native` (default), `bwrap`, or `docker`.
-*--image*=_IMG_:: Container image for docker builds. *--fakeroot*:: Fake
-UID/GID 0 during the build. *--pure*:: Build in a clean sysroot (forces
+With `bwrap` and `docker`, the source bundle is made inside the sandbox,
+so `prepare()` never runs on the host.
+*--image*=_IMG_:: Container image for docker builds. *--fakeroot*:: Record
+UID/GID 0 (`root:root`) for every file in the archive; without it, only
+files given an owner with `zchown` record one. *--pure*:: Build in a clean sysroot (forces
 bwrap). Installs the root package and build dependencies into the
 sysroot (implies *--install-deps*). Dependencies are resolved for the
 ZoiOS sysroot. All build dependencies, including those of Zoi packages
@@ -439,7 +472,8 @@ published version instead, found in the recipe's Git history (registries
 synced as a Git clone with full history, `zoi sync --full-history`).
 *--root-package*=_PKG_:: Root package for the build environment
 (default `@core/base:dev`).
-*--no-zsa*:: Skip writing the .zsa source bundle.
+*--no-zsa*:: Skip writing the .zsa source bundle; `prepare()` and
+`build()` still run once.
 *--keep-zsa*:: Keep the .zsa source bundle in the output directory
 instead of discarding it (not with *--no-zsa*).
 +
@@ -447,13 +481,15 @@ Packages with `zpa = false` (or `no_zpa = true`) are only distributed as
 their package file: *build* skips them without producing anything.
 
 *bundle* _FILE_ [_OPTIONS_]::
-  Bundle a package definition and its local assets into a .zsa source
-  archive. Accepts *-o*, *--output-dir*, *--sign*, *--sign-mode*,
-  *--version-override*, and *-t*/*--build-type* as in *build*.
+  Bundle a package definition, its local assets and what its `prepare()`
+  fetches into a .zsa source archive. Archives, sidecars and output
+  directories of earlier builds are left out. Accepts *-o*,
+  *--output-dir*, *--sign*, *--sign-mode*, *--version-override*, and
+  *-t*/*--build-type* as in *build*.
 
 *test* _FILE_ [_OPTIONS_]::
-  Run the `prepare`, `package`, and `test` phases of a `.pkg.lua`
-  definition (same options as *build*).
+  Run the `prepare`, `build`, `package`, and `test` phases of a `.pkg.lua`
+  definition (same options as *build*; one platform, default `current`).
 
 *install* _FILE_ [_OPTIONS_]::
   Install a local .zpa archive.
@@ -466,8 +502,29 @@ their package file: *build* skips them without producing anything.
   _NEW_ archive (including matching sub-package archive pairs), plus
   `.hash` and `.size` sidecars.
 +
-*-o*, *--output*=_FILE_:: Output path (default: _NEW_ with a `.zdelta`
-extension). *--sign*=_KEY_:: Also write a detached `.sig` sidecar.
+*-o*, *--output*=_FILE_:: Output path (default: _NEW_ with `.zpa`
+replaced by `.zdelta`, as in the registry template
+`{name}-{version}-{platform}.zdelta`). *--sign*=_KEYS_:: Also write a
+detached `.sig` sidecar, signed with secret key files as for *build*.
++
+Publish the delta next to the new archive, where the registry's delta URL
+template points: *install* and *update* fetch and apply it automatically
+when the previous build is in the archive cache.
+
+*abi-diff* _OLD_ _NEW_::
+  Compare the shared libraries of two builds (`.zpa` archives) and report
+  each library the new build no longer provides, or that lost symbol
+  versions, which would stop programs linked against the old one from
+  starting. Exits with status 2 when there is any, 0 otherwise.
+
+*lint* _ARCHIVES_... [_OPTIONS_]::
+  Check built `.zpa` archives for packaging faults (hardening, RPATH,
+  permissions, licenses, ...). Exits with status 1 when there are errors.
++
+*--recipe*=_FILE_:: The package's recipe, whose `lint_ignore` waives
+checks. *--ignore*=_CHECKS_:: Checks to leave out, comma-separated.
+*--strict*:: Fail on warnings too. *--json*:: Print the findings as JSON.
+*--list*:: List every check with its level and exit.
 
 *verify* [_TARGET_] [_OPTIONS_]::
   Verify installed packages (like `rpm -V`) or a single archive.
@@ -702,6 +759,11 @@ a setting. See the online configuration reference for every key.
   Home directory, used to locate the user configuration and data when the
   XDG variables are unset.
 
+*ZOI_DB_DIR*::
+  Directory holding the synced registries and their indexes, instead of the
+  scope's database directory. Read by package resolution and written by
+  *zoi sync* (unless *--scope* is given).
+
 *NO_COLOR*::
   When set, colorized terminal output is disabled.
 
@@ -729,7 +791,7 @@ Update everything and explain the decisions:
 
 Build a package for the current platform and sign it:
 
-  zoi package build ./mypkg.pkg.lua --sign mykey
+  zoi package build ./mypkg.pkg.lua --sign keys/mykey.secret.asc
 
 Generate a delta patch between two archives:
 

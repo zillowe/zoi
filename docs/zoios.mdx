@@ -6,23 +6,28 @@ description: Declarative system management features exclusive to ZoiOS distribut
 ZoiOS (and its reference implementation, Parlex Linux) features a declarative system management engine powered by Zoi. These features allow you to manage the entire operating system state using a single Lua configuration file.
 
 <Callout type="warn">
-  The commands on this page are **only available on ZoiOS-based systems**.
-  Generic Linux, macOS, and Windows installations of Zoi do not include these
-  features.
+  The `zoi system` commands that manage the running machine (`apply`, `list`,
+  `status`, `rollback`, `pin`, `unpin`) are **only available on ZoiOS-based
+  systems**. `zoi system secret` and `zoi system distro` work anywhere, so a
+  ZoiOS system can be built from another Linux distribution.
 </Callout>
 
 ## The `zoi system` Command
 
 The `zoi system` suite is used to manage system-level generations and configuration.
 
-### `zoi.system.apply [file]`
+### `zoi system apply [file]`
 
-Reads a `system.lua` file and applies its state to the machine. This involves:
+Reads a `system.lua` file (default `/etc/zoi/system.lua`) and applies its state to the machine. While holding the store lock, `zoid`:
 
-1. Resolving all required packages.
-2. Creating a new **System Generation** record.
-3. Directly installing/updating packages in the system root within an atomic transaction.
-4. **Declarative State Enforcement**: After the configured packages install successfully, removes system-scope packages you installed directly that the configuration no longer lists. Packages installed as dependencies are left alone, and if installing fails nothing is removed. The whole operation holds the store lock.
+1. Installs the listed packages in system scope, with the options their `packages({...})` table entries give (`version`, `options`, `optionals`, `sub_packages`). If this fails it is rolled back and nothing else is changed.
+2. Updates listed packages that are installed at another version than their entry resolves to (a newer registry version, or a changed `version`). Zoi does not downgrade: an installed build newer than the one asked for is reported as a warning.
+3. **Declarative State Enforcement**: removes system-scope packages you installed directly that the configuration no longer lists. Packages installed as dependencies are left alone.
+4. Applies users, groups, the `system({...})` settings, `/etc/fstab` and services, and undoes what an earlier apply did that the configuration no longer declares (see [Removing things from system.lua](/docs/zds/zoi/guides/system-lua#removing-things-from-systemlua)).
+5. Runs the kernel pipeline with the configuration's `kernel_params` and `bootloader({...})`.
+6. Records a new **System Generation** with every package transaction it ran (install, updates, removals) and a copy of the configuration.
+
+One failing part does not stop the others. The command prints what changed, and exits with an error listing every part that could not be applied (the generation is still recorded).
 
 `zoi system` subcommands act on the running machine through `zoid`, so they reject the global `--root` option. To prepare a separate root, use `zoi system distro build` instead.
 
@@ -52,6 +57,8 @@ sudo zoi system distro build --target /mnt --config ./system.lua --dry-run
 sudo zoi system distro build --target /mnt --config ./system.lua
 ```
 
+The build marks the target as ZoiOS, writes the configuration to the target's `/etc/zoi/system.lua` (so kernel updates there use its kernel parameters and bootloader, and the booted system can run `zoi system apply`), installs the packages into it, then applies users, groups, settings and services to it. Nothing is written before the packages are installed, so nothing clashes with a file a package ships; a system that declares no hostname gets `zoios` unless a package provided `/etc/hostname`. Everything, `--dry-run` included, reads and writes only the target: account databases, bootloader configuration (boot entries, `grub-mkconfig`, which runs inside the target) and services.
+
 ### `zoi system distro chroot <target>`
 
 Enter a ZoiOS sysroot (chroot) with automatic device mounting and sandbox protection. This is the recommended way to run commands like `dracut` or `grub-install` during the final stages of bootstrapping a ZoiOS installation, as it ensures all operations are safely contained within the target environment.
@@ -72,7 +79,7 @@ sudo zoi system distro chroot /mnt/zoios --run "grub-mkconfig -o /boot/grub/grub
 
 ### `zoi system list`
 
-Lists all available system generations on the machine, including their creation date, the packages they contain, and their linked Zoi transaction IDs.
+Lists all available system generations on the machine: their ID, creation date, state (`pinned`, `rolled back`), the Zoi package transactions that produced them, and the packages they list.
 
 ```sh
 zoi system list
@@ -80,7 +87,7 @@ zoi system list
 
 ### `zoi system status`
 
-Shows the current system status, including the active generation ID and transaction state.
+Shows the current system status: the active generation, the transactions that produced it, and the transaction state (`clean`, or the package transactions that were interrupted and can be finished or rolled back with `zoi transaction`).
 
 ```sh
 zoi system status
@@ -88,7 +95,9 @@ zoi system status
 
 ### `zoi system rollback <id>`
 
-Reverts the operating system to a previous generation by sequentially rolling back the Zoi package transactions that occurred after the target generation.
+Reverts the operating system to a previous generation. The package transactions of every later generation are rolled back, newest first, and those generations are marked `rolled back` so a later rollback does not undo them again (and they cannot be returned to). Then the target generation's saved configuration is applied again: users, groups, settings and services, and the boot entries with its kernel parameters and bootloader. A generation recorded before configurations were saved only gets its packages back.
+
+`/etc/zoi/system.lua` itself is not changed, so the next `zoi system apply` applies it again; the configuration each generation applied is kept in `/var/lib/zoi/generations/<id>/system.lua`.
 
 ```sh
 sudo zoi system rollback 41
@@ -139,7 +148,18 @@ zoios-installer --config zoios-install.json --creds zoios-credentials.json --sil
 zoios-installer --list-disks
 ```
 
-What it does:
+Options:
+
+- `--config <file|url>` and `--creds <file|url>`: start from a saved configuration and credentials; with `--silent`, install them without asking anything.
+- `--dry-run`: show every step of the installation without changing anything.
+- `--advanced`: also offer the choices most installations do not need.
+- `--distro <file>`: the distribution definition to use (see below).
+- `--target <dir>`: where the new system is mounted while installing (default `/mnt`).
+- `--zoi <path>`: the `zoi` binary to run (default: `$ZOI`, else `zoi` from `PATH`).
+- `--save-dir <dir>`: where **Save configuration** writes by default.
+- `--list-disks`: list the disks an installation can go to, and exit.
+
+What it does (with the default target, `/mnt`):
 
 1. Partitions a whole disk (GPT: an EFI system partition, or a BIOS boot partition for GRUB on BIOS, then `/`, and `/home` if separate), optionally as LUKS2 volumes, and creates ext4, btrfs (with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`), XFS or F2FS filesystems. Or it uses filesystems you partitioned and mounted at `/mnt` yourself.
 2. Writes the new system's `/etc/zoi/system.lua` from your answers, with `kernel_params` naming the root filesystem (and the LUKS volumes to unlock), and the files packages do not provide: sudoers for `wheel`, zram swap, network files, and the Wi-Fi networks iwd knows on the live system.
@@ -233,7 +253,7 @@ the filesystem when unset:
 | Type           | Notes                                                                                                        |
 | -------------- | ------------------------------------------------------------------------------------------------------------ |
 | `systemd-boot` | One `.conf` per kernel in `/boot/loader/entries`. The ESP location is probed (`/boot`, `/boot/efi`, `/efi`). |
-| `grub2`        | Writes `/etc/grub.d/15_zoios`, which lists the same per-kernel files (newest first, titled with the distribution's name), disables GRUB's own `10_linux` so kernels are not listed twice, and runs `grub-mkconfig`. |
+| `grub2`        | Writes `/etc/grub.d/15_zoios`, which lists the same per-kernel files (newest first, titled with the distribution's name), disables GRUB's own `10_linux` so kernels are not listed twice, and runs `grub-mkconfig` inside the system. In a root that has no `grub.cfg` yet (GRUB not installed into it yet), `grub-mkconfig` is left for after `grub-install`. |
 | `limine`       | Writes the Zoi entries into `limine.conf` (found next to Limine's EFI executable, in `/boot/limine/` or `/boot/`), keeping everything before them. Limine only reads FAT, so `/boot` is a FAT partition. |
 
 <Callout title="Several kernels stay bootable">
@@ -246,9 +266,14 @@ How many are kept is controlled by the [`kernel_retention`](/docs/zds/zoi/config
 
 </Callout>
 
-Secure Boot signing needs a key pair placed at `/etc/zoi/secure-boot/DB.key` and
-`/etc/zoi/secure-boot/secure-boot.crt`. Signing only runs when the firmware is
-actually enforcing Secure Boot, so a machine without it is unaffected.
+Secure Boot signing needs a private key in `/etc/zoi/secure-boot/` (the first of
+`DB.key`, `db.key`, `MOK.key` and `mok.key`) and its certificate at
+`/etc/zoi/secure-boot.crt`. Signing only runs when the firmware is actually
+enforcing Secure Boot, so a machine without it is unaffected.
+
+All of this happens inside the system being changed: building into another root
+(`zoi system distro build`, or `--root`) finds, writes and runs the bootloader
+of that root, never the host's.
 
 ## Users and Groups
 
@@ -286,6 +311,9 @@ The behaviour worth knowing:
 - **An account with no `password_hash` is locked**, not passwordless. It cannot be logged into with a password, but root `su` and SSH key login still work, which is what you want when the key material arrives later.
 - **`ZOISEC:` values are decrypted automatically**, so an encrypted secret can be used directly as `password_hash`.
 - **Missing group references warn rather than fail**, so one typo does not abort an apply.
+- **A new user gets a private group** named after it (as `useradd -U` does), with the GID equal to its UID when that is free, unless a group with its name exists.
+- **A declared `gid` is used for a new group**; it is an error if another group has it. An existing group keeps its GID (a different declared one is a warning).
+- **Users and groups Zoi created and that leave `system.lua` are removed**: their entries in the account databases and their group memberships go, but a user's home directory is kept. Accounts Zoi did not create are never removed.
 
 Accounts the base packages ship (`root`, `nobody`, and so on) are left alone.
 `system.lua` is the source of truth for whether a group _exists_, not for every

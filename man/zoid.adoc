@@ -48,6 +48,22 @@ polkit check. The PackageKit polkit policy file must be installed, otherwise
 polkit does not know these actions and every non-root request is denied.
 `CanAuthorize` reports the real answer (yes, interactive or no) instead of
 always yes.
++
+Transaction flags are honoured: with `SIMULATE`, InstallPackages,
+RemovePackages, UpdatePackages, InstallFiles and UpgradeSystem only report
+(as `Packages` signals) what they would install, update or remove, and change
+nothing; `ONLY_DOWNLOAD` is refused with `NOT_SUPPORTED`, because Zoi has no
+separate download step. RemovePackages refuses to remove a package other
+installed packages depend on unless `allow_deps` is set, in which case those
+are removed too; `autoremove` also removes the dependencies nothing needs any
+more. `Cancel` is accepted until *zoi* starts changing the system (the
+transaction then finishes as cancelled without running it); after that it is
+refused and the transaction reports its real outcome. Package ids keep their
+version and repository, so the package a frontend picked is the one
+installed. The `installed` and `~installed` filters are honoured by
+GetPackages, SearchNames, SearchDetails, Resolve, GetUpdates, WhatProvides,
+DependsOn and RequiredBy. GetOldTransactions answers with no transactions
+(Zoi's own log is `zoi transaction list`).
 
 *zoid* is normally started by systemd at boot through
 `/usr/lib/systemd/system/zoid.service`. Claiming the PackageKit name also
@@ -97,11 +113,17 @@ bootable machine behind rather than only a changed filesystem. The pipeline is:
 - Regenerate the initramfs with whichever generator is installed: *dracut*,
   *mkinitcpio* or *booster*.
 - Sign the kernel, initramfs and modules with *sbsign* when the firmware is
-  enforcing UEFI Secure Boot and a key is present under
-  `/etc/zoi/secure-boot`.
+  enforcing UEFI Secure Boot and a key is present: `DB.key`, `db.key`,
+  `MOK.key` or `mok.key` in `/etc/zoi/secure-boot/`, with its certificate at
+  `/etc/zoi/secure-boot.crt`.
 - Write a boot entry per installed and retained kernel to *systemd-boot*,
-  *grub2* or *limine*, as configured by `bootloader.type` in `system.lua` or
-  detected from the filesystem.
+  *grub2* or *limine*, as configured by the `bootloader({...})` block
+  (`type`, `efi_dir`, `timeout`) of the configuration last applied (or of
+  `/etc/zoi/system.lua`), or detected from the filesystem.
+
+For a system in another root (`zoi --root`, `zoi system distro build`) every
+step, the bootloader included, works inside that root; the host's bootloader
+is never touched. *grub-mkconfig* runs inside the root.
 
 Several kernels are kept bootable at once. Previous kernels are retained under
 `/var/lib/zoi/kernels` before an upgrade removes them, so a bad kernel update
@@ -113,20 +135,30 @@ three.
 
 *zoi system apply* asks *zoid* to reconcile the machine with a `system.lua`.
 While holding the store lock, the daemon first installs the configured
-packages; only if that succeeds does it remove system packages that you
-installed directly and that the configuration no longer lists (packages
-installed as dependencies are left alone). If installing fails, nothing is
-removed. It then applies the declared users and groups, the `system({...})`
+packages, with the options of their `packages({...})` table entries. If that
+fails, nothing else is changed. It then updates listed packages installed at
+another version than their entry resolves to (it does not downgrade), and
+removes system packages that you installed directly and that the
+configuration no longer lists (packages installed as dependencies are left
+alone). It then applies the declared users and groups, the `system({...})`
 settings (hostname, time zone, locales, console and keyboard layout, network
 time, systemd-networkd networking), regenerates `/etc/fstab` from the declared
 filesystems (only when any are declared), enables the declared services and
-the ones those settings need,
-creates a new numbered generation linked to the package transaction, writes
-boot entries, and prunes old generations.
+the ones those settings need, and undoes what the previous apply did that the
+configuration no longer declares: settings files it wrote, services it
+enabled, users and groups it created (a user's home directory is kept). It
+writes boot entries with the configuration's kernel parameters and
+bootloader, creates a new numbered generation recording every package
+transaction it ran and a copy of the configuration, and prunes old
+generations. One failing part does not stop the others; the reply lists what
+changed, and is an error listing every part that was not applied.
 
-Because a generation records the Zoi transaction that produced it,
-*zoi system rollback* can revert a system change by undoing those transactions
-in reverse order.
+Because a generation records the Zoi transactions that produced it,
+*zoi system rollback* can revert a system change: the transactions of every
+later generation are undone, newest first, those generations are marked as
+rolled back (so they are never undone twice), and the target generation's
+saved configuration is applied again (users, groups, settings, services and
+boot entries).
 
 Users and groups are written directly to `/etc/passwd`, `/etc/shadow`,
 `/etc/group` and `/etc/gshadow`. The reconciliation is idempotent: re-applying an
@@ -145,8 +177,19 @@ from orphaning the files in a home directory.
   Process id of the running daemon.
 
 `/var/lib/zoi/generations/<id>/generation.json`::
-  One generation record: its id, creation time, package set, the Zoi transaction
-  that produced it, and whether it is pinned.
+  One generation record: its id, creation time, package set, the Zoi
+  transactions that produced it, whether it is pinned, and whether it was
+  rolled back.
+
+`/var/lib/zoi/generations/<id>/system.json`, `system.lua`::
+  The configuration the generation applied, which a rollback to it applies
+  again, and its Lua source.
+
+`/var/lib/zoi/applied-state.json`::
+  What the last apply did (its configuration, the settings files, services,
+  users and groups Zoi manages), so the next one can undo what is no longer
+  declared. The kernel pipeline reads the kernel parameters and bootloader
+  from it.
 
 `/var/lib/zoi/kernels/`::
   Retained previous kernels, used as boot fallbacks.

@@ -13,14 +13,14 @@ Zoi is packed with features designed to make package management and environment 
 - **Just-in-Time Privilege Escalation:** Automatically prompts for `sudo` password only when system-wide operations (like extracting to `/var/lib/zoi` or linking to `/usr/local/bin`) are required. This ensures your local package database and caches remain in your user-space, avoiding the need to run the entire CLI as root.
 
 - **ZoiOS Management (Exclusive):** Manage an entire operating system state declaratively via `/etc/zoi/system.lua`.
-  - **Transaction-Linked Generations:** Every system change creates a versioned "Generation" record linked to a Zoi package transaction. Revert any OS update safely by rolling back the associated transactions.
+  - **Transaction-Linked Generations:** Every system change creates a versioned "Generation" record linked to the Zoi package transactions that made it, with a copy of the configuration. `zoi system rollback` undoes the later generations' transactions and applies the earlier configuration again (users, settings, services, boot entries).
   - **Direct FHS Installation:** ZoiOS installs packages directly into the system root (`/usr/bin`, `/usr/lib`, etc.), ensuring 100% compatibility with standard Linux software while maintaining a versioned store for safety.
   - **Universal Distro Builder:** Bootstrap an entire ZoiOS distribution onto a manually partitioned and formatted disk or directory with a single command (`zoi system distro build`).
   - **Native Distro Chroot:** Enter any ZoiOS root directory with `zoi system distro chroot`, which automatically sets up a secure sandbox with `/dev`, `/proc`, and `/sys` mounted from the host.
   - **Declarative Accounts:** `system.lua` declares users and groups, which are reconciled directly against `/etc/passwd`, `/etc/shadow`, `/etc/group` and `/etc/gshadow`. The reconciliation is idempotent and deterministic, so re-applying writes nothing and two machines end up with identical UIDs.
   - **Automatic Kernel Pipeline:** Any transaction touching kernel paths rebuilds the module index with `depmod`, regenerates the initramfs with `dracut`, `mkinitcpio` or `booster`, signs for UEFI Secure Boot with `sbsign` when the firmware is enforcing it, and writes boot entries. If the module index, the initramfs or the boot entries cannot be written, the command fails (the packages stay installed), so a kernel that may not boot is not reported as a success.
   - **Multiple Bootable Kernels:** Previous kernels are preserved before an upgrade removes them, so a bad kernel update is recovered from by selecting an earlier kernel. Controlled by `kernel_retention`.
-  - **systemd-boot, GRUB 2 and Limine:** The bootloader is taken from `system.lua` or detected from the filesystem.
+  - **systemd-boot, GRUB 2 and Limine:** The bootloader is taken from `system.lua`'s `bootloader({...})` (`type`, `efi_dir`, `timeout`) or detected from the filesystem. Building a system into another root only ever touches that root's bootloader.
   - **PackageKit D-Bus Service:** `zoid` implements `org.freedesktop.PackageKit`, the cross-desktop standard, so GNOME Software, KDE Discover and `pkcon` work on a ZoiOS system Its D-Bus policy (`/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf`, shipped with `zoid`) lets the daemon claim the name on the system bus.
 
 - **Explicit Scope Control:** Restrict package installation to specific scopes (`user`, `system`, or `project`) using the `scopes` metadata field. Zoi automatically enforces these constraints during installation and updates.
@@ -131,6 +131,8 @@ Zoi is packed with features designed to make package management and environment 
 - **Local Package Development:** A dedicated `zoi package` command set streamlines the creation and testing of packages locally:
   - `zoi package build`: Build a distributable package archive (`.zpa`). Automatically bundles the package into a source archive (`.zsa`) first and builds from it; use `--no-zsa` to build directly from the `.pkg.lua` file. Supports `--pure` for isolated builds using a clean sysroot.
   - `zoi package bundle`: Bundle a package and its local assets into a source archive (`.zsa`).
+  - `zoi package lint`: Check built `.zpa` archives for packaging faults (hardening, RPATH, permissions, licenses).
+  - `zoi package abi-diff`: Report libraries a new build no longer provides, or that lost symbol versions, compared with the previous build.
   - `zoi package install`: Install a package from a local archive for testing.
   - `zoi package doctor`: Lint and validate `.pkg.lua` definitions before testing/building.
   - `zoi package inspect`: Parse a package definition and output resolved metadata (supports JSON).
@@ -416,7 +418,9 @@ Helper commands for various tasks.
 ### `zoi info`
 
 Displays detected operating system and architecture information, and the
-package managers found by the last `zoi sync`, with the native one marked. On
+package managers found by the last `zoi sync` (or the `package_managers` and
+`native_package_manager` set in the configuration, which take precedence),
+with the native one marked. On
 ZoiOS systems (such as Parlex), Zoi itself is listed as the native package
 manager.
 
@@ -564,25 +568,30 @@ Build, create, and manage Zoi packages.
 
 - `build <package_file>`: Build a package from a `.pkg.lua` file.
   - By default, Zoi uses a two-stage build: it first bundles the package into a source archive (`.zsa`) in a temporary location, then builds the distributable archive (`.zpa`) from that bundle. The intermediate `.zsa` is discarded after the build unless `--keep-zsa` is given; use `zoi package bundle --sign` if you need a signed, distributable `.zsa`. Packages with `zpa = false` are only distributed as their `.pkg.lua` file, so `build` skips them.
-  - `--type <TYPE>`: The type of package to build (e.g. `source`, `pre-compiled`). If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type.
-  - `-p`, `--platform <PLATFORM>`: The platform to build for (default: `current`).
-  - `-o`, `--output-dir <DIR>`: Directory to output the built package to.
+  - `--type <TYPE>`: The type of package to build (e.g. `source`, `pre-compiled`). If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type, once for both the bundling and the build.
+  - `-p`, `--platform <PLATFORM>`: The platform to build for (default: `current`); can be repeated. `all` builds every platform the package declares in `platforms`.
+  - `-o`, `--output-dir <DIR>`: Directory to output the built package to (created if missing).
+  - `--verbose`: Report every dependency installed for the build (with `--pure` or `--install-deps`) on its own lines instead of summary progress bars.
   - `--no-zsa`: Skip creating the intermediate source bundle and build directly from the `.pkg.lua` file.
   - `--keep-zsa`: Keep the intermediate source bundle in the output directory instead of discarding it.
-  - `--sign <KEYS>`: Sign the package with one or more secret key files (comma-separated, or `env:VAR`), classical or post-quantum. Zoi signs by itself; `gpg` is not needed.
+  - `--sign <KEYS>`: Sign the package with one or more secret key files (comma-separated, or `env:VAR`), classical or post-quantum. Zoi signs by itself; `gpg` is not needed. Encrypted keys are unlocked with `ZOI_SIGNING_PASSWORD`; append `#VAR` to a key (`old.secret.asc#OLD_PASS`) to unlock it with the passphrase in the environment variable `VAR` instead.
   - `--sign-mode <embed|file>`: How to attach the signature when `--sign` is used (default: `embed`). `embed` stores a `manifest.sig` entry inside the archive so authenticity travels with it; `file` writes a legacy `<archive>.sig` sidecar.
   - `--sub <SUB_PACKAGES...>`: For a split package, build only the specified sub-packages.
   - `--test`: Run package tests during the build, on the staged files.
   - `--install-deps`: Automatically install build-time dependencies defined in the package before building.
   - `--version-override <VERSION>`: Override the package version.
-  - `--method <native|bwrap|docker>`: The build method to use (default: `native`). `bwrap` runs the build inside a bubblewrap sandbox.
+  - `--method <native|bwrap|docker>`: The build method to use (default: `native`). `bwrap` runs the build inside a bubblewrap sandbox, `docker` in a container. Either way the source bundle is made inside, so `prepare()` never runs on the host.
   - `--image <IMAGE>`: The Docker image to use for the build (required for `--method docker`).
-  - `--fakeroot`: Force root ownership (UID/GID 0) in the built archive.
+  - `--fakeroot`: Force root ownership (UID/GID 0) in the built archive: every file is recorded as `root:root`. Without it, only files given an owner with `zchown` record one.
   - `--pure`: Build in a clean, isolated sysroot (implies `bwrap`). The base package (`--root-package`) and the package's build dependencies are installed into the sysroot, and everything that runs package code (bundling the `.zsa`, so `prepare()`, the tests and the build) runs inside it. Only `zoi:` dependencies are allowed, including nested ones; host package managers are rejected.
   - `--root-package <PACKAGE>`: The base package to install into the sysroot when using `--pure` (default: `@core/base:dev`).
-- `test <package_file>`: Run tests for a package. This command accepts the same arguments as `build`.
+- `bundle <package_file>`: Bundle a package into a source archive (`.zsa`): the `.pkg.lua`, the files next to it, what it references through `INCLUDE`, `IMPORT` and `${pkgluadir}`, and what its `prepare()` fetches. Hidden files, `.zoiignore`d paths, and archives and sidecars of earlier builds (`.zpa`, `.zsa`, `.zdelta`, `.files`, `.hash`, `.size`, `.sig`) are left out.
+  - `-o`, `--output-dir <DIR>`: Directory to write the bundle to.
+  - `-t`, `--build-type <TYPE>`: The build type `prepare()` runs for (default: as for `build`).
+  - `--sign <KEYS>`, `--sign-mode <embed|file>`, `--version-override <VERSION>`: As for `build`.
+- `test <package_file>`: Run tests for a package: `prepare()` and `build()` once, then `package()` and `test()` for each sub-package. This command accepts the same arguments as `build`.
   - `--type <TYPE>`: The build type to use for testing. If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type.
-  - `-p`, `--platform <PLATFORM>`: The platform to test on.
+  - `-p`, `--platform <PLATFORM>`: The platform to test on (default: `current`, this machine's).
   - `--sub <SUB_PACKAGES...>`: For a split package, test only the specified sub-packages.
   - `--version-override <VERSION>`: Override the package version for testing.
   - `--fakeroot`: Use fakeroot for the test build.
@@ -599,6 +608,7 @@ Build, create, and manage Zoi packages.
   - `--ignore <CHECKS>`: Checks to leave out, comma-separated.
   - `--strict`: Fail on warnings too.
   - `--json`: Output the findings as JSON.
+- `abi-diff <old_archive> <new_archive>`: Compare the shared libraries of two builds of a package and report each library the new build no longer provides, or that lost symbol versions (which would stop programs linked against the old build from starting). Exits with status 2 when there is any, 0 otherwise.
 - `inspect <package_file>`: Parse a package definition and output its fully resolved metadata.
   - `--json`: Output as pretty-printed JSON (ideal for CI/CD and automation).
   - `--platform <PLATFORM>`: Resolve metadata for a specific platform.
@@ -609,7 +619,8 @@ Build, create, and manage Zoi packages.
   - `--file <PATH>`: Path to the `.zpa` archive to verify (required in archive mode).
   - `--json`: Output results as JSON.
 - `delta <old_archive> <new_archive>`: Generate a `.zdelta` patch between an older and a newer `.zpa` archive. The delta contains only the changed content as bsdiff patches, transferred through a zstd-compressed tar container. Also generates `.zdelta.hash`, `.zdelta.size`, and optionally `.zdelta.sig` sidecar files.
-  - `-o, --output <PATH>`: Output path for the `.zdelta` file (defaults to `<new_archive>.zdelta`).
+  - `-o, --output <PATH>`: Output path for the `.zdelta` file. Defaults to the new archive's name with `.zpa` replaced by `.zdelta` (`<name>-<version>-<platform>[.<sub>].zdelta`), the name a registry's delta URL template (`{name}-{version}-{platform}.zdelta`) uses.
+  - Publish the delta next to the new archive, where the registry's `delta` URL template points: `zoi install` and `zoi update` fetch and apply it automatically when the previous build is in the archive cache.
   - `--sign <KEYS>`: Sign the delta patch with one or more secret key files (comma-separated, or `env:VAR`). Generates a `.zdelta.sig` file.
 - `migrate scoop <input>`: Convert an external package manifest (such as Scoop `.json`/JSON5) into a Zoi `.pkg.lua` package file with broad field coverage.
   - `-o`, `--output <PATH>`: Output path for generated `.pkg.lua`.
@@ -647,6 +658,11 @@ Manage PGP keys for package signature verification.
   - `--output <DIR>`: Directory to write the key files to (default: the current directory).
   - `--name <NAME>`: Base name of the key files (default: `zoi-signing`). Writes `<NAME>.secret.asc`, `<NAME>.asc` and `<NAME>.rev.asc`.
   - `--no-passphrase`: Leave the secret key unencrypted.
+- `sign`: Write a detached signature of a file.
+  - `--file <FILE>`: The file to sign (`-`: standard input).
+  - `--key <KEYS>`: Secret key file(s) to sign with, comma-separated, or `env:VAR` to read the key from an environment variable. Append `#VAR` to a key whose passphrase is in `VAR` instead of `ZOI_SIGNING_PASSWORD`.
+  - `-o`, `--output <SIG>`: Where to write the signature (default: `<FILE>.sig`; `-`: standard output, the default when signing standard input).
+  - `-a`, `--armor`: Write an ASCII-armored signature instead of a binary one.
 
 ---
 
@@ -674,10 +690,14 @@ Every binary the package declares in `metadata.bins` gets an entry; a package wi
 
 Manage package repositories.
 
+**Flags:**
+
+- `-y`, `--yes`: Answer yes to all prompts. `add` then needs a repository name or URL instead of asking for one.
+
 **Subcommands:**
 
-- `add [repo_or_url]`: Add an official repo by name or clone from a git URL.
-- `remove <repo_name>` (alias: `rm`): Remove a repository from the active configuration.
+- `add [repo_or_url]`: Add an official repo by name or clone from a git URL. The repositories active before (the registry's defaults, until you first change them) stay active.
+- `remove <repo_name>` (alias: `rm`): Remove a repository from the active configuration. A repository enabled by the system or project configuration cannot be removed this way, nor the last active one.
 - `list [all]` (alias: `ls`): List active repositories. Use `list all` to show all available.
 - `git`: Manage cloned git repositories.
   - `list` (alias: `ls`): Show cloned git repositories.
@@ -804,15 +824,18 @@ If the package is installed more than once across scopes or registries, Zoi will
 
 Downloads or updates the package database from the remote repository.
 
-Indexing is incremental: a recipe that has not changed since the last sync is left as it is, so a sync only parses, looks up (archive file lists and sizes, per sub-package for split packages, which the install conflict check then reads locally) and rewrites the packages whose recipe changed, for example through a version or revision bump, and removes packages whose recipe is gone. Lookups that failed are retried on the next sync, and all of them are refreshed after a day. A registry's signing keys are downloaded again at most once a week.
+It syncs every registry the merged configuration names (system, user and project, plus the built-in default), honouring system policy such as `default_registry_unoverridable`. Indexes go to the scope's database (or `ZOI_DB_DIR`), never to a project's `.zoi/pkgs/db` (that is `--local`'s), even when run inside a project. What a sync learns about a registry (its handle, its pinned signing keys) is written back only to registries in your user configuration, and the detected package managers are recorded in Zoi's cache, never in the configuration. Offline, registries already on disk are used as they are.
+
+Indexing is incremental: a recipe that has not changed since the last sync is left as it is, so a sync only parses, looks up (archive file lists, sizes and checksums, per sub-package for split packages, which the install conflict check and offline installs then read locally) and rewrites the packages whose recipe changed, for example through a version or revision bump, and removes packages whose recipe is gone. Lookups that failed are retried on the next sync, and all of them are refreshed after a day. A registry's signing keys are downloaded again at most once a week.
 
 **Flags:**
 
 - `-v`, `--verbose`: Show detailed git output and intermediate sync steps.
-- `--fallback`: Fallback to other mirrors if the default one fails.
-- `--no-pm`: Do not check for installed native package managers.
+- `--fallback`: Fall back to other mirrors (or from a registry's snapshot to its Git repository) if the default one fails. The fallback serves this sync only; the registry's configured URL is not changed.
+- `--no-pm`: Do not detect the installed package managers.
 - `--force`: Rebuild all registry databases from scratch by removing existing caches, git clones, and re-cloning. Installed packages and their records are preserved.
-- `--local`: Sync registries to the project's local `.zoi/pkgs/db/` using revisions from `zoi.lua`.
+- `--full-history`: Clone registries with their full Git history, and deepen existing shallow clones, instead of fetching only the latest commit. `--pure` builds use the history to fall back to a package's last published version. Cannot be combined with `--local`.
+- `--local`: Sync registries to the project's local `.zoi/pkgs/db/` using revisions from `zoi.lua`. A registry in a local directory is cloned (or, if it is not a Git repository, copied) into the project, so checking out the project's revision never moves your own checkout.
 - `--frozen`: Sync using revisions from `zoi.lock` instead of `zoi.lua`. Requires `--local`.
 - `--scope <user|system>`: The scope to sync the registries to. Cannot be combined with `--local`.
 
