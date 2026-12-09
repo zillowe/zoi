@@ -4,6 +4,27 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.33.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.33.0) - 2026-12-09
+
+### ✨ Features
+
+- [`337225c3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/337225c38d9851bac874ad801bd2f74d190474b8) *(transaction)* Detect and recover interrupted transactions
+- [`eda8b3a5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/eda8b3a5b076f232a7b22fea3e71aa97c28612be) *(sync)* Require signatures from registries that publish keys
+- [`a0a9a1d0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a0a9a1d00f97d25d6b2b31771930af26520afed6) *(package)* Add zoi package lint, checking built archives
+
+### 🛡️ Dependencies
+
+- [`d3fa0eb7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d3fa0eb7aa0e5fda5e5850786a2a07da077974df) Update
+
+### 🩹 Bug Fixes
+
+- [`6d241597`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6d24159796bc370801c9b039bfbfbe5a3fff1cfb) *(install)* Stop after a failed dependency, and fail on failed post-transaction steps
+- [`bb4e3a5a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/bb4e3a5ab93e5812fdcd82d63c799d3deea52b4c) *(install)* Order solver versions like updates, and reject bad requirements
+- [`f2a7e4fd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f2a7e4fde171e5cfed06fd0df365ee5abb92e00f) *(audit)* Match advisory ranges on package versions, not semver
+- [`e4a7b5a1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e4a7b5a129a0f6e3d39a53656c9a10cc3cdf8a6e) *(update)* Remove the files a new version no longer installs
+- [`73431c28`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/73431c283cd6c1ba9cd058442d2a6f27944e1348) *(provides)* Find files by absolute path, and point to zoi sync for file lists
+- [`48c8cd6d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/48c8cd6d7c7ed6b569351fb89375c95131c1f086) *(deps)* Build with walkdir 3, whose metadata has its own types
+
 ## [Prod. Release 1.32.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.32.1) - 2026-12-08
 
 ### ✨ Features
