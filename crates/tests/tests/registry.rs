@@ -356,3 +356,25 @@ fn test_registry_build_accepts_default_advisory_prefix() -> Result<()> {
     assert!(path.join("advisories.json").exists());
     Ok(())
 }
+
+#[test]
+fn add_advisory_refuses_a_name_in_several_repos() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let path = temp_dir.path().join("reg");
+    registry::init(&path)?;
+    for repo in ["core", "main"] {
+        let dir = path.join(repo).join("curl");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("curl.pkg.lua"), "metadata({ name = \"curl\" })\n")?;
+    }
+
+    let err = registry::add_advisory(&path, Some("curl"), None)
+        .expect_err("an ambiguous name must not pick a repo");
+    let message = err.to_string();
+    assert!(message.contains("several repos"), "{message}");
+    assert!(
+        message.contains("core") && message.contains("main"),
+        "{message}"
+    );
+    Ok(())
+}

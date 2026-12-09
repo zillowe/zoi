@@ -343,28 +343,47 @@ pub fn add_advisory(
         }
         dir
     } else {
-        let mut found = None;
-        for entry in WalkDir::new(registry_root)
+        let found: Vec<std::path::PathBuf> = WalkDir::new(registry_root)
+            .sort_by_file_name()
             .into_iter()
             .filter_map(Result::ok)
-        {
-            if entry.file_type().is_dir()
-                && entry.file_name().to_string_lossy() == package_name_str
-                && entry
-                    .path()
-                    .join(format!("{package_name_str}.pkg.lua"))
-                    .exists()
-            {
-                found = Some(entry.path().to_path_buf());
-                break;
+            .filter(|entry| {
+                entry.file_type().is_dir()
+                    && entry.file_name().to_string_lossy() == package_name_str
+                    && entry
+                        .path()
+                        .join(format!("{package_name_str}.pkg.lua"))
+                        .exists()
+            })
+            .map(walkdir::DirEntry::into_path)
+            .collect();
+        // An advisory filed against a same-named package in another repo
+        // would warn the wrong users: the repo must then be named.
+        match found.as_slice() {
+            [only] => only.clone(),
+            [] => {
+                return Err(anyhow!(
+                    "Package '{package_name_str}' not found in registry. Try \
+                     specifying --repo."
+                ));
+            }
+            several => {
+                let repos: Vec<String> = several
+                    .iter()
+                    .filter_map(|dir| {
+                        dir.parent()?
+                            .strip_prefix(registry_root)
+                            .ok()
+                            .map(|r| r.display().to_string())
+                    })
+                    .collect();
+                return Err(anyhow!(
+                    "Package '{package_name_str}' is in several repos ({}); \
+                     choose one with --repo.",
+                    repos.join(", ")
+                ));
             }
         }
-        found.ok_or_else(|| {
-            anyhow!(
-                "Package '{package_name_str}' not found in registry. Try \
-                 specifying --repo.",
-            )
-        })?
     };
 
     let repo_config_str = fs::read_to_string(registry_root.join("repo.yaml"))?;
