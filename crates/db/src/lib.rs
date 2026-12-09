@@ -1343,6 +1343,64 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// The paths `zoi provides` looks for when asked about `term`: a relative
+/// path as given, and an absolute one without its leading `/` plus, on a
+/// merged-/usr layout, its spelling under `usr/bin` or `usr/lib` (`/sbin`,
+/// `/bin` and `/usr/sbin` are links to `usr/bin`, `/lib` and `/lib64` to
+/// `usr/lib`). A bare name (a command) is matched as a file name too.
+#[must_use]
+pub fn provides_path_candidates(term: &str) -> Vec<String> {
+    let Some(rel) = term.strip_prefix('/') else {
+        return vec![term.to_string()];
+    };
+    let rel = rel.trim_start_matches('/');
+    let mut candidates = vec![rel.to_string()];
+    let aliases = [
+        ("usr/sbin/", "usr/bin/"),
+        ("sbin/", "usr/bin/"),
+        ("bin/", "usr/bin/"),
+        ("usr/lib64/", "usr/lib/"),
+        ("lib64/", "usr/lib/"),
+        ("lib/", "usr/lib/")
+    ];
+    if let Some(merged) = aliases.iter().find_map(|(from, to)| {
+        rel.strip_prefix(from).map(|rest| format!("{to}{rest}"))
+    }) && !candidates.contains(&merged)
+    {
+        candidates.push(merged);
+    }
+    candidates
+}
+
+/// Escapes `%`, `_` and `\` for a `LIKE ... ESCAPE '\'` pattern.
+fn escape_like(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// A recorded file path as people read it: a system file
+/// (`${usrroot}/usr/bin/zic`) by its absolute path (`/usr/bin/zic`); other
+/// placeholders (`${pkgstore}`, `${usrhome}`) stay as they are.
+#[must_use]
+pub fn display_file_path(path: &str) -> String {
+    path.strip_prefix("${usrroot}").map_or_else(
+        || path.to_string(),
+        |rest| {
+            if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                format!("/{rest}")
+            }
+        }
+    )
+}
+
 /// Finds packages that provide a specific command or file.
 ///
 /// # Errors
@@ -1464,26 +1522,34 @@ pub fn find_provides(
         }
     }
 
-    let mut stmt = conn.prepare(
+    // Paths are recorded under a root placeholder (`${usrroot}/usr/bin/zic`),
+    // so a path matches by its tail; an absolute one also by its merged-/usr
+    // spelling (`/usr/sbin/zic` is `/usr/bin/zic` on ZoiOS).
+    let patterns: Vec<String> = provides_path_candidates(term)
+        .iter()
+        .map(|candidate| format!("%/{}", escape_like(candidate)))
+        .collect();
+    let where_clause = (1..=patterns.len())
+        .map(|i| format!("pf.path LIKE ?{i} ESCAPE '\\'"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.name, p.repo, p.version, p.description, p.package_type, \
          p.tags, p.bins, p.license, p.sub_package, pf.path, p.revision, \
-         p.epoch 
-         FROM packages p
-         JOIN package_files pf ON p.id = pf.package_id
-         WHERE pf.path LIKE ?1 OR pf.path LIKE ?2"
-    )?;
-
-    let path_like_query = format!("%/{term}");
-    let exact_path_query = term.to_string();
+         p.epoch FROM packages p JOIN package_files pf ON p.id = \
+         pf.package_id WHERE {where_clause}"
+    ))?;
 
     let rows =
-        stmt.query_map(params![path_like_query, exact_path_query], |row| {
+        stmt.query_map(rusqlite::params_from_iter(patterns.iter()), |row| {
             let tags_raw: String = row.get(5)?;
             let tags: Vec<String> =
                 serde_json::from_str(&tags_raw).unwrap_or_default();
-            let bins_raw: String = row.get(6)?;
-            let bins: Vec<String> =
-                serde_json::from_str(&bins_raw).unwrap_or_default();
+            // Packages without commands have no `bins`.
+            let bins_raw: Option<String> = row.get(6)?;
+            let bins: Vec<String> = bins_raw
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
             let type_raw: String = row.get(4)?;
             let revision: String =
                 row.get(10).unwrap_or_else(|_| "1".to_string());
@@ -1521,6 +1587,8 @@ pub fn find_provides(
             path = format!("/{stripped}");
         } else if let Some(stripped) = path.strip_prefix("data/home/") {
             path = format!("~/{stripped}");
+        } else {
+            path = display_file_path(&path);
         }
 
         results.push((pkg, path));

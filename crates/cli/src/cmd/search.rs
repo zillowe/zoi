@@ -385,10 +385,7 @@ fn run_file_search(
 
     if results.is_empty() {
         println!("\n{}", "No files found matching your query.".yellow());
-        println!(
-            "Hint: Ensure you have run 'zoi sync --files' to index remote \
-             file lists."
-        );
+        println!("Hint: Run 'zoi sync' to refresh the registries' file lists.");
         return Ok(());
     }
 
@@ -406,7 +403,8 @@ fn run_file_search(
         let repo_display = &pkg.repo;
         table.add_row(vec![
             Cell::new(pkg.name).fg(comfy_table::Color::Cyan),
-            Cell::new(path).fg(comfy_table::Color::Yellow),
+            Cell::new(crate::pkg::db::display_file_path(&path))
+                .fg(comfy_table::Color::Yellow),
             Cell::new(repo_display.clone()).fg(comfy_table::Color::Green),
         ]);
     }

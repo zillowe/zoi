@@ -37,11 +37,15 @@ pub fn run(term: &str) -> Result<()> {
         registries.push(reg.handle.clone());
     }
 
-    let all_results: Vec<(crate::pkg::types::Package, String)> = registries
+    let mut all_results: Vec<(crate::pkg::types::Package, String)> = registries
         .into_par_iter()
         .filter_map(|handle| db::find_provides(&handle, term).ok())
         .flatten()
         .collect();
+    // A command can match both by `bins` and by its file.
+    all_results.dedup_by(|a, b| {
+        a.0.name == b.0.name && a.0.repo == b.0.repo && a.1 == b.1
+    });
 
     if all_results.is_empty() {
         println!(
@@ -49,8 +53,7 @@ pub fn run(term: &str) -> Result<()> {
             "::".bold().yellow()
         );
         println!(
-            "   {} Ensure you have run 'zoi sync --files' to index remote \
-             file lists.",
+            "   {} Run 'zoi sync' to refresh the registries' file lists.",
             "Hint:".cyan()
         );
         return Ok(());
