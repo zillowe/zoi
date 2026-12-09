@@ -115,10 +115,10 @@ pub fn run(
     build_args.extend(inner_args.iter().cloned());
 
     let inner_script = "if ! command -v sudo >/dev/null 2>&1 && [ \"$(id -u)\" -eq 0 ]; then \
-            if command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm sudo gnupg; \
-            elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y sudo gnupg; \
-            elif command -v dnf >/dev/null 2>&1; then dnf install -y sudo gnupg; \
-            elif command -v apk >/dev/null 2>&1; then apk add --update sudo gnupg; fi; \
+            if command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm sudo; \
+            elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y sudo; \
+            elif command -v dnf >/dev/null 2>&1; then dnf install -y sudo; \
+            elif command -v apk >/dev/null 2>&1; then apk add --update sudo; fi; \
          fi && \
          if command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm base-devel git; \
          elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y build-essential git; \

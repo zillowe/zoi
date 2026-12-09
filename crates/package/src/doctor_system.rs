@@ -438,7 +438,7 @@ pub fn check_external_tools() -> ToolCheckResult {
     let mut essential_missing = Vec::new();
     let mut recommended_missing = Vec::new();
 
-    let essential = ["git", "gpg"];
+    let essential = ["git"];
     let recommended = ["bwrap"];
 
     for tool in essential {
