@@ -53,8 +53,10 @@ pub fn run(
         resolved_scope = Some(types::Scope::User);
     }
 
-    let scope = resolved_scope
-        .unwrap_or_else(crate::pkg::utils::resolve_fallback_scope);
+    // In a project, the project's store unless its zoi.lua sets
+    // `config.local = false`.
+    let scope =
+        resolved_scope.unwrap_or_else(project::config::resolve_fallback_scope);
 
     // --build-deps-only resolves the package definitions up front and turns
     // their declared build dependencies into the install sources. This works

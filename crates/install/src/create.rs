@@ -30,15 +30,96 @@ fn create_destination_path(
     utils::safe_join(destination_dir, relative_path)
 }
 
-/// Extracts an app from a ZPA archive to a destination directory.
-fn install_app_from_archive(
+/// The placeholder an app template writes where the created app's name
+/// goes, in file contents and in file and directory names.
+pub const APP_NAME_PLACEHOLDER: &str = "${appname}";
+
+/// Replaces [`APP_NAME_PLACEHOLDER`] with `app_name` in the names and the
+/// (UTF-8 text) contents of every file below `dir`. Binary files are left
+/// alone.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be read, written or renamed.
+pub fn substitute_app_name(dir: &Path, app_name: &str) -> Result<()> {
+    // Children before their directory, so renaming a directory does not
+    // invalidate the paths still to visit.
+    for entry in walkdir::WalkDir::new(dir).contents_first(true) {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type().is_file()
+            && let Ok(content) = fs::read_to_string(path)
+            && content.contains(APP_NAME_PLACEHOLDER)
+        {
+            fs::write(path, content.replace(APP_NAME_PLACEHOLDER, app_name))?;
+        }
+        if path != dir
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.contains(APP_NAME_PLACEHOLDER)
+        {
+            let renamed = path
+                .with_file_name(name.replace(APP_NAME_PLACEHOLDER, app_name));
+            if renamed.exists() {
+                return Err(anyhow!(
+                    "App template file '{}' would overwrite '{}'.",
+                    path.display(),
+                    renamed.display()
+                ));
+            }
+            fs::rename(path, renamed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Counts the files and symlinks below `dir`.
+fn count_files(dir: &Path) -> usize {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| !entry.file_type().is_dir())
+        .count()
+}
+
+/// Extracts an app from a ZPA archive to a destination directory, with
+/// [`APP_NAME_PLACEHOLDER`] replaced by `app_name`.
+///
+/// # Errors
+///
+/// Returns an error if the archive is not an app template, maps no files to
+/// `${createpkgdir}`, or cannot be extracted.
+pub fn install_app_from_archive(
     archive_path: &Path,
-    destination_dir: &Path
+    destination_dir: &Path,
+    app_name: &str
 ) -> Result<()> {
     println!(
         "Extracting app to '{}'...",
         destination_dir.display().to_string().cyan()
     );
+    // The template is staged, filled in, then copied, so files already in
+    // the destination are never rewritten.
+    let staging = Builder::new().prefix("zoi-create-stage-").tempdir()?;
+    extract_app_template(archive_path, staging.path())?;
+    if count_files(staging.path()) == 0 {
+        return Err(anyhow!(
+            "The app template provides no files: nothing in it is installed \
+             to ${{createpkgdir}} (the template's files must be staged there, \
+             for the project scope)."
+        ));
+    }
+    substitute_app_name(staging.path(), app_name)?;
+    fs::create_dir_all(destination_dir)?;
+    utils::copy_dir_all(staging.path(), destination_dir)?;
+    Ok(())
+}
+
+/// Extracts the files an app template maps to `${createpkgdir}` into
+/// `destination_dir`.
+fn extract_app_template(
+    archive_path: &Path,
+    destination_dir: &Path
+) -> Result<()> {
     let file = fs::File::open(archive_path)?;
     let decoder = ZstdDecoder::new(file)?;
     let mut archive = Archive::new(decoder);
@@ -220,7 +301,12 @@ pub fn run(
         return Err(anyhow!("Build failed to produce an archive."));
     }
 
-    install_app_from_archive(&archive_path, app_dir)?;
+    // The app's name as `${appname}` sees it: the directory created.
+    let app_name = app_dir.file_name().map_or_else(
+        || dest_name.clone(),
+        |n| n.to_string_lossy().into_owned()
+    );
+    install_app_from_archive(&archive_path, app_dir, &app_name)?;
 
     if let (Some(pm), Some(v)) = (plugin_manager, pkg_val) {
         pm.trigger_hook_nonfatal("on_post_create", Some(&v));
@@ -234,6 +320,29 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_name_is_substituted_in_names_and_text() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sub = dir.path().join("${appname}-src");
+        fs::create_dir_all(&sub).expect("mkdir");
+        fs::write(sub.join("${appname}.toml"), "name = \"${appname}\"\n")
+            .expect("write");
+        fs::write(dir.path().join("logo.bin"), [0xff_u8, 0xfe, 0x00])
+            .expect("write");
+
+        substitute_app_name(dir.path(), "demo").expect("substitute");
+
+        let renamed = dir.path().join("demo-src").join("demo.toml");
+        assert_eq!(
+            fs::read_to_string(renamed).expect("read"),
+            "name = \"demo\"\n"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("logo.bin")).expect("read"),
+            vec![0xff, 0xfe, 0x00]
+        );
+    }
 
     #[test]
     fn create_destination_should_reject_parent_traversal() {

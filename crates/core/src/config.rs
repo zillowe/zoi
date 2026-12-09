@@ -311,16 +311,20 @@ pub fn read_config() -> Result<Config> {
 
     merged_cfg.remote_policy = system_cfg.remote_policy;
 
-    if project_val.get("telemetry_enabled").is_some()
-        && !system_policy.telemetry_enabled_unoverridable
-    {
-        merged_cfg.telemetry_enabled = project_cfg.telemetry_enabled;
-    } else if user_val.get("telemetry_enabled").is_some()
+    if user_val.get("telemetry_enabled").is_some()
         && !system_policy.telemetry_enabled_unoverridable
     {
         merged_cfg.telemetry_enabled = user_cfg.telemetry_enabled;
     } else {
         merged_cfg.telemetry_enabled = system_cfg.telemetry_enabled;
+    }
+    // A project's configuration comes with its checkout, so it may only
+    // turn telemetry off, never opt the user in.
+    if project_val.get("telemetry_enabled").is_some()
+        && !system_policy.telemetry_enabled_unoverridable
+        && !project_cfg.telemetry_enabled
+    {
+        merged_cfg.telemetry_enabled = false;
     }
 
     if project_val.get("audit_log_enabled").is_some()

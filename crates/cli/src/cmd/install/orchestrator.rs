@@ -159,6 +159,110 @@ fn filter_relevant_non_zoi_deps(
         .collect()
 }
 
+/// The build type and whether to force a build from source for `node`:
+/// the `type` and `install_method` of its `packages({...})` entry in
+/// zoi.lua, else the command's `--type` and `--build`.
+///
+/// # Errors
+///
+/// Returns an error for an `install_method` other than `source`,
+/// `pre-compiled` or `pre-built`.
+fn node_build_settings<'b>(
+    project_config: Option<&'b project::config::ProjectConfig>,
+    node: &resolver::InstallNode,
+    build_type: Option<&'b str>,
+    build: bool
+) -> Result<(Option<&'b str>, bool)> {
+    let Some(spec) = project_config.and_then(|config| {
+        config.package_spec(
+            &node.pkg.repo,
+            &node.pkg.name,
+            node.sub_package.as_deref()
+        )
+    }) else {
+        return Ok((build_type, build));
+    };
+    let force_build = match spec.install_method.as_deref() {
+        None | Some("pre-compiled" | "pre-built") => build,
+        Some("source") => true,
+        Some(other) => {
+            return Err(anyhow!(
+                "zoi.lua: unknown install_method '{other}' for '{}' (expected \
+                 \"source\" or \"pre-compiled\").",
+                node.pkg.name
+            ));
+        }
+    };
+    Ok((spec.package_type.as_deref().or(build_type), force_build))
+}
+
+/// Creates the install plan, honouring each package's build settings from
+/// zoi.lua (see [`node_build_settings`]).
+///
+/// # Errors
+///
+/// Returns an error if a package's build settings are invalid or the plan
+/// cannot be created.
+fn create_plan(
+    nodes: &HashMap<String, resolver::InstallNode>,
+    project_config: Option<&project::config::ProjectConfig>,
+    build_type: Option<&str>,
+    build: bool
+) -> Result<HashMap<String, plan::InstallAction>> {
+    if project_config.is_none() {
+        return plan::create_install_plan(nodes, build_type, build);
+    }
+    let mut groups: HashMap<
+        (Option<&str>, bool),
+        HashMap<String, resolver::InstallNode>
+    > = HashMap::new();
+    for (id, node) in nodes {
+        let settings =
+            node_build_settings(project_config, node, build_type, build)?;
+        groups
+            .entry(settings)
+            .or_default()
+            .insert(id.clone(), node.clone());
+    }
+    let mut install_plan = HashMap::new();
+    for ((group_type, group_build), group) in groups {
+        install_plan.extend(plan::create_install_plan(
+            &group,
+            group_type,
+            group_build
+        )?);
+    }
+    Ok(install_plan)
+}
+
+/// Checks the project against its zoi.lock after a project install
+/// (`zoi install` with no names) that went into the project's store.
+///
+/// The check runs when zoi.lock existed before the install, so there is a
+/// record to compare with. A `--frozen` install checks that every locked
+/// package is installed at its locked version; the file hashes are only
+/// compared otherwise, because they are recorded for the store they were
+/// computed in and do not carry over to another checkout.
+///
+/// # Errors
+///
+/// Returns an error if the project does not match zoi.lock.
+fn verify_project(
+    is_project_install: bool,
+    lockfile_existed: bool,
+    frozen: bool,
+    scope: Option<types::Scope>
+) -> Result<()> {
+    if !is_project_install
+        || !(lockfile_existed || frozen)
+        || scope != Some(types::Scope::Project)
+    {
+        return Ok(());
+    }
+    project::verify::run_with(!frozen)
+        .map_err(|e| e.context("The project does not match zoi.lock"))
+}
+
 impl<'a> Orchestrator<'a> {
     /// Creates a new orchestrator with the given options.
     pub fn new(options: InstallOptions<'a>) -> Self {
@@ -182,8 +286,23 @@ impl<'a> Orchestrator<'a> {
         }
         util::set_download_retry_attempts(options.retry);
 
-        if sources.is_empty() && repo.is_none() && !options.frozen {
-            return Err(anyhow!("No packages specified for installation."));
+        // With no names, `zoi install` installs the project's packages from
+        // its zoi.lua; without one, a plugin may handle the project (an npm
+        // or Python project, say).
+        if sources.is_empty()
+            && repo.is_none()
+            && !options.frozen
+            && !std::path::Path::new("zoi.lua").exists()
+        {
+            if let Some(pm) = options.plugin_manager
+                && pm.trigger_project_install_hook()?
+            {
+                return Ok(());
+            }
+            return Err(anyhow!(
+                "No packages specified for installation, and there is no \
+                 zoi.lua in this directory to install a project from."
+            ));
         }
 
         let mut scope_override = Some(options.scope);
@@ -216,7 +335,9 @@ impl<'a> Orchestrator<'a> {
                 && scope != types::Scope::Project
             {
                 return Err(anyhow!(
-                    "--frozen is only supported for project scope installs."
+                    "--frozen is only supported for project scope installs \
+                     (and so not for a project that sets config.local = \
+                     false)."
                 ));
             }
             scope_override = Some(types::Scope::Project);
@@ -255,12 +376,17 @@ impl<'a> Orchestrator<'a> {
             && std::path::Path::new("zoi.lua").exists();
 
         let mut sources_to_process: Vec<String> = sources.to_vec();
-        let mut _is_project_install = false;
+        let mut is_project_install = false;
         let mut frozen_packages = None;
         let mut _repo_workspace = None;
+        let mut project_config = options.project_config.clone();
 
         if options.frozen {
             let lockfile = project::lockfile::read_zoi_lock()?;
+            project::lockfile::ensure_manifest_matches(
+                &lockfile,
+                std::path::Path::new("zoi.lua")
+            )?;
             project::imports::materialize_locked(
                 &lockfile,
                 std::path::Path::new(".")
@@ -283,47 +409,51 @@ impl<'a> Orchestrator<'a> {
                     "::".bold().blue()
                 );
             }
-            _is_project_install = true;
-        } else if sources.is_empty() && repo.is_none() {
-            if std::path::Path::new("zoi.lua").exists() {
-                if let Ok(mut config) = project::config::load() {
-                    let config_file = "zoi.lua";
-                    if !options.plan_json {
-                        if lockfile_exists {
-                            println!(
-                                "{} zoi.lock found. Installing from {} then \
-                                 verifying...",
-                                "::".bold().blue(),
-                                config_file
-                            );
-                        } else {
-                            println!(
-                                "{} Installing project packages from {}...",
-                                "::".bold().blue(),
-                                config_file
-                            );
-                        }
-                    }
-                    project::lockfile::record_project_config(
-                        &config,
-                        std::path::Path::new(config_file)
-                    )?;
-                    let resolved_imports = project::imports::resolve(
-                        &mut config,
-                        std::path::Path::new(".")
-                    )?;
-                    project::lockfile::record_imports(&resolved_imports)?;
-                    sources_to_process.clone_from(&config.pkgs);
-                    if scope_override.is_none() {
-                        scope_override = Some(types::Scope::Project);
-                    }
-                    _is_project_install = true;
-                }
-            } else if let Some(pm) = options.plugin_manager
-                && pm.trigger_project_install_hook()?
-            {
-                return Ok(());
+            // Per-package build settings (`type`, `install_method`) still
+            // come from zoi.lua, which matches the lockfile.
+            if project_config.is_none() {
+                project_config = project::config::load().ok();
             }
+            is_project_install = true;
+        } else if sources.is_empty() && repo.is_none() {
+            let mut config = project::config::load()?;
+            let config_file = "zoi.lua";
+            if !options.plan_json {
+                if lockfile_exists {
+                    println!(
+                        "{} zoi.lock found. Installing from {}, then \
+                         verifying the project against zoi.lock...",
+                        "::".bold().blue(),
+                        config_file
+                    );
+                } else {
+                    println!(
+                        "{} Installing project packages from {}...",
+                        "::".bold().blue(),
+                        config_file
+                    );
+                }
+            }
+            if !options.dry_run {
+                config.apply_registries(std::path::Path::new("."))?;
+                project::lockfile::record_project_config(
+                    &config,
+                    std::path::Path::new(config_file)
+                )?;
+            }
+            let resolved_imports = project::imports::resolve(
+                &mut config,
+                std::path::Path::new(".")
+            )?;
+            if !options.dry_run {
+                project::lockfile::record_imports(&resolved_imports)?;
+            }
+            sources_to_process.clone_from(&config.pkgs);
+            if scope_override.is_none() {
+                scope_override = Some(config.package_scope());
+            }
+            project_config = Some(config);
+            is_project_install = true;
         }
 
         if let Some(repo_spec) = repo {
@@ -354,6 +484,12 @@ impl<'a> Orchestrator<'a> {
         }
 
         if sources_to_process.is_empty() {
+            if is_project_install && !options.plan_json {
+                println!(
+                    "{} zoi.lua declares no packages. Nothing to install.",
+                    "::".bold().blue()
+                );
+            }
             return Ok(());
         }
 
@@ -421,7 +557,7 @@ impl<'a> Orchestrator<'a> {
                     options.all_optional,
                     options.build_type,
                     options.plan_json,
-                    options.project_config.clone()
+                    project_config.clone()
                 )?
             };
 
@@ -671,6 +807,14 @@ impl<'a> Orchestrator<'a> {
                     &sources_to_process
                 );
             }
+            if !options.dry_run {
+                verify_project(
+                    is_project_install,
+                    lockfile_exists,
+                    options.frozen,
+                    scope_override
+                )?;
+            }
             return Ok(());
         }
 
@@ -747,8 +891,9 @@ impl<'a> Orchestrator<'a> {
         if !options.plan_json {
             println!("{} Checking available disk space...", "::".bold().blue());
         }
-        let install_plan = plan::create_install_plan(
+        let install_plan = create_plan(
             &graph.nodes,
+            project_config.as_ref(),
             options.build_type,
             options.build
         )?;
@@ -1137,8 +1282,12 @@ impl<'a> Orchestrator<'a> {
         let m_prep = MultiProgress::new();
         let prepared_nodes = Mutex::new(HashMap::new());
 
-        let build_type = options.build_type;
         let verbose = options.verbose;
+        // Captured on their own: the parallel closures below cannot borrow
+        // `options`, which holds the (single-threaded) plugin manager.
+        let project_config_ref = project_config.as_ref();
+        let default_build_type = options.build_type;
+        let default_build = options.build;
         // `--force` re-installs and also re-downloads archives instead of
         // trusting the cache, so a re-published upstream archive replaces
         // stale cached bytes.
@@ -1161,6 +1310,12 @@ impl<'a> Orchestrator<'a> {
                     )
                 })?;
 
+                let (build_type, _) = node_build_settings(
+                    project_config_ref,
+                    node,
+                    default_build_type,
+                    default_build
+                )?;
                 let prepared = installer::prepare_node(
                     node,
                     action,
@@ -1531,6 +1686,12 @@ impl<'a> Orchestrator<'a> {
                 &problems
             ));
         }
+        verify_project(
+            is_project_install,
+            lockfile_exists,
+            options.frozen,
+            scope_override
+        )?;
         println!("\n{} Installation complete!", "Success:".green().bold());
         Ok(())
     }

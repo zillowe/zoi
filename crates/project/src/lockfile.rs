@@ -85,6 +85,36 @@ pub fn record_project_config(
     write_zoi_lock(&mut lockfile)
 }
 
+/// Checks that `zoi.lock` was written for the `zoi.lua` at `manifest_path`
+/// as it is now, for `zoi install --frozen`.
+///
+/// A lockfile that records no manifest hash (written before hashes were
+/// recorded) is accepted.
+///
+/// # Errors
+///
+/// Returns an error if the manifest cannot be read or its hash differs from
+/// the one `zoi.lock` recorded.
+pub fn ensure_manifest_matches(
+    lockfile: &types::ZoiLockV2,
+    manifest_path: &std::path::Path
+) -> Result<()> {
+    let Some(recorded) = &lockfile.manifest else {
+        return Ok(());
+    };
+    let current = hash_bytes(&fs::read(manifest_path)?);
+    if current != recorded.hash {
+        return Err(anyhow!(
+            "{} changed since zoi.lock was written, so --frozen cannot use \
+             it. Run a normal 'zoi install' to update zoi.lock, or restore \
+             the {} the lockfile was made from.",
+            manifest_path.display(),
+            recorded.path
+        ));
+    }
+    Ok(())
+}
+
 /// Records resolved project imports in `zoi.lock`.
 ///
 /// # Errors

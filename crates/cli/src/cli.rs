@@ -7,7 +7,6 @@ use clap::{
 };
 use clap_complete::{Shell, generate};
 use colored::Colorize;
-use zoi_common::Runnable;
 
 use crate::pkg::lock;
 use crate::{cmd, utils};
@@ -443,8 +442,9 @@ enum Commands {
         /// The package identifier(s).
         #[arg(value_name = "ALL_PACKAGES", required = true, help = PKG_SOURCE_HELP)]
         packages: Vec<String>,
-        /// Show the installed packages that depend on these packages, and
-        /// what depends on those, instead of their dependencies
+        /// Show the packages in the synced registries that depend on these
+        /// packages, and what depends on those, instead of their
+        /// dependencies
         #[arg(short, long, visible_alias = "invert")]
         reverse: bool
     },
@@ -531,7 +531,9 @@ enum Commands {
     Run {
         /// The alias of the command to execute
         cmd_alias: Option<String>,
-        /// Arguments to pass to the command
+        /// Arguments to pass to the command, flags included (each is passed
+        /// as one quoted word)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>
     },
 
@@ -575,7 +577,9 @@ enum Commands {
                       automatically falls back to a full download."
     )]
     Upgrade {
-        /// Force a full download instead of a delta upgrade
+        /// Upgrade even when already on the latest version or when a package
+        /// manager installed Zoi, and download the full binary instead of a
+        /// delta
         #[arg(long)]
         force: bool,
 
@@ -716,9 +720,12 @@ enum Commands {
     #[command(
         alias = "x",
         long_about = "Resolves a package and its dependencies, installs them \
-                      if needed, then runs the requested binary directly. By \
-                      default runs the first binary the package provides. \
-                      Uses bwrap for sandboxed packages."
+                      if needed, then runs the requested binary directly. \
+                      Without --bin it runs the package's only binary, or the \
+                      one named after the package; a package with several \
+                      other binaries needs --bin. Everything after the \
+                      package is passed to the binary, flags included. Uses \
+                      bwrap for sandboxed packages."
     )]
     Exec {
         /// The package source identifier.
@@ -734,8 +741,12 @@ enum Commands {
         #[arg(long, short)]
         verbose: bool,
 
-        /// Arguments to pass to the executed binary
-        #[arg(value_name = "ARGS")]
+        /// Arguments to pass to the executed binary, flags included
+        #[arg(
+            value_name = "ARGS",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
         args: Vec<String>
     },
 
@@ -1266,10 +1277,11 @@ pub fn run() -> anyhow::Result<()> {
                         | TransactionCommands::Commit { .. }
                 }
                 | Commands::Package(_)
+                | Commands::Home(_)
         );
-        // `shell -p` and `exec` also install (ephemeral) packages into the
-        // store, but they take the lock themselves around the install and
-        // cleanup phases only, so it is not held while the user's program
+        // `shell -p`, `exec` and `dev` also install packages into the store,
+        // but they take the lock themselves around the install and cleanup
+        // phases only, so it is not held while the user's program or shell
         // runs.
 
         let _lock_guard = if needs_lock {
@@ -1425,10 +1437,10 @@ pub fn run() -> anyhow::Result<()> {
             )
             .map_err(|e| cmd::ux::with_failure_hint("update", e)),
             Commands::Install(args) => args
-                .run(cli.yes)
+                .run_with_plugins(cli.yes, Some(&plugin_manager))
                 .map_err(|e| cmd::ux::with_failure_hint("install", e)),
             Commands::Uninstall(args) => args
-                .run(cli.yes)
+                .run_with_plugins(cli.yes, Some(&plugin_manager))
                 .map_err(|e| cmd::ux::with_failure_hint("uninstall", e)),
             Commands::Run { cmd_alias, args } => {
                 cmd::run::run(cmd_alias.as_deref(), &args)
@@ -1726,4 +1738,59 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Cli, Commands};
+
+    /// Everything after the task name goes to the task, flags included.
+    #[test]
+    fn run_passes_flags_to_the_task() {
+        let cli = Cli::try_parse_from([
+            "zoi",
+            "run",
+            "test",
+            "--release",
+            "-x",
+            "value"
+        ])
+        .expect("run arguments should parse");
+        let Some(Commands::Run { cmd_alias, args }) = cli.command else {
+            panic!("expected the run command");
+        };
+        assert_eq!(cmd_alias.as_deref(), Some("test"));
+        assert_eq!(args, ["--release", "-x", "value"]);
+    }
+
+    /// Everything after the package goes to the binary, flags included,
+    /// while `zoi exec`'s own flags still work before the package.
+    #[test]
+    fn exec_passes_flags_to_the_binary() {
+        let cli = Cli::try_parse_from([
+            "zoi",
+            "exec",
+            "--bin",
+            "rg",
+            "ripgrep",
+            "--version",
+            "-v"
+        ])
+        .expect("exec arguments should parse");
+        let Some(Commands::Exec {
+            source,
+            bin,
+            verbose,
+            args
+        }) = cli.command
+        else {
+            panic!("expected the exec command");
+        };
+        assert_eq!(source, "ripgrep");
+        assert_eq!(bin.as_deref(), Some("rg"));
+        assert!(!verbose);
+        assert_eq!(args, ["--version", "-v"]);
+    }
 }

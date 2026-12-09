@@ -2274,7 +2274,7 @@ pub fn run_local(
             .map(|(handle, lr)| (handle, lr.url, Some(lr.revision)))
             .collect()
     } else {
-        let project = zoi_project::config::load_with_env(&HashMap::new())?;
+        let project = zoi_project::config::load()?;
 
         project
             .registries

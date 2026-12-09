@@ -624,23 +624,26 @@ pub fn resolve(
 
 /// Resolves an import alias and export selector to a package source reference.
 ///
+/// Only `alias:selector` where `alias` is a declared import is an import
+/// reference. Every other source is returned as written, including those
+/// that contain a `:` for another reason: a sub-package (`@core/x:cli`,
+/// `x:cli`) or another package manager (`npm:lodash`).
+///
 /// # Errors
 ///
-/// Returns an error if the alias, export, or source path cannot be resolved.
+/// Returns an error if the export or source path cannot be resolved.
 fn resolve_source_reference(
     source: &str,
     imports: &BTreeMap<String, ResolvedImport>
 ) -> Result<String> {
-    let (source, suffix) = split_reference(source);
-    let Some((alias, selector)) = source.split_once(':') else {
-        return Ok(match suffix {
-            Some(version) => format!("{source}@{version}"),
-            None => source.to_string()
-        });
+    let (reference, suffix) = split_reference(source);
+    let Some((import, selector)) =
+        reference.split_once(':').and_then(|(alias, selector)| {
+            imports.get(alias).map(|import| (import, selector))
+        })
+    else {
+        return Ok(source.to_string());
     };
-    let import = imports
-        .get(alias)
-        .ok_or_else(|| anyhow!("Unknown import alias '{alias}'"))?;
     let key = select_export_key(&import.exports, selector)?;
     let path = import
         .export_paths

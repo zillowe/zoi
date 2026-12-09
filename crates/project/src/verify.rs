@@ -28,6 +28,22 @@ use zoi_resolver::local;
 /// Returns an error if there is an integrity mismatch, a package is missing,
 /// or if an installed package is not present in the lockfile.
 pub fn run() -> Result<()> {
+    run_with(true)
+}
+
+/// Verifies the project's store against `zoi.lock`, as [`run`] does, with
+/// the per-package file hashes compared only when `check_hashes` is set.
+///
+/// The hashes cover each package's whole version directory, including the
+/// manifest written by the install, so they only match in the store they
+/// were recorded in. A lockfile brought from another checkout (as
+/// `--frozen` uses it) is checked for packages and versions only.
+///
+/// # Errors
+///
+/// Returns an error if a package is missing, has another version, is not in
+/// the lockfile, or (with `check_hashes`) its files do not match.
+pub fn run_with(check_hashes: bool) -> Result<()> {
     println!("Verifying project integrity with zoi.lock...");
 
     let lockfile = crate::lockfile::read_zoi_lock()?;
@@ -90,12 +106,37 @@ pub fn run() -> Result<()> {
                      directory, though it is in the manifest."
                 ));
             }
+            if !check_hashes {
+                continue;
+            }
             let integrity = hash::calculate_dir_hash(&version_dir)?;
             let lock_hash_only = lock_detail
                 .hash
                 .strip_prefix("sha512-")
                 .unwrap_or(&lock_detail.hash);
-            if integrity != lock_hash_only {
+            // The sub-packages of a split package share one version
+            // directory, and each install records the hash the directory has
+            // at that point: only the last one recorded still matches, so
+            // any of them matching is enough.
+            let sibling_matches =
+                lockfile.installed_packages.values().any(|other| {
+                    other.name == lock_detail.name
+                        && other.repo == lock_detail.repo
+                        && other.registry == lock_detail.registry
+                        && other.epoch == lock_detail.epoch
+                        && other.version == lock_detail.version
+                        && other.revision == lock_detail.revision
+                        && other
+                            .hash
+                            .strip_prefix("sha512-")
+                            .unwrap_or(&other.hash)
+                            == integrity
+                });
+            // An entry recorded without a hash has nothing to compare.
+            if !lock_hash_only.is_empty()
+                && integrity != lock_hash_only
+                && !sibling_matches
+            {
                 let manifest_path = version_dir.join(local::manifest_filename(
                     lock_detail.sub_package.as_deref()
                 ));

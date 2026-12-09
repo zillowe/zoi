@@ -668,6 +668,26 @@ fn evaluate_zoi_lua<S: ::std::hash::BuildHasher>(
         .map(|state| state.clone())
 }
 
+/// The install sources one `packages({...})` entry stands for: the package
+/// itself, or `name:sub` for each of its `sub_packages`, with the version
+/// requirement appended.
+fn package_sources(name: &str, spec: &PackageSpec) -> Vec<String> {
+    let with_version = |source: String| match &spec.version {
+        Some(version) if version.starts_with('@') => {
+            format!("{source}{version}")
+        }
+        Some(version) => format!("{source}@{version}"),
+        None => source
+    };
+    match spec.sub_packages.as_deref() {
+        Some(subs) if !subs.is_empty() => subs
+            .iter()
+            .map(|sub| with_version(format!("{name}:{sub}")))
+            .collect(),
+        _ => vec![with_version(name.to_string())]
+    }
+}
+
 /// Converts captured Lua configuration into a project configuration.
 ///
 /// # Errors
@@ -692,14 +712,15 @@ fn into_project_config(state: EvaluatorState) -> Result<ProjectConfig> {
                 .get("local")
                 .and_then(serde_json::Value::as_bool)
         })
-        .unwrap_or(false);
+        .unwrap_or(true);
+    let mut names: Vec<&String> = state.packages.keys().collect();
+    names.sort();
     let mut pkgs = Vec::new();
-    for (name, spec) in &state.packages {
-        if let Some(version) = &spec.version {
-            pkgs.push(format!("{name}@{version}"));
-        } else {
-            pkgs.push(name.clone());
-        }
+    for name in names {
+        let Some(spec) = state.packages.get(name) else {
+            continue;
+        };
+        pkgs.extend(package_sources(name, spec));
     }
 
     Ok(ProjectConfig {

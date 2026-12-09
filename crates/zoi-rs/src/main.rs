@@ -54,23 +54,26 @@ fn main() {
         // - Seamlessly continue the original execution.
         let auto_install = |name: &str, version: &str| -> anyhow::Result<()> {
             let spec = format!("{name}@{version}");
-            let scope = if std::path::Path::new("zoi.lua").exists() {
-                zoi_cli::pkg::types::Scope::Project
+            // The project's store in a project (unless its zoi.lua sets
+            // `config.local = false`), the user's elsewhere: a shim runs as
+            // the user, who may not be able to write the system's.
+            let scope = if zoi_cli::project::config::resolve_fallback_scope()
+                == zoi_cli::pkg::types::Scope::Project
+            {
+                zoi_cli::cli::InstallScope::Project
             } else {
-                zoi_cli::pkg::types::Scope::User
+                zoi_cli::cli::InstallScope::User
             };
-            let _options = zoi_cli::SourceInstallOptions {
-                scope_override: Some(scope),
-                yes: true,
-                ..Default::default()
-            };
+            // The install writes to the store, so it holds the store lock
+            // like `zoi install` does; it is released before the tool runs.
+            let _lock = zoi_cli::lock::acquire_lock()?;
             zoi_cli::cmd::install::run(
                 &[spec],
                 None,
                 false,
                 false,
                 true,
-                Some(zoi_cli::cli::InstallScope::User),
+                Some(scope),
                 false,
                 false,
                 false,

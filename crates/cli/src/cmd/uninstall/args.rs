@@ -52,6 +52,25 @@ pub struct UninstallArgs {
 impl Runnable for UninstallArgs {
     fn run(&self, yes: bool) -> anyhow::Result<()> {
         let plugin_manager = PluginManager::new()?;
+        if let Err(e) = plugin_manager.load_all(yes) {
+            eprintln!("Warning: Failed to load plugins: {e}");
+        }
+        self.run_with_plugins(yes, Some(&plugin_manager))
+    }
+}
+
+impl UninstallArgs {
+    /// Runs the uninstall with the plugins already loaded, so their
+    /// uninstall hooks fire.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the uninstallation fails.
+    pub fn run_with_plugins(
+        &self,
+        yes: bool,
+        plugin_manager: Option<&PluginManager>
+    ) -> anyhow::Result<()> {
         super::run(
             &self.packages,
             self.scope,
@@ -60,7 +79,7 @@ impl Runnable for UninstallArgs {
             self.save,
             yes,
             self.recursive,
-            Some(&plugin_manager),
+            plugin_manager,
             self.explain,
             self.plan_json,
             self.dry_run

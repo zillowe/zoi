@@ -96,7 +96,26 @@ pub struct InstallArgs {
 impl Runnable for InstallArgs {
     fn run(&self, yes: bool) -> anyhow::Result<()> {
         let plugin_manager = PluginManager::new()?;
+        if let Err(e) = plugin_manager.load_all(yes) {
+            eprintln!("Warning: Failed to load plugins: {e}");
+        }
+        self.run_with_plugins(yes, Some(&plugin_manager))
+    }
+}
 
+impl InstallArgs {
+    /// Runs the install with the plugins already loaded, so their install
+    /// hooks (`on_pre_install`, `on_post_install`, `on_project_install`)
+    /// fire.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the installation fails.
+    pub fn run_with_plugins(
+        &self,
+        yes: bool,
+        plugin_manager: Option<&PluginManager>
+    ) -> anyhow::Result<()> {
         super::run(
             &self.sources,
             self.repo.clone(),
@@ -111,7 +130,7 @@ impl Runnable for InstallArgs {
             self.build_deps_only,
             self.r#type.as_deref(),
             self.dry_run,
-            Some(&plugin_manager),
+            plugin_manager,
             self.build,
             self.frozen,
             self.explain,

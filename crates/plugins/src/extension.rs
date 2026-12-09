@@ -23,6 +23,10 @@ struct ExtensionState {
     /// The path to the project file created by the extension, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_file_path: Option<PathBuf>,
+    /// The hash of the project file as the extension wrote it, so removing
+    /// the extension keeps a file the user has edited since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_file_hash: Option<String>,
     /// Metadata about the installed extension itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     installed_extension: Option<types::ExtensionInfo>
@@ -103,6 +107,36 @@ fn get_project_file_path(saved_state: Option<&ExtensionState>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("zoi.lua"))
 }
 
+/// Hashes a project file's content the way [`ExtensionState`] records it.
+fn project_content_hash(content: &str) -> String {
+    zoi_core::hash::calculate_string_hash(
+        content,
+        zoi_core::hash::DEFAULT_ALGORITHM
+    )
+}
+
+/// Rejects a plugin or hook name that is not a single file name: it becomes
+/// `<name>.lua` or `<name>.hook.yaml` in Zoi's plugin or hook directory, and
+/// a `/`, `\\` or `..` would place (and later delete) a file elsewhere.
+///
+/// # Errors
+///
+/// Returns an error if the name is empty, `.` or `..`, or contains a path
+/// separator or a NUL byte.
+fn validate_change_name(kind: &str, name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+    {
+        return Err(anyhow!(
+            "Invalid {kind} name '{name}' in extension: it must be a single \
+             file name, without '/', '\\' or '..'."
+        ));
+    }
+    Ok(())
+}
+
 /// Extracts the repository name from a git URL.
 fn get_repo_name_from_url(url: &str) -> &str {
     url.trim_end_matches('/')
@@ -133,16 +167,31 @@ fn revert_extension_change(
         types::ExtensionChange::RepoAdd { add } => {
             config::remove_repo(add)?;
         }
-        types::ExtensionChange::Project { add: _ } => {
+        types::ExtensionChange::Project { add } => {
             let project_file_path = get_project_file_path(saved_state);
             if project_file_path.exists() {
-                fs::remove_file(project_file_path)?;
+                let written = saved_state
+                    .and_then(|state| state.project_file_hash.clone())
+                    .unwrap_or_else(|| project_content_hash(add));
+                let current = fs::read_to_string(&project_file_path)
+                    .map(|content| project_content_hash(&content))
+                    .unwrap_or_default();
+                if current == written {
+                    fs::remove_file(project_file_path)?;
+                } else {
+                    eprintln!(
+                        "Keeping '{}': it was changed after the extension \
+                         created it.",
+                        project_file_path.display()
+                    );
+                }
             }
         }
         types::ExtensionChange::Pgp { name, key: _ } => {
             pgp::remove_key_by_name(name)?;
         }
         types::ExtensionChange::Plugin { name, script: _ } => {
+            validate_change_name("plugin", name)?;
             let plugin_dir = crate::get_plugin_dir()?;
             let plugin_path = plugin_dir.join(format!("{name}.lua"));
             if plugin_path.exists() {
@@ -150,6 +199,7 @@ fn revert_extension_change(
             }
         }
         types::ExtensionChange::Hook { name, content: _ } => {
+            validate_change_name("hook", name)?;
             let hooks_dir = hooks::global::get_user_hooks_dir()?;
             let hook_path = hooks_dir.join(format!("{name}.hook.yaml"));
             if hook_path.exists() {
@@ -181,14 +231,35 @@ pub fn add(
         return Err(anyhow!("'{ext_name}' is not an extension package."));
     }
 
-    let mut pkg_val = None;
+    // Adding it again would overwrite the state that removing it restores
+    // from (the default registry it replaced, the project file it wrote).
+    for scope in [
+        types::Scope::Project,
+        types::Scope::User,
+        types::Scope::System
+    ] {
+        if let Some(installed) = local::is_package_installed(
+            &pkg.name,
+            Some(pkg.repo.as_str()),
+            None,
+            scope
+        )? && installed.package_type == types::PackageType::Extension
+        {
+            return Err(anyhow!(
+                "Extension '{}' is already added. Remove it first with 'zoi \
+                 extension remove {}'.",
+                pkg.name,
+                pkg.name
+            ));
+        }
+    }
+
     if let Some(pm) = plugin_manager {
         let v = pm
             .lua
             .to_value(&pkg)
             .map_err(|e: mlua::Error| anyhow!(e.to_string()))?;
-        pm.trigger_hook("on_pre_extension_add", Some(&v.clone()))?;
-        pkg_val = Some(v);
+        pm.trigger_hook("on_pre_extension_add", Some(&v))?;
     }
 
     let Some(extension_info) = pkg.extension else {
@@ -202,6 +273,18 @@ pub fn add(
             "Unsupported extension type: {}",
             extension_info.extension_type
         ));
+    }
+    // Checked before anything is applied, so a bad name changes nothing.
+    for change in &extension_info.changes {
+        match change {
+            types::ExtensionChange::Plugin { name, .. } => {
+                validate_change_name("plugin", name)?;
+            }
+            types::ExtensionChange::Hook { name, .. } => {
+                validate_change_name("hook", name)?;
+            }
+            _ => {}
+        }
     }
     let has_registry_repo_change =
         extension_info.changes.iter().any(|change| {
@@ -221,9 +304,21 @@ pub fn add(
     } else {
         None
     };
+    let project_file_hash =
+        extension_info
+            .changes
+            .iter()
+            .rev()
+            .find_map(|change| match change {
+                types::ExtensionChange::Project { add } => {
+                    Some(project_content_hash(add))
+                }
+                _ => None
+            });
     let extension_state = ExtensionState {
         previous_default_registry,
         project_file_path,
+        project_file_hash,
         installed_extension: Some(extension_info.clone())
     };
 
@@ -357,8 +452,16 @@ pub fn add(
         return Err(error);
     }
 
-    if let (Some(pm), Some(v)) = (plugin_manager, pkg_val) {
-        pm.trigger_hook_nonfatal("on_post_extension_add", Some(&v));
+    // Like `on_post_install`, the hook gets the manifest just recorded.
+    if let Some(pm) = plugin_manager {
+        match pm.lua.to_value(&manifest) {
+            Ok(v) => {
+                pm.trigger_hook_nonfatal("on_post_extension_add", Some(&v));
+            }
+            Err(e) => eprintln!(
+                "Warning: hook 'on_post_extension_add' was not run: {e}"
+            )
+        }
     }
 
     println!("Successfully added extension '{ext_name}'.");

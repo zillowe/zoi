@@ -749,18 +749,25 @@ impl PluginManager {
         let http_download = self
             .lua
             .create_function(|_, (url, dest): (String, String)| {
+                // Documented to return `false` on any failure, like the
+                // other HTTP functions return `nil`, rather than raise.
                 if zoi_core::offline::is_offline() {
                     return Ok(false);
                 }
-                let mut response = reqwest::blocking::get(&url)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let Ok(mut response) = reqwest::blocking::get(&url) else {
+                    return Ok(false);
+                };
                 if !response.status().is_success() {
                     return Ok(false);
                 }
-                let mut dest_file = fs::File::create(dest)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                std::io::copy(&mut response, &mut dest_file)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let Ok(mut dest_file) = fs::File::create(&dest) else {
+                    return Ok(false);
+                };
+                if std::io::copy(&mut response, &mut dest_file).is_err() {
+                    drop(dest_file);
+                    let _ = fs::remove_file(&dest);
+                    return Ok(false);
+                }
                 Ok(true)
             })
             .map_err(|e| anyhow!(e.to_string()))?;
@@ -797,9 +804,11 @@ impl PluginManager {
         let json_parse = self
             .lua
             .create_function(|lua, json_str: String| {
-                let parsed: serde_json::Value = serde_json::from_str(&json_str)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                lua.to_value(&parsed)
+                // Invalid JSON gives `nil`, as documented, not an error.
+                match serde_json::from_str::<serde_json::Value>(&json_str) {
+                    Ok(parsed) => lua.to_value(&parsed),
+                    Err(_) => Ok(Value::Nil)
+                }
             })
             .map_err(|e| anyhow!(e.to_string()))?;
         json_table
@@ -809,10 +818,11 @@ impl PluginManager {
         let json_stringify = self
             .lua
             .create_function(|lua, value: Value| {
-                let json_val: serde_json::Value = lua
-                    .from_value(value)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                Ok(serde_json::to_string(&json_val).unwrap_or_default())
+                // A value JSON cannot represent gives `nil`, as documented.
+                Ok(lua
+                    .from_value::<serde_json::Value>(value)
+                    .ok()
+                    .and_then(|json_val| serde_json::to_string(&json_val).ok()))
             })
             .map_err(|e| anyhow!(e.to_string()))?;
         json_table

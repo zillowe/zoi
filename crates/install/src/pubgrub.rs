@@ -839,51 +839,46 @@ impl DependencyProvider for ZoiDependencyProvider {
         let mut chosen_opts = Vec::new();
         let mut chosen_opts_opt = Vec::new();
 
-        if let Some(config) = &self.project_config {
-            let packages_key = if let Some(sub) = &package.sub_package {
-                format!("@{}/{}:{}", package.repo, package.name, sub)
-            } else {
-                format!("@{}/{}", package.repo, package.name)
-            };
+        // The `packages({...})` entry for this package: its sub-package's
+        // own entry, else the base package's (which also covers the
+        // sub-packages it lists in `sub_packages`).
+        let project_spec = self.project_config.as_ref().and_then(|config| {
+            config.package_spec(
+                &package.repo,
+                &package.name,
+                package.sub_package.as_deref()
+            )
+        });
 
-            if let Some(spec) = config.pkgs_v2.get(&packages_key) {
-                if let Some(opts) = &spec.options {
-                    chosen_opts.extend(opts.clone());
-                }
-                if let Some(opt_optionals) = &spec.optionals {
-                    chosen_opts_opt.extend(opt_optionals.clone());
-                }
+        if let Some(spec) = project_spec {
+            if let Some(opts) = &spec.options {
+                chosen_opts.extend(opts.clone());
+            }
+            if let Some(opt_optionals) = &spec.optionals {
+                chosen_opts_opt.extend(opt_optionals.clone());
             }
         }
 
         let mut package_deps: Option<types::DependenciesV2> = None;
 
-        if let Some(config) = &self.project_config {
-            let packages_key = if let Some(sub) = &package.sub_package {
-                format!("@{}/{}:{}", package.repo, package.name, sub)
-            } else {
-                format!("@{}/{}", package.repo, package.name)
-            };
-
-            if let Some(spec) = config.pkgs_v2.get(&packages_key)
-                && spec.version.as_ref().is_none_or(|v| {
-                    let range = semver_to_range(v);
-                    if let Ok(pv) = SemVersion::parse(&version_str) {
-                        range.contains(&pv) || v == &version_str
-                    } else {
-                        v == &version_str
-                    }
-                })
-                && let Some(v1_deps) = &spec.dependencies
-            {
-                package_deps = Some(self.resolve_for_package(
-                    v1_deps,
-                    package,
-                    &version_str,
-                    &chosen_opts,
-                    &chosen_opts_opt
-                ));
-            }
+        if let Some(spec) = project_spec
+            && spec.version.as_ref().is_none_or(|v| {
+                let range = semver_to_range(v);
+                if let Ok(pv) = SemVersion::parse(&version_str) {
+                    range.contains(&pv) || v == &version_str
+                } else {
+                    v == &version_str
+                }
+            })
+            && let Some(v1_deps) = &spec.dependencies
+        {
+            package_deps = Some(self.resolve_for_package(
+                v1_deps,
+                package,
+                &version_str,
+                &chosen_opts,
+                &chosen_opts_opt
+            ));
         }
 
         if package_deps.is_none() {

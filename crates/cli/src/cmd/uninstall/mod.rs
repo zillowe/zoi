@@ -53,11 +53,10 @@ pub fn run(
         scope_override = Some(types::Scope::User);
     } else if scope_override.is_none() {
         // Match `install`, which resolves the default with
-        // `resolve_fallback_scope()`: a project directory defaults to the
-        // project scope, otherwise user. Previously this forced `User` even
-        // inside a project, which made `zoi uninstall --save <pkg>` fail
-        // without a redundant `--local`.
-        scope_override = Some(crate::pkg::utils::resolve_fallback_scope());
+        // the project's `resolve_fallback_scope()`: a project directory
+        // defaults to the project scope (unless its zoi.lua sets
+        // `local = false`), otherwise user.
+        scope_override = Some(zoi_project::config::resolve_fallback_scope());
     }
 
     if save && scope_override != Some(types::Scope::Project) {

@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Result, anyhow};
@@ -128,77 +129,309 @@ fn check_packages(config: &config::ProjectConfig) -> Result<()> {
     Ok(())
 }
 
-/// Exports environment variables to the shell.
-///
-/// This prints shell-specific commands (e.g. `export` for Bash/Zsh) that can be
-/// evaluated to set up the environment variables for the current project.
+/// Variable naming the project root the shell hook activated.
+const HOOK_ROOT_VAR: &str = "ZOI_HOOK_ROOT";
+/// Variable holding the directory the shell hook put at the front of
+/// `PATH`, so it can be taken out again.
+const HOOK_PATH_VAR: &str = "ZOI_HOOK_PATH";
+/// Variable listing (`:`-separated) the variables the shell hook set.
+const HOOK_VARS_VAR: &str = "ZOI_HOOK_VARS";
+/// Prefix of the variables keeping the value a hooked variable had before
+/// the hook set it.
+const HOOK_OLD_PREFIX: &str = "ZOI_HOOK_OLD_";
+
+/// What the shell hook applies while the shell is inside a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookTarget {
+    /// The project root (the directory holding `zoi.lua`).
+    pub root: PathBuf,
+    /// The project's `bin` directory, put at the front of `PATH`. Set only
+    /// when the project keeps its packages local and the directory exists.
+    pub bin_dir: Option<PathBuf>,
+    /// Variables to export: the `shell()` environment and, when an
+    /// environment alias was given, that environment's variables.
+    pub vars: BTreeMap<String, String>
+}
+
+/// One change the shell hook makes to the shell's environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvChange {
+    /// Export the variable with this value.
+    Set(String, String),
+    /// Remove the variable.
+    Unset(String)
+}
+
+/// Whether `name` can be used as an environment variable name in every
+/// supported shell.
+fn is_valid_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Resolves a platform-or-plain environment map for `platform`.
+fn resolve_env_map(
+    map: &config::PlatformOrEnvMap,
+    platform: &str
+) -> HashMap<String, String> {
+    match map {
+        config::PlatformOrEnvMap::EnvMap(m) => m.clone(),
+        config::PlatformOrEnvMap::Platform(p) => p
+            .get(platform)
+            .or_else(|| p.get("default"))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// Builds what the shell hook applies for the project at `root`.
 ///
 /// # Errors
 ///
-/// Returns an error if the specified environment is not found or if there is
-/// an issue determining the current platform or directory.
-pub fn export_shell(
-    env_alias: Option<&str>,
+/// Returns an error if the platform cannot be determined or `env_alias`
+/// names no environment.
+pub fn hook_target(
+    root: &Path,
     config: &config::ProjectConfig,
-    shell: Shell
-) -> Result<()> {
+    env_alias: Option<&str>
+) -> Result<HookTarget> {
     let platform = utils::get_platform()?;
-    let mut env_vars = HashMap::new();
-
+    let mut vars = BTreeMap::new();
+    if let Some(shell_spec) = &config.shell {
+        vars.extend(resolve_env_map(&shell_spec.env, &platform));
+    }
     if let Some(alias) = env_alias {
         let env_spec = config
             .environments
             .iter()
             .find(|e| e.cmd == alias)
             .ok_or_else(|| anyhow!("Environment '{alias}' not found"))?;
+        vars.extend(resolve_env_map(&env_spec.env, &platform));
+    }
+    // `PATH` is the hook's own to manage; names a shell cannot export are
+    // left out rather than breaking the generated script.
+    vars.retain(|name, _| name != "PATH" && is_valid_var_name(name));
 
-        let extra_env = match &env_spec.env {
-            config::PlatformOrEnvMap::EnvMap(m) => m.clone(),
-            config::PlatformOrEnvMap::Platform(p) => p
-                .get(&platform)
-                .or_else(|| p.get("default"))
-                .cloned()
-                .unwrap_or_default()
+    let bin_dir = root.join(".zoi").join("pkgs").join("bin");
+    Ok(HookTarget {
+        root: root.to_path_buf(),
+        bin_dir: (config.config.local && bin_dir.is_dir()).then_some(bin_dir),
+        vars
+    })
+}
+
+/// Computes the changes that move the shell from its `current` environment
+/// to `target` (`None`: outside any project).
+///
+/// Every call starts from the environment as it was before the hook touched
+/// it: the directory the hook added to `PATH` is taken out (so `PATH` never
+/// grows from one prompt to the next) and the variables it set get back
+/// the values saved in `ZOI_HOOK_OLD_<NAME>`. Leaving a project restores
+/// exactly that; outside a project with nothing to undo, there are no
+/// changes.
+pub fn hook_changes<S: std::hash::BuildHasher>(
+    current: &HashMap<String, String, S>,
+    target: Option<&HookTarget>
+) -> Vec<EnvChange> {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let old_key = |name: &str| format!("{HOOK_OLD_PREFIX}{name}");
+    let previous_vars: Vec<&str> = current
+        .get(HOOK_VARS_VAR)
+        .map(|vars| {
+            vars.split(':')
+                .filter(|name| is_valid_var_name(name))
+                .collect()
+        })
+        .unwrap_or_default();
+    let previous_entry = current
+        .get(HOOK_PATH_VAR)
+        .map(String::as_str)
+        .filter(|entry| !entry.is_empty());
+    let path = current.get("PATH").cloned().unwrap_or_default();
+    let base_entries: Vec<&str> = path
+        .split(sep)
+        .filter(|entry| !entry.is_empty() && Some(*entry) != previous_entry)
+        .collect();
+    // The value a variable had before the hook set it.
+    let base_value = |name: &str| -> Option<String> {
+        if previous_vars.contains(&name) {
+            current.get(&old_key(name)).cloned()
+        } else {
+            current.get(name).cloned()
+        }
+    };
+
+    let mut changes = Vec::new();
+    let set = |changes: &mut Vec<EnvChange>, name: &str, value: &str| {
+        if current.get(name).map(String::as_str) != Some(value) {
+            changes.push(EnvChange::Set(name.to_string(), value.to_string()));
+        }
+    };
+    let unset = |changes: &mut Vec<EnvChange>, name: &str| {
+        if current.contains_key(name) {
+            changes.push(EnvChange::Unset(name.to_string()));
+        }
+    };
+    let restore = |changes: &mut Vec<EnvChange>, name: &str| {
+        match current.get(&old_key(name)) {
+            Some(value) => {
+                if current.get(name) != Some(value) {
+                    changes
+                        .push(EnvChange::Set(name.to_string(), value.clone()));
+                }
+            }
+            None => {
+                if current.contains_key(name) {
+                    changes.push(EnvChange::Unset(name.to_string()));
+                }
+            }
+        }
+        if current.contains_key(&old_key(name)) {
+            changes.push(EnvChange::Unset(old_key(name)));
+        }
+    };
+
+    let Some(target) = target else {
+        if previous_entry.is_some() {
+            set(&mut changes, "PATH", &base_entries.join(&sep.to_string()));
+        }
+        for name in &previous_vars {
+            restore(&mut changes, name);
+        }
+        for bookkeeping in [HOOK_ROOT_VAR, HOOK_PATH_VAR, HOOK_VARS_VAR] {
+            unset(&mut changes, bookkeeping);
+        }
+        return changes;
+    };
+
+    let bin = target
+        .bin_dir
+        .as_ref()
+        .map(|dir| dir.to_string_lossy().into_owned());
+    let mut entries: Vec<&str> = base_entries
+        .into_iter()
+        .filter(|entry| Some(*entry) != bin.as_deref())
+        .collect();
+    if let Some(bin) = &bin {
+        entries.insert(0, bin);
+    }
+    if bin.is_some() || previous_entry.is_some() {
+        set(&mut changes, "PATH", &entries.join(&sep.to_string()));
+    }
+
+    for name in &previous_vars {
+        if !target.vars.contains_key(*name) {
+            restore(&mut changes, name);
+        }
+    }
+    for (name, value) in &target.vars {
+        match base_value(name) {
+            Some(base) => set(&mut changes, &old_key(name), &base),
+            None => unset(&mut changes, &old_key(name))
+        }
+        set(&mut changes, name, value);
+    }
+
+    set(&mut changes, HOOK_ROOT_VAR, &target.root.to_string_lossy());
+    match &bin {
+        Some(bin) => set(&mut changes, HOOK_PATH_VAR, bin),
+        None => unset(&mut changes, HOOK_PATH_VAR)
+    }
+    if target.vars.is_empty() {
+        unset(&mut changes, HOOK_VARS_VAR);
+    } else {
+        let names: Vec<&str> = target.vars.keys().map(String::as_str).collect();
+        set(&mut changes, HOOK_VARS_VAR, &names.join(":"));
+    }
+    changes
+}
+
+/// Quotes `value` as a single POSIX shell word.
+fn posix_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Quotes `value` as a single fish word.
+fn fish_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// Quotes `value` as a `PowerShell` or Elvish single-quoted string.
+fn doubled_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Renders environment changes as a script for `shell` to evaluate.
+pub fn render_changes(shell: Shell, changes: &[EnvChange]) -> String {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut script = String::new();
+    for change in changes {
+        let line = match (shell, change) {
+            (Shell::Bash | Shell::Zsh, EnvChange::Set(k, v)) => {
+                format!("export {k}={}", posix_quote(v))
+            }
+            (Shell::Bash | Shell::Zsh, EnvChange::Unset(k)) => {
+                format!("unset {k}")
+            }
+            (Shell::Fish, EnvChange::Set(k, v)) if k == "PATH" => {
+                let entries: Vec<String> = v
+                    .split(sep)
+                    .filter(|entry| !entry.is_empty())
+                    .map(fish_quote)
+                    .collect();
+                format!("set -gx PATH {}", entries.join(" "))
+            }
+            (Shell::Fish, EnvChange::Set(k, v)) => {
+                format!("set -gx {k} {}", fish_quote(v))
+            }
+            (Shell::Fish, EnvChange::Unset(k)) => format!("set -e {k}"),
+            (Shell::PowerShell, EnvChange::Set(k, v)) => {
+                format!("$env:{k} = {}", doubled_quote(v))
+            }
+            (Shell::PowerShell, EnvChange::Unset(k)) => {
+                format!("Remove-Item -ErrorAction SilentlyContinue Env:{k}")
+            }
+            (Shell::Elvish, EnvChange::Set(k, v)) => {
+                format!("set E:{k} = {}", doubled_quote(v))
+            }
+            (Shell::Elvish, EnvChange::Unset(k)) => format!("unset-env {k}"),
+            _ => continue
         };
-        env_vars.extend(extra_env);
+        script.push_str(&line);
+        script.push('\n');
     }
+    script
+}
 
-    if config.config.local {
-        let bin_dir = std::env::current_dir()?
-            .join(".zoi")
-            .join("pkgs")
-            .join("bin");
-        if bin_dir.exists() {
-            let mut path = bin_dir.to_string_lossy().to_string();
-            if let Ok(old_path) = std::env::var("PATH") {
-                path = format!(
-                    "{}{}{}",
-                    path,
-                    if cfg!(windows) { ";" } else { ":" },
-                    old_path
-                );
-            }
-            env_vars.insert("PATH".to_string(), path);
+/// Builds the script the shell hook evaluates at each prompt: the changes
+/// for the project containing the current directory (searched upward), or
+/// those undoing a project the shell has left.
+///
+/// Outside a project, with nothing to undo, the script is empty.
+///
+/// # Errors
+///
+/// Returns an error if the project's `zoi.lua` cannot be evaluated or
+/// `env_alias` names no environment.
+pub fn export_shell(env_alias: Option<&str>, shell: Shell) -> Result<String> {
+    let current: HashMap<String, String> = std::env::vars().collect();
+    let target = match config::find_project_root(&std::env::current_dir()?) {
+        Some(root) => {
+            let config = config::load_from(&root)?;
+            Some(hook_target(&root, &config, env_alias)?)
         }
-    }
-
-    for (k, v) in env_vars {
-        match shell {
-            Shell::Bash | Shell::Zsh => {
-                println!("export {k}=\"{v}\"");
-            }
-            Shell::Fish => {
-                println!("set -gx {k} \"{v}\"");
-            }
-            Shell::PowerShell => {
-                println!("$env:{k} = \"{v}\"");
-            }
-            Shell::Elvish => {
-                println!("set E:{k} = \"{v}\"");
-            }
-            _ => {}
+        None if env_alias.is_some() => {
+            return Err(anyhow!(
+                "No 'zoi.lua' found in this directory or above."
+            ));
         }
-    }
-
-    Ok(())
+        None => None
+    };
+    Ok(render_changes(
+        shell,
+        &hook_changes(&current, target.as_ref())
+    ))
 }

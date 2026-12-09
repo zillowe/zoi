@@ -484,3 +484,184 @@ metadata({
         .join("plugins/hook-plugin.lua");
     assert!(!plugin_path.exists());
 }
+
+/// Writes an extension recipe named `name` with the given `changes` table
+/// and returns its path.
+fn write_extension(
+    root: &std::path::Path,
+    name: &str,
+    changes: &str
+) -> std::path::PathBuf {
+    let path = root.join(format!("{name}.pkg.lua"));
+    fs::write(
+        &path,
+        format!(
+            r#"
+metadata({{
+    name = "{name}",
+    repo = "community",
+    type = "extension",
+    version = "1.0",
+    description = "Test extension",
+    maintainer = {{ name = "test", email = "test@test.com" }},
+    extension = {{ type = "zoi", changes = {changes} }}
+}})
+"#
+        )
+    )
+    .expect("extension recipe should be written");
+    path
+}
+
+/// Adding an extension that is already added is refused, so the state
+/// recorded by the first add (the registry it replaced) is not lost.
+#[test]
+fn test_extension_readd_is_refused_and_keeps_original_registry() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    config::write_user_config(&types::Config {
+        default_registry: Some(types::Registry {
+            url: "https://example.com/original.git".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .expect("user config");
+
+    let pm = plugin::PluginManager::new().expect("unwrap failed");
+    let path = write_extension(
+        &root,
+        "twice-ext",
+        r#"{ { type = "registry-repo", add = "https://example.com/override.git" } }"#
+    );
+    let source = path.to_str().expect("utf-8 path");
+    extension::add(source, true, Some(&pm)).expect("first add");
+    let err = extension::add(source, true, Some(&pm))
+        .expect_err("adding it again must be refused");
+    assert!(err.to_string().contains("already added"), "{err}");
+
+    extension::remove(source, true, Some(&pm)).expect("remove");
+    let restored = config::read_user_config()
+        .expect("config")
+        .default_registry
+        .expect("registry")
+        .url;
+    assert_eq!(restored, "https://example.com/original.git");
+}
+
+/// Plugin and hook names become file names: a name with a path in it is
+/// refused before anything is written.
+#[test]
+fn test_extension_rejects_path_like_plugin_and_hook_names() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let pm = plugin::PluginManager::new().expect("unwrap failed");
+    for (name, changes) in [
+        (
+            "escape-plugin",
+            r#"{ { type = "plugin", name = "ok", script = "" }, { type = "plugin", name = "../../escaped", script = "" } }"#
+        ),
+        (
+            "escape-hook",
+            r#"{ { type = "hook", name = "a/b", content = "x" } }"#
+        )
+    ] {
+        let path = write_extension(&root, name, changes);
+        let err =
+            extension::add(path.to_str().expect("utf-8 path"), true, Some(&pm))
+                .expect_err("a path-like name must be refused");
+        assert!(err.to_string().contains("single file name"), "{err}");
+    }
+    let plugins = zoi_core::utils::get_user_data_dir()
+        .expect("data dir")
+        .join("plugins");
+    assert!(
+        !plugins.join("ok.lua").exists(),
+        "nothing is applied when a name is refused"
+    );
+}
+
+/// Removing a `project` extension keeps a zoi.lua the user edited after
+/// the extension created it.
+#[test]
+fn test_extension_remove_keeps_edited_project_file() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    let project = root.join("project");
+    fs::create_dir_all(&project).expect("project dir");
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+    ctx.set_current_dir(&project);
+
+    let pm = plugin::PluginManager::new().expect("unwrap failed");
+    let path = write_extension(
+        &root,
+        "starter-ext",
+        r#"{ { type = "project", add = "project({ name = \"starter\" })\n" } }"#
+    );
+    let source = path.to_str().expect("utf-8 path");
+
+    extension::add(source, true, Some(&pm)).expect("add");
+    fs::write(
+        project.join("zoi.lua"),
+        "project({ name = \"starter\" })\npackages({ \"@core/eza\" })\n"
+    )
+    .expect("edit");
+    extension::remove(source, true, Some(&pm)).expect("remove");
+    assert!(
+        project.join("zoi.lua").exists(),
+        "an edited zoi.lua must be kept"
+    );
+
+    // Unedited, it is removed with the extension.
+    fs::remove_file(project.join("zoi.lua")).expect("reset");
+    extension::add(source, true, Some(&pm)).expect("add again");
+    extension::remove(source, true, Some(&pm)).expect("remove again");
+    assert!(!project.join("zoi.lua").exists());
+}
+
+/// `on_post_extension_add` receives the manifest recorded for the
+/// extension, as documented, not the package definition.
+#[test]
+fn test_extension_post_add_hook_receives_manifest() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let pm = plugin::PluginManager::new().expect("unwrap failed");
+    pm.lua
+        .load(
+            r"
+        zoi.on_post_extension_add(function(m)
+            _G.received_handle = type(m.registry_handle)
+            _G.received_platform = type(m.platform)
+        end)
+    "
+        )
+        .exec()
+        .expect("hook");
+    let path = write_extension(
+        &root,
+        "manifest-ext",
+        r#"{ { type = "plugin", name = "manifest-plugin", script = "" } }"#
+    );
+    extension::add(path.to_str().expect("utf-8 path"), true, Some(&pm))
+        .expect("add");
+    let handle: String =
+        pm.lua.globals().get("received_handle").expect("global");
+    let platform: String =
+        pm.lua.globals().get("received_platform").expect("global");
+    assert_eq!(handle, "string");
+    assert_eq!(platform, "string");
+}

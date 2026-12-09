@@ -1,16 +1,32 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
+use zoi_core::types::Scope;
 
 /// Project-local configuration overrides.
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ProjectLocalConfig {
-    /// Whether the project is isolated from the system registry.
-    #[serde(default)]
+    /// Whether the project's packages are installed into the project
+    /// (`./.zoi/pkgs`, the default) rather than the user's scope.
+    #[serde(default = "default_local")]
     pub local: bool
+}
+
+impl Default for ProjectLocalConfig {
+    fn default() -> Self {
+        Self {
+            local: default_local()
+        }
+    }
+}
+
+/// The default of `project.config.local`: project packages stay in the
+/// project.
+fn default_local() -> bool {
+    true
 }
 
 /// Shell configuration for the project.
@@ -27,9 +43,12 @@ pub struct RegistrySpec {
     /// The URL of the registry.
     pub url: String,
     /// The git revision of the registry.
+    #[serde(default)]
     pub revision: Option<String>,
-    /// The type of registry (e.g. "git").
-    #[serde(rename = "type")]
+    /// How the project uses the registry: `"added"` (the default) makes it
+    /// available as `#handle@repo/name`, `"set"` makes it the project's
+    /// default registry, which bare package names resolve from.
+    #[serde(rename = "type", default)]
     pub registry_type: Option<String>
 }
 
@@ -57,12 +76,15 @@ pub struct PackageExportSpec {
 }
 
 /// Specification for a package dependency.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct PackageSpec {
-    /// The type of package.
+    /// The build type to use when the package is built from source (as
+    /// `zoi install --type`).
     #[serde(rename = "type")]
     pub package_type: Option<String>,
-    /// The method used to install the package.
+    /// How the package is installed: `"source"` always builds it,
+    /// `"pre-compiled"` (the default) uses a published archive when there is
+    /// one.
     pub install_method: Option<String>,
     /// List of sub-packages to install.
     pub sub_packages: Option<Vec<String>>,
@@ -261,6 +283,240 @@ pub fn load_with_env<S: ::std::hash::BuildHasher>(
     }
 
     crate::lua_config::load_zoi_lua(lua_path, env)
+}
+
+/// Finds the nearest directory, `start` or one of its parents, holding a
+/// `zoi.lua`.
+pub fn find_project_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| dir.join("zoi.lua").is_file())
+        .map(Path::to_path_buf)
+}
+
+/// Loads the `zoi.lua` in `root` with the process environment as `ENV`.
+///
+/// # Errors
+///
+/// Returns an error if the file is missing or cannot be evaluated.
+pub fn load_from(root: &Path) -> Result<ProjectConfig> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    crate::lua_config::load_zoi_lua(&root.join("zoi.lua"), &env)
+}
+
+/// The scope a project install goes to when no scope is given, with
+/// `project.config.local` taken into account: the project's store, or the
+/// global scope when the project sets `local = false`. Outside a project,
+/// the global scope.
+///
+/// A `zoi.lua` that cannot be evaluated keeps the project scope: the install
+/// that follows reports the error.
+pub fn resolve_fallback_scope() -> Scope {
+    if !Path::new("zoi.lua").exists() {
+        return zoi_core::utils::resolve_fallback_scope();
+    }
+    load().map_or(Scope::Project, |config| config.package_scope())
+}
+
+impl ProjectConfig {
+    /// The scope the project's packages are installed into:
+    /// `./.zoi/pkgs` unless `project.config.local` is `false`.
+    pub fn package_scope(&self) -> Scope {
+        if self.config.local {
+            Scope::Project
+        } else {
+            zoi_core::utils::resolve_global_scope()
+        }
+    }
+
+    /// The `packages({...})` entry that declares `repo/name` (and `sub`,
+    /// when given).
+    ///
+    /// The entry for the sub-package wins over the base package's, which
+    /// also covers the sub-packages it lists in `sub_packages`. Keys may be
+    /// written with or without the registry handle and `@repo/`.
+    pub fn package_spec(
+        &self,
+        repo: &str,
+        name: &str,
+        sub: Option<&str>
+    ) -> Option<&PackageSpec> {
+        /// `(repo, name, sub)` of a `packages({...})` key, without the
+        /// handle and version.
+        fn key_parts(key: &str) -> (&str, &str, Option<&str>) {
+            let key = key.strip_prefix('#').map_or(key, |rest| {
+                rest.split_once('@').map_or(rest, |(_, after)| after)
+            });
+            let key = key.strip_prefix('@').unwrap_or(key);
+            let (repo, rest) = key.rsplit_once('/').unwrap_or(("", key));
+            let rest = rest.split('@').next().unwrap_or(rest);
+            match rest.split_once(':') {
+                Some((name, sub)) => (repo, name, Some(sub)),
+                None => (repo, rest, None)
+            }
+        }
+        let matches = |want_sub: Option<&str>| {
+            self.pkgs_v2.iter().find_map(|(key, spec)| {
+                let (key_repo, key_name, key_sub) = key_parts(key);
+                (key_name.eq_ignore_ascii_case(name)
+                    && (key_repo.is_empty()
+                        || key_repo.eq_ignore_ascii_case(repo))
+                    && key_sub == want_sub)
+                    .then_some(spec)
+            })
+        };
+        sub.and_then(|sub| matches(Some(sub)))
+            .or_else(|| matches(None))
+    }
+
+    /// Makes the registries `zoi.lua` declares available to package
+    /// resolution in this project, through the project's
+    /// `.zoi/pkgs/config.yaml`: a `type = "set"` registry becomes its default
+    /// registry, the others (`type = "added"`, the default) added
+    /// registries, reached as `#handle@repo/name`.
+    ///
+    /// The entries written are recorded in `.zoi/pkgs/project-registries.json`
+    /// and replaced on the next call, so a registry removed from `zoi.lua`
+    /// stops being used. Entries the user wrote into `config.yaml` are kept.
+    /// The registries themselves are fetched by `zoi sync --local`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown registry type, more than one `set`
+    /// registry, or when the files cannot be read or written.
+    pub fn apply_registries(&self, root: &Path) -> Result<()> {
+        let mut default_registry = None;
+        let mut added = Vec::new();
+        let mut handles: Vec<&String> = self.registries.keys().collect();
+        handles.sort();
+        for handle in handles {
+            let Some(spec) = self.registries.get(handle) else {
+                continue;
+            };
+            zoi_core::utils::validate_registry_handle(handle).map_err(|e| {
+                anyhow!("Invalid registry handle '{handle}' in zoi.lua: {e}")
+            })?;
+            let registry = zoi_core::types::Registry {
+                handle: handle.clone(),
+                url: spec.url.clone(),
+                ..Default::default()
+            };
+            match spec.registry_type.as_deref() {
+                None | Some("added") => added.push(registry),
+                Some("set") => {
+                    if default_registry.is_some() {
+                        return Err(anyhow!(
+                            "zoi.lua sets more than one registry with type = \
+                             \"set\"; only one can be the project's default \
+                             registry."
+                        ));
+                    }
+                    default_registry = Some(registry);
+                }
+                Some(other) => {
+                    return Err(anyhow!(
+                        "Registry '{handle}' in zoi.lua has unknown type \
+                         '{other}' (expected \"set\" or \"added\")."
+                    ));
+                }
+            }
+        }
+
+        let pkgs_dir = root.join(".zoi").join("pkgs");
+        let config_path = pkgs_dir.join("config.yaml");
+        let state_path = pkgs_dir.join("project-registries.json");
+        let previous: ManagedRegistries = fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|content| serde_json::from_str(&content).ok())
+            .unwrap_or_default();
+        if previous.is_empty() && default_registry.is_none() && added.is_empty()
+        {
+            return Ok(());
+        }
+
+        let mut document: serde_yaml::Mapping =
+            match fs::read_to_string(&config_path) {
+                Ok(content) if !content.trim().is_empty() => {
+                    serde_yaml::from_str(&content).map_err(|e| {
+                        anyhow!(
+                            "Failed to parse {}: {e}",
+                            config_path.display()
+                        )
+                    })?
+                }
+                _ => serde_yaml::Mapping::new()
+            };
+        let added_key = serde_yaml::Value::from("added_registries");
+        let default_key = serde_yaml::Value::from("default_registry");
+
+        let mut added_list: Vec<zoi_core::types::Registry> = document
+            .get(&added_key)
+            .cloned()
+            .map(serde_yaml::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        added_list
+            .retain(|registry| !previous.added.contains(&registry.handle));
+        added_list.extend(added.iter().cloned());
+        if added_list.is_empty() {
+            document.remove(&added_key);
+        } else {
+            document.insert(added_key, serde_yaml::to_value(&added_list)?);
+        }
+
+        let current_default = document
+            .get(&default_key)
+            .and_then(|value| value.get("handle"))
+            .and_then(serde_yaml::Value::as_str)
+            .map(ToString::to_string);
+        if let Some(registry) = &default_registry {
+            document.insert(default_key, serde_yaml::to_value(registry)?);
+        } else if previous.default.is_some()
+            && previous.default == current_default
+        {
+            document.remove(&default_key);
+        }
+
+        fs::create_dir_all(&pkgs_dir)?;
+        if document.is_empty() {
+            if config_path.exists() {
+                fs::remove_file(&config_path)?;
+            }
+        } else {
+            fs::write(&config_path, serde_yaml::to_string(&document)?)?;
+        }
+        let managed = ManagedRegistries {
+            default: default_registry.map(|registry| registry.handle),
+            added: added.into_iter().map(|registry| registry.handle).collect()
+        };
+        if managed.is_empty() {
+            if state_path.exists() {
+                fs::remove_file(&state_path)?;
+            }
+        } else {
+            fs::write(&state_path, serde_json::to_string_pretty(&managed)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// The registry entries [`ProjectConfig::apply_registries`] wrote into a
+/// project's `config.yaml`, so they can be replaced later.
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct ManagedRegistries {
+    /// The handle written as the default registry, if any.
+    #[serde(default)]
+    default: Option<String>,
+    /// The handles written as added registries.
+    #[serde(default)]
+    added: Vec<String>
+}
+
+impl ManagedRegistries {
+    /// Whether nothing was written.
+    fn is_empty(&self) -> bool {
+        self.default.is_none() && self.added.is_empty()
+    }
 }
 
 /// Finds the line index that opens the top-level `packages({...})` block.

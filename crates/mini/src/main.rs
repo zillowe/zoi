@@ -264,6 +264,53 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
         return Ok(());
     }
 
+    let installed = zoi_cli::pkg::local::is_package_installed(
+        &pkg_name,
+        Some(repo.as_str()),
+        None,
+        Scope::User
+    )?
+    .ok_or_else(|| {
+        anyhow!(
+            "Package '{pkg_name}' is not installed. Install it with 'zoi-mini \
+             install {pkg_name}'."
+        )
+    })?;
+    let pkg_info = pkg_info_opt.ok_or_else(|| {
+        anyhow!("Package '@{repo}/{pkg_name}' not found in {registry_handle}")
+    })?;
+    let (available_epoch, available_version) =
+        zoi_core::version::split_epoch(&pkg_info.version);
+    let installed_full = zoi_core::version::FullVersion::new(
+        installed.epoch,
+        &installed.version,
+        &installed.revision
+    );
+    let available_full = zoi_core::version::FullVersion::new(
+        available_epoch,
+        available_version,
+        &pkg_info.revision
+    );
+    let installed_display = zoi_core::version::display_version(
+        installed.epoch,
+        &installed.version,
+        &installed.revision
+    );
+    let available_display = zoi_core::version::display_version(
+        available_epoch,
+        available_version,
+        &pkg_info.revision
+    );
+    if !zoi_core::version::is_newer(installed_full, available_full) {
+        println!(
+            "{} {} is up to date ({}).",
+            "::".bold().green(),
+            pkg_name.cyan(),
+            installed_display
+        );
+        return Ok(());
+    }
+
     let source = zoi_cli::pkg::local::package_source_string(
         &registry_handle,
         &repo,
@@ -273,14 +320,30 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
     );
     let normalized_source = source.trim_end_matches('@');
 
+    println!(
+        "{} Updating {} {} -> {}...",
+        "::".bold().blue(),
+        pkg_name.cyan(),
+        installed_display,
+        available_display.green()
+    );
+    // An installed package is skipped by a plain install, so the newer
+    // build goes in as a reinstall.
     let options = zoi_cli::SourceInstallOptions {
         yes,
-        force: false,
+        force: true,
         scope_override: Some(Scope::User),
         ..Default::default()
     };
 
-    zoi_cli::install_sources(&[normalized_source.to_string()], &options)
+    zoi_cli::install_sources(&[normalized_source.to_string()], &options)?;
+    println!(
+        "{} Updated {} to {}.",
+        "::".bold().green(),
+        pkg_name.cyan(),
+        available_display
+    );
+    Ok(())
 }
 
 /// Uninstalls an installed package.

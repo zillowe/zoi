@@ -265,12 +265,25 @@ fn run_single_command(
         "::".bold().blue(),
         command_to_run.cmd.bold()
     );
-    let mut full_command = run_cmd;
-    if !args.is_empty() {
-        full_command.push(' ');
-        full_command.push_str(&args.join(" "));
+    executor::run_shell_command(&append_args(&run_cmd, args), &env_vars)
+}
+
+/// Appends `args` to a task's command line, each quoted as one word for
+/// the shell that runs it (`bash`, or `pwsh` on Windows), so an argument is
+/// passed to the command as written and never run as shell code.
+pub fn append_args(command: &str, args: &[String]) -> String {
+    let mut full_command = command.to_string();
+    for arg in args {
+        let escaped = if cfg!(target_os = "windows") {
+            arg.replace('\'', "''")
+        } else {
+            arg.replace('\'', "'\\''")
+        };
+        full_command.push_str(" '");
+        full_command.push_str(&escaped);
+        full_command.push('\'');
     }
-    executor::run_shell_command(&full_command, &env_vars)
+    full_command
 }
 
 /// Returns the path to the task cache file.

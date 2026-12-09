@@ -165,6 +165,64 @@ pub fn load_home_lua<P: AsRef<Path>>(path: P) -> Result<HomeConfig> {
     })
 }
 
+/// The path a dotfile that is in the way is moved to: `<target>.zoi-bak`,
+/// or `<target>.zoi-bak.N` with the first `N` not taken.
+fn backup_path(target: &Path) -> std::path::PathBuf {
+    let with_suffix = |suffix: &str| {
+        let mut name = target.as_os_str().to_os_string();
+        name.push(suffix);
+        std::path::PathBuf::from(name)
+    };
+    let first = with_suffix(".zoi-bak");
+    if !first.exists() && !first.is_symlink() {
+        return first;
+    }
+    (1u32..u32::MAX)
+        .map(|n| with_suffix(&format!(".zoi-bak.{n}")))
+        .find(|candidate| !candidate.exists() && !candidate.is_symlink())
+        .unwrap_or(first)
+}
+
+/// Points `target` at `source` with a symlink.
+///
+/// An existing symlink is replaced. A real file or directory there is never
+/// deleted: it is moved aside to [`backup_path`] first, and the move is
+/// reported.
+///
+/// # Errors
+///
+/// Returns an error if the existing target cannot be moved or the link
+/// cannot be created.
+pub fn link_dotfile(source: &Path, target: &Path) -> Result<()> {
+    if target.is_symlink() {
+        if fs::read_link(target).is_ok_and(|current| current == source) {
+            return Ok(());
+        }
+        fs::remove_file(target)?;
+    } else if target.exists() {
+        let backup = backup_path(target);
+        fs::rename(target, &backup).map_err(|e| {
+            anyhow!(
+                "Could not move '{}' aside to '{}': {e}",
+                target.display(),
+                backup.display()
+            )
+        })?;
+        eprintln!(
+            "Moved existing '{}' to '{}'.",
+            target.display(),
+            backup.display()
+        );
+    }
+
+    if source.is_dir() {
+        zoi_core::utils::symlink_dir(source, target)?;
+    } else {
+        zoi_core::utils::symlink_file(source, target)?;
+    }
+    Ok(())
+}
+
 /// Symlinks the configured dotfiles and writes the environment file.
 ///
 /// # Errors
@@ -200,11 +258,7 @@ pub fn apply_home_config(config: &HomeConfig) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
 
-        if target_path.exists() || target_path.is_symlink() {
-            fs::remove_file(&target_path)?;
-        }
-
-        zoi_core::utils::symlink_file(source_path, &target_path)?;
+        link_dotfile(source_path, &target_path)?;
     }
 
     // Apply Environment Variables
@@ -229,4 +283,46 @@ pub fn apply_home_config(config: &HomeConfig) -> Result<()> {
     fs::write(zoi_env_path, env_content)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real file or directory in the way is moved aside (numbered when a
+    /// backup exists), never deleted, and the link is created; an existing
+    /// link is replaced.
+    #[test]
+    fn link_dotfile_backs_up_files_and_directories() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let source_file = dir.path().join("zshrc");
+        let source_dir = dir.path().join("nvim");
+        fs::write(&source_file, "new").expect("source");
+        fs::create_dir_all(&source_dir).expect("source dir");
+
+        let target_file = dir.path().join(".zshrc");
+        fs::write(&target_file, "mine").expect("target");
+        fs::write(dir.path().join(".zshrc.zoi-bak"), "older").expect("bak");
+        link_dotfile(&source_file, &target_file).expect("link file");
+        assert_eq!(
+            fs::read_link(&target_file).expect("is a link"),
+            source_file
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".zshrc.zoi-bak.1"))
+                .expect("backup"),
+            "mine"
+        );
+
+        let target_dir = dir.path().join(".config-nvim");
+        fs::create_dir_all(&target_dir).expect("target dir");
+        fs::write(target_dir.join("init.lua"), "mine").expect("file");
+        link_dotfile(&source_dir, &target_dir).expect("link dir");
+        assert_eq!(fs::read_link(&target_dir).expect("is a link"), source_dir);
+        assert!(dir.path().join(".config-nvim.zoi-bak/init.lua").is_file());
+
+        // Re-linking over the link backs nothing up.
+        link_dotfile(&source_file, &target_file).expect("relink");
+        assert!(!dir.path().join(".zshrc.zoi-bak.2").exists());
+    }
 }

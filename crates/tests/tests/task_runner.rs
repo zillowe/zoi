@@ -103,3 +103,38 @@ tasks({
             .contains("Circular dependency")
     );
 }
+
+/// Arguments to `zoi run <task> <args>` reach the command as written: each
+/// is one word, and none is run as shell code.
+#[test]
+fn test_task_runner_passes_arguments_quoted() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_current_dir(&root);
+
+    let lua = r#"
+project({ name = "test-task-args" })
+tasks({
+    { cmd = "args", run = "printf '%s\\n' > args.txt" },
+})
+"#;
+    fs::write(root.join("zoi.lua"), lua).expect("unwrap failed");
+
+    let cfg = config::load().expect("unwrap failed");
+    let args = vec![
+        "two words".to_string(),
+        "--flag".to_string(),
+        "$(touch pwned)".to_string(),
+        "it's; touch pwned2".to_string(),
+    ];
+    runner::run(Some("args"), &args, &cfg).expect("task should run");
+
+    let written = fs::read_to_string(root.join("args.txt")).expect("output");
+    assert_eq!(
+        written,
+        "two words\n--flag\n$(touch pwned)\nit's; touch pwned2\n"
+    );
+    assert!(!root.join("pwned").exists());
+    assert!(!root.join("pwned2").exists());
+}

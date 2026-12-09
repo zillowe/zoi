@@ -17,6 +17,31 @@ use rayon::prelude::*;
 
 use crate::pkg::{install, local};
 
+/// The binary `zoi exec` runs when `--bin` is not given: the package's only
+/// binary, or the one named after the package.
+///
+/// # Errors
+///
+/// Returns an error if the package lists no binaries, or several and none
+/// is named after the package.
+pub fn default_bin(package: &str, bins: &[String]) -> Result<String> {
+    match bins {
+        [] => Err(anyhow!("Package '{package}' provides no binaries")),
+        [only] => Ok(only.clone()),
+        _ => bins
+            .iter()
+            .find(|bin| bin.as_str() == package)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "Package '{package}' provides multiple binaries ({}). Use \
+                     --bin to specify which to run.",
+                    bins.join(", ")
+                )
+            })
+    }
+}
+
 /// Runs the 'exec' command.
 ///
 /// Temporarily installs a package if necessary and executes a binary from it.
@@ -190,23 +215,7 @@ pub fn run(
         let bins = node.pkg.bins.as_ref().ok_or_else(|| {
             anyhow!("Package '{}' provides no binaries", node.pkg.name)
         })?;
-        if bins.len() == 1 {
-            bins.first()
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Package '{}' binaries list is empty",
-                        node.pkg.name
-                    )
-                })?
-                .clone()
-        } else {
-            return Err(anyhow!(
-                "Package '{}' provides multiple binaries ({}). Use --bin to \
-                 specify which to run.",
-                node.pkg.name,
-                bins.join(", ")
-            ));
-        }
+        default_bin(&node.pkg.name, bins)?
     };
 
     let temp_dir = tempfile::Builder::new().prefix("zoi-exec-").tempdir()?;

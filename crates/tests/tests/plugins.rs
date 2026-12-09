@@ -355,3 +355,33 @@ fn loading_plugins_does_not_create_the_plugin_directory() {
     );
     assert!(!dir.exists(), "{} should not be created", dir.display());
 }
+
+/// `zoi.json.parse` returns nil for invalid JSON and `zoi.http.download`
+/// false when it cannot download, as documented, instead of raising.
+#[test]
+fn test_plugin_json_and_download_failures_return_documented_values() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let pm =
+        plugin::PluginManager::new().expect("Failed to create PluginManager");
+
+    let parsed: mlua::Value = pm
+        .lua
+        .load("return zoi.json.parse('{not json')")
+        .eval()
+        .expect("invalid JSON must not raise");
+    assert!(parsed.is_nil());
+
+    let dest = tmp.path().join("out.bin");
+    let script = format!(
+        "return zoi.http.download('http://127.0.0.1:9/none', '{}')",
+        dest.display()
+    );
+    let downloaded: bool = pm
+        .lua
+        .load(&script)
+        .eval()
+        .expect("a failed download must not raise");
+    assert!(!downloaded);
+    assert!(!dest.exists());
+}

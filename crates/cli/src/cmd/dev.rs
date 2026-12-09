@@ -8,7 +8,7 @@ use colored::Colorize;
 use indicatif::MultiProgress;
 use zoi_project::config as project_config;
 
-use crate::pkg::{install, local, resolve, types};
+use crate::pkg::{install, local, resolve};
 
 /// Runs the `dev` command to enter a development shell for a project.
 /// # Errors
@@ -72,6 +72,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
     } else {
         project_config::load()?
     };
+    config.apply_registries(std::path::Path::new("."))?;
     zoi_project::lockfile::record_project_config(
         &config,
         std::path::Path::new("zoi.lua")
@@ -85,9 +86,18 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
         config.name.cyan().bold()
     );
 
+    // The project's store, or the user's when zoi.lua sets
+    // `config.local = false`.
+    let scope = config.package_scope();
+
+    // Packages are installed into the store under its lock, which is
+    // released before the shell starts: holding it for the whole session
+    // would block every other Zoi command.
+    let install_lock = crate::pkg::lock::acquire_lock()?;
+
     let (graph, _non_zoi_deps) = install::resolver::resolve_dependency_graph(
         &config.pkgs,
-        Some(types::Scope::Project),
+        Some(scope),
         false,
         true,
         true,
@@ -107,8 +117,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
         );
         if let Ok(request) = resolve::parse_source_string(&request_source) {
             let matches = crate::pkg::local::find_installed_manifests_matching(
-                &request,
-                types::Scope::Project
+                &request, scope
             )?;
             if !matches
                 .iter()
@@ -193,6 +202,8 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             })?;
         }
     }
+
+    drop(install_lock);
 
     let mut env_vars: HashMap<String, String> = HashMap::new();
 
