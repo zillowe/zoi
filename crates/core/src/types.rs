@@ -561,6 +561,10 @@ pub struct Package {
     /// Files or directories that should be backed up during upgrades.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<Vec<String>>,
+    /// `zoi package lint` checks this package waives, by keyword
+    /// (`elf-no-fortify`, ...), with the reason in a comment next to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint_ignore: Option<Vec<String>>,
     /// Restricts installation to `ZoiOS` or non-ZoiOS systems.
     /// None (default): Works on both.
     /// Some(true): `ZoiOS` only.

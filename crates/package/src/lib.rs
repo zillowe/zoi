@@ -22,6 +22,8 @@ pub mod doctor;
 pub mod doctor_system;
 /// LSP support for package development.
 pub mod init_lsp;
+/// Quality checks on built package archives (`zoi package lint`).
+pub mod lint;
 /// File pooling and deduplication for package archives.
 pub mod pool;
 /// Registry management and metadata generation.

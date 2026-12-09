@@ -590,6 +590,12 @@ Build, create, and manage Zoi packages.
 - `doctor <package_file>`: Lint and validate a `.pkg.lua` package definition. Performs consistency checks, including verifying that the metadata `repo` field matches the file's location in the registry.
   - `--platform <PLATFORM>`: Validate as a specific platform (defaults to current).
   - `--version-override <VERSION>`: Override package version while validating.
+- `lint <archive>...`: Check built `.zpa` archives for packaging faults, as `doctor` checks recipes. Each check has a keyword and a level: errors for an executable stack (`elf-execstack`), an RPATH/RUNPATH into the build tree (`elf-rpath-build`) and world-writable files (`perm-world-writable`); warnings for text relocations, programs that are not PIE, no RELRO, debug information outside `:debug`, setuid/setgid files, libtool archives, sub-packages without a license and empty sub-packages; information about lazy binding (no `-z now`), missing FORTIFY_SOURCE and static libraries outside a static or dev sub-package. Exits with status 1 when there are errors.
+  - `--list`: List every check with its level.
+  - `--recipe <FILE>`: The package's recipe, whose `lint_ignore` waives checks.
+  - `--ignore <CHECKS>`: Checks to leave out, comma-separated.
+  - `--strict`: Fail on warnings too.
+  - `--json`: Output the findings as JSON.
 - `inspect <package_file>`: Parse a package definition and output its fully resolved metadata.
   - `--json`: Output as pretty-printed JSON (ideal for CI/CD and automation).
   - `--platform <PLATFORM>`: Resolve metadata for a specific platform.

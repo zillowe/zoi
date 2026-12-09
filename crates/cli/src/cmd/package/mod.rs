@@ -22,6 +22,8 @@ pub mod init_lsp;
 pub mod inspect;
 /// Install command module.
 pub mod install;
+/// Lint command module.
+pub mod lint;
 /// Test command module.
 pub mod test;
 /// Verify command module.
@@ -51,6 +53,9 @@ enum Commands {
     /// Report libraries a new build no longer provides, or that lost
     /// symbol versions, compared with the previous build
     AbiDiff(abi_diff::AbiDiffCommand),
+    /// Check built archives for packaging faults (hardening, RPATH,
+    /// permissions, licenses, ...)
+    Lint(lint::LintCommand),
     /// Verify the integrity of installed packages or an archive
     Verify(verify::VerifyCommand),
     /// Lint and validate a package definition for maintainers
@@ -76,6 +81,7 @@ pub fn run(args: PackageCommand) -> Result<()> {
         Commands::Install(cmd) => install::run(cmd),
         Commands::Delta(cmd) => delta::run(&cmd),
         Commands::AbiDiff(cmd) => abi_diff::run(&cmd),
+        Commands::Lint(cmd) => lint::run(&cmd),
         Commands::Verify(cmd) => verify::run(&cmd),
         Commands::Doctor(cmd) => doctor::run(&cmd),
         Commands::InitLsp(cmd) => init_lsp::run(&cmd),

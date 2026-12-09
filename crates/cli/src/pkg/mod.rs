@@ -46,6 +46,10 @@ pub mod delta {
 pub mod abi {
     pub use zoi_package::abi::*;
 }
+/// Quality checks on built package archives.
+pub mod lint {
+    pub use zoi_package::lint::*;
+}
 /// System doctor utilities.
 pub mod doctor {
     pub use zoi_package::doctor_system::*;
