@@ -982,6 +982,12 @@ pub enum TransactionCommands {
         /// Transaction ID
         id: String
     },
+    /// Keep the changes of a transaction that was interrupted, so it is no
+    /// longer reported as unfinished
+    Commit {
+        /// Transaction ID
+        id: String
+    },
     /// Undo a transaction by reverting all of its recorded operations.
     /// Defaults to the most recent transaction when no ID is given.
     #[command(alias = "rollback")]
@@ -1249,6 +1255,7 @@ pub fn run() -> anyhow::Result<()> {
                 | Commands::Downgrade { .. }
                 | Commands::Transaction {
                     command: TransactionCommands::Undo { .. }
+                        | TransactionCommands::Commit { .. }
                 }
                 | Commands::Package(_)
         );
@@ -1262,6 +1269,12 @@ pub fn run() -> anyhow::Result<()> {
         } else {
             None
         };
+        // With the lock held no other Zoi is running a transaction, so an
+        // unfinished one was interrupted. Not repeated by the commands that
+        // resolve it.
+        if needs_lock && !matches!(command, Commands::Transaction { .. }) {
+            cmd::transaction::warn_interrupted();
+        }
 
         let result = match command {
             Commands::GenerateCompletions { shell } => {
@@ -1540,6 +1553,9 @@ pub fn run() -> anyhow::Result<()> {
                 TransactionCommands::Show { id } => cmd::transaction::show(&id),
                 TransactionCommands::Files { id } => {
                     cmd::transaction::files(&id)
+                }
+                TransactionCommands::Commit { id } => {
+                    cmd::transaction::commit(&id)
                 }
                 TransactionCommands::Undo { id, yes } => {
                     cmd::transaction::undo(id.as_deref(), yes, cli.yes)

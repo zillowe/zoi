@@ -379,6 +379,11 @@ pub fn run(
             source_str.blue().bold()
         );
 
+        // Written before anything is removed, so an interrupted removal is
+        // reported on the next run.
+        let pending = transaction::removal_pending(manifest)?;
+        transaction::record_pending(&mut transaction, pending.clone())?;
+
         match pkg::uninstall::run(
             &source_str,
             scope_override,
@@ -412,6 +417,11 @@ pub fn run(
             Err(e) => {
                 eprintln!("\nError: {e}");
                 failed_packages.push(source_str.clone());
+                if let Err(e) =
+                    transaction::clear_pending(&mut transaction, &pending)
+                {
+                    eprintln!("Failed to update the transaction log: {e}");
+                }
             }
         }
     }

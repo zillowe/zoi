@@ -954,6 +954,15 @@ fn perform_transaction(
                 anyhow!("Package node '{pkg_id}' missing from graph")
             })?;
             if let Some(action) = install_plan.get(&pkg_id) {
+                let intent = if node.pkg.name == target_pkg_name {
+                    "upgrade"
+                } else {
+                    "install"
+                };
+                transaction::record_pending(
+                    &mut transaction,
+                    node.pending(intent)?
+                )?;
                 match install::installer::install_node(
                     node,
                     action,
@@ -1633,6 +1642,18 @@ fn run_update_all_logic(
                                 )
                             })?;
                         if let Some(action) = install_plan.get(&pkg_id) {
+                            let intent =
+                                if node.pkg.name == candidate.new_pkg.name {
+                                    "upgrade"
+                                } else {
+                                    "install"
+                                };
+                            transaction::record_pending(
+                                &mut *transaction.lock().map_err(|e| {
+                                    anyhow!("mutex poisoned: {e}")
+                                })?,
+                                node.pending(intent)?
+                            )?;
                             match install::installer::install_node(
                                 node,
                                 action,

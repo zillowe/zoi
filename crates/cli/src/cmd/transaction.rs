@@ -150,3 +150,61 @@ pub fn undo(id: Option<&str>, yes: bool, global_yes: bool) -> Result<()> {
     println!("{}", "Transaction undone successfully.".green());
     Ok(())
 }
+
+/// Warns about transactions an earlier Zoi run started and neither
+/// committed nor rolled back (it was killed, or the machine lost power),
+/// with what was done and what was half done. Called while holding Zoi's
+/// lock, so none of them belongs to a running process.
+pub fn warn_interrupted() {
+    let Ok(interrupted) = transaction::interrupted() else {
+        return;
+    };
+    for tx in interrupted {
+        eprintln!(
+            "{} An earlier Zoi transaction did not finish ({}, started {}): \
+             {} package operation(s) completed.",
+            "Warning:".yellow().bold(),
+            tx.id,
+            tx.start_time,
+            tx.operations.len()
+        );
+        for pending in &tx.pending {
+            let doing = match pending.action.as_str() {
+                "remove" => "removing",
+                "upgrade" => "upgrading to",
+                _ => "installing"
+            };
+            eprintln!("  It was interrupted while {doing} {}.", pending.label);
+        }
+        eprintln!(
+            "  Undo it with `zoi transaction undo {}`, or keep its changes \
+             with `zoi transaction commit {}`.",
+            tx.id, tx.id
+        );
+    }
+}
+
+/// Marks an interrupted transaction as finished, keeping its changes, so it
+/// is no longer reported.
+///
+/// # Errors
+///
+/// Returns an error if the transaction log cannot be read or moved.
+pub fn commit(id: &str) -> Result<()> {
+    let tx = transaction::read_transaction(id)?;
+    if !transaction::interrupted()?.iter().any(|t| t.id == tx.id) {
+        println!("Transaction {id} is already finished.");
+        return Ok(());
+    }
+    for pending in &tx.pending {
+        eprintln!(
+            "{} {} was left half done; reinstall it (`zoi install --force`) \
+             or remove it.",
+            "Note:".yellow(),
+            pending.label
+        );
+    }
+    transaction::commit(id)?;
+    println!("Transaction {id} kept as it is.");
+    Ok(())
+}

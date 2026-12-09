@@ -62,6 +62,39 @@ impl InstallNode {
             &self.revision
         )
     }
+
+    /// The transaction intent for `action` (`install` or `upgrade`) on this
+    /// node, recorded before it is installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if its store directory cannot be determined.
+    pub fn pending(
+        &self,
+        action: &str
+    ) -> anyhow::Result<zoi_core::types::PendingOperation> {
+        let store_dir = zoi_resolver::local::get_package_version_dir(
+            self.pkg.scope,
+            &self.registry_handle,
+            &self.pkg.repo,
+            &self.pkg.name,
+            &self.store_version()
+        )?;
+        let name = self.sub_package.as_ref().map_or_else(
+            || self.pkg.name.clone(),
+            |sub| format!("{}:{sub}", self.pkg.name)
+        );
+        Ok(zoi_core::types::PendingOperation {
+            action: action.to_string(),
+            label: format!(
+                "@{}/{name} {}",
+                self.pkg.repo,
+                self.store_version()
+            ),
+            store_dir: store_dir.to_string_lossy().into_owned(),
+            sub_package: self.sub_package.clone()
+        })
+    }
 }
 
 /// A Directed Acyclic Graph (DAG) representing the installation plan.

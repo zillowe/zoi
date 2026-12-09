@@ -174,3 +174,88 @@ fn rolling_back_an_install_ignores_dependents_and_is_idempotent() {
     // Already gone: running it again succeeds without doing anything.
     uninstall::rollback_install(&lib, true).expect("idempotent");
 }
+
+/// The intent recorded before installing a package.
+fn pending_install(name: &str) -> types::PendingOperation {
+    let dir =
+        local::get_package_version_dir(SCOPE, "local", "core", name, "1.0.0-1")
+            .expect("version dir");
+    types::PendingOperation {
+        action: "install".to_string(),
+        label: format!("@core/{name} 1.0.0-1"),
+        store_dir: dir.to_string_lossy().into_owned(),
+        sub_package: None
+    }
+}
+
+/// A transaction cut short (Zoi killed while extracting `app`) is found on
+/// the next run, with the package that was half done; undoing it removes
+/// what it installed and the half-extracted build.
+#[test]
+fn an_interrupted_transaction_is_found_and_undone() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+
+    let lib = manifest("lib", &[]);
+    let mut tx = transaction::begin().expect("begin");
+    // lib: intent, install, operation recorded (intent cleared).
+    transaction::record_pending(&mut tx, pending_install("lib"))
+        .expect("pending");
+    install(&lib, &root);
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Install {
+            manifest: Box::new(lib.clone())
+        }
+    )
+    .expect("record");
+    assert_eq!(tx.pending, vec![], "a finished operation clears its intent");
+    // app: intent, then half extracted, then the process dies.
+    let app = pending_install("app");
+    transaction::record_pending(&mut tx, app.clone()).expect("pending");
+    fs::create_dir_all(&app.store_dir).expect("store dir");
+    fs::write(Path::new(&app.store_dir).join("half"), "x").expect("half");
+    drop(tx);
+
+    let found = transaction::interrupted().expect("interrupted");
+    let unfinished = found.first().expect("the transaction is unfinished");
+    assert_eq!(found.len(), 1);
+    assert_eq!(unfinished.operations.len(), 1);
+    assert_eq!(unfinished.pending, vec![app.clone()]);
+
+    transaction::rollback(&unfinished.id).expect("undo completes");
+    assert!(!is_installed("lib"), "lib was rolled back");
+    assert!(
+        !Path::new(&app.store_dir).exists(),
+        "half-extracted app removed"
+    );
+    assert_eq!(transaction::interrupted().expect("interrupted").len(), 0);
+}
+
+/// Keeping an interrupted transaction's changes stops it being reported,
+/// and a store directory with a manifest is never removed as half done.
+#[test]
+fn an_interrupted_transaction_can_be_kept() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_pending(&mut tx, pending_install("tool"))
+        .expect("pending");
+    assert_eq!(transaction::interrupted().expect("interrupted").len(), 1);
+    transaction::commit(&tx.id).expect("commit");
+    assert_eq!(transaction::interrupted().expect("interrupted").len(), 0);
+
+    // Reinstalling an installed build: its directory has a manifest.
+    let tool = manifest("tool", &[]);
+    install(&tool, &root);
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_pending(&mut tx, pending_install("tool"))
+        .expect("pending");
+    transaction::rollback(&tx.id).expect("undo completes");
+    assert!(is_installed("tool"), "an installed build is kept");
+}

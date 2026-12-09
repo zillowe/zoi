@@ -1232,6 +1232,15 @@ impl<'a> Orchestrator<'a> {
                             })?
                         };
 
+                        // Written before the package is touched, so an
+                        // interrupted install is found and cleaned up.
+                        transaction::record_pending(
+                            &mut *transaction.lock().map_err(|e| {
+                                anyhow!("Transaction mutex poisoned: {e}")
+                            })?,
+                            node.pending("install")?
+                        )?;
+
                         match installer::install_prepared_node(
                             node,
                             &prepared,
@@ -1347,6 +1356,15 @@ impl<'a> Orchestrator<'a> {
                                 anyhow!("Prepared node missing for: {pkg_id}")
                             })?
                         };
+
+                        // Written before the package is touched, so an
+                        // interrupted install is found and cleaned up.
+                        transaction::record_pending(
+                            &mut *transaction.lock().map_err(|e| {
+                                anyhow!("Transaction mutex poisoned: {e}")
+                            })?,
+                            node.pending("install")?
+                        )?;
 
                         match installer::install_prepared_node(
                             node,

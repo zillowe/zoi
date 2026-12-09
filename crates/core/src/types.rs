@@ -1568,7 +1568,29 @@ pub struct Transaction {
     /// The time when the transaction was started.
     pub start_time: String,
     /// The list of operations to be performed in this transaction.
-    pub operations: Vec<TransactionOperation>
+    pub operations: Vec<TransactionOperation>,
+    /// Package operations started but not finished: written before a
+    /// package is installed, upgraded or removed, and cleared once its
+    /// operation is recorded. Left in the log of a transaction that was
+    /// interrupted, so recovery knows which package was half done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingOperation>
+}
+
+/// A package operation a transaction started and has not finished.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct PendingOperation {
+    /// `install`, `upgrade` or `remove`.
+    pub action: String,
+    /// The package, as shown to people (`@core/foo:dev 1.2-1`).
+    pub label: String,
+    /// The store directory of the build being installed (for `remove`, the
+    /// one being removed).
+    pub store_dir: String,
+    /// The sub-package, whose manifest in `store_dir` marks the operation
+    /// as complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_package: Option<String>
 }
 
 /// Helper function for serde to skip serializing empty authorities.

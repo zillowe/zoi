@@ -76,8 +76,124 @@ pub fn begin() -> Result<types::Transaction> {
         ))
         .to_string(),
         start_time: jiff::Timestamp::now().to_string(),
-        operations: Vec::new()
+        operations: Vec::new(),
+        pending: Vec::new()
     })
+}
+
+/// Writes `transaction`'s log (atomically, synced to disk).
+fn write_log(transaction: &types::Transaction) -> Result<()> {
+    let path = get_transactions_dir()?.join(format!("{}.json", transaction.id));
+    let content = serde_json::to_string_pretty(&transaction)?;
+    // Atomic so a crash mid-write never leaves a truncated log that breaks
+    // `list_transactions` and the rollback it exists for.
+    local::write_file_atomic(&path, content.as_bytes())
+}
+
+/// Records, before it starts, that `transaction` is about to work on a
+/// package, and writes the log: if Zoi is interrupted before the operation
+/// is recorded, the next run finds the transaction unfinished and knows
+/// which package was half done (see [`interrupted`] and [`rollback`]).
+///
+/// # Errors
+///
+/// Returns an error if the transaction log cannot be written.
+pub fn record_pending(
+    transaction: &mut types::Transaction,
+    pending: types::PendingOperation
+) -> Result<()> {
+    if !transaction.pending.contains(&pending) {
+        transaction.pending.push(pending);
+    }
+    write_log(transaction)
+}
+
+/// Drops `pending` from `transaction` and writes the log: for an operation
+/// that failed and reported its own error, so it is not mistaken for one
+/// that was interrupted.
+///
+/// # Errors
+///
+/// Returns an error if the transaction log cannot be written.
+pub fn clear_pending(
+    transaction: &mut types::Transaction,
+    pending: &types::PendingOperation
+) -> Result<()> {
+    transaction.pending.retain(|p| p != pending);
+    write_log(transaction)
+}
+
+/// The transaction intent for removing the package `manifest` describes,
+/// recorded before it is removed.
+///
+/// # Errors
+///
+/// Returns an error if its store directory cannot be determined.
+pub fn removal_pending(
+    manifest: &types::InstallManifest
+) -> Result<types::PendingOperation> {
+    let store_dir = local::get_package_version_dir(
+        manifest.scope,
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        &manifest.store_version()
+    )?;
+    Ok(types::PendingOperation {
+        action: "remove".to_string(),
+        label: format!(
+            "{} {}",
+            manifest_label(manifest),
+            manifest.store_version()
+        ),
+        store_dir: store_dir.to_string_lossy().into_owned(),
+        sub_package: manifest.sub_package.clone()
+    })
+}
+
+/// The pending operation for the package `manifest` describes: same store
+/// directory and sub-package.
+fn pending_matches(
+    pending: &types::PendingOperation,
+    manifest: &types::InstallManifest
+) -> bool {
+    pending.sub_package == manifest.sub_package
+        && local::get_package_version_dir(
+            manifest.scope,
+            &manifest.registry_handle,
+            &manifest.repo,
+            &manifest.name,
+            &manifest.store_version()
+        )
+        .is_ok_and(|dir| dir.to_string_lossy() == pending.store_dir)
+}
+
+/// The transactions that were started and neither committed nor rolled
+/// back: their logs are still in the active directory. Only meaningful while
+/// holding Zoi's lock, when no other Zoi process can be running one.
+///
+/// # Errors
+///
+/// Returns an error if the transaction directory cannot be read.
+pub fn interrupted() -> Result<Vec<types::Transaction>> {
+    let dir = get_transactions_dir()?;
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !path.is_file()
+            || path.extension().and_then(|s| s.to_str()) != Some("json")
+        {
+            continue;
+        }
+        if let Ok(transaction) = fs::read_to_string(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|c| serde_json::from_str(&c).map_err(Into::into))
+        {
+            found.push(transaction);
+        }
+    }
+    found.sort_by(|a: &types::Transaction, b| a.start_time.cmp(&b.start_time));
+    Ok(found)
 }
 
 /// Reads a transaction from a log file.
@@ -122,14 +238,24 @@ pub fn record_operation(
         }
     }
 
+    let done = match &operation {
+        types::TransactionOperation::Install { manifest }
+        | types::TransactionOperation::Uninstall { manifest }
+        | types::TransactionOperation::Upgrade {
+            new_manifest: manifest,
+            ..
+        } => manifest.as_ref().clone()
+    };
+    transaction.pending.retain(|p| !pending_matches(p, &done));
+    if let types::TransactionOperation::Upgrade { old_manifest, .. } =
+        &operation
+    {
+        transaction
+            .pending
+            .retain(|p| !pending_matches(p, old_manifest));
+    }
     transaction.operations.push(operation);
-
-    let path = get_transactions_dir()?.join(format!("{}.json", transaction.id));
-    let content = serde_json::to_string_pretty(&transaction)?;
-    // Atomic so a crash mid-write never leaves a truncated log that breaks
-    // `list_transactions` and the rollback it exists for.
-    local::write_file_atomic(&path, content.as_bytes())?;
-    Ok(())
+    write_log(transaction)
 }
 
 /// Commits a transaction by moving it to the history directory.
@@ -828,9 +954,70 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
         ));
     }
 
+    if !undo_pending(&transaction.pending) {
+        return Err(anyhow!(
+            "Rollback for transaction '{transaction_id}' was incomplete; its \
+             log was retained for recovery"
+        ));
+    }
+
     println!("{}", ":: Rollback Complete".bold().blue());
     delete_log(transaction_id)?;
     Ok(())
+}
+
+/// Cleans up after package operations a transaction started and did not
+/// finish. A build whose store directory has no manifest at all was never
+/// installed: what was extracted of it is removed. Returns `false` if
+/// something needs attention by hand (a half-removed package, or a store
+/// directory that could not be removed).
+fn undo_pending(pending: &[types::PendingOperation]) -> bool {
+    let mut complete = true;
+    for op in pending {
+        let dir = std::path::Path::new(&op.store_dir);
+        let has_manifest = fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                let path = e.path();
+                let extension = path.extension().and_then(|x| x.to_str());
+                e.file_name().to_string_lossy().starts_with("manifest")
+                    && matches!(extension, Some("json" | "yaml"))
+            })
+        });
+        match op.action.as_str() {
+            "install" | "upgrade" if dir.exists() && !has_manifest => {
+                println!(
+                    "Removing the partly installed {}...",
+                    op.label.cyan()
+                );
+                if let Err(e) = fs::remove_dir_all(dir) {
+                    eprintln!(
+                        "{} Could not remove {}: {e}",
+                        "Error:".red().bold(),
+                        dir.display()
+                    );
+                    complete = false;
+                }
+                eprintln!(
+                    "{} Files {} placed outside the store before it was \
+                     interrupted were not recorded, so they are left in place.",
+                    "Note:".yellow(),
+                    op.label
+                );
+            }
+            "install" | "upgrade" => {}
+            _ => {
+                eprintln!(
+                    "{} {} was being removed when Zoi was interrupted; \
+                     reinstall it (`zoi install --force`) or finish removing \
+                     it (`zoi uninstall`).",
+                    "Warning:".yellow(),
+                    op.label
+                );
+                complete = false;
+            }
+        }
+    }
+    complete
 }
 
 /// Returns the ID of the most recently created transaction, if any.
