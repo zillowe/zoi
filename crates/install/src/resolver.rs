@@ -3,7 +3,6 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use anyhow::{Result, anyhow};
 use pubgrub::{DependencyProvider, Ranges, resolve as pubgrub_resolve};
 use rustc_hash::FxHashMap;
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use zoi_core::types::{self, InstallReason, Package};
 use zoi_deps as dependencies;
@@ -485,7 +484,8 @@ pub fn resolve_dependency_graph(
             .ok_or_else(|| {
                 anyhow!("version spec missing despite check for '{source}'")
             })?;
-            crate::pubgrub::semver_to_range(&resolved_version)
+            crate::pubgrub::requirement_range(&resolved_version)
+                .map_err(|e| anyhow!("{source}: {e}"))?
         } else {
             Ranges::full()
         };
@@ -513,11 +513,7 @@ pub fn resolve_dependency_graph(
         registry: String::new(),
         explicit_source: None
     };
-    let root_version = SemVersion {
-        epoch: 0,
-        v: Version::new(0, 0, 0),
-        original: "0.0.0".to_string()
-    };
+    let root_version = SemVersion::new(0, "0.0.0");
 
     let mut final_nodes = HashMap::new();
     let mut final_adj: HashMap<String, HashSet<String>> = HashMap::new();

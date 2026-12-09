@@ -147,8 +147,7 @@ pub fn get_package_lua_url(repo: &str, name: &str) -> String {
 ///
 /// # Errors
 ///
-/// Returns an error if the version cannot be parsed or if the user confirmation
-/// fails.
+/// Returns an error if the user confirmation fails.
 pub fn check_vulnerabilities(
     pkg_name: &str,
     pkg_index: &MiniPackageIndex,
@@ -158,17 +157,25 @@ pub fn check_vulnerabilities(
         return Ok(true);
     };
 
-    let target_version =
-        semver::Version::parse(version.trim_start_matches('v'))
-            .map_err(|e| anyhow!("Failed to parse version {version}: {e}"))?;
+    let target = zoi_core::version::FullVersion::new(
+        0,
+        version.trim_start_matches('v'),
+        &pkg_index.revision
+    );
 
     let mut affected = Vec::new();
 
     for vuln in vulns {
-        if let Ok(req) = semver::VersionReq::parse(&vuln.affected_range)
-            && req.matches(&target_version)
+        match zoi_core::version::version_in_range(&vuln.affected_range, target)
         {
-            affected.push(vuln);
+            Some(true) => affected.push(vuln),
+            Some(false) => {}
+            None => eprintln!(
+                "{} Advisory {} has an unreadable range '{}'",
+                "Warning:".yellow(),
+                vuln.id,
+                vuln.affected_range
+            )
         }
     }
 

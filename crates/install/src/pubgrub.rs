@@ -7,7 +7,6 @@ use colored::Colorize;
 use pubgrub::{Dependencies, DependencyProvider, Ranges};
 use rusqlite::params;
 use rustc_hash::FxHashMap;
-use semver::Version;
 use thiserror::Error;
 use zoi_core::types;
 use zoi_db as db;
@@ -144,48 +143,61 @@ impl Display for PkgName {
     }
 }
 
-/// A semantic version with an optional epoch for ordering.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+/// A package version as the solver orders it: an optional epoch, then the
+/// version compared segment by segment like
+/// [`zoi_core::version::vercmp`] (RPM and pacman rules), the same ordering
+/// updates and advisories use. `1.0~rc1` is older than `1.0`; `2026f`,
+/// `10.6p2` and `2.44+r50+g1848099f063e` order without being semver.
+#[derive(Clone, Debug)]
 pub struct SemVersion {
     /// The version epoch. Versions with higher epochs always sort higher.
     pub epoch: u32,
-    /// The underlying semantic version.
-    pub v: Version,
-    /// The original raw version string before parsing and sanitization.
+    /// The version without its epoch or a leading `v`.
+    pub version: String,
+    /// The version as written, shown to people.
     pub original: String
 }
 
 impl SemVersion {
-    /// Creates a new `SemVersion`.
-    pub fn new(epoch: u32, v: Version, original: String) -> Self {
-        Self { epoch, v, original }
+    /// Creates a version with `epoch` from `version` (no epoch prefix).
+    pub fn new(epoch: u32, version: &str) -> Self {
+        Self {
+            epoch,
+            version: version.to_string(),
+            original: version.to_string()
+        }
     }
 
-    /// Parses a version string into a `SemVersion`.
-    ///
-    /// Handles epoch prefixes (e.g. "1:1.2.3") and sanitizes non-standard
-    /// strings.
+    /// Parses a version: `[epoch:|epoch_]version`, with an optional leading
+    /// `v`. The version must start with a digit and hold only letters,
+    /// digits and `.`, `_`, `+`, `-`, `~`, so channel names (`stable`) and
+    /// requirements (`>=1.0`, `^1.2`, `*`) are not versions. An `epoch_`
+    /// prefix has at most three digits: `20260512_3.1` is a version, not
+    /// epoch 20260512.
     ///
     /// # Errors
     ///
-    /// Returns an error if the version string is not a valid semver.
+    /// Returns an error if `v` is not a version.
     pub fn parse(v: &str) -> Result<Self, anyhow::Error> {
-        let (epoch, version_str) =
-            if let Some((e_str, v_str)) = v.split_once(':') {
-                if let Ok(e) = e_str.parse::<u32>() {
-                    (e, v_str)
-                } else {
-                    (0, v)
-                }
-            } else {
-                (0, v)
-            };
-
-        let clean = sanitize_version_string(version_str);
-        let parsed = Version::parse(&clean)?;
-        Ok(SemVersion {
+        let (epoch, rest) = match v.split_once(':') {
+            Some((e, rest)) => match e.parse::<u32>() {
+                Ok(e) => (e, rest),
+                Err(_) => (0, v)
+            },
+            None => zoi_core::version::split_epoch(v)
+        };
+        let version = rest.strip_prefix('v').unwrap_or(rest);
+        let valid = version.starts_with(|c: char| c.is_ascii_digit())
+            && version.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '.' | '_' | '+' | '-' | '~')
+            });
+        if !valid {
+            return Err(anyhow::anyhow!("'{v}' is not a version"));
+        }
+        Ok(Self {
             epoch,
-            v: parsed,
+            version: version.to_string(),
             original: v.to_string()
         })
     }
@@ -193,15 +205,31 @@ impl SemVersion {
 
 impl Ord for SemVersion {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.epoch
-            .cmp(&other.epoch)
-            .then_with(|| self.v.cmp(&other.v))
+        self.epoch.cmp(&other.epoch).then_with(|| {
+            zoi_core::version::vercmp(&self.version, &other.version)
+        })
     }
 }
 
 impl PartialOrd for SemVersion {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SemVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for SemVersion {}
+
+impl std::hash::Hash for SemVersion {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Equal versions (`1.02` and `1.2`) hash alike.
+        self.epoch.hash(state);
+        zoi_core::version::canonical(&self.version).hash(state);
     }
 }
 
@@ -213,86 +241,15 @@ impl Display for SemVersion {
 
 /// Whether `version` is in the range `req` (dependency syntax, such as
 /// `<=0.17031` or `>=1, <2`); `None` is every version. A version Zoi cannot
-/// order is in no range.
+/// read is in no range, and a requirement it cannot read matches nothing.
 #[must_use]
 pub fn version_in_range(version: &str, req: Option<&str>) -> bool {
     let Some(req) = req else {
         return true;
     };
-    SemVersion::parse(version)
-        .is_ok_and(|v| semver_to_range(req.trim()).contains(&v))
-}
-
-/// Sanitizes non-standard version strings into valid `SemVer` format.
-///
-/// Logic:
-/// - Pads missing parts (e.g. "2.41" -> "2.41.0").
-/// - Drops leading zeros, which `SemVer` forbids ("2.03.44" -> "2.3.44").
-/// - Moves letters after a part's number into build metadata, in order ("2026f"
-///   -> "2026.0.0+f", "10.6p2" -> "10.6.0+p2"), so such versions still parse
-///   and compare.
-/// - Converts extra parts into build metadata (e.g. "7.1.4.arch1" ->
-///   "7.1.4+arch1").
-/// - Joins several `+` sections, as in git snapshot versions such as
-///   "2.44+r50+g1848099f063e", into one build metadata
-///   ("2.44.0+r50.g1848099f063e"); `SemVer` allows a single `+`.
-/// - Drops characters build metadata cannot hold.
-fn sanitize_version_string(v: &str) -> String {
-    let v = v.trim_start_matches('v').replace('-', "+");
-    let (core, build) = v.split_once('+').unwrap_or((v.as_str(), ""));
-
-    let mut parts: Vec<&str> = core.split('.').collect();
-    let extra: Vec<&str> = if parts.len() > 3 {
-        parts.split_off(3)
-    } else {
-        Vec::new()
-    };
-
-    let mut numbers = Vec::new();
-    let mut suffixes = Vec::new();
-    for part in parts {
-        let digits_end = part
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(part.len());
-        let (digits, suffix) = part.split_at(digits_end);
-        if digits.is_empty() {
-            // Not a version part ("^1", "beta"): keep it so parsing fails
-            // and callers such as `semver_to_range` read it as a
-            // requirement instead.
-            numbers.push(part.to_string());
-            continue;
-        }
-        let number = digits.trim_start_matches('0');
-        numbers.push(if number.is_empty() {
-            "0".to_string()
-        } else {
-            number.to_string()
-        });
-        if !suffix.is_empty() {
-            suffixes.push(suffix);
-        }
-    }
-    while numbers.len() < 3 {
-        numbers.push("0".to_string());
-    }
-
-    let metadata: Vec<String> = suffixes
-        .into_iter()
-        .chain(extra)
-        .chain(build.split(['+', '.']))
-        .map(|id| {
-            id.chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-                .collect::<String>()
-        })
-        .filter(|id| !id.is_empty())
-        .collect();
-
-    let core = numbers.join(".");
-    if metadata.is_empty() {
-        core
-    } else {
-        format!("{core}+{}", metadata.join("."))
+    match (SemVersion::parse(version), requirement_range(req)) {
+        (Ok(v), Ok(range)) => range.contains(&v),
+        _ => false
     }
 }
 
@@ -405,122 +362,172 @@ pub struct ZoiDependencyProvider {
     >
 }
 
-/// Converts a `SemVer` requirement string into a `PubGrub` version range.
-///
-/// This function bridges the gap between the `semver` crate's flexible
-/// requirement strings and `pubgrub`'s mathematical version ranges.
-///
-/// Mapping Examples:
-/// - `1.2.3` -> `Ranges::singleton(1.2.3)` (Exact match)
-/// - `^1.2.3` -> `[1.2.3, 2.0.0)` (Caret: compatible updates)
-/// - `~1.2.3` -> `[1.2.3, 1.3.0)` (Tilde: patch-level updates)
-/// - `>=1.0.0, <2.0.0` -> `[1.0.0, 2.0.0)` (Intersection of ranges)
-///
-/// If a version string is not a valid `SemVer` requirement (e.g. a channel name
-/// like `@stable`), it is treated as a `Ranges::full()` to let Zoi's
-/// higher-level resolver handle the channel-to-version mapping.
-pub fn semver_to_range(req_str: &str) -> Ranges<SemVersion> {
-    let req_str_clean = req_str.trim_start_matches('@').trim_start_matches('v');
+/// Whether `req` names a channel (`stable`, `lts`, `latest`): those are
+/// mapped to versions elsewhere, so as a range they allow every version.
+fn is_channel_name(req: &str) -> bool {
+    req.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !(req.starts_with('v')
+            && req
+                .get(1..2)
+                .is_some_and(|c| c.starts_with(|c: char| c.is_ascii_digit())))
+        && req
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
 
-    if let Ok(version) = SemVersion::parse(req_str_clean) {
-        return Ranges::singleton(version);
+/// The leading numeric components of `version` (`1.2.3p1` -> `[1, 2, 3]`),
+/// which semver's `^`, `~` and `.*` work on.
+fn numeric_components(version: &str) -> Vec<u64> {
+    version
+        .split('.')
+        .map_while(|part| {
+            let digits: String =
+                part.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        })
+        .collect()
+}
+
+/// `components` up to `index`, with the one at `index` raised by one
+/// (`[1, 2, 3]`, 1 -> `1.3`): the first version past a `^`/`~` range.
+fn bump(components: &[u64], index: usize) -> String {
+    components
+        .iter()
+        .take(index + 1)
+        .enumerate()
+        .map(|(i, c)| if i == index { c + 1 } else { *c })
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The range `[low, high)`.
+fn half_open(low: SemVersion, high: SemVersion) -> Ranges<SemVersion> {
+    Ranges::higher_than(low).intersection(&Ranges::strictly_lower_than(high))
+}
+
+/// The range of one comparison (`>=1.2`, `^1.2`, `!=2.0`, `1.2.*`, `1.2`).
+fn comparator_range(comparator: &str) -> Result<Ranges<SemVersion>, String> {
+    if comparator == "*" {
+        return Ok(Ranges::full());
     }
-
-    if let Ok(req) = semver::VersionReq::parse(req_str_clean) {
-        let mut range = Ranges::full();
-        for comparator in &req.comparators {
-            let v_str = format!(
-                "{}.{}.{}",
-                comparator.major,
-                comparator.minor.unwrap_or(0),
-                comparator.patch.unwrap_or(0)
-            );
-            let v = SemVersion {
-                epoch: 0,
-                v: Version {
-                    major: comparator.major,
-                    minor: comparator.minor.unwrap_or(0),
-                    patch: comparator.patch.unwrap_or(0),
-                    pre: comparator.pre.clone(),
-                    build: semver::BuildMetadata::EMPTY
-                },
-                original: v_str
+    let (op, bound) = [">=", "<=", "==", "!=", ">", "<", "=", "^", "~"]
+        .iter()
+        .find_map(|op| comparator.strip_prefix(op).map(|b| (*op, b)))
+        .unwrap_or(("=", comparator));
+    let wildcard = [".*", ".x", ".X"]
+        .iter()
+        .find_map(|suffix| bound.strip_suffix(suffix));
+    if let Some(prefix) = wildcard
+        && matches!(op, "=" | "==")
+    {
+        let low = SemVersion::parse(prefix).map_err(|e| e.to_string())?;
+        let components = numeric_components(&low.version);
+        let Some(last) = components.len().checked_sub(1) else {
+            return Err(format!("'{comparator}' is not a version range"));
+        };
+        let high = SemVersion::new(low.epoch, &bump(&components, last));
+        return Ok(half_open(low, high));
+    }
+    let version = SemVersion::parse(bound)
+        .map_err(|_| format!("'{comparator}' is not a version comparison"))?;
+    Ok(match op {
+        ">=" => Ranges::higher_than(version),
+        ">" => Ranges::strictly_higher_than(version),
+        "<=" => Ranges::lower_than(version),
+        "<" => Ranges::strictly_lower_than(version),
+        "!=" => Ranges::singleton(version).complement(),
+        "^" | "~" => {
+            let components = numeric_components(&version.version);
+            if components.is_empty() {
+                return Err(format!("'{comparator}' is not a version range"));
+            }
+            let index = if op == "~" {
+                usize::from(components.len() >= 2)
+            } else {
+                // The first non-zero component, or the last one given
+                // (`^0.0` -> `<0.1`, `^0` -> `<1`).
+                components
+                    .iter()
+                    .position(|c| *c != 0)
+                    .unwrap_or(components.len().saturating_sub(1).min(2))
             };
-
-            let comp_range = match comparator.op {
-                semver::Op::Exact => Ranges::singleton(v),
-                semver::Op::Greater => Ranges::strictly_higher_than(v),
-                semver::Op::GreaterEq => Ranges::higher_than(v),
-                semver::Op::Less => Ranges::strictly_lower_than(v),
-                semver::Op::LessEq => Ranges::lower_than(v),
-                semver::Op::Tilde => {
-                    let next_minor_v = Version {
-                        major: comparator.major,
-                        minor: comparator.minor.unwrap_or(0) + 1,
-                        patch: 0,
-                        pre: semver::Prerelease::EMPTY,
-                        build: semver::BuildMetadata::EMPTY
-                    };
-                    let next_minor = SemVersion {
-                        epoch: 0,
-                        v: next_minor_v.clone(),
-                        original: next_minor_v.to_string()
-                    };
-                    Ranges::higher_than(v)
-                        .intersection(&Ranges::strictly_lower_than(next_minor))
-                }
-                semver::Op::Caret => {
-                    let next_v = if comparator.major > 0 {
-                        Version {
-                            major: comparator.major + 1,
-                            minor: 0,
-                            patch: 0,
-                            pre: semver::Prerelease::EMPTY,
-                            build: semver::BuildMetadata::EMPTY
-                        }
-                    } else if let Some(minor) = comparator.minor {
-                        if minor > 0 {
-                            Version {
-                                major: 0,
-                                minor: minor + 1,
-                                patch: 0,
-                                pre: semver::Prerelease::EMPTY,
-                                build: semver::BuildMetadata::EMPTY
-                            }
-                        } else {
-                            Version {
-                                major: 0,
-                                minor: 0,
-                                patch: comparator.patch.unwrap_or(0) + 1,
-                                pre: semver::Prerelease::EMPTY,
-                                build: semver::BuildMetadata::EMPTY
-                            }
-                        }
-                    } else {
-                        Version {
-                            major: 1,
-                            minor: 0,
-                            patch: 0,
-                            pre: semver::Prerelease::EMPTY,
-                            build: semver::BuildMetadata::EMPTY
-                        }
-                    };
-                    let next = SemVersion {
-                        epoch: 0,
-                        v: next_v.clone(),
-                        original: next_v.to_string()
-                    };
-                    Ranges::higher_than(v)
-                        .intersection(&Ranges::strictly_lower_than(next))
-                }
-                _ => Ranges::full()
-            };
-            range = range.intersection(&comp_range);
+            let high =
+                SemVersion::new(version.epoch, &bump(&components, index));
+            half_open(version, high)
         }
-        return range;
-    }
+        _ => Ranges::singleton(version)
+    })
+}
 
-    Ranges::full()
+/// Reads a version requirement into a `PubGrub` range.
+///
+/// Versions compare like [`zoi_core::version::vercmp`], so `>=10.6p2` or
+/// `<2026f` work. Accepted:
+/// - an exact version (`1.2.3`, `=1.2.3`, `1_2.0` with epoch 1);
+/// - comparisons `>=`, `>`, `<=`, `<`, `=`, `==`, `!=`, joined by `,` or spaces
+///   (all must hold);
+/// - semver's `^1.2.3` (`[1.2.3, 2)`), `~1.2.3` (`[1.2.3, 1.3)`) and `1.2.*`;
+/// - alternatives joined by `||`, and `*` for every version;
+/// - a channel name (`stable`), which allows every version: channels are mapped
+///   to versions before solving.
+///
+/// # Errors
+///
+/// Returns an error for anything else, such as `>=` without a version or
+/// `>=1.0 <`: a requirement Zoi cannot read is not "any version".
+pub fn requirement_range(req: &str) -> Result<Ranges<SemVersion>, String> {
+    let req = req.trim();
+    let req = req.strip_prefix('@').unwrap_or(req).trim();
+    if req.is_empty() {
+        return Err("empty version requirement".to_string());
+    }
+    if let Ok(version) = SemVersion::parse(req) {
+        return Ok(Ranges::singleton(version));
+    }
+    if is_channel_name(req) {
+        return Ok(Ranges::full());
+    }
+    // `>= 1.2` as `>=1.2`, so splitting on spaces keeps a comparison whole.
+    let mut spaced = req.to_string();
+    for op in [">=", "<=", "==", "!=", ">", "<", "=", "^", "~"] {
+        let with_space = format!("{op} ");
+        while spaced.contains(&with_space) {
+            spaced = spaced.replace(&with_space, op);
+        }
+    }
+    let mut range = Ranges::empty();
+    for alternative in spaced.split("||") {
+        let mut all = Ranges::full();
+        let mut seen = false;
+        for comparator in alternative
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|c| !c.is_empty())
+        {
+            seen = true;
+            all = all.intersection(
+                &comparator_range(comparator)
+                    .map_err(|e| format!("{e} in '{req}'"))?
+            );
+        }
+        if !seen {
+            return Err(format!("'{req}' has an empty alternative"));
+        }
+        range = range.union(&all);
+    }
+    Ok(range)
+}
+
+/// Reads a version requirement into a `PubGrub` range, like
+/// [`requirement_range`], for callers that cannot report errors: one Zoi
+/// cannot read allows no version, so the solver reports the package as
+/// unsatisfiable instead of picking any version.
+#[must_use]
+pub fn semver_to_range(req_str: &str) -> Ranges<SemVersion> {
+    requirement_range(req_str).unwrap_or_else(|e| {
+        eprintln!("{} Invalid version requirement: {e}", "::".bold().red());
+        Ranges::empty()
+    })
 }
 
 impl ZoiDependencyProvider {
@@ -574,11 +581,6 @@ impl ZoiDependencyProvider {
             deps_cache: RefCell::new(FxHashMap::default()),
             chosen_cache: RefCell::new(FxHashMap::default())
         })
-    }
-
-    /// Internal helper to convert a requirement string to a `PubGrub` range.
-    fn semver_to_range(req_str: &str) -> Ranges<SemVersion> {
-        semver_to_range(req_str)
     }
 
     /// Resolves a package's declared dependencies for the sub-packages the
@@ -791,7 +793,12 @@ impl ZoiDependencyProvider {
             .pkgs_v2_constraints
             .get(&(package.repo.clone(), package.name.clone()))
         {
-            let range = semver_to_range(version_spec);
+            let range = requirement_range(version_spec).map_err(|e| {
+                ZoiSolverError::Version(format!(
+                    "zoi.lua constraint for {}/{}: {e}",
+                    package.repo, package.name
+                ))
+            })?;
             all_versions.retain(|v| range.contains(v));
         }
 
@@ -924,7 +931,7 @@ impl DependencyProvider for ZoiDependencyProvider {
                 match pkg_res {
                     Ok((pkg, _, _, _, _, _, _)) => pkg.dependencies,
                     Err(e) => {
-                        println!(
+                        eprintln!(
                             "{} Failed to resolve source for deps: {}",
                             "::".bold().red(),
                             e
@@ -987,7 +994,7 @@ impl DependencyProvider for ZoiDependencyProvider {
                             match resolve::parse_source_string(&dep_source) {
                                 Ok(r) => r,
                                 Err(e) => {
-                                    println!(
+                                    eprintln!(
                                         "{} Dependency parse failed for '{}': \
                                          {}",
                                         "::".bold().red(),
@@ -1011,7 +1018,7 @@ impl DependencyProvider for ZoiDependencyProvider {
                         ) {
                             Ok(r) => r,
                             Err(e) => {
-                                println!(
+                                eprintln!(
                                     "{} Dependency resolution failed for \
                                      '{}': {}",
                                     "::".bold().red(),
@@ -1058,10 +1065,17 @@ impl DependencyProvider for ZoiDependencyProvider {
                                 false,
                                 true
                             ) {
-                                Ok(Some(v)) => Self::semver_to_range(&v),
+                                Ok(Some(v)) => {
+                                    requirement_range(&v).map_err(|e| {
+                                        ZoiSolverError::Version(format!(
+                                            "dependency '{dep_source}' of \
+                                             {package}: {e}"
+                                        ))
+                                    })?
+                                }
                                 Ok(None) => Ranges::full(),
                                 Err(e) => {
-                                    println!(
+                                    eprintln!(
                                         "{} Version resolution failed for \
                                          '{}': {}",
                                         "::".bold().red(),
@@ -1121,11 +1135,7 @@ impl DependencyProvider for ZoiDependencyProvider {
         versions: &pubgrub::Ranges<Self::V>
     ) -> Result<Option<Self::V>, Self::Err> {
         if package.name == "$root" {
-            return Ok(Some(SemVersion {
-                epoch: 0,
-                v: Version::new(0, 0, 0),
-                original: "0.0.0".to_string()
-            }));
+            return Ok(Some(SemVersion::new(0, "0.0.0")));
         }
         let all_versions = self.get_versions(package)?;
         let best_version =

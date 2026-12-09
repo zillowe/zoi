@@ -92,9 +92,13 @@ pub fn split_revision(s: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Splits a leading `epoch_` (an integer) off a file version.
+/// Splits a leading `epoch_` off a file version. An epoch is a small
+/// integer (at most three digits), so a version that starts with a date
+/// (`20260512_3.1`, libedit) keeps it.
 pub fn split_epoch(s: &str) -> (u32, &str) {
     if let Some((epoch, rest)) = s.split_once('_')
+        && (1..=3).contains(&epoch.len())
+        && epoch.bytes().all(|c| c.is_ascii_digit())
         && let Ok(epoch) = epoch.parse::<u32>()
         && !rest.is_empty()
     {
@@ -167,6 +171,39 @@ pub fn vercmp(a: &str, b: &str) -> Ordering {
         }
         a = a_rest;
         b = b_rest;
+    }
+}
+
+/// The segments [`vercmp`] compares, as one string: two versions are equal
+/// to [`vercmp`] exactly when their canonical forms are equal (`1.02` and
+/// `1.2`, `1_0` and `1.0`). Used to hash versions consistently with that
+/// ordering.
+#[must_use]
+pub fn canonical(version: &str) -> String {
+    let mut out = String::new();
+    let mut rest = version.as_bytes();
+    loop {
+        rest = skip_separators(rest);
+        let Some(first) = rest.first() else {
+            return out;
+        };
+        if *first == b'~' {
+            out.push('~');
+            rest = rest.get(1..).unwrap_or_default();
+            continue;
+        }
+        let numeric = first.is_ascii_digit();
+        let (segment, tail) = take_segment(rest, numeric);
+        let segment = String::from_utf8_lossy(segment);
+        if numeric {
+            let trimmed = segment.trim_start_matches('0');
+            out.push('#');
+            out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+        } else {
+            out.push('/');
+            out.push_str(&segment);
+        }
+        rest = tail;
     }
 }
 
@@ -334,6 +371,12 @@ mod tests {
         assert_eq!(vercmp("1.0", "1.0"), Ordering::Equal);
         assert_eq!(vercmp("01.2", "1.2"), Ordering::Equal);
         assert_eq!(vercmp("1.0", "1_0"), Ordering::Equal);
+        for (a, b) in [("1.0", "1_0"), ("01.2", "1.2"), ("1.0a", "1.0.a")] {
+            assert_eq!(canonical(a), canonical(b), "{a} = {b}");
+        }
+        for (a, b) in [("1.0", "1.0.0"), ("1.0~rc1", "1.0rc1"), ("12", "1.2")] {
+            assert_ne!(canonical(a), canonical(b), "{a} != {b}");
+        }
     }
 
     #[test]
@@ -359,6 +402,8 @@ mod tests {
         assert_eq!(split_epoch("1_1.29.26-2"), (1, "1.29.26-2"));
         assert_eq!(split_epoch("1.29.26-2"), (0, "1.29.26-2"));
         assert_eq!(split_epoch("abc_1.0"), (0, "abc_1.0"));
+        assert_eq!(split_epoch("20260512_3.1-1"), (0, "20260512_3.1-1"));
+        assert_eq!(split_epoch("100_2.0-1"), (100, "2.0-1"));
     }
 
     #[test]

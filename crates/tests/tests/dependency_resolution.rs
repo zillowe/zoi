@@ -138,11 +138,83 @@ fn distro_style_versions_parse_and_order() {
     assert!(parse("2026e") < parse("2026f"));
     assert!(parse("2026f") < parse("2027a"));
     assert!(parse("2.03.44") < parse("2.03.45"));
-    assert_eq!(parse("2.03.44").v, parse("2.3.44").v);
+    assert_eq!(parse("2.03.44"), parse("2.3.44"));
     assert!(parse("10.6p1") < parse("10.6p2"));
     assert!(parse("10.6p2") < parse("10.7p1"));
     // Requirements are not versions.
     for req in ["^1.2.3", "~1.2", ">=1.0.0", "*"] {
         assert!(pubgrub::SemVersion::parse(req).is_err(), "{req}");
     }
+}
+
+/// The solver orders versions like `vercmp`, the ordering updates and
+/// advisories use: a `~` pre-release is older, epochs come first in either
+/// spelling, and a date prefix is not an epoch.
+#[test]
+fn solver_versions_order_like_vercmp() {
+    let parse =
+        |v: &str| pubgrub::SemVersion::parse(v).expect("version should parse");
+    assert!(parse("1.0~rc1") < parse("1.0"));
+    assert!(parse("1.0") < parse("1.0.1"));
+    assert!(parse("1_2.0") > parse("9.9"));
+    assert_eq!(parse("1_2.0"), parse("1:2.0"));
+    assert_eq!(parse("20260512_3.1").epoch, 0);
+    assert!(parse("20260512_3.1") < parse("20260601_3.1"));
+    assert_eq!(parse("v1.2"), parse("1.2"));
+    // Equal versions hash alike.
+    let set: std::collections::HashSet<_> =
+        ["1.02", "1.2"].iter().map(|v| parse(v)).collect();
+    assert_eq!(set.len(), 1);
+}
+
+#[test]
+fn requirements_compare_distribution_versions() {
+    let ok = |req: &str| {
+        pubgrub::requirement_range(req)
+            .unwrap_or_else(|e| panic!("{req} should parse: {e}"))
+    };
+    let parse =
+        |v: &str| pubgrub::SemVersion::parse(v).expect("version should parse");
+    let cases = [
+        (">=2.41.1.2", "2.41.1.10", true),
+        (">=2.41.1.2", "2.41.1", false),
+        ("<9.9p2", "9.9p1", true),
+        ("<9.9p2", "9.9p2", false),
+        (">= 1.0, < 2", "1.5", true),
+        (">=1.0 <2", "2.0", false),
+        ("<1.0", "1.0~rc1", true),
+        ("!=1.2", "1.2", false),
+        ("!=1.2", "1.3", true),
+        ("<1.0 || >=2.0", "2.1", true),
+        ("<1.0 || >=2.0", "1.5", false),
+        ("1.2.*", "1.2.9", true),
+        ("1.2.*", "1.3", false),
+        ("^0.2.3", "0.2.9", true),
+        ("^0.2.3", "0.3.0", false),
+        ("~1", "1.9", true),
+        ("~1", "2.0", false),
+        ("*", "42", true),
+        ("stable", "42", true),
+        ("@1.2.3", "1.2.3", true)
+    ];
+    for (req, version, inside) in cases {
+        assert_eq!(
+            ok(req).contains(&parse(version)),
+            inside,
+            "{version} in {req}"
+        );
+    }
+    // A requirement Zoi cannot read is an error, not "any version".
+    for req in [
+        ">=",
+        ">=1.0 <",
+        "1.0 ||",
+        "^beta",
+        ">=1.0, foo bar",
+        "=>1.0",
+        ""
+    ] {
+        assert!(pubgrub::requirement_range(req).is_err(), "{req}");
+    }
+    assert!(!pubgrub::version_in_range("1.0", Some(">=")));
 }

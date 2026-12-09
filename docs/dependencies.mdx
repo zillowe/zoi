@@ -21,7 +21,7 @@ Each entry follows the format `manager:package[@version][:description]`. If the 
   - Note: For `deno` dependencies, use a `-` separator instead of `:` (e.g. `deno:npm-chalk` or `deno:jsr-@std/bytes`).
 - **Virtual Packages:** You can depend on a virtual package name that is satisfied by any package that includes it in its `provides` list.
 - **Split packages:** Use the dependency group's `sub_packages` map to add dependencies that only apply to a specific sub-package. Any package can depend on a specific sub-package with `zoi:package:subpackage` (e.g. `zoi:linux:main` or `zoi:@core/gcc:libgcc`); only that sub-package is installed. The full Zoi form is `zoi:@repo/name[:subpackage][@version][:description]`. A sub-package is a single word without spaces, so a description that follows the package directly must contain a space (e.g. `zoi:@core/bubblewrap:for isolated builds`).
-- **Version:** Zoi dependencies support standard SemVer requirements such as `=1.2.3`, `>=2.0.0`, `^1.2`, and `~1.2.3`. External dependencies support exact versions and safe version forms beginning with `=`, `^`, or `~`; their package manager ultimately decides whether a version can be enforced. An optional `v` prefix is supported (e.g. `@v1.2.3`).
+- **Version:** Zoi dependencies take an exact version (`1.2.3`), comparisons (`>=`, `>`, `<=`, `<`, `=`, `!=`) joined by commas or spaces (`>=2.0, <3`), SemVer's `^1.2`, `~1.2.3` and `1.2.*`, alternatives joined by `||`, `*`, or a channel name (`stable`). Versions compare the way package versions do (segment by segment, like RPM and pacman), so `>=10.6p2`, `<2026f` or `>=2.41.1.2` work, and `1.0~rc1` is older than `1.0`; an epoch is written `1_2.0`. A requirement Zoi cannot read is an error, never "any version". External dependencies support exact versions and safe version forms beginning with `=`, `^`, or `~`; their package manager ultimately decides whether a version can be enforced. An optional `v` prefix is supported (e.g. `@v1.2.3`).
   - Examples: `npm:typescript@5.3.2`, `cargo:bat@v0.24.0`, `apt:curl=7.68.0-1ubuntu2.18`.
   - For `zoi` packages, you can use a channel name like `zoi:my-pkg@stable`.
   - External dependency names and versions must not contain shell-control syntax. Zoi rejects these values before invoking the external package manager.
@@ -160,7 +160,7 @@ dependencies({
 
 ### Version Pinning Notes
 
-Zoi parses version specifiers using standard SemVer requirements (e.g. `>1.2.3`, `~2.4`, `^3`). However, the ability to enforce these versions depends on the underlying package manager.
+Zoi parses version specifiers for external dependencies as SemVer requirements (e.g. `>1.2.3`, `~2.4`, `^3`). However, the ability to enforce these versions depends on the underlying package manager.
 
 | Manager Family        | Pinning Support | Notes                                                                                                                                                                  |
 | --------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

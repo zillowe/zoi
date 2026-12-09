@@ -8,7 +8,6 @@ use dialoguer::MultiSelect;
 use dialoguer::theme::ColorfulTheme;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use semver::Version;
 use serde_json::json;
 
 use crate::cmd::{utils as cmd_utils, ux};
@@ -1968,9 +1967,9 @@ fn cleanup_old_versions(
                 && let Some(version_str) =
                     path.file_name().and_then(|s| s.to_str())
                 && version_str != "latest"
-                && let Ok(version) = Version::parse(version_str)
+                && version_str.starts_with(|c: char| c.is_ascii_digit())
             {
-                versions.push(version);
+                versions.push(version_str.to_string());
             }
         }
     }
@@ -1978,7 +1977,22 @@ fn cleanup_old_versions(
     if versions.is_empty() {
         return Ok(());
     }
-    versions.sort();
+    // Store directories are full versions (`[epoch_]version-revision`):
+    // ordered like updates order them, not as semver (`1.10-1`, `2026f-1`).
+    let full = |dir: &str| {
+        let (epoch, rest) = zoi_core::version::split_epoch(dir);
+        let (version, revision) = zoi_core::version::split_revision(rest);
+        (
+            epoch,
+            version.to_string(),
+            revision.unwrap_or("1").to_string()
+        )
+    };
+    versions.sort_by(|a, b| {
+        let (a, b) = (full(a), full(b));
+        zoi_core::version::FullVersion::new(a.0, &a.1, &a.2)
+            .cmp(&zoi_core::version::FullVersion::new(b.0, &b.1, &b.2))
+    });
 
     let versions_to_keep = if rollback_enabled { 3 } else { 1 };
     if versions.len() > versions_to_keep {
@@ -1988,7 +2002,7 @@ fn cleanup_old_versions(
             .get(..num_to_delete)
             .ok_or_else(|| anyhow!("Version slice out of bounds"))?;
         for version in to_delete {
-            let version_dir_to_delete = package_dir.join(version.to_string());
+            let version_dir_to_delete = package_dir.join(version);
             println!(" - Removing {}", version_dir_to_delete.display());
             let _ = fs::remove_dir_all(version_dir_to_delete);
         }

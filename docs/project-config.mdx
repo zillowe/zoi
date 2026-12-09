@@ -123,7 +123,7 @@ checks({
 - **`registries`**: A map of handles to registry definitions (`url`, `revision`, `type`).
   - `type`: (string) `"set"` (default), bare package names search this registry's repos; `"added"`, requires explicit `#handle` prefix.
 - **`packages`**: A map or list of `@repo/package` identifiers.
-  - `version`: (string) SemVer requirement, supports ranges (`^1.0`, `>=2.0`, `~1.2.3`) and channels (`@nightly`).
+  - `version`: (string) Version requirement, supports ranges (`^1.0`, `>=2.0`, `~1.2.3`) and channels (`@nightly`). The syntax is described in [Dependencies](/docs/zds/zoi/dependencies).
   - `sub_packages`: (list of string) Specific sub-packages to install.
   - `options`: (list of string) List of dependencies to select for interactive choices (e.g. `zoi:@core/sudo`).
   - `optionals`: (list of string) List of optional dependencies to enable.
