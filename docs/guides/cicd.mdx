@@ -7,10 +7,7 @@ Integrating Zoi into your CI/CD workflows allows you to consistently provision b
 
 ## Core Strategies
 
-There are two primary ways to use Zoi in a CI/CD environment:
-
-1. **Direct Installation:** Use the Zoi installer script to install the CLI directly on the runner.
-2. **Docker Image:** Use the official Zoi CLI Docker image as the base for your CI jobs.
+Install the CLI on the runner with the Zoi installer script (or from your distribution's package), then use it like on any machine.
 
 ---
 
@@ -69,23 +66,25 @@ publish-pkg:
 
 ## GitLab CI/CD
 
-GitLab CI is highly compatible with Zoi, especially when using the official Docker image.
-
-### Using the Docker Image
-
-The official image `registry.gitlab.com/zillowe/zillwen/zusty/zoi/zoi:latest` contains the `zoi` binary and its runtime requirements.
+Install Zoi in a `before_script`, on any image with `curl` and `bash`:
 
 ```yaml
 stages:
   - build
   - test
 
+default:
+  image: debian:stable-slim
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq curl ca-certificates git
+    - curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash
+    - export PATH="$HOME/.local/bin:$PATH"
+    - zoi sync
+
 # Provision tools for the entire pipeline
 provision-env:
   stage: build
-  image: registry.gitlab.com/zillowe/zillwen/zusty/zoi/zoi:latest
   script:
-    - zoi sync
     - zoi install --save # Installs everything listed in your project's zoi.lua
   artifacts:
     paths:
@@ -93,7 +92,6 @@ provision-env:
 
 run-tests:
   stage: test
-  image: registry.gitlab.com/zillowe/zillwen/zusty/zoi/zoi:latest
   dependencies:
     - provision-env
   script:
@@ -104,18 +102,20 @@ run-tests:
 
 ## Jenkins
 
-For Jenkins, you can either install Zoi on the agent nodes or use a Docker-based pipeline.
+For Jenkins, install Zoi on the agent nodes (or in a first stage, as below).
 
 ### Pipeline Script (Jenkinsfile)
 
 ```groovy
 pipeline {
-    agent {
-        docker { image 'registry.gitlab.com/zillowe/zillwen/zusty/zoi/zoi:latest' }
+    agent any
+    environment {
+        PATH = "${env.HOME}/.local/bin:${env.PATH}"
     }
     stages {
-        stage('Sync') {
+        stage('Install Zoi') {
             steps {
+                sh 'command -v zoi || curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash'
                 sh 'zoi sync'
             }
         }

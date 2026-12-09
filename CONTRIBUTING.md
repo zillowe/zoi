@@ -15,7 +15,6 @@ making our project better. Every contribution, no matter how small, is valuable 
   - [Installation locally](#installation-locally)
   - [Development with Nix](#development-with-nix)
   - [Faster builds](#faster-builds)
-  - [Development with Docker](#development-with-docker)
   - [Development Commands](#development-commands)
 - [Crash Reports](#crash-reports)
 - [Commit Messages](#commit-messages)
@@ -171,49 +170,6 @@ export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
 libgit2 must be 1.9.7 or a newer 1.9.x release to match the `git2` crate. Debian 13 ships 1.9.0, so leave `LIBGIT2_NO_VENDOR` unset there. Don't set these for release builds.
 
 CI links its test, lint and Linux release builds with mold too, and its lint and test jobs use the system OpenSSL and SQLite (libgit2 stays vendored, since Debian's is too old). Release builds still compile the libraries in. Windows and macOS builds keep their default linkers, since mold only produces Linux binaries.
-
-### Development with Docker
-
-While a local Rust installation is recommended for active development,
-you can use Docker to develop and build Zoi without polluting your local machine.
-
-#### Using the Official Zoi CLI Docker Image
-
-For quick development or testing, you can pull and use the official Zoi CLI
-Docker image directly from the GitLab Container Registry.
-This image contains the `zoi` binary and its runtime dependencies.
-
-```sh
-# Pull the latest Zoi CLI image
-docker pull registry.gitlab.com/zillowe/zillwen/zusty/zoi/zoi:latest
-
-# Run a Zoi command using the image
-docker run --rm registry.gitlab.com/zillowe/zillwen/zusty/zoi/zoi:latest zoi --version
-```
-
-#### Building the Docker Image Locally
-
-If you need to build the Docker image locally (e.g. for custom configurations or
-testing changes to the `Dockerfile`), you can do so:
-
-1. **Build the image:**
-   The following command builds the final, lightweight Docker image containing the `zoi` binary.
-
-   ```sh
-   docker build -t zoi .
-   ```
-
-2. **Extract the binary:**
-   If you want to get the compiled `zoi` binary from the image to use on your
-host system, run these commands:
-
-   ```sh
-   docker create --name zoi-container zoi
-   docker cp zoi-container:/usr/local/bin/zoi ./zoi
-   docker rm zoi-container
-   ```
-
-   You will now have a `zoi` executable in your current directory.
 
 ### Development Commands
 

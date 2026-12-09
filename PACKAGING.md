@@ -127,47 +127,6 @@ cargo generate-rpm -p zoi-rs
 
 The resulting package will be located in `target/generate-rpm/`.
 
-### Building the Docker Image Locally
-
-A `Dockerfile` is provided to build Zoi in a containerized environment.
-This is useful for creating reproducible builds or for custom image configurations.
-
-```sh
-# Build the docker image
-docker build -t zoi .
-
-# Build with custom telemetry keys (see Environment Variables)
-docker build \
-  --build-arg POSTHOG_API_KEY="your_key" \
-  --build-arg POSTHOG_API_HOST="your_host" \
-  --build-arg SENTRY_DSN="your_dsn" \
-  --build-arg SENTRY_ENVIRONMENT="production" \
-  --build-arg ZOI_DEFAULT_REGISTRY="https://my-registry.com/repo.git" \
-  --build-arg ZOI_AUTHORITIES_KEY_1="trusted_fingerprint" \
-  -t zoi .
-```
-
-### Using the Official Zoi CLI Docker Image
-
-For CI/CD pipelines or environments where you need a pre-built Zoi CLI, an
-official Docker image is available on the GitLab Container Registry.
-This image contains the `zoi` binary and its runtime dependencies,
-making it suitable for tasks like building Zoi packages.
-
-The image is tagged with both the specific release version
-(e.g. `zoi:Prod-Release-1.16.1`) and `zoi:latest`.
-
-```sh
-# Pull the latest Zoi CLI image
-docker pull registry.gitlab.com/zillowe/zillwen/zusty/zoi/zoi:latest
-
-# Example usage in a GitLab CI/CD job
-my-job:
-  image: registry.gitlab.com/zillowe/zillwen/zusty/zoi/zoi:latest
-  script:
-    - zoi package build my-package.pkg.lua --type source --platform linux-amd64
-```
-
 ## Environment Variables
 
 Zoi uses a few environment variables at build time.
@@ -177,7 +136,7 @@ This is used by the `zoi version` command. The build scripts in `scripts/`
 set this automatically.
 - **`POSTHOG_API_KEY`** & **`POSTHOG_API_HOST`**: These are used to configure
 the optional, opt-in telemetry feature. They can be set in a `.env` file at
-the root of the project or passed as build arguments to Docker.
+the root of the project.
 The `.env.example` file shows the format. Runtime environment variables with
 the same names take precedence over the baked-in build-time values.
 - **`SENTRY_DSN`** & **`SENTRY_ENVIRONMENT`**: These configure the optional,
@@ -185,11 +144,11 @@ opt-in Sentry error reporting and local crash envelopes. `SENTRY_DSN` is the
 Sentry project DSN. `SENTRY_ENVIRONMENT` is a free-form tag (`production`,
 `development`, `ci`) attached to events for filtering in the Sentry UI; it
 does not change SDK behavior. Set `development` locally, `ci` in CI, and
-`production` for releases. Like the PostHog keys, they can come from `.env`,
-Docker build args, or CI/CD variables, with runtime env winning.
+`production` for releases. Like the PostHog keys, they can come from `.env`
+or CI/CD variables, with runtime env winning.
 - **`ZOI_DEFAULT_REGISTRY`**: Sets the default package registry URL.
 This is used when no registry is configured by the user.
-It can be set in a `.env` file or as a build argument to Docker.
+It can be set in a `.env` file.
 - **`ZOI_AUTHORITIES_KEY_1`** to **`ZOI_AUTHORITIES_KEY_9`**: Sets the trusted
 PGP fingerprints or key names for the default registry.
 These define the "Root of Trust" for verifying Git commit signatures during `zoi sync`.
