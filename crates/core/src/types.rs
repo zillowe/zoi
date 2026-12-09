@@ -324,12 +324,23 @@ pub struct ExtensionInfo {
     pub changes: Vec<ExtensionChange>
 }
 
-/// Configuration for a background service managed by Zoi.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+/// A package's background service (the `service{}` block), driven by
+/// `crate::service`.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct Service {
-    /// The command to run the service.
-    pub run: String,
-    /// Whether the service should be started automatically when Zoi loads.
+    /// The command Zoi generates a service for, when the package ships no
+    /// service file for the system's manager.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    /// The service files the package ships, by service manager (`systemd`,
+    /// `openrc`, `launchd`, `windows`): unit names, init scripts, launchd
+    /// labels or Windows service names.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub units: std::collections::BTreeMap<String, Vec<String>>,
+    /// Whether a first install enables the service and starts it.
     #[serde(default)]
     pub run_at_load: bool,
     /// The working directory for the service.

@@ -63,7 +63,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Development Shells (`zoi dev`):** Enter a subshell where all project dependencies are locally installed and environment variables like `LD_LIBRARY_PATH`, `CPATH`, and `PKG_CONFIG_PATH` are automatically configured for seamless development.
 
-- **Service Management (`zoi service`):** Define background processes in `.pkg.lua` and manage them via Zoi using your system's native manager (`systemd`, `launchd`, or `sc.exe`).
+- **Service Management (`zoi service`):** Packages declare their background services in `.pkg.lua`, either the unit files they ship or a command, and Zoi sets them up, restarts them on upgrade and removes them on uninstall, through the system's own manager (systemd, OpenRC, launchd or `sc.exe`).
 
 - **Reverse Search (`zoi provides`):** Instantly find which package provides a specific binary or file path across the entire registry.
 
@@ -747,17 +747,19 @@ Searches for packages by name or description.
 
 (alias: `svc`)
 
-Manage background services for installed packages. This command uses the native system manager (`systemd` on Linux, `launchd` on macOS, `sc.exe` on Windows).
+Manage the background services of installed packages (their `service{}` block, see [Creating Packages](./creating-packages#9-services)). Zoi uses the system's service manager: systemd or OpenRC on Linux, launchd on macOS, `sc.exe` on Windows. Services a package ships (`sshd.service`) are managed as they are; for a command, Zoi generates a `zoi-<package>` service at install. Installing with `run_at_load` enables and starts a service, upgrading restarts it if running, and uninstalling stops and disables it.
 
 **Subcommands:**
 
-- `start <package>`: Start the service defined by the package.
-- `stop <package>`: Stop the service.
-- `restart <package>`: Restart the service.
-- `status <package>`: Show the current status of the service.
-- `enable <package>`: Enable the service so it starts at boot.
-- `disable <package>`: Disable the service so it no longer starts at boot.
-- `list` (alias `ls`): List all installed packages that define a service and their current status.
+- `start <package>`: Start the package's services.
+- `stop <package>`: Stop them.
+- `restart <package>`: Restart them.
+- `status <package>`: Show their status, as the service manager reports it.
+- `enable <package>`: Start them at boot (or login), and now.
+- `disable <package>`: Stop them, and no longer start them at boot.
+- `list` (alias `ls`): Each installed package's services, their state, and the service manager in use.
+
+In a `--root` or chroot the service manager is not running, so only `enable` and `disable` work there.
 
 ---
 

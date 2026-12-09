@@ -295,7 +295,12 @@ fn print_beautiful(
 
     if let Some(service) = &pkg.service {
         println!("\n{}:", "Service".bold());
-        println!("  Run: {}", service.run.cyan());
+        if let Some(run) = &service.run {
+            println!("  Run: {}", run.cyan());
+        }
+        for (manager, units) in &service.units {
+            println!("  {manager}: {}", units.join(", ").cyan());
+        }
         println!(
             "  Run at load: {}",
             if service.run_at_load {

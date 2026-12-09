@@ -41,6 +41,9 @@ pub mod pin;
 pub mod pkgdir;
 /// Transaction recording and playback.
 pub mod recorder;
+/// Background services of packages, on systemd, OpenRC, launchd and
+/// Windows.
+pub mod service;
 /// Sysroot and installation path management.
 pub mod sysroot;
 /// Core types used across the codebase.

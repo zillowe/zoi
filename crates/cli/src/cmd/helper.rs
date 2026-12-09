@@ -32,7 +32,23 @@ pub enum HelperCommands {
 
     /// Internal: Perform escalated uninstallation of a package (requires root)
     #[command(hide = true)]
-    ElevateUninstall(ElevateUninstallCommand)
+    ElevateUninstall(ElevateUninstallCommand),
+
+    /// Internal: Set up an installed system package's services (requires
+    /// root)
+    #[command(hide = true)]
+    ActivateServices(ActivateServicesCommand)
+}
+
+/// Arguments for the escalated service setup command.
+#[derive(Parser, Debug)]
+pub struct ActivateServicesCommand {
+    /// Path to the JSON file containing the serialized `InstallManifest`
+    #[arg(long)]
+    pub manifest_json: std::path::PathBuf,
+    /// A first install: enable `run_at_load` services
+    #[arg(long)]
+    pub fresh: bool
 }
 
 /// Arguments for the escalated install-node command.
@@ -119,6 +135,9 @@ pub fn run(args: HelperCommand) -> Result<()> {
         }
         HelperCommands::ElevateUninstall(cmd) => {
             crate::pkg::helper::elevate_uninstall(&cmd)
+        }
+        HelperCommands::ActivateServices(cmd) => {
+            crate::pkg::helper::activate_services(&cmd)
         }
     }
 }

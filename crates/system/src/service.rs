@@ -1,68 +1,18 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Result, bail};
-use zoi_install::service::{ServiceAction, manage_service};
 
-use crate::config::ServiceConfig;
-
-/// Enables or disables the given systemd units to match the configuration.
+/// Enables (`true`) or disables (`false`) systemd units in the system under
+/// `root`. The keys of system.lua's `services` are unit names, nothing
+/// else, so a build and the live system treat them alike.
 ///
-/// # Errors
-///
-/// Returns an error if any unit cannot be enabled or disabled.
-pub fn apply_services<S: std::hash::BuildHasher>(
-    services: &HashMap<String, ServiceConfig, S>
-) -> Result<()> {
-    for (name, cfg) in services {
-        let action_str = if cfg.enable { "enable" } else { "disable" };
-        let action = if cfg.enable {
-            ServiceAction::Enable
-        } else {
-            ServiceAction::Disable
-        };
-
-        println!(
-            "{} service {}...",
-            if cfg.enable { "Enabling" } else { "Disabling" },
-            name
-        );
-
-        // Try using Zoi's native service manager first
-        if manage_service(name, action).is_ok() {
-            continue;
-        }
-
-        // Fallback to standard systemctl for system services
-        let mut cmd = Command::new("systemctl");
-        cmd.arg(action_str).arg("--now").arg(name);
-
-        match cmd.status() {
-            Ok(status) if !status.success() => {
-                eprintln!(
-                    "Warning: Failed to {action_str} service {name}: \
-                     systemctl exited with {status}"
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "Warning: Failed to {action_str} service {name}: {e}"
-                );
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Enables (`true`) or disables (`false`) units in the system under `root`.
-///
-/// On the live system (`/`) this is [`apply_services`], which also starts
-/// or stops them. In another root the units are only enabled or disabled
-/// (they start when that system boots): with the host's `systemctl --root`
-/// when it has one, else with the target's `systemctl` run inside it.
-/// Returns the units that could not be changed.
+/// On the live system (`/`) units are also started or stopped. In another
+/// root they are only enabled or disabled (they start when that system
+/// boots): with the host's `systemctl --root` when it has one, else with
+/// the target's `systemctl` run inside it. Returns the units that could not
+/// be changed.
 ///
 /// # Errors
 ///
@@ -91,21 +41,13 @@ pub fn apply_services_in_root(
         }
         return Ok(Vec::new());
     }
-    if root == Path::new("/") {
-        let live: HashMap<String, ServiceConfig> = services
-            .iter()
-            .map(|(name, enable)| {
-                (name.clone(), ServiceConfig { enable: *enable })
-            })
-            .collect();
-        apply_services(&live)?;
-        return Ok(Vec::new());
-    }
 
-    let host_systemctl = Command::new("systemctl")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success());
+    let live = root == Path::new("/");
+    let host_systemctl = live
+        || Command::new("systemctl")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
     let mut failed = Vec::new();
     for (name, enable) in services {
         let action = if *enable { "enable" } else { "disable" };
@@ -113,7 +55,12 @@ pub fn apply_services_in_root(
             "{} service {name}...",
             if *enable { "Enabling" } else { "Disabling" }
         );
-        let ok = if host_systemctl {
+        let ok = if live {
+            Command::new("systemctl")
+                .args([action, "--now", name.as_str()])
+                .status()
+                .is_ok_and(|s| s.success())
+        } else if host_systemctl {
             Command::new("systemctl")
                 .arg(format!("--root={}", root.display()))
                 .args([action, name.as_str()])

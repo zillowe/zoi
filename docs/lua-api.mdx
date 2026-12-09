@@ -314,12 +314,13 @@ Defines commands to run at specific points in the package's lifecycle (e.g. `pos
 
 ### `service(table)`
 
-Defines a background service managed by the system.
+Declares the package's background service. See [Creating Packages](./creating-packages#9-services).
 
 **Table Fields:**
 
-- `run`: (string) The command to execute.
-- `run_at_load`: (boolean) Start on boot/login.
+- `units`: (table) Service files the package ships, by manager: `{ systemd = { "sshd.service" }, openrc = { "sshd" }, launchd = { "org.example.daemon" }, windows = { "Example" } }`.
+- `run`: (string) A command Zoi generates a service for, where the manager has no shipped units. `${pkgstore}`, `${usrroot}` and `${usrhome}` are expanded.
+- `run_at_load`: (boolean) Enable and start the service on its first install.
 - `working_dir`: (string) Directory to run in.
 - `env`: (table) Environment variables.
 - `log_path`: (string) Path for standard output.

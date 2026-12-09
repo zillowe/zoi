@@ -281,6 +281,13 @@ fn parse_lua_package_from_file_for_platform(
                 })?
         )
     };
+    if let Some(service) = &package.service {
+        zoi_core::service::validate(service).map_err(|e| {
+            anyhow!(
+                "Invalid 'service' block in package file '{file_path}': {e}"
+            )
+        })?;
+    }
 
     Ok(package)
 }

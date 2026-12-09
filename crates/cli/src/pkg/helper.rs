@@ -117,6 +117,20 @@ pub fn elevate_install_node(
     Ok(())
 }
 
+/// Sets up an installed package's services with elevated privileges.
+///
+/// # Errors
+///
+/// Returns an error if the manifest JSON cannot be read or parsed, or if
+/// a service cannot be set up.
+pub fn activate_services(
+    cmd: &crate::cmd::helper::ActivateServicesCommand
+) -> Result<()> {
+    let content = read_temp_input(&cmd.manifest_json)?;
+    let manifest: types::InstallManifest = serde_json::from_str(&content)?;
+    zoi_core::service::activate(&manifest, cmd.fresh)
+}
+
 /// Uninstalls a package with elevated privileges.
 ///
 /// # Errors
@@ -150,6 +164,8 @@ pub fn elevate_uninstall(
             pkg_opt = Some(p);
         }
     }
+
+    crate::pkg::uninstall::deactivate_services(&manifest, &version_dir);
 
     if let Some(pkg) = &pkg_opt
         && let Some(hooks) = &pkg.hooks
@@ -288,13 +304,10 @@ pub fn elevate_uninstall(
         std::fs::remove_dir_all(version_dir)?;
     }
 
-    if package_dir.exists() {
-        let _ = crate::pkg::service::cleanup_service(&manifest.name, scope);
-        if let Ok(mut entries) = std::fs::read_dir(&package_dir)
-            && entries.next().is_none()
-        {
-            std::fs::remove_dir_all(package_dir)?;
-        }
+    if let Ok(mut entries) = std::fs::read_dir(&package_dir)
+        && entries.next().is_none()
+    {
+        std::fs::remove_dir_all(package_dir)?;
     }
 
     let parent_id = format!(

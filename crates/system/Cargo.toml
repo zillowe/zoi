@@ -20,7 +20,6 @@ workspace = true
 [dependencies]
 zoi-core.workspace = true
 zoi-project.workspace = true
-zoi-install.workspace = true
 zoi-sandbox.workspace = true
 anyhow.workspace = true
 colored.workspace = true

@@ -14,7 +14,12 @@ use crate::pkg::service::{self, ServiceAction};
 
 /// The root service management command.
 #[derive(Parser, Debug)]
-#[command(long_about = "Manages background services for installed packages.")]
+#[command(long_about = "Manages the background services of installed \
+                        packages (their service{} block) through the \
+                        system's service manager: systemd or OpenRC, \
+                        launchd, or sc.exe. Start, stop and restart need a \
+                        running manager; in a --root only enable and disable \
+                        work.")]
 pub struct ServiceCommand {
     /// The specific service subcommand to execute.
     #[command(subcommand)]
@@ -104,18 +109,23 @@ pub fn run(args: ServiceCommand) -> Result<()> {
             let mut table = Table::new();
             table
                 .load_style(UTF8_FULL)
-                .set_header(vec!["Package", "Status"]);
+                .set_header(vec!["Package", "Service", "Status"]);
 
-            for (pkg, status) in services {
-                let status_cell = if status == "active" || status == "running" {
+            for (pkg, unit, status) in services {
+                let status_cell = if status == "active" || status == "enabled" {
                     status.green()
                 } else {
                     status.yellow()
                 };
-                table.add_row(vec![pkg.cyan(), status_cell.to_string().into()]);
+                table.add_row(vec![
+                    pkg.cyan().to_string(),
+                    unit,
+                    status_cell.to_string(),
+                ]);
             }
 
             println!("{table}");
+            println!("Service manager: {}", service::manager_name());
         }
     }
     Ok(())

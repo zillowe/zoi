@@ -4935,7 +4935,6 @@ dependencies = [
  "tempfile",
  "yescrypt",
  "zoi-core",
- "zoi-install",
  "zoi-project",
  "zoi-sandbox",
 ]

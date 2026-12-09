@@ -67,99 +67,34 @@ fn get_completions_root(
     }
 }
 
-/// Cleans up service unit files or Windows services associated with a package.
-fn cleanup_service(
-    package_name: &str,
-    scope: types::Scope
-) -> anyhow::Result<()> {
-    let service_name = format!("zoi-{package_name}");
-    let is_user = scope != types::Scope::System;
-
-    match std::env::consts::OS {
-        "linux" => {
-            let unit_path = if is_user {
-                let home = core_utils::get_user_home()
-                    .ok_or_else(|| anyhow!("Could not find home directory"))?;
-                sysroot::apply_sysroot(
-                    home.join(".config/systemd/user")
-                        .join(format!("{service_name}.service"))
-                )
-            } else {
-                sysroot::apply_sysroot(PathBuf::from(format!(
-                    "/etc/systemd/system/{service_name}.service",
-                )))
-            };
-            if unit_path.exists() {
-                println!("Removing service unit file: {}", unit_path.display());
-                fs::remove_file(&unit_path).map_err(|e| {
-                    anyhow!(
-                        "Failed to remove unit file: {}: {}",
-                        unit_path.display(),
-                        e
-                    )
-                })?;
-                if std::env::var("ZOI_TEST_SKIP_SERVICE_COMMANDS").is_err() {
-                    let mut cmd = std::process::Command::new("systemctl");
-                    if is_user {
-                        cmd.arg("--user");
-                    }
-                    cmd.arg("daemon-reload").status().map_err(|e| {
-                        anyhow!("Failed to run systemctl daemon-reload: {e}")
-                    })?;
-                }
-            }
-        }
-        "macos" => {
-            let plist_path = if is_user {
-                let home = core_utils::get_user_home()
-                    .ok_or_else(|| anyhow!("Could not find home directory"))?;
-                sysroot::apply_sysroot(
-                    home.join("Library/LaunchAgents")
-                        .join(format!("{service_name}.plist"))
-                )
-            } else {
-                sysroot::apply_sysroot(PathBuf::from(format!(
-                    "/Library/LaunchDaemons/{service_name}.plist",
-                )))
-            };
-            if plist_path.exists() {
-                println!(
-                    "Removing service plist file: {}",
-                    plist_path.display()
-                );
-                fs::remove_file(&plist_path).map_err(|e| {
-                    anyhow!(
-                        "Failed to remove plist file: {}: {}",
-                        plist_path.display(),
-                        e
-                    )
-                })?;
-            }
-        }
-        "windows" => {
-            let exists = {
-                let output = std::process::Command::new("sc")
-                    .arg("query")
-                    .arg(&service_name)
-                    .output()
-                    .map_err(|e| anyhow!("Failed to run sc query: {e}"))?;
-                output.status.success()
-            };
-            if std::env::var("ZOI_TEST_SKIP_SERVICE_COMMANDS").is_err()
-                && exists
-            {
-                println!("Removing Windows service: {service_name}");
-                std::process::Command::new("sc")
-                    .arg("delete")
-                    .arg(&service_name)
-                    .status()
-                    .map_err(|e| anyhow!("Failed to run sc delete: {e}"))?;
-            }
-        }
-        _ => {}
+/// Stops and disables a package's services before its files are removed
+/// (see `zoi_core::service::deactivate`). A failure is a warning: the
+/// package is removed either way.
+pub fn deactivate_services(
+    manifest: &types::InstallManifest,
+    version_dir: &std::path::Path
+) {
+    if manifest.service.is_none() {
+        return;
     }
-
-    Ok(())
+    // Other sub-packages of the same build keep a generated service.
+    let own = local::manifest_filename(manifest.sub_package.as_deref());
+    let others_remain = fs::read_dir(version_dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name != own
+                && name.starts_with("manifest")
+                && std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+    });
+    if let Err(e) = zoi_core::service::deactivate(manifest, others_remain) {
+        eprintln!(
+            "Warning: could not remove the service of '{}': {e}",
+            manifest.name
+        );
+    }
 }
 
 /// Returns the package source of a Zoi dependency string, or `None` for
@@ -1625,6 +1560,8 @@ fn run_with_options(
             return Err(anyhow::anyhow!("Escalated uninstallation failed."));
         }
     } else {
+        deactivate_services(&manifest, &version_dir);
+
         if let Some(hooks) = &pkg.hooks
             && let Err(e) =
                 hooks::run_hooks(hooks, hooks::HookType::PreRemove, scope)
@@ -1986,7 +1923,6 @@ fn run_with_options(
                 }
             }
             if !has_other_versions {
-                let _ = cleanup_service(&pkg.name, scope);
                 if !quiet {
                     println!(
                         "Removing package store: {}",
@@ -2159,7 +2095,6 @@ fn run_with_options(
                     }
                 }
                 if !has_versions {
-                    let _ = cleanup_service(&pkg.name, scope);
                     let latest_link = package_dir.join("latest");
                     if latest_link.is_symlink() {
                         let _ = fs::remove_file(&latest_link);

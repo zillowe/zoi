@@ -199,8 +199,12 @@ variables); without them Zoi warns and packages the files unstripped.
   *post_remove*. Each value is a command list, optionally keyed by OS.
 
 *service*(_table_)::
-  Define a background service managed through *zoi service*, with *run*,
-  *run_at_load*, *working_dir*, *env*, *log_path*, and *error_log_path*.
+  Declare the package's background service, set up at install and managed
+  through *zoi service*. *units* lists the service files the package ships,
+  by manager (*systemd*, *openrc*, *launchd*, *windows*); *run* is a
+  command Zoi generates a service for instead, with *working_dir*, *env*,
+  *log_path* and *error_log_path*. *run_at_load* enables and starts it on
+  its first install.
 
 == Lifecycle functions
 

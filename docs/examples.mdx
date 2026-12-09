@@ -67,11 +67,12 @@ metadata({
   types = { "pre-compiled" }
 })
 
--- Define the background service
+-- Define the background service. Zoi writes a `zoi-redis-server` unit for
+-- it; a package that ships its own unit would list it in `units` instead.
 service({
   -- Command to run the daemon
   run = "${pkgstore}/bin/redis-server ${pkgstore}/etc/redis.conf",
-  -- Start automatically at boot/login
+  -- Enable and start it on its first install
   run_at_load = true,
   working_dir = "${pkgstore}",
   env = {

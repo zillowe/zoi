@@ -1521,6 +1521,19 @@ pub fn install_prepared_node(
     let needs_escalation =
         zoi_core::utils::system_scope_needs_escalation(pkg.scope);
 
+    // A first install enables a `run_at_load` service; an upgrade only
+    // restarts it.
+    let fresh_install = !pkg.install_private
+        && local::is_package_installed(
+            &pkg.name,
+            Some(&pkg.repo),
+            sub_package_to_install.as_deref(),
+            pkg.scope
+        )
+        .ok()
+        .flatten()
+        .is_none();
+
     let install_manifest = if needs_escalation {
         let escalator =
             zoi_core::utils::get_privilege_escalator().ok_or_else(|| {
@@ -1744,6 +1757,27 @@ pub fn install_prepared_node(
         )?;
     }
 
+    // Services start after the hooks, which may create what they need.
+    if record && !pkg.install_private && install_manifest.service.is_some() {
+        if let Some(pb) = &step_pb {
+            pb.set_message("Setting up services...");
+        }
+        let setup = || {
+            if needs_escalation {
+                activate_services_escalated(&install_manifest, fresh_install);
+            } else {
+                crate::service::activate_or_warn(
+                    &install_manifest,
+                    fresh_install
+                );
+            }
+        };
+        match step_pb.as_ref().or(main_pb.as_ref()) {
+            Some(pb) => pb.suspend(setup),
+            None => setup()
+        }
+    }
+
     // Condensed output leaves no line per installed package.
     for pb in [main_pb, step_pb].into_iter().flatten() {
         if is_quiet() {
@@ -1756,6 +1790,41 @@ pub fn install_prepared_node(
     util::send_telemetry("install", pkg, handle, Some(install_method));
 
     Ok(install_manifest)
+}
+
+/// Sets up a system package's services as root, through
+/// `zoi helper activate-services`, when this process is not root. A failure
+/// is a warning: the package is installed either way.
+fn activate_services_escalated(manifest: &types::InstallManifest, fresh: bool) {
+    let run = || -> Result<()> {
+        let escalator = zoi_core::utils::get_privilege_escalator()
+            .ok_or_else(|| anyhow!("neither 'sudo' nor 'doas' was found"))?;
+        let mut temp_file = tempfile::NamedTempFile::new()?;
+        temp_file.write_all(serde_json::to_string(manifest)?.as_bytes())?;
+        let mut cmd = std::process::Command::new(escalator);
+        cmd.arg(std::env::current_exe()?);
+        if let Some(root) = zoi_core::sysroot::get_sysroot() {
+            cmd.arg("--root").arg(root);
+        }
+        cmd.arg("helper")
+            .arg("activate-services")
+            .arg("--manifest-json")
+            .arg(temp_file.path());
+        if fresh {
+            cmd.arg("--fresh");
+        }
+        if cmd.status()?.success() {
+            Ok(())
+        } else {
+            Err(anyhow!("the helper failed"))
+        }
+    };
+    if let Err(e) = run() {
+        eprintln!(
+            "Warning: could not set up the service of '{}': {e}",
+            manifest.name
+        );
+    }
 }
 
 /// Performs both preparation and execution phases for an install node.

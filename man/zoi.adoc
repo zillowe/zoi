@@ -570,13 +570,19 @@ completions for that shell.
 == Services and the system
 
 *service*, *svc* _SUBCOMMAND_::
-  Manage background services declared by installed packages.
+  Manage the background services declared by installed packages, through
+  the system's service manager (systemd, OpenRC, launchd or sc.exe).
+  Services a package ships are managed as they are; for a command, Zoi
+  generates a *zoi-*_PACKAGE_ service at install. Installing with
+  *run_at_load* enables and starts a service, upgrading restarts it if it
+  runs, and uninstalling stops and disables it. In a *--root* only
+  *enable* and *disable* work.
 
-*start* _PACKAGE_:: Start a service. *stop* _PACKAGE_:: Stop a service.
-*restart* _PACKAGE_:: Restart a service. *status* _PACKAGE_:: Show service
-status. *enable* _PACKAGE_:: Start the service at boot.
-*disable* _PACKAGE_:: Do not start the service at boot. *list*, *ls*::
-List packages that define a service and their status.
+*start* _PACKAGE_:: Start a package's services. *stop* _PACKAGE_:: Stop
+them. *restart* _PACKAGE_:: Restart them. *status* _PACKAGE_:: Show their
+status. *enable* _PACKAGE_:: Start them at boot, and now.
+*disable* _PACKAGE_:: Stop them, and not at boot. *list*, *ls*::
+List each package's services, their state and the service manager.
 
 *home* _SUBCOMMAND_ (ZoiOS only)::
   Manage declarative user environments.

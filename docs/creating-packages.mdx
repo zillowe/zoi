@@ -624,44 +624,78 @@ Supported `type` values are `update`, `change`, and `vulnerability`.
 
 ## 9. Services
 
-Zoi can manage background services for your packages using the `service{...}` block. This is ideal for databases, web servers, or any other long-running process.
+The `service{...}` block declares a package's background service: a daemon, a database, a web server. Zoi drives the system's own service manager for it: systemd or OpenRC on Linux, launchd on macOS, and the service control manager (`sc.exe`) on Windows. A package either ships its own service files, which Zoi only manages, or gives a command Zoi writes a service for.
 
-When a package with a `service` block is installed, Zoi can automatically generate the appropriate configuration for your system's native service manager (`systemd`, `launchd`, or `sc.exe`).
+### Services the package ships
 
-### Service Definition
+Most system daemons install their own unit files or init scripts. List them in `units`, by service manager; Zoi uses the list for the manager the system runs:
 
 ```lua
 service({
-  -- The command to run the service
+  units = {
+    systemd = { "sshd.service", "sshd.socket" },
+    openrc = { "sshd" },
+  },
+  -- Enable and start the service on its first install.
+  run_at_load = false,
+})
+```
+
+- Keys are `systemd` (unit names; `.service` is added when a name has no suffix), `openrc` (init scripts in `/etc/init.d`), `launchd` (labels of plists in `/Library/LaunchDaemons`) and `windows` (service names).
+- A unit belongs to the (sub-)package that installs its file. In a split package, each sub-package manages only the units it ships.
+- Shipped services run system-wide, so the package must be installed in the system scope.
+
+### Services Zoi generates
+
+For a program that ships no service file, give its command in `run`. Zoi writes `zoi-<package>.service` (a systemd unit), `zoi-<package>.plist` (launchd) or registers a Windows service:
+
+```lua
+service({
+  -- The command to run, on one line. systemd runs it without a shell;
+  -- launchd runs it through /bin/sh.
   run = "${pkgstore}/bin/my-daemon --config ${pkgstore}/etc/config.yaml",
-  -- Whether to start the service automatically on boot/login
+  -- Enable and start the service on its first install.
   run_at_load = true,
-  -- The working directory for the service
+  -- The working directory for the service.
   working_dir = "${pkgstore}",
-  -- Environment variables for the service
+  -- Environment variables for the service.
   env = {
     DEBUG = "false",
     PORT = "8080"
   },
-  -- Paths for standard and error output logs
+  -- Paths for standard and error output logs.
   log_path = "/var/log/my-daemon.log",
   error_log_path = "/var/log/my-daemon.err.log"
 })
 ```
 
+- `${pkgstore}` is the package's current store directory, so the unit keeps working across upgrades. `${usrroot}` and `${usrhome}` work too.
+- System-scope packages get system services (`/etc/systemd/system`, `/Library/LaunchDaemons`); user-scope ones get user services (`~/.config/systemd/user`, `~/Library/LaunchAgents`).
+- OpenRC has no generated services: a package that supports OpenRC ships an init script and lists it in `units.openrc`.
+- A block may have both `units` and `run`: the shipped units are used where the manager has some, the generated service everywhere else.
+
+Zoi checks the block when it reads the recipe: it needs `run` or `units`, the managers must be known, unit names must be plain names, and every value must be a single line.
+
+### What install, upgrade and uninstall do
+
+- **First install:** a generated service is written. With `run_at_load`, the services are enabled and started.
+- **Upgrade:** a generated service is rewritten, and services that are running are restarted. Enablement is left as the user set it.
+- **Uninstall:** the services are stopped and disabled before the package's files are removed, and a generated service is deleted.
+- **Installing into another root** (`--root`, image builds) or a chroot: the service manager is not running there, so services are only enabled or disabled, and start when that system boots.
+
 ### Managing Services
 
-Once a package with a service is installed, you can manage it using the `zoi service` command:
+Once a package with a service is installed, manage it with `zoi service`:
 
 - `zoi service start <package>`
 - `zoi service stop <package>`
 - `zoi service restart <package>`
 - `zoi service status <package>`
-- `zoi service list`
+- `zoi service enable <package>` (start at boot, and now)
+- `zoi service disable <package>` (stop, and not at boot)
+- `zoi service list`: each package's services and their state, and the service manager in use.
 
-Zoi refreshes its managed unit or plist whenever you run a service action, so
-service settings changed by a package update are applied without manually
-removing the previous definition.
+Starting, stopping and restarting need a running service manager; in a `--root` only `enable` and `disable` work.
 
 ---
 
