@@ -205,7 +205,8 @@ pub fn previous_versions(
 /// dependencies...), not the newer recipe with another version number,
 /// which would name an archive with the wrong epoch or contents. What the
 /// resolver decided for the node (its repository, scope, sub-package and
-/// whether it is a private install) is kept.
+/// whether it is a private install) is kept, and its dependencies are the
+/// old recipe's runtime dependencies, with the options chosen for the node.
 fn node_for_previous(node: &InstallNode, old: types::Package) -> InstallNode {
     let mut candidate = node.clone();
     let mut pkg = old;
@@ -218,8 +219,84 @@ fn node_for_previous(node: &InstallNode, old: types::Package) -> InstallNode {
     }
     candidate.revision.clone_from(&pkg.revision);
     candidate.description.clone_from(&pkg.description);
+    candidate.dependencies = runtime_requirements(node, &pkg);
     candidate.pkg = pkg;
     candidate
+}
+
+/// The runtime dependencies `pkg` declares for `node`'s sub-package and
+/// options, written as the resolver writes a node's dependencies (Zoi ones as
+/// `source[@version]`, others as given).
+fn runtime_requirements(
+    node: &InstallNode,
+    pkg: &types::Package
+) -> Vec<String> {
+    let Some(dependencies) = &pkg.dependencies else {
+        return Vec::new();
+    };
+    dependencies
+        .resolve(
+            &node.chosen_options,
+            &node.chosen_optionals,
+            node.sub_package.as_deref(),
+            false,
+            None
+        )
+        .runtime
+        .into_iter()
+        .map(|requirement| {
+            match zoi_deps::parse_dependency_string(&requirement) {
+                Ok(parsed) if parsed.manager == "zoi" => {
+                    parsed.version_str.as_ref().map_or_else(
+                        || parsed.package.to_string(),
+                        |v| format!("{}@{v}", parsed.package)
+                    )
+                }
+                _ => requirement
+            }
+        })
+        .collect()
+}
+
+/// The names of the Zoi packages among `requirements`.
+fn zoi_dependency_names(requirements: &[String]) -> Vec<String> {
+    requirements
+        .iter()
+        .filter_map(|requirement| {
+            let parsed = zoi_deps::parse_dependency_string(requirement).ok()?;
+            if parsed.manager != "zoi" {
+                return None;
+            }
+            zoi_resolver::resolve::parse_source_string(parsed.package)
+                .ok()
+                .map(|request| request.name)
+        })
+        .collect()
+}
+
+/// The Zoi dependencies of the earlier build `candidate` that this install
+/// does not provide: neither a dependency of the build it replaces (so in
+/// the install's graph) nor already installed in its scope.
+fn unmet_dependencies(
+    node: &InstallNode,
+    candidate: &InstallNode
+) -> Vec<String> {
+    let planned = zoi_dependency_names(&node.dependencies);
+    zoi_dependency_names(&candidate.dependencies)
+        .into_iter()
+        .filter(|name| {
+            !planned.contains(name)
+                && zoi_resolver::local::is_package_installed(
+                    name,
+                    None,
+                    None,
+                    node.pkg.scope
+                )
+                .ok()
+                .flatten()
+                .is_none()
+        })
+        .collect()
 }
 
 /// For a `--pure` sysroot: when `node`'s archive is missing from the
@@ -250,6 +327,19 @@ pub fn last_published_fallback(
     for old in previous {
         let version = old.version.clone()?;
         let candidate = node_for_previous(node, old);
+        // Installing it without a package it needs would leave the sysroot
+        // broken: an older build is tried instead.
+        let unmet = unmet_dependencies(node, &candidate);
+        if !unmet.is_empty() {
+            eprintln!(
+                "{} {} {version} needs {}, which this install does not \
+                 provide; trying an earlier version.",
+                "::".bold().yellow(),
+                node.pkg.name.cyan(),
+                unmet.join(", ")
+            );
+            continue;
+        }
         let Ok(Some(info)) = crate::util::find_prebuilt_info(&candidate) else {
             continue;
         };
@@ -339,5 +429,61 @@ mod tests {
         assert_eq!(candidate.pkg.scope, types::Scope::System);
         assert_eq!(candidate.pkg.sub_package.as_deref(), Some("dev"));
         assert_eq!(candidate.store_version(), "2.40-3");
+    }
+
+    #[test]
+    fn a_previous_build_brings_its_own_dependencies() {
+        let deps = |list: &[&str]| types::Dependencies {
+            runtime: Some(types::DependencyGroup::Simple(
+                list.iter().map(ToString::to_string).collect()
+            )),
+            build: None,
+            test: None
+        };
+        let node = InstallNode {
+            pkg: types::Package {
+                name: "tool".to_string(),
+                version: Some("2.0".to_string()),
+                dependencies: Some(deps(&["zoi:@core/libnew>=2"])),
+                ..Default::default()
+            },
+            version: "2.0".to_string(),
+            revision: "1".to_string(),
+            sub_package: None,
+            repo_type: "official".to_string(),
+            description: String::new(),
+            reason: types::InstallReason::Direct,
+            source: String::new(),
+            registry_handle: "zoidberg".to_string(),
+            chosen_options: Vec::new(),
+            chosen_optionals: Vec::new(),
+            dependencies: vec!["@core/libnew@>=2".to_string()],
+            git_sha: None
+        };
+        let older = types::Package {
+            name: "tool".to_string(),
+            version: Some("1.0".to_string()),
+            dependencies: Some(deps(&[
+                "zoi:@core/libnew>=1",
+                "zoi:@core/zz-not-installed-anywhere"
+            ])),
+            ..Default::default()
+        };
+
+        let candidate = node_for_previous(&node, older);
+
+        assert_eq!(
+            candidate.dependencies,
+            vec![
+                "@core/libnew@>=1".to_string(),
+                "@core/zz-not-installed-anywhere".to_string()
+            ]
+        );
+        // libnew is in the install's graph; the other one is provided by
+        // nothing, so this build is passed over.
+        assert_eq!(
+            unmet_dependencies(&node, &candidate),
+            vec!["zz-not-installed-anywhere".to_string()]
+        );
     }
 }
