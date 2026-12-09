@@ -37,7 +37,38 @@ pub enum HelperCommands {
     /// Internal: Set up an installed system package's services (requires
     /// root)
     #[command(hide = true)]
-    ActivateServices(ActivateServicesCommand)
+    ActivateServices(ActivateServicesCommand),
+
+    /// Internal: Run the steps after a system-scope transaction (global
+    /// hooks, alternatives, kernel pipeline) as root
+    #[command(hide = true)]
+    PostTransaction(PostTransactionCommand),
+
+    /// Internal: Finish a system-scope upgrade in the store (configuration,
+    /// install reasons, old versions, post-upgrade hooks) as root
+    #[command(hide = true)]
+    FinishUpgrade(InputJsonCommand),
+
+    /// Internal: Run a system package's pre-upgrade hooks as root
+    #[command(hide = true)]
+    PreUpgradeHooks(InputJsonCommand)
+}
+
+/// Arguments for internal helpers that read one JSON input file.
+#[derive(Parser, Debug)]
+pub struct InputJsonCommand {
+    /// Path to the JSON input written by the unprivileged Zoi
+    #[arg(long)]
+    pub input_json: std::path::PathBuf
+}
+
+/// Arguments for the escalated post-transaction command.
+#[derive(Parser, Debug)]
+pub struct PostTransactionCommand {
+    /// Path to the JSON file with the transaction's changed files and
+    /// packages and its operation
+    #[arg(long)]
+    pub input_json: std::path::PathBuf
 }
 
 /// Arguments for the escalated service setup command.
@@ -77,9 +108,16 @@ pub struct ElevateUninstallCommand {
     /// Path to the JSON file containing the serialized `InstallManifest`
     #[arg(long)]
     pub manifest_json: std::path::PathBuf,
+    /// The stored version to activate once the active one is removed
+    /// (rollback); without it the package is removed completely
+    #[arg(long)]
+    pub activate: Option<String>,
     /// Automatically answer yes to prompts
     #[arg(long)]
-    pub yes: bool
+    pub yes: bool,
+    /// Print nothing but warnings and errors
+    #[arg(long)]
+    pub quiet: bool
 }
 
 /// Arguments for the get-hash command.
@@ -138,6 +176,24 @@ pub fn run(args: HelperCommand) -> Result<()> {
         }
         HelperCommands::ActivateServices(cmd) => {
             crate::pkg::helper::activate_services(&cmd)
+        }
+        HelperCommands::PostTransaction(cmd) => {
+            crate::cmd::post_transaction::run_from_helper(&cmd.input_json)
+        }
+        HelperCommands::FinishUpgrade(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            crate::cmd::update::finish_upgrades_in_store(&serde_json::from_str(
+                &input
+            )?)
+        }
+        HelperCommands::PreUpgradeHooks(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            let hooks: crate::pkg::types::Hooks = serde_json::from_str(&input)?;
+            crate::pkg::hooks::run_hooks(
+                &hooks,
+                crate::pkg::hooks::HookType::PreUpgrade,
+                crate::pkg::types::Scope::System
+            )
         }
     }
 }

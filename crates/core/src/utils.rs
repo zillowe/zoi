@@ -442,13 +442,189 @@ pub fn get_system_bin_dir() -> PathBuf {
     crate::sysroot::apply_sysroot(path)
 }
 
-/// Returns the directory used for user shell-completion files.
+/// Returns the user's home directory as seen in the target root: the home
+/// directory of the invoking user ([`get_user_home`]) inside the sysroot,
+/// when one is set. `${usrhome}` files, user shims and user completions all
+/// land here, so a `--root` install never writes into the host's home.
+#[must_use]
+pub fn get_target_user_home() -> Option<PathBuf> {
+    get_user_home().map(crate::sysroot::apply_sysroot)
+}
+
+/// Returns the directory used for user shell-completion files of `shell`:
+/// one the shell reads by itself where there is such a directory.
+///
+/// - bash: `$XDG_DATA_HOME/bash-completion/completions` (bash-completion's user
+///   directory)
+/// - fish: `$XDG_DATA_HOME/fish/vendor_completions.d`
+/// - others (zsh, elvish, ...): Zoi's own `pkgs/shell/<shell>` in its data
+///   directory; zsh needs it in `$fpath` (`zoi shell zsh` prints the line).
 ///
 /// # Errors
 ///
 /// Returns an error if the user data directory cannot be determined.
 pub fn get_user_completions_dir(shell: &str) -> Result<PathBuf> {
+    let data_home = || -> Result<PathBuf> {
+        let root = xdg_or_platform_dir(
+            "XDG_DATA_HOME",
+            dirs::data_local_dir,
+            |home| home.join(".local/share")
+        )?;
+        Ok(crate::sysroot::apply_sysroot(root))
+    };
+    if cfg!(unix) {
+        match shell {
+            "bash" => {
+                return Ok(data_home()?
+                    .join("bash-completion")
+                    .join("completions"));
+            }
+            "fish" => {
+                return Ok(data_home()?
+                    .join("fish")
+                    .join("vendor_completions.d"));
+            }
+            _ => {}
+        }
+    }
+    get_legacy_user_completions_dir(shell)
+}
+
+/// Returns the per-shell directory in Zoi's data directory that held every
+/// user completion before they were linked where the shells read them
+/// (`pkgs/shell/<shell>`). Uninstall still cleans it up.
+///
+/// # Errors
+///
+/// Returns an error if the user data directory cannot be determined.
+pub fn get_legacy_user_completions_dir(shell: &str) -> Result<PathBuf> {
     Ok(get_user_data_dir()?.join("pkgs").join("shell").join(shell))
+}
+
+/// Returns the directory used for system-wide shell-completion files of
+/// `shell`, inside the sysroot when one is set: the shells' own vendor
+/// directories (`/usr/share/bash-completion/completions`,
+/// `/usr/share/zsh/site-functions`, `/usr/share/fish/vendor_completions.d`,
+/// `/usr/share/elvish/lib`), and `<zoi completions>/<shell>` for any other
+/// shell (`/usr/share/zoi/completions` on `ZoiOS`, `/usr/local/share/...`
+/// elsewhere).
+#[must_use]
+pub fn get_system_completions_dir(shell: &str) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        return crate::sysroot::apply_sysroot(PathBuf::from(format!(
+            "C:\\ProgramData\\zoi\\pkgs\\shell\\{shell}"
+        )));
+    }
+    let path = match shell {
+        "bash" => PathBuf::from("/usr/share/bash-completion/completions"),
+        "zsh" => PathBuf::from("/usr/share/zsh/site-functions"),
+        "fish" => PathBuf::from("/usr/share/fish/vendor_completions.d"),
+        "elvish" => PathBuf::from("/usr/share/elvish/lib"),
+        _ => legacy_system_completions_root().join(shell)
+    };
+    crate::sysroot::apply_sysroot(path)
+}
+
+/// Where completions of shells without a vendor directory go system-wide
+/// (`<root>/<shell>`), before the sysroot.
+fn legacy_system_completions_root() -> PathBuf {
+    if is_zoios() {
+        PathBuf::from("/usr/share/zoi/completions")
+    } else {
+        PathBuf::from("/usr/local/share/zoi/completions")
+    }
+}
+
+/// Returns the directory a package's shell completions for `shell` are
+/// linked into in `scope` (see [`get_user_completions_dir`] and
+/// [`get_system_completions_dir`]); a project keeps them in
+/// `.zoi/pkgs/shell/<shell>`.
+///
+/// # Errors
+///
+/// Returns an error if the user data or current directory cannot be
+/// determined.
+pub fn get_completions_dir(
+    scope: crate::types::Scope,
+    shell: &str
+) -> Result<PathBuf> {
+    match scope {
+        crate::types::Scope::User => get_user_completions_dir(shell),
+        crate::types::Scope::System => Ok(get_system_completions_dir(shell)),
+        crate::types::Scope::Project => Ok(std::env::current_dir()?
+            .join(".zoi")
+            .join("pkgs")
+            .join("shell")
+            .join(shell))
+    }
+}
+
+/// Every directory older versions of Zoi linked package completions of
+/// `shell` into, as `<dir>/<package>/<file>`, for `scope`. Uninstall removes
+/// links of that layout too.
+#[must_use]
+pub fn legacy_completions_dirs(
+    scope: crate::types::Scope,
+    shell: &str
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    match scope {
+        crate::types::Scope::User => {
+            dirs.extend(get_legacy_user_completions_dir(shell));
+        }
+        crate::types::Scope::System => {
+            dirs.push(get_system_completions_dir(shell));
+            for root in [
+                "/usr/share/zoi/completions",
+                "/usr/local/share/zoi/completions"
+            ] {
+                dirs.push(crate::sysroot::apply_sysroot(PathBuf::from(root)));
+            }
+        }
+        crate::types::Scope::Project => {
+            dirs.extend(get_completions_dir(scope, shell));
+        }
+    }
+    dirs.dedup();
+    dirs
+}
+
+/// The form a path a package installs is recorded in (`installed_files`, the
+/// file index): `${usrroot}/...` for a path in the (sys)root in system
+/// scope, `${usrhome}/...` for one in the user's home, otherwise the
+/// absolute path.
+#[must_use]
+pub fn tracked_path(path: &Path, scope: crate::types::Scope) -> String {
+    let rel = |base: &Path| {
+        path.strip_prefix(base)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+    };
+    if scope == crate::types::Scope::System
+        && let Some(r) = rel(&crate::sysroot::apply_sysroot(PathBuf::from("/")))
+    {
+        return format!("${{usrroot}}/{r}");
+    }
+    if let Some(home) = get_target_user_home()
+        && let Some(r) = rel(&home)
+    {
+        return format!("${{usrhome}}/{r}");
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// The executable a shim links to: this Zoi (`current_exe`), or, while
+/// installing into a sysroot, the target's own `/usr/bin/zoi`, since the
+/// host's executable does not exist once the target is booted.
+///
+/// # Errors
+///
+/// Returns an error if the current executable cannot be determined.
+pub fn shim_target() -> std::io::Result<PathBuf> {
+    if crate::sysroot::get_sysroot().is_some() {
+        return Ok(PathBuf::from("/usr/bin/zoi"));
+    }
+    std::env::current_exe()
 }
 
 /// Returns the platform-native directory for system-wide Zoi data.
@@ -849,10 +1025,24 @@ pub fn is_zoios() -> bool {
 }
 
 /// Resolves the default installation scope based on the current environment.
+///
+/// A `zoi.lua` in the current directory selects the project scope. This
+/// does not evaluate the file, so it cannot see `project.config.local`;
+/// callers that can evaluate it use `zoi_project::config::
+/// resolve_fallback_scope`, which falls back to [`resolve_global_scope`]
+/// for a project that sets `local = false`.
 pub fn resolve_fallback_scope() -> crate::types::Scope {
     if std::path::Path::new("zoi.lua").exists() {
         crate::types::Scope::Project
-    } else if is_zoios() {
+    } else {
+        resolve_global_scope()
+    }
+}
+
+/// The scope packages go to outside a project: the system on `ZoiOS`, the
+/// user elsewhere.
+pub fn resolve_global_scope() -> crate::types::Scope {
+    if is_zoios() {
         crate::types::Scope::System
     } else {
         crate::types::Scope::User
@@ -1915,13 +2105,14 @@ pub fn expand_placeholders(
     if expanded.is_empty() {
         expanded = root;
     }
-    if let Some(home_dir) = get_user_home() {
+    // The home directory in the target root, as install writes it.
+    if let Some(home_dir) = get_target_user_home() {
         expanded = expanded.replace("${usrhome}", &home_dir.to_string_lossy());
     }
 
     let applications_dir = match scope {
         crate::types::Scope::System => PathBuf::from("/Applications"),
-        crate::types::Scope::User => get_user_home().map_or_else(
+        crate::types::Scope::User => get_target_user_home().map_or_else(
             || PathBuf::from("/Applications"),
             |h| h.join("Applications")
         ),

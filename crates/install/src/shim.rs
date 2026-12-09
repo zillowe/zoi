@@ -30,43 +30,9 @@ pub fn run_shim(
 
     #[cfg(target_os = "linux")]
     {
-        let mut current = bin_path.parent();
-        let mut manifest: Option<zoi_core::types::InstallManifest> = None;
-        let mut pkg_version_dir = None;
-
-        while let Some(path) = current {
-            let mut manifest_path = None;
-            if let Ok(entries) = fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with("manifest")
-                        && std::path::Path::new(&name)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml"))
-                    {
-                        manifest_path = Some(entry.path());
-                        break;
-                    }
-                }
-            }
-
-            if let Some(mp) = manifest_path
-                && let Ok(content) = fs::read_to_string(mp)
-                && let Ok(m) = serde_yaml::from_str::<
-                    zoi_core::types::InstallManifest
-                >(&content)
-            {
-                manifest = Some(m);
-                pkg_version_dir = Some(path.to_path_buf());
-                break;
-            }
-            current = path.parent();
-        }
-
-        if let Some(m) = manifest
+        if let Some((m, version_dir)) = owning_manifest(&bin_path)
             && let Some(sandbox) = m.sandbox
             && sandbox.enabled
-            && let Some(version_dir) = pkg_version_dir
         {
             use std::os::unix::process::CommandExt;
             let mut cmd = sandbox::wrap_command(
@@ -98,6 +64,53 @@ pub fn run_shim(
         let status = child.wait()?;
         std::process::exit(status.code().unwrap_or(0));
     }
+}
+
+/// Finds the install manifest of the package that ships `bin_path`: the
+/// nearest directory above it holding store manifests (`manifest.json`,
+/// `manifest-<sub>.json`, or a legacy YAML one) is its version directory.
+/// Of a split package's manifests there, the one listing the program wins.
+///
+/// Returns the manifest and its version directory.
+#[cfg(target_os = "linux")]
+fn owning_manifest(
+    bin_path: &std::path::Path
+) -> Option<(zoi_core::types::InstallManifest, PathBuf)> {
+    let mut current = bin_path.parent();
+    while let Some(dir) = current {
+        let mut manifests: Vec<zoi_core::types::InstallManifest> =
+            fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    name.starts_with("manifest")
+                        && std::path::Path::new(&name).extension().is_some_and(
+                            |ext| {
+                                ext.eq_ignore_ascii_case("json")
+                                    || ext.eq_ignore_ascii_case("yaml")
+                            }
+                        )
+                })
+                .filter_map(|entry| {
+                    local::read_store_manifest(&entry.path()).ok()
+                })
+                .collect();
+        if !manifests.is_empty() {
+            let rel = bin_path
+                .strip_prefix(dir)
+                .map(|r| format!("${{pkgstore}}/{}", r.to_string_lossy()))
+                .unwrap_or_default();
+            let index = manifests
+                .iter()
+                .position(|m| m.installed_files.contains(&rel))
+                .unwrap_or(0);
+            return Some((manifests.swap_remove(index), dir.to_path_buf()));
+        }
+        current = dir.parent();
+    }
+    None
 }
 
 /// Resolves a binary name to its installed path in the Zoi store.
@@ -294,7 +307,13 @@ fn get_desired_version(
         return Ok(Some(v));
     }
 
-    if let Ok(project_cfg) = project::config::load() {
+    // The nearest zoi.lua, here or in a parent directory, as for
+    // `.tool-versions`.
+    if let Some(project_cfg) = env::current_dir()
+        .ok()
+        .and_then(|dir| project::config::find_project_root(&dir))
+        .and_then(|root| project::config::load_from(&root).ok())
+    {
         for pkg_spec in project_cfg.pkgs {
             if let Ok(req) = resolve::parse_source_string(&pkg_spec) {
                 let is_match = req.name == bin_name || {
@@ -378,25 +397,28 @@ fn search_store_for_version(
                 }
 
                 if version != "latest" && !version.is_empty() {
-                    let version_dir = path.join(version);
-                    if version_dir.exists()
-                        && let Some(p) = find_bin_in_dir(&version_dir, bin_name)
-                    {
-                        return Ok(Some(p));
-                    }
-
+                    // The newest installed build the request accepts.
+                    let mut candidates = Vec::new();
                     for v_entry in fs::read_dir(&path)? {
                         let v_entry = v_entry?;
                         let v_name =
                             v_entry.file_name().to_string_lossy().to_string();
-                        if v_name.starts_with(version)
-                            && v_name != "latest"
+                        if v_name != "latest"
                             && v_name != "dependents"
+                            && v_entry.path().is_dir()
+                            && store_version_matches(&v_name, version)
                         {
-                            let v_dir = path.join(v_name);
-                            if let Some(p) = find_bin_in_dir(&v_dir, bin_name) {
-                                return Ok(Some(p));
-                            }
+                            candidates.push(v_name);
+                        }
+                    }
+                    candidates.sort_by(|a, b| {
+                        store_full_version(b).cmp(&store_full_version(a))
+                    });
+                    for v_name in candidates {
+                        if let Some(p) =
+                            find_bin_in_dir(&path.join(&v_name), bin_name)
+                        {
+                            return Ok(Some(p));
                         }
                     }
                 }
@@ -404,6 +426,41 @@ fn search_store_for_version(
         }
     }
     Ok(None)
+}
+
+/// The epoch, version and revision of a store directory name
+/// (`[epoch_]version-revision`).
+fn store_full_version(dir_name: &str) -> zoi_core::version::FullVersion<'_> {
+    let (epoch, rest) = zoi_core::version::split_epoch(dir_name);
+    let (version, revision) = zoi_core::version::split_revision(rest);
+    zoi_core::version::FullVersion::new(epoch, version, revision.unwrap_or("1"))
+}
+
+/// Whether the store directory `dir_name` holds a build the version
+/// request `spec` accepts.
+///
+/// `spec` is what a project pins: an exact version (`20.11.1`), a full
+/// store version (`20.11.1-2`), a partial version standing for every
+/// version under it (`20`, `20.11`, never `200`), or a range (`^20`,
+/// `>=18 <21`, `~1.2`).
+fn store_version_matches(dir_name: &str, spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    if dir_name == spec {
+        return true;
+    }
+    let full = store_full_version(dir_name);
+    if full.version == spec {
+        return true;
+    }
+    if spec.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        && !spec.ends_with('.')
+    {
+        return full.version.starts_with(&format!("{spec}."));
+    }
+    zoi_core::version::version_in_range(spec, full) == Some(true)
 }
 
 /// Finds a binary in a directory, checking `bin/` first and then walking the
@@ -427,21 +484,74 @@ fn find_bin_in_dir(dir: &std::path::Path, bin_name: &str) -> Option<PathBuf> {
         .map(|entry| entry.path().to_path_buf())
 }
 
-/// Creates a shim for the current Zoi executable at the specified path.
+/// Creates a shim at the specified path: a link to this Zoi, or to the
+/// target's `/usr/bin/zoi` in a sysroot (see `utils::shim_target`).
 ///
 /// # Errors
 ///
 /// Returns an error if the current executable path cannot be determined
 /// or if creating the symbolic link fails.
 pub fn create_shim(link_path: &std::path::Path) -> Result<()> {
-    let zoi_exe = env::current_exe()?;
+    let zoi_exe = zoi_core::utils::shim_target()?;
     symlink_file(&zoi_exe, link_path)
         .map_err(|e| anyhow!("Failed to create shim: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::find_tool_versions_version_from;
+    use super::{find_tool_versions_version_from, store_version_matches};
+
+    /// Ranges and partial versions select the installed builds they accept,
+    /// and nothing else: `20` is not `200`, `^20` is not `21`.
+    #[test]
+    fn store_versions_match_exact_partial_and_ranges() {
+        assert!(store_version_matches("20.11.1-1", "20.11.1"));
+        assert!(store_version_matches("20.11.1-2", "20.11.1-2"));
+        assert!(store_version_matches("20.11.1-1", "20"));
+        assert!(store_version_matches("20.11.1-1", "20.11"));
+        assert!(!store_version_matches("200.1.0-1", "20"));
+        assert!(store_version_matches("20.11.1-1", "^20"));
+        assert!(!store_version_matches("21.0.0-1", "^20"));
+        assert!(store_version_matches("20.11.1-1", ">=18"));
+        assert!(!store_version_matches("16.0.0-1", ">=18"));
+        assert!(store_version_matches("1_2.0.0-1", "2.0.0"));
+        assert!(!store_version_matches("20.11.1-1", "lts"));
+    }
+
+    /// The manifest of the sub-package shipping a program is found next to
+    /// it in JSON, as current stores write it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_program_finds_its_json_manifest() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let version_dir = dir.path().join("1.0.0-1");
+        let bin = version_dir.join("bin").join("tool");
+        std::fs::create_dir_all(version_dir.join("bin")).expect("mkdir");
+        std::fs::write(&bin, "").expect("write");
+        for (file, sub, listed) in [
+            ("manifest-libs.json", "libs", "${pkgstore}/lib/x.so"),
+            ("manifest-main.json", "main", "${pkgstore}/bin/tool")
+        ] {
+            let manifest = serde_json::json!({
+                "name": "pkg",
+                "version": "1.0.0",
+                "sub_package": sub,
+                "repo": "core",
+                "registry_handle": "zoidberg",
+                "package_type": "package",
+                "reason": "Direct",
+                "scope": "user",
+                "bins": null,
+                "installed_files": [listed]
+            });
+            std::fs::write(version_dir.join(file), manifest.to_string())
+                .expect("write");
+        }
+        let (manifest, found_dir) =
+            super::owning_manifest(&bin).expect("manifest should be found");
+        assert_eq!(manifest.sub_package.as_deref(), Some("main"));
+        assert_eq!(found_dir, version_dir);
+    }
 
     /// Looks up `bin` in a scratch directory holding the given
     /// `.tool-versions` contents.

@@ -103,6 +103,15 @@ fn db_package(name: &str, bins: Option<Vec<&str>>) -> types::Package {
     }
 }
 
+/// Puts a shim at `path`: a link to a Zoi executable, as install makes.
+/// Uninstall removes nothing else from the bin directory.
+fn make_shim(path: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/usr/bin/zoi", path).expect("shim");
+    #[cfg(not(unix))]
+    fs::write(path, "shim").expect("shim");
+}
+
 #[test]
 fn test_uninstall_removes_shim_when_only_substring_or_other_scope_matches() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -110,7 +119,8 @@ fn test_uninstall_removes_shim_when_only_substring_or_other_scope_matches() {
     let root = tmp.path().to_path_buf();
     isolate(&mut ctx, &root);
 
-    let m = manifest("git", "1.0.0", types::Scope::User);
+    let mut m = manifest("git", "1.0.0", types::Scope::User);
+    m.bins = Some(vec!["git".to_string()]);
     stage(&m, &root);
 
     let conn = db::open_connection("local").expect("unwrap failed");
@@ -149,12 +159,15 @@ fn test_uninstall_removes_shim_when_only_substring_or_other_scope_matches() {
     let bin_dir = utils::get_user_bin_dir().expect("unwrap failed");
     fs::create_dir_all(&bin_dir).expect("unwrap failed");
     let shim = bin_dir.join("git");
-    fs::write(&shim, "shim").expect("unwrap failed");
+    make_shim(&shim);
 
     uninstall::run("git", Some(types::Scope::User), true, true, false)
         .expect("unwrap failed");
 
-    assert!(!shim.exists(), "shim should be removed");
+    assert!(
+        fs::symlink_metadata(&shim).is_err(),
+        "shim should be removed"
+    );
     assert!(!is_installed("git", types::Scope::User));
 }
 
@@ -194,12 +207,15 @@ fn test_uninstall_keeps_shim_provided_by_other_package_in_same_scope() {
     let bin_dir = utils::get_user_bin_dir().expect("unwrap failed");
     fs::create_dir_all(&bin_dir).expect("unwrap failed");
     let shim = bin_dir.join("shared-tool");
-    fs::write(&shim, "shim").expect("unwrap failed");
+    make_shim(&shim);
 
     uninstall::run("tool-a", Some(types::Scope::User), true, true, false)
         .expect("unwrap failed");
 
-    assert!(shim.exists(), "shim is still provided by tool-b");
+    assert!(
+        fs::symlink_metadata(&shim).is_ok(),
+        "shim is still provided by tool-b"
+    );
 }
 
 #[test]

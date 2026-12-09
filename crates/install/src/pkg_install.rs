@@ -28,47 +28,6 @@ fn get_bin_root(scope: types::Scope) -> Result<PathBuf> {
     }
 }
 
-/// Returns the root directory where shell completions should be installed for a
-/// given scope and shell.
-fn get_completions_root(scope: types::Scope, shell: &str) -> Result<PathBuf> {
-    match scope {
-        types::Scope::User => zoi_core::utils::get_user_completions_dir(shell),
-        types::Scope::System => {
-            if cfg!(target_os = "windows") {
-                Ok(zoi_core::sysroot::apply_sysroot(PathBuf::from(format!(
-                    "C:\\ProgramData\\zoi\\pkgs\\shell\\{shell}"
-                ))))
-            } else if zoi_core::utils::is_zoios() {
-                let base = match shell {
-                    "bash" => "/usr/share/bash-completion/completions",
-                    "zsh" => "/usr/share/zsh/site-functions",
-                    "fish" => "/usr/share/fish/vendor_completions.d",
-                    "elvish" => "/usr/share/elvish/lib",
-                    _ => "/usr/share/zoi/completions"
-                };
-                Ok(zoi_core::sysroot::apply_sysroot(PathBuf::from(base)))
-            } else {
-                let base = match shell {
-                    "bash" => "/usr/share/bash-completion/completions",
-                    "zsh" => "/usr/share/zsh/site-functions",
-                    "fish" => "/usr/share/fish/vendor_completions.d",
-                    "elvish" => "/usr/share/elvish/lib",
-                    _ => "/usr/local/share/zoi/completions"
-                };
-                Ok(zoi_core::sysroot::apply_sysroot(PathBuf::from(base)))
-            }
-        }
-        types::Scope::Project => {
-            let current_dir = std::env::current_dir()?;
-            Ok(current_dir
-                .join(".zoi")
-                .join("pkgs")
-                .join("shell")
-                .join(shell))
-        }
-    }
-}
-
 /// Creates a symlink for a shell completion file, removing any existing file or
 /// link at the destination.
 fn create_completion_symlink(source: &Path, link: &Path) -> Result<()> {
@@ -88,6 +47,122 @@ fn create_completion_symlink(source: &Path, link: &Path) -> Result<()> {
         std::os::windows::fs::symlink_file(source, link).map_err(|e| {
             anyhow!("Failed to create completion symlink: {}", e)
         })?;
+    }
+    Ok(())
+}
+
+/// Whether `link` may be (re)placed by a completion link of the package
+/// stored in `package_dir` without asking: nothing is there, or a link into
+/// that package's own store (an earlier version or a reinstall).
+fn completion_link_is_ours(link: &Path, package_dir: &Path) -> bool {
+    match fs::read_link(link) {
+        Ok(target) => target.starts_with(package_dir),
+        Err(_) => fs::symlink_metadata(link).is_err()
+    }
+}
+
+/// Links the shell completions a package staged in its store
+/// (`<version>/shell/<shell>/<file>`, from `zshell()`) straight into the
+/// directories the shells read (see `utils::get_completions_dir`), keeping
+/// the package's file names, and records each link in `installed_files` so
+/// uninstall removes it and other packages see it as owned.
+///
+/// Only the files this install recorded (`${pkgstore}/shell/...`) are
+/// linked: the version directory of a split package holds every installed
+/// sub-package's completions. A file that is in the way and is not one of
+/// this package's links is a conflict: it is replaced only when confirmed
+/// (`yes`), otherwise that completion is skipped with a warning.
+fn link_completions(
+    version_dir: &Path,
+    scope: types::Scope,
+    yes: bool,
+    pb: Option<&indicatif::ProgressBar>,
+    installed_files: &mut Vec<String>
+) -> Result<()> {
+    let shell_dir = version_dir.join("shell");
+    let Ok(shells) = fs::read_dir(&shell_dir) else {
+        return Ok(());
+    };
+    let own: HashSet<String> = installed_files
+        .iter()
+        .filter_map(|f| f.strip_prefix("${pkgstore}/shell/"))
+        .map(str::to_string)
+        .collect();
+    let package_dir = version_dir.parent().unwrap_or(version_dir);
+    let db_conn = db::open_connection("local").ok();
+    let mut sorted: Vec<_> = shells.flatten().collect();
+    sorted.sort_by_key(fs::DirEntry::file_name);
+    for shell_entry in sorted {
+        if !shell_entry.file_type()?.is_dir() {
+            continue;
+        }
+        let shell_name = shell_entry.file_name().to_string_lossy().to_string();
+        let completions_root = utils::get_completions_dir(scope, &shell_name)?;
+        let mut files: Vec<_> = fs::read_dir(shell_entry.path())
+            .map_err(|e| {
+                anyhow!("Failed to read shell/{shell_name}/ directory: {e}")
+            })?
+            .flatten()
+            .collect();
+        files.sort_by_key(fs::DirEntry::file_name);
+        for file_entry in files {
+            if !file_entry.file_type()?.is_file() {
+                continue;
+            }
+            let filename = file_entry.file_name().to_string_lossy().to_string();
+            if !own.contains(&format!("{shell_name}/{filename}")) {
+                continue;
+            }
+            utils::validate_path_component(&filename)?;
+            let link_path = completions_root.join(&filename);
+            let tracked = utils::tracked_path(&link_path, scope);
+            if !completion_link_is_ours(&link_path, package_dir) {
+                let owners = db_conn
+                    .as_ref()
+                    .and_then(|c| db::get_other_owners(c, &tracked, None).ok())
+                    .unwrap_or_default();
+                let held_by = if owners.is_empty() {
+                    String::from("an existing file")
+                } else {
+                    owners.join(", ")
+                };
+                let replace = || {
+                    println!(
+                        "{} {shell_name} completion {} is already provided by \
+                         {held_by}.",
+                        "Conflict:".red().bold(),
+                        link_path.display()
+                    );
+                    utils::ask_for_confirmation(
+                        "Replace it with this package's completion?",
+                        yes
+                    )
+                };
+                let replace = match pb {
+                    Some(p) => p.suspend(replace),
+                    None => replace()
+                };
+                if !replace {
+                    eprintln!(
+                        "Warning: not linking {shell_name} completion \
+                         {filename}: {} is in the way.",
+                        link_path.display()
+                    );
+                    continue;
+                }
+            }
+            create_completion_symlink(&file_entry.path(), &link_path)?;
+            if !installed_files.contains(&tracked) {
+                installed_files.push(tracked);
+            }
+            if pb.is_none() {
+                println!(
+                    "Linked {} completion: {}",
+                    shell_name.green(),
+                    filename.cyan()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -868,7 +943,7 @@ pub fn run(
 
             let usrhome_src = sub_data_dir.join("usrhome");
             if usrhome_src.exists() {
-                let home_dest = zoi_core::utils::get_user_home()
+                let home_dest = zoi_core::utils::get_target_user_home()
                     .ok_or_else(|| anyhow!("Could not find home directory"))?;
                 check_and_handle_file_conflicts(
                     &incoming_files_from_dir(
@@ -928,7 +1003,8 @@ pub fn run(
         metadata
             .sub_packages
             .as_ref()
-            .is_some_and(|s| !s.is_empty())
+            .is_some_and(|s| !s.is_empty()),
+        &store_backup_paths(&metadata)
     )?;
     finalize_or_restore(
         &version_dir,
@@ -936,6 +1012,7 @@ pub fn run(
         &metadata,
         scope,
         link_bins,
+        yes,
         pb,
         &mut installed_files
     )?;
@@ -955,8 +1032,9 @@ fn finalize_installation(
     metadata: &types::Package,
     scope: types::Scope,
     link_bins: bool,
+    yes: bool,
     pb: Option<&indicatif::ProgressBar>,
-    _installed_files: &mut Vec<String>
+    installed_files: &mut Vec<String>
 ) -> Result<()> {
     // Keep pristine copies of the backup files for three-way merges on
     // upgrade, in the version directory (see `utils::backup_original_path`).
@@ -1025,7 +1103,7 @@ fn finalize_installation(
                 if entry.file_name().to_string_lossy() == *bin_name
                     && utils::is_executable_file(entry.path())
                 {
-                    let zoi_exe = std::env::current_exe()?;
+                    let zoi_exe = utils::shim_target()?;
                     if let Err(e) =
                         zoi_core::utils::symlink_file(&zoi_exe, &link_path)
                     {
@@ -1060,50 +1138,14 @@ fn finalize_installation(
         }
     }
 
-    let shell_dir = version_dir.join("shell");
-    if shell_dir.exists() {
-        for shell_entry in fs::read_dir(&shell_dir).map_err(|e| {
-            anyhow!("Failed to read shell completions directory: {e}")
-        })? {
-            let shell_entry = shell_entry?;
-            if !shell_entry.file_type()?.is_dir() {
-                continue;
-            }
-            let shell_name =
-                shell_entry.file_name().to_string_lossy().to_string();
-            let completions_root = get_completions_root(scope, &shell_name)?;
-            let pkg_completions_dir = completions_root.join(&metadata.name);
-            fs::create_dir_all(&pkg_completions_dir)?;
-
-            for file_entry in fs::read_dir(shell_entry.path()).map_err(|e| {
-                anyhow!("Failed to read shell/{shell_name}/ directory: {e}")
-            })? {
-                let file_entry = file_entry?;
-                if !file_entry.file_type()?.is_file() {
-                    continue;
-                }
-                let filename =
-                    file_entry.file_name().to_string_lossy().to_string();
-                let store_path = file_entry.path();
-                let link_path = pkg_completions_dir.join(&filename);
-                create_completion_symlink(&store_path, &link_path)?;
-                if pb.is_none() {
-                    println!(
-                        "Linked {} completion: {}",
-                        shell_name.green(),
-                        filename.cyan()
-                    );
-                }
-            }
-        }
-    }
+    link_completions(version_dir, scope, yes, pb, installed_files)?;
 
     #[cfg(target_os = "macos")]
     {
         let applications_dir = match scope {
             types::Scope::System => PathBuf::from("/Applications"),
             types::Scope::User => {
-                let home_dir = zoi_core::utils::get_user_home()
+                let home_dir = zoi_core::utils::get_target_user_home()
                     .ok_or_else(|| anyhow!("Could not find home directory."))?;
                 home_dir.join("Applications")
             }
@@ -1156,7 +1198,7 @@ fn finalize_installation(
 
                 if std::os::unix::fs::symlink(&app_path, &symlink_path).is_ok()
                 {
-                    _installed_files.push(format!(
+                    installed_files.push(format!(
                         "${{applications}}/{}",
                         app_name.to_string_lossy().replace('\\', "/")
                     ));
@@ -1272,11 +1314,13 @@ fn extract_pooled_zpa(
     // What this package last installed at each path, to tell configuration
     // files nobody changed (replaced) from changed ones (kept).
     let mut previous_digests: BTreeMap<String, String> = BTreeMap::new();
-    let backup_dests: HashSet<&str> = metadata
+    // Relative entries are store paths, recorded by archives as
+    // `${pkgstore}/...`.
+    let backup_dests: HashSet<String> = metadata
         .backup
         .iter()
         .flatten()
-        .map(String::as_str)
+        .map(|entry| normalize_backup_entry(entry))
         .collect();
     let mut incoming = Vec::new();
     // Symlinks are only used for the collision check below.
@@ -1529,7 +1573,7 @@ fn extract_pooled_zpa(
             // an upgrade when it can be). The pristine copy kept for those
             // merges is always the package's own version.
             let mut write_path = dest_path.clone();
-            if backup_dests.contains(mapped_file.dest.as_str()) {
+            if backup_dests.contains(&mapped_file.dest) {
                 let orig =
                     utils::backup_original_path(staging_dir.path(), &dest_path);
                 if let Some(parent) = orig.parent() {
@@ -1621,7 +1665,8 @@ fn extract_pooled_zpa(
         metadata
             .sub_packages
             .as_ref()
-            .is_some_and(|s| !s.is_empty())
+            .is_some_and(|s| !s.is_empty()),
+        &store_backup_paths(metadata)
     )?;
     finalize_or_restore(
         &version_dir,
@@ -1629,6 +1674,7 @@ fn extract_pooled_zpa(
         metadata,
         scope,
         link_bins,
+        yes,
         pb,
         &mut installed_files
     )?;
@@ -1648,6 +1694,7 @@ fn finalize_or_restore(
     metadata: &types::Package,
     scope: types::Scope,
     link_bins: bool,
+    yes: bool,
     pb: Option<&indicatif::ProgressBar>,
     installed_files: &mut Vec<String>
 ) -> Result<()> {
@@ -1656,6 +1703,7 @@ fn finalize_or_restore(
         metadata,
         scope,
         link_bins,
+        yes,
         pb,
         installed_files
     ) {
@@ -1689,6 +1737,95 @@ impl ReplacedVersionDir {
         fs::rename(self.holder.path().join("previous"), version_dir)?;
         Ok(())
     }
+}
+
+/// The form a `backup` entry takes in archives and manifests: relative
+/// entries are paths in the package store (`etc/app.conf` is
+/// `${pkgstore}/etc/app.conf`); placeholder and absolute entries are kept.
+#[must_use]
+pub fn normalize_backup_entry(entry: &str) -> String {
+    if entry.starts_with("${") || Path::new(entry).is_absolute() {
+        return entry.to_string();
+    }
+    let rel = entry.trim_start_matches("./").trim_start_matches('/');
+    format!("${{pkgstore}}/{rel}")
+}
+
+/// The store-relative paths (`etc/app.conf`) of a package's `backup`
+/// entries that live in its version directory.
+fn store_backup_paths(metadata: &types::Package) -> Vec<String> {
+    metadata
+        .backup
+        .iter()
+        .flatten()
+        .filter_map(|entry| {
+            normalize_backup_entry(entry)
+                .strip_prefix("${pkgstore}/")
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Whether two files hold the same bytes; unreadable counts as different.
+fn same_content(a: &Path, b: &Path) -> bool {
+    match (fs::read(a), fs::read(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false
+    }
+}
+
+/// Carries configuration files (`backup`) the user changed in the store
+/// from `old_dir` into `new_tree` before a reinstall of the same build
+/// replaces or overwrites `old_dir`.
+///
+/// `new_tree` first gets the package's own version as the pristine copy
+/// (`.zoiorig/store/...`) that later merges use. A file differing from the
+/// pristine copy recorded in `old_dir` (or, without one, from the incoming
+/// version) is then kept, and the package's version is written next to it
+/// as `<file>.zoinew`, as for configuration files outside the store.
+fn preserve_store_backups(
+    old_dir: &Path,
+    new_tree: &Path,
+    rels: &[String]
+) -> Result<()> {
+    for rel in rels {
+        let (Ok(old), Ok(new)) = (
+            utils::safe_join(old_dir, Path::new(rel)),
+            utils::safe_join(new_tree, Path::new(rel))
+        ) else {
+            continue;
+        };
+        if !fs::symlink_metadata(&old).is_ok_and(|m| m.is_file())
+            || !fs::symlink_metadata(&new).is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        let new_pristine = utils::backup_original_path(new_tree, &new);
+        if !new_pristine.exists() {
+            if let Some(parent) = new_pristine.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&new, &new_pristine)?;
+        }
+        let old_pristine = utils::backup_original_path(old_dir, &old);
+        let changed = if old_pristine.is_file() {
+            !same_content(&old, &old_pristine)
+        } else {
+            !same_content(&old, &new)
+        };
+        if changed && !same_content(&old, &new) {
+            fs::copy(&new, utils::zoinew_path(&new))?;
+            fs::copy(&old, &new)?;
+            println!(
+                "{} Kept {} as it was changed; the package's version is saved \
+                 as {}",
+                "::".bold().yellow(),
+                old.display(),
+                utils::zoinew_path(&old).display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Returns whether a top-level version-directory file name is an install
@@ -1726,7 +1863,8 @@ fn place_version_dir(
     staging: &Path,
     version_dir: &Path,
     own_subs: &[Option<String>],
-    split: bool
+    split: bool,
+    backups: &[String]
 ) -> Result<Option<ReplacedVersionDir>> {
     if split {
         fs::create_dir_all(version_dir)?;
@@ -1734,6 +1872,9 @@ fn place_version_dir(
         fs::rename(staging, version_dir)?;
         return Ok(None);
     }
+    // A reinstall of the same build: configuration the user changed in the
+    // store must survive it.
+    preserve_store_backups(version_dir, staging, backups)?;
 
     let mut own_manifests = HashSet::new();
     for sub in own_subs {
@@ -1913,7 +2054,7 @@ fn expand_pooled_path(
     } else if let Some(rel) = path.strip_prefix("${usrroot}/") {
         safe_join(zoi_core::sysroot::apply_sysroot(PathBuf::from("/")), rel)
     } else if let Some(rel) = path.strip_prefix("${usrhome}/") {
-        let home_dir = zoi_core::utils::get_user_home()
+        let home_dir = zoi_core::utils::get_target_user_home()
             .ok_or_else(|| anyhow!("Home dir not found"))?;
         safe_join(home_dir, rel)
     } else if let Some(rel) = path.strip_prefix("${createpkgdir}/") {

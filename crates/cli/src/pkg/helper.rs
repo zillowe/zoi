@@ -3,10 +3,9 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Result, anyhow};
-use mlua::{Function, Lua, Table};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::pkg::install::manifest;
@@ -15,7 +14,7 @@ use crate::pkg::{local, types};
 
 /// Reads an internal input file after confining it to the system temp
 /// directory.
-fn read_temp_input(path: &Path) -> Result<String> {
+pub(crate) fn read_temp_input(path: &Path) -> Result<String> {
     let temp_root = std::env::temp_dir();
     if !crate::pkg::utils::is_safe_path(&temp_root, path) {
         return Err(anyhow!(
@@ -30,6 +29,39 @@ fn read_temp_input(path: &Path) -> Result<String> {
         ));
     }
     Ok(std::fs::read_to_string(resolved)?)
+}
+
+/// Runs `zoi helper <subcommand> --input-json <file>` as root through
+/// sudo or doas, with `input` serialized into the file, in the same root as
+/// this process.
+///
+/// # Errors
+///
+/// Returns an error if no escalator is found, the input cannot be written,
+/// or the helper fails (it printed why).
+pub fn run_helper_as_root(
+    subcommand: &str,
+    input: &impl serde::Serialize
+) -> Result<()> {
+    use std::io::Write as _;
+    let escalator = zoi_core::utils::get_privilege_escalator()
+        .ok_or_else(|| anyhow!("neither 'sudo' nor 'doas' was found"))?;
+    let mut temp_file = tempfile::NamedTempFile::new()?;
+    temp_file.write_all(serde_json::to_string(input)?.as_bytes())?;
+    let mut cmd = std::process::Command::new(escalator);
+    cmd.arg(std::env::current_exe()?);
+    if let Some(root) = zoi_core::sysroot::get_sysroot() {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.arg("helper")
+        .arg(subcommand)
+        .arg("--input-json")
+        .arg(temp_file.path());
+    if cmd.status()?.success() {
+        Ok(())
+    } else {
+        Err(anyhow!("zoi helper {subcommand} failed (see above)"))
+    }
 }
 
 /// Installs a package with elevated privileges.
@@ -62,6 +94,28 @@ pub fn elevate_install_node(
         .ok()
         .flatten()
     };
+
+    // Install hooks run here, as root, on a first install (the unprivileged
+    // parent leaves them to this helper).
+    let label = node
+        .sub_package
+        .as_ref()
+        .map_or_else(|| pkg.name.clone(), |sub| format!("{}:{sub}", pkg.name));
+    let hooks = pkg.hooks.as_ref().filter(|_| {
+        crate::pkg::install::installer::runs_install_hooks(
+            pkg,
+            previous_manifest.is_some()
+        )
+    });
+    if let Some(hooks) = hooks {
+        crate::pkg::hooks::run_hooks_for(
+            hooks,
+            crate::pkg::hooks::HookType::PreInstall,
+            pkg.scope,
+            &label,
+            None
+        )?;
+    }
 
     // A ZoiOS-only library the host lacks: only its shared libraries, in the
     // private library directory.
@@ -107,12 +161,25 @@ pub fn elevate_install_node(
     )?;
 
     local::write_manifest(&manifest)?;
-    local::persist_package_source(&manifest, Path::new(&node.source))?;
+    crate::pkg::install::installer::persist_package_source(
+        &manifest,
+        Path::new(&node.source)
+    )?;
     crate::pkg::install::stale_files::remove_dropped_after_install(
         previous_manifest.as_ref(),
         &manifest,
         false
     );
+
+    if let Some(hooks) = hooks {
+        crate::pkg::hooks::run_hooks_for(
+            hooks,
+            crate::pkg::hooks::HookType::PostInstall,
+            pkg.scope,
+            &label,
+            None
+        )?;
+    }
 
     Ok(())
 }
@@ -131,7 +198,9 @@ pub fn activate_services(
     zoi_core::service::activate(&manifest, cmd.fresh)
 }
 
-/// Uninstalls a package with elevated privileges.
+/// Uninstalls a package with elevated privileges: the same removal as an
+/// unprivileged uninstall (`zoi_uninstall::remove_installed`), run as root.
+/// The caller records the result in its database and lockfile.
 ///
 /// # Errors
 ///
@@ -142,220 +211,12 @@ pub fn elevate_uninstall(
 ) -> Result<()> {
     let content = read_temp_input(&cmd.manifest_json)?;
     let manifest: types::InstallManifest = serde_json::from_str(&content)?;
-
-    let handle = &manifest.registry_handle;
-    let scope = manifest.scope;
-    let package_dir =
-        local::get_package_dir(scope, handle, &manifest.repo, &manifest.name)?;
-    let version_dir = package_dir.join(manifest.store_version());
-
-    let pkg_lua_path = local::get_package_source_path(&manifest)?;
-    let mut pkg_opt = None;
-    if pkg_lua_path.exists() {
-        let path_str = pkg_lua_path
-            .to_str()
-            .ok_or_else(|| anyhow!("Package path contains invalid UTF-8"))?;
-        if let Ok(p) = crate::pkg::lua::parser::parse_lua_package(
-            path_str,
-            Some(&manifest.version),
-            Some(manifest.scope),
-            true
-        ) {
-            pkg_opt = Some(p);
-        }
-    }
-
-    crate::pkg::uninstall::deactivate_services(&manifest, &version_dir);
-
-    if let Some(pkg) = &pkg_opt
-        && let Some(hooks) = &pkg.hooks
-    {
-        let _ = crate::pkg::hooks::run_hooks(
-            hooks,
-            crate::pkg::hooks::HookType::PreRemove,
-            manifest.scope
-        );
-    }
-
-    if pkg_lua_path.exists() {
-        let lua = Lua::new();
-        // Give the uninstall script a throwaway working directory so `cmd`
-        // and other build-time APIs work; it is removed afterwards.
-        let work_dir = tempfile::Builder::new()
-            .prefix("zoi-uninstall-")
-            .tempdir()?;
-        let work_dir_str = work_dir.path().to_string_lossy().to_string();
-        if crate::pkg::lua::functions::setup_lua_environment(
-            &lua,
-            &crate::pkg::utils::get_platform()?,
-            Some(&manifest.version),
-            pkg_lua_path.to_str(),
-            None,
-            Some(&work_dir_str),
-            None,
-            manifest.sub_package.as_deref(),
-            Some(manifest.scope),
-            None,
-            true
-        )
-        .is_ok()
-        {
-            let lua_code = crate::pkg::utils::read_file_within(
-                &version_dir,
-                &pkg_lua_path
-            )?;
-            if lua.load(&lua_code).exec().is_ok() {
-                if let Ok(uninstall_fn) =
-                    lua.globals().get::<Function>("uninstall")
-                {
-                    let _ = uninstall_fn.call::<()>(());
-                }
-
-                if let Ok(uninstall_ops) =
-                    lua.globals().get::<Table>("__ZoiUninstallOperations")
-                {
-                    for op in uninstall_ops.sequence_values::<Table>() {
-                        if let Ok(op) = op
-                            && let Ok(op_type) = op.get::<String>("op")
-                            && op_type == "zrm"
-                        {
-                            let path_to_remove: String =
-                                op.get("path").unwrap_or_default();
-                            let path = std::path::PathBuf::from(
-                                crate::pkg::utils::expand_placeholders(
-                                    &path_to_remove,
-                                    &version_dir,
-                                    scope
-                                )?
-                            );
-                            if path.exists() {
-                                if path.is_dir() {
-                                    let _ = std::fs::remove_dir_all(path);
-                                } else {
-                                    let _ = std::fs::remove_file(path);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(bins) = &manifest.bins {
-        let bin_root = crate::pkg::utils::get_system_bin_dir();
-
-        for bin in bins {
-            let symlink_path = bin_root.join(bin);
-            if symlink_path.is_symlink() || symlink_path.exists() {
-                let _ = std::fs::remove_file(&symlink_path);
-            }
-        }
-    }
-
-    for file_path_str in &manifest.installed_files {
-        // Manifest entries use placeholders such as ${usrroot}, so they must
-        // be expanded before any filesystem lookup.
-        let expanded = crate::pkg::utils::expand_placeholders(
-            file_path_str,
-            &version_dir,
-            scope
-        )?;
-        let file_path = PathBuf::from(expanded);
-        // Use symlink_metadata so links are removed even when they dangle
-        // or point to a directory; only the link is deleted.
-        let Ok(meta) = std::fs::symlink_metadata(&file_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            let _ = std::fs::remove_file(&file_path);
-        } else if meta.is_dir() {
-            // Only remove if empty to be safe: a populated directory may
-            // contain files that no longer belong to this package.
-            if std::fs::read_dir(&file_path)
-                .is_ok_and(|mut entries| entries.next().is_none())
-            {
-                let _ = std::fs::remove_dir(&file_path);
-            }
-        } else {
-            let _ = std::fs::remove_file(&file_path);
-        }
-    }
-
-    let manifest_path = version_dir
-        .join(local::manifest_filename(manifest.sub_package.as_deref()));
-    if manifest_path.exists() {
-        std::fs::remove_file(&manifest_path)?;
-    }
-    // Remove the legacy YAML twin if an old install left one behind.
-    let legacy_path = version_dir.join(format!(
-        "manifest{}.yaml",
-        manifest
-            .sub_package
-            .as_deref()
-            .map_or_else(String::new, |sub| format!("-{sub}"))
-    ));
-    if legacy_path != manifest_path && legacy_path.exists() {
-        std::fs::remove_file(legacy_path)?;
-    }
-
-    if version_dir.exists() && std::fs::read_dir(&version_dir)?.next().is_none()
-    {
-        std::fs::remove_dir_all(version_dir)?;
-    }
-
-    if let Ok(mut entries) = std::fs::read_dir(&package_dir)
-        && entries.next().is_none()
-    {
-        std::fs::remove_dir_all(package_dir)?;
-    }
-
-    let parent_id = format!(
-        "#{}@{}/{}@{}",
-        manifest.registry_handle,
-        manifest.repo,
-        manifest.name,
-        manifest.version
-    );
-    for dep_str in &manifest.installed_dependencies {
-        if let Ok(dep) =
-            crate::pkg::dependencies::parse_dependency_string(dep_str)
-            && dep.manager == "zoi"
-        {
-            let dep_req =
-                crate::pkg::resolve::parse_source_string(dep.package)?;
-            let dep_matches =
-                crate::pkg::local::find_installed_manifests_matching(
-                    &dep_req, scope
-                )?;
-            if dep_matches.len() == 1
-                && let Some(dep_manifest) = dep_matches.first()
-                && let Ok(dep_pkg_dir) = crate::pkg::local::get_package_dir(
-                    dep_manifest.scope,
-                    &dep_manifest.registry_handle,
-                    &dep_manifest.repo,
-                    &dep_manifest.name
-                )
-            {
-                let _ = crate::pkg::local::remove_dependent(
-                    &dep_pkg_dir,
-                    &parent_id
-                );
-            }
-        }
-    }
-
-    if let Some(pkg) = &pkg_opt
-        && let Some(hooks) = &pkg.hooks
-    {
-        let _ = crate::pkg::hooks::run_hooks(
-            hooks,
-            crate::pkg::hooks::HookType::PostRemove,
-            manifest.scope
-        );
-    }
-
-    Ok(())
+    crate::pkg::uninstall::remove_installed(
+        &manifest,
+        cmd.activate.as_deref(),
+        cmd.yes,
+        cmd.quiet
+    )
 }
 
 /// Supported hash types for file verification.
@@ -437,8 +298,9 @@ pub mod validate {
     use anyhow::{Result, anyhow};
     use colored::Colorize;
 
-    /// Validates a Zoi specification file (e.g. repo.yaml, a built-in
-    /// `<registry>.yaml`, advisories.json, packages.json).
+    /// Validates a Zoi specification file (e.g. a `.pkg.lua` recipe,
+    /// repo.yaml, a built-in `<registry>.yaml`, advisories.json,
+    /// packages.json).
     ///
     /// # Errors
     ///
@@ -499,6 +361,22 @@ pub mod validate {
             println!(
                 "{} file is a valid .hook.yaml spec.",
                 "OK".bold().green()
+            );
+        } else if file_name.ends_with(".pkg.lua") {
+            // A recipe is checked by evaluating it as `zoi install` would:
+            // its Lua must run and its metadata must be a valid package.
+            let path_str = file.to_str().ok_or_else(|| {
+                anyhow!("Path is not valid UTF-8: {}", file.display())
+            })?;
+            let pkg = crate::pkg::lua::parser::parse_lua_package(
+                path_str, None, None, true
+            )
+            .map_err(|e| anyhow!("Invalid package recipe: {e:#}"))?;
+            println!(
+                "{} file is a valid package recipe ({}@{}).",
+                "OK".bold().green(),
+                pkg.name,
+                pkg.version.as_deref().unwrap_or("?")
             );
         } else if file.extension().and_then(|e| e.to_str()) == Some("json") {
             if serde_json::from_str::<crate::pkg::types::AdvisoryRegistry>(
@@ -561,8 +439,8 @@ pub mod validate {
             }
         } else {
             return Err(anyhow!(
-                "Unsupported file extension. Please provide a .json or .yaml \
-                 file"
+                "Unsupported file extension. Please provide a .pkg.lua, .json \
+                 or .yaml file"
             ));
         }
 

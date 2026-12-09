@@ -1529,6 +1529,61 @@ pub fn link_dependents(node: &InstallNode) -> Result<()> {
     Ok(())
 }
 
+/// Keeps the package definition an install came from next to its manifest
+/// (`package.pkg.lua`), for uninstall, rollback and the database.
+///
+/// `source` is the `.pkg.lua` a registry or local recipe install used, or
+/// the `.zpa`/`.zsa` archive a local archive install used; an archive's
+/// embedded root `.pkg.lua` is stored then, never the archive itself, which
+/// uninstall could not read.
+///
+/// # Errors
+///
+/// Returns an error if the source or the archive cannot be read, or the
+/// definition cannot be written.
+pub fn persist_package_source(
+    manifest: &types::InstallManifest,
+    source: &Path
+) -> Result<()> {
+    let mut magic = [0u8; 4];
+    let is_archive = fs::File::open(source)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .is_ok()
+        && magic == [0x28, 0xB5, 0x2F, 0xFD];
+    if !is_archive {
+        return local::persist_package_source(manifest, source);
+    }
+    let entries = crate::archive_trust::scan_archive(source)?;
+    // Old archives kept the definition below the root; uninstall then
+    // works from the manifest (or the registry) instead.
+    let Some((_, bytes)) = entries.single_pkg_lua()? else {
+        eprintln!(
+            "Warning: '{}' has no top-level .pkg.lua; its definition is not \
+             kept in the store.",
+            source.display()
+        );
+        return Ok(());
+    };
+    let stored = local::get_package_source_path(manifest)?;
+    if let Some(parent) = stored.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(stored, bytes)?;
+    Ok(())
+}
+
+/// Whether hooks run for `pkg`: never for a private install, which only
+/// places libraries, and install hooks (`pre_install`, `post_install`) only
+/// on a first install. An upgrade or reinstall (`previous_installed`) runs
+/// the upgrade hooks instead, from the update command.
+#[must_use]
+pub fn runs_install_hooks(
+    pkg: &types::Package,
+    previous_installed: bool
+) -> bool {
+    !pkg.install_private && !previous_installed && pkg.hooks.is_some()
+}
+
 /// Performs the destructive second phase of installation: "Execution".
 ///
 /// This phase takes a `PreparedNode` and:
@@ -1614,23 +1669,6 @@ pub fn install_prepared_node(
         None => pkg.name.clone()
     };
 
-    // A private install only places libraries: the package's hooks are for
-    // installing it as itself.
-    if !pkg.install_private
-        && let Some(hooks) = &pkg.hooks
-    {
-        if let Some(pb) = &step_pb {
-            pb.set_message("Running pre-install hooks...");
-        }
-        hooks::run_hooks_for(
-            hooks,
-            hooks::HookType::PreInstall,
-            pkg.scope,
-            &label,
-            step_pb.as_ref().or(main_pb.as_ref())
-        )?;
-    }
-
     let sub_package_to_install = node.sub_package.clone();
     let sub_packages_vec = sub_package_to_install.clone().map(|s| vec![s]);
 
@@ -1652,6 +1690,24 @@ pub fn install_prepared_node(
         .ok()
         .flatten()
         .is_none();
+    // Install hooks run on a first install only (an upgrade runs the
+    // upgrade hooks), and as root for a system package: the escalated
+    // helper runs them then, around its own install.
+    let run_hooks_here =
+        !needs_escalation && runs_install_hooks(pkg, !fresh_install);
+
+    if run_hooks_here && let Some(hooks) = &pkg.hooks {
+        if let Some(pb) = &step_pb {
+            pb.set_message("Running pre-install hooks...");
+        }
+        hooks::run_hooks_for(
+            hooks,
+            hooks::HookType::PreInstall,
+            pkg.scope,
+            &label,
+            step_pb.as_ref().or(main_pb.as_ref())
+        )?;
+    }
 
     let install_manifest = if needs_escalation {
         let escalator =
@@ -1805,10 +1861,7 @@ pub fn install_prepared_node(
 
         if record {
             local::write_manifest(&install_manifest)?;
-            local::persist_package_source(
-                &install_manifest,
-                Path::new(&node.source)
-            )?;
+            persist_package_source(&install_manifest, Path::new(&node.source))?;
             crate::stale_files::remove_dropped_after_install(
                 previous_manifest.as_ref(),
                 &install_manifest,
@@ -1861,9 +1914,7 @@ pub fn install_prepared_node(
         }
     }
 
-    if !pkg.install_private
-        && let Some(hooks) = &pkg.hooks
-    {
+    if run_hooks_here && let Some(hooks) = &pkg.hooks {
         if let Some(pb) = &step_pb {
             pb.set_message("Running post-install hooks...");
         }

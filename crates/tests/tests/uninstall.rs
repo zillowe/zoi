@@ -139,8 +139,11 @@ fn test_uninstall_uses_stored_package_source_over_registry_drift() {
     let manifest = sample_manifest("test-pkg", "core");
     local::write_manifest(&manifest).expect("unwrap failed");
 
-    let stored_hit = root.join("stored-hit");
-    let db_hit = root.join("db-hit");
+    // `${usrhome}` is the home directory inside the sysroot.
+    let home = zoi_core::utils::get_target_user_home().expect("home");
+    fs::create_dir_all(&home).expect("home");
+    let stored_hit = home.join("stored-hit");
+    let db_hit = home.join("db-hit");
     fs::write(&stored_hit, "stored").expect("unwrap failed");
     fs::write(&db_hit, "db").expect("unwrap failed");
 

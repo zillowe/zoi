@@ -358,31 +358,18 @@ pub fn run(shell: Shell, scope: SetupScope) -> Result<()> {
     Ok(())
 }
 
-/// Returns the directory for package completions for a given scope and shell.
+/// Returns the directory installed packages link their completions for
+/// `shell` into, in `scope` (see `utils::get_completions_dir`).
 fn get_completions_dir(scope: SetupScope, shell: &str) -> Result<PathBuf> {
-    match scope {
-        SetupScope::User => crate::pkg::utils::get_user_completions_dir(shell),
-        SetupScope::System => {
-            if cfg!(target_os = "windows") {
-                Ok(PathBuf::from(format!(
-                    "C:\\ProgramData\\zoi\\pkgs\\shell\\{shell}"
-                )))
-            } else {
-                let base = match shell {
-                    "bash" => "/usr/share/bash-completion/completions",
-                    "zsh" => "/usr/share/zsh/site-functions",
-                    "fish" => "/usr/share/fish/vendor_completions.d",
-                    "elvish" => "/usr/share/elvish/lib",
-                    _ => "/usr/local/share/zoi/completions"
-                };
-                Ok(PathBuf::from(base))
-            }
-        }
-    }
+    let scope = match scope {
+        SetupScope::User => types::Scope::User,
+        SetupScope::System => types::Scope::System
+    };
+    crate::pkg::utils::get_completions_dir(scope, shell)
 }
 
-/// Installs the package-specific completion directories for a given shell and
-/// scope.
+/// Creates the directory installed packages link their completions for
+/// `shell` into, and says how the shell finds them.
 fn install_package_completions(shell: Shell, scope: SetupScope) -> Result<()> {
     let shell_name = match shell {
         Shell::Bash => "bash",
@@ -394,50 +381,33 @@ fn install_package_completions(shell: Shell, scope: SetupScope) -> Result<()> {
 
     let completions_dir = get_completions_dir(scope, shell_name)?;
     fs::create_dir_all(&completions_dir)?;
+    println!(
+        "{} Package completions are linked into: {}",
+        "::".bold().blue(),
+        completions_dir.display()
+    );
 
-    match shell {
-        Shell::Zsh => {
+    match (shell, scope) {
+        (Shell::Zsh, SetupScope::User) => {
             let fpath_entry = completions_dir.to_string_lossy().to_string();
-            println!(
-                "{} Add this to your .zshrc to load package completions:",
-                "::".bold().blue()
-            );
+            println!("  Add this to your .zshrc to load them:");
             println!("  fpath=({fpath_entry:?} $fpath)");
             println!("  autoload -Uz compinit && compinit");
         }
-        Shell::Bash => {
-            let bash_completion_dir = match scope {
-                SetupScope::User => {
-                    let home = dirs::home_dir()
-                        .ok_or_else(|| anyhow!("Home directory not found"))?;
-                    home.join(".local/share/bash-completion/completions")
-                }
-                SetupScope::System => {
-                    PathBuf::from("/usr/share/bash-completion/completions")
-                }
-            };
-            if bash_completion_dir.exists() {
-                println!(
-                    "{} Package completions directory: {}",
-                    "::".bold().blue(),
-                    completions_dir.display()
-                );
-                println!(
-                    "  Completions from installed packages will be available \
-                     automatically."
-                );
-            }
+        (Shell::Zsh, SetupScope::System) => {
+            println!(
+                "  zsh loads them by itself (the directory is in its default \
+                 $fpath) once compinit runs."
+            );
         }
-        Shell::Fish => {
+        (Shell::Bash, _) => {
             println!(
-                "{} Package completions directory: {}",
-                "::".bold().blue(),
-                completions_dir.display()
+                "  bash loads them by itself through bash-completion; install \
+                 it if completions do not work."
             );
-            println!(
-                "  Completions from installed packages will be available \
-                 automatically."
-            );
+        }
+        (Shell::Fish, _) => {
+            println!("  fish loads them by itself.");
         }
         _ => {}
     }
@@ -489,6 +459,7 @@ fi
 function _zoi_hook --on-variable PWD
   zoi env --export-shell fish | source
 end
+_zoi_hook
 "
             );
         }

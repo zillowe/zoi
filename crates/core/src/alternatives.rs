@@ -748,12 +748,8 @@ pub fn reconcile_in(root: &Path, touched: &[String]) -> Result<Vec<String>> {
     let mut changed = Vec::new();
 
     for name in &names {
-        let manifest = find_installed(root, name);
-
-        match manifest {
-            Some(manifest) => {
-                let entries = manifest.alternatives.unwrap_or_default();
-
+        match find_installed(root, name) {
+            Some(entries) => {
                 // Also drop this package's registrations for groups it no
                 // longer declares. Without this, removing an
                 // alternative from a `.pkg.lua` and
@@ -826,19 +822,20 @@ fn join_under(root: &Path, absolute: &Path) -> PathBuf {
     root.join(absolute.strip_prefix("/").unwrap_or(absolute))
 }
 
-/// Finds a package's install manifest.
+/// Finds the alternatives the active version of package `name` declares.
 ///
 /// Reads manifests straight out of the store rather than through the package
 /// database, because this has to work inside a sysroot during a distro build
 /// where no database is populated.
 ///
-/// The store nests as `<store>/<hash>-<name>/<version>/manifest.json`, where
-/// the directory name comes from `utils::get_package_dir_name`. Matching the
-/// `-<name>` suffix is therefore what identifies a package.
-fn find_installed(
-    root: &Path,
-    name: &str
-) -> Option<crate::types::InstallManifest> {
+/// The store nests as `<store>/<hash>-<name>/latest/manifest[-<sub>].json`,
+/// `latest` linking the active version. The package is identified by the
+/// `name` its manifests record, not by the directory name (`foo-bar` ends
+/// with `-bar` too). A split package has one manifest per installed
+/// sub-package; their alternatives are combined.
+///
+/// Returns `None` when no store holds the package.
+fn find_installed(root: &Path, name: &str) -> Option<Vec<AlternativeEntry>> {
     let suffix = format!("-{name}");
 
     for store in store_dirs(root) {
@@ -846,40 +843,108 @@ fn find_installed(
             continue;
         };
 
+        let mut found: Option<Vec<AlternativeEntry>> = None;
         for entry in entries.flatten() {
             let pkg_dir = entry.path();
-            if !pkg_dir.is_dir() {
+            let named = pkg_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(&suffix));
+            if !named || !pkg_dir.is_dir() {
                 continue;
             }
-
-            let dir_name = pkg_dir.file_name().and_then(|n| n.to_str());
-            let Some(dir_name) = dir_name else {
-                continue;
-            };
-            if !dir_name.ends_with(&suffix) {
-                continue;
-            }
-
-            let Ok(versions) = fs::read_dir(&pkg_dir) else {
-                continue;
-            };
-
-            for version in versions.flatten() {
-                let manifest_path = version.path().join("manifest.json");
-                let Ok(content) = fs::read_to_string(&manifest_path) else {
+            for manifest in active_manifests(&pkg_dir) {
+                if manifest.name != name {
                     continue;
-                };
-                if let Ok(manifest) = serde_json::from_str::<
-                    crate::types::InstallManifest
-                >(&content)
-                {
-                    return Some(manifest);
+                }
+                let alternatives = found.get_or_insert_with(Vec::new);
+                for alternative in manifest.alternatives.unwrap_or_default() {
+                    if !alternatives.contains(&alternative) {
+                        alternatives.push(alternative);
+                    }
                 }
             }
+        }
+        if found.is_some() {
+            return found;
         }
     }
 
     None
+}
+
+/// The manifests of a package's active version: those in `latest/`, or,
+/// in a store without that link, those of the newest stored version.
+fn active_manifests(pkg_dir: &Path) -> Vec<crate::types::InstallManifest> {
+    let latest = latest_manifests(&pkg_dir.join("latest"));
+    if !latest.is_empty() {
+        return latest;
+    }
+    let Ok(entries) = fs::read_dir(pkg_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| latest_manifests(&e.path()))
+        .filter(|manifests| !manifests.is_empty())
+        .max_by(|a, b| newest_version(a).cmp(&newest_version(b)))
+        .unwrap_or_default()
+}
+
+/// The newest build among `manifests`.
+fn newest_version(
+    manifests: &[crate::types::InstallManifest]
+) -> Option<crate::version::FullVersion<'_>> {
+    manifests
+        .iter()
+        .map(|m| {
+            crate::version::FullVersion::new(m.epoch, &m.version, &m.revision)
+        })
+        .max()
+}
+
+/// Reads every install manifest (`manifest.json`, `manifest-<sub>.json`, or
+/// their legacy YAML twins when no JSON one exists) in a version directory
+/// (or `latest`).
+fn latest_manifests(latest: &Path) -> Vec<crate::types::InstallManifest> {
+    let Ok(entries) = fs::read_dir(latest) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("manifest"))
+        .collect();
+    names.sort();
+    let mut manifests = Vec::new();
+    for name in &names {
+        let path = Path::new(name);
+        let ext = path.extension().and_then(|e| e.to_str());
+        let content = match ext {
+            Some("json") => fs::read_to_string(latest.join(name)).ok(),
+            Some("yaml" | "yml") => {
+                let stem = path.file_stem().and_then(|s| s.to_str());
+                let has_json = stem.is_some_and(|stem| {
+                    names.iter().any(|n| *n == format!("{stem}.json"))
+                });
+                (!has_json)
+                    .then(|| fs::read_to_string(latest.join(name)).ok())
+                    .flatten()
+            }
+            _ => None
+        };
+        let Some(content) = content else {
+            continue;
+        };
+        let parsed = serde_json::from_str(&content)
+            .ok()
+            .or_else(|| serde_yaml::from_str(&content).ok());
+        if let Some(manifest) = parsed {
+            manifests.push(manifest);
+        }
+    }
+    manifests
 }
 
 /// Returns groups where `package` holds a registration that is no longer
@@ -1007,6 +1072,75 @@ mod tests {
             })
             .path
             .clone()
+    }
+
+    /// Stores a manifest for `name` (sub-package `sub`) declaring
+    /// `alternatives` at `<store>/<dir>/<version>/`, with `latest` pointing
+    /// at `version`.
+    fn store_manifest(
+        root: &Path,
+        dir: &str,
+        version: &str,
+        name: &str,
+        sub: Option<&str>,
+        alternatives: &[AlternativeEntry]
+    ) {
+        let pkg_dir = root.join("var/lib/zoi/pkgs/store").join(dir);
+        let version_dir = pkg_dir.join(version);
+        fs::create_dir_all(&version_dir).expect("mkdir");
+        let file = sub.map_or_else(
+            || "manifest.json".to_string(),
+            |s| format!("manifest-{s}.json")
+        );
+        let manifest = serde_json::json!({
+            "name": name,
+            "version": version,
+            "sub_package": sub,
+            "repo": "core",
+            "registry_handle": "zoidberg",
+            "package_type": "package",
+            "reason": "Direct",
+            "scope": "system",
+            "bins": null,
+            "alternatives": alternatives
+        });
+        fs::write(version_dir.join(file), manifest.to_string()).expect("write");
+        let latest = pkg_dir.join("latest");
+        let _ = fs::remove_file(&latest);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(version, latest).expect("latest");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn split_packages_register_from_the_active_version() {
+        let root = temp_root();
+        let r = root.path();
+        make_binary(r, "/usr/bin/gawk");
+        let gawk = entry("awk", "/usr/bin/gawk", "/usr/bin/awk", 100);
+        // An older stored version declares nothing; the active one, a
+        // sub-package, does.
+        store_manifest(r, "h1-gawk", "1.0.0-1", "gawk", Some("main"), &[]);
+        store_manifest(
+            r,
+            "h1-gawk",
+            "2.0.0-1",
+            "gawk",
+            Some("main"),
+            std::slice::from_ref(&gawk)
+        );
+        // Another package whose name merely ends in `-gawk`.
+        store_manifest(r, "h2-my-gawk", "1.0.0-1", "my-gawk", None, &[]);
+
+        reconcile_in(r, &["gawk".to_string()]).expect("reconcile");
+        assert_eq!(current_path_in(r, "awk"), "/usr/bin/gawk");
+
+        // `my-gawk` declares no alternatives and must not take gawk's.
+        reconcile_in(r, &["my-gawk".to_string()]).expect("reconcile");
+        assert_eq!(current_path_in(r, "awk"), "/usr/bin/gawk");
+        assert_eq!(find_installed(r, "gawk"), Some(vec![gawk]));
+        assert_eq!(find_installed(r, "my-gawk"), Some(Vec::new()));
+        assert_eq!(find_installed(r, "awk"), None);
     }
 
     #[test]

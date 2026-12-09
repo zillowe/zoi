@@ -91,3 +91,23 @@ fn test_helper_validate_invalid_file() {
             .contains("Unsupported file extension")
     );
 }
+
+/// `zoi helper validate` accepts a `.pkg.lua` recipe, as documented, and
+/// reports a broken one.
+#[test]
+fn test_helper_validate_package_recipe() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let good = dir.path().join("hello.pkg.lua");
+    std::fs::write(
+        &good,
+        "metadata({ name = 'hello', repo = 'community', version = '1.0.0', \
+         description = 'Hello', maintainer = { name = 'Test', email = \
+         'test@example.com' }, types = { 'source' } })\n"
+    )
+    .expect("write");
+    helper::validate::run(&good).expect("a valid recipe should validate");
+
+    let bad = dir.path().join("broken.pkg.lua");
+    std::fs::write(&bad, "metadata({ name = ").expect("write");
+    assert!(helper::validate::run(&bad).is_err());
+}

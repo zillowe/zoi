@@ -125,31 +125,60 @@ pub fn get_conflicts(
         }
     }
 
-    if let Some(provides) = &pkg.provides {
-        for p in provides {
-            for installed_pkg in installed_packages {
-                // `bins` and `provides` describe the whole package, so its
-                // other sub-packages declare the same ones; files they really
-                // share are caught by the file conflict check.
-                if installed_pkg.name == pkg.name
-                    && installed_pkg.repo == pkg.repo
-                {
-                    continue;
-                }
-                if let Some(installed_provides) = &installed_pkg.provides
-                    && installed_provides.contains(p)
-                {
-                    conflict_messages.push(format!(
-                        "Virtual package '{}' provided by '{}' is already \
-                         provided by installed package '{}'.",
-                        p, pkg.name, installed_pkg.name
-                    ));
-                }
+    // Two packages providing the same virtual name is not a conflict: they
+    // are alternatives, and either satisfies a dependency on it.
+
+    Ok(conflict_messages)
+}
+
+/// Checks the packages of one transaction against each other: a package
+/// whose `conflicts` names another one being installed, or two packages
+/// shipping the same program (`bins`). Sub-packages of the same package are
+/// never in conflict with each other here (their `bins` describe the whole
+/// package; files they really share are caught by the file conflict check),
+/// and neither are two packages providing the same virtual name.
+#[must_use]
+pub fn get_transaction_conflicts(
+    packages: &[(&types::Package, Option<&str>)]
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    for (i, (a, a_sub)) in packages.iter().enumerate() {
+        for (b, b_sub) in packages.iter().skip(i + 1) {
+            if a.name == b.name && a.repo == b.repo {
+                continue;
+            }
+            let a_name = display_name(&a.name, *a_sub);
+            let b_name = display_name(&b.name, *b_sub);
+            let names = |from: &types::Package, name: &str, sub| {
+                from.conflicts.as_ref().is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| conflict_entry_matches(entry, name, sub))
+                })
+            };
+            if names(a, &b.name, *b_sub) || names(b, &a.name, *a_sub) {
+                messages.push(format!(
+                    "Packages '{a_name}' and '{b_name}' conflict and are both \
+                     being installed."
+                ));
+            }
+            let shared: Vec<&String> = a
+                .bins
+                .iter()
+                .flatten()
+                .filter(|bin| {
+                    b.bins.iter().flatten().any(|other| other == *bin)
+                })
+                .collect();
+            for bin in shared {
+                messages.push(format!(
+                    "Binary '{bin}' is provided by both '{a_name}' and \
+                     '{b_name}', which are both being installed."
+                ));
             }
         }
     }
-
-    Ok(conflict_messages)
+    messages
 }
 
 /// Enforces that a package is being installed into an authorized scope.
@@ -333,6 +362,8 @@ pub fn check_for_conflicts(
         let conflicts = get_conflicts(pkg, *sub, &installed_packages)?;
         all_conflict_messages.extend(conflicts);
     }
+    all_conflict_messages
+        .extend(get_transaction_conflicts(packages_to_install));
 
     if !all_conflict_messages.is_empty() {
         println!("\n{}", "Conflict Detected:".red().bold());
@@ -915,7 +946,7 @@ pub fn get_conflicts_from_list(
                 PathBuf::from("/").join(stripped)
             ))
         } else if let Some(stripped) = rel_to_data.strip_prefix("usrhome/") {
-            utils::get_user_home().map(|h| h.join(stripped))
+            utils::get_target_user_home().map(|h| h.join(stripped))
         } else {
             None
         };
@@ -1000,7 +1031,7 @@ pub fn get_file_conflicts_from_archive(
 
         let usrhome_src = sub_data_dir.join("usrhome");
         if usrhome_src.exists()
-            && let Some(home_dest) = utils::get_user_home()
+            && let Some(home_dest) = utils::get_target_user_home()
         {
             for entry in walkdir::WalkDir::new(&usrhome_src)
                 .into_iter()

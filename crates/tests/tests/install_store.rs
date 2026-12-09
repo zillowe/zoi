@@ -179,8 +179,10 @@ fn pooled_install_leaves_existing_dirs_alone_and_masks_modes() {
     ctx.set_env_var("HOME", root.clone());
     common::TestContextGuard::set_sysroot(root.clone());
 
-    // A directory the user already has, with its own mode.
-    let existing = root.join("perm-test/existing");
+    // A directory the user already has, with its own mode. `${usrhome}` is
+    // the home directory inside the sysroot.
+    let home = zoi_core::utils::get_target_user_home().expect("home");
+    let existing = home.join("perm-test/existing");
     fs::create_dir_all(&existing).expect("existing dir");
     {
         use std::os::unix::fs::PermissionsExt;
@@ -261,7 +263,7 @@ fn pooled_install_leaves_existing_dirs_alone_and_masks_modes() {
         "an existing directory must keep its mode"
     );
     assert_eq!(
-        mode_of(&root.join("perm-test/fresh")),
+        mode_of(&home.join("perm-test/fresh")),
         0o700,
         "a directory the install creates gets the recorded mode"
     );
