@@ -1411,19 +1411,20 @@ fn do_install_files(paths: &[String], reporter: &Reporter) -> Result<()> {
     do_install(paths, reporter)
 }
 
-/// The name of the Zoi package an `installed_dependencies` entry
-/// (`zoi:#handle@repo/name[:sub]@version`) refers to; `None` for a
-/// dependency on another package manager.
+/// The name of the Zoi package an `installed_dependencies` entry refers
+/// to; `None` for a dependency on another package manager.
+///
+/// Entries are written as the resolver writes them (`@core/name@>=1`,
+/// `name:sub`, `#handle@repo/name:sub@version`, optionally `zoi:`-prefixed)
+/// or name another manager (`native:openssl`, `cargo:ripgrep`). Zoi's own
+/// dependency parser tells them apart: only a known manager's name before
+/// the colon makes it another manager's.
 fn dependency_name(dep: &str) -> Option<String> {
-    let source = dep.strip_prefix("zoi:").unwrap_or(dep);
-    if source.contains(':')
-        && !source.starts_with('#')
-        && !source.starts_with('@')
-    {
-        // `native:...` and other managers.
+    let parsed = zoi::pkg::dependencies::parse_dependency_string(dep).ok()?;
+    if parsed.manager != "zoi" {
         return None;
     }
-    zoi_resolver::resolve::parse_source_string(source)
+    zoi_resolver::resolve::parse_source_string(parsed.package)
         .ok()
         .map(|request| request.name)
 }
@@ -3635,6 +3636,21 @@ mod tests {
     /// Recovers the `PkErrorEnum` code carried by an error.
     fn pk_code(e: &anyhow::Error) -> Option<u32> {
         e.downcast_ref::<PkError>().map(|p| p.code)
+    }
+
+    #[test]
+    fn dependency_names_cover_every_recorded_form() {
+        let name = |dep: &str| dependency_name(dep);
+        assert_eq!(name("@core/libfoo@>=1").as_deref(), Some("libfoo"));
+        assert_eq!(name("libfoo").as_deref(), Some("libfoo"));
+        assert_eq!(name("libfoo:dev").as_deref(), Some("libfoo"));
+        assert_eq!(name("zoi:libfoo:dev").as_deref(), Some("libfoo"));
+        assert_eq!(
+            name("zoi:#zoidberg@core/libfoo:dev@1.0-1").as_deref(),
+            Some("libfoo")
+        );
+        assert_eq!(name("native:openssl"), None);
+        assert_eq!(name("cargo:ripgrep"), None);
     }
 
     // The exact shapes below are mirrored by
