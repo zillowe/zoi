@@ -11,10 +11,11 @@ OS_NAME := env("OS_NAME", shell("uname -s | tr '[:upper:]' '[:lower:]'"))
 ARCH_NAME := env("ARCH_NAME", shell("uname -m"))
 WITH_BIN := env("WITH_BIN", "zoi")
 
-# Cargo packages for WITH_BIN. Packages are named with -p because the
+# Cargo packages for WITH_BIN, a comma-separated list of binaries (or all,
+# every one). Packages are named with -p because the
 # workspace's default-members is only zoi-rs, so `--bin zoi-mini` or
 # `--bin zoid` would not be found.
-CARGO_PKGS := if WITH_BIN == "zoi" { "-p zoi-rs" } else if WITH_BIN == "zoi-mini" { "-p zoi-mini" } else if WITH_BIN == "zoid" { "-p zoi-daemon" } else if WITH_BIN == "zoios-installer" { "-p zoios-installer" } else { "-p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" }
+CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
 
 BINDIR := env("BINDIR", PREFIX + "/bin")
 MANDIR := env("MANDIR", PREFIX + "/share/man")
@@ -67,19 +68,19 @@ dev:
     set -a; source .env 2>/dev/null; export ZOI_COMMIT_HASH={{ COMMIT_HASH }}; \
     cargo build {{ CARGO_PKGS }}
     @mkdir -p "{{ DEV_BINDIR }}"
-    @if [ "{{ WITH_BIN }}" = "zoi" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+    @if [[ ",{{ WITH_BIN }}," == *",zoi,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         cp -f "{{ DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ NAME }}{{ EXE_EXT }}"; \
         echo "Zoi (debug) copied to {{ DEV_BINDIR }}/{{ NAME }}{{ EXE_EXT }}"; \
     fi
-    @if [ "{{ WITH_BIN }}" = "zoi-mini" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+    @if [[ ",{{ WITH_BIN }}," == *",zoi-mini,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         cp -f "{{ MINI_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ MINI_NAME }}{{ EXE_EXT }}"; \
         echo "Zoi Mini (debug) copied to {{ DEV_BINDIR }}/{{ MINI_NAME }}{{ EXE_EXT }}"; \
     fi
-    @if [ "{{ WITH_BIN }}" = "zoid" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+    @if [[ ",{{ WITH_BIN }}," == *",zoid,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         cp -f "{{ DAEMON_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ DAEMON_NAME }}{{ EXE_EXT }}"; \
         echo "Zoid (debug) copied to {{ DEV_BINDIR }}/{{ DAEMON_NAME }}{{ EXE_EXT }}"; \
     fi
-    @if [ "{{ WITH_BIN }}" = "zoios-installer" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+    @if [[ ",{{ WITH_BIN }}," == *",zoios-installer,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         cp -f "{{ INSTALLER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ INSTALLER_NAME }}"; \
         echo "ZoiOS installer (debug) copied to {{ DEV_BINDIR }}/{{ INSTALLER_NAME }}"; \
     fi
@@ -90,7 +91,7 @@ install:
     @if [ "{{ _is_configured }}" != "true" ]; then echo "Error: Project not configured. Run 'just configure' first."; exit 1; fi
     @echo "Installing requested binaries to {{ BINDIR }}..."
     @mkdir -p "{{ BINDIR }}"
-    @if [ "{{ WITH_BIN }}" = "zoi" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+    @if [[ ",{{ WITH_BIN }}," == *",zoi,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         if [ "{{ IS_WINDOWS }}" = "1" ]; then \
             cp -f "{{ SRC_BIN }}" "{{ BINDIR }}/{{ NAME }}.exe"; \
         else \
@@ -98,7 +99,7 @@ install:
         fi; \
         echo "Zoi installed successfully to {{ BINDIR }}/{{ NAME }}{{ EXE_EXT }}"; \
     fi
-    @if [ "{{ WITH_BIN }}" = "zoi-mini" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+    @if [[ ",{{ WITH_BIN }}," == *",zoi-mini,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         if [ "{{ IS_WINDOWS }}" = "1" ]; then \
             cp -f "{{ MINI_SRC_BIN }}" "{{ BINDIR }}/{{ MINI_NAME }}.exe"; \
         else \
@@ -106,7 +107,7 @@ install:
         fi; \
         echo "Zoi Mini installed successfully to {{ BINDIR }}/{{ MINI_NAME }}{{ EXE_EXT }}"; \
     fi
-    @if [ "{{ WITH_BIN }}" = "zoid" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+    @if [[ ",{{ WITH_BIN }}," == *",zoid,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         if [ "{{ IS_WINDOWS }}" = "1" ]; then \
             echo "Error: zoid is not supported on Windows."; \
         else \
@@ -120,7 +121,7 @@ install:
             fi; \
         fi; \
     fi
-    @if [ "{{ WITH_BIN }}" = "zoios-installer" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+    @if [[ ",{{ WITH_BIN }}," == *",zoios-installer,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         if [ "{{ IS_WINDOWS }}" = "1" ]; then \
             echo "Error: zoios-installer is not supported on Windows."; \
         else \

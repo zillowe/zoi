@@ -4,7 +4,9 @@ PREFIX="/usr/local"
 DEBUGDIR="dist"
 WITH_BIN="zoi"
 
-USAGE="Usage: ./configure [--prefix=/path/to/install] [--debug-dir=dist] [--with-bin=zoi|zoi-mini|zoid|zoios-installer|all]"
+USAGE="Usage: ./configure [--prefix=/path/to/install] [--debug-dir=dist] [--with-bin=BIN[,BIN...]]
+
+  BIN is zoi, zoi-mini, zoid, zoios-installer, or all of them (all)."
 
 # Each option takes its value as --opt=value or --opt value.
 while [ $# -gt 0 ]; do
@@ -29,14 +31,30 @@ while [ $# -gt 0 ]; do
     DEBUGDIR=${arg#--debug-dir=}
     ;;
   --with-bin=*)
-    WITH_BIN=${arg#--with-bin=}
-    case $WITH_BIN in
-    zoi | zoi-mini | zoid | zoios-installer | all) ;;
-    *)
-      echo "Error: --with-bin must be 'zoi', 'zoi-mini', 'zoid', 'zoios-installer' or 'all'."
+    # A comma-separated list (zoi,zoios-installer), stored without
+    # duplicates; all is every binary.
+    list=""
+    for bin in $(printf '%s' "${arg#--with-bin=}" | tr ',' ' '); do
+      case $bin in
+      all) bins="zoi zoi-mini zoid zoios-installer" ;;
+      zoi | zoi-mini | zoid | zoios-installer) bins=$bin ;;
+      *)
+        echo "Error: unknown binary '$bin' in --with-bin: expected zoi, zoi-mini, zoid, zoios-installer or all, comma-separated."
+        exit 1
+        ;;
+      esac
+      for b in $bins; do
+        case ",$list," in
+        *",$b,"*) ;;
+        *) list="${list:+$list,}$b" ;;
+        esac
+      done
+    done
+    if [ -z "$list" ]; then
+      echo "Error: --with-bin needs at least one binary."
       exit 1
-      ;;
-    esac
+    fi
+    WITH_BIN=$list
     ;;
   -h | --help)
     echo "$USAGE"
