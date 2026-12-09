@@ -82,7 +82,8 @@ fn test_extension_remove_restores_previous_default_registry() {
             name: None,
             description: None,
             advisory_prefix: None,
-            authorities: None
+            authorities: None,
+            signing_keys: None
         }),
         ..Default::default()
     })
@@ -152,7 +153,8 @@ fn test_extension_add_failure_restores_previous_default_registry() {
             name: None,
             description: None,
             advisory_prefix: None,
-            authorities: None
+            authorities: None,
+            signing_keys: None
         }),
         ..Default::default()
     })

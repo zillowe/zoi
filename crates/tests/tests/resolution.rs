@@ -164,7 +164,8 @@ fn test_resolve_requested_version_spec_registry_channel_and_exact() {
             name: None,
             description: None,
             advisory_prefix: None,
-            authorities: None
+            authorities: None,
+            signing_keys: None
         }),
         repos: vec!["core".to_string()],
         ..Default::default()

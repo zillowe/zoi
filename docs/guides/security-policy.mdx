@@ -84,6 +84,15 @@ When `authorities` are defined for a registry:
 
 This ensures that even if the Git server is compromised, Zoi will refuse to process any package definitions that aren't signed by your trusted maintainers.
 
+### Package Signatures
+
+Packages from a registry with trusted keys must be signed. The official registry's keys are built into Zoi. For a registry added with `zoi sync add`, Zoi pins the keys its `repo.yaml` lists the first time it syncs it, by fingerprint, as its `signing_keys`, and prints them. From then on:
+
+- an archive with no embedded signature and no `.sig` file is refused, and one whose signature does not verify fails;
+- a key that appears later in the registry's `repo.yaml` is not trusted by that alone: Zoi warns about it. Remove the registry and add it again to trust its current keys.
+
+`signing_keys` only verify archives. Registry commits are only checked against `authorities`, so a registry that signs its packages but not its commits keeps syncing. Registries that publish no keys still install, with a "Signature not checked" note, unless `signature_enforcement` is enabled.
+
 ---
 
 ## Audit Logging for Compliance

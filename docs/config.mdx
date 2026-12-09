@@ -62,6 +62,7 @@ Configures the primary package database (registry) that Zoi syncs with. The `han
   - `description`: (string, optional) Short description. Populated automatically for built-in registries.
   - `advisory_prefix`: (string, optional) The prefix for security advisory IDs from this registry (e.g. `ZSA` for Zoidberg Security Advisories).
   - `authorities`: (list of string, optional) PGP keys trusted as authorities for this registry, given as exact key names (as shown by `zoi pgp list`) or full 40/64-character fingerprints. Short key IDs and fingerprint prefixes are not accepted. Used to verify both registry git commit signatures and pre-built package archive signatures.
+  - `signing_keys`: (list of string, optional) Fingerprints of the keys that sign this registry's packages. Zoi fills it in the first time it syncs a registry whose `repo.yaml` lists `pgp` keys, and prints them. Unlike `authorities`, these keys only verify archives, not Git commits. A later change to the registry's `repo.yaml` does not change them: to trust a registry's new keys, remove and add it again.
 - **Example:**
 
   ```yaml
@@ -330,7 +331,7 @@ These lists allow administrators to control which packages, repositories, and li
 
 ### `signature_enforcement`
 
-By default, Zoi automatically verifies PGP signatures on pre-built packages when the registry defines `authorities` and the package provides a `.sig` file. The `signature_enforcement` policy configures a stricter mandatory mode for environments that require signatures on **all** packages.
+By default, a registry with trusted keys (`authorities`, or `signing_keys` pinned from its `repo.yaml` at its first sync) must sign its pre-built packages: an archive with no embedded signature and no `.sig` file is refused, and one whose signature does not verify fails. Registries that publish no keys install with a "Signature not checked" note. The `signature_enforcement` policy configures a stricter mandatory mode for environments that require signatures on **all** packages.
 
 - **Type:** `object`
 - **Fields:**

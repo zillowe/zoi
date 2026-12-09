@@ -1374,7 +1374,8 @@ pub fn resolve_registry_from_url(url: &str) -> Result<types::Registry> {
             Some(repo_config.description)
         },
         advisory_prefix: repo_config.advisory_prefix,
-        authorities: None
+        authorities: None,
+        signing_keys: None
     })
 }
 
@@ -1846,11 +1847,14 @@ fn sync_registry(
         }
     }
 
-    if let Ok(repo_config) = config::read_repo_config(&target_dir)
-        && repo_config.advisory_prefix != reg.advisory_prefix
-    {
-        reg.advisory_prefix = repo_config.advisory_prefix;
-        reg_changed = true;
+    if let Ok(repo_config) = config::read_repo_config(&target_dir) {
+        if !is_local && pin_registry_keys(&mut reg, &repo_config, pb.as_ref()) {
+            reg_changed = true;
+        }
+        if repo_config.advisory_prefix != reg.advisory_prefix {
+            reg.advisory_prefix = repo_config.advisory_prefix;
+            reg_changed = true;
+        }
     }
 
     if let Some(p) = pb {
@@ -1858,6 +1862,89 @@ fn sync_registry(
     }
 
     Ok((reg, reg_changed))
+}
+
+/// Pins the keys a registry's `repo.yaml` lists as its package signing keys
+/// (`signing_keys`), by fingerprint, the first time it is synced with keys:
+/// from then on its archives must carry a signature by one of them (see the
+/// installer), and a later change to `repo.yaml` does not change whom Zoi
+/// trusts. They are not `authorities`, which would also require its Git
+/// commits to be signed. Returns whether `reg` changed.
+///
+/// A registry that already has trusted keys (signing keys or authorities)
+/// keeps them; a listed key that is not among them is reported, since
+/// archives signed only by it will be refused. Re-adding the registry (`zoi
+/// sync remove`, `zoi sync add`) pins its current keys. Only keys in the
+/// keyring count (`sync_pgp_keys` imported them before), looked up by the name
+/// `repo.yaml` gives them.
+pub fn pin_registry_keys(
+    reg: &mut types::Registry,
+    repo_config: &types::RepoConfig,
+    pb: Option<&ProgressBar>
+) -> bool {
+    let say = |message: String| {
+        if let Some(p) = pb {
+            p.println(message);
+        } else {
+            println!("{message}");
+        }
+    };
+    let listed: Vec<(String, String)> = repo_config
+        .pgp
+        .iter()
+        .filter_map(|key| {
+            let cert = pgp::get_certs_by_name_or_fingerprint(
+                std::slice::from_ref(&key.name)
+            )
+            .ok()?
+            .into_iter()
+            .next()?;
+            Some((key.name.clone(), cert.fingerprint().to_hex()))
+        })
+        .collect();
+    if listed.is_empty() {
+        return false;
+    }
+    let trusted: Vec<&String> = reg
+        .authorities
+        .iter()
+        .chain(reg.signing_keys.iter())
+        .flatten()
+        .collect();
+    if !trusted.is_empty() {
+        for (name, fingerprint) in &listed {
+            let is_trusted = trusted.iter().any(|t| {
+                *t == name
+                    || t.replace(' ', "").eq_ignore_ascii_case(fingerprint)
+            });
+            if !is_trusted {
+                say(format!(
+                    "{} Registry '{}' lists key '{name}' ({fingerprint}), \
+                     which is not one of its trusted keys: archives signed \
+                     only by it will be refused. If the registry changed its \
+                     key, re-add it to trust its current keys.",
+                    "Warning:".yellow(),
+                    reg.handle
+                ));
+            }
+        }
+        return false;
+    }
+    say(format!(
+        "{} Registry '{}' signs its packages; trusting its keys from now on:",
+        "::".bold().blue(),
+        reg.handle
+    ));
+    for (name, fingerprint) in &listed {
+        say(format!("   {name} {fingerprint}"));
+    }
+    reg.signing_keys = Some(
+        listed
+            .into_iter()
+            .map(|(_, fingerprint)| fingerprint)
+            .collect()
+    );
+    true
 }
 
 /// Collects the `mirror` Git URLs advertised by a registry's `repo.yaml`.

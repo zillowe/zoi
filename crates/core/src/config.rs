@@ -358,7 +358,8 @@ pub fn read_config() -> Result<Config> {
             name: None,
             description: None,
             advisory_prefix: None,
-            authorities: None
+            authorities: None,
+            signing_keys: None
         });
     }
 
@@ -398,7 +399,8 @@ pub fn read_config() -> Result<Config> {
             name: None,
             description: None,
             advisory_prefix,
-            authorities
+            authorities,
+            signing_keys: None
         });
     } else if let Some(ref mut reg) = merged_cfg.default_registry
         && reg.url == get_default_registry()
@@ -855,7 +857,8 @@ pub fn set_default_registry(url_or_handle: &str) -> Result<()> {
                 name: Some(builtin.name),
                 description: Some(builtin.description),
                 advisory_prefix: None,
-                authorities
+                authorities,
+                signing_keys: None
             }
         } else {
             Registry {
@@ -864,7 +867,8 @@ pub fn set_default_registry(url_or_handle: &str) -> Result<()> {
                 name: None,
                 description: None,
                 advisory_prefix: None,
-                authorities: None
+                authorities: None,
+                signing_keys: None
             }
         };
 
@@ -921,7 +925,8 @@ pub fn add_added_registry(url_or_handle: &str) -> Result<()> {
             name,
             description,
             advisory_prefix: None,
-            authorities
+            authorities,
+            signing_keys: None
         },
         url_or_handle
     )?;

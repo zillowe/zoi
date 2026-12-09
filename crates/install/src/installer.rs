@@ -164,8 +164,8 @@ pub fn download_and_cache_archive(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let has_authorities = registry_authorities(&config, &node.registry_handle)
-        .is_some_and(|a| !a.is_empty());
+    let has_authorities =
+        registry_authorities(&config, &node.registry_handle).is_some();
     let pgp_identifiers = trusted_identifiers(&config, &node.registry_handle);
     let has_pgp_identifiers = pgp_identifiers
         .as_ref()
@@ -591,24 +591,22 @@ pub fn download_and_cache_archive(
         }
     } else if !embedded_verified
         && details.info.pgp_url.is_none()
-        && has_authorities
+        && has_pgp_identifiers
     {
-        let msg = format!(
-            "Warning: Installing unsigned package '{}' from a registry that \
-             claims to be secure.",
-            node.pkg.name
-        );
-        if let Some(p) = pb {
-            p.println(msg.yellow().to_string());
-        } else {
-            println!("{}", msg.yellow());
-        }
-        if signature_policy.is_some() {
-            return Err(anyhow!(
-                "Signature enforcement is active, but no PGP URL found for \
-                 package"
-            ));
-        }
+        // A registry with trusted keys signs what it publishes: an archive
+        // that carries no signature and has no `.sig` is refused, not
+        // installed with a warning.
+        return Err(anyhow!(
+            "{archive_filename} ({}) is not signed, but registry '{}' has \
+             trusted keys{}. Refusing to install it.",
+            node.pkg.name,
+            node.registry_handle,
+            if has_authorities {
+                ""
+            } else {
+                " (signature enforcement)"
+            }
+        ));
     }
 
     if !signature_checked && !has_pgp_identifiers {
@@ -1017,23 +1015,26 @@ fn try_verify_embedded_signature(
     )
 }
 
-/// Returns the PGP authorities a configured registry declares, if any.
-fn registry_authorities<'a>(
-    config: &'a types::Config,
+/// The keys a configured registry's archives must be signed by: its
+/// `authorities` and its `signing_keys` (pinned from its `repo.yaml`).
+/// `None` when it has neither.
+fn registry_authorities(
+    config: &types::Config,
     registry_handle: &str
-) -> Option<&'a Vec<String>> {
-    config
+) -> Option<Vec<String>> {
+    let registry = config
         .default_registry
-        .as_ref()
-        .filter(|r| r.handle == registry_handle)
-        .and_then(|r| r.authorities.as_ref())
-        .or_else(|| {
-            config
-                .added_registries
-                .iter()
-                .find(|r| r.handle == registry_handle)
-                .and_then(|r| r.authorities.as_ref())
-        })
+        .iter()
+        .chain(config.added_registries.iter())
+        .find(|r| r.handle == registry_handle)?;
+    let keys: Vec<String> = registry
+        .authorities
+        .iter()
+        .chain(registry.signing_keys.iter())
+        .flatten()
+        .cloned()
+        .collect();
+    (!keys.is_empty()).then_some(keys)
 }
 
 /// Returns the PGP identifiers archives from `registry_handle` are verified
@@ -1049,7 +1050,7 @@ fn trusted_identifiers(
         .as_ref()
         .filter(|p| p.enable)
         .map(|p| p.trusted_keys.clone())
-        .or_else(|| registry_authorities(config, registry_handle).cloned())
+        .or_else(|| registry_authorities(config, registry_handle))
 }
 
 /// Ensures that an enforced signature policy has everything needed to verify

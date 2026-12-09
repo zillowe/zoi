@@ -33,7 +33,8 @@ fn test_ephemeral_environment_path() {
             name: None,
             description: None,
             advisory_prefix: None,
-            authorities: None
+            authorities: None,
+            signing_keys: None
         }),
         repos: vec!["core".to_string()],
         ..Default::default()

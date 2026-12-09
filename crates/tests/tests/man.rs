@@ -90,7 +90,8 @@ fn test_man_resolution_by_provides() {
             name: None,
             description: None,
             advisory_prefix: None,
-            authorities: None
+            authorities: None,
+            signing_keys: None
         }),
         repos: vec![repo.to_string()],
         ..Default::default()
@@ -224,7 +225,8 @@ fn test_man_run_raw() {
             name: None,
             description: None,
             advisory_prefix: None,
-            authorities: None
+            authorities: None,
+            signing_keys: None
         }),
         repos: vec![repo.to_string()],
         ..Default::default()

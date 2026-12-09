@@ -530,7 +530,8 @@ fn a_registry_added_by_url_records_its_resolved_handle() -> Result<()> {
         name: Some("Testreg".to_string()),
         description: Some("A test registry".to_string()),
         advisory_prefix: Some("TEST".to_string()),
-        authorities: None
+        authorities: None,
+        signing_keys: None
     })?;
 
     let cfg = config::read_config()?;
@@ -565,7 +566,8 @@ fn a_registry_with_no_name_cannot_be_added() {
         name: None,
         description: None,
         advisory_prefix: None,
-        authorities: None
+        authorities: None,
+        signing_keys: None
     })
     .expect_err("a registry without a name must be rejected");
 
@@ -590,7 +592,8 @@ fn a_registry_cannot_be_added_twice() -> Result<()> {
         name: Some("Testreg".to_string()),
         description: None,
         advisory_prefix: None,
-        authorities: None
+        authorities: None,
+        signing_keys: None
     };
     config::add_resolved_registry(registry.clone())?;
 

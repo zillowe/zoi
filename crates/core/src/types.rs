@@ -1594,9 +1594,16 @@ pub struct Registry {
     /// The prefix used for security advisories in this registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory_prefix: Option<String>,
-    /// The list of trusted authorities for this registry.
+    /// The keys trusted for the whole registry: they must sign its Git
+    /// commits (or snapshot) for `zoi sync` to accept it, and its archives.
     #[serde(default, skip_serializing_if = "skip_authorities")]
-    pub authorities: Option<Vec<String>>
+    pub authorities: Option<Vec<String>>,
+    /// The keys that sign this registry's packages, by fingerprint: pinned
+    /// from its `repo.yaml` the first time it is synced with keys. Archives
+    /// from it must carry a signature by one of them (or by an authority).
+    /// Unlike `authorities`, they say nothing about its commits.
+    #[serde(default, skip_serializing_if = "skip_authorities")]
+    pub signing_keys: Option<Vec<String>>
 }
 
 /// Returns the default registry specification version ("2").
