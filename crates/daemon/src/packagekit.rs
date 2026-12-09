@@ -238,6 +238,8 @@ mod exit {
 mod role {
     /// Unknown request.
     pub(super) const UNKNOWN: u32 = 0;
+    /// List the packages a package depends on.
+    pub(super) const DEPENDS_ON: u32 = 2;
     /// Get package details.
     pub(super) const GET_DETAILS: u32 = 3;
     /// Get the file list of a package.
@@ -246,6 +248,8 @@ mod role {
     pub(super) const GET_PACKAGES: u32 = 5;
     /// Get the repository list.
     pub(super) const GET_REPO_LIST: u32 = 6;
+    /// List the packages that depend on a package.
+    pub(super) const REQUIRED_BY: u32 = 7;
     /// Get update details.
     pub(super) const GET_UPDATE_DETAIL: u32 = 8;
     /// Get available updates.
@@ -258,6 +262,8 @@ mod role {
     pub(super) const REFRESH_CACHE: u32 = 13;
     /// Remove packages.
     pub(super) const REMOVE_PACKAGES: u32 = 14;
+    /// Turn package names into package ids.
+    pub(super) const RESOLVE: u32 = 17;
     /// Search package details.
     pub(super) const SEARCH_DETAILS: u32 = 18;
     /// Search by package name.
@@ -270,6 +276,8 @@ mod role {
     pub(super) const DOWNLOAD_PACKAGES: u32 = 25;
     /// Get available distribution upgrades.
     pub(super) const GET_DISTRO_UPGRADES: u32 = 26;
+    /// Get the transactions run before.
+    pub(super) const GET_OLD_TRANSACTIONS: u32 = 28;
     /// Upgrade the whole system.
     pub(super) const UPGRADE_SYSTEM: u32 = 33;
 }
@@ -305,6 +313,10 @@ mod error_code {
     pub(super) const FILTER_INVALID: u32 = 14;
     /// An error occurred during the transaction.
     pub(super) const TRANSACTION_ERROR: u32 = 16;
+    /// The transaction was cancelled before it changed anything.
+    pub(super) const TRANSACTION_CANCELLED: u32 = 17;
+    /// The transaction is past the point where it can be cancelled.
+    pub(super) const CANNOT_CANCEL: u32 = 25;
     /// No packages to update.
     pub(super) const NO_PACKAGES_TO_UPDATE: u32 = 27;
     /// The package file is invalid.
@@ -404,6 +416,24 @@ mod filter {
     pub(super) const NOT_DOWNLOADED: u64 = 1 << 27;
 }
 
+/// `PkTransactionFlagEnum`, as bits of the `transaction_flags` argument
+/// (bit `1 << value`, like the filters).
+#[allow(dead_code)]
+mod transaction_flag {
+    /// Only trusted packages may be installed.
+    pub(super) const ONLY_TRUSTED: u64 = 1 << 1;
+    /// Work out what would happen, and change nothing.
+    pub(super) const SIMULATE: u64 = 1 << 2;
+    /// Download the packages only.
+    pub(super) const ONLY_DOWNLOAD: u64 = 1 << 3;
+    /// Installed packages may be reinstalled.
+    pub(super) const ALLOW_REINSTALL: u64 = 1 << 4;
+    /// Only reinstall.
+    pub(super) const JUST_REINSTALL: u64 = 1 << 5;
+    /// Packages may be downgraded.
+    pub(super) const ALLOW_DOWNGRADE: u64 = 1 << 6;
+}
+
 /// `PkNetworkEnum`, exposed as the root object's `NetworkState` property.
 ///
 /// Kept complete for the same reason as [`info`].
@@ -491,7 +521,11 @@ const SUPPORTED_ROLES: u64 = (1 << role::GET_PACKAGES)
     | (1 << role::REFRESH_CACHE)
     | (1 << role::SEARCH_NAME)
     | (1 << role::SEARCH_DETAILS)
-    | (1 << role::WHAT_PROVIDES);
+    | (1 << role::WHAT_PROVIDES)
+    | (1 << role::RESOLVE)
+    | (1 << role::DEPENDS_ON)
+    | (1 << role::REQUIRED_BY)
+    | (1 << role::GET_OLD_TRANSACTIONS);
 
 /// MIME types for local file installs.
 const MIME_TYPES: &[&str] = &["application/x-zpa"];
@@ -553,8 +587,15 @@ struct TransactionState {
     error: Option<(u32, String)>,
     /// Set once `Finished` has been emitted, so it is emitted exactly once.
     finished: bool,
-    /// A cancellation request arrived. Honoured at the next safe point.
-    cancel_requested: bool
+    /// A cancellation request arrived. Accepted only while nothing has been
+    /// changed, and honoured before `zoi` is started.
+    cancel_requested: bool,
+    /// The transaction changes the system (install, remove, update). Such a
+    /// transaction is only reported cancelled when it did not run.
+    mutating: bool,
+    /// `zoi` has been started to change the system: from here on the
+    /// transaction cannot be cancelled.
+    committed: bool
 }
 
 impl TransactionState {
@@ -571,9 +612,27 @@ impl TransactionState {
             hints: Vec::new(),
             error: None,
             finished: false,
-            cancel_requested: false
+            cancel_requested: false,
+            mutating: false,
+            committed: false
         }
     }
+
+    /// Whether a cancellation can still be accepted: the transaction has
+    /// not finished, and has not started changing the system.
+    fn can_cancel(&self) -> bool {
+        !self.finished && !self.committed
+    }
+}
+
+/// The error a transaction cancelled before it changed anything fails with.
+fn cancelled() -> anyhow::Error {
+    PkError {
+        code: error_code::TRANSACTION_CANCELLED,
+        message: "The transaction was cancelled before it changed anything."
+            .to_string()
+    }
+    .into()
 }
 
 /// Handle used by worker threads to report progress back to a client.
@@ -820,24 +879,98 @@ fn package_version(pkg: &zoi_core::types::Package) -> Option<&str> {
     pkg.version.as_deref().filter(|v| !v.is_empty())
 }
 
-/// Extracts the bare package name from any identifier shape `PackageKit` uses.
-///
-/// Clients send a full `name;version;arch;repo;` id, or sometimes just a name.
-/// `zoi` accepts both, but a name containing `;` would be read as a version
-/// specifier, so the id has to be reduced first.
-fn package_name_from_id(raw: &str) -> String {
-    let trimmed = raw.trim();
-    // A leading `@` marks a repository-qualified request, which is not a
-    // PackageKit id; leave those alone so Zoi can interpret them.
-    if trimmed.starts_with('@') {
-        return trimmed.to_string();
+/// A package named by a client: a `PackageKit` id
+/// (`name;version;arch;repo;data`) or a bare name, with the parts it gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PkId {
+    /// Package name.
+    name: String,
+    /// Version, when the id has one.
+    version: Option<String>,
+    /// Repository (`core`, `main`, ...), when the id has one.
+    repo: Option<String>
+}
+
+impl PkId {
+    /// Parses what a client sent. A repository-qualified Zoi source
+    /// (`@core/name`) is kept whole as the name.
+    fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let mut parts = trimmed.split(';');
+        let name = parts.next().unwrap_or(trimmed).trim().to_string();
+        let part = |value: Option<&str>| {
+            value
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(String::from)
+        };
+        let version = part(parts.next());
+        let _arch = parts.next();
+        // `installed` and `local` are origins PackageKit uses for installed
+        // packages, not repositories.
+        let repo = part(parts.next())
+            .filter(|r| !matches!(r.as_str(), "installed" | "local"));
+        if trimmed.starts_with('@') {
+            return Self {
+                name: trimmed.to_string(),
+                version: None,
+                repo: None
+            };
+        }
+        Self {
+            name,
+            version,
+            repo
+        }
     }
-    trimmed
-        .split(';')
-        .next()
-        .unwrap_or(trimmed)
-        .trim()
-        .to_string()
+
+    /// The Zoi source installing (or removing) exactly this package:
+    /// `@repo/name@version` with the parts the id has.
+    fn source(&self) -> String {
+        let mut source = match &self.repo {
+            Some(repo) if !self.name.starts_with('@') => {
+                format!("@{repo}/{}", self.name)
+            }
+            _ => self.name.clone()
+        };
+        if let Some(version) = &self.version {
+            source.push('@');
+            source.push_str(version);
+        }
+        source
+    }
+
+    /// Whether an installed package is the one this id names.
+    fn matches(&self, manifest: &zoi_core::types::InstallManifest) -> bool {
+        manifest.name == self.name
+            && self.version.as_ref().is_none_or(|v| *v == manifest.version)
+            && self.repo.as_ref().is_none_or(|r| *r == manifest.repo)
+    }
+
+    /// Whether a registry package is the one this id names.
+    fn matches_available(&self, pkg: &zoi_core::types::Package) -> bool {
+        pkg.name == self.name
+            && self.repo.as_ref().is_none_or(|r| *r == pkg.repo)
+            && self
+                .version
+                .as_ref()
+                .is_none_or(|v| package_version(pkg) == Some(v.as_str()))
+    }
+}
+
+/// The Zoi sources for the ids a client sent, validated.
+fn sources_from_ids(ids: &[String]) -> Vec<String> {
+    ids.iter().map(|id| PkId::parse(id).source()).collect()
+}
+
+/// Whether `filter` lets through a package that is (`installed`) or is not
+/// installed. Filters other than `installed`/`~installed` do not exclude
+/// anything here.
+fn filter_allows(filter: u64, installed: bool) -> bool {
+    if filter_wants_installed(filter) && !installed {
+        return false;
+    }
+    !(filter_wants_available(filter) && installed)
 }
 
 /// Maps the worst advisory affecting a version onto a `PkInfoEnum` value.
@@ -1037,6 +1170,21 @@ fn run_zoi(argv: &[String], reporter: &Reporter) -> Result<()> {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
+    // The last point a cancellation is honoured: once `zoi` runs it is
+    // changing the system, and stopping it halfway would be worse than
+    // letting it finish. `Cancel` refuses from here on.
+    {
+        let mut state = reporter
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("transaction state is poisoned"))?;
+        if state.cancel_requested {
+            return Err(cancelled());
+        }
+        state.mutating = true;
+        state.committed = true;
+    }
+
     let mut cmd = Command::new("zoi");
     cmd.args(argv);
     cmd.stdin(Stdio::null());
@@ -1199,19 +1347,34 @@ fn installed_kernel_versions() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Removes the given packages.
-fn do_remove(packages: &[String], reporter: &Reporter) -> Result<()> {
-    if packages.is_empty() {
+/// Removes the packages `ids` name and, with `allow_deps`, the packages
+/// depending on them (see [`removal_plan`]); with `autoremove`, also the
+/// dependencies nothing needs any more (`zoi uninstall --recursive`).
+fn do_remove(
+    ids: &[String],
+    allow_deps: bool,
+    autoremove: bool,
+    reporter: &Reporter
+) -> Result<()> {
+    if ids.is_empty() {
         return Ok(());
     }
-    validate_package_names(packages)?;
+    reporter.set_status(status::DEP_RESOLVE);
+    let plan = removal_plan(ids, allow_deps)?;
+    let sources: Vec<String> = plan
+        .iter()
+        .map(zoi_resolver::local::installed_manifest_source)
+        .collect();
+    validate_package_names(&sources)?;
 
     reporter.set_status(status::REMOVE);
-    for pkg in packages {
-        reporter.touch(pkg, info::REMOVING);
+    for manifest in &plan {
+        let (info, id, _) = removing_entry(manifest);
+        reporter.touch(&id, info);
     }
 
-    run_zoi(&zoi_argv("uninstall", &[], packages), reporter)
+    let flags: &[&str] = if autoremove { &["--recursive"] } else { &[] };
+    run_zoi(&zoi_argv("uninstall", flags, &sources), reporter)
 }
 
 /// Updates the given packages, or everything when none are named.
@@ -1246,6 +1409,207 @@ fn do_refresh_cache(force: bool, reporter: &Reporter) -> Result<()> {
 fn do_install_files(paths: &[String], reporter: &Reporter) -> Result<()> {
     validate_file_paths(paths)?;
     do_install(paths, reporter)
+}
+
+/// The name of the Zoi package an `installed_dependencies` entry
+/// (`zoi:#handle@repo/name[:sub]@version`) refers to; `None` for a
+/// dependency on another package manager.
+fn dependency_name(dep: &str) -> Option<String> {
+    let source = dep.strip_prefix("zoi:").unwrap_or(dep);
+    if source.contains(':')
+        && !source.starts_with('#')
+        && !source.starts_with('@')
+    {
+        // `native:...` and other managers.
+        return None;
+    }
+    zoi_resolver::resolve::parse_source_string(source)
+        .ok()
+        .map(|request| request.name)
+}
+
+/// Whether installed package `manifest` depends on `name`.
+fn depends_on_name(
+    manifest: &zoi_core::types::InstallManifest,
+    name: &str
+) -> bool {
+    manifest
+        .installed_dependencies
+        .iter()
+        .any(|dep| dependency_name(dep).as_deref() == Some(name))
+}
+
+/// Whether two installed manifests are the same installed package.
+fn same_manifest(
+    a: &zoi_core::types::InstallManifest,
+    b: &zoi_core::types::InstallManifest
+) -> bool {
+    a.name == b.name
+        && a.sub_package == b.sub_package
+        && a.repo == b.repo
+        && a.registry_handle == b.registry_handle
+        && a.scope == b.scope
+}
+
+/// What removing `ids` removes: the packages themselves and, with
+/// `allow_deps`, every installed package depending on them. Without
+/// `allow_deps` a package something else needs is refused, as the
+/// specification says, rather than removed and leaving its dependents
+/// broken.
+fn removal_plan(
+    ids: &[String],
+    allow_deps: bool
+) -> Result<Vec<zoi_core::types::InstallManifest>> {
+    let installed =
+        zoi_resolver::local::get_installed_packages().unwrap_or_default();
+    let mut targets: Vec<zoi_core::types::InstallManifest> = Vec::new();
+    for raw in ids {
+        let wanted = PkId::parse(raw);
+        let Some(manifest) = installed.iter().find(|m| wanted.matches(m))
+        else {
+            return Err(PkError {
+                code: error_code::PACKAGE_NOT_INSTALLED,
+                message: format!("{} is not installed", wanted.name)
+            }
+            .into());
+        };
+        if !targets.iter().any(|t| same_manifest(t, manifest)) {
+            targets.push(manifest.clone());
+        }
+    }
+    loop {
+        let dependent = installed.iter().find(|m| {
+            !targets.iter().any(|t| same_manifest(t, m))
+                && targets.iter().any(|t| depends_on_name(m, &t.name))
+        });
+        let Some(dependent) = dependent else {
+            break;
+        };
+        if !allow_deps {
+            let needed = targets
+                .iter()
+                .find(|t| depends_on_name(dependent, &t.name))
+                .map_or_else(String::new, |t| t.name.clone());
+            return Err(PkError {
+                code: error_code::DEP_RESOLUTION_FAILED,
+                message: format!(
+                    "{needed} is required by {}; removing it needs allow_deps",
+                    dependent.name
+                )
+            }
+            .into());
+        }
+        targets.push(dependent.clone());
+    }
+    Ok(targets)
+}
+
+/// The `Packages` entry for removing `manifest`.
+fn removing_entry(
+    manifest: &zoi_core::types::InstallManifest
+) -> (u32, String, String) {
+    (
+        info::REMOVING,
+        package_id(&manifest.name, &manifest.version, &manifest.repo),
+        manifest.description.clone()
+    )
+}
+
+/// Answers a simulated install: the packages installing `sources` would
+/// install or update, dependencies included, worked out by Zoi's resolver.
+/// Nothing is downloaded or installed.
+fn simulate_install(sources: &[String], reporter: &Reporter) -> Result<()> {
+    validate_package_names(sources)?;
+    reporter.set_status(status::DEP_RESOLVE);
+    let resolution = zoi::resolve_dependency_graph(
+        sources,
+        &zoi::DependencyResolutionOptions {
+            scope_override: Some(zoi::Scope::System),
+            yes: true,
+            quiet: true,
+            ..Default::default()
+        }
+    )
+    .map_err(|e| {
+        let message = format!("{e:#}");
+        PkError {
+            code: match classify_failure(&message) {
+                error_code::TRANSACTION_ERROR => {
+                    error_code::DEP_RESOLUTION_FAILED
+                }
+                code => code
+            },
+            message
+        }
+    })?;
+    let installed =
+        zoi_resolver::local::get_installed_packages().unwrap_or_default();
+    let mut entries = Vec::new();
+    for node in resolution.graph.nodes.values() {
+        let same_package = |m: &&zoi_core::types::InstallManifest| {
+            m.name == node.pkg.name && m.sub_package == node.sub_package
+        };
+        if installed
+            .iter()
+            .filter(same_package)
+            .any(|m| m.version == node.version)
+        {
+            continue;
+        }
+        let info = if installed.iter().any(|m| same_package(&m)) {
+            info::UPDATING
+        } else {
+            info::INSTALLING
+        };
+        entries.push((
+            info,
+            package_id(&node.pkg.name, &node.version, &node.pkg.repo),
+            node.pkg.description.clone()
+        ));
+    }
+    entries.sort();
+    reporter.packages(entries);
+    if reporter.cancel_requested() {
+        return Err(cancelled());
+    }
+    Ok(())
+}
+
+/// Answers a simulated update of `ids` (everything when empty): the
+/// updates it would install. Nothing is changed.
+fn simulate_update(ids: &[String], reporter: &Reporter) -> Result<()> {
+    reporter.set_status(status::QUERY);
+    let wanted: Vec<PkId> = ids.iter().map(|id| PkId::parse(id)).collect();
+    let entries: Vec<(u32, String, String)> = update_candidates()
+        .into_iter()
+        .filter(|(info, _, _)| *info != info::BLOCKED)
+        .filter(|(_, id, _)| {
+            let candidate = PkId::parse(id);
+            wanted.is_empty()
+                || wanted.iter().any(|w| {
+                    w.name == candidate.name
+                        && w.repo.as_ref().is_none_or(|r| {
+                            candidate.repo.as_ref().is_none_or(|c| c == r)
+                        })
+                })
+        })
+        .map(|(_, id, summary)| (info::UPDATING, id, summary))
+        .collect();
+    reporter.packages(entries);
+    if reporter.cancel_requested() {
+        return Err(cancelled());
+    }
+    Ok(())
+}
+
+/// Refuses `ONLY_DOWNLOAD`: Zoi has no separate download step. `None` when
+/// the flags are fine.
+fn unsupported_flags(flags: u64) -> Option<String> {
+    (flags & transaction_flag::ONLY_DOWNLOAD != 0).then(|| {
+        "Zoi has no separate download step (ONLY_DOWNLOAD); archives are \
+         fetched and installed in one transaction."
+            .to_string()
+    })
 }
 
 /// Emits the `RepoDetail` signal for every configured repository.
@@ -1347,6 +1711,7 @@ fn do_get_packages(filter: u64, reporter: &Reporter) -> Result<()> {
 fn do_search(
     terms: &[String],
     detail: bool,
+    filter: u64,
     reporter: &Reporter
 ) -> Result<()> {
     reporter.set_status(status::QUERY);
@@ -1366,16 +1731,24 @@ fn do_search(
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
 
     // Installed first, per the specification.
-    let mut hits = Vec::new();
-    for manifest in &installed {
-        if matches_terms(&manifest.name, &manifest.description, &terms, detail)
-        {
-            hits.push(installed_entry(manifest));
+    if filter_allows(filter, true) {
+        let mut hits = Vec::new();
+        for manifest in &installed {
+            if matches_terms(
+                &manifest.name,
+                &manifest.description,
+                &terms,
+                detail
+            ) {
+                hits.push(installed_entry(manifest));
+            }
         }
+        reporter.packages(hits);
     }
-    reporter.packages(hits);
 
-    if let Ok(available) = zoi_resolver::local::get_all_available_packages() {
+    if filter_allows(filter, false)
+        && let Ok(available) = zoi_resolver::local::get_all_available_packages()
+    {
         let installed_names: HashMap<&String, &String> =
             installed.iter().map(|m| (&m.name, &m.version)).collect();
         let mut hits = Vec::new();
@@ -1422,41 +1795,63 @@ fn matches_terms(
     })
 }
 
-/// Answers `Resolve`: turns names into package ids.
-fn do_resolve(names: &[String], reporter: &Reporter) -> Result<()> {
+/// Answers `Resolve`: turns names (or ids) into package ids, honouring
+/// the version and repository an id names and the installed filters.
+fn do_resolve(
+    names: &[String],
+    filter: u64,
+    reporter: &Reporter
+) -> Result<()> {
     reporter.set_status(status::QUERY);
 
     let installed =
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
+    let available = if filter_allows(filter, false) {
+        zoi_resolver::local::get_all_available_packages().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut entries = Vec::new();
 
     for requested in names {
-        let wanted = package_name_from_id(requested);
+        let wanted = PkId::parse(requested);
 
-        // An exact match first.
-        if let Some(manifest) = installed.iter().find(|m| m.name == wanted) {
-            entries.push(installed_entry(manifest));
-            continue;
-        }
+        if filter_allows(filter, true) {
+            // An exact match first.
+            if let Some(manifest) = installed.iter().find(|m| wanted.matches(m))
+            {
+                entries.push(installed_entry(manifest));
+                continue;
+            }
 
-        // Then a prefix match, which is how `Resolve("fire")` finds firefox.
-        if let Some(manifest) =
-            installed.iter().find(|m| m.name.starts_with(&wanted))
-        {
-            entries.push(installed_entry(manifest));
-            continue;
+            // Then a prefix match, which is how `Resolve("fire")` finds
+            // firefox. Only for a bare name: an id names one package.
+            if wanted.version.is_none()
+                && wanted.repo.is_none()
+                && let Some(manifest) =
+                    installed.iter().find(|m| m.name.starts_with(&wanted.name))
+            {
+                entries.push(installed_entry(manifest));
+                continue;
+            }
         }
 
         // Finally the registry.
-        if let Ok(available) = zoi_resolver::local::get_all_available_packages()
-            && let Some(pkg) = available.iter().find(|p| p.name == wanted)
+        if let Some(pkg) =
+            available.iter().find(|p| wanted.matches_available(p))
             && let Some(version) = package_version(pkg)
         {
-            entries.push((
-                info::AVAILABLE,
-                package_id(&pkg.name, version, &pkg.repo),
-                pkg.description.clone()
-            ));
+            // Installed at that version is not "available".
+            let is_installed = installed
+                .iter()
+                .any(|m| m.name == pkg.name && m.version == version);
+            if !is_installed {
+                entries.push((
+                    info::AVAILABLE,
+                    package_id(&pkg.name, version, &pkg.repo),
+                    pkg.description.clone()
+                ));
+            }
         }
     }
 
@@ -1469,9 +1864,18 @@ fn do_resolve(names: &[String], reporter: &Reporter) -> Result<()> {
 /// Runs Zoi's own update scan, so the answer is exactly what `zoi update` would
 /// do. That is what makes a `PackageKit` "N updates available" badge agree with
 /// the CLI.
-fn do_get_updates(reporter: &Reporter) -> Result<()> {
+fn do_get_updates(filter: u64, reporter: &Reporter) -> Result<()> {
     reporter.set_status(status::QUERY);
+    // The entries are the newer builds, which are not installed yet.
+    if filter_allows(filter, false) {
+        reporter.packages(update_candidates());
+    }
+    Ok(())
+}
 
+/// The installed packages that have an update, as `Packages` entries for
+/// the newer build (pinned ones last, as `blocked`).
+fn update_candidates() -> Vec<(u32, String, String)> {
     let installed =
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
     let mut entries = Vec::new();
@@ -1556,9 +1960,7 @@ fn do_get_updates(reporter: &Reporter) -> Result<()> {
     // Blocked entries come last so a frontend's "important" filter keeps them
     // out of the default view while the count still reflects reality.
     entries.extend(blocked);
-
-    reporter.packages(entries);
-    Ok(())
+    entries
 }
 
 /// Answers `GetDetails`, emitting one `Details` signal per package.
@@ -1573,7 +1975,7 @@ fn do_get_details(package_ids: &[String], reporter: &Reporter) -> Result<()> {
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
 
     for raw in package_ids {
-        let name = package_name_from_id(raw);
+        let wanted = PkId::parse(raw);
         let id = raw.trim().to_string();
 
         let mut details: HashMap<String, OwnedVariant> = HashMap::new();
@@ -1598,7 +2000,7 @@ fn do_get_details(package_ids: &[String], reporter: &Reporter) -> Result<()> {
         let registry_entry = zoi_resolver::local::get_all_available_packages()
             .ok()
             .and_then(|available| {
-                available.into_iter().find(|p| p.name == name)
+                available.into_iter().find(|p| wanted.matches_available(p))
             });
 
         if let Some(entry) = &registry_entry {
@@ -1606,7 +2008,7 @@ fn do_get_details(package_ids: &[String], reporter: &Reporter) -> Result<()> {
             put("url", owned_str(entry.website.as_deref().unwrap_or("")));
         }
 
-        if let Some(manifest) = installed.iter().find(|m| m.name == name) {
+        if let Some(manifest) = installed.iter().find(|m| wanted.matches(m)) {
             let id =
                 package_id(&manifest.name, &manifest.version, &manifest.repo);
             put("package_id", owned_str(&id));
@@ -1639,8 +2041,8 @@ fn do_get_files(package_ids: &[String], reporter: &Reporter) -> Result<()> {
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
 
     for raw in package_ids {
-        let name = package_name_from_id(raw);
-        let manifest = installed.iter().find(|m| m.name == name);
+        let wanted = PkId::parse(raw);
+        let manifest = installed.iter().find(|m| wanted.matches(m));
 
         let id = manifest.map_or_else(
             || raw.trim().to_string(),
@@ -1701,12 +2103,32 @@ where
     std::thread::spawn(move || {
         worker.set_status(status::RUNNING);
 
-        let outcome = work(&worker);
+        let outcome = if worker.cancel_requested() {
+            Err(cancelled())
+        } else {
+            work(&worker)
+        };
 
         // A cancellation is reported as cancelled rather than failed: the user
-        // asked for it, so it is not an error condition.
-        if worker.cancel_requested() {
-            worker.set_status(status::FINISHED);
+        // asked for it, so it is not an error condition. A change to the
+        // system is only reported cancelled when it did not run (`zoi` was
+        // not started); one that ran reports what actually happened. A query
+        // cancelled while it ran is reported cancelled: it changed nothing.
+        let mutating = worker.state.lock().is_ok_and(|s| s.mutating);
+        let was_cancelled = match &outcome {
+            Err(e) => e
+                .downcast_ref::<PkError>()
+                .is_some_and(|p| p.code == error_code::TRANSACTION_CANCELLED),
+            Ok(()) => !mutating && worker.cancel_requested()
+        };
+        if was_cancelled {
+            if let Ok(mut state) = worker.state.lock() {
+                if state.finished {
+                    return;
+                }
+                state.finished = true;
+                state.status = status::FINISHED;
+            }
             let runtime = worker.elapsed_ms();
             let _ = worker.emit(
                 transaction_interface(),
@@ -2355,6 +2777,22 @@ impl PackageKitTransaction {
         spawn(&self.reporter(), work);
     }
 
+    /// Records the caller's transaction flags (the `TransactionFlags`
+    /// property), and fails the transaction with `NOT_SUPPORTED` when they
+    /// ask for something Zoi cannot do. Returns whether to go on.
+    fn accept_flags(&self, flags: u64) -> bool {
+        if let Ok(mut state) = self.state.lock() {
+            state.transaction_flags = flags;
+        }
+        match unsupported_flags(flags) {
+            Some(message) => {
+                self.reporter().fail(error_code::NOT_SUPPORTED, message);
+                false
+            }
+            None => true
+        }
+    }
+
     /// Spawns mutating work that first has to be authorized.
     ///
     /// Authorization runs on the worker thread rather than in the D-Bus
@@ -2371,6 +2809,9 @@ impl PackageKitTransaction {
     ) where
         F: FnOnce(&Reporter) -> Result<()> + Send + 'static
     {
+        if let Ok(mut state) = self.state.lock() {
+            state.mutating = true;
+        }
         self.start(role, move |r| {
             r.set_status(status::WAITING_FOR_AUTH);
             let conn = dbus_connection()?;
@@ -2436,9 +2877,7 @@ impl PackageKitTransaction {
     /// worse than finishing, so the honest answer is to refuse.
     #[zbus(property)]
     fn allow_cancel(&self) -> bool {
-        self.state.lock().is_ok_and(|s| {
-            s.status == status::WAIT || s.status == status::QUERY
-        })
+        self.state.lock().is_ok_and(|s| s.can_cancel())
     }
 
     /// Whether the original caller is still connected.
@@ -2503,15 +2942,27 @@ impl PackageKitTransaction {
 
     /// Requests cancellation.
     ///
-    /// Recorded rather than acted on immediately. Killing `zoi` mid-commit can
-    /// leave a package half-written; the flag is checked between packages
-    /// instead.
+    /// Accepted while the transaction has not started changing the system
+    /// (queued, waiting for authorization, resolving, or a query): it then
+    /// finishes as cancelled without running `zoi`. Once `zoi` runs, killing
+    /// it could leave a package half-written, so the request is refused with
+    /// `CannotCancel` (and `AllowCancel` is false) and the transaction reports
+    /// its real outcome.
     #[zbus(name = "Cancel")]
-    fn cancel(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.cancel_requested = true;
-            state.status = status::CANCEL;
+    fn cancel(&self) -> zbus::fdo::Result<()> {
+        let mut state = self.state.lock().map_err(|_| {
+            zbus::fdo::Error::Failed("transaction state is poisoned".into())
+        })?;
+        if !state.can_cancel() {
+            return Err(zbus::fdo::Error::Failed(format!(
+                "CannotCancel (error {}): the transaction is already changing \
+                 the system or has finished",
+                error_code::CANNOT_CANCEL
+            )));
         }
+        state.cancel_requested = true;
+        state.status = status::CANCEL;
+        Ok(())
     }
 
     // --- queries ---
@@ -2524,20 +2975,24 @@ impl PackageKitTransaction {
 
     /// Searches package names.
     #[zbus(name = "SearchNames")]
-    fn search_names(&self, _filter: u64, values: Vec<String>) {
-        self.start(role::SEARCH_NAME, move |r| do_search(&values, false, r));
+    fn search_names(&self, filter: u64, values: Vec<String>) {
+        self.start(role::SEARCH_NAME, move |r| {
+            do_search(&values, false, filter, r)
+        });
     }
 
     /// Searches package names, summaries, licences and URLs.
     #[zbus(name = "SearchDetails")]
-    fn search_details(&self, _filter: u64, values: Vec<String>) {
-        self.start(role::SEARCH_DETAILS, move |r| do_search(&values, true, r));
+    fn search_details(&self, filter: u64, values: Vec<String>) {
+        self.start(role::SEARCH_DETAILS, move |r| {
+            do_search(&values, true, filter, r)
+        });
     }
 
     /// Resolves names to package ids.
     #[zbus(name = "Resolve")]
-    fn resolve(&self, _filter: u64, packages: Vec<String>) {
-        self.start(role::UNKNOWN, move |r| do_resolve(&packages, r));
+    fn resolve(&self, filter: u64, packages: Vec<String>) {
+        self.start(role::RESOLVE, move |r| do_resolve(&packages, filter, r));
     }
 
     /// Returns details for specific packages.
@@ -2554,8 +3009,8 @@ impl PackageKitTransaction {
 
     /// Lists installed packages with available updates.
     #[zbus(name = "GetUpdates")]
-    fn get_updates(&self, _filter: u64) {
-        self.start(role::GET_UPDATES, do_get_updates);
+    fn get_updates(&self, filter: u64) {
+        self.start(role::GET_UPDATES, move |r| do_get_updates(filter, r));
     }
 
     /// Returns details of specific updates.
@@ -2593,25 +3048,28 @@ impl PackageKitTransaction {
     #[zbus(name = "DependsOn")]
     fn depends_on(
         &self,
-        _filter: u64,
+        filter: u64,
         package_ids: Vec<String>,
         _recursive: bool
     ) {
-        self.start(role::UNKNOWN, move |r| {
+        self.start(role::DEPENDS_ON, move |r| {
+            r.set_status(status::QUERY);
             let installed = zoi_resolver::local::get_installed_packages()
                 .unwrap_or_default();
             let mut entries = Vec::new();
 
             for raw in &package_ids {
-                let name = package_name_from_id(raw);
+                let wanted = PkId::parse(raw);
                 if let Some(manifest) =
-                    installed.iter().find(|m| m.name == name)
+                    installed.iter().find(|m| wanted.matches(m))
                 {
-                    entries.push(installed_entry(manifest));
                     for dep in &manifest.installed_dependencies {
-                        let dep_name = package_name_from_id(dep);
+                        let Some(dep_name) = dependency_name(dep) else {
+                            continue;
+                        };
                         if let Some(dep_manifest) =
                             installed.iter().find(|m| m.name == dep_name)
+                            && filter_allows(filter, true)
                         {
                             entries.push(installed_entry(dep_manifest));
                         }
@@ -2628,23 +3086,23 @@ impl PackageKitTransaction {
     #[zbus(name = "RequiredBy")]
     fn required_by(
         &self,
-        _filter: u64,
+        filter: u64,
         package_ids: Vec<String>,
         _recursive: bool
     ) {
-        self.start(role::UNKNOWN, move |r| {
+        self.start(role::REQUIRED_BY, move |r| {
+            r.set_status(status::QUERY);
             let installed = zoi_resolver::local::get_installed_packages()
                 .unwrap_or_default();
             let mut entries = Vec::new();
 
             for raw in &package_ids {
-                let name = package_name_from_id(raw);
+                let wanted = PkId::parse(raw);
+                if !filter_allows(filter, true) {
+                    continue;
+                }
                 for manifest in &installed {
-                    if manifest
-                        .installed_dependencies
-                        .iter()
-                        .any(|d| package_name_from_id(d) == name)
-                    {
+                    if depends_on_name(manifest, &wanted.name) {
                         entries.push(installed_entry(manifest));
                     }
                 }
@@ -2657,10 +3115,16 @@ impl PackageKitTransaction {
 
     /// Finds packages providing a file or command.
     #[zbus(name = "WhatProvides")]
-    fn what_provides(&self, _filter: u64, values: Vec<String>) {
+    fn what_provides(&self, filter: u64, values: Vec<String>) {
         self.start(role::WHAT_PROVIDES, move |r| {
-            let installed = zoi_resolver::local::get_installed_packages()
-                .unwrap_or_default();
+            r.set_status(status::QUERY);
+            // Only installed packages record what they provide.
+            let installed = if filter_allows(filter, true) {
+                zoi_resolver::local::get_installed_packages()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut entries = Vec::new();
 
             for wanted in &values {
@@ -2685,9 +3149,16 @@ impl PackageKitTransaction {
         });
     }
 
-    /// Returns old transaction records. Always empty; see `GetPackageHistory`.
+    /// Returns old transaction records. Zoi keeps its own transaction log
+    /// (`zoi transaction list`), not `PackageKit`'s, so the answer is empty:
+    /// no `Transaction` signal, then `Finished`.
     #[zbus(name = "GetOldTransactions")]
-    fn get_old_transactions(&self, _number: u32) {}
+    fn get_old_transactions(&self, _number: u32) {
+        self.start(role::GET_OLD_TRANSACTIONS, |r| {
+            r.set_status(status::QUERY);
+            Ok(())
+        });
+    }
 
     // --- mutations ---
 
@@ -2718,14 +3189,22 @@ impl PackageKitTransaction {
     #[zbus(name = "InstallPackages")]
     fn install_packages(
         &self,
-        _transaction_flags: u64,
+        transaction_flags: u64,
         package_ids: Vec<String>,
         #[zbus(header)] header: zbus::message::Header<'_>
     ) {
-        let packages: Vec<String> = package_ids
-            .iter()
-            .map(|p| package_name_from_id(p))
-            .collect();
+        if !self.accept_flags(transaction_flags) {
+            return;
+        }
+        // The version and repository a full id names are kept, so the
+        // package the client picked is the one installed.
+        let packages = sources_from_ids(&package_ids);
+        if transaction_flags & transaction_flag::SIMULATE != 0 {
+            self.start(role::INSTALL_PACKAGES, move |r| {
+                simulate_install(&packages, r)
+            });
+            return;
+        }
         self.start_authorized(
             role::INSTALL_PACKAGES,
             header_sender(&header),
@@ -2738,21 +3217,29 @@ impl PackageKitTransaction {
     #[zbus(name = "RemovePackages")]
     fn remove_packages(
         &self,
-        _transaction_flags: u64,
+        transaction_flags: u64,
         package_ids: Vec<String>,
-        _allow_deps: bool,
-        _autoremove: bool,
+        allow_deps: bool,
+        autoremove: bool,
         #[zbus(header)] header: zbus::message::Header<'_>
     ) {
-        let packages: Vec<String> = package_ids
-            .iter()
-            .map(|p| package_name_from_id(p))
-            .collect();
+        if !self.accept_flags(transaction_flags) {
+            return;
+        }
+        if transaction_flags & transaction_flag::SIMULATE != 0 {
+            self.start(role::REMOVE_PACKAGES, move |r| {
+                r.set_status(status::DEP_RESOLVE);
+                let plan = removal_plan(&package_ids, allow_deps)?;
+                r.packages(plan.iter().map(removing_entry).collect());
+                Ok(())
+            });
+            return;
+        }
         self.start_authorized(
             role::REMOVE_PACKAGES,
             header_sender(&header),
             action::PACKAGE_REMOVE,
-            move |r| do_remove(&packages, r)
+            move |r| do_remove(&package_ids, allow_deps, autoremove, r)
         );
     }
 
@@ -2760,13 +3247,30 @@ impl PackageKitTransaction {
     #[zbus(name = "UpdatePackages")]
     fn update_packages(
         &self,
-        _transaction_flags: u64,
+        transaction_flags: u64,
         package_ids: Vec<String>,
         #[zbus(header)] header: zbus::message::Header<'_>
     ) {
+        if !self.accept_flags(transaction_flags) {
+            return;
+        }
+        if transaction_flags & transaction_flag::SIMULATE != 0 {
+            self.start(role::UPDATE_PACKAGES, move |r| {
+                simulate_update(&package_ids, r)
+            });
+            return;
+        }
+        // An update moves to the newest build, so only the name and
+        // repository of an id matter (its version is the one to leave).
         let packages: Vec<String> = package_ids
             .iter()
-            .map(|p| package_name_from_id(p))
+            .map(|p| {
+                PkId {
+                    version: None,
+                    ..PkId::parse(p)
+                }
+                .source()
+            })
             .collect();
         self.start_authorized(
             role::UPDATE_PACKAGES,
@@ -2807,10 +3311,26 @@ impl PackageKitTransaction {
     #[zbus(name = "InstallFiles")]
     fn install_files(
         &self,
-        _transaction_flags: u64,
+        transaction_flags: u64,
         full_paths: Vec<String>,
         #[zbus(header)] header: zbus::message::Header<'_>
     ) {
+        if !self.accept_flags(transaction_flags) {
+            return;
+        }
+        if transaction_flags & transaction_flag::SIMULATE != 0 {
+            self.start(role::INSTALL_FILES, move |r| {
+                validate_file_paths(&full_paths)?;
+                r.packages(
+                    full_paths
+                        .iter()
+                        .map(|p| (info::INSTALLING, p.clone(), String::new()))
+                        .collect()
+                );
+                Ok(())
+            });
+            return;
+        }
         // Local files bypass repository signatures, so they need the
         // stronger "untrusted" action, exactly as upstream PackageKit does.
         self.start_authorized(
@@ -2828,11 +3348,18 @@ impl PackageKitTransaction {
     #[zbus(name = "UpgradeSystem")]
     fn upgrade_system(
         &self,
-        _transaction_flags: u64,
+        transaction_flags: u64,
         _distro_id: &str,
         _upgrade_kind: u32,
         #[zbus(header)] header: zbus::message::Header<'_>
     ) {
+        if !self.accept_flags(transaction_flags) {
+            return;
+        }
+        if transaction_flags & transaction_flag::SIMULATE != 0 {
+            self.start(role::UPGRADE_SYSTEM, |r| simulate_update(&[], r));
+            return;
+        }
         self.start_authorized(
             role::UPGRADE_SYSTEM,
             header_sender(&header),
@@ -3226,24 +3753,84 @@ mod tests {
 
     #[test]
     fn package_names_are_extracted_from_full_ids() {
-        assert_eq!(
-            package_name_from_id("firefox;141.0;noarch;core;"),
-            "firefox"
-        );
-        assert_eq!(package_name_from_id("firefox"), "firefox");
+        assert_eq!(PkId::parse("firefox;141.0;noarch;core;").name, "firefox");
+        assert_eq!(PkId::parse("firefox").name, "firefox");
         // Whitespace from a hand-built id must not leak through.
-        assert_eq!(package_name_from_id("  vim;9.1  "), "vim");
+        assert_eq!(PkId::parse("  vim;9.1  ").name, "vim");
+    }
+
+    #[test]
+    fn full_ids_keep_their_version_and_repository() {
+        // The package a frontend picked, not whatever is newest elsewhere.
+        assert_eq!(
+            PkId::parse("firefox;141.0;noarch;core;").source(),
+            "@core/firefox@141.0"
+        );
+        assert_eq!(PkId::parse("firefox").source(), "firefox");
+        assert_eq!(PkId::parse("vim;9.1;noarch;;").source(), "vim@9.1");
+        // `installed` is PackageKit's origin for installed packages.
+        assert_eq!(
+            PkId::parse("vim;9.1;noarch;installed;").source(),
+            "vim@9.1"
+        );
     }
 
     #[test]
     fn repository_qualified_requests_are_left_intact() {
         // `@` marks a Zoi repository-qualified reference, not a PackageKit id.
         // Rewriting it would break the request.
-        assert_eq!(package_name_from_id("@core/linux"), "@core/linux");
+        assert_eq!(PkId::parse("@core/linux").source(), "@core/linux");
         assert_eq!(
-            package_name_from_id("#zoidberg@core/linux"),
+            PkId::parse("#zoidberg@core/linux").name,
             "#zoidberg@core/linux"
         );
+    }
+
+    #[test]
+    fn installed_filters_are_honoured() {
+        assert!(filter_allows(filter::NONE, true));
+        assert!(filter_allows(filter::NONE, false));
+        assert!(filter_allows(filter::INSTALLED, true));
+        assert!(!filter_allows(filter::INSTALLED, false));
+        assert!(!filter_allows(filter::NOT_INSTALLED, true));
+        assert!(filter_allows(filter::NOT_INSTALLED, false));
+        assert!(filter_allows(filter::NEWEST, true));
+    }
+
+    #[test]
+    fn dependency_entries_name_their_package() {
+        assert_eq!(
+            dependency_name("zoi:#zoidberg@core/glibc@2.40").as_deref(),
+            Some("glibc")
+        );
+        assert_eq!(
+            dependency_name("zoi:#zoidberg@core/gcc:libgcc@14").as_deref(),
+            Some("gcc")
+        );
+        assert_eq!(dependency_name("native:openssl"), None);
+    }
+
+    #[test]
+    fn only_download_is_refused_and_simulate_is_not() {
+        assert!(unsupported_flags(transaction_flag::ONLY_DOWNLOAD).is_some());
+        assert!(unsupported_flags(transaction_flag::SIMULATE).is_none());
+        assert!(unsupported_flags(transaction_flag::ONLY_TRUSTED).is_none());
+        assert_eq!(transaction_flag::SIMULATE, 4);
+        assert_eq!(transaction_flag::ONLY_DOWNLOAD, 8);
+    }
+
+    #[test]
+    fn cancel_is_accepted_only_before_zoi_runs() {
+        let mut state = TransactionState::new(role::INSTALL_PACKAGES);
+        state.mutating = true;
+        assert!(state.can_cancel(), "queued work can be cancelled");
+        state.status = status::DOWNLOAD;
+        assert!(state.can_cancel(), "zoi has not started yet");
+        state.committed = true;
+        assert!(!state.can_cancel(), "zoi is changing the system");
+        let mut done = TransactionState::new(role::GET_PACKAGES);
+        done.finished = true;
+        assert!(!done.can_cancel(), "a finished transaction cannot be");
     }
 
     #[test]
@@ -3302,6 +3889,12 @@ mod tests {
 
     #[test]
     fn role_enum_values_match_the_specification() {
+        assert_eq!(role::DEPENDS_ON, 2);
+        assert_eq!(role::REQUIRED_BY, 7);
+        assert_eq!(role::RESOLVE, 17);
+        assert_eq!(role::GET_OLD_TRANSACTIONS, 28);
+        assert_eq!(error_code::TRANSACTION_CANCELLED, 17);
+        assert_eq!(error_code::CANNOT_CANCEL, 25);
         assert_eq!(role::GET_PACKAGES, 5);
         assert_eq!(role::INSTALL_PACKAGES, 11);
         assert_eq!(role::REFRESH_CACHE, 13);
@@ -3495,7 +4088,13 @@ mod tests {
                 role::SEARCH_NAME,
                 role::SEARCH_DETAILS,
                 role::WHAT_PROVIDES,
-                role::DOWNLOAD_PACKAGES
+                role::DOWNLOAD_PACKAGES,
+                role::RESOLVE,
+                role::DEPENDS_ON,
+                role::REQUIRED_BY,
+                role::GET_OLD_TRANSACTIONS,
+                role::INSTALL_FILES,
+                role::UPGRADE_SYSTEM
             ];
             assert!(
                 known.contains(&claimed),
