@@ -4,6 +4,35 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.34.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.34.0) - 2026-12-09
+
+### ✨ Features
+
+- [`afd37052`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/afd370526d43ea72afbf80850b66784aa9ba8066) *(service)* Manage the services packages ship, and set services up at install
+- [`ab11c40c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ab11c40cb4d321688bab45f6e47191d5600ff3a1) *(installer)* Offer Limine, and use Zoi's GRUB menu
+- [`7ee3bd20`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7ee3bd2027d028b287652edc58684ff0b6e4c4cf) *(installer)* Add zoios-installer, a guided installer for ZoiOS
+
+### 🩹 Bug Fixes
+
+- [`51f9c3a8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/51f9c3a8b40282dc86d380346ac0000ec60aa830) *(registry)* Refuse an advisory for a package name several repos have
+- [`16286d89`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/16286d897b6e538f0691230e96afa571dde2dfd1) *(daemon)* Find every dependent when PackageKit removes a package with allow_deps
+- [`18d619e2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/18d619e2035bce96014235ba1c015cdef80d5b6c) *(install)* Give a fallback build its own recipe's dependencies
+- [`b1e4f633`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b1e4f6334b90c9513c98503440ad616a3b870ad3) *(mini)* Pass -y to zoi-mini uninstall
+- [`98824b70`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/98824b70857eff081e260ea5c1191adf38e60043) *(package)* Stop requiring gpg in zoi doctor and the Docker build container
+- [`f382609a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f382609a65ffd653a09f9d2c069b6a284b154083) *(project)* Make zoi.lua projects, the shell hook, run, exec and plugins work as documented
+- [`d0546a7f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d0546a7faea34667252e8b8623411a1435aa2654) *(update)* Keep reasons, pins and links right across upgrades, and roll back what was chosen
+- [`d6529497`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d652949731fd1b27f8bbaae37ec908275123f81e) *(install)* Install and remove only what a package owns, as root where it must
+- [`7115c1c2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7115c1c2d898ef8429a34b7cb3f572ff1c13a49e) *(daemon)* Honour PackageKit transaction flags, filters, cancellation and package ids
+- [`b9eed710`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b9eed7105592d1abe902de678b0913bfdac504a9) *(system)* Make apply and rollback cover the whole system, and keep boot work in its root
+- [`b3e52a94`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b3e52a948eb796257901cc918d9a2243845b3c8e) *(package)* Build what was prepared, and keep builds off the host and the store
+- [`d34570b9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d34570b90cca570d91f81d09706064c2134cfcec) *(sync)* Keep registries trusted, cached and in their place across sync modes
+- [`dec23967`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/dec2396735e75b5c941e7590272e370c28681a87) *(installer)* Quote the commands run in the new system, and check config values
+- [`4d2582c9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4d2582c95c71fbf705465817dc3f45e72c5f1eab) *(system)* Write working GRUB and Limine boot entries
+- [`013b3c50`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/013b3c5007e78d1f82427e0eb36c4f5c12b2c6e3) *(build)* Accept a comma-separated list in configure --with-bin
+- [`757aede0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/757aede097e7595c554bf55a03cd3ea0a3260c0e) *(cli)* Show split packages once in search and list --all
+- [`49fc61b1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/49fc61b11d29917621f7aae1b6bdda58d037dce9) *(system)* Write boot entry paths as the bootloader sees them
+- [`b6723742`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b672374231a53bfab02b29b808ba1ac0f74a7ec4) *(config)* Trust every built-in key for the official registry
+
 ## [Prod. Release 1.33.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.33.0) - 2026-12-09
 
 ### ✨ Features
