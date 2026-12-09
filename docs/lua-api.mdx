@@ -139,12 +139,22 @@ The destination path is determined by the installation scope:
 
 ### `zshell(source, shell)`
 
-Stages a shell completion file for a specific shell. The file is copied to `${pkgstore}/shell/{shell}/{filename}` and symlinked into the global completions directory in the user data directory. Zoi automatically manages the symlinks during install and uninstall.
+Stages a shell completion file for a specific shell. The file is copied to `${pkgstore}/shell/{shell}/{filename}`, and installing the package links it straight into the directory that shell reads completions from (`$XDG_DATA_HOME` is honoured for `~/.local/share`):
+
+| Shell  | User scope                                                     | System scope                                                                  |
+| :----- | :------------------------------------------------------------- | :---------------------------------------------------------------------------- |
+| bash   | `~/.local/share/bash-completion/completions/`                  | `/usr/share/bash-completion/completions/`                                     |
+| zsh    | `~/.local/share/zoi/pkgs/shell/zsh/` (add it to `$fpath`)      | `/usr/share/zsh/site-functions/`                                              |
+| fish   | `~/.local/share/fish/vendor_completions.d/`                    | `/usr/share/fish/vendor_completions.d/`                                       |
+| elvish | `~/.local/share/zoi/pkgs/shell/elvish/`                        | `/usr/share/elvish/lib/`                                                      |
+| other  | `~/.local/share/zoi/pkgs/shell/<shell>/`                       | `/usr/local/share/zoi/completions/<shell>/` (`/usr/share/...` on ZoiOS)       |
+
+Zoi keeps the file's name, so name it the way the shell looks completions up: `<command>` (or `<command>.bash`) for bash, `_<command>` for zsh, `<command>.fish` for fish. The links are recorded as the package's installed files: uninstalling removes them, a file another package (or the user) already has there is a conflict, and rollback links the stored version's completions again. Of a split package, each sub-package links only its own files.
 
 - **source**: Path relative to `BUILD_DIR`, or use `${pkgluadir}`.
-- **shell**: The shell name. Supported values: `"bash"`, `"zsh"`, `"fish"`, `"elvish"`.
+- **shell**: The shell name, for example `"bash"`, `"zsh"`, `"fish"`, `"elvish"`.
 
-List the files in the `completions` metadata field too (`completions = { { shell = "zsh", filename = "_my-tool" } }`): the install manifest records that list, so uninstalling or rolling back removes and restores their links.
+Listing the files in the `completions` metadata field as well (`completions = { { shell = "zsh", filename = "_my-tool" } }`) is optional: Zoi records staged files itself.
 
 ```lua
 function package()

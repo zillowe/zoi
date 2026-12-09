@@ -10,7 +10,13 @@ Plugins are global Lua scripts that allow you to transform Zoi from a tool into 
 Plugins are distributed via **Extensions**. When an extension containing a `plugin` change-type is added, the script is saved to the Zoi home directory.
 
 - **Storage Location**: Zoi's user data directory under `zoi/plugins/`
-- **Loading**: Every time you run `zoi`, Zoi initializes a Lua VM and executes every `.lua` file in the plugins folder in alphabetical order before processing your command.
+- **Loading**: Every time you run `zoi`, Zoi initializes a Lua VM and executes every `.lua` file in the plugins folder in alphabetical order before processing your command. Shims (a tool run through Zoi) load them too, so `on_resolve_shim_version` can pick the version.
+
+### Trust
+
+A plugin runs with your permissions, so Zoi only runs plugins you have trusted. The first time Zoi sees a plugin, or after the plugin's file changed, it shows a security warning and asks whether to trust it; a plugin you decline is skipped for that run. The SHA-512 hashes of trusted plugins are kept in `zoi/plugins/trusted_hashes.json`, next to the plugins.
+
+With `-y`/`--yes` nothing is asked: an untrusted plugin is skipped with a warning (it is never trusted implicitly). Run Zoi once interactively to trust it.
 
 ---
 
@@ -37,6 +43,16 @@ zoi.register_command({
 })
 ```
 
+### `zoi.register_command_simple(name, callback)`
+
+Registers a command without a description. `zoi.register_command(name, callback)`, with a name and a function instead of a table, does the same.
+
+```lua
+zoi.register_command_simple("greet", function(args)
+    print("Hi " .. (args[1] or "there"))
+end)
+```
+
 ---
 
 ## The Hook System
@@ -59,7 +75,7 @@ Hooks allow you to intercept Zoi's core operations. This is useful for auditing,
 | `on_post_sync`             | None       | After the package database sync is complete.                                              |
 | `on_rollback`              | None       | When a rollback operation is triggered.                                                   |
 | `on_resolve_shim_version`  | `bin_name` | When a Zoi shim is executed. Return a version string to override.                         |
-| `on_project_install`       | None       | Triggered by `zoi install` in an empty project. Return `true` to handle the installation. |
+| `on_project_install`       | None       | Triggered by `zoi install` with no package names in a directory without `zoi.lua`. Return `true` to handle the installation. |
 
 ---
 
@@ -124,9 +140,13 @@ Returns an array of [InstallManifest](#installmanifest) objects for every packag
 
 Fetches the [Package](#package-metadata) metadata for a specific package from the local database. This works even if the package is not installed.
 
+### `zoi.scope`
+
+The scope of the operation in progress, as a string: `"user"`, `"system"` or `"project"`. It is `"user"` until an install sets it, and `zoi.sh` passes it to the command as `ZOI_SCOPE`.
+
 ### `zoi.project`
 
-If you are inside a project with a `zoi.lua` file, this table is available:
+If the current directory holds a `zoi.lua` file, this table is available:
 
 - `zoi.project.name` (string): The project name.
 - `zoi.project.packages` (list): A list of strings representing the packages required by the project.
@@ -179,6 +199,8 @@ Runs a command in the system shell (`bash` on Unix, `pwsh` on Windows). Returns 
 
 - `zoi.system.os`: Returns `"linux"`, `"macos"`, or `"windows"`.
 - `zoi.system.arch`: Returns `"amd64"`, `"arm64"`, etc.
+- `zoi.system.distro`: The Linux distribution's ID from `os-release` (e.g. `"fedora"`, `"arch"`). `nil` when it cannot be determined, and on other systems.
+- `zoi.system.distro_ver`: The distribution's version (`VERSION_ID`), the macOS version on macOS, or `nil`.
 
 ### `zoi.version`
 
@@ -217,7 +239,20 @@ Plugins can make basic HTTP requests and downloads.
 
 - **`zoi.http.get(url)`**: Performs a GET request. Returns the response body as a string, or `nil` on error.
 - **`zoi.http.post(url, body)`**: Performs a POST request with the given string body. Returns the response body as a string, or `nil` on error.
-- **`zoi.http.download(url, dest)`**: Downloads a file from a URL to the specified destination. Returns `true` on success.
+- **`zoi.http.download(url, dest)`**: Downloads a file from a URL to the specified destination. Returns `true` on success and `false` on any failure (offline, a request error, a non-success status, a destination that cannot be written); a partial file is removed.
+
+---
+
+## Loading Files: `IMPORT(name)`
+
+`IMPORT` reads a file that sits next to the plugins, in `zoi/plugins/`, so a plugin can ship data or code alongside it. A `.json` file is returned parsed (as a table); any other file is returned as a string, which a plugin can run with `loadstring` (plugins run in Luau):
+
+```lua
+local settings = IMPORT("my-plugin/settings.json")
+local helpers = loadstring(IMPORT("my-plugin/helpers.lua"))()
+```
+
+The name must stay inside the plugins directory: an absolute path or `..` raises an error, as does a missing file.
 
 ---
 

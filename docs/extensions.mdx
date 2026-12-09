@@ -104,7 +104,7 @@ Creates a `zoi.lua` file in the current directory, allowing for sharable project
 - **Purpose:** To distribute a standard `zoi.lua` project file that can be used to set up a development environment.
 - **`add` Value:** The raw, multi-line string content of the `zoi.lua` file.
 - **Effect:** A new `zoi.lua` file is created in the current directory where `zoi extension add` is run. The command will fail if a `zoi.lua` file already exists there.
-- **On Removal:** The `zoi.lua` file created during installation is deleted from that original target directory.
+- **On Removal:** The `zoi.lua` file created during installation is deleted from that original target directory, unless it was changed since the extension wrote it: an edited `zoi.lua` is kept (and Zoi says so).
 
 #### `pgp`
 
@@ -123,9 +123,9 @@ Distributes a Lua script that extends Zoi's core CLI functionality with custom s
 
 - **Purpose:** To add new logic, workflows, or integrations to Zoi.
 - **Fields:**
-  - `name`: A unique name for the plugin.
+  - `name`: A unique name for the plugin. It becomes the file name `<name>.lua`, so it must be a single file name: no `/`, `\` or `..`.
   - `script`: The raw Lua script content.
-- **Effect:** Zoi saves the script to the user data directory under `zoi/plugins/` and loads it on startup. The script can use the `zoi` API to register commands.
+- **Effect:** Zoi saves the script to the user data directory under `zoi/plugins/` and loads it on startup, once you have trusted it (see [Lua Plugin API](/docs/zds/zoi/lua-plugin-api)). The script can use the `zoi` API to register commands.
 - **On Removal:** The plugin script is deleted.
 
 #### `hook`
@@ -134,7 +134,7 @@ Distributes a global transaction hook.
 
 - **Purpose:** To perform system-wide maintenance tasks (e.g. updating font caches) automatically when relevant files are modified.
 - **Fields:**
-  - `name`: A unique name for the hook.
+  - `name`: A unique name for the hook. It becomes the file name `<name>.hook.yaml`, so it must be a single file name: no `/`, `\` or `..`.
   - `content`: The raw YAML content of the hook definition.
 - **Effect:** Zoi saves the hook to the user data directory under `zoi/hooks/<name>.hook.yaml`. It will be triggered during future transactions based on its path matching logic.
 - **On Removal:** The hook file is deleted.
@@ -297,9 +297,11 @@ zoi extension add ./corp-bundle.pkg.lua
 When you add an extension, Zoi:
 
 1. Resolves the package definition.
-2. Verifies it is a valid `extension` package.
-3. Applies each of the configuration changes listed in the `changes` block.
-4. Records a manifest to remember that the extension has been added.
+2. Verifies it is a valid `extension` package that is not already added, and that its plugin and hook names are plain file names.
+3. Applies each of the configuration changes listed in the `changes` block. If one fails, the changes already applied are reverted.
+4. Records a manifest to remember that the extension has been added, along with what removing it must restore (the default registry it replaced, the `zoi.lua` it wrote).
+
+Adding an extension that is already added is refused: remove it first (`zoi extension remove <name>`), then add it again. Re-applying it on top would overwrite the record of what it replaced.
 
 ### Removing an Extension
 

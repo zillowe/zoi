@@ -894,19 +894,19 @@ function package()
 end
 ```
 
-After installation, completions are symlinked to:
+After a user-scope installation, completions are symlinked to:
 
 ```
-~/.local/share/zoi/pkgs/shell/zsh/my-tool/_my-tool
-~/.local/share/zoi/pkgs/shell/bash/my-tool/my-tool.bash
-~/.local/share/zoi/pkgs/shell/fish/my-tool/my-tool.fish
+~/.local/share/zoi/pkgs/shell/zsh/_my-tool
+~/.local/share/bash-completion/completions/my-tool.bash
+~/.local/share/fish/vendor_completions.d/my-tool.fish
 ```
 
-For **zsh**, add the parent directory to your `fpath` in `.zshrc`:
+For **zsh**, add that directory to your `fpath` in `.zshrc` (`zoi shell zsh` prints this line):
 
 ```bash
 fpath=(~/.local/share/zoi/pkgs/shell/zsh $fpath)
 autoload -Uz compinit && compinit
 ```
 
-For **bash** and **fish**, completions are available automatically if the global shell directory is on your completion search path.
+**bash** (through bash-completion) and **fish** load their completions from those directories by themselves. A system-wide installation links them into `/usr/share/zsh/site-functions/`, `/usr/share/bash-completion/completions/` and `/usr/share/fish/vendor_completions.d/`, which every shell reads without setup.

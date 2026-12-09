@@ -245,6 +245,9 @@ When a dependency uses the `zoi:` manager, Zoi resolves the referenced package d
 
 - If the dependency package declares `bins`, Zoi checks whether any of those binaries are already provided by installed packages.
 - If the dependency package declares `conflicts`, Zoi checks whether any listed packages are installed.
+- The packages of one install are also checked against each other: one whose `conflicts` names another being installed, or two shipping the same binary, are reported before anything is installed. Sub-packages of the same package are not checked against each other.
+
+Two packages that `provides` the same virtual name do not conflict: either satisfies a dependency on it.
 
 If conflicts are detected, Zoi displays the conflicts and prompts whether to continue before proceeding with installation.
 

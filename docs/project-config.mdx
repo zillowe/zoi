@@ -17,7 +17,9 @@ The `zoi.lua` file is the heart of your project. It uses Zoi's Lua API to define
 -- Define project metadata
 project({
     name = "my-awesome-project",
-    -- Enable project-local isolation (default: true in Spec v2 if file exists)
+    -- Install the project's packages into ./.zoi/pkgs (the default).
+    -- Set it to false to install them into your user scope instead.
+    -- `local` is a Lua keyword, so the key is written ["local"].
     config = {
         ["local"] = true
     }
@@ -39,25 +41,29 @@ package({
     }
 })
 
--- Define supplementary registries
+-- Define supplementary registries (fetched by `zoi sync --local`)
 registries({
-custom = {
-url = "<https://github.com/YourOrg/custom-registry.git>",
-revision = "main" -- Can be a branch, tag, or commit hash
-}
+    custom = {
+        url = "https://github.com/YourOrg/custom-registry.git",
+        revision = "main", -- Can be a branch, tag, or commit hash
+        type = "added",    -- Reached as #custom@repo/name ("set" makes it the default)
+    },
 })
 
 -- Define package dependencies
 packages({
--- Simple list
-"@core/eza",
-"@community/bat",
-"base:shared", -- A package export from an imports() entry
+    -- Simple list
+    "@core/eza",
+    "@community/bat",
+    "@core/llvm:clang", -- A sub-package
+    "base:shared", -- A package export from an imports() entry
 
     -- Advanced pinning and options
     ["@community/fzf"] = {
         version = "0.44.1",
         sub_packages = {"cli"},
+        -- Build this package from source instead of using a published archive
+        install_method = "source",
         -- Pre-select dependency choices (non-interactive)
         options = {"zoi:@main/fzf-shell-integration"},
         -- Automatically enable specific optional dependencies
@@ -114,17 +120,19 @@ checks({
 
 - **`project`**:
   - `name`: (string) Required project name.
-  - `config.local`: (boolean) If `true`, dependencies and registries are stored in the project root (`./.zoi/pkgs`).
+  - `config.local`: (boolean, default `true`) Where the project's packages are installed. With `true` they go into the project root (`./.zoi/pkgs`), `zoi dev` and the shell hook put `./.zoi/pkgs/bin` on `PATH`, and `zoi.lock` records them. With `false`, `zoi install` (without `--local`), `zoi dev` and shims install them into your user scope (the system scope on ZoiOS for `zoi install`), where they are recorded in the user's record rather than in the project's `zoi.lock`; `--frozen` then cannot be used.
 - **`imports`**: A map of repository aliases imported by the project.
   - `repo`: (string) Repository in `owner/repo`, provider-prefixed, URL, or local Git form.
   - `rev`: (string) Optional branch, tag, or commit. The exact commit is pinned in `zoi.lock`.
   - Refer to exports as `alias:selector`. Imports are cloned under `.zoi/imports/alias`.
 - **`package`**: Optional repository export declaration. `main` is selected by default; `packages` maps selectors to `.pkg.lua` files or repository-relative folders. `package("path")` remains shorthand for `package({ main = "path" })`. This is separate from the `.pkg.lua` lifecycle function named `package`.
-- **`registries`**: A map of handles to registry definitions (`url`, `revision`, `type`).
-  - `type`: (string) `"set"` (default), bare package names search this registry's repos; `"added"`, requires explicit `#handle` prefix.
-- **`packages`**: A map or list of `@repo/package` identifiers.
+- **`registries`**: A map of handles to registry definitions (`url`, `revision`, `type`). `zoi sync --local` fetches them into `./.zoi/pkgs/db`; `zoi install` and `zoi dev` in the project make them available to package resolution through the project's `./.zoi/pkgs/config.yaml` (entries Zoi wrote there are replaced when `zoi.lua` changes; your own entries in that file are kept).
+  - `type`: (string) `"added"` (default): the registry is reached with an explicit `#handle@repo/name`. `"set"`: the registry becomes the project's default registry, so bare names such as `@core/eza` resolve from it. At most one registry can be `"set"`.
+- **`packages`**: A map or list of `@repo/package` identifiers. An entry may name a sub-package (`@core/llvm:clang`) or another package manager (`npm:lodash`); `alias:selector` is read as an import reference only when `alias` is declared in `imports`.
   - `version`: (string) Version requirement, supports ranges (`^1.0`, `>=2.0`, `~1.2.3`) and channels (`@nightly`). The syntax is described in [Dependencies](/docs/zds/zoi/dependencies).
-  - `sub_packages`: (list of string) Specific sub-packages to install.
+  - `sub_packages`: (list of string) Install these sub-packages (each as `name:sub`) instead of the package's default ones. The entry's other settings apply to each of them.
+  - `type`: (string) The build type used when the package is built from source, as `zoi install --type`. A type other than `pre-compiled`/`pre-built` builds the package from source.
+  - `install_method`: (string) `"pre-compiled"` (default) uses a published archive when there is one; `"source"` always builds the package from source, as `zoi install --build` does for this package only.
   - `options`: (list of string) List of dependencies to select for interactive choices (e.g. `zoi:@core/sudo`).
   - `optionals`: (list of string) List of optional dependencies to enable.
   - `dependencies`: (object) Overrides for package dependencies.
@@ -144,6 +152,21 @@ checks({
 - **`checks`**: An array of declarative system checks verified by `zoi env`.
   - `name`: (string) Display name (e.g. `"Git"`).
   - `check`: (string) Command that must exit successfully (e.g. `"git --version"`).
+
+### The `ENV` Table
+
+`zoi.lua` runs with a global `ENV` table holding the environment Zoi was started with, so the configuration can depend on it:
+
+```lua
+local ci = ENV.CI ~= nil
+
+packages({
+    "@core/eza",
+    ci and "@core/junit-reporter" or nil,
+})
+```
+
+Every command that reads `zoi.lua` (`zoi install`, `zoi dev`, `zoi run`, `zoi env`, `zoi sync --local`, the shell hook and shims) sees the same `ENV`. The exception is `zoi dev --repo`, which evaluates a repository it just cloned with an empty `ENV`, so a remote `zoi.lua` cannot read your environment.
 
 ---
 
@@ -207,14 +230,21 @@ Zoi Specification v2 lockfiles are designed for absolute reproducibility. They p
 }
 ```
 
+### Verification
+
+When `zoi.lock` already exists, `zoi install` (without package names) checks the project against it after installing: every package in the lockfile must be installed in `./.zoi/pkgs` at its locked version, nothing may be installed there that the lockfile does not list, and each package's files must still hash to the value recorded when it was installed.
+
+`zoi install --frozen` installs exactly what `zoi.lock` pins and fails when `zoi.lua` changed since the lockfile was written (its hash no longer matches `manifest.hash`). It then checks packages and versions; file hashes are not compared, because they are recorded for the store they were computed in and do not carry over to another checkout.
+
 ## CLI Usage
 
+- **Install project dependencies**: `zoi install` with no package names (or `zoi install --local`). Without a `zoi.lua`, a plugin's `on_project_install` hook may handle the directory instead.
 - **Enter a dev shell**: `zoi dev`. If the repository is remote, use `zoi dev --repo <url>`.
-- **Run a task**: `zoi run <alias>`.
+- **Run a task**: `zoi run <alias> [args...]`. The arguments, flags included, are appended to the task's command, each quoted as one word.
 - **Set up environment**: `zoi env <alias>`.
+- **Activate projects automatically**: add `eval "$(zoi shell --hook bash)"` (or `zsh`) or `zoi shell --hook fish | source` to your shell's startup file. In a project (found from the current directory upward), the hook puts `./.zoi/pkgs/bin` first on `PATH` when `config.local` is true and exports the `shell()` environment; leaving the project restores the previous `PATH` and variables. Outside a project it does nothing.
 - **Sync local registries**: `zoi sync --local` (pins revisions from `zoi.lua`).
 - **Sync from lockfile**: `zoi sync --local --frozen` (pins revisions from `zoi.lock`).
-- **Install project dependencies**: `zoi install --local`.
 
 ## Best Practices
 

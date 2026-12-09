@@ -41,6 +41,8 @@ packages({
 
 Manages symbolic links for configuration files. Zoi will automatically create the symlink and its parent directories. Supports `~/` expansion for the source path.
 
+Zoi never deletes a real file or directory that is in the way: it moves it to `<target>.zoi-bak` (or `<target>.zoi-bak.1`, `.2`, ... when a backup already exists), says so, and then creates the link. An existing symlink is replaced. Directory sources (such as `~/code/dotfiles/nvim`) are linked as directories.
+
 | Key                      | Value                          |
 | :----------------------- | :----------------------------- |
 | Target Path (rel to `~`) | Source Path (absolute or `~/`) |

@@ -128,6 +128,10 @@ That design means:
 - Registering twice is harmless, which matters because an upgrade re-runs the whole install path.
 - Removing an entry from a `.pkg.lua` and reinstalling correctly deactivates it.
 
+What counts is the package's active version (its `latest` directory in the store), and every installed sub-package of a split package: their manifests' alternatives are combined. A package is matched by the name its manifests record, so `my-gawk` is never mistaken for `gawk`.
+
+A system-wide transaction run without root (Zoi asks for `sudo` or `doas` for each package) updates `/etc/alternatives` and the links as root too, together with the global hooks and the kernel steps that follow the transaction.
+
 ## Sysroot support
 
 Everything is sysroot-aware, so `zoi system distro build` populates the same

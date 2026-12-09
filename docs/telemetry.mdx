@@ -85,6 +85,12 @@ You can disable telemetry at any time. Zoi will immediately stop sending anonymo
 zoi telemetry disable
 ```
 
+### Where the Setting Lives
+
+The choice is the `telemetry_enabled` key of your user configuration (`config.yaml` in Zoi's user config directory), which `zoi telemetry enable` and `disable` write. Without it, the system configuration (`/etc/zoi/config.yaml`) decides, and a system policy with `telemetry_enabled_unoverridable` fixes it for every user.
+
+A project's `.zoi/pkgs/config.yaml` can only turn telemetry **off** for commands run in that project (`telemetry_enabled: false`). It comes with the project's checkout, so a `telemetry_enabled: true` there is ignored: a project can never opt you in.
+
 ## Crash Reports
 
 Zoi has a built-in crash reporter inspired by Ghostty. When Zoi panics, it saves a crash report to disk. Crash reports are saved to the `$XDG_STATE_HOME/zoi/crash` directory (default `~/.local/state/zoi/crash` on Linux). Crash reports are not automatically sent anywhere off your machine.

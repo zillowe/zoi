@@ -222,7 +222,7 @@ hooks({
 
 ## Shell Completions
 
-Use `zshell()` to bundle shell completion scripts with your package. Zoi automatically symlinks them into the user's global completions directory and cleans them up on uninstall.
+Use `zshell()` to bundle shell completion scripts with your package. Zoi links them into the directories the shells read completions from and removes them on uninstall.
 
 ```lua
 -- my-cli.pkg.lua
@@ -249,8 +249,10 @@ function package()
 end
 ```
 
-After installation, completions are available at:
+After a user-scope installation, the completions are linked at:
 
-- **zsh**: User data directory under `zoi/pkgs/shell/zsh/my-cli/_my-cli`
-- **bash**: User data directory under `zoi/pkgs/shell/bash/my-cli/my-cli.bash`
-- **fish**: User data directory under `zoi/pkgs/shell/fish/my-cli/my-cli.fish`
+- **zsh**: `~/.local/share/zoi/pkgs/shell/zsh/_my-cli` (run `zoi shell zsh` for the `fpath` line to add to `.zshrc`)
+- **bash**: `~/.local/share/bash-completion/completions/my-cli.bash` (loaded by bash-completion)
+- **fish**: `~/.local/share/fish/vendor_completions.d/my-cli.fish` (loaded by fish)
+
+A system-wide installation links them into `/usr/share/zsh/site-functions/`, `/usr/share/bash-completion/completions/` and `/usr/share/fish/vendor_completions.d/`, which the shells read by themselves. See [`zshell`](/docs/zds/zoi/lua-api#zshellsource-shell) for every shell.

@@ -9,8 +9,7 @@ The `backup` field supports placeholders to reference absolute system paths or u
 
 - `${usrroot}`: The system's root directory (e.g. `/etc/my-app.conf`).
 - `${usrhome}`: The user's home directory (e.g. `~/.config/my-app.conf`).
-- `${pkgstore}`: The package's own version directory.
-- `${applications}`: The system or user applications directory.
+- `${pkgstore}`: The package's own version directory. A relative entry (`etc/my-app.conf`) is a path in it too.
 
 Zoi uses an advanced **3-Way Merge** strategy to ensure that security updates and new upstream defaults are applied automatically without losing your custom tweaks.
 
@@ -84,6 +83,11 @@ max_connections = 500
 1. **Edit the file**: Open the conflicted configuration file and choose which changes to keep.
 2. **Remove the markers**: Delete the `<<<<<<<`, `=======`, and `>>>>>>>` lines.
 3. **Reference the new default**: Zoi saves the pure upstream default as `.zoinew` (e.g. `etc/my-app.conf.zoinew`) so you can refer to it if needed.
+
+## Reinstalling and Removing
+
+- **Reinstalling the same version** replaces the package's version directory, but a configuration file in the store that you changed is kept, and the package's version is saved next to it as `.zoinew`, as for system files.
+- **Uninstalling** saves a configuration file you changed as `.zoisave`: next to the file for one outside the store (`/etc/my-app.conf.zoisave`), and in the package's store directory for one inside it (`<store>/<package>/my-app.conf.zoisave`; that directory is otherwise removed). A file still as the package installed it is removed without a copy, and a `.zoinew` left next to it goes too.
 
 ## Manual Restoration (Legacy Fallback)
 

@@ -71,7 +71,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Version Multiplexing via Intelligent Shims:** Automatically switch between different versions of the same tool (e.g. Node.js 18 vs 20) based on your current project (`zoi.lua`), global configuration, or legacy files (like `.nvmrc` and `.python-version`) via its extensible Lua plugin system. Replaces static symlinks with intelligent shims that resolve the correct version at runtime.
 
-- **Shell Completions via `zshell()`**: Bundle shell completion scripts (Bash, Zsh, Fish, Elvish) with your packages using the `zshell()` lifecycle function. Zoi automatically symlinks completions into per-package directories under the user data directory and cleans them up on uninstall. Supports versioned completions since each package version's files are stored separately in the Zoi store.
+- **Shell Completions via `zshell()`**: Bundle shell completion scripts (Bash, Zsh, Fish, Elvish) with your packages using the `zshell()` lifecycle function. Zoi links completions straight into the directories the shells read (bash-completion's, zsh's `site-functions` or Zoi's `fpath` directory, fish's `vendor_completions.d`), records them as the package's files, and removes them on uninstall. Supports versioned completions since each package version's files are stored separately in the Zoi store.
 
 - **Manual Pages via `zman()`**: Bundle manual pages with your packages using the `zman()` lifecycle function. Zoi automatically places them in standard locations (e.g. `/usr/share/man/` for system scope) and supports viewing them via `zoi man`, even for uninstalled packages.
 
@@ -187,7 +187,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Library Support:** Use `zoi` as a Rust library in your own applications to programmatically manage packages. The `zoi-rs` crate is available on [crates.io](https://crates.io/crates/zoi-rs), [learn more](/docs/zds/zoi/lib).
 
-- **Zoi Mini (Lightweight Service):** A minimal version of Zoi that operates without a local database, resolving package metadata and vulnerabilities on the fly from the Zoidberg registry. Perfect for one-liner installations via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list` commands with aliases (`i`, `up`, `un`, `ls`).
+- **Zoi Mini (Lightweight Service):** A minimal version of Zoi that operates without a local database, resolving package metadata and vulnerabilities on the fly from the Zoidberg registry. Perfect for one-liner installations via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list` commands with aliases (`i`, `up`, `un`, `ls`). `update` compares the installed build with the registry's and, when the registry has a newer one, reinstalls the package at it; otherwise it reports that the package is up to date.
 
 ## Command Reference
 
@@ -265,7 +265,7 @@ Clones the git repository of a package to a local directory. If no location is s
 
 (alias: `develop`)
 
-Enter a development shell for the current project. This command reads `zoi.lua`, ensures all packages in `pkgs` are installed, and sets up a subshell with `PATH`, `LD_LIBRARY_PATH`, `CPATH`, and `PKG_CONFIG_PATH` pointing to the project's dependencies.
+Enter a development shell for the current project. This command reads `zoi.lua`, ensures all packages in `packages({...})` are installed (into `./.zoi/pkgs`, or your user scope when `project.config.local` is `false`), and sets up a subshell with `PATH`, `LD_LIBRARY_PATH`, `CPATH`, and `PKG_CONFIG_PATH` pointing to the project's dependencies, plus the `shell()` environment. The store lock is held while packages are installed and released before the shell starts.
 
 **Options:**
 
@@ -296,7 +296,7 @@ Downloads the binary archive (`.zpa`) or source bundle (`.zsa`) for a package wi
 
 (alias: `dg`)
 
-Interactively choose and install an older version of a package from the local store or archive cache.
+Interactively choose and install an older version of an installed package from the local store or archive cache. Zoi finds the installed package first (asking which one when it is installed in several scopes), offers the full versions (`[epoch_]version-revision`) of its builds, shows the installed one as the current version, and installs the chosen version into the same scope.
 
 **Arguments:**
 
@@ -311,7 +311,7 @@ Create an application using a package template.
 **Arguments:**
 
 - `<source>`: Package name, `@repo/name`, local `.pkg.lua` path, or URL.
-- `[app_name]`: The application name to substitute into template commands.
+- `[app_name]`: The directory to create (default: the template's package name). Its name replaces every `${appname}` in the template's file contents (text files) and in its file and directory names. A template that stages no files to `${createpkgdir}` is an error.
 
 ---
 
@@ -325,7 +325,7 @@ Manage and set up project environments from a local `zoi.lua` file.
 
 **Options:**
 
-- `--export-shell <shell>`: (Hidden) Outputs environment variable exports for evaluation by a shell hook.
+- `--export-shell <shell>`: (Hidden) Outputs the commands the shell hook evaluates at each prompt (see `zoi shell --hook`): for the project found from the current directory upward, `./.zoi/pkgs/bin` first on `PATH` (when `config.local` is true) and the `shell()` environment (plus `[env_alias]`'s variables when given), every value quoted for the shell; after leaving a project, the commands restoring the previous `PATH` and variables. Outside a project it prints nothing. It always exits 0, so a prompt never breaks; a `zoi.lua` that cannot be read is reported on stderr.
 
 ---
 
@@ -338,11 +338,11 @@ Resolve a package and its dependencies into an ephemeral environment, then run t
 **Arguments:**
 
 - `<SOURCE>`: Package name, local path, or URL to execute.
-- `[ARGS]...`: Arguments to pass to the executed binary.
+- `[ARGS]...`: Arguments to pass to the executed binary. Everything after `<SOURCE>` is passed on, flags included (`zoi exec ripgrep --version`).
 
-**Options:**
+**Options:** (given before `<SOURCE>`)
 
-- `--bin <NAME>`: Specific binary to run (required if the package provides multiple binaries).
+- `--bin <NAME>`: Specific binary to run. Without it, Zoi runs the package's only binary, or the one named after the package; a package with several other binaries needs `--bin`.
 - `-v`, `--verbose`: Show execution details (resolution, installation, sandboxing).
 
 ---
@@ -383,11 +383,11 @@ See [Alternatives](/docs/zds/zoi/guides/alternatives) for the full guide.
 
 ### `zoi files <package>`
 
-List all files owned by a package.
+List all files owned by an installed package. The package is looked up among installed packages in every scope (Zoi asks which one when several match), so its recipe does not need to be in a registry. Naming a split package without a sub-package lists the files of each of its installed sub-packages.
 
 **Arguments:**
 
-- `<package>`: The name of the package.
+- `<package>`: The name of the package (`name`, `@repo/name`, `name:sub`, ...).
 
 ---
 
@@ -411,7 +411,7 @@ Helper commands for various tasks.
 
 - `get-hash <source>`: Get a hash of a local file or a file from a URL.
   - `--hash <sha512|sha256>`: The hash algorithm to use (default: `sha512`).
-- `validate <source>`: Validate a `.pkg.lua` or Zoi spec file for correctness.
+- `validate <source>`: Validate a file against the Zoi spec it is: a `.pkg.lua` recipe (evaluated as an install would), `repo.yaml`, `advisories.json`, `packages.json`, a `*.sec.yaml` advisory, a `*.hook.yaml` global hook, or a built-in registry `<registry>.yaml`. Other `.json`/`.yaml` files are matched against each spec.
 
 ---
 
@@ -474,7 +474,7 @@ If the package is installed in a different scope than requested, Zoi notes that 
 
 **Arguments:**
 
-- `[SOURCES]...`: Package names (e.g. `my-pkg`, `my-pkg:sub`), local paths, or URLs to `.pkg.lua` files.
+- `[SOURCES]...`: Package names (e.g. `my-pkg`, `my-pkg:sub`), local paths, or URLs to `.pkg.lua` files. With none, Zoi installs the project's packages from the `zoi.lua` in the current directory (into `./.zoi/pkgs`, unless the project sets `config.local = false`), records them in `zoi.lock`, and, when `zoi.lock` already existed, checks the project against it. Without a `zoi.lua`, a plugin's `on_project_install` hook may handle the directory (an npm or Python project, say).
 
 **Options:**
 
@@ -490,7 +490,7 @@ If the package is installed in a different scope than requested, Zoi notes that 
 - `--build-deps-only`: Install only the build dependencies declared by the given packages. Works for any source type (local `.pkg.lua`, registry package, URL, or git).
 - `--type <TYPE>`: The type of package to build if building from source. Specifying a type other than `pre-compiled` or `pre-built` will force a local build.
 - `--build` (alias: `-b`): Force building from source even if a pre-compiled archive is available in the registry.
-- `--frozen`: Install exactly what is pinned in `zoi.lock` (project scope only, lockfile must already exist, no lockfile updates are allowed, and recorded sub-package/dependency selections are preserved).
+- `--frozen`: Install exactly what is pinned in `zoi.lock` (project scope only, lockfile must already exist, no lockfile updates are allowed, and recorded sub-package/dependency selections are preserved). Fails when `zoi.lua` changed since `zoi.lock` was written. Afterwards every locked package must be installed at its locked version.
 - `--retry <N>`: Retry failed downloads up to `N` attempts (minimum `1`, default `3`).
 - `-v`, `--verbose`: Show additional install details, including package origins and preflight information.
 - `--explain`: Print a dependency-selection and install-decision explanation, including why each package was chosen and which action will be taken.
@@ -537,7 +537,7 @@ Shows a package's manual in your system's `man` viewer (falling back to `info`).
 
 (alias: `m`)
 
-Modify the installation reason of one or more packages.
+Modify the installation reason of one or more packages. Only the installed package is read and changed: its manifest, its database record and its lockfile entry get the new reason, so a package whose recipe changed or left the registry is marked as it is installed.
 
 **Options:**
 
@@ -677,6 +677,8 @@ This writes two stores, because they answer different questions:
 
 Every binary the package declares in `metadata.bins` gets an entry; a package with no declared `bins` gets one keyed by its own name. `zoi unpin` clears both.
 
+A pin names the package, so it covers all of its sub-packages and every way of writing it (`name`, `@repo/name`, `name:sub`): `zoi update` skips the package in each case. A pin does not change the version `zoi install` picks.
+
 **Arguments:**
 
 - `<package>`: The name of the package to pin.
@@ -723,7 +725,9 @@ Rollback a package to the previously installed version.
 
 - `<PACKAGE>`: The name of the package to rollback.
 
-If multiple installed packages match the same name, Zoi will prompt you to choose the exact installed package. For non-interactive use, pass an explicit source such as `#handle@repo/name[:sub]@version`.
+If multiple installed packages match the same name (including the same package in the user and system scopes), Zoi will prompt you to choose the exact installed package, and rolls back that one in its own scope. For non-interactive use, pass an explicit source such as `#handle@repo/name[:sub]@version`.
+
+Configuration files the package keeps across upgrades (its `backup` files) are carried back too: what the removed version saved is restored into the version rolled back to. The rollback is recorded as a transaction (and in `zoi history`), so `zoi transaction undo` returns to the version rolled back from.
 
 To revert an entire transaction, use `zoi transaction undo` instead.
 
@@ -736,7 +740,7 @@ Execute a command defined in a local `zoi.lua` file.
 **Arguments:**
 
 - `[cmd_alias]`: The alias of the command to execute.
-- `[args]...`: Arguments to pass to the command.
+- `[args]...`: Arguments to pass to the command. Everything after the alias is passed on, flags included (`zoi run test --release`), and each argument is appended to the task's command quoted as one word, so it is never run as shell code. Only the task named gets them, not the tasks it depends on.
 
 ---
 
@@ -793,7 +797,7 @@ Installs completion scripts for a given shell and setup PATH for Zoi. If `--hook
 
 **Options:**
 
-- `--hook`: Generate a shell hook script to be evaluated by your shell configuration (e.g. `eval "$(zoi shell --hook bash)"`).
+- `--hook`: Generate a shell hook script to be evaluated by your shell configuration (e.g. `eval "$(zoi shell --hook bash)"`, or `zoi shell --hook fish | source`). At each prompt (in fish, on each directory change) it applies `zoi env --export-shell`: inside a project, found from the current directory upward, the project's `bin` first on `PATH` and its `shell()` environment; when you leave, the previous values back. Running it again in the same project changes nothing, so `PATH` never grows.
 - `-p`, `--package <PACKAGE>`: Package(s) to include in the ephemeral environment.
 - `-r`, `--run <COMMAND>`: Run a command in the ephemeral environment and exit.
 - `--scope <user|system>`: The scope to apply the shell setup to (default: `user`).
@@ -918,6 +922,13 @@ Clears both halves of a `zoi pin`: the `pinned.json` entry and the `versions:` e
 
 Updates one or more packages to their latest versions. The command exits with a non-zero status if any package fails to update.
 When using `--all`, Zoi also prints explicit pinned/skipped summaries and advisory deltas for each upgrade candidate.
+
+- **Split packages:** the installed sub-packages of a package are upgraded together, in one transaction, so all of them move to the new version (`zoi update foo:bin` upgrades the installed `foo:libs` as well).
+- **Install reasons:** an upgraded package keeps its install reason; a dependency stays a dependency, so `zoi autoremove` can still remove it once nothing needs it.
+- **Transactions:** every package the upgrade installs is recorded, including dependencies the new version adds, so a failed upgrade (or `zoi transaction undo`) removes them as well as restoring the previous versions. The previous version's dependent links are dropped from its dependencies.
+- **Hooks:** the package's `pre_upgrade` and `post_upgrade` hooks run around the upgrade.
+- **Pins:** pinned packages are skipped (see `zoi pin`).
+- **Old versions:** once the upgrade is committed, older versions are removed from the store. The newest three are kept for `zoi rollback` when `rollback_enabled` is set and the recipe does not say `rollback = false` (then only the new one is kept), and so is any version a sub-package that was not upgraded still uses.
 
 **Arguments:**
 

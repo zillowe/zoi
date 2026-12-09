@@ -88,7 +88,12 @@ These options may appear before any command.
 *install*, *i*, *in*, *add* [_SOURCES_...] [_OPTIONS_]::
   Install one or more packages from registry names, local files, URLs, or
   git repositories. Sub-packages are targeted directly using the syntax
-  `<package>:<subpackage>` (for example, `linux:headers`).
+  `<package>:<subpackage>` (for example, `linux:headers`). With no sources,
+  installs the packages declared in the current directory's zoi.lua (into
+  ./.zoi/pkgs, or the global scope when the project sets
+  `config.local = false`), records them in zoi.lock and, when zoi.lock
+  already existed, verifies the project against it. Without a zoi.lua, a
+  plugin's *on_project_install* hook may handle the directory.
 +
 *--repo*=_REPO_:: Clone a repository and install a package exported by its
   root `zoi.lua` (conflicts with sources). Select a named export with
@@ -107,7 +112,8 @@ These options may appear before any command.
 *--type*=_TYPE_:: Build type when building from source.
 *--dry-run*:: Show what would be done without changing anything.
 *-b*, *--build*:: Force building from source.
-*--frozen*:: Enforce zoi.lock exactly (project scope only).
+*--frozen*:: Enforce zoi.lock exactly (project scope only). Fails when
+  zoi.lua changed since zoi.lock was written.
 *--explain*:: Explain package selection decisions.
 *--plan-json*:: Print a machine-readable plan (requires *--dry-run*).
 *--retry*=_N_:: Failed download retries, minimum 1 (default 3).
@@ -119,7 +125,8 @@ These options may appear before any command.
   from the store and their binary shims.
 +
 With no scope flag, the scope is resolved as in *install*: a directory
-containing a _zoi.lua_ uses the project scope, otherwise the user scope.
+containing a _zoi.lua_ uses the project scope (the user scope when it
+sets `local = false`), otherwise the user scope.
 +
 *--scope*=_user|system|project_:: Installation scope. *--local* and
 *--global* are aliases as in *install*.
@@ -145,6 +152,16 @@ the old package is removed. Installed packages listed in the registry's
 `obsolete.yaml` are reported with their reason and, if nothing depends on
 them, offered for removal. Each asks for confirmation unless *-y* is given.
 +
+The installed sub-packages of a split package are upgraded together, in one
+transaction, so they all move to the new version. Upgraded packages keep
+their install reason (a dependency stays a dependency), and dependencies the
+new version adds are recorded in the transaction, so rolling it back removes
+them too. The package's *pre_upgrade* and *post_upgrade* hooks run around the
+upgrade. Pinned packages (*pin*) are skipped, whichever way they are named.
+Afterwards the old versions are removed from the store, except the newest
+three when *rollback_enabled* is set and the recipe does not say *rollback =
+false*, and any version a sub-package that was not upgraded still uses.
++
 *--all*:: Update all installed packages (conflicts with package list).
 *--scope*=_SCOPE_:: Only update packages installed in _SCOPE_ (*user*,
 *system* or *project*).
@@ -154,9 +171,10 @@ them, offered for removal. Each asks for confirmation unless *-y* is given.
 updates (requires *--all*).
 
 *downgrade*, *dg* _PACKAGE_::
-  Interactively choose and install an older version of a package from the
-  local store or archive cache. The command takes no version argument; the
-  available versions are offered in a selection prompt.
+  Interactively choose and install an older version of an installed package
+  from the local store or archive cache, in the scope it is installed in. The
+  command takes no version argument; the available versions (full versions,
+  *[epoch_]version-revision*) are offered in a selection prompt.
 
 *rollback* _PACKAGE_::
   Roll a package back to the newest stored version that is older than the
@@ -164,11 +182,18 @@ updates (requires *--all*).
   lockfile entry. Rollback refuses, without changing anything, when that
   version installed files outside the store (such as system files), since
   the store keeps no copy of them; reinstall that version instead. System
-  packages require root.
+  packages require root. A package installed in several scopes is asked
+  about, and the one chosen is rolled back in its own scope. Configuration
+  files the removed version saved (its *backup* files) are restored into the
+  version rolled back to. The rollback is recorded as a transaction, so
+  *transaction undo* returns to the version rolled back from.
 
 *pin* _PACKAGE_ _VERSION_::
   Pin a package to a specific version so updates skip it, and record that
-  version as the preferred global version for the binaries it provides.
+  version as the preferred global version for the binaries it provides. A
+  pin names the package, so it covers all of its sub-packages and every way
+  of writing it (*name*, *@repo/name*, *name:sub*). It does not change which
+  version *install* picks.
 
 *unpin* _PACKAGE_::
   Remove a version pin so the package can be updated again. Clears both the
@@ -177,7 +202,9 @@ updates (requires *--all*).
 *mark*, *m* _PACKAGES_... (*--as-dependency* | *--as-explicit*)::
   Change the installation reason of a package. *--as-dependency*
   (alias *--asdeps*) marks packages as dependencies; *--as-explicit*
-  (alias *--asexpl*) marks them as explicitly installed.
+  (alias *--asexpl*) marks them as explicitly installed. Only the installed
+  package is read and changed (its manifest, database record and lockfile
+  entry), so packages no longer in any registry can be marked too.
 
 *autoremove* [*--dry-run*]::
   Remove packages that were installed as dependencies and are no longer
@@ -198,9 +225,11 @@ write the download to.
   Execute a package binary directly with its dependencies resolved,
   without a permanent install.
 +
-*--bin*=_BIN_:: Select the binary for multi-binary packages.
-*-v*, *--verbose*:: Verbose output. Remaining arguments are passed to the
-binary.
+*--bin*=_BIN_:: Select the binary. Without it, the package's only binary
+or the one named after the package runs; other multi-binary packages need
+*--bin*.
+*-v*, *--verbose*:: Verbose output. Options go before _SOURCE_: everything
+after it, flags included, is passed to the binary.
 
 == Inspection and query
 
@@ -244,7 +273,10 @@ using the PURL specification.
 rather than risk clobbering an existing project.
 
 *files* _PACKAGE_::
-  List all files owned by an installed package.
+  List all files owned by an installed package, in any scope; when several
+  installed packages match, Zoi asks which. The name of a split package
+  lists the files of each of its installed sub-packages. Its recipe does not
+  need to be in a registry.
 
 *alt* [list|get|set|auto|remove]::
   Manage alternative implementations of interchangeable commands, such as awk,
@@ -560,7 +592,10 @@ _PACKAGES_... (default: all), *--scope*=_user|system_, *--json*. For
 instead of writing.
 
 *create* _SOURCE_ [_APP-NAME_]::
-  Create a new application from a package template source.
+  Create a new application from a package template source, in the
+  directory _APP-NAME_ (default: the package name). Every `${appname}` in
+  the template's text files and file names becomes that directory's name.
+  A template that stages no files to `${createpkgdir}` is an error.
 
 == Registry authoring
 
@@ -601,24 +636,32 @@ in the new recipe's *replaces* instead.
 == Environments and projects
 
 *dev*, *develop* [_OPTIONS_]::
-  Enter a development shell for the current project.
+  Enter a development shell for the current project, installing its
+  packages first (into ./.zoi/pkgs, or the user scope when zoi.lua sets
+  `config.local = false`) under the store lock.
 +
 *-r*, *--run*=_CMD_:: Run a command instead of opening an interactive
 shell. *--repo*=_REPO_:: Use a temporary clone.
 
 *run* [_ALIAS_] [_ARGS_...]::
   Execute a command defined in the local zoi.lua task runner. With no
-  alias, offers interactive selection.
+  alias, offers interactive selection. Every argument after the alias,
+  flags included, is appended to the task's command quoted as one word.
 
 *env* [_ALIAS_] [_OPTIONS_]::
   Manage and set up project environments defined in zoi.lua.
-  *--export-shell* is internal.
+  *--export-shell* is internal: it prints what the shell hook evaluates
+  (nothing outside a project, and it always exits 0).
 
 *shell* [_SHELL_] [_OPTIONS_]::
   Set up shell completions, print the shell hook, or enter an ephemeral
   environment with extra packages.
 +
-*--hook*:: Print the shell hook script. *--scope*=_user|system_ (default
+*--hook*:: Print the shell hook script. In a project (searched upward from
+the current directory) it puts the project's bin first on PATH, when
+`config.local` is true, and exports the `shell()` environment, quoted;
+leaving the project restores the previous values, and PATH never grows.
+*--scope*=_user|system_ (default
 user). *-p*, *--package*=_PKG_:: Extra packages for the ephemeral
 environment, repeatable. *-r*, *--run*=_CMD_:: Run a command.
 *-v*, *--verbose*:: Verbose output. With a _SHELL_ argument, installs
@@ -646,7 +689,9 @@ List each package's services, their state and the service manager.
 
 *apply* [*-f*, *--file*=_FILE_]::
   Apply the declarative user configuration (default:
-  ~/.config/zoi/home.lua).
+  ~/.config/zoi/home.lua), holding the store lock. A real file or
+  directory where a dotfile link goes is moved to _TARGET_.zoi-bak (or
+  .zoi-bak._N_), never deleted.
 
 *system* _SUBCOMMAND_ (ZoiOS only, except *secret* and *distro*)::
   Manage the underlying ZoiOS system.
@@ -688,7 +733,8 @@ a sysroot chroot with automatic mounts.
 *helper* _SUBCOMMAND_::
   Small utilities. *get-hash* _SOURCE_ [*--hash*=_sha512|sha256_]:: Hash
   a local file or URL. *validate* (*val*) _FILE_:: Validate a
-  `repo.yaml`, registry, hook, or advisories file. The `elevate-*`
+  `.pkg.lua` recipe, `repo.yaml`, built-in registry, `packages.json`,
+  `*.hook.yaml`, `*.sec.yaml` or `advisories.json` file. The `elevate-*`
   subcommands are internal helpers used for privilege escalation and are
   not meant to be run directly.
 
@@ -730,6 +776,11 @@ a setting. See the online configuration reference for every key.
   User state (transactions, pins, history, the user install record and the
   store lock) and cache (downloaded archives). Fall back to
   *~/.local/state/zoi/* and *~/.cache/zoi/*.
+
+*/var/lib/zoi/pkgs/zoi.lock*::
+  The install record of system packages. Older versions of Zoi recorded
+  them in the user install record; those entries are read from there until
+  the first system install or change moves them.
 
 */var/lib/zoi/state/*, */var/cache/zoi/*::
   State and cache when Zoi runs as root, including under *sudo*: root never

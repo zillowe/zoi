@@ -157,9 +157,8 @@ tag), *alternatives* (a list of `{name, path, link, priority}` entries;
 *network*, *system*, *cwd* and string lists *read*, *write*, *env*),
 *extension* (a table with *type* and a *changes* list, for extension
 packages), *alt* (a pointer to an alternative package definition),
-*completions* (a list of `{shell, filename}` entries naming the files
-staged with *zshell*, recorded in the install manifest so uninstalling and
-rolling back remove and restore their links), and *debug* (see below).
+*completions* (optional: a list of `{shell, filename}` entries naming the
+files staged with *zshell*, which Zoi records by itself), and *debug* (see below).
 *backup* accepts the placeholders `${pkgstore}`, `${usrroot}` and
 `${usrhome}`.
 +
@@ -287,8 +286,11 @@ immediately.
   `bar.5.gz`, `baz.3pm`); files in a directory without one are skipped.
 
 *zshell*(_source_, _shell_)::
-  Stage a shell completion file for `bash`, `zsh`, `fish`, or `elvish`,
-  and register it for global linking.
+  Stage a shell completion file for `bash`, `zsh`, `fish`, or `elvish`.
+  Installing links it, under the same name, into the directory that shell
+  reads: bash-completion's, fish's `vendor_completions.d`, zsh's
+  `site-functions` (system scope) or Zoi's own zsh directory, to add to
+  `$fpath` (user scope).
 
 *zln*(_target_, _link_)::
   Create a symbolic link in the package.
