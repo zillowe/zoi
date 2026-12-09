@@ -157,8 +157,8 @@ impl BootloaderManager for SystemdBoot {
             let content = format!(
                 "title {title}\nversion {}\nlinux {}\ninitrd {}\noptions{}\n",
                 entry.version,
-                entry.kernel.display(),
-                entry.initrd.display(),
+                path_on_its_filesystem(&entry.kernel).display(),
+                path_on_its_filesystem(&entry.initrd).display(),
                 if options.is_empty() {
                     String::new()
                 } else {
@@ -186,6 +186,34 @@ impl BootloaderManager for SystemdBoot {
             })?;
         }
         Ok(())
+    }
+}
+
+/// `path` as the bootloader reading its filesystem sees it: from the root of
+/// the filesystem the file is on. With the ESP mounted at `/boot`,
+/// `/boot/vmlinuz-x` is `/vmlinuz-x` (systemd-boot, or GRUB with a separate
+/// `/boot`); with `/boot` on the root filesystem it stays `/boot/vmlinuz-x`;
+/// for a system being installed under `/mnt` with its ESP at `/mnt/boot`, it
+/// is `/vmlinuz-x` as well. A path that cannot be examined is kept as is.
+#[must_use]
+pub fn path_on_its_filesystem(path: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(dev) = fs::metadata(path).map(|m| m.dev()) else {
+        return path.to_path_buf();
+    };
+    // The highest directory above `path` still on the same filesystem is
+    // where that filesystem is mounted.
+    let mut mount = path;
+    while let Some(parent) = mount.parent() {
+        match fs::metadata(parent) {
+            Ok(meta) if meta.dev() == dev => mount = parent,
+            _ => break
+        }
+    }
+    match path.strip_prefix(mount) {
+        Ok(rest) => Path::new("/").join(rest),
+        Err(_) => path.to_path_buf()
     }
 }
 
@@ -787,6 +815,22 @@ mod tests {
         assert!(written.contains("linux /boot/vmlinuz-6.11.1"));
         assert!(written.contains("initrd /boot/initramfs-6.11.1.img"));
         assert!(written.contains("quiet rw"));
+    }
+
+    #[test]
+    fn entry_paths_are_relative_to_their_filesystem() {
+        // Not on disk: kept as given.
+        assert_eq!(
+            path_on_its_filesystem(Path::new("/boot/vmlinuz-6.9")),
+            PathBuf::from("/boot/vmlinuz-6.9")
+        );
+        // /proc is its own filesystem: a file in it is seen from its root.
+        if Path::new("/proc/self/status").exists() {
+            assert_eq!(
+                path_on_its_filesystem(Path::new("/proc/version")),
+                PathBuf::from("/version")
+            );
+        }
     }
 
     #[test]
