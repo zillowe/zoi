@@ -506,6 +506,7 @@ Lists installed or all available packages.
 - `-a`, `--all`: List all packages from the database, not just installed ones.
 - `-o`, `--outdated`: List only installed packages that have updates available in the registry.
 - `-m`, `--foreign`: List packages not found in any configured registry.
+- `-s`, `--sub-packages`: With `--all`, list each sub-package of a split package as its own row (`sqlite:tcl`). By default a split package is one row, marked installed when any of its sub-packages is.
 - `--registry <HANDLE>`: Filter by specific registry handle.
 - `--repo <REPO>`: Filter by repository.
 - `-t`, `--type <TYPE>`: Filter by package type (`package`, `app`, `collection`, `extension`).
@@ -738,6 +739,7 @@ Searches for packages by name or description.
 - `--sort <name|repo|type>`: Sort results by field (default: `name`).
 - `-f`, `--files`: Search for files provided by packages instead of package names.
 - `-i`, `--interactive`: Open results in an interactive TUI.
+- `-s`, `--sub-packages`: List each sub-package of a split package as its own result (`systemd:libs`). By default a split package is one result.
 
 ---
 

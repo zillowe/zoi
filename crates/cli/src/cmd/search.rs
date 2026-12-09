@@ -56,7 +56,8 @@ pub fn run(
     tags: Option<Vec<String>>,
     sort_by: &str,
     files: bool,
-    interactive: bool
+    interactive: bool,
+    show_sub_packages: bool
 ) -> Result<()> {
     if !interactive {
         let mode = if files { "files" } else { "packages" };
@@ -176,7 +177,7 @@ pub fn run(
         .as_ref()
         .map(|reg| reg.handle.as_str()));
 
-    match packages {
+    match packages.map(|p| collapse_sub_packages(p, show_sub_packages)) {
         Ok(all_packages) => {
             let search_term_lower = search_term.to_lowercase();
 
@@ -311,7 +312,7 @@ pub fn run(
                 };
 
                 table.add_row(vec![
-                    Cell::new(pkg.name).fg(comfy_table::Color::Cyan),
+                    Cell::new(display_name(&pkg)).fg(comfy_table::Color::Cyan),
                     Cell::new(version_display).fg(comfy_table::Color::Yellow),
                     Cell::new(repo_display).fg(comfy_table::Color::Green),
                     Cell::new(pkg.license),
@@ -327,6 +328,50 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// The index holds one row per sub-package of a split package. Without
+/// `show_sub_packages` they collapse into one result per package (the row
+/// without a sub-package, or else the first); with it every sub-package is
+/// its own result, shown as `name:sub` (see [`display_name`]).
+pub(crate) fn collapse_sub_packages(
+    packages: Vec<Package>,
+    show_sub_packages: bool
+) -> Vec<Package> {
+    let mut seen: std::collections::HashMap<
+        (String, String, Option<String>),
+        usize
+    > = std::collections::HashMap::new();
+    let mut out: Vec<Package> = Vec::new();
+    for pkg in packages {
+        let sub = show_sub_packages.then(|| pkg.sub_package.clone()).flatten();
+        let key = (pkg.repo.clone(), pkg.name.clone(), sub);
+        if let Some(&index) = seen.get(&key) {
+            // Prefer the package's own row over a sub-package's.
+            if pkg.sub_package.is_none()
+                && let Some(kept) = out.get_mut(index)
+            {
+                *kept = pkg;
+            }
+        } else {
+            seen.insert(key, out.len());
+            out.push(pkg);
+        }
+    }
+    if !show_sub_packages {
+        for pkg in &mut out {
+            pkg.sub_package = None;
+        }
+    }
+    out
+}
+
+/// A search result's name: `name:sub` for a sub-package.
+fn display_name(pkg: &Package) -> String {
+    match &pkg.sub_package {
+        Some(sub) => format!("{}:{sub}", pkg.name),
+        None => pkg.name.clone()
+    }
 }
 
 /// Searches for files matching the given term.
@@ -475,7 +520,7 @@ fn run_tui_loop(
                 .iter()
                 .map(|p| {
                     ListItem::new(Line::from(vec![Span::styled(
-                        p.name.clone(),
+                        display_name(p),
                         RatatuiStyle::default().fg(RatatuiColor::Cyan)
                     )]))
                 })
@@ -522,7 +567,7 @@ fn run_tui_loop(
                                 .add_modifier(Modifier::BOLD)
                         ),
                         Span::styled(
-                            pkg.name.clone(),
+                            display_name(pkg),
                             RatatuiStyle::default().fg(RatatuiColor::Cyan)
                         ),
                     ]),
@@ -650,5 +695,43 @@ fn run_tui_loop(
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row of `name`, optionally for sub-package `sub`.
+    fn row(name: &str, sub: Option<&str>) -> Package {
+        Package {
+            name: name.to_string(),
+            repo: "core".to_string(),
+            sub_package: sub.map(ToString::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sub_package_rows_collapse_unless_asked_for() {
+        let rows = || {
+            vec![
+                row("systemd", Some("main")),
+                row("systemd", None),
+                row("systemd", Some("libs")),
+                row("zlib", Some("dev")),
+            ]
+        };
+        let names = |pkgs: &[Package]| -> Vec<String> {
+            pkgs.iter().map(display_name).collect()
+        };
+        assert_eq!(
+            names(&collapse_sub_packages(rows(), false)),
+            ["systemd", "zlib"]
+        );
+        assert_eq!(
+            names(&collapse_sub_packages(rows(), true)),
+            ["systemd:main", "systemd", "systemd:libs", "zlib:dev"]
+        );
     }
 }

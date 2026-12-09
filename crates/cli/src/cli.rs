@@ -403,7 +403,11 @@ enum Commands {
         names: bool,
         /// List packages with descriptions for completion
         #[arg(long, hide = true)]
-        completion: bool
+        completion: bool,
+        /// With --all, list each sub-package of a split package (shown as
+        /// `name:sub`) instead of one row per package
+        #[arg(short = 's', long)]
+        sub_packages: bool
     },
 
     /// Shows detailed information about a package
@@ -668,7 +672,11 @@ enum Commands {
         files: bool,
         /// Open results in an interactive TUI
         #[arg(short = 'i', long)]
-        interactive: bool
+        interactive: bool,
+        /// List each sub-package of a split package (shown as `name:sub`)
+        /// instead of one result per package
+        #[arg(short = 's', long)]
+        sub_packages: bool
     },
 
     /// Manage background services for installed packages
@@ -1356,7 +1364,8 @@ pub fn run() -> anyhow::Result<()> {
                 package_type,
                 foreign,
                 names,
-                completion
+                completion,
+                sub_packages
             } => cmd::list::run(
                 all,
                 outdated,
@@ -1365,7 +1374,8 @@ pub fn run() -> anyhow::Result<()> {
                 package_type.as_deref(),
                 foreign,
                 names,
-                completion
+                completion,
+                sub_packages
             ),
             Commands::Show {
                 package_name,
@@ -1476,7 +1486,8 @@ pub fn run() -> anyhow::Result<()> {
                 tags,
                 sort,
                 files,
-                interactive
+                interactive,
+                sub_packages
             } => cmd::search::run(
                 &search_term,
                 registry.as_deref(),
@@ -1485,7 +1496,8 @@ pub fn run() -> anyhow::Result<()> {
                 tags,
                 &sort,
                 files,
-                interactive
+                interactive,
+                sub_packages
             ),
             Commands::Service(args) => cmd::service::run(args),
             Commands::Shell {

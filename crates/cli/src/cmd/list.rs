@@ -35,7 +35,8 @@ pub fn run(
     type_filter: Option<&str>,
     foreign: bool,
     names_only: bool,
-    completion: bool
+    completion: bool,
+    show_sub_packages: bool
 ) -> Result<()> {
     let package_type = match type_filter {
         Some("package") => Some(types::PackageType::Package),
@@ -66,7 +67,12 @@ pub fn run(
                 "The --foreign flag cannot be used with --all."
             ));
         }
-        run_list_all(registry_filter, repo_filter, package_type)?;
+        run_list_all(
+            registry_filter,
+            repo_filter,
+            package_type,
+            show_sub_packages
+        )?;
     } else {
         run_list_installed(
             registry_filter,
@@ -542,7 +548,8 @@ fn run_list_names(
 fn run_list_all(
     registry_filter: Option<&str>,
     repo_filter: Option<&str>,
-    type_filter: Option<types::PackageType>
+    type_filter: Option<types::PackageType>,
+    show_sub_packages: bool
 ) -> Result<()> {
     let installed_pkgs = local::get_installed_packages()?
         .into_iter()
@@ -668,6 +675,26 @@ fn run_list_all(
         return Ok(());
     }
 
+    let available_pkgs = crate::cmd::search::collapse_sub_packages(
+        available_pkgs,
+        show_sub_packages
+    );
+    // Repos are shown whole (`core/python`); recipes read from a registry's
+    // checkout may carry its handle in front (`zoidberg/core`), which goes.
+    let handles: Vec<String> = config
+        .default_registry
+        .iter()
+        .chain(config.added_registries.iter())
+        .map(|r| format!("{}/", r.handle))
+        .collect();
+    // A split package counts as installed when any of its sub-packages is.
+    let installed_any = |name: &str| {
+        installed_pkgs.contains(name)
+            || installed_pkgs
+                .iter()
+                .any(|p| p.split_once(':').is_some_and(|(n, _)| n == name))
+    };
+
     let mut table = Table::new();
     table
         .load_style(UTF8_FULL)
@@ -700,8 +727,10 @@ fn run_list_all(
             format!("{}-{}", version, pkg.revision)
         };
 
-        let repo_display =
-            pkg.repo.split_once('/').map_or(pkg.repo.as_str(), |x| x.1);
+        let repo_display = handles
+            .iter()
+            .find_map(|h| pkg.repo.strip_prefix(h.as_str()))
+            .unwrap_or(pkg.repo.as_str());
 
         let full_name = if let Some(sub) = &pkg.sub_package {
             format!("{}:{}", pkg.name, sub)
@@ -709,7 +738,7 @@ fn run_list_all(
             pkg.name.clone()
         };
 
-        if let Some(subs) = &pkg.sub_packages {
+        if show_sub_packages && let Some(subs) = &pkg.sub_packages {
             for sub in subs {
                 let full_name_sub = format!("{}:{}", pkg.name, sub);
                 let (status_str, status_color) =
@@ -728,12 +757,16 @@ fn run_list_all(
                 ]);
             }
         } else {
-            let (status_str, status_color) =
-                if installed_pkgs.contains(&full_name) {
-                    ("✓", Color::Green)
-                } else {
-                    ("", Color::Reset)
-                };
+            let installed = if show_sub_packages {
+                installed_pkgs.contains(&full_name)
+            } else {
+                installed_any(&full_name)
+            };
+            let (status_str, status_color) = if installed {
+                ("✓", Color::Green)
+            } else {
+                ("", Color::Reset)
+            };
             table.add_row(vec![
                 Cell::new(status_str).fg(status_color),
                 Cell::new(full_name).fg(Color::Cyan),
