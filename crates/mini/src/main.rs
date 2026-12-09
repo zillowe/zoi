@@ -347,8 +347,16 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
 }
 
 /// Uninstalls an installed package.
-fn uninstall(package_name: &str, _yes: bool) -> Result<()> {
-    zoi_cli::uninstall_package(package_name, Some(Scope::User))
+fn uninstall(package_name: &str, yes: bool) -> Result<()> {
+    let _lock = zoi_cli::lock::acquire_lock()?;
+    zoi_cli::pkg::uninstall::run(
+        package_name,
+        Some(Scope::User),
+        yes,
+        false,
+        false
+    )
+    .map(|_| ())
 }
 
 /// Lists all installed packages.
