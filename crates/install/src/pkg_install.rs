@@ -134,6 +134,24 @@ struct IncomingFile {
     path: PathBuf
 }
 
+/// The owner and group an archive records for an entry, when they apply.
+///
+/// They apply to system-scope installs only: a user or project install
+/// belongs to whoever installs it. Archives record an owner only for
+/// `zchown` and `--fakeroot` builds (older archives built without
+/// `--fakeroot` recorded the builder's account for every file).
+fn recorded_owner<'a>(
+    owner: Option<&'a str>,
+    group: Option<&'a str>,
+    scope: types::Scope
+) -> (Option<&'a str>, Option<&'a str>) {
+    if scope == types::Scope::System {
+        (owner, group)
+    } else {
+        (None, None)
+    }
+}
+
 /// The mode an archive's recorded `mode` is installed with.
 ///
 /// System-scope installs keep setuid, setgid and sticky bits: a distribution
@@ -1438,9 +1456,11 @@ fn extract_pooled_zpa(
             {
                 if !existed {
                     // Ownership first: changing it clears setuid/setgid.
-                    if let (Some(owner), Some(group)) =
-                        (&mapped_dir.owner, &mapped_dir.group)
-                    {
+                    if let (Some(owner), Some(group)) = recorded_owner(
+                        mapped_dir.owner.as_deref(),
+                        mapped_dir.group.as_deref(),
+                        scope
+                    ) {
                         let _ = utils::set_path_owner(&dest_path, owner, group);
                     }
                     if let Some(mode) = mapped_dir.mode {
@@ -1549,9 +1569,11 @@ fn extract_pooled_zpa(
             {
                 use std::os::unix::fs::PermissionsExt;
                 // Ownership first: changing it clears setuid/setgid.
-                if let (Some(owner), Some(group)) =
-                    (&mapped_file.owner, &mapped_file.group)
-                {
+                if let (Some(owner), Some(group)) = recorded_owner(
+                    mapped_file.owner.as_deref(),
+                    mapped_file.group.as_deref(),
+                    scope
+                ) {
                     let _ = utils::set_path_owner(&write_path, owner, group);
                 }
                 fs::set_permissions(

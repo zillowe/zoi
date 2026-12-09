@@ -79,22 +79,27 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
 
 *ZOI*::
   Zoi environment information: *VERSION* (resolved package version),
-  *scope* (`user`, `system`, or `project`), *CREATE_PKG_DIR*, *PATH*
-  (user and system paths), plus copies of the *ZOI.PKG* and
-  *ZOI.LOCATION* tables.
+  *scope* (`user`, `system`, or `project`), *PATH* (user and system
+  paths), *PRIVATE_RPATH* (the `RUNPATH`, `$ORIGIN/../lib/zoi-private`,
+  that lets programs in `usr/bin` find privately installed libraries),
+  *CREATE_PKG_DIR* (reserved; not set by Zoi's commands at the moment),
+  plus the *ZOI.PKG* and *ZOI.LOCATION* tables.
 
 *ZOI.PKG*::
   Paths for the current package: the store, the template root, the system
   root, the home directory, and the script path.
 
 *LOCATION*::
-  Absolute staging paths, also available as *ZOI.LOCATION*. During builds,
-  *PKGSTORE*, *HOME*, *ROOT*, and *TEMPLATE* point into the staging area
-  (`STAGING_DIR/pkgstore`, `STAGING_DIR/usrhome`, `STAGING_DIR/usrroot`,
-  and `STAGING_DIR/createpkgdir`); outside a build they fall back to the
-  user package store, the home directory, `/`, and the current directory.
-  *PKGLUADIR* is the directory of the `.pkg.lua` script, and
-  *BUILDDIR*/*STAGINGDIR* are the active work directories.
+  Absolute staging paths, also available as *ZOI.LOCATION*. In
+  *package*() and *test*(), *PKGSTORE*, *HOME*, *ROOT*, and *TEMPLATE*
+  point into the staging area (`STAGING_DIR/pkgstore`,
+  `STAGING_DIR/usrhome`, `STAGING_DIR/usrroot`, and
+  `STAGING_DIR/createpkgdir`) and *STAGINGDIR* is *STAGING_DIR*. In
+  *prepare*() and *build*() nothing is staged yet: reading any of these
+  raises an error. Outside a build (when uninstalling, say) they fall back
+  to the user package store, the home directory, `/`, and the current
+  directory. *PKGLUADIR* is the directory of the `.pkg.lua` script and
+  *BUILDDIR* the build directory.
 
 *PKG*::
   The resolved metadata table. Every key passed to *metadata* is mirrored
@@ -104,14 +109,16 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
 *BUILD_DIR* and *STAGING_DIR*::
   The temporary build directory (also the working directory of *cmd*)
   and the staging directory whose contents become the package archive.
+  *STAGING_DIR* is only set in *package*() and *test*().
 
 *BUILD_TYPE*::
   The requested build method: `source` or `pre-compiled`. Also exported
   to `cmd` subshells as `$BUILD_TYPE`.
 
 *SUBPKG*::
-  The sub-package name while split packages are processed, otherwise nil.
-  Lifecycle functions also receive it as `args.sub`.
+  The sub-package being packaged, in *package*(), *test*() and
+  *uninstall*() of split packages; otherwise nil (always in *prepare*()
+  and *build*()). *package*() and *test*() also receive it as `args.sub`.
 
 == Package definitions
 
@@ -133,7 +140,7 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
   optional version range, such as `@core/perl-error<=0.17031`; *zoi update*
   moves installed ones to this package and their old IDs resolve to it),
   *provides*,
-  *tags*, *bins*, *versions* (channel map), *rollback*, *zoios*, *zsa*
+  *tags*, *bins*, *versions* (channel map), *zoios*, *zsa*
   (boolean; set to `false` or set `no_zsa = true` to disable `.zsa` source
   bundling for large repositories), *zpa* (boolean; set to `false` or set
   `no_zpa = true` to distribute only the package file, for software that
@@ -150,8 +157,11 @@ tag), *alternatives* (a list of `{name, path, link, priority}` entries;
 *network*, *system*, *cwd* and string lists *read*, *write*, *env*),
 *extension* (a table with *type* and a *changes* list, for extension
 packages), *alt* (a pointer to an alternative package definition),
-*completions* (a list of `{shell, filename}` entries), and *debug* (see
-below).
+*completions* (a list of `{shell, filename}` entries naming the files
+staged with *zshell*, recorded in the install manifest so uninstalling and
+rolling back remove and restore their links), and *debug* (see below).
+*backup* accepts the placeholders `${pkgstore}`, `${usrroot}` and
+`${usrhome}`.
 +
 *debug* is a table controlling how ELF files are stripped when the package
 is built for Linux. Every ELF file staged by *package*() is found by its
@@ -208,39 +218,57 @@ variables); without them Zoi warns and packages the files unstripped.
 
 == Lifecycle functions
 
-Zoi calls these in order when building a package. Each takes an optional
-`args` table carrying `sub` for split packages.
+Zoi calls these in order when building a package. A package is built
+once: *prepare* and *build* run once for the whole package, then
+*package* (and *test*) once per sub-package and scope. Each receives an
+`args` table; its `sub` field names the sub-package for *package* and
+*test*, and is nil for *prepare* and *build*.
 
 *prepare*([_args_])::
-  Fetch source code or binaries into *BUILD_DIR*. Also runs for
-  *zoi package bundle* and *zoi package test*.
+  Fetch source code or binaries into *BUILD_DIR*. Runs while
+  *zoi package build* (or *zoi package bundle*) makes the source bundle,
+  and for *zoi package test*. It runs once, without a sub-package, so it
+  must not depend on one; *ZOI.VERSION*, *ZOI.scope* and *BUILD_TYPE* are
+  set, the staging paths of *LOCATION* are not.
 
 *build*([_args_])::
-  Compile the package in *BUILD_DIR*. Optional; runs only for
-  *zoi package build*, between *prepare* and *package*.
+  Compile the package in *BUILD_DIR*. Optional; runs once, between
+  *prepare* and *package*, without a sub-package or staging area.
 
 *package*([_args_])::
   Stage files into *STAGING_DIR* using the staging functions below. Runs
   once per sub-package and scope combination.
 
 *test*([_args_])::
-  Validate the staged files during *zoi package test*. Must return a
-  boolean explicitly.
+  Validate the staged files during *zoi package test* and
+  *zoi package build --test*, once per sub-package. Must return a boolean
+  explicitly.
 
 *uninstall*()::
   Clean up state outside the package store when the package is
-  uninstalled, using *zrm*.
+  uninstalled, using *zrm*. Takes no arguments; *SUBPKG* names the
+  sub-package being removed.
+
+*compat*(_args_)::
+  For a ZoiOS-only package, decide on another system whether the host
+  provides it already. Runs like the metadata block (no *cmd*, nothing
+  that writes). `args.sub` is the sub-package asked for;
+  `args.has_lib`(_name_), `args.has_command`(_name_) and
+  `args.version`(_command_, [_regex_]) check the host. Returns `true`, or
+  `false` and a reason to show.
 
 == Staging functions
 
 Destination paths must use the placeholders `${pkgstore}`, `${usrroot}`,
-and `${usrhome}`; source paths are relative to *BUILD_DIR* or use
+`${usrhome}` and `${createpkgdir}` (others, such as `${applications}`, are
+refused); source paths are relative to *BUILD_DIR* or use
 `${pkgluadir}` for files next to the script. Staging calls are queued and
 executed atomically by Zoi, except *zsed* and *zpatch*, which act
 immediately.
 
 *zcp*(_source_, _destination_)::
-  Stage a file or directory into the package.
+  Stage a file or directory into the package. A source that does not
+  exist fails the build.
 
 *zlicense*(_source_, [_name_])::
   Stage a license file into the package license directory,
@@ -252,8 +280,11 @@ immediately.
   _<pkg>-<sub>_) in system scope. _name_ renames the file.
 
 *zman*(_source_, [_section_])::
-  Stage a manual page or a directory of pages. The section is inferred
-  from the file extension when omitted.
+  Stage a manual page, or every page under a directory (recursively).
+  _source_ is relative to *BUILD_DIR* (or the package directory, or
+  `${pkgluadir}/...`). Without _section_, each page goes to `man<N>` from
+  the leading digit of its extension, also when compressed (`foo.1`,
+  `bar.5.gz`, `baz.3pm`); files in a directory without one are skipped.
 
 *zshell*(_source_, _shell_)::
   Stage a shell completion file for `bash`, `zsh`, `fish`, or `elvish`,
@@ -270,7 +301,11 @@ immediately.
   for system-scope installs and dropped for user-scope ones.
 
 *zchown*(_path_, _owner_, _group_)::
-  Set file ownership.
+  Record the owner and group of a staged file or directory. Nothing is
+  changed while building: they are stored in the archive and applied when
+  the package is installed in the system scope. Files without one belong
+  to whoever installs the package (*--fakeroot* records `root:root` for
+  all of them).
 
 *zmkdir*(_path_)::
   Create a directory in the package.
@@ -294,8 +329,8 @@ immediately.
   (no live output), *check* (run with `set -e` and raise a Lua error on
   failure) and *env* (environment variables for this call only). With
   *check* or *env* the command runs in a subshell, so its `cd` and
-  variables do not carry over. `$ROOT` is set to *LOCATION.ROOT* (not
-  exported). A command that exits the shell is not run again; the next
+  variables do not carry over. In *package*() and *test*(), `$ROOT` is
+  set to *LOCATION.ROOT* (not exported). A command that exits the shell is not run again; the next
   call starts a fresh session. Commands do not inherit secret-looking
   environment variables (*KEY*, *TOKEN*, *SECRET*, *PASSWORD*, *GPG_* and
   similar); pass values a build needs with *env*. Commands read
@@ -305,8 +340,8 @@ immediately.
   script, so check *exit_code*.
 
 *set_quiet*(_boolean_)::
-  Dynamically enable or disable command output streaming for the current
-  shell session.
+  Turn live output streaming of *cmd* off (`true`) or back on (`false`)
+  for the rest of the current lifecycle function.
 
 *IMPORT*(_file_name_)::
   Read a file located next to the script. JSON, YAML, and TOML files are
@@ -316,20 +351,27 @@ immediately.
   Execute another Lua script located next to this one.
 
 *verifyHash*(_file_, _"algo-hash"_)::
-  Verify a file checksum such as `"sha256-<hex>"`. Returns boolean.
+  Verify a file checksum such as `"sha256-<hex>"`. Returns `true` on a
+  match and `false` on a mismatch; it does not raise, so check the result
+  (`if not verifyHash(...) then error(...) end`). Relative paths are
+  looked up in *BUILD_DIR* first.
 
 *verifySignature*(_file_, _signature_, _key_)::
   Verify a detached PGP signature. The key may be a path, a URL, or a
-  keyring name. Returns boolean.
+  keyring name. Returns `true` or `false` (a bad signature does not
+  raise; check the result). Relative paths are looked up in *BUILD_DIR*
+  first.
 
-*addPgpKey*(_url_or_path_, _name_)::
-  Import a PGP key into the Zoi keyring for verification. Returns
-  boolean.
+*addPgpKey*(_source_, _name_)::
+  Import a PGP key into the Zoi keyring for verification. _source_ is a
+  URL, a key file (relative paths: *BUILD_DIR* first) or a fingerprint.
+  Returns boolean.
 
 == UTILS library
 
 *UTILS.FETCH.url*(_url_)::
-  GET a URL body as a string.
+  GET a URL body as a string. An error status (404, 500, ...) raises an
+  error.
 
 *UTILS.FETCH.GITHUB* / *GITLAB* / *GITEA* / *FORGEJO*::
   Query forge APIs for the latest tag, release, or commit of a
@@ -340,38 +382,47 @@ immediately.
   Parse a document into a Lua table.
 
 *UTILS.PARSE.checksumFile*(_content_, _filename_)::
-  Extract a hash from a `sha256sums`-style checksum file.
+  Return the hash a checksum file lists for _filename_, or nil. Accepts
+  `sha256sum` lines (`<hash>  <file>`, `<hash> *<file>`, `./<file>`) and
+  BSD/`--tag` lines (`SHA256 (<file>) = <hash>`).
 
 *UTILS.FILE*(_url_, _path_)::
-  Download a URL to an exact path with progress reporting.
+  Download a URL to _path_ inside *BUILD_DIR* (parent directories are
+  created) with progress reporting.
 
 *UTILS.DOWNLOAD*(_url_, [_out_name_], [_hash_])::
   Download into *BUILD_DIR* (default: URL basename) with optional hash
   verification and retries. Returns the filename.
 
 *UTILS.EXTRACT*(_source_, [_out_name_])::
-  Unpack an archive (zip, tar variants, zstd, 7z, deb, and more; dmg
-  and .pkg on macOS) into a subdirectory of *BUILD_DIR*. Accepts URLs
-  directly.
+  Unpack an archive (zip; `.tar`, `.tar.gz`, `.tar.xz`, `.tar.bz2`,
+  `.tar.zst`; `.zpa`, `.zsa`, 7z, deb, rar with *unrar*; dmg and .pkg on
+  macOS) into _out_name_, a subdirectory of *BUILD_DIR* (default
+  `extracted`). Accepts URLs directly.
 
 *UTILS.ARCHIVE.list*(_path_)::
-  List archive entries.
+  Return the list of entries of an archive (the formats *UTILS.EXTRACT*
+  reads, except dmg and .pkg). A relative _path_ is looked up in
+  *BUILD_DIR* first.
 
 *UTILS.MAKE_ARCHIVE*(_source_, _output_, [_algo_])::
   Create an archive from *BUILD_DIR*-relative paths.
 
 *UTILS.FS.exists*(_path_)::
-  Return whether _path_ exists (also checked relative to *BUILD_DIR*).
+  Return whether _path_ exists (a relative path is looked up in
+  *BUILD_DIR* first, then the working directory).
 
 *UTILS.FS.copy*(_src_, _dest_)::
-  Copy a file or directory recursively. Returns true.
+  Copy a file or directory recursively, right away (relative paths are
+  resolved against *BUILD_DIR*). Returns true.
 
 *UTILS.FS.move*(_src_, _dest_)::
-  Rename/move a file or directory. Returns true.
+  Rename/move a file or directory (relative paths are resolved against
+  *BUILD_DIR*). Returns true.
 
 *UTILS.FS.chmod*(_path_, _mode_)::
-  Set Unix permissions; _mode_ is an integer such as `tonumber("755", 8)`.
-  No-op on Windows. Returns true.
+  Set Unix permissions right away; _mode_ is written as for *zchmod*
+  (`"0755"` or `493`). No-op on Windows. Returns true.
 
 *UTILS.FIND.file*(_dir_, _name_)::
   Recursively find a file under *BUILD_DIR* and return its relative

@@ -60,6 +60,25 @@ pub(crate) fn opt_build_dir(lua: &Lua) -> Option<String> {
         .and_then(|dirs| dirs.build_dir.clone())
 }
 
+/// Resolves a path a package script passes to an API that reads a file.
+///
+/// An absolute path is used as is. A relative one is looked up in the build
+/// directory first (where `prepare()` downloads and extracts), then in the
+/// working directory; when it exists in neither, the build directory path
+/// is returned so errors name the place the file was expected.
+pub(crate) fn resolve_input_path(lua: &Lua, path: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(path);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    let in_build =
+        opt_build_dir(lua).map(|dir| std::path::Path::new(&dir).join(p));
+    match in_build {
+        Some(candidate) if candidate.exists() || !p.exists() => candidate,
+        _ => p.to_path_buf()
+    }
+}
+
 /// Returns the Rust-side staging directory of the Lua environment, if any.
 pub(crate) fn opt_staging_dir(lua: &Lua) -> Option<String> {
     lua.app_data_ref::<LuaEnvDirs>()

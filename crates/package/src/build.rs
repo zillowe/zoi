@@ -256,6 +256,31 @@ fn collect_deps_from_group_no_prompt(
     }
 }
 
+/// Turns a staging destination written with placeholders (`${pkgstore}/bin`)
+/// into a path relative to the staging directory (`pkgstore/bin`).
+///
+/// # Errors
+///
+/// Returns an error if a placeholder other than `${pkgstore}`, `${usrroot}`,
+/// `${usrhome}` and `${createpkgdir}` is left, such as `${applications}`:
+/// nothing can be staged there, so it would end up in a directory literally
+/// named after the placeholder.
+pub fn resolve_staging_dest(dest: &str) -> Result<String> {
+    let resolved = dest
+        .replace("${pkgstore}", "pkgstore")
+        .replace("${createpkgdir}", "createpkgdir")
+        .replace("${usrroot}", "usrroot")
+        .replace("${usrhome}", "usrhome");
+    if resolved.contains("${") {
+        return Err(anyhow!(
+            "Unsupported placeholder in staging path '{dest}': files can only \
+             be staged under ${{pkgstore}}, ${{usrroot}}, ${{usrhome}} or \
+             ${{createpkgdir}}."
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Processes build operations defined in the Lua environment and stages them
 /// into the target directory.
 ///
@@ -264,10 +289,16 @@ fn collect_deps_from_group_no_prompt(
 /// are read from `build_dir_path`, or from `pkg_lua_dir_str` for
 /// `${pkgluadir}` paths.
 ///
+/// `zchown` does not change the staged file (an unprivileged builder could
+/// not): the owner and group are returned, keyed by staging path, to be
+/// recorded in the archive (see [`super::pool::pool_files_with_owners`])
+/// and applied when the package is installed.
+///
 /// # Errors
 ///
 /// Returns an error if an operation is malformed, escapes the staging
-/// directory, or fails on the filesystem.
+/// directory, names a source that does not exist, or fails on the
+/// filesystem.
 pub fn process_build_operations(
     lua: &Lua,
     _sub_package: &str,
@@ -275,18 +306,16 @@ pub fn process_build_operations(
     build_dir_path: &Path,
     target_staging_dir: &Path,
     quiet: bool
-) -> Result<()> {
+) -> Result<super::pool::StagedOwnership> {
+    let mut ownership = super::pool::StagedOwnership::new();
     if let Ok(build_ops) = lua.globals().get::<Table>("__ZoiBuildOperations") {
         for op in build_ops.sequence_values::<Table>() {
             let op = op.map_err(|e| anyhow!(e.to_string()))?;
             let op_type: String =
                 op.get("op").map_err(|e| anyhow!(e.to_string()))?;
 
-            let resolve_dest = |dest: String| -> String {
-                dest.replace("${pkgstore}", "pkgstore")
-                    .replace("${createpkgdir}", "createpkgdir")
-                    .replace("${usrroot}", "usrroot")
-                    .replace("${usrhome}", "usrhome")
+            let resolve_dest = |dest: String| -> Result<String> {
+                resolve_staging_dest(&dest)
             };
 
             match op_type.as_str() {
@@ -314,7 +343,7 @@ pub fn process_build_operations(
                         }
                     }
 
-                    let dest_rel = resolve_dest(destination);
+                    let dest_rel = resolve_dest(destination)?;
 
                     if !utils::is_safe_path(
                         target_staging_dir,
@@ -331,15 +360,11 @@ pub fn process_build_operations(
                     let source_metadata = match source_path.symlink_metadata() {
                         Ok(m) => m,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            if !quiet {
-                                println!(
-                                    "{} Skipping missing zcp source: \
-                                     '{source}' (not found in build dir or \
-                                     package dir)",
-                                    "::".bold().yellow(),
-                                );
-                            }
-                            continue;
+                            return Err(anyhow!(
+                                "zcp: source '{source}' does not exist \
+                                 (looked in the build directory and the \
+                                 package directory)"
+                            ));
                         }
                         Err(e) => {
                             return Err(anyhow!(
@@ -409,7 +434,7 @@ pub fn process_build_operations(
                     let link: String =
                         op.get("link").map_err(|e| anyhow!(e.to_string()))?;
 
-                    let dest_rel = resolve_dest(link);
+                    let dest_rel = resolve_dest(link)?;
 
                     target = target.replace("${pkgstore}", "pkgstore");
                     target = target.replace("${createpkgdir}", "createpkgdir");
@@ -441,7 +466,7 @@ pub fn process_build_operations(
                     let mode: u32 =
                         op.get("mode").map_err(|e| anyhow!(e.to_string()))?;
 
-                    let dest_rel = resolve_dest(path);
+                    let dest_rel = resolve_dest(path)?;
 
                     if !utils::is_safe_path(
                         target_staging_dir,
@@ -474,7 +499,7 @@ pub fn process_build_operations(
                     let group: String =
                         op.get("group").map_err(|e| anyhow!(e.to_string()))?;
 
-                    let dest_rel = resolve_dest(path);
+                    let dest_rel = resolve_dest(path)?;
 
                     if !utils::is_safe_path(
                         target_staging_dir,
@@ -486,22 +511,30 @@ pub fn process_build_operations(
                         ));
                     }
 
-                    #[cfg(unix)]
-                    {
-                        let full_path = target_staging_dir.join(&dest_rel);
-                        utils::set_path_owner(&full_path, &owner, &group)?;
+                    let full_path = target_staging_dir.join(&dest_rel);
+                    if full_path.symlink_metadata().is_err() {
+                        return Err(anyhow!(
+                            "zchown: '{dest_rel}' has not been staged; call \
+                             zchown after the zcp, zmkdir or zln that creates \
+                             it"
+                        ));
                     }
                     if !quiet {
                         println!(
-                            "Set ownership {owner}:{group} on '{dest_rel}'"
+                            "Recorded ownership {owner}:{group} for \
+                             '{dest_rel}'"
                         );
                     }
+                    ownership.insert(
+                        super::pool::ownership_key(Path::new(&dest_rel)),
+                        (owner, group)
+                    );
                 }
                 "zmkdir" => {
                     let path: String =
                         op.get("path").map_err(|e| anyhow!(e.to_string()))?;
 
-                    let dest_rel = resolve_dest(path);
+                    let dest_rel = resolve_dest(path)?;
 
                     if !utils::is_safe_path(
                         target_staging_dir,
@@ -523,7 +556,7 @@ pub fn process_build_operations(
             }
         }
     }
-    Ok(())
+    Ok(ownership)
 }
 
 /// Runs the recipe's `test()` for `sub_package` in `lua`, whose environment
@@ -680,16 +713,14 @@ fn build_for_platform(
     }
 
     let mut skip_prepare = false;
-    if let Some(parent) = package_file.parent()
-        && parent.join(".zoi-prepared").exists()
-    {
+    if pkg_lua_dir.join(".zoi-prepared").exists() {
         if !quiet {
             println!(
                 "{} Detected pre-prepared source bundle, copying files...",
                 "::".bold().blue()
             );
         }
-        utils::copy_dir_all(parent, build_dir.path())?;
+        utils::copy_dir_all(pkg_lua_dir, build_dir.path())?;
         skip_prepare = true;
     }
 
@@ -764,6 +795,66 @@ fn build_for_platform(
 
     let lua_code = fs::read_to_string(package_file)?;
 
+    // prepare() and build() run once for the whole package, in the shared
+    // build directory, without a sub-package (`args.sub` and `SUBPKG` are
+    // nil) or a staging directory; package() (and test()) then run once
+    // per sub-package and scope on what they produced.
+    {
+        let lua_shared = Lua::new();
+        zoi_lua::functions::setup_lua_environment(
+            &lua_shared,
+            platform,
+            Some(&version),
+            package_file.to_str(),
+            None,
+            Some(build_dir.path().to_str().unwrap_or("")),
+            None, // No staging dir for the shared build
+            None,
+            Some(pkg_for_meta.scope),
+            Some(resolved_build_type.as_str()),
+            quiet
+        )
+        .map_err(|e| anyhow!(e.to_string()))?;
+
+        lua_shared
+            .load(&lua_code)
+            .exec()
+            .map_err(|e| anyhow!(e.to_string()))?;
+
+        let args_shared = lua_shared
+            .create_table()
+            .map_err(|e| anyhow!(e.to_string()))?;
+
+        let is_prepare_quiet = pkg_for_meta.is_stage_quiet("prepare", quiet);
+        zoi_lua::api::system::set_session_quiet(&lua_shared, is_prepare_quiet);
+
+        if !skip_prepare
+            && let Ok(prepare_fn) =
+                lua_shared.globals().get::<mlua::Function>("prepare")
+        {
+            if !is_prepare_quiet {
+                println!("Running prepare()...");
+            }
+            prepare_fn
+                .call::<()>(args_shared.clone())
+                .map_err(|e| anyhow!(e.to_string()))?;
+        }
+
+        let is_build_quiet = pkg_for_meta.is_stage_quiet("build", quiet);
+        zoi_lua::api::system::set_session_quiet(&lua_shared, is_build_quiet);
+
+        if let Ok(build_fn) =
+            lua_shared.globals().get::<mlua::Function>("build")
+        {
+            if !is_build_quiet {
+                println!("Running build()...");
+            }
+            build_fn
+                .call::<()>(args_shared)
+                .map_err(|e| anyhow!(e.to_string()))?;
+        }
+    }
+
     for sub_package in &subs_to_build {
         let sub_pkg_name = if sub_package.is_empty() {
             None
@@ -773,72 +864,10 @@ fn build_for_platform(
 
         if !quiet && let Some(sub) = sub_pkg_name {
             println!(
-                "{} Building sub-package: {}",
+                "{} Packaging sub-package: {}",
                 "::".bold().blue(),
                 sub.cyan()
             );
-        }
-
-        // Shared prepare and build for this sub-package
-        {
-            let lua_sub = Lua::new();
-            zoi_lua::functions::setup_lua_environment(
-                &lua_sub,
-                platform,
-                Some(&version),
-                package_file.to_str(),
-                None,
-                Some(build_dir.path().to_str().unwrap_or("")),
-                None, // No staging dir for shared build
-                sub_pkg_name,
-                Some(pkg_for_meta.scope),
-                Some(resolved_build_type.as_str()),
-                quiet
-            )
-            .map_err(|e| anyhow!(e.to_string()))?;
-
-            lua_sub
-                .load(&lua_code)
-                .exec()
-                .map_err(|e| anyhow!(e.to_string()))?;
-
-            let args_sub =
-                lua_sub.create_table().map_err(|e| anyhow!(e.to_string()))?;
-            if let Some(sub) = sub_pkg_name {
-                args_sub
-                    .set("sub", sub)
-                    .map_err(|e| anyhow!(e.to_string()))?;
-            }
-
-            let is_prepare_quiet =
-                pkg_for_meta.is_stage_quiet("prepare", quiet);
-            zoi_lua::api::system::set_session_quiet(&lua_sub, is_prepare_quiet);
-
-            if !skip_prepare
-                && let Ok(prepare_fn) =
-                    lua_sub.globals().get::<mlua::Function>("prepare")
-            {
-                if !is_prepare_quiet {
-                    println!("Running prepare()...");
-                }
-                prepare_fn
-                    .call::<()>(args_sub.clone())
-                    .map_err(|e| anyhow!(e.to_string()))?;
-            }
-
-            let is_build_quiet = pkg_for_meta.is_stage_quiet("build", quiet);
-            zoi_lua::api::system::set_session_quiet(&lua_sub, is_build_quiet);
-
-            if let Ok(build_fn) =
-                lua_sub.globals().get::<mlua::Function>("build")
-            {
-                if !is_build_quiet {
-                    println!("Running build()...");
-                }
-                build_fn
-                    .call::<()>(args_sub)
-                    .map_err(|e| anyhow!(e.to_string()))?;
-            }
         }
 
         let mut sub_mapping = SubPackageMapping::default();
@@ -903,7 +932,7 @@ fn build_for_platform(
                     .map_err(|e| anyhow!(e.to_string()))?;
             }
 
-            process_build_operations(
+            let ownership = process_build_operations(
                 &lua,
                 sub_package,
                 pkg_lua_dir_str,
@@ -988,12 +1017,13 @@ fn build_for_platform(
             }
 
             let mut scope_mapping = ScopeMapping::default();
-            super::pool::pool_files(
+            super::pool::pool_files_with_owners(
                 v_staging.path(),
                 &pool_dir,
                 &mut pool,
                 &mut scope_mapping,
-                fakeroot
+                fakeroot,
+                &ownership
             )?;
 
             sub_mapping.scopes.insert(*scope, scope_mapping);
@@ -1001,16 +1031,8 @@ fn build_for_platform(
         mappings.insert(sub_package.clone(), sub_mapping);
     }
 
-    let output_base = if let Some(dir) = output_dir {
-        dir.to_path_buf()
-    } else {
-        package_file
-            .parent()
-            .ok_or_else(|| {
-                anyhow!("package_file should have a parent directory")
-            })?
-            .to_path_buf()
-    };
+    let output_base =
+        output_dir.map_or_else(|| pkg_lua_dir.to_path_buf(), Path::to_path_buf);
 
     let is_split_package = pkg_for_meta
         .sub_packages
@@ -1424,14 +1446,98 @@ fn package_single_zpa(
     Ok(())
 }
 
+/// The operating systems `--platform all` expands to.
+const ALL_OSES: &[&str] = &["linux", "macos", "windows"];
+
+/// The architectures `--platform all` expands to.
+const ALL_ARCHES: &[&str] = &["amd64", "arm64"];
+
+/// Expands the platforms a package declares (`metadata.platforms`) into the
+/// concrete `<os>-<arch>` targets `--platform all` builds: `linux` becomes
+/// `linux-amd64` and `linux-arm64`, `all` every supported target, and a CI
+/// entry (`ci:<target>:<builder>`) its target.
+#[must_use]
+pub fn expand_declared_platforms(declared: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |p: String| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for entry in declared {
+        let entry = entry
+            .strip_prefix("ci:")
+            .and_then(|rest| rest.split(':').next())
+            .unwrap_or(entry);
+        let entry = if entry == "darwin" { "macos" } else { entry };
+        if entry == "all" {
+            for os in ALL_OSES {
+                for arch in ALL_ARCHES {
+                    push(format!("{os}-{arch}"));
+                }
+            }
+        } else if ALL_OSES.contains(&entry) {
+            for arch in ALL_ARCHES {
+                push(format!("{entry}-{arch}"));
+            }
+        } else if entry.contains('-') {
+            push(entry.to_string());
+        }
+    }
+    out
+}
+
+/// The targets `--platform all` builds for `package_file`: the platforms it
+/// declares, expanded by [`expand_declared_platforms`].
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be parsed or declares no
+/// `platforms`.
+fn all_platforms_of(
+    package_file: &Path,
+    version_override: Option<&str>
+) -> Result<Vec<String>> {
+    let pkg = zoi_lua::parser::parse_lua_package_for_platform(
+        package_file.to_str().ok_or_else(|| {
+            anyhow!(
+                "Path contains invalid UTF-8 characters: {}",
+                package_file.display()
+            )
+        })?,
+        &utils::get_platform()?,
+        version_override,
+        None,
+        true
+    )?;
+    let expanded = pkg
+        .platforms
+        .as_deref()
+        .map(expand_declared_platforms)
+        .unwrap_or_default();
+    if expanded.is_empty() {
+        return Err(anyhow!(
+            "--platform all builds the platforms the package declares, but \
+             '{}' declares none (metadata.platforms). Name the platforms \
+             explicitly instead.",
+            pkg.name
+        ));
+    }
+    Ok(expanded)
+}
+
 /// Executes the build process for one or more platforms.
+///
+/// `platforms` may contain `current` (this machine's platform) and `all`
+/// (every platform the package declares, see
+/// [`expand_declared_platforms`]).
 ///
 /// # Errors
 ///
 /// Returns an error if:
 /// - A .zsa bundle cannot be extracted.
 /// - The required image is not specified for Docker builds.
-/// - Building for 'all' platforms is requested.
+/// - `all` is requested for a package that declares no platforms.
 /// - One or more platform builds fail.
 pub fn run(
     package_file: &Path,
@@ -1499,6 +1605,12 @@ pub fn run(
     let package_file = actual_package_file.as_path();
     let output_dir = output_dir.or(default_output_dir.as_deref());
 
+    // A missing output directory is created before anything is built, not
+    // discovered when the first archive is written.
+    if let Some(dir) = output_dir {
+        fs::create_dir_all(dir)?;
+    }
+
     if method == "docker" {
         let docker_image = image.ok_or_else(|| {
             anyhow!(
@@ -1518,7 +1630,8 @@ pub fn run(
             docker_image,
             fakeroot,
             install_deps,
-            test
+            test,
+            &[]
         );
     }
 
@@ -1534,7 +1647,8 @@ pub fn run(
             sub_packages,
             fakeroot,
             install_deps,
-            test
+            test,
+            &[]
         );
     }
 
@@ -1542,21 +1656,18 @@ pub fn run(
         println!("Building package from: {}", package_file.display());
     }
 
-    let platforms_to_build: Vec<String> =
-        if platforms.contains(&"current".to_string()) {
-            let mut p = platforms.to_vec();
-            p.retain(|x| x != "current");
-            p.push(utils::get_platform()?);
-            p
-        } else {
-            platforms.to_vec()
+    let mut platforms_to_build: Vec<String> = Vec::new();
+    for platform in platforms {
+        let expanded = match platform.as_str() {
+            "current" => vec![utils::get_platform()?],
+            "all" => all_platforms_of(package_file, version_override)?,
+            _ => vec![platform.clone()]
         };
-
-    if platforms.contains(&"all".to_string()) {
-        return Err(anyhow!(
-            "Building for 'all' platforms is not supported in this flow yet. \
-             Please specify platforms explicitly."
-        ));
+        for p in expanded {
+            if !platforms_to_build.contains(&p) {
+                platforms_to_build.push(p);
+            }
+        }
     }
 
     let mut any_failed = false;

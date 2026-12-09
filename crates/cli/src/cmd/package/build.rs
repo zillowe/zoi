@@ -43,8 +43,9 @@ pub struct BuildCommand {
     #[arg(long)]
     pub r#type: Option<String>,
 
-    /// The platform to build for (e.g. 'linux-amd64', 'windows-arm64', 'all',
-    /// 'current'). Can be specified multiple times.
+    /// The platform to build for (e.g. 'linux-amd64', 'windows-arm64',
+    /// 'current', or 'all' for every platform the package declares). Can be
+    /// specified multiple times.
     #[arg(long, short, num_args = 1.., default_values_t = vec!["current".to_string()])]
     pub platform: Vec<String>,
 
@@ -54,6 +55,7 @@ pub struct BuildCommand {
 
     /// Sign the package. Secret key file(s) to sign with, comma-separated (or
     /// env:VAR); encrypted keys are unlocked with `ZOI_SIGNING_PASSWORD`
+    /// (`key#VAR` unlocks that key with the passphrase in `VAR`)
     #[arg(long)]
     pub sign: Option<String>,
 
@@ -248,6 +250,39 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
     // package() staged, so the package is built once instead of a second
     // time in a separate test run first.
 
+    let is_pkg_lua = args.package_file.to_string_lossy().ends_with(".pkg.lua");
+
+    // The build type is resolved once, here, so the bundling stage (whose
+    // prepare() fetches the sources) and the build stage (whose package()
+    // stages them) agree on it.
+    if args.r#type.is_none()
+        && is_pkg_lua
+        && let Some(path) = args.package_file.to_str()
+    {
+        let pkg = crate::pkg::lua::parser::parse_lua_package(
+            path,
+            args.version_override.as_deref(),
+            None,
+            true
+        )?;
+        args.r#type = crate::pkg::package::build::resolve_build_type(
+            None, &pkg.types, &pkg.name
+        )?;
+    }
+
+    // A missing output directory is created up front rather than failing
+    // once the archives are written.
+    if let Some(dir) = &args.output_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    // Docker and Bubblewrap builds run `zoi package build` again inside the
+    // container, which bundles the `.zsa` there: bundling on the host would
+    // run the package's prepare() on the host.
+    if is_pkg_lua && (args.method == "docker" || args.method == "bwrap") {
+        return run_isolated(&args);
+    }
+
     // Two-stage build: bundle the package into a .zsa source archive first,
     // then build the distributable .zpa from that archive. The bundle is
     // temporary and discarded after the build. --no-zsa opts out and keeps
@@ -255,19 +290,22 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
     // to the output directory once the build succeeds.
     let mut _temp_zsa_bundle = None;
     let mut kept_zsa = None;
-    if !args.no_zsa && args.package_file.to_string_lossy().ends_with(".pkg.lua")
-    {
+    if !args.no_zsa && is_pkg_lua {
         let temp = tempfile::Builder::new()
             .prefix("zoi-build-zsa-")
             .tempdir()?;
         println!("{} Bundling source archive...", "::".bold().blue());
-        let zsa_path = crate::pkg::package::bundle::run(
+        // The output directory may sit in the package directory: never
+        // bundle it (or the archives of earlier builds in it).
+        let exclude: Vec<PathBuf> = args.output_dir.iter().cloned().collect();
+        let zsa_path = crate::pkg::package::bundle::run_excluding(
             &args.package_file,
             Some(temp.path()),
             None,
             args.sign_mode.into(),
             args.version_override.as_deref(),
-            args.r#type.as_deref()
+            args.r#type.as_deref(),
+            &exclude
         )?;
 
         if !zsa_path.as_os_str().is_empty() {
@@ -276,7 +314,10 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
             // bundle directory, which gets deleted right after this function
             // returns.
             if args.output_dir.is_none() {
-                args.output_dir = args.package_file.parent().map(PathBuf::from);
+                args.output_dir =
+                    Some(crate::pkg::package::bundle::package_dir(
+                        &args.package_file
+                    ));
             }
 
             println!("{} Building from source bundle...", "::".bold().blue());
@@ -318,6 +359,65 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Builds a `.pkg.lua` with `--method docker` or `--method bwrap` (without
+/// `--pure`).
+///
+/// Nothing of the package runs on the host: the inner `zoi package build`
+/// bundles the `.zsa` (running `prepare()`) inside the container, and
+/// `--no-zsa` and `--keep-zsa` are passed on to it.
+///
+/// # Errors
+///
+/// Returns an error if no image is given for Docker, or the isolated build
+/// fails.
+fn run_isolated(args: &BuildCommand) -> Result<()> {
+    let mut inner_args = Vec::new();
+    if args.no_zsa {
+        inner_args.push("--no-zsa".to_string());
+    }
+    if args.keep_zsa {
+        inner_args.push("--keep-zsa".to_string());
+    }
+    if args.method == "docker" {
+        let image = args.image.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "An image must be specified when using the 'docker' build \
+                 method."
+            )
+        })?;
+        crate::pkg::package::docker::run(
+            &args.package_file,
+            args.r#type.as_deref(),
+            &args.platform,
+            args.sign.clone(),
+            args.sign_mode.into(),
+            args.output_dir.as_deref(),
+            args.version_override.as_deref(),
+            args.sub.clone(),
+            image,
+            args.fakeroot,
+            args.install_deps,
+            args.test,
+            &inner_args
+        )
+    } else {
+        crate::pkg::package::bwrap::run(
+            &args.package_file,
+            args.r#type.as_deref(),
+            &args.platform,
+            args.sign.clone(),
+            args.sign_mode.into(),
+            args.output_dir.as_deref(),
+            args.version_override.as_deref(),
+            args.sub.clone(),
+            args.fakeroot,
+            args.install_deps,
+            args.test,
+            &inner_args
+        )
+    }
 }
 
 /// Clears the global sysroot and the host package manager restriction set up

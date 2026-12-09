@@ -11,6 +11,11 @@ use anyhow::{Result, anyhow};
 
 /// Runs the package build process inside a Bubblewrap sandbox.
 ///
+/// The sandbox runs `zoi package build --method native` on the package;
+/// `inner_args` (such as `--no-zsa` or `--keep-zsa`) are passed on to it.
+/// Given a `.pkg.lua`, that inner build bundles the `.zsa` itself, so
+/// `prepare()` runs inside the sandbox, never on the host.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -28,7 +33,8 @@ pub fn run(
     sub_packages: Option<Vec<String>>,
     fakeroot: bool,
     install_deps: bool,
-    test: bool
+    test: bool,
+    inner_args: &[String]
 ) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -43,7 +49,8 @@ pub fn run(
             sub_packages,
             fakeroot,
             install_deps,
-            test
+            test,
+            inner_args
         );
         return Err(anyhow!(
             "Bubblewrap ('bwrap') is only supported on Linux."
@@ -108,7 +115,7 @@ pub fn run(
         let archives_before = super::docker::snapshot_archives(&abs_output_dir);
         // An absolute path: a sysroot sandbox starts in `/`, not in the
         // package directory, so a bare file name would not be found there.
-        let build_args = build_command_args(
+        let mut build_args = build_command_args(
             format!("{container_workdir}/{package_filename}"),
             build_type,
             platforms,
@@ -119,6 +126,7 @@ pub fn run(
             install_deps,
             test
         );
+        build_args.extend(inner_args.iter().cloned());
 
         // Base bwrap arguments
         let sysroot = zoi_core::sysroot::get_sysroot();

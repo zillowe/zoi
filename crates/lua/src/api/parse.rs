@@ -43,14 +43,7 @@ pub fn add_parse_util(lua: &Lua) -> Result<(), mlua::Error> {
 
     let checksum_fn =
         lua.create_function(|_, (content, file_name): (String, String)| {
-            for line in content.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() == 2 && parts.get(1) == Some(&file_name.as_str())
-                {
-                    return Ok(parts.first().map(ToString::to_string));
-                }
-            }
-            Ok(None)
+            Ok(find_checksum(&content, &file_name))
         })?;
     parse_table.set("checksumFile", checksum_fn)?;
 
@@ -58,4 +51,105 @@ pub fn add_parse_util(lua: &Lua) -> Result<(), mlua::Error> {
     utils_table.set("PARSE", parse_table)?;
 
     Ok(())
+}
+
+/// Strips the decorations checksum tools put on file names: a leading `*`
+/// (binary mode in GNU coreutils) and `./`.
+fn bare_file_name(name: &str) -> &str {
+    let name = name.strip_prefix('*').unwrap_or(name);
+    name.strip_prefix("./").unwrap_or(name)
+}
+
+/// Finds the checksum of `file_name` in the contents of a checksum file.
+///
+/// Understands GNU coreutils lines (`<hash>  <file>`, `<hash> *<file>` for
+/// binary mode, either with `./<file>`) and BSD/`--tag` lines
+/// (`SHA256 (<file>) = <hash>`). Returns `None` when no line names the
+/// file.
+#[must_use]
+pub fn find_checksum(content: &str, file_name: &str) -> Option<String> {
+    let wanted = bare_file_name(file_name.trim());
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // BSD style: `ALGO (file) = hash`.
+        if let Some((left, hash)) = line.rsplit_once(" = ")
+            && let Some(open) = left.find(" (")
+            && let Some(name) =
+                left.get(open + 2..).and_then(|rest| rest.strip_suffix(')'))
+        {
+            if bare_file_name(name) == wanted {
+                return Some(hash.trim().to_string());
+            }
+            continue;
+        }
+        // GNU style: `hash  file` or `hash *file`.
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if bare_file_name(name.trim_start()) == wanted {
+            return Some(hash.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_checksum;
+
+    /// The plain two-column form.
+    #[test]
+    fn gnu_text_mode() {
+        let sums = "abc123  foo.tar.gz\ndef456  bar.tar.gz\n";
+        assert_eq!(
+            find_checksum(sums, "bar.tar.gz").as_deref(),
+            Some("def456")
+        );
+    }
+
+    /// `sha256sum -b` marks the file name with `*`.
+    #[test]
+    fn gnu_binary_mode() {
+        let sums = "abc123 *foo.tar.gz\n";
+        assert_eq!(
+            find_checksum(sums, "foo.tar.gz").as_deref(),
+            Some("abc123")
+        );
+    }
+
+    /// Checksums made with `sha256sum ./*` name files with `./`.
+    #[test]
+    fn dot_slash_prefix() {
+        let sums = "abc123  ./foo.tar.gz\n";
+        assert_eq!(
+            find_checksum(sums, "foo.tar.gz").as_deref(),
+            Some("abc123")
+        );
+    }
+
+    /// BSD (`sha256 -r` less) and `--tag` output.
+    #[test]
+    fn bsd_style() {
+        let sums = "SHA256 (foo.tar.gz) = abc123\nSHA256 (bar) = def456\n";
+        assert_eq!(find_checksum(sums, "bar").as_deref(), Some("def456"));
+        assert_eq!(
+            find_checksum(sums, "foo.tar.gz").as_deref(),
+            Some("abc123")
+        );
+    }
+
+    /// File names with spaces are kept whole.
+    #[test]
+    fn names_with_spaces() {
+        let sums = "abc123  my file.zip\n";
+        assert_eq!(
+            find_checksum(sums, "my file.zip").as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(find_checksum(sums, "file.zip"), None);
+    }
 }

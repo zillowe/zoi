@@ -13,10 +13,17 @@ use crate::{cmd, pkg};
 pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
     println!("Testing package from: {}", args.package_file.display());
 
-    let platform = if let Some(p) = args.platform.first() {
-        p.clone()
-    } else {
-        crate::pkg::utils::get_platform()?
+    // `--platform` defaults to `current`, which names this machine's
+    // platform rather than being one (SYSTEM.OS would read "current").
+    let platform = match args.platform.first().map(String::as_str) {
+        None | Some("current") => crate::pkg::utils::get_platform()?,
+        Some("all") => {
+            return Err(anyhow!(
+                "zoi package test runs on this machine: use --platform \
+                 current or name a single platform"
+            ));
+        }
+        Some(p) => p.to_string()
     };
 
     let pkg_for_meta = pkg::lua::parser::parse_lua_package_for_platform(
@@ -75,6 +82,55 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
         vec![String::new()]
     };
 
+    let lua_code = std::fs::read_to_string(&args.package_file)?;
+
+    // As in a build, prepare() and build() run once, without a sub-package
+    // or staging directory; package() and test() then run per sub-package.
+    {
+        let lua = Lua::new();
+        pkg::lua::functions::setup_lua_environment(
+            &lua,
+            &platform,
+            Some(&version),
+            args.package_file.to_str(),
+            None,
+            Some(build_dir.path().to_str().unwrap_or("")),
+            None,
+            None,
+            Some(pkg_for_meta.scope),
+            Some(resolved_build_type.as_str()),
+            false
+        )
+        .map_err(|e| anyhow!(e.to_string()))?;
+        lua.load(&lua_code)
+            .exec()
+            .map_err(|e| anyhow!(e.to_string()))?;
+        let lua_args =
+            lua.create_table().map_err(|e| anyhow!(e.to_string()))?;
+
+        let is_prep_quiet = pkg_for_meta.is_stage_quiet("prepare", false);
+        zoi_lua::api::system::set_session_quiet(&lua, is_prep_quiet);
+        if let Ok(prepare_fn) = lua.globals().get::<mlua::Function>("prepare") {
+            if !is_prep_quiet {
+                println!("Running prepare()...");
+            }
+            prepare_fn
+                .call::<()>(lua_args.clone())
+                .map_err(|e| anyhow!(e.to_string()))?;
+        }
+
+        let is_build_quiet = pkg_for_meta.is_stage_quiet("build", false);
+        zoi_lua::api::system::set_session_quiet(&lua, is_build_quiet);
+        if let Ok(build_fn) = lua.globals().get::<mlua::Function>("build") {
+            if !is_build_quiet {
+                println!("Running build()...");
+            }
+            build_fn
+                .call::<()>(lua_args)
+                .map_err(|e| anyhow!(e.to_string()))?;
+        }
+    }
+
     for sub_package in subs_to_test {
         // Each sub-package is tested against only the files it stages.
         if staging_dir.exists() {
@@ -119,7 +175,6 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
             .set("PKG", pkg_table)
             .map_err(|e| anyhow!(e.to_string()))?;
 
-        let lua_code = std::fs::read_to_string(&args.package_file)?;
         lua.load(&lua_code)
             .exec()
             .map_err(|e| anyhow!(e.to_string()))?;
@@ -129,29 +184,6 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
         if !sub_package.is_empty() {
             lua_args
                 .set("sub", sub_package.clone())
-                .map_err(|e| anyhow!(e.to_string()))?;
-        }
-
-        let is_prep_quiet = pkg_for_meta.is_stage_quiet("prepare", false);
-        zoi_lua::api::system::set_session_quiet(&lua, is_prep_quiet);
-        if let Ok(prepare_fn) = lua.globals().get::<mlua::Function>("prepare") {
-            if !is_prep_quiet {
-                println!("Running prepare()...");
-            }
-            prepare_fn
-                .call::<()>(lua_args.clone())
-                .map_err(|e| anyhow!(e.to_string()))?;
-        }
-
-        // As in a build: package() stages what build() produced.
-        let is_build_quiet = pkg_for_meta.is_stage_quiet("build", false);
-        zoi_lua::api::system::set_session_quiet(&lua, is_build_quiet);
-        if let Ok(build_fn) = lua.globals().get::<mlua::Function>("build") {
-            if !is_build_quiet {
-                println!("Running build()...");
-            }
-            build_fn
-                .call::<()>(lua_args.clone())
                 .map_err(|e| anyhow!(e.to_string()))?;
         }
 
@@ -168,7 +200,7 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
 
         // package() only records zcp, zln, zchmod and the like; stage them
         // as a build does, so test() checks the files the package ships.
-        crate::pkg::package::build::process_build_operations(
+        let _ownership = crate::pkg::package::build::process_build_operations(
             &lua,
             &sub_package,
             pkg_lua_dir_str,

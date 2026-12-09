@@ -26,12 +26,22 @@ use zoi_core::utils;
 /// `FILE` function fails.
 pub fn add_file_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
     let file_fn = lua.create_function(
-        move |_, (url, path): (String, String)| -> Result<(), mlua::Error> {
-            super::download::download_with_progress(
-                &url,
-                Path::new(&path),
-                quiet
-            )
+        move |lua, (url, path): (String, String)| -> Result<(), mlua::Error> {
+            // Like UTILS.DOWNLOAD, the file lands in the build directory and
+            // must stay inside it.
+            let build_dir_str = super::build_dir(lua)?;
+            let dest =
+                utils::safe_join(Path::new(&build_dir_str), Path::new(&path))
+                    .map_err(|e| {
+                    mlua::Error::RuntimeError(format!(
+                        "UTILS.FILE: invalid destination '{path}': {e}"
+                    ))
+                })?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            }
+            super::download::download_with_progress(&url, &dest, quiet)
         }
     )?;
 
@@ -184,7 +194,64 @@ pub fn add_zdoc(lua: &Lua) -> Result<(), mlua::Error> {
     Ok(())
 }
 
+/// The manual section a man page's file name implies: the leading digit of
+/// its extension (`foo.1` and `foo.1.gz` are in section 1, `bar.3pm` in
+/// section 3), or `None` when the name carries no section.
+fn man_section_of(path: &Path) -> Option<String> {
+    let mut name = path.file_name()?.to_str()?;
+    for compressed in [".gz", ".bz2", ".xz", ".zst"] {
+        if let Some(stripped) = name.strip_suffix(compressed) {
+            name = stripped;
+            break;
+        }
+    }
+    let (_, ext) = name.rsplit_once('.')?;
+    let first = ext.chars().next()?;
+    first.is_ascii_digit().then(|| first.to_string())
+}
+
+/// Where a `zman` source lives: `${pkgluadir}` expanded to the package
+/// directory, otherwise the build directory, falling back to the package
+/// directory as `zcp` does.
+fn resolve_zman_source(lua: &Lua, source: &str) -> std::path::PathBuf {
+    let pkgluadir: Option<String> = lua
+        .globals()
+        .get::<Table>("LOCATION")
+        .ok()
+        .and_then(|loc| loc.raw_get::<Option<String>>("PKGLUADIR").ok())
+        .flatten();
+    if source.contains("${pkgluadir}") {
+        return std::path::PathBuf::from(
+            source.replace("${pkgluadir}", pkgluadir.as_deref().unwrap_or("."))
+        );
+    }
+    let p = Path::new(source);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    if let Some(build_dir) = super::opt_build_dir(lua) {
+        let in_build = Path::new(&build_dir).join(p);
+        if in_build.exists() {
+            return in_build;
+        }
+    }
+    if let Some(dir) = pkgluadir {
+        let in_pkg = Path::new(&dir).join(p);
+        if in_pkg.exists() {
+            return in_pkg;
+        }
+    }
+    p.to_path_buf()
+}
+
 /// Adds the `zman` function to the Lua environment for staging manual pages.
+///
+/// `zman(source [, section])` stages a man page, or every man page under a
+/// directory (recursively). `source` is relative to the build directory (or
+/// the package directory, or `${pkgluadir}/...`). Each page goes to
+/// `man<N>/`, `N` being `section` when given, else the leading digit of the
+/// page's extension (`foo.1`, `bar.5.gz`, `baz.3pm`). A single file without
+/// one goes to `man1`; files in a directory without one are skipped.
 ///
 /// # Errors
 ///
@@ -198,73 +265,58 @@ pub fn add_zman(lua: &Lua) -> Result<(), mlua::Error> {
                 .get("scope")
                 .unwrap_or_else(|_| "user".to_string());
 
-            let path = Path::new(&source);
-            let mut source_paths = Vec::new();
+            let root = resolve_zman_source(lua, &source);
+            // (zcp source as written, man section)
+            let mut pages: Vec<(String, String)> = Vec::new();
 
-            if path.is_dir() {
-                // Read the directory and collect all files
-                if let Ok(entries) = fs::read_dir(path) {
-                    for entry in entries.flatten() {
-                        if entry.file_type().is_ok_and(|t| t.is_file()) {
-                            source_paths.push(entry.path());
-                        }
-                    }
+            if root.is_dir() {
+                let prefix = source.trim_end_matches('/');
+                let mut files: Vec<std::path::PathBuf> = WalkDir::new(&root)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|e| !e.file_type().is_dir())
+                    .map(|e| e.path().to_path_buf())
+                    .collect();
+                files.sort();
+                for file in files {
+                    let Some(sec) =
+                        section.clone().or_else(|| man_section_of(&file))
+                    else {
+                        continue;
+                    };
+                    let rel = file.strip_prefix(&root).map_err(|e| {
+                        mlua::Error::RuntimeError(e.to_string())
+                    })?;
+                    pages.push((
+                        format!("{prefix}/{}", rel.to_string_lossy()),
+                        sec
+                    ));
                 }
             } else {
-                source_paths.push(path.to_path_buf());
+                let sec = section
+                    .clone()
+                    .or_else(|| man_section_of(Path::new(&source)))
+                    .unwrap_or_else(|| "1".to_string());
+                pages.push((source.clone(), sec));
             }
 
-            for p in source_paths {
-                let filename = p
+            let zcp: mlua::Function = lua.globals().get("zcp")?;
+            for (page, sec) in pages {
+                let filename = Path::new(&page)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| {
-                        mlua::Error::RuntimeError(
-                            "Invalid source path for zman".to_string()
-                        )
-                    })?;
-
-                let inferred_section = if let Some(ref s) = section {
-                    s.clone()
-                } else {
-                    // Try to infer from extension (e.g. .1, .5, .1.gz, .5.bz2)
-                    let stem =
-                        p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                    let ext =
-                        p.extension().and_then(|e| e.to_str()).unwrap_or("");
-
-                    if ext.parse::<u8>().is_ok() {
-                        ext.to_string()
-                    } else if (ext == "gz" || ext == "bz2" || ext == "xz")
-                        && !stem.is_empty()
-                    {
-                        let inner_ext = Path::new(stem)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("");
-                        if inner_ext.parse::<u8>().is_ok() {
-                            inner_ext.to_string()
-                        } else {
-                            "1".to_string()
-                        }
-                    } else {
-                        "1".to_string()
-                    }
-                };
-
+                        mlua::Error::RuntimeError(format!(
+                            "Invalid source path for zman: {page}"
+                        ))
+                    })?
+                    .to_string();
                 let destination = if scope == "system" {
-                    format!(
-                        "${{usrroot}}/usr/share/man/man{inferred_section}/\
-                         {filename}"
-                    )
+                    format!("${{usrroot}}/usr/share/man/man{sec}/{filename}")
                 } else {
-                    format!(
-                        "${{pkgstore}}/man/man{inferred_section}/{filename}"
-                    )
+                    format!("${{pkgstore}}/man/man{sec}/{filename}")
                 };
-
-                let zcp: mlua::Function = lua.globals().get("zcp")?;
-                zcp.call::<()>((p.to_string_lossy().to_string(), destination))?;
+                zcp.call::<()>((page, destination))?;
             }
             Ok(())
         }
@@ -537,6 +589,16 @@ pub fn add_zrm(lua: &Lua) -> Result<(), mlua::Error> {
     Ok(())
 }
 
+/// Resolves a destination path for `UTILS.FS.copy`/`move`: relative to the
+/// build directory when there is one, as is otherwise.
+fn resolve_output_path(lua: &Lua, path: &str) -> std::path::PathBuf {
+    let p = Path::new(path);
+    match super::opt_build_dir(lua) {
+        Some(dir) if !p.is_absolute() => Path::new(&dir).join(p),
+        _ => p.to_path_buf()
+    }
+}
+
 /// Adds general filesystem utilities to the `UTILS.FS` table.
 ///
 /// # Errors
@@ -546,54 +608,55 @@ pub fn add_zrm(lua: &Lua) -> Result<(), mlua::Error> {
 pub fn add_fs_util(lua: &Lua) -> Result<(), mlua::Error> {
     let fs_table = lua.create_table()?;
 
+    // Relative paths are looked up in the build directory first, then the
+    // working directory.
     let exists_fn = lua.create_function(|lua, path: String| {
-        let p = Path::new(&path);
-        if p.exists() {
-            return Ok(true);
-        }
-        if let Some(build_dir) = super::opt_build_dir(lua)
-            && Path::new(&build_dir).join(p).exists()
-        {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(super::resolve_input_path(lua, &path).exists())
     })?;
     fs_table.set("exists", exists_fn)?;
 
-    let copy_fn = lua.create_function(|_, (src, dest): (String, String)| {
-        let src_path = Path::new(&src);
-        let dest_path = Path::new(&dest);
-        if src_path.is_dir() {
-            utils::copy_dir_all(src_path, dest_path)
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-        } else {
-            fs::copy(src_path, dest_path)
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-        }
-        Ok(true)
-    })?;
+    let copy_fn =
+        lua.create_function(|lua, (src, dest): (String, String)| {
+            let src_path = super::resolve_input_path(lua, &src);
+            let dest_path = resolve_output_path(lua, &dest);
+            if src_path.is_dir() {
+                utils::copy_dir_all(&src_path, &dest_path)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            } else {
+                fs::copy(&src_path, &dest_path)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            }
+            Ok(true)
+        })?;
     fs_table.set("copy", copy_fn)?;
 
-    let move_fn = lua.create_function(|_, (src, dest): (String, String)| {
-        fs::rename(src, dest)
+    let move_fn =
+        lua.create_function(|lua, (src, dest): (String, String)| {
+            fs::rename(
+                super::resolve_input_path(lua, &src),
+                resolve_output_path(lua, &dest)
+            )
             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-        Ok(true)
-    })?;
+            Ok(true)
+        })?;
     fs_table.set("move", move_fn)?;
 
-    let chmod_fn = lua.create_function(|_, (path, mode): (String, u32)| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-        }
-        #[cfg(windows)]
-        {
-            let _ = (path, mode);
-        }
-        Ok(true)
-    })?;
+    let chmod_fn =
+        lua.create_function(|lua, (path, mode): (String, mlua::Value)| {
+            let mode = parse_mode(&mode).map_err(mlua::Error::RuntimeError)?;
+            let path = super::resolve_input_path(lua, &path);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            }
+            #[cfg(windows)]
+            {
+                let _ = (path, mode);
+            }
+            Ok(true)
+        })?;
     fs_table.set("chmod", chmod_fn)?;
 
     let utils_table: Table = lua.globals().get("UTILS")?;

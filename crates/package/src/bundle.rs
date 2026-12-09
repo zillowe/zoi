@@ -18,6 +18,44 @@ use tempfile::Builder;
 use walkdir::WalkDir;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
+/// Suffixes of the sidecar files Zoi writes next to its archives.
+const SIDECAR_SUFFIXES: &[&str] = &[".files", ".hash", ".size", ".sig"];
+
+/// Extensions of the archives `zoi package build`, `bundle` and `delta`
+/// write.
+const BUILD_OUTPUT_EXTENSIONS: &[&str] = &[".zpa", ".zsa", ".zdelta"];
+
+/// Whether `file_name` is something an earlier `zoi package build`, `bundle`
+/// or `delta` wrote next to the package (an archive, or one of its `.files`,
+/// `.hash`, `.size` and `.sig` sidecars), which must not end up in the next
+/// source bundle.
+#[must_use]
+pub fn is_build_output(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let mut name = lower.as_str();
+    for suffix in SIDECAR_SUFFIXES {
+        if let Some(stripped) = name.strip_suffix(suffix) {
+            name = stripped;
+            break;
+        }
+    }
+    BUILD_OUTPUT_EXTENSIONS
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
+/// The directory holding `package_file`: `.` for a bare file name, whose
+/// parent is the empty path (which `read_dir` refuses), canonicalized when
+/// possible so walking it yields paths that strip cleanly.
+#[must_use]
+pub fn package_dir(package_file: &Path) -> PathBuf {
+    let parent = package_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+}
+
 /// Bundles a package and its dependencies into a `.zsa` archive.
 ///
 /// Returns the path of the created archive.
@@ -36,9 +74,55 @@ pub fn run(
     version_override: Option<&str>,
     build_type: Option<&str>
 ) -> Result<PathBuf> {
-    let pkg_dir = package_file
-        .parent()
-        .ok_or_else(|| anyhow!("Could not get parent directory"))?;
+    run_excluding(
+        package_file,
+        output_dir,
+        sign,
+        sign_mode,
+        version_override,
+        build_type,
+        &[]
+    )
+}
+
+/// Like [`run`], but never bundles the paths in `exclude` (the output
+/// directory of the build the bundle is made for, say) even when they sit
+/// in the package's directory.
+///
+/// When `build_type` is `None`, the type is resolved from the package's
+/// `types` as [`super::build::resolve_build_type`] does for the build, so
+/// `prepare()` fetches the sources of the type that is then built.
+///
+/// # Errors
+///
+/// See [`run`].
+pub fn run_excluding(
+    package_file: &Path,
+    output_dir: Option<&Path>,
+    sign: Option<String>,
+    sign_mode: zoi_core::types::SignMode,
+    version_override: Option<&str>,
+    build_type: Option<&str>,
+    exclude: &[PathBuf]
+) -> Result<PathBuf> {
+    let pkg_dir_buf = package_dir(package_file);
+    let pkg_dir = pkg_dir_buf.as_path();
+
+    // The output directory (when inside the package directory) and the
+    // caller's exclusions are never bundled.
+    let mut excluded: Vec<PathBuf> = exclude
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    if let Some(dir) = output_dir {
+        fs::create_dir_all(dir)?;
+        excluded.push(fs::canonicalize(dir)?);
+    }
+    let is_excluded = |path: &Path| -> bool {
+        let canonical =
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        excluded.contains(&canonical)
+    };
 
     // Load .zoiignore if it exists
     let mut ignore_builder = GitignoreBuilder::new(pkg_dir);
@@ -63,6 +147,31 @@ pub fn run(
     let lua = Lua::new();
     let platform = zoi_core::utils::get_platform()?;
 
+    // The type and version are resolved as the build resolves them, so
+    // `prepare()` fetches what the build then packages, and sees
+    // `ZOI.VERSION`.
+    let meta = zoi_lua::parser::parse_lua_package_for_platform(
+        package_file.to_str().ok_or_else(|| {
+            anyhow!(
+                "Path contains invalid UTF-8 characters: {}",
+                package_file.display()
+            )
+        })?,
+        &platform,
+        version_override,
+        None,
+        true
+    )?;
+    let bundle_type =
+        super::build::resolve_build_type(build_type, &meta.types, &meta.name)?
+            .unwrap_or_else(|| "source".to_string());
+    let bundle_type = bundle_type.as_str();
+    let resolved_version = match version_override {
+        Some(v) => Some(v.to_string()),
+        None => zoi_resolver::resolve::get_default_version(&meta, None).ok()
+    };
+    let version_for_lua = resolved_version.as_deref();
+
     // Initialize global tables for tracking
     let refs_table = lua.create_table().map_err(|e| anyhow!(e.to_string()))?;
     lua.globals()
@@ -73,13 +182,11 @@ pub fn run(
     // We run it twice: once to find local assets, and once to actually run
     // prepare() if needed.
 
-    let bundle_type = build_type.unwrap_or("source");
-
     // Phase 1: Metadata & Local Asset Discovery
     zoi_lua::functions::setup_lua_environment(
         &lua,
         &platform,
-        version_override,
+        version_for_lua,
         package_file.to_str(),
         None,
         Some("/tmp/mock-build"),
@@ -158,16 +265,19 @@ pub fn run(
     let mut files_to_include = HashSet::new();
 
     // Include all sibling asset files and subdirectories in the package
-    // directory
-    if let Ok(entries) = fs::read_dir(pkg_dir) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let file_name_str = file_name.to_string_lossy();
-            if file_name_str.starts_with('.') {
-                continue;
-            }
-            files_to_include.insert(file_name_str.to_string());
+    // directory, except what earlier builds wrote there (archives and their
+    // sidecars, the output directory).
+    for entry in fs::read_dir(pkg_dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let file_name_str = file_name.to_string_lossy();
+        if file_name_str.starts_with('.')
+            || is_build_output(&file_name_str)
+            || is_excluded(&entry.path())
+        {
+            continue;
         }
+        files_to_include.insert(file_name_str.to_string());
     }
 
     // Always include the package file itself
@@ -256,16 +366,18 @@ pub fn run(
         .set("PKG", pkg_global_table_f)
         .map_err(|e| anyhow!(e.to_string()))?;
 
+    // prepare() runs once for the whole package, as in the build: without a
+    // sub-package and without a staging directory.
     zoi_lua::functions::setup_lua_environment(
         &lua_fetch,
         &platform,
-        version_override,
+        version_for_lua,
         package_file.to_str(),
         None,
         Some(fetch_dir.path().to_str().unwrap_or("")),
-        Some("/tmp/mock-staging"),
         None,
         None,
+        Some(meta.scope),
         Some(bundle_type),
         true // quiet
     )
@@ -315,10 +427,6 @@ pub fn run(
     }
 
     // Determine output path
-    let pkg_dir = package_file
-        .parent()
-        .ok_or_else(|| anyhow!("Could not get parent directory"))?;
-
     let final_pkg_meta: Table = lua
         .globals()
         .get("__ZoiPackageMeta")
@@ -327,8 +435,7 @@ pub fn run(
         .from_value(Value::Table(final_pkg_meta))
         .map_err(|e| anyhow!(e.to_string()))?;
 
-    let version = version_override
-        .map(ToString::to_string)
+    let version = resolved_version
         .or(pkg_meta.version)
         .unwrap_or_else(|| "unknown".to_string());
     let output_filename = format!(
@@ -375,7 +482,12 @@ pub fn run(
                     };
                     let entry_rel = entry.path().strip_prefix(pkg_dir)?;
                     let entry_is_dir = entry.file_type().is_dir();
-                    if is_ignored(entry_rel, entry_is_dir) {
+                    let skip = if entry_is_dir {
+                        is_excluded(entry.path())
+                    } else {
+                        is_build_output(&entry.file_name().to_string_lossy())
+                    };
+                    if skip || is_ignored(entry_rel, entry_is_dir) {
                         if entry_is_dir {
                             it.skip_current_dir();
                         }

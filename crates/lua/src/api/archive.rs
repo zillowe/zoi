@@ -7,12 +7,46 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ar::Archive as ArArchive;
+use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use mlua::{self, Lua, Table};
 use sevenz_rust2;
 use xz2::read::XzDecoder;
 use zip::ZipArchive;
 use zstd::stream::read::Decoder as ZstdDecoder;
+
+/// Opens `file` as a tar stream when `name` names a tarball: `.tar`,
+/// `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`/`.tbz`,
+/// `.tar.zst`/`.tzst`, or a Zoi `.zpa`/`.zsa` archive. Returns `Ok(None)`
+/// for any other name.
+///
+/// # Errors
+///
+/// Returns an error if the zstd decoder cannot be set up.
+fn tar_stream(
+    file: fs::File,
+    name: &str
+) -> Result<Option<Box<dyn std::io::Read>>, mlua::Error> {
+    let lower = name.to_ascii_lowercase();
+    let has = |suffixes: &[&str]| suffixes.iter().any(|s| lower.ends_with(s));
+    let stream: Box<dyn std::io::Read> = if has(&[".tar.gz", ".tgz"]) {
+        Box::new(GzDecoder::new(file))
+    } else if has(&[".tar.xz", ".txz"]) {
+        Box::new(XzDecoder::new(file))
+    } else if has(&[".tar.bz2", ".tbz2", ".tbz"]) {
+        Box::new(BzDecoder::new(file))
+    } else if has(&[".tar.zst", ".tzst", ".zpa", ".zsa"]) {
+        Box::new(
+            ZstdDecoder::new(file)
+                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
+        )
+    } else if has(&[".tar"]) {
+        Box::new(file)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(stream))
+}
 
 /// Exposes the `UTILS.EXTRACT` function to the Lua environment.
 ///
@@ -127,34 +161,12 @@ pub fn add_extract_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                 archive
                     .extract(&out_dir)
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-            } else if archive_path_str.ends_with(".tar.gz")
-                || archive_path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"))
-            {
-                let tar_gz = GzDecoder::new(file);
-                let mut archive = tar::Archive::new(tar_gz);
-                archive
-                    .unpack(&out_dir)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-            } else if archive_path_str.ends_with(".tar.zst")
-                || archive_path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zpa"))
-                || archive_path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zsa"))
-            {
-                let tar_zst = ZstdDecoder::new(file)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                let mut archive = tar::Archive::new(tar_zst);
-                archive
-                    .unpack(&out_dir)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-            } else if archive_path_str.ends_with(".tar.xz") {
-                let tar_xz = XzDecoder::new(file);
-                let mut archive = tar::Archive::new(tar_xz);
-                archive
+            } else if let Some(stream) = tar_stream(
+                file.try_clone()
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?,
+                &archive_path_str
+            )? {
+                tar::Archive::new(stream)
                     .unpack(&out_dir)
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
             } else if archive_path
@@ -415,14 +427,7 @@ pub fn add_archive_util(lua: &Lua) -> Result<(), mlua::Error> {
     let archive_table = lua.create_table()?;
 
     let list_fn = lua.create_function(|lua, path: String| {
-        let p = Path::new(&path);
-        let actual_path = if p.exists() {
-            p.to_path_buf()
-        } else if let Some(build_dir) = super::opt_build_dir(lua) {
-            Path::new(&build_dir).join(p)
-        } else {
-            p.to_path_buf()
-        };
+        let actual_path = super::resolve_input_path(lua, &path);
 
         let file = fs::File::open(&actual_path).map_err(|e| {
             mlua::Error::RuntimeError(format!(
@@ -450,55 +455,12 @@ pub fn add_archive_util(lua: &Lua) -> Result<(), mlua::Error> {
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                 files.push(name.into_owned());
             }
-        } else if path.ends_with(".tar.gz")
-            || path_obj
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"))
-        {
-            let tar_gz = GzDecoder::new(file);
-            let mut archive = tar::Archive::new(tar_gz);
-            for entry in archive
-                .entries()
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
-            {
-                let entry = entry
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                files.push(
-                    entry
-                        .path()
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
-                        .to_string_lossy()
-                        .to_string()
-                );
-            }
-        } else if path.ends_with(".tar.zst")
-            || path_obj
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("zpa"))
-            || path_obj
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("zsa"))
-        {
-            let tar_zst = ZstdDecoder::new(file)
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-            let mut archive = tar::Archive::new(tar_zst);
-            for entry in archive
-                .entries()
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
-            {
-                let entry = entry
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                files.push(
-                    entry
-                        .path()
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
-                        .to_string_lossy()
-                        .to_string()
-                );
-            }
-        } else if path.ends_with(".tar.xz") {
-            let tar_xz = XzDecoder::new(file);
-            let mut archive = tar::Archive::new(tar_xz);
+        } else if let Some(stream) = tar_stream(
+            file.try_clone()
+                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?,
+            &path
+        )? {
+            let mut archive = tar::Archive::new(stream);
             for entry in archive
                 .entries()
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
@@ -517,8 +479,6 @@ pub fn add_archive_util(lua: &Lua) -> Result<(), mlua::Error> {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
         {
-            let file = fs::File::open(&path)
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
             let reader = sevenz_rust2::ArchiveReader::new(
                 file,
                 sevenz_rust2::Password::empty()
@@ -534,7 +494,7 @@ pub fn add_archive_util(lua: &Lua) -> Result<(), mlua::Error> {
             if zoi_core::utils::command_exists("unrar") {
                 let output = std::process::Command::new("unrar")
                     .arg("lb")
-                    .arg(&path)
+                    .arg(&actual_path)
                     .output()
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                 if output.status.success() {

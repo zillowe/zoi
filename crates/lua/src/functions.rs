@@ -246,7 +246,7 @@ pub fn setup_lua_environment_with_mode(
     if let Some(gpu) = utils::get_gpu_info() {
         system_table.set("GPU", gpu)?;
     }
-    if let Some(manager) = utils::get_native_package_manager() {
+    if let Some(manager) = zoi_core::config::native_package_manager() {
         system_table.set("MANAGER", manager)?;
     }
     lua.globals().set("SYSTEM", system_table)?;
@@ -315,7 +315,15 @@ pub fn setup_lua_environment_with_mode(
     zoi_table.set("PKG", pkg_table.clone())?;
 
     let location_table = lua.create_table()?;
-    if let Some(sd) = staging_dir {
+    // prepare() and build() of a package build run in the build directory
+    // with no staging directory: the staging paths do not exist yet, and
+    // falling back to the real store or `/` would let `make install` write
+    // to the host.
+    let is_build_without_staging =
+        build_dir.is_some() && staging_dir.is_none() && build_type.is_some();
+    if is_build_without_staging {
+        location_table.set_metatable(Some(staging_only_metatable(lua)?))?;
+    } else if let Some(sd) = staging_dir {
         let staging_path = std::path::Path::new(sd);
         location_table.set(
             "PKGSTORE",
@@ -435,6 +443,36 @@ pub fn setup_lua_environment_with_mode(
     }
 
     Ok(())
+}
+
+/// The `LOCATION` keys that name staging paths, available only once a
+/// staging directory exists (in `package()` and `test()`).
+const STAGING_LOCATION_KEYS: &[&str] =
+    &["PKGSTORE", "HOME", "ROOT", "TEMPLATE", "STAGINGDIR"];
+
+/// A metatable for `LOCATION` in `prepare()` and `build()` that raises a
+/// clear error when a staging path (see [`STAGING_LOCATION_KEYS`]) is read,
+/// instead of returning nil or a path on the host.
+fn staging_only_metatable(lua: &Lua) -> Result<Table, mlua::Error> {
+    let metatable = lua.create_table()?;
+    let index = lua.create_function(|_, (_table, key): (Table, Value)| {
+        let name = match &key {
+            Value::String(s) => s.to_string_lossy(),
+            _ => return Ok(Value::Nil)
+        };
+        if STAGING_LOCATION_KEYS.contains(&name.as_str()) {
+            return Err(mlua::Error::RuntimeError(format!(
+                "LOCATION.{name} is only available in package() and test(): \
+                 prepare() and build() run before anything is staged. Install \
+                 into the staging area from package() instead (for example \
+                 `cmd(\"make DESTDIR=\" .. LOCATION.ROOT .. \" install\")` in \
+                 package())."
+            )));
+        }
+        Ok(Value::Nil)
+    })?;
+    metatable.set("__index", index)?;
+    Ok(metatable)
 }
 
 /// Creates a Lua function that always fails with a message explaining that

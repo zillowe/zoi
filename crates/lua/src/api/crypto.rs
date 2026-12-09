@@ -4,7 +4,7 @@
 //! digital signatures, ensuring the security of downloaded assets.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use colored::Colorize;
 use mlua::{self, Lua, Value};
@@ -14,7 +14,11 @@ use zoi_core::utils;
 /// Exposes cryptographic utilities to the Lua environment.
 ///
 /// These functions allow package scripts to perform security validations:
-/// - `verifyHash`: Checks a file's SHA-256 or SHA-512 integrity.
+/// - `verifyHash`: Checks a file's integrity. Returns `true` on a match and
+///   `false` on a mismatch (it does not raise: the script decides, usually with
+///   `if not verifyHash(...) then error(...) end`); it raises for a malformed
+///   hash, an unsupported algorithm or a file it cannot read. Relative paths
+///   are looked up in `BUILD_DIR` first.
 /// - `verifySignature`: Validates a detached PGP signature using a local or
 ///   remote key.
 /// - `addPgpKey`: Dynamically imports a trusted PGP key into the Zoi keyring.
@@ -58,14 +62,7 @@ pub fn add_verify_hash(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
             let algo = parts.first().copied().unwrap_or_default();
             let expected_hash = parts.get(1).copied().unwrap_or_default();
 
-            let p = Path::new(&file_path);
-            let actual_path = if p.exists() {
-                p.to_path_buf()
-            } else if let Some(build_dir) = super::opt_build_dir(lua) {
-                Path::new(&build_dir).join(p)
-            } else {
-                p.to_path_buf()
-            };
+            let actual_path = super::resolve_input_path(lua, &file_path);
 
             let Some(hash_algo) =
                 zoi_core::hash::HashAlgorithm::from_name(algo)
@@ -109,6 +106,9 @@ pub fn add_verify_hash(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
 /// Adds the `verifySignature` function to the Lua global environment.
 ///
 /// This function allows package scripts to validate detached PGP signatures.
+/// It returns `true` for a good signature and `false` for a bad one (it does
+/// not raise), and raises when the key cannot be found or parsed. Relative
+/// paths are looked up in `BUILD_DIR` first.
 ///
 /// # Errors
 ///
@@ -150,14 +150,7 @@ pub fn add_verify_signature(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
             };
 
             let resolve_path = |p_str: &str| -> PathBuf {
-                let p = Path::new(p_str);
-                if p.exists() {
-                    p.to_path_buf()
-                } else if let Some(build_dir) = super::opt_build_dir(lua) {
-                    Path::new(&build_dir).join(p)
-                } else {
-                    p.to_path_buf()
-                }
+                super::resolve_input_path(lua, p_str)
             };
 
             let key_bytes: Vec<u8> = if key_source.starts_with("http") {
@@ -327,14 +320,7 @@ pub fn add_add_pgp_key(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                 // that the capability exists one layer down in `zoi_core`.
                 zoi_core::pgp::add_key_from_fingerprint(&source, &name, quiet)
             } else {
-                let p = Path::new(&source);
-                let actual_path = if p.exists() {
-                    p.to_path_buf()
-                } else if let Some(build_dir) = super::opt_build_dir(lua) {
-                    Path::new(&build_dir).join(p)
-                } else {
-                    p.to_path_buf()
-                };
+                let actual_path = super::resolve_input_path(lua, &source);
                 zoi_core::pgp::add_key_from_path(
                     actual_path.to_str().unwrap_or(&source),
                     Some(&name),

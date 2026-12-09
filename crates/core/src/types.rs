@@ -557,7 +557,11 @@ pub struct Package {
     /// Configuration for extension-type packages.
     #[serde(default)]
     pub extension: Option<ExtensionInfo>,
-    /// Whether this package supports rollback.
+    /// Deprecated and currently ignored: meant to let a package opt out of
+    /// keeping its previous version for rollback (`rollback = false`), but
+    /// nothing reads it yet (`zoi update` keeps versions according to the
+    /// global `rollback_enabled` setting only). Still parsed so existing
+    /// recipes keep loading.
     #[serde(default)]
     pub rollback: Option<bool>,
     /// Update notices or warnings for the package.

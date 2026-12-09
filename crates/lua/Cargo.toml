@@ -21,6 +21,7 @@ workspace = true
 zoi-core.workspace = true
 anyhow.workspace = true
 ar.workspace = true
+bzip2.workspace = true
 colored.workspace = true
 flate2.workspace = true
 indicatif.workspace = true

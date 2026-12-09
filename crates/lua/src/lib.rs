@@ -10,3 +10,6 @@ pub mod api;
 pub mod functions;
 /// Lua script parser and validator.
 pub mod parser;
+/// Tests of the Lua API in a full build environment.
+#[cfg(test)]
+mod tests;

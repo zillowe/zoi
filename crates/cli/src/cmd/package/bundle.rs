@@ -18,6 +18,7 @@ pub struct BundleCommand {
 
     /// Sign the bundle. Secret key file(s) to sign with, comma-separated (or
     /// env:VAR); encrypted keys are unlocked with `ZOI_SIGNING_PASSWORD`
+    /// (`key#VAR` unlocks that key with the passphrase in `VAR`)
     #[arg(long)]
     pub sign: Option<String>,
 

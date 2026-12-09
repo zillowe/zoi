@@ -45,12 +45,62 @@ fn is_generated_index(normalized: &str, metadata: &fs::Metadata) -> bool {
             || normalized.ends_with("/share/info/dir.old"))
 }
 
+/// Owner and group set with `zchown`, keyed by the path relative to the
+/// staging directory (`usrroot/etc/foo.conf`, `/`-separated, without `.`
+/// components).
+pub type StagedOwnership = BTreeMap<String, (String, String)>;
+
+/// Normalizes a staging-relative path into a [`StagedOwnership`] key.
+#[must_use]
+pub fn ownership_key(rel_path: &Path) -> String {
+    rel_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => {
+                Some(part.to_string_lossy().into_owned())
+            }
+            _ => None
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Deduplicates and pools files from a staging directory into a central pool.
+///
+/// Equivalent to [`pool_files_with_owners`] without any `zchown` ownership.
+///
+/// # Errors
+///
+/// See [`pool_files_with_owners`].
+pub fn pool_files(
+    virtual_staging_dir: &Path,
+    pool_dir: &Path,
+    pool: &mut BTreeMap<String, PoolFileEntry>,
+    scope_mapping: &mut ScopeMapping,
+    fakeroot: bool
+) -> Result<()> {
+    pool_files_with_owners(
+        virtual_staging_dir,
+        pool_dir,
+        pool,
+        scope_mapping,
+        fakeroot,
+        &StagedOwnership::new()
+    )
+}
+
 /// Deduplicates and pools files from a staging directory into a central pool.
 ///
 /// This function walks the `virtual_staging_dir`, calculates hashes for all
 /// files, copies unique files to the `pool_dir`, and populates the
 /// `scope_mapping` with metadata (permissions, ownership, destinations) for
 /// files, directories, and symlinks.
+///
+/// An owner and group are recorded only when the package asked for them:
+/// with `zchown` (`owners`), or for every entry as `root:root` with
+/// `fakeroot`. The builder's own account is never recorded, so installing
+/// leaves files owned by whoever installs them (root, for the system
+/// scope).
 ///
 /// # Errors
 ///
@@ -59,16 +109,14 @@ fn is_generated_index(normalized: &str, metadata: &fs::Metadata) -> bool {
 /// - File metadata cannot be retrieved.
 /// - A file hash cannot be calculated.
 /// - A unique file cannot be copied to the pool.
-pub fn pool_files(
+pub fn pool_files_with_owners(
     virtual_staging_dir: &Path,
     pool_dir: &Path,
     pool: &mut BTreeMap<String, PoolFileEntry>,
     scope_mapping: &mut ScopeMapping,
-    fakeroot: bool
+    fakeroot: bool,
+    owners: &StagedOwnership
 ) -> Result<()> {
-    #[cfg(not(unix))]
-    let _ = fakeroot;
-
     if !virtual_staging_dir.exists() {
         return Ok(());
     }
@@ -116,29 +164,14 @@ pub fn pool_files(
 
         let dest = format!("{dest_prefix}/{dest_rel}");
 
-        #[cfg(unix)]
-        let (owner, group) = {
-            if fakeroot {
-                (Some("root".to_string()), Some("root".to_string()))
-            } else {
-                use std::os::unix::fs::MetadataExt;
-
-                use nix::unistd::{Gid, Group, Uid, User};
-                let uid = metadata.uid();
-                let gid = metadata.gid();
-                let owner = User::from_uid(Uid::from_raw(uid))
-                    .ok()
-                    .flatten()
-                    .map(|u| u.name);
-                let group = Group::from_gid(Gid::from_raw(gid))
-                    .ok()
-                    .flatten()
-                    .map(|g| g.name);
-                (owner, group)
-            }
+        let chowned = owners.get(&ownership_key(rel_path));
+        let (owner, group) = if let Some((owner, group)) = chowned {
+            (Some(owner.clone()), Some(group.clone()))
+        } else if fakeroot {
+            (Some("root".to_string()), Some("root".to_string()))
+        } else {
+            (None, None)
         };
-        #[cfg(not(unix))]
-        let (owner, group) = (None, None);
 
         if metadata.is_dir() {
             #[cfg(unix)]
@@ -157,6 +190,7 @@ pub fn pool_files(
             // given a non-default mode are recorded; installation creates
             // any other parents on demand.
             if dest_prefix != "${pkgstore}"
+                && chowned.is_none()
                 && fs::read_dir(path)?.next().is_some()
                 && mode.is_none_or(|m| m == 0o755)
             {

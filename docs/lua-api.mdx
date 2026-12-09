@@ -9,17 +9,17 @@ Zoi provides a rich Lua environment for defining packages. This page serves as a
 
 These variables are automatically available in your script's scope.
 
-| Variable      | Type     | Description                                                                                  |
-| :------------ | :------- | :------------------------------------------------------------------------------------------- |
-| `SYSTEM`      | `table`  | Information about the host system.                                                           |
-| `ZOI`         | `table`  | Information about the Zoi environment.                                                       |
-| `ZOI.scope`   | `string` | The currently requested installation scope (e.g. `"user"`).                                  |
-| `LOCATION`    | `table`  | Absolute paths for common package locations.                                                 |
-| `PKG`         | `table`  | A table populated from your `metadata{...}` fields.                                          |
-| `BUILD_DIR`   | `string` | Absolute path to the temporary build directory (read-only info; assigning it has no effect). |
-| `STAGING_DIR` | `string` | Absolute path to the staging directory.                                                      |
-| `BUILD_TYPE`  | `string` | The user-requested build method (e.g. `"source"`).                                           |
-| `SUBPKG`      | `string` | The name of the sub-package being processed (for split packages).                            |
+| Variable      | Type     | Description                                                                                   |
+| ------------- | -------- | --------------------------------------------------------------------------------------------- |
+| `SYSTEM`      | `table`  | Information about the host system.                                                            |
+| `ZOI`         | `table`  | Information about the Zoi environment.                                                        |
+| `ZOI.scope`   | `string` | The currently requested installation scope (e.g. `"user"`).                                   |
+| `LOCATION`    | `table`  | Absolute paths for common package locations (also `ZOI.LOCATION`).                            |
+| `PKG`         | `table`  | A table populated from your `metadata{...}` fields.                                           |
+| `BUILD_DIR`   | `string` | Absolute path to the temporary build directory (read-only info; assigning it has no effect).  |
+| `STAGING_DIR` | `string` | Absolute path to the staging directory. Only set in `package()` and `test()`.                 |
+| `BUILD_TYPE`  | `string` | The user-requested build method (e.g. `"source"`).                                            |
+| `SUBPKG`      | `string` | The sub-package being packaged (split packages): set in `package()`, `test()`, `uninstall()`. |
 
 ### Metadata evaluation
 
@@ -52,6 +52,9 @@ Zoi evaluates every `.pkg.lua` to read its metadata, including during `zoi sync`
 - `ZOI.scope`: The currently requested installation scope (`user`, `system`, or `project`).
 - `ZOI.PATH.user`: Path to Zoi's user data directory (`$XDG_DATA_HOME/zoi`, with a platform-native fallback).
 - `ZOI.PATH.system`: Path to Zoi's system-wide binary directory.
+- `ZOI.PRIVATE_RPATH`: The `RUNPATH` entry (`$ORIGIN/../lib/zoi-private`) to link programs in `usr/bin` with, so they find libraries installed privately (see [Private libraries](./creating-packages#private-libraries)).
+- `ZOI.CREATE_PKG_DIR`: Reserved for the directory an app template is created in. Zoi's own commands do not set it at the moment (it is nil); stage template files with `${createpkgdir}` or `LOCATION.TEMPLATE` instead.
+- `ZOI.LOCATION`: The same table as [`LOCATION`](#the-location-table).
 
 #### The `ZOI.PKG` Table
 
@@ -82,6 +85,9 @@ The `LOCATION` table provides absolute paths that correspond **exactly** to the 
 <Callout>
   During build, `${pkgstore}` in `zcp`/`zln` expands to `STAGING_DIR/pkgstore/`.
   `LOCATION.PKGSTORE` gives you that same path for use in `cmd()`.
+
+The staging paths (`PKGSTORE`, `HOME`, `ROOT`, `TEMPLATE`, `STAGINGDIR`) exist only in `package()` and `test()`. `prepare()` and `build()` run before anything is staged: reading one of them there raises an error (it never points at your real store or `/`). `PKGLUADIR` and `BUILDDIR` are available everywhere.
+
 </Callout>
 
 ---
@@ -119,17 +125,17 @@ Stages a documentation file for the package. The destination path is determined 
 
 `<dir>` follows the same rule as `zlicense`.
 
-### `zman(source, section)`
+### `zman(source, [section])`
 
-Stages a manual page for the package. If a directory is provided as the `source`, Zoi will recursively stage all manual files found within that directory.
+Stages a manual page for the package. If a directory is provided as the `source`, Zoi stages every manual page found in it and its subdirectories.
 
 The destination path is determined by the installation scope:
 
 - **System Scope**: `${usrroot}/usr/share/man/man{section}/<filename>` (standard FHS location).
 - **Other Scopes**: `${pkgstore}/man/man{section}/<filename>`.
 
-- **source**: Path to a file or directory relative to `BUILD_DIR`, or use `${pkgluadir}`.
-- **section**: (Optional) The manual section (1-9). If omitted, Zoi attempts to infer it from the file extension (e.g. `.1`, `.5`).
+- **source**: Path to a file or directory relative to `BUILD_DIR` (falling back to the package directory, as `zcp` does), or use `${pkgluadir}`.
+- **section**: (Optional) The manual section (1-9), applied to every page. If omitted, each page's section comes from the leading digit of its extension, also when compressed: `foo.1` goes to `man1`, `bar.5.gz` to `man5`, `baz.3pm` to `man3`. A single file without one goes to `man1`; in a directory, files without one (a `Makefile`, say) are skipped.
 
 ### `zshell(source, shell)`
 
@@ -137,6 +143,8 @@ Stages a shell completion file for a specific shell. The file is copied to `${pk
 
 - **source**: Path relative to `BUILD_DIR`, or use `${pkgluadir}`.
 - **shell**: The shell name. Supported values: `"bash"`, `"zsh"`, `"fish"`, `"elvish"`.
+
+List the files in the `completions` metadata field too (`completions = { { shell = "zsh", filename = "_my-tool" } }`): the install manifest records that list, so uninstalling or rolling back removes and restores their links.
 
 ```lua
 function package()
@@ -150,15 +158,19 @@ end
 <Callout>
   The `${...}` placeholders (like `${pkgstore}`, `${pkgluadir}`) only work in build functions like `zcp`, `zln`, `zmkdir`, `zchmod`, `zchown`, `zrm`, `zlicense`, `zdoc`, and `zshell`. They do **not** work in `cmd()` or raw Lua strings.
 
-To use these paths in `cmd()` or custom Lua logic, use the `LOCATION` table, they map to the **same staging paths** as the placeholders:
+To use these paths in `cmd()` or custom Lua logic, use the `LOCATION` table, they map to the **same staging paths** as the placeholders. They exist once staging starts, so install from `package()`, not `build()`:
 
 ```lua
 function build()
-    -- Install to STAGING_DIR/pkgstore (same as ${pkgstore} in zcp)
-    cmd("make DESTDIR=" .. LOCATION.PKGSTORE .. " install")
+    cmd("make", { check = true })
+end
 
-    -- Or install to full staging root
-    cmd("make DESTDIR=" .. LOCATION.STAGINGDIR .. " install")
+function package()
+    -- Install into the staged system root (same as ${usrroot} in zcp)
+    cmd("make DESTDIR=" .. LOCATION.ROOT .. " install", { check = true })
+
+    -- Or a self-contained tree into the package store (same as ${pkgstore})
+    -- cmd("make PREFIX=" .. LOCATION.PKGSTORE .. " install")
 end
 ```
 
@@ -202,11 +214,13 @@ How modes are packaged and installed:
 
 ### `zchown(path, owner, group)`
 
-Sets the ownership of a file or directory in the package.
+Sets the ownership of a staged file or directory. Nothing is changed while building (an unprivileged builder could not): the owner and group are recorded in the archive and applied when the package is installed in the system scope.
 
-- **path**: Path to the file or directory.
+- **path**: Path to the file or directory, already staged by an earlier `zcp`, `zmkdir` or `zln` (e.g. `${usrroot}/etc/my-app.conf`).
 - **owner**: The owner name or UID.
 - **group**: The group name or GID.
+
+Files without a `zchown` record no owner, so they belong to whoever installs the package (root, for a system install); `zoi package build --fakeroot` records `root:root` for all of them. In user and project installs, recorded owners are ignored.
 
 ### `zmkdir(path)`
 
@@ -232,7 +246,7 @@ Executes a shell command within the `BUILD_DIR`.
 - **No input**: Commands read stdin from `/dev/null`, so a program that reads input (a test suite calling a tool without an input file, for example) sees an empty stdin instead of waiting.
 - **Exiting the shell**: A command that ends the shell (such as `exit 3`) is not run again. Its exit status is returned (or raised with `check`), and the next call starts a fresh session.
 - **No secrets inherited**: Commands do not inherit environment variables whose names look secret (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*_PASS`, `*CREDENTIAL*`, `*_DSN`, `GPG_*`, `CI_JOB_*`), so a build script cannot read the builder's signing key or CI tokens. Package code has no other way to the environment: Zoi's Lua (Luau) has no `os.getenv`, `os.execute` or `io` library. Values a build needs are passed explicitly with `env`, for example read from an `env.toml` next to the recipe with `IMPORT("env.toml")`.
-- **`$ROOT`**: Every command can use `$ROOT`, the staging path of the system root (`LOCATION.ROOT`). It is a shell variable and is not exported, so build systems such as `make` don't see it.
+- **`$ROOT`**: Commands in `package()` and `test()` can use `$ROOT`, the staging path of the system root (`LOCATION.ROOT`). It is a shell variable and is not exported, so build systems such as `make` don't see it. In `prepare()` and `build()` there is no staging area yet, so it is not set.
 - **Returns**: Three values: `stdout` (string), `stderr` (string), and `exit_code` (integer). Without `check`, a nonzero exit does not raise, so check `exit_code` yourself.
 
 ```lua
@@ -257,7 +271,7 @@ end
 
 ### `set_quiet(boolean)`
 
-Dynamically toggles live output streaming on or off for the remainder of the current lifecycle phase.
+Turns live output streaming of `cmd()` off (`true`) or back on (`false`) for the rest of the current lifecycle phase. The `quiet` metadata field sets the starting value per phase.
 
 ```lua
 function build()
@@ -330,31 +344,35 @@ Declares the package's background service. See [Creating Packages](./creating-pa
 
 ## Lifecycle Functions
 
-Zoi calls these functions in a specific order during the build and installation process.
+Zoi calls these functions in a specific order during the build and installation process. A package is built once: `prepare()` and `build()` run once, and `package()` (and `test()`) then run once per sub-package and scope on what they produced.
 
 ### `prepare(args)`
 
-Runs first to fetch source code or binaries into `BUILD_DIR`.
+Runs first to fetch source code or binaries into `BUILD_DIR`. During `zoi package build` it runs while the source bundle (`.zsa`) is made, so whatever it fetches is bundled. It runs once for the whole package: `args.sub` and `SUBPKG` are nil, and the staging paths of `LOCATION` are unavailable, so it must not depend on the sub-package. `ZOI.VERSION`, `ZOI.scope` (the package's default scope) and `BUILD_TYPE` are set.
 
 ### `build(args)`
 
-Optional function that runs after `prepare` and before `package`. Use it for compilation steps in `BUILD_DIR`, this keeps `prepare` for fetching and `package` for staging.
+Optional function that runs after `prepare` and before `package`. Use it for compilation steps in `BUILD_DIR`, this keeps `prepare` for fetching and `package` for staging. Like `prepare()`, it runs once, without `args.sub` or a staging area.
 
 ### `package(args)`
 
-Runs after `build` (or `prepare` if no `build` is defined) to compile and stage files into `STAGING_DIR`.
+Runs after `build` (or `prepare` if no `build` is defined) to stage files into `STAGING_DIR`, once per sub-package and scope. `args.sub` is the sub-package being packaged.
 
 ### `test(args)`
 
-Optional function run by `zoi package test` to validate the staged files.
+Optional function that validates the staged files, run by `zoi package test` and `zoi package build --test`, once per sub-package, with `args.sub` set. It must return `true` or `false`.
 
 ### `uninstall()`
 
-Runs when the package is uninstalled to clean up external state.
+Runs when the package is uninstalled to clean up external state. It takes no arguments; `SUBPKG` names the sub-package being removed.
 
 **The `args` table contains:**
 
-- `sub`: (string) The name of the sub-package being processed (for split packages).
+- `sub`: (string) The name of the sub-package being processed (for split packages): set for `package()` and `test()`, nil for `prepare()` and `build()`.
+
+### `compat(args)`
+
+Optional, for ZoiOS-only packages: decides on another system whether the host already provides the package. It runs like the metadata block (no `cmd`, nothing that writes) and returns `true`, or `false` and a reason to show. `args.sub` is the sub-package asked for, and `args.has_lib(name)`, `args.has_command(name)` and `args.version(command [, regex])` check the host. See [Host-provided Dependencies](./creating-packages#host-provided-dependencies).
 
 ---
 
@@ -362,7 +380,7 @@ Runs when the package is uninstalled to clean up external state.
 
 ### `UTILS.FETCH`
 
-- `UTILS.FETCH.url(url)`: Fetches the content of a URL as a string.
+- `UTILS.FETCH.url(url)`: Fetches the content of a URL as a string. An error status (404, 500, ...) raises an error instead of returning the error page.
 - `UTILS.FETCH.<PROVIDER>.LATEST.<TYPE>({ repo, domain, branch })`
   - **Providers**: `GITHUB`, `GITLAB`, `GITEA`, `FORGEJO`.
   - **Types**: `tag`, `release`, `commit`.
@@ -373,11 +391,11 @@ Runs when the package is uninstalled to clean up external state.
 - `UTILS.PARSE.json(string)`: Parses a JSON string into a Lua table.
 - `UTILS.PARSE.yaml(string)`: Parses a YAML string into a Lua table.
 - `UTILS.PARSE.toml(string)`: Parses a TOML string into a Lua table.
-- `UTILS.PARSE.checksumFile(content, filename)`: Extracts a checksum for a specific file from a standard checksum file string.
+- `UTILS.PARSE.checksumFile(content, filename)`: Returns the checksum a checksum file lists for `filename`, or nil. Understands `sha256sum`-style lines (`<hash>  <file>`, `<hash> *<file>` in binary mode, `./<file>`) and BSD/`--tag` lines (`SHA256 (<file>) = <hash>`).
 
 ### `UTILS.FILE(url, path)`
 
-Downloads a file from a URL directly to the specified local path.
+Downloads a file from a URL to `path`, relative to `BUILD_DIR` (missing parent directories are created). Like `UTILS.DOWNLOAD`, the destination must stay inside `BUILD_DIR`.
 
 ### `UTILS.DOWNLOAD(url, filename, hash)`
 
@@ -398,10 +416,14 @@ end
 
 ### `UTILS.FS`
 
+Relative paths are resolved against `BUILD_DIR` (an existing source is looked for there first, then in the working directory).
+
 - `UTILS.FS.exists(path)`: Returns `true` if the path exists.
-- `UTILS.FS.copy(src, dest)`: Copies a file or directory.
-- `UTILS.FS.move(src, dest)`: Moves (renames) a file or directory.
-- `UTILS.FS.chmod(path, mode)`: Changes file permissions (Unix only).
+- `UTILS.FS.copy(src, dest)`: Copies a file or directory (recursively). Returns `true`.
+- `UTILS.FS.move(src, dest)`: Moves (renames) a file or directory. Returns `true`.
+- `UTILS.FS.chmod(path, mode)`: Changes permissions (Unix only; a no-op on Windows). `mode` is written as for `zchmod` (`"0755"` or `493`). Returns `true`.
+
+`copy`, `move` and `chmod` act on the build directory right away; they are not staging operations (use `zcp`/`zchmod` for what the package ships).
 
 ### `UTILS.FIND`
 
@@ -409,11 +431,11 @@ end
 
 ### `UTILS.ARCHIVE`
 
-- `UTILS.ARCHIVE.list(path)`: Returns a table (list of strings) containing all file paths within an archive (`.zip`, `.tar.*`, `.zpa`, `.zsa`, `.7z`, `.rar`, `.deb`).
+- `UTILS.ARCHIVE.list(path)`: Returns a table (list of strings) containing all file paths within an archive (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.zst`, `.zpa`, `.zsa`, `.7z`, `.rar` with `unrar`, `.deb`). A relative `path` is looked up in `BUILD_DIR` first. Available during metadata evaluation too.
 
-### `UTILS.EXTRACT(source, out_dir)`
+### `UTILS.EXTRACT(source, [out_dir])`
 
-Downloads (if URL) and extracts an archive (`.zip`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.zpa`, `.zsa`, `.7z`, `.rar`, `.deb`, `.dmg`, `.pkg`) into `BUILD_DIR/out_dir`. `out_dir` is optional and defaults to `extracted`.
+Downloads (if URL) and extracts an archive (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`, `.tar.zst`, `.zpa`, `.zsa`, `.7z`, `.rar`, `.deb`, `.dmg`, `.pkg`) into `BUILD_DIR/out_dir`. `out_dir` is optional and defaults to `extracted`; it must be a subdirectory of `BUILD_DIR`. A relative local `source` is looked up in `BUILD_DIR` first.
 
 <Callout title="Important" type="warn">
   Extraction of `.dmg` and `.pkg` files is only supported when running on macOS.
@@ -443,19 +465,21 @@ end
 
 ### `verifyHash(file_path, "algo-hash")`
 
-Verifies a file's integrity. Supported algorithms: `sha512`, `sha256`.
+Verifies a file's integrity. Supported algorithms: `sha512`, `sha256`. A relative `file_path` is looked up in `BUILD_DIR` first.
 
-- **Example**: `verifyHash(file, "sha256-abc123...")`
+- **Returns**: `true` when the hash matches and `false` when it does not. A mismatch does **not** raise, so check the result: `if not verifyHash(file, "sha256-abc123...") then error("checksum mismatch") end`. A malformed hash, an unsupported algorithm or an unreadable file raise an error.
 
 ### `verifySignature(file_path, sig_path, key_name_or_url)`
 
-Verifies a PGP detached signature.
+Verifies a PGP detached signature. `key_name_or_url` is a URL, a key file (relative paths are looked up in `BUILD_DIR` first) or the name of a key in Zoi's keyring.
+
+- **Returns**: `true` for a good signature and `false` for a bad one; like `verifyHash`, a failure does **not** raise, so check the result. A key that cannot be found or parsed raises an error.
 
 ### `addPgpKey(source, name)`
 
 Adds a PGP key to Zoi's keyring for use in `verifySignature`.
 
-`source` may be a URL, a path to a key file, or a bare key fingerprint. A
+`source` may be a URL, a path to a key file (relative paths are looked up in `BUILD_DIR` first), or a bare key fingerprint. A
 fingerprint is fetched from `keys.openpgp.org`, which is what a package
 definition wants when it pins a specific maintainer key rather than trusting
 whatever a name happens to resolve to. Both v4 (40 hex characters) and v5 (64)

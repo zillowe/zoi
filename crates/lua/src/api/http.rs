@@ -4,7 +4,8 @@ use zoi_core::utils;
 /// Exposes HTTP and Git-forge utilities to the Lua environment.
 ///
 /// These functions enable dynamic package definitions by allowing them to:
-/// - `UTILS.FETCH.url`: Fetch raw text content (e.g. version files, checksums).
+/// - `UTILS.FETCH.url`: Fetch raw text content (e.g. version files, checksums);
+///   a non-success HTTP status raises an error.
 /// - `UTILS.FETCH.<FORGE>.LATEST`: Query Git forges (GitHub, GitLab, etc.) for
 ///   the latest tags, releases, or commit SHAs.
 ///
@@ -23,9 +24,18 @@ pub fn add_fetch_util(lua: &Lua) -> Result<(), mlua::Error> {
             let client = utils::get_http_client()
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
             let response = client
-                .get(url)
+                .get(&url)
                 .send()
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            // An error page (404, 500, ...) is not the content asked for:
+            // returning its body would let it be parsed as a version or a
+            // checksum.
+            if !response.status().is_success() {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "UTILS.FETCH.url: request to {url} failed with status {}",
+                    response.status()
+                )));
+            }
             let text = response
                 .text()
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;

@@ -16,6 +16,12 @@ use colored::Colorize;
 use zoi_core::{types, utils};
 
 /// Runs the package build process inside a Docker container.
+///
+/// The container runs `zoi package build` on the package; `inner_args`
+/// (such as `--no-zsa` or `--keep-zsa`) are passed on to it. Given a
+/// `.pkg.lua`, that inner build bundles the `.zsa` itself, so `prepare()`
+/// runs inside the container, never on the host.
+///
 /// # Errors
 ///
 /// Returns an error if the Docker image cannot be built or the container fails
@@ -32,7 +38,8 @@ pub fn run(
     image: &str,
     fakeroot: bool,
     install_deps: bool,
-    test: bool
+    test: bool,
+    inner_args: &[String]
 ) -> Result<()> {
     println!("{} Building package using Docker...", "::".bold().blue());
     println!("Image: {}", image.cyan());
@@ -94,7 +101,7 @@ pub fn run(
         .ok_or_else(|| anyhow!("Invalid package file name"))?
         .to_string_lossy()
         .into_owned();
-    let build_args = build_command_args(
+    let mut build_args = build_command_args(
         package_filename,
         build_type,
         platforms,
@@ -105,6 +112,7 @@ pub fn run(
         install_deps,
         test
     );
+    build_args.extend(inner_args.iter().cloned());
 
     let inner_script = "if ! command -v sudo >/dev/null 2>&1 && [ \"$(id -u)\" -eq 0 ]; then \
             if command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm sudo gnupg; \
