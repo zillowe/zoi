@@ -337,6 +337,14 @@ impl InstallConfig {
         match &self.disk {
             None => problems.push("choose how to set up the disk".to_string()),
             Some(DiskConfig::WholeDisk(disk)) => {
+                if !disk.device.starts_with("/dev/")
+                    || !plain_path(&disk.device)
+                {
+                    problems.push(format!(
+                        "'{}' is not a disk device path (/dev/...)",
+                        disk.device
+                    ));
+                }
                 if disk.encrypt
                     && credentials
                         .encryption_password
@@ -388,6 +396,14 @@ impl InstallConfig {
             );
         }
         for user in &self.users {
+            if let Some(shell) = &user.shell
+                && !(shell.starts_with('/') && plain_path(shell))
+            {
+                problems.push(format!(
+                    "the login shell '{shell}' of {} is not a path",
+                    user.name
+                ));
+            }
             if !valid_username(&user.name) {
                 problems.push(format!(
                     "the user name '{}' must start with a lowercase letter or \
@@ -407,14 +423,36 @@ impl InstallConfig {
         {
             problems.push(format!("there is no profile '{}'", self.profile));
         }
-        if let Network::Static(net) = &self.network
-            && (net.interface.is_empty() || !net.address.contains('/'))
-        {
-            problems.push(
-                "a fixed address needs an interface and an address with its \
-                 prefix length (192.168.1.15/24)"
-                    .to_string()
-            );
+        if let Network::Static(net) = &self.network {
+            let address = |a: &str| {
+                !a.is_empty()
+                    && a.chars()
+                        .all(|c| c.is_ascii_hexdigit() || ".:/".contains(c))
+            };
+            let interface_ok = !net.interface.is_empty()
+                && net.interface.len() <= 15
+                && net
+                    .interface
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+            if !interface_ok
+                || !net.address.contains('/')
+                || !address(&net.address)
+            {
+                problems.push(
+                    "a fixed address needs an interface name and an address \
+                     with its prefix length (192.168.1.15/24)"
+                        .to_string()
+                );
+            }
+            if net.gateway.as_deref().is_some_and(|g| !address(g))
+                || net.dns.iter().any(|d| !address(d))
+            {
+                problems.push(
+                    "the gateway and DNS servers must be IP addresses"
+                        .to_string()
+                );
+            }
         }
         problems
     }
@@ -486,6 +524,18 @@ pub fn read_json<T: serde::de::DeserializeOwned>(source: &str) -> Result<T> {
                 .with_context(|| format!("reading {source}"))?
         };
     serde_json::from_str(&text).with_context(|| format!("parsing {source}"))
+}
+
+/// Whether `path` is a plain absolute path: letters, digits and `/._-+:`,
+/// without `..`. Values a configuration file can set and that reach commands
+/// (disk devices, login shells) are held to it.
+#[must_use]
+pub fn plain_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.split('/').any(|part| part == "..")
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:".contains(c))
 }
 
 /// Whether `name` is a valid host name label.
@@ -594,6 +644,32 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn values_reaching_commands_are_checked() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        if let Some(DiskConfig::WholeDisk(disk)) = &mut config.disk {
+            disk.device = "/dev/sda; rm -rf /".to_string();
+        }
+        config.network = Network::Static(StaticNetwork {
+            interface: "eth0$(id)".to_string(),
+            address: "10.0.0.2/24".to_string(),
+            gateway: Some("10.0.0.1`x`".to_string()),
+            dns: vec![]
+        });
+        if let Some(user) = config.users.first_mut() {
+            user.shell = Some("/bin/sh -c x".to_string());
+        }
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("not a disk device path"), "{all}");
+        assert!(all.contains("interface name"), "{all}");
+        assert!(all.contains("IP addresses"), "{all}");
+        assert!(all.contains("is not a path"), "{all}");
+        assert!(plain_path("/dev/nvme0n1"));
+        assert!(!plain_path("/dev/../etc/passwd"));
+        assert!(!plain_path("dev/sda"));
     }
 
     #[test]

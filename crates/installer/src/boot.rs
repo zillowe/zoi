@@ -35,17 +35,21 @@ pub fn kernel_params(layout: &Layout) -> String {
     params.join(" ")
 }
 
-/// Runs `command` (a shell command line) inside the new system at `target`.
+/// Runs `program` with `args` inside the new system at `target`. The chroot
+/// takes a shell command line, so every word is quoted: a value from a
+/// configuration file (a disk, a mount point, a name) stays one argument.
 fn in_target(
     runner: &mut Runner,
     zoi: &str,
     target: &Path,
-    command: &str
+    program: &str,
+    args: &[&str]
 ) -> Result<()> {
     let target = target.to_string_lossy();
+    let command = crate::run::command_line(program, args);
     runner.run(
         zoi,
-        &["system", "distro", "chroot", &target, "--run", command]
+        &["system", "distro", "chroot", &target, "--run", &command]
     )
 }
 
@@ -176,7 +180,8 @@ pub fn install(
             runner,
             zoi,
             target,
-            "dracut --force --no-hostonly --kver <version>"
+            "dracut",
+            &["--force", "--no-hostonly", "--kver", "<version>"]
         )?;
     }
     for version in &versions {
@@ -184,7 +189,8 @@ pub fn install(
             runner,
             zoi,
             target,
-            &format!("dracut --force --no-hostonly --kver {version}")
+            "dracut",
+            &["--force", "--no-hostonly", "--kver", version]
         )?;
     }
 
@@ -194,11 +200,12 @@ pub fn install(
     match boot.kind {
         Bootloader::SystemdBoot => {
             let esp = esp.unwrap_or("/boot");
-            let mut command = format!("bootctl install --esp-path={esp}");
+            let esp_arg = format!("--esp-path={esp}");
+            let mut args = vec!["install", esp_arg.as_str()];
             if boot.removable {
-                command.push_str(" --no-variables");
+                args.push("--no-variables");
             }
-            in_target(runner, zoi, target, &command)?;
+            in_target(runner, zoi, target, "bootctl", &args)?;
             let esp_dir = target.join(esp.trim_start_matches('/'));
             runner.write(
                 &esp_dir.join("loader/loader.conf"),
@@ -229,20 +236,20 @@ pub fn install(
                 ),
                 0o644
             )?;
-            let command = match (esp, &layout.boot_disk) {
+            let args: Vec<String> = match (esp, &layout.boot_disk) {
                 (Some(esp), _) => {
-                    let mut command = format!(
-                        "grub-install --target=x86_64-efi \
-                         --efi-directory={esp} --bootloader-id={}",
-                        distro.id
-                    );
+                    let mut args = vec![
+                        "--target=x86_64-efi".to_string(),
+                        format!("--efi-directory={esp}"),
+                        format!("--bootloader-id={}", distro.id),
+                    ];
                     if boot.removable {
-                        command.push_str(" --removable");
+                        args.push("--removable".to_string());
                     }
-                    command
+                    args
                 }
                 (None, Some(disk)) => {
-                    format!("grub-install --target=i386-pc {disk}")
+                    vec!["--target=i386-pc".to_string(), disk.clone()]
                 }
                 (None, None) => {
                     anyhow::bail!(
@@ -251,7 +258,8 @@ pub fn install(
                     )
                 }
             };
-            in_target(runner, zoi, target, &command)?;
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            in_target(runner, zoi, target, "grub-install", &args)?;
             // The menu is Zoi's: its entries and the script listing them,
             // which kernel updates keep current; GRUB's own 10_linux would
             // list every kernel a second time.
@@ -278,7 +286,8 @@ pub fn install(
                 runner,
                 zoi,
                 target,
-                "grub-mkconfig -o /boot/grub/grub.cfg"
+                "grub-mkconfig",
+                &["-o", "/boot/grub/grub.cfg"]
             )?;
         }
         Bootloader::Limine => {
@@ -313,16 +322,23 @@ pub fn install(
                         }
                         _ => ("<disk>".to_string(), 1)
                     };
+                    let number = number.to_string();
                     in_target(
                         runner,
                         zoi,
                         target,
-                        &format!(
-                            "efibootmgr --create --disk {disk} --part \
-                             {number} --label '{}' --loader \
-                             '\\EFI\\limine\\BOOTX64.EFI'",
-                            distro.name.replace('\'', "")
-                        )
+                        "efibootmgr",
+                        &[
+                            "--create",
+                            "--disk",
+                            &disk,
+                            "--part",
+                            &number,
+                            "--label",
+                            &distro.name,
+                            "--loader",
+                            "\\EFI\\limine\\BOOTX64.EFI"
+                        ]
                     )?;
                 }
                 boot_dir.join(dir).join("limine.conf")
@@ -346,11 +362,13 @@ pub fn install(
                     &share.join("limine-bios.sys"),
                     &boot_dir.join("limine/limine-bios.sys")
                 )?;
+                let number = number.to_string();
                 in_target(
                     runner,
                     zoi,
                     target,
-                    &format!("limine bios-install {disk} {number}")
+                    "limine",
+                    &["bios-install", &disk, &number]
                 )?;
                 boot_dir.join("limine/limine.conf")
             };
