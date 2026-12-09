@@ -1,0 +1,385 @@
+//! The installed system's `/etc/zoi/system.lua`.
+//!
+//! The installer's answers become a `system.lua`, which
+//! `zoi system distro build` installs and which stays in the new system as
+//! its declarative configuration (`zoi system apply` reads it, and the
+//! kernel pipeline takes its `kernel_params`).
+
+use std::fmt::Write as _;
+
+use crate::config::{
+    Bootloader, Credentials, Firmware, InstallConfig, Network, Swap
+};
+use crate::disk::Layout;
+use crate::distro::Distro;
+
+/// What else the installed system gets, besides the configuration: found on
+/// this machine and in its layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extras {
+    /// Firmware detected on this machine (with [`Firmware::Detect`]).
+    pub detected_firmware: Vec<String>,
+    /// The machine has Wi-Fi.
+    pub wifi: bool,
+    /// The kernel command line.
+    pub kernel_params: String
+}
+
+/// A Lua string literal holding `text`.
+#[must_use]
+pub fn lua_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\{}", u32::from(c));
+            }
+            c => out.push(c)
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Adds `items` to `list`, skipping ones already there.
+fn add_all(list: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
+    for item in items {
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+}
+
+/// The packages the installed system gets.
+#[must_use]
+pub fn packages(
+    config: &InstallConfig,
+    distro: &Distro,
+    layout: &Layout,
+    extras: &Extras
+) -> Vec<String> {
+    let mut list = Vec::new();
+    add_all(&mut list, distro.base_packages.iter().cloned());
+    if let Some(profile) = distro.profile(&config.profile) {
+        add_all(&mut list, profile.packages.iter().cloned());
+    }
+    // The filesystems' tools, for fsck at boot and later maintenance.
+    for fs in &layout.filesystems {
+        add_all(&mut list, distro.feature(&fs.fstype));
+    }
+    if !layout.luks.is_empty() {
+        add_all(&mut list, distro.feature("luks"));
+    }
+    match config.bootloader.as_ref().map(|b| b.kind) {
+        Some(Bootloader::SystemdBoot) => {
+            add_all(&mut list, distro.feature("systemd-boot"));
+        }
+        Some(Bootloader::Grub) if layout.esp.is_some() => {
+            add_all(&mut list, distro.feature("grub-efi"));
+        }
+        Some(Bootloader::Grub) => add_all(&mut list, distro.feature("grub")),
+        None => {}
+    }
+    if config.swap == Swap::Zram {
+        add_all(&mut list, distro.feature("zram"));
+    }
+    match &config.network {
+        Network::Networkd | Network::Static(_) if extras.wifi => {
+            add_all(&mut list, distro.feature("wifi"));
+        }
+        Network::NetworkManager => {
+            add_all(&mut list, distro.feature("networkmanager"));
+        }
+        _ => {}
+    }
+    if config.users.iter().any(|u| u.sudo) {
+        add_all(&mut list, distro.feature("sudo"));
+    }
+    match config.firmware {
+        Firmware::Detect => {
+            add_all(&mut list, extras.detected_firmware.iter().cloned());
+        }
+        Firmware::All => {
+            add_all(&mut list, distro.firmware.all.iter().cloned());
+        }
+        Firmware::None => {}
+    }
+    add_all(&mut list, config.packages.iter().cloned());
+    list
+}
+
+/// The systemd units the installed system enables.
+#[must_use]
+pub fn services(
+    config: &InstallConfig,
+    distro: &Distro,
+    extras: &Extras
+) -> Vec<String> {
+    let mut list = Vec::new();
+    if let Some(profile) = distro.profile(&config.profile) {
+        add_all(&mut list, profile.services.iter().cloned());
+    }
+    match &config.network {
+        Network::Networkd | Network::Static(_) if extras.wifi => {
+            add_all(&mut list, ["iwd.service".to_string()]);
+        }
+        Network::NetworkManager => {
+            add_all(&mut list, ["NetworkManager.service".to_string()]);
+        }
+        Network::Static(_) => add_all(
+            &mut list,
+            [
+                "systemd-networkd.service".to_string(),
+                "systemd-resolved.service".to_string()
+            ]
+        ),
+        _ => {}
+    }
+    add_all(&mut list, config.services.iter().cloned());
+    list
+}
+
+/// Renders the installed system's `system.lua`.
+#[must_use]
+pub fn render(
+    config: &InstallConfig,
+    credentials: &Credentials,
+    distro: &Distro,
+    layout: &Layout,
+    extras: &Extras
+) -> String {
+    let mut lua = String::new();
+    let _ = writeln!(
+        lua,
+        "-- {}: the system zoios-installer installed. Change it and run\n-- \
+         `zoi system apply` to apply the change.\n",
+        distro.name
+    );
+
+    let network = match config.network {
+        Network::Networkd | Network::Static(_) => "networkd",
+        Network::NetworkManager | Network::None => "none"
+    };
+    lua.push_str("system({\n");
+    let _ = writeln!(lua, "\thostname = {},", lua_string(&config.hostname));
+    let _ = writeln!(lua, "\ttimezone = {},", lua_string(&config.timezone));
+    let _ = writeln!(lua, "\tlocale = {},", lua_string(&config.locale));
+    let _ = writeln!(lua, "\tkeymap = {},", lua_string(&config.keymap));
+    let _ = writeln!(lua, "\tntp = {},", config.ntp);
+    let _ = writeln!(lua, "\tnetwork = {},", lua_string(network));
+    if !extras.kernel_params.is_empty() {
+        let _ = writeln!(
+            lua,
+            "\tkernel_params = {},",
+            lua_string(&extras.kernel_params)
+        );
+    }
+    lua.push_str("})\n\n");
+
+    if let Some(boot) = &config.bootloader {
+        lua.push_str("bootloader({\n");
+        let _ = writeln!(
+            lua,
+            "\ttype = {},",
+            lua_string(boot.kind.system_lua_type())
+        );
+        if let Some(esp) = &layout.esp {
+            let _ = writeln!(lua, "\tefi_dir = {},", lua_string(esp));
+        }
+        if let Some(timeout) = boot.timeout {
+            let _ = writeln!(lua, "\ttimeout = {timeout},");
+        }
+        lua.push_str("})\n\n");
+    }
+
+    lua.push_str("packages({\n");
+    for package in packages(config, distro, layout, extras) {
+        let _ = writeln!(lua, "\t{},", lua_string(&package));
+    }
+    lua.push_str("})\n\n");
+
+    if config.users.iter().any(|u| u.sudo) {
+        lua.push_str("groups({\n\twheel = {},\n})\n\n");
+    }
+
+    if credentials.root_password_hash.is_some() || !config.users.is_empty() {
+        lua.push_str("users({\n");
+        if let Some(hash) = &credentials.root_password_hash {
+            let _ = writeln!(
+                lua,
+                "\troot = {{ password_hash = {} }},",
+                lua_string(hash)
+            );
+        }
+        for user in &config.users {
+            let _ = writeln!(lua, "\t[{}] = {{", lua_string(&user.name));
+            if let Some(hash) = credentials.users.get(&user.name) {
+                let _ =
+                    writeln!(lua, "\t\tpassword_hash = {},", lua_string(hash));
+            }
+            if user.sudo {
+                lua.push_str("\t\tgroups = { \"wheel\" },\n");
+            }
+            let shell = user.shell.as_deref().unwrap_or("/usr/bin/bash");
+            let _ = writeln!(lua, "\t\tshell = {},", lua_string(shell));
+            lua.push_str("\t},\n");
+        }
+        lua.push_str("})\n\n");
+    }
+
+    let services = services(config, distro, extras);
+    if !services.is_empty() {
+        lua.push_str("services({\n");
+        for unit in services {
+            let _ = writeln!(
+                lua,
+                "\t[{}] = {{ enable = true }},",
+                lua_string(&unit)
+            );
+        }
+        lua.push_str("})\n\n");
+    }
+
+    if !layout.filesystems.is_empty() {
+        lua.push_str("filesystems({\n");
+        for fs in &layout.filesystems {
+            let _ = writeln!(
+                lua,
+                "\t{{ device = {}, mount = {}, type = {}, options = {} }},",
+                lua_string(&fs.device),
+                lua_string(&fs.mount),
+                lua_string(&fs.fstype),
+                lua_string(&fs.options)
+            );
+        }
+        lua.push_str("})\n");
+    }
+    lua
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{BootloaderConfig, DiskConfig, User, WholeDisk};
+    use crate::disk::{LuksVolume, MountedFs};
+
+    /// An encrypted btrfs layout on a UEFI machine.
+    fn layout() -> Layout {
+        Layout {
+            filesystems: vec![
+                MountedFs {
+                    device: "/dev/mapper/root".to_string(),
+                    mount: "/".to_string(),
+                    fstype: "btrfs".to_string(),
+                    options: "subvol=@,compress=zstd,noatime".to_string()
+                },
+                MountedFs {
+                    device: "UUID=AB-CD".to_string(),
+                    mount: "/boot".to_string(),
+                    fstype: "vfat".to_string(),
+                    options: "umask=0077".to_string()
+                },
+            ],
+            root_device: "/dev/mapper/root".to_string(),
+            root_fstype: "btrfs".to_string(),
+            root_subvolume: Some("@".to_string()),
+            luks: vec![LuksVolume {
+                uuid: "1234".to_string(),
+                name: "root".to_string()
+            }],
+            esp: Some("/boot".to_string()),
+            boot_disk: None
+        }
+    }
+
+    #[test]
+    fn lua_strings_are_escaped() {
+        assert_eq!(lua_string(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(lua_string("$y$j9T$x/y"), "\"$y$j9T$x/y\"");
+    }
+
+    /// The rendered file is a `system.lua` Zoi reads back as configured.
+    #[test]
+    fn rendered_system_lua_is_what_zoi_reads() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.hostname = "box".to_string();
+        config.profile = "server".to_string();
+        config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
+            device: "/dev/vda".to_string(),
+            filesystem: crate::config::Filesystem::Btrfs,
+            separate_home: false,
+            root_size_gib: 40,
+            encrypt: true
+        }));
+        config.bootloader = Some(BootloaderConfig {
+            kind: Bootloader::SystemdBoot,
+            removable: false,
+            timeout: Some(3)
+        });
+        config.users.push(User {
+            name: "zaid".to_string(),
+            sudo: true,
+            shell: None
+        });
+        let mut credentials = Credentials {
+            root_password_hash: Some("$y$j9T$root".to_string()),
+            ..Default::default()
+        };
+        credentials
+            .users
+            .insert("zaid".to_string(), "$y$j9T$zaid".to_string());
+        let extras = Extras {
+            detected_firmware: vec!["@core/linux-firmware:intel".to_string()],
+            wifi: true,
+            kernel_params: "rd.luks.name=1234=root root=/dev/mapper/root rw"
+                .to_string()
+        };
+        let lua = render(&config, &credentials, &distro, &layout(), &extras);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("system.lua");
+        std::fs::write(&path, &lua).expect("write");
+        let read = zoi_system::config::load_system_lua(&path)
+            .unwrap_or_else(|e| panic!("{e}\n{lua}"));
+        assert_eq!(read.system.hostname.as_deref(), Some("box"));
+        assert_eq!(read.system.network.as_deref(), Some("networkd"));
+        assert_eq!(
+            read.system.kernel_params.as_deref(),
+            Some(extras.kernel_params.as_str())
+        );
+        let boot = read.bootloader.expect("bootloader");
+        assert_eq!(boot.boot_type, "systemd-boot");
+        assert_eq!(boot.efi_dir.as_deref(), Some("/boot"));
+        for wanted in [
+            "@core/parlex",
+            "@core/btrfs-progs",
+            "@core/cryptsetup",
+            "@core/dosfstools",
+            "@core/zram-generator",
+            "@core/iwd",
+            "@core/sudo",
+            "@core/linux-firmware:intel",
+            "@main/tmux"
+        ] {
+            assert!(
+                read.packages.contains(&wanted.to_string()),
+                "{wanted}\n{lua}"
+            );
+        }
+        let zaid = read.users.get("zaid").expect("zaid");
+        assert_eq!(zaid.password_hash.as_deref(), Some("$y$j9T$zaid"));
+        assert_eq!(zaid.groups.as_deref(), Some(&["wheel".to_string()][..]));
+        assert!(read.users.contains_key("root"));
+        assert!(read.groups.contains_key("wheel"));
+        assert!(read.services.get("sshd.service").is_some_and(|s| s.enable));
+        assert!(read.services.get("iwd.service").is_some_and(|s| s.enable));
+        assert_eq!(read.filesystems.len(), 2);
+    }
+}

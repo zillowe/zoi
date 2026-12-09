@@ -4,7 +4,7 @@ PREFIX="/usr/local"
 DEBUGDIR="dist"
 WITH_BIN="zoi"
 
-USAGE="Usage: ./configure [--prefix=/path/to/install] [--debug-dir=dist] [--with-bin=zoi|zoi-mini|zoid|both|all]"
+USAGE="Usage: ./configure [--prefix=/path/to/install] [--debug-dir=dist] [--with-bin=zoi|zoi-mini|zoid|zoios-installer|all]"
 
 # Each option takes its value as --opt=value or --opt value.
 while [ $# -gt 0 ]; do
@@ -31,9 +31,9 @@ while [ $# -gt 0 ]; do
   --with-bin=*)
     WITH_BIN=${arg#--with-bin=}
     case $WITH_BIN in
-    zoi | zoi-mini | zoid | both | all) ;;
+    zoi | zoi-mini | zoid | zoios-installer | all) ;;
     *)
-      echo "Error: --with-bin must be 'zoi', 'zoi-mini', 'zoid', 'both' (zoi and zoi-mini) or 'all'."
+      echo "Error: --with-bin must be 'zoi', 'zoi-mini', 'zoid', 'zoios-installer' or 'all'."
       exit 1
       ;;
     esac

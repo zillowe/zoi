@@ -29,7 +29,7 @@ if command -v mold &>/dev/null; then
   echo -e "${CYAN}🔗 Linking with $(mold --version | head -n 1)${NC}"
 fi
 
-if ! ZOI_COMMIT_HASH="$COMMIT" cargo build -p zoi-rs -p zoi-mini -p zoi-daemon --target "$TARGET" --release; then
+if ! ZOI_COMMIT_HASH="$COMMIT" cargo build -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer --target "$TARGET" --release; then
   echo -e "${RED}❌ Build failed for ${TARGET}${NC}"
   exit 1
 fi
@@ -37,5 +37,6 @@ fi
 install -m 755 "target/${TARGET}/release/zoi" "$OUTPUT_DIR/$NAME"
 install -m 755 "target/${TARGET}/release/zoi-mini" "$OUTPUT_DIR/$MINI_NAME"
 install -m 755 "target/${TARGET}/release/zoid" "$OUTPUT_DIR/$DAEMON_NAME"
+install -m 755 "target/${TARGET}/release/zoios-installer" "$OUTPUT_DIR/zoios-installer-linux-amd64"
 
 echo -e "${GREEN}✅ Successfully built ${NAME}, ${MINI_NAME}, and ${DAEMON_NAME}${NC}"

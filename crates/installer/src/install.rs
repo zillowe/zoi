@@ -1,0 +1,342 @@
+//! The installation, from the disks to a bootable system.
+//!
+//! 1. Check the configuration and the machine.
+//! 2. Add the registries and sync them.
+//! 3. Set up the disks (or read the layout the user mounted).
+//! 4. Write the new system's `/etc/zoi/system.lua` and the files the packages
+//!    do not provide (sudoers, zram, network, Wi-Fi networks).
+//! 5. `zoi system distro build`: install the packages, accounts, settings and
+//!    services from `system.lua`.
+//! 6. Generate the initramfs and install the bootloader.
+//! 7. Copy the configuration and the log into the new system.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow};
+
+use crate::config::{
+    CONFIG_FILE, Credentials, DiskConfig, InstallConfig, Network, Swap
+};
+use crate::disk::{self, Layout};
+use crate::distro::Distro;
+use crate::run::Runner;
+use crate::system_lua::{self, Extras};
+use crate::{boot, hardware};
+
+/// What an installation needs besides the configuration.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The mount point the new system is assembled under.
+    pub target: PathBuf,
+    /// The zoi binary to run.
+    pub zoi: String,
+    /// Whether the machine started with UEFI.
+    pub uefi: bool
+}
+
+/// The zram-generator configuration: half the RAM, at most 8 GiB, zstd.
+const ZRAM_CONF: &str =
+    "[zram0]\nzram-size = min(ram / 2, 8192)\ncompression-algorithm = zstd\n";
+
+/// The sudoers rule letting `wheel` use sudo.
+const SUDOERS_WHEEL: &str = "%wheel ALL=(ALL:ALL) ALL\n";
+
+/// DHCP on Wi-Fi once iwd has connected (wired interfaces get
+/// `20-wired.network` from `network = "networkd"`).
+const WIRELESS_NETWORK: &str =
+    "[Match]\nType=wlan\n\n[Network]\nDHCP=yes\nIgnoreCarrierLoss=3s\n";
+
+/// The systemd-networkd file for a fixed address.
+#[must_use]
+pub fn static_network_file(net: &crate::config::StaticNetwork) -> String {
+    let mut text = format!(
+        "[Match]\nName={}\n\n[Network]\nAddress={}\n",
+        net.interface, net.address
+    );
+    if let Some(gateway) = &net.gateway {
+        let _ = writeln!(text, "Gateway={gateway}");
+    }
+    for dns in &net.dns {
+        let _ = writeln!(text, "DNS={dns}");
+    }
+    text
+}
+
+/// `path` (absolute, in the new system) under `target`.
+fn in_target(target: &Path, path: &str) -> PathBuf {
+    target.join(path.trim_start_matches('/'))
+}
+
+/// Writes what the packages do not provide into the new system.
+fn seed_files(
+    runner: &mut Runner,
+    config: &InstallConfig,
+    target: &Path,
+    wifi: bool
+) -> Result<()> {
+    if config.swap == Swap::Zram {
+        runner.write(
+            &in_target(target, "/etc/systemd/zram-generator.conf"),
+            ZRAM_CONF,
+            0o644
+        )?;
+    }
+    if config.users.iter().any(|u| u.sudo) {
+        runner.write(
+            &in_target(target, "/etc/sudoers.d/10-wheel"),
+            SUDOERS_WHEEL,
+            0o440
+        )?;
+    }
+    if let Network::Static(net) = &config.network {
+        runner.write(
+            &in_target(target, "/etc/systemd/network/10-static.network"),
+            &static_network_file(net),
+            0o644
+        )?;
+    }
+    let networkd =
+        matches!(config.network, Network::Networkd | Network::Static(_));
+    if networkd && wifi {
+        runner.write(
+            &in_target(target, "/etc/systemd/network/25-wireless.network"),
+            WIRELESS_NETWORK,
+            0o644
+        )?;
+        // Wi-Fi networks iwd already knows on the live system.
+        for entry in std::fs::read_dir("/var/lib/iwd")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let known = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "psk" | "open" | "8021x"));
+            if known && let Some(name) = path.file_name() {
+                let to = in_target(target, "/var/lib/iwd").join(name);
+                runner.copy(&path, &to)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sets up the disks as the configuration says.
+fn set_up_disks(
+    runner: &mut Runner,
+    config: &InstallConfig,
+    credentials: &Credentials,
+    options: &Options
+) -> Result<Layout> {
+    let boot = config
+        .bootloader
+        .as_ref()
+        .ok_or_else(|| anyhow!("no bootloader chosen"))?;
+    match &config.disk {
+        Some(DiskConfig::WholeDisk(whole)) => disk::set_up_whole_disk(
+            runner,
+            whole,
+            options.uefi,
+            boot.kind,
+            credentials.encryption_password.as_deref(),
+            &options.target
+        ),
+        Some(DiskConfig::PreMounted) => {
+            runner.stage(&format!(
+                "Using the filesystems mounted at {}",
+                options.target.display()
+            ));
+            let layout = disk::read_mounted(&options.target)?;
+            for fs in &layout.filesystems {
+                runner.note(&format!(
+                    "{} on {} ({})",
+                    fs.device, fs.mount, fs.fstype
+                ));
+            }
+            if options.uefi && layout.esp.is_none() {
+                return Err(anyhow!(
+                    "no EFI system partition is mounted at {0}/boot or \
+                     {0}/boot/efi",
+                    options.target.display()
+                ));
+            }
+            Ok(layout)
+        }
+        None => Err(anyhow!("no disk configuration"))
+    }
+}
+
+/// Installs the system `config` describes.
+///
+/// # Errors
+///
+/// Returns an error if the configuration has problems or a step fails; the
+/// target is left mounted to look at.
+pub fn install(
+    runner: &mut Runner,
+    distro: &Distro,
+    config: &InstallConfig,
+    credentials: &Credentials,
+    options: &Options
+) -> Result<()> {
+    let problems = config.problems(credentials, distro, options.uefi);
+    if !problems.is_empty() {
+        return Err(anyhow!(
+            "the configuration is not complete:\n  {}",
+            problems.join("\n  ")
+        ));
+    }
+    if !runner.dry_run() && !zoi_core::utils::is_effective_root() {
+        return Err(anyhow!("installing needs root"));
+    }
+    let boot = config
+        .bootloader
+        .clone()
+        .ok_or_else(|| anyhow!("no bootloader chosen"))?;
+    let target = options.target.clone();
+    let target_str = target.to_string_lossy().into_owned();
+    let zoi = options.zoi.as_str();
+    runner.log(&format!(
+        "zoios-installer {} installing {} into {target_str}",
+        env!("CARGO_PKG_VERSION"),
+        distro.name
+    ));
+
+    runner.stage("Syncing the package registries");
+    for url in distro.registries.iter().chain(config.registries.iter()) {
+        // Already added is fine.
+        if let Err(e) = runner.run(zoi, &["sync", "add", url]) {
+            runner.note(&format!("{e}"));
+        }
+    }
+    runner.run(zoi, &["sync"])?;
+
+    if !runner.dry_run() {
+        std::fs::create_dir_all(&target)?;
+    }
+    let layout = set_up_disks(runner, config, credentials, options)?;
+
+    let wifi = hardware::has_wifi();
+    let extras = Extras {
+        detected_firmware: hardware::detect_firmware(distro),
+        wifi,
+        kernel_params: boot::kernel_params(&layout)
+    };
+    runner.stage("Writing the system configuration");
+    let lua = system_lua::render(config, credentials, distro, &layout, &extras);
+    let system_lua = in_target(&target, "/etc/zoi/system.lua");
+    // It holds password hashes.
+    runner.write(&system_lua, &lua, 0o600)?;
+    let saved = in_target(&target, "/etc/zoios-installer").join(CONFIG_FILE);
+    runner.write(&saved, &serde_json::to_string_pretty(config)?, 0o644)?;
+    seed_files(runner, config, &target, wifi)?;
+
+    runner.stage(&format!("Installing {}", distro.name));
+    runner.run(
+        zoi,
+        &[
+            "--yes",
+            "system",
+            "distro",
+            "build",
+            "--target",
+            &target_str,
+            "--config",
+            &system_lua.to_string_lossy()
+        ]
+    )?;
+
+    boot::install(
+        runner,
+        zoi,
+        &target,
+        &boot,
+        &layout,
+        distro,
+        &extras.kernel_params
+    )?;
+
+    if let Some(log) = runner.log_path().map(Path::to_path_buf) {
+        let to = in_target(&target, "/var/log/zoios-installer/install.log");
+        runner.copy(&log, &to)?;
+    }
+    runner.stage(&format!("{} is installed", distro.name));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::StaticNetwork;
+
+    #[test]
+    fn a_fixed_address_becomes_a_networkd_file() {
+        let net = StaticNetwork {
+            interface: "enp1s0".to_string(),
+            address: "192.168.1.15/24".to_string(),
+            gateway: Some("192.168.1.1".to_string()),
+            dns: vec!["9.9.9.9".to_string()]
+        };
+        assert_eq!(
+            static_network_file(&net),
+            concat!(
+                "[Match]\nName=enp1s0\n\n[Network]\n",
+                "Address=192.168.1.15/24\nGateway=192.168.1.1\n",
+                "DNS=9.9.9.9\n"
+            )
+        );
+    }
+
+    /// A dry run of a whole installation changes nothing and needs no root.
+    #[test]
+    fn a_dry_run_shows_the_whole_installation() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
+            device: "/dev/vdz".to_string(),
+            filesystem: crate::config::Filesystem::Ext4,
+            separate_home: false,
+            root_size_gib: 40,
+            encrypt: false
+        }));
+        config.bootloader = Some(crate::config::BootloaderConfig {
+            kind: crate::config::Bootloader::Grub,
+            removable: false,
+            timeout: None
+        });
+        let credentials = Credentials {
+            root_password_hash: Some("$y$x".to_string()),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("mnt");
+        let mut runner = Runner::new(true, Some(&dir.path().join("log")));
+        install(
+            &mut runner,
+            &distro,
+            &config,
+            &credentials,
+            &Options {
+                target: target.clone(),
+                zoi: "zoi".to_string(),
+                uefi: false
+            }
+        )
+        .expect("dry run");
+        assert!(!target.exists(), "a dry run creates nothing");
+        let log = std::fs::read_to_string(dir.path().join("log/install.log"))
+            .expect("log");
+        for step in [
+            "$ wipefs --all --force /dev/vdz",
+            "mkfs.ext4 -F -L root /dev/vdz2",
+            "system distro build --target",
+            "grub-install --target=i386-pc /dev/vdz",
+            "etc/zoi/system.lua (600)"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+    }
+}

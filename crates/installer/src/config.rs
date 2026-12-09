@@ -1,0 +1,604 @@
+//! What to install: the answers to the installer's questions.
+//!
+//! Like archinstall's `user_configuration.json` and `user_credentials.json`,
+//! a configuration is two JSON files: [`InstallConfig`] (everything but
+//! secrets) and [`Credentials`] (password hashes, and the disk encryption
+//! passphrase, which cannot be hashed). Either can be read from a file or a
+//! URL, so an installation can be repeated with `--config` and `--creds`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+
+use crate::distro::Distro;
+
+/// The version of the configuration format.
+pub const CONFIG_VERSION: u32 = 1;
+
+/// The file name a configuration is saved under.
+pub const CONFIG_FILE: &str = "zoios-install.json";
+
+/// The file name credentials are saved under.
+pub const CREDENTIALS_FILE: &str = "zoios-credentials.json";
+
+/// Everything the installer asks, but secrets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstallConfig {
+    /// The configuration format version.
+    #[serde(default = "config_version")]
+    pub version: u32,
+    /// The distribution this was made for (its id), to catch a configuration
+    /// used with another distribution's installer.
+    #[serde(default)]
+    pub distro: String,
+    /// Host name.
+    pub hostname: String,
+    /// Time zone (`Europe/Berlin`).
+    pub timezone: String,
+    /// Locale (`en_US.UTF-8`).
+    pub locale: String,
+    /// Console keymap (`us`).
+    pub keymap: String,
+    /// Synchronise the clock over the network.
+    #[serde(default = "yes")]
+    pub ntp: bool,
+    /// How the disks are set up.
+    #[serde(default)]
+    pub disk: Option<DiskConfig>,
+    /// The bootloader.
+    #[serde(default)]
+    pub bootloader: Option<BootloaderConfig>,
+    /// Swap.
+    #[serde(default)]
+    pub swap: Swap,
+    /// Networking of the installed system.
+    #[serde(default)]
+    pub network: Network,
+    /// The distribution profile (`minimal`, `server`, ...).
+    pub profile: String,
+    /// Which firmware to install.
+    #[serde(default)]
+    pub firmware: Firmware,
+    /// User accounts (their passwords are in [`Credentials`]).
+    #[serde(default)]
+    pub users: Vec<User>,
+    /// Extra packages.
+    #[serde(default)]
+    pub packages: Vec<String>,
+    /// Extra systemd units to enable.
+    #[serde(default)]
+    pub services: Vec<String>,
+    /// Extra registry URLs, beside the distribution's.
+    #[serde(default)]
+    pub registries: Vec<String>
+}
+
+/// The current configuration version.
+fn config_version() -> u32 {
+    CONFIG_VERSION
+}
+
+/// `true`, as a serde default.
+fn yes() -> bool {
+    true
+}
+
+/// How the installation's disks are prepared.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DiskConfig {
+    /// Erase a whole disk and lay it out.
+    WholeDisk(WholeDisk),
+    /// Use filesystems the user prepared and mounted at the mount point
+    /// (archinstall's "pre-mounted configuration").
+    PreMounted
+}
+
+/// A whole disk, erased and laid out by the installer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WholeDisk {
+    /// The disk (`/dev/nvme0n1`).
+    pub device: String,
+    /// The root filesystem.
+    pub filesystem: Filesystem,
+    /// A separate `/home` partition (with btrfs, a subvolume always holds
+    /// it instead).
+    #[serde(default)]
+    pub separate_home: bool,
+    /// The size of `/` in GiB when `/home` is separate.
+    #[serde(default = "default_root_gib")]
+    pub root_size_gib: u64,
+    /// Encrypt `/` (and `/home`) with LUKS2; the passphrase is in
+    /// [`Credentials`].
+    #[serde(default)]
+    pub encrypt: bool
+}
+
+/// The default size of `/` beside a separate `/home`.
+fn default_root_gib() -> u64 {
+    40
+}
+
+/// A filesystem the installer can create.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Filesystem {
+    /// ext4.
+    Ext4,
+    /// btrfs, with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and
+    /// `/.snapshots`, compressed with zstd.
+    Btrfs,
+    /// XFS.
+    Xfs,
+    /// F2FS, for flash storage.
+    F2fs
+}
+
+impl Filesystem {
+    /// Every filesystem, in the order they are offered.
+    pub const ALL: [Self; 4] = [Self::Ext4, Self::Btrfs, Self::Xfs, Self::F2fs];
+
+    /// Its name in `/etc/fstab` and for the distribution's feature packages.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Btrfs => "btrfs",
+            Self::Xfs => "xfs",
+            Self::F2fs => "f2fs"
+        }
+    }
+}
+
+/// A bootloader the installer can set up.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Bootloader {
+    /// systemd-boot (UEFI only), with the ESP at `/boot`.
+    SystemdBoot,
+    /// GRUB, for BIOS or UEFI (with the ESP at `/boot/efi`).
+    Grub
+}
+
+impl Bootloader {
+    /// Its `bootloader({ type = ... })` name in `system.lua`.
+    #[must_use]
+    pub fn system_lua_type(self) -> &'static str {
+        match self {
+            Self::SystemdBoot => "systemd-boot",
+            Self::Grub => "grub2"
+        }
+    }
+
+    /// Its name, shown to people.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SystemdBoot => "systemd-boot",
+            Self::Grub => "GRUB"
+        }
+    }
+}
+
+/// The bootloader and how it is installed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootloaderConfig {
+    /// Which bootloader.
+    #[serde(rename = "type")]
+    pub kind: Bootloader,
+    /// Install to the removable-media path (`EFI/BOOT/BOOTX64.EFI`) without
+    /// an EFI boot entry, for firmware that forgets entries or a disk that
+    /// moves between machines.
+    #[serde(default)]
+    pub removable: bool,
+    /// Seconds the boot menu waits.
+    #[serde(default)]
+    pub timeout: Option<u32>
+}
+
+/// Swap.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Swap {
+    /// Compressed swap in RAM (zram-generator), half the RAM up to 8 GiB.
+    #[default]
+    Zram,
+    /// No swap.
+    None
+}
+
+/// Networking of the installed system.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Network {
+    /// systemd-networkd with DHCP, and iwd for Wi-Fi (Wi-Fi networks the live
+    /// system knows are copied).
+    #[default]
+    Networkd,
+    /// `NetworkManager` (`nmcli`).
+    NetworkManager,
+    /// A fixed address on one interface, with systemd-networkd.
+    Static(StaticNetwork),
+    /// Nothing; configure it after booting.
+    None
+}
+
+/// A fixed network configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StaticNetwork {
+    /// The interface (`enp1s0`).
+    pub interface: String,
+    /// Address with prefix length (`192.168.1.15/24`).
+    pub address: String,
+    /// Default gateway.
+    #[serde(default)]
+    pub gateway: Option<String>,
+    /// DNS servers.
+    #[serde(default)]
+    pub dns: Vec<String>
+}
+
+/// Which firmware to install.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Firmware {
+    /// What this machine's devices and CPU need.
+    #[default]
+    Detect,
+    /// Firmware for every supported device, for a disk that may move.
+    All,
+    /// None, as for a virtual machine.
+    None
+}
+
+/// A user account.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct User {
+    /// Login name.
+    pub name: String,
+    /// May use sudo (member of `wheel`).
+    #[serde(default)]
+    pub sudo: bool,
+    /// Login shell (`/usr/bin/bash` when unset).
+    #[serde(default)]
+    pub shell: Option<String>
+}
+
+/// Passwords: hashes for accounts, the passphrase for disk encryption.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Credentials {
+    /// The root password's hash (yescrypt); `None` leaves root locked.
+    #[serde(default)]
+    pub root_password_hash: Option<String>,
+    /// Each user's password hash, by login name.
+    #[serde(default)]
+    pub users: BTreeMap<String, String>,
+    /// The disk encryption passphrase.
+    #[serde(default)]
+    pub encryption_password: Option<String>
+}
+
+impl InstallConfig {
+    /// A configuration with `distro`'s defaults and nothing chosen yet.
+    #[must_use]
+    pub fn defaults(distro: &Distro) -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            distro: distro.id.clone(),
+            hostname: distro.defaults.hostname.clone(),
+            timezone: distro.defaults.timezone.clone(),
+            locale: distro.defaults.locale.clone(),
+            keymap: distro.defaults.keymap.clone(),
+            ntp: true,
+            disk: None,
+            bootloader: None,
+            swap: Swap::default(),
+            network: Network::default(),
+            profile: distro
+                .default_profile
+                .clone()
+                .or_else(|| distro.profiles.first().map(|p| p.name.clone()))
+                .unwrap_or_default(),
+            firmware: Firmware::default(),
+            users: Vec::new(),
+            packages: Vec::new(),
+            services: Vec::new(),
+            registries: Vec::new()
+        }
+    }
+
+    /// What is missing or contradictory before installing; empty when it
+    /// can be installed. `uefi` is whether this machine booted with UEFI.
+    #[must_use]
+    pub fn problems(
+        &self,
+        credentials: &Credentials,
+        distro: &Distro,
+        uefi: bool
+    ) -> Vec<String> {
+        let mut problems = Vec::new();
+        if !valid_hostname(&self.hostname) {
+            problems.push(format!(
+                "the host name '{}' must be 1-63 letters, digits or -, not \
+                 starting or ending with -",
+                self.hostname
+            ));
+        }
+        match &self.disk {
+            None => problems.push("choose how to set up the disk".to_string()),
+            Some(DiskConfig::WholeDisk(disk)) => {
+                if disk.encrypt
+                    && credentials
+                        .encryption_password
+                        .as_deref()
+                        .is_none_or(str::is_empty)
+                {
+                    problems
+                        .push("disk encryption needs a passphrase".to_string());
+                }
+                if disk.encrypt
+                    && self
+                        .bootloader
+                        .as_ref()
+                        .is_some_and(|b| b.kind == Bootloader::Grub)
+                {
+                    problems.push(
+                        "an encrypted disk needs systemd-boot: GRUB would \
+                         have to read /boot from the encrypted partition"
+                            .to_string()
+                    );
+                }
+                if disk.separate_home
+                    && disk.filesystem != Filesystem::Btrfs
+                    && disk.root_size_gib < 8
+                {
+                    problems.push(
+                        "the root partition needs at least 8 GiB".to_string()
+                    );
+                }
+            }
+            Some(DiskConfig::PreMounted) => {}
+        }
+        match &self.bootloader {
+            None => problems.push("choose a bootloader".to_string()),
+            Some(b) if b.kind == Bootloader::SystemdBoot && !uefi => {
+                problems.push(
+                    "systemd-boot needs UEFI, but this machine started in \
+                     BIOS mode: choose GRUB"
+                        .to_string()
+                );
+            }
+            Some(_) => {}
+        }
+        let has_admin = self.users.iter().any(|u| u.sudo);
+        if credentials.root_password_hash.is_none() && !has_admin {
+            problems.push(
+                "set a root password, or add a user who may use sudo"
+                    .to_string()
+            );
+        }
+        for user in &self.users {
+            if !valid_username(&user.name) {
+                problems.push(format!(
+                    "the user name '{}' must start with a lowercase letter or \
+                     _ and hold only lowercase letters, digits, _ or -",
+                    user.name
+                ));
+            }
+            if user.name == "root" {
+                problems.push(
+                    "root is not a user to add; set its password instead"
+                        .to_string()
+                );
+            }
+        }
+        if !distro.profiles.is_empty()
+            && distro.profile(&self.profile).is_none()
+        {
+            problems.push(format!("there is no profile '{}'", self.profile));
+        }
+        if let Network::Static(net) = &self.network
+            && (net.interface.is_empty() || !net.address.contains('/'))
+        {
+            problems.push(
+                "a fixed address needs an interface and an address with its \
+                 prefix length (192.168.1.15/24)"
+                    .to_string()
+            );
+        }
+        problems
+    }
+
+    /// Writes this configuration and `credentials` into `dir`, the
+    /// credentials readable by their owner only. Returns the two paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be written.
+    pub fn save(
+        &self,
+        credentials: &Credentials,
+        dir: &Path
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+        std::fs::create_dir_all(dir)?;
+        let config_path = dir.join(CONFIG_FILE);
+        std::fs::write(&config_path, serde_json::to_string_pretty(self)?)?;
+        let creds_path = dir.join(CREDENTIALS_FILE);
+        write_private(
+            &creds_path,
+            &serde_json::to_string_pretty(credentials)?
+        )?;
+        Ok((config_path, creds_path))
+    }
+}
+
+/// Writes `contents` to `path`, readable and writable by its owner only.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written.
+pub fn write_private(path: &Path, contents: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.write_all(contents.as_bytes())?;
+    Ok(())
+}
+
+/// Reads JSON from a file path or an `http(s)://` URL (fetched with curl).
+///
+/// # Errors
+///
+/// Returns an error if it cannot be read or is not the expected JSON.
+pub fn read_json<T: serde::de::DeserializeOwned>(source: &str) -> Result<T> {
+    let text =
+        if source.starts_with("http://") || source.starts_with("https://") {
+            let output = std::process::Command::new("curl")
+                .args(["-fsSL", "--retry", "3", source])
+                .output()
+                .context("running curl")?;
+            if !output.status.success() {
+                return Err(anyhow!(
+                    "could not download {source}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            String::from_utf8(output.stdout)?
+        } else {
+            std::fs::read_to_string(source)
+                .with_context(|| format!("reading {source}"))?
+        };
+    serde_json::from_str(&text).with_context(|| format!("parsing {source}"))
+}
+
+/// Whether `name` is a valid host name label.
+#[must_use]
+pub fn valid_hostname(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Whether `name` is a valid login name (as `useradd` accepts by default).
+#[must_use]
+pub fn valid_username(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name.len() <= 32
+        && chars.all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A complete configuration for a UEFI machine.
+    fn complete(distro: &Distro) -> (InstallConfig, Credentials) {
+        let mut config = InstallConfig::defaults(distro);
+        config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
+            device: "/dev/vda".to_string(),
+            filesystem: Filesystem::Btrfs,
+            separate_home: false,
+            root_size_gib: 40,
+            encrypt: true
+        }));
+        config.bootloader = Some(BootloaderConfig {
+            kind: Bootloader::SystemdBoot,
+            removable: false,
+            timeout: Some(3)
+        });
+        config.users.push(User {
+            name: "zaid".to_string(),
+            sudo: true,
+            shell: None
+        });
+        let credentials = Credentials {
+            encryption_password: Some("secret".to_string()),
+            ..Default::default()
+        };
+        (config, credentials)
+    }
+
+    #[test]
+    fn a_complete_configuration_has_no_problems() {
+        let distro = Distro::builtin().expect("distro");
+        let (config, credentials) = complete(&distro);
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn problems_are_reported() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, mut credentials) = complete(&distro);
+        credentials.encryption_password = None;
+        config.users.clear();
+        config.hostname = "-bad".to_string();
+        let problems = config.problems(&credentials, &distro, false);
+        let all = problems.join("\n");
+        assert!(all.contains("passphrase"), "{all}");
+        assert!(all.contains("root password"), "{all}");
+        assert!(all.contains("host name"), "{all}");
+        assert!(all.contains("needs UEFI"), "{all}");
+        // GRUB cannot boot an encrypted disk here.
+        config.bootloader = Some(BootloaderConfig {
+            kind: Bootloader::Grub,
+            removable: false,
+            timeout: None
+        });
+        let all = config.problems(&credentials, &distro, false).join("\n");
+        assert!(all.contains("needs systemd-boot"), "{all}");
+    }
+
+    #[test]
+    fn configuration_round_trips_through_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let distro = Distro::builtin().expect("distro");
+        let (config, credentials) = complete(&distro);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config_path, creds_path) =
+            config.save(&credentials, dir.path()).expect("save");
+        let read: InstallConfig =
+            read_json(&config_path.to_string_lossy()).expect("read");
+        assert_eq!(read, config);
+        let read: Credentials =
+            read_json(&creds_path.to_string_lossy()).expect("read creds");
+        assert_eq!(read, credentials);
+        let mode = std::fs::metadata(&creds_path)
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn names_are_checked() {
+        assert!(valid_hostname("parlex-01"));
+        assert!(!valid_hostname("a.b"));
+        assert!(valid_username("zaid"));
+        assert!(valid_username("_svc"));
+        assert!(!valid_username("Zaid"));
+        assert!(!valid_username("1abc"));
+    }
+}

@@ -1,0 +1,30 @@
+//! zoios-installer: a guided installer for `ZoiOS` distributions.
+//!
+//! Like archinstall for Arch Linux, it asks for the disk layout, bootloader,
+//! accounts, network and packages in a menu (or reads them from a saved
+//! configuration), then installs: it partitions and formats, writes the new
+//! system's `system.lua`, runs `zoi system distro build` into the mounted
+//! target and installs the bootloader. Parlex Linux is the built-in
+//! distribution; another `ZoiOS` distribution describes itself in a YAML file
+//! ([`distro`]) and uses the same installer.
+//!
+//! The modules are usable on their own, to script an installation.
+
+/// The new system's bootloader, initramfs and kernel command line.
+pub mod boot;
+/// The installation's configuration and credentials.
+pub mod config;
+/// Disks: listing, laying out, reading a mounted layout.
+pub mod disk;
+/// The distribution being installed.
+pub mod distro;
+/// What the machine is: UEFI or BIOS, firmware, Wi-Fi.
+pub mod hardware;
+/// The installation itself.
+pub mod install;
+/// Running (or showing, in a dry run) the installation's steps.
+pub mod run;
+/// The new system's `system.lua`.
+pub mod system_lua;
+/// The guided, menu-driven installer.
+pub mod tui;

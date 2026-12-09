@@ -128,6 +128,30 @@ Manage sensitive information like passwords, API keys, and ZoiSEC master keys.
 
 ---
 
+## Installing with `zoios-installer`
+
+`zoios-installer` is the guided installer of the live system, like archinstall: a menu of every choice (keyboard layout, locale, disk layout and encryption, swap, bootloader, hostname, root password, users, profile, network, extra packages, time zone, firmware), and nothing is written to a disk until **Install** is confirmed. On Parlex Linux it is also available as `parlex-installer`, `parlexinstall` and `zoiosinstall`.
+
+```sh
+zoios-installer                 # guided
+zoios-installer --dry-run       # show every step of the installation, change nothing
+zoios-installer --config zoios-install.json --creds zoios-credentials.json --silent
+zoios-installer --list-disks
+```
+
+What it does:
+
+1. Partitions a whole disk (GPT: an EFI system partition, or a BIOS boot partition for GRUB on BIOS, then `/`, and `/home` if separate), optionally as LUKS2 volumes, and creates ext4, btrfs (with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`), XFS or F2FS filesystems. Or it uses filesystems you partitioned and mounted at `/mnt` yourself.
+2. Writes the new system's `/etc/zoi/system.lua` from your answers, with `kernel_params` naming the root filesystem (and the LUKS volumes to unlock), and the files packages do not provide: sudoers for `wheel`, zram swap, network files, and the Wi-Fi networks iwd knows on the live system.
+3. Runs `zoi system distro build` into `/mnt`.
+4. Generates the initramfs and installs systemd-boot (UEFI; the ESP is `/boot`) or GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) from inside the new system.
+
+An encrypted disk needs systemd-boot. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
+
+### Other ZoiOS distributions
+
+What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, and default answers. `zoios-installer` reads `--distro`, `/etc/zoios-installer/distro.yaml` or `/usr/share/zoios-installer/distro.yaml`, and otherwise uses the built-in Parlex Linux definition ([`crates/installer/distros/parlex.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/installer/distros/parlex.yaml)) as an example to start from.
+
 ## Declarative Configuration
 
 ZoiOS uses two primary Lua files to manage its state:

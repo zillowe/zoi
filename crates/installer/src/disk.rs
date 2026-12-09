@@ -1,0 +1,822 @@
+//! Disks: listing them, laying one out, and reading a layout the user
+//! mounted.
+//!
+//! A whole disk gets a GPT with, in order: an EFI system partition (UEFI) or
+//! a 1 MiB BIOS boot partition (GRUB on BIOS), then `/`, then `/home` when it
+//! is separate. `/` (and `/home`) can be LUKS2 volumes. btrfs gets
+//! subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
+
+use crate::config::{Bootloader, Filesystem, WholeDisk};
+use crate::run::Runner;
+
+/// A disk the installer can use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disk {
+    /// Device path (`/dev/nvme0n1`).
+    pub path: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// Model, if the kernel reports one.
+    pub model: String,
+    /// Removable (a USB stick).
+    pub removable: bool,
+    /// How it is attached (`nvme`, `sata`, `usb`, ...).
+    pub transport: String
+}
+
+impl Disk {
+    /// A one-line description: `/dev/sda  500.1 GB  Samsung SSD (sata)`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut text = format!("{}  {}", self.path, human_size(self.size));
+        if !self.model.is_empty() {
+            text.push_str("  ");
+            text.push_str(&self.model);
+        }
+        if !self.transport.is_empty() {
+            let _ = write!(text, " ({})", self.transport);
+        }
+        if self.removable {
+            text.push_str(" [removable]");
+        }
+        text
+    }
+}
+
+/// `bytes` in GB (decimal, as disks are sold).
+#[must_use]
+pub fn human_size(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let gb = bytes as f64 / 1e9;
+    if gb >= 1000.0 {
+        format!("{:.1} TB", gb / 1000.0)
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+/// `lsblk --json` output.
+#[derive(Debug, Deserialize)]
+struct Lsblk {
+    /// The devices.
+    blockdevices: Vec<LsblkDevice>
+}
+
+/// One device in `lsblk --json` output.
+#[derive(Debug, Deserialize)]
+struct LsblkDevice {
+    /// Device path.
+    path: String,
+    /// Size in bytes.
+    #[serde(default)]
+    size: Option<u64>,
+    /// Model.
+    #[serde(default)]
+    model: Option<String>,
+    /// `disk`, `part`, `rom`, `loop`, ...
+    #[serde(rename = "type")]
+    kind: String,
+    /// Removable.
+    #[serde(default)]
+    rm: bool,
+    /// Read-only.
+    #[serde(default)]
+    ro: bool,
+    /// Transport.
+    #[serde(default)]
+    tran: Option<String>,
+    /// Where it (or a partition, in `children`) is mounted.
+    #[serde(default)]
+    mountpoints: Vec<Option<String>>,
+    /// Partitions and devices built on it.
+    #[serde(default)]
+    children: Vec<LsblkDevice>
+}
+
+impl LsblkDevice {
+    /// Every mount point of this device and what is built on it.
+    fn all_mountpoints(&self) -> Vec<String> {
+        let mut found: Vec<String> =
+            self.mountpoints.iter().flatten().cloned().collect();
+        for child in &self.children {
+            found.extend(child.all_mountpoints());
+        }
+        found
+    }
+}
+
+/// Parses `lsblk -J -b -o PATH,SIZE,MODEL,TYPE,RM,RO,TRAN,MOUNTPOINTS`
+/// output into the disks an installation can go to: writable whole disks
+/// with nothing mounted (which leaves out the live system's own medium).
+///
+/// # Errors
+///
+/// Returns an error if the output is not lsblk's JSON.
+pub fn parse_disks(json: &str) -> Result<Vec<Disk>> {
+    let lsblk: Lsblk = serde_json::from_str(json).context("parsing lsblk")?;
+    Ok(lsblk
+        .blockdevices
+        .into_iter()
+        .filter(|d| d.kind == "disk" && !d.ro && d.all_mountpoints().is_empty())
+        .map(|d| Disk {
+            path: d.path,
+            size: d.size.unwrap_or(0),
+            model: d.model.unwrap_or_default().trim().to_string(),
+            removable: d.rm,
+            transport: d.tran.unwrap_or_default()
+        })
+        .collect())
+}
+
+/// The disks an installation can go to.
+///
+/// # Errors
+///
+/// Returns an error if `lsblk` fails.
+pub fn list_disks() -> Result<Vec<Disk>> {
+    let json = Runner::query(
+        "lsblk",
+        &[
+            "--json",
+            "--bytes",
+            "--tree",
+            "-o",
+            "PATH,SIZE,MODEL,TYPE,RM,RO,TRAN,MOUNTPOINTS"
+        ]
+    )?;
+    parse_disks(&json)
+}
+
+/// The path of partition `number` on `disk`: `/dev/sda2`, but
+/// `/dev/nvme0n1p2` when the disk name ends in a digit.
+#[must_use]
+pub fn partition_path(disk: &str, number: u32) -> String {
+    if disk.ends_with(|c: char| c.is_ascii_digit()) {
+        format!("{disk}p{number}")
+    } else {
+        format!("{disk}{number}")
+    }
+}
+
+/// A filesystem of the installed system, for `/etc/fstab`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedFs {
+    /// What to mount: `UUID=...` or `/dev/mapper/root`.
+    pub device: String,
+    /// Where, in the installed system (`/`, `/home`).
+    pub mount: String,
+    /// Filesystem type.
+    pub fstype: String,
+    /// Mount options.
+    pub options: String
+}
+
+/// A LUKS volume the installed system unlocks at boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuksVolume {
+    /// The UUID of the LUKS partition.
+    pub uuid: String,
+    /// Its `/dev/mapper` name.
+    pub name: String
+}
+
+/// The installation's disks, set up and mounted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Layout {
+    /// The filesystems, `/` first.
+    pub filesystems: Vec<MountedFs>,
+    /// The root filesystem's device for `root=` (`UUID=...` or
+    /// `/dev/mapper/root`).
+    pub root_device: String,
+    /// The root filesystem type.
+    pub root_fstype: String,
+    /// The btrfs subvolume holding `/`, if any.
+    pub root_subvolume: Option<String>,
+    /// LUKS volumes to unlock at boot.
+    pub luks: Vec<LuksVolume>,
+    /// Where the EFI system partition is mounted in the installed system
+    /// (`/boot` or `/boot/efi`).
+    pub esp: Option<String>,
+    /// The disk GRUB goes to on BIOS machines.
+    pub boot_disk: Option<String>
+}
+
+/// The UUID of the filesystem or LUKS header on `device`; a placeholder in
+/// a dry run, where nothing was created.
+fn uuid_of(runner: &Runner, device: &str) -> Result<String> {
+    if runner.dry_run() {
+        return Ok(format!("<UUID of {device}>"));
+    }
+    let uuid = Runner::query("blkid", &["-s", "UUID", "-o", "value", device])?
+        .trim()
+        .to_string();
+    if uuid.is_empty() {
+        return Err(anyhow!("{device} has no UUID"));
+    }
+    Ok(uuid)
+}
+
+/// The btrfs subvolumes created, and where they are mounted.
+const BTRFS_SUBVOLUMES: &[(&str, &str)] = &[
+    ("@", "/"),
+    ("@home", "/home"),
+    ("@log", "/var/log"),
+    ("@cache", "/var/cache"),
+    ("@snapshots", "/.snapshots")
+];
+
+/// The mount options of btrfs subvolumes.
+const BTRFS_OPTIONS: &str = "compress=zstd,noatime";
+
+/// GPT partition type of a Linux root partition on x86-64.
+const ROOT_TYPE: &str = "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709";
+
+/// GPT partition type of a `/home` partition.
+const HOME_TYPE: &str = "933AC7E1-2EB4-4F13-B844-0E14E2AEF915";
+
+/// GPT partition type of a BIOS boot partition (GRUB's core image).
+const BIOS_BOOT_TYPE: &str = "21686148-6947-6649-6E6F-744E65656246";
+
+/// The sfdisk script laying out `disk`, and the partition numbers of the
+/// ESP (or BIOS boot partition), `/` and `/home`.
+#[must_use]
+pub fn partition_script(
+    disk: &WholeDisk,
+    uefi: bool
+) -> (String, u32, u32, Option<u32>) {
+    let mut script = String::from("label: gpt\n");
+    if uefi {
+        script.push_str("size=1GiB, type=U, name=\"ESP\"\n");
+    } else {
+        let _ = writeln!(
+            script,
+            "size=1MiB, type={BIOS_BOOT_TYPE}, name=\"BIOS boot\""
+        );
+    }
+    let separate_home =
+        disk.separate_home && disk.filesystem != Filesystem::Btrfs;
+    if separate_home {
+        let _ = writeln!(
+            script,
+            "size={}GiB, type={ROOT_TYPE}, name=\"root\"",
+            disk.root_size_gib
+        );
+        let _ = writeln!(script, "type={HOME_TYPE}, name=\"home\"");
+        (script, 1, 2, Some(3))
+    } else {
+        let _ = writeln!(script, "type={ROOT_TYPE}, name=\"root\"");
+        (script, 1, 2, None)
+    }
+}
+
+/// Creates a filesystem of type `fs` labelled `label` on `device`.
+fn mkfs(
+    runner: &mut Runner,
+    fs: Filesystem,
+    label: &str,
+    device: &str
+) -> Result<()> {
+    match fs {
+        Filesystem::Ext4 => {
+            runner.run("mkfs.ext4", &["-F", "-L", label, device])
+        }
+        Filesystem::Btrfs => {
+            runner.run("mkfs.btrfs", &["-f", "-L", label, device])
+        }
+        Filesystem::Xfs => runner.run("mkfs.xfs", &["-f", "-L", label, device]),
+        Filesystem::F2fs => {
+            runner.run("mkfs.f2fs", &["-f", "-l", label, device])
+        }
+    }
+}
+
+/// Opens `partition` as LUKS2 volume `name` after formatting it with
+/// `passphrase`. Returns the volume's device and its LUKS details.
+fn luks(
+    runner: &mut Runner,
+    partition: &str,
+    name: &str,
+    passphrase: &str
+) -> Result<(String, LuksVolume)> {
+    runner.run_with_secret(
+        "cryptsetup",
+        &[
+            "luksFormat",
+            "--type",
+            "luks2",
+            "--batch-mode",
+            "--key-file=-",
+            partition
+        ],
+        passphrase
+    )?;
+    runner.run_with_secret(
+        "cryptsetup",
+        &["open", "--key-file=-", partition, name],
+        passphrase
+    )?;
+    let uuid = uuid_of(runner, partition)?;
+    Ok((
+        format!("/dev/mapper/{name}"),
+        LuksVolume {
+            uuid,
+            name: name.to_string()
+        }
+    ))
+}
+
+/// Erases `disk` and lays it out, mounting the result at `target`. `uefi`
+/// and `bootloader` decide the boot partition; `passphrase` encrypts `/`
+/// (and `/home`) when the disk asks for it.
+///
+/// # Errors
+///
+/// Returns an error if the disk is in use or a step fails.
+pub fn set_up_whole_disk(
+    runner: &mut Runner,
+    disk: &WholeDisk,
+    uefi: bool,
+    bootloader: Bootloader,
+    passphrase: Option<&str>,
+    target: &Path
+) -> Result<Layout> {
+    let in_use = list_disks()
+        .is_ok_and(|disks| !disks.iter().any(|d| d.path == disk.device));
+    if in_use && !runner.dry_run() {
+        return Err(anyhow!(
+            "{} is in use (something on it is mounted) or is not a writable \
+             disk",
+            disk.device
+        ));
+    }
+    let target_str = target.to_string_lossy().into_owned();
+    let (script, boot_part, root_part, home_part) =
+        partition_script(disk, uefi);
+
+    runner.stage(&format!("Partitioning {}", disk.device));
+    runner.run("wipefs", &["--all", "--force", &disk.device])?;
+    runner.run_with_input(
+        "sfdisk",
+        &[
+            "--wipe",
+            "always",
+            "--wipe-partitions",
+            "always",
+            &disk.device
+        ],
+        &script
+    )?;
+    runner.run("udevadm", &["settle"])?;
+
+    let mut layout = Layout::default();
+    let root_partition = partition_path(&disk.device, root_part);
+    let home_partition = home_part.map(|n| partition_path(&disk.device, n));
+
+    let passphrase = if disk.encrypt {
+        Some(
+            passphrase
+                .ok_or_else(|| anyhow!("disk encryption needs a passphrase"))?
+        )
+    } else {
+        None
+    };
+
+    runner.stage("Creating filesystems");
+    let root_device = match passphrase {
+        Some(secret) => {
+            let (device, volume) =
+                luks(runner, &root_partition, "root", secret)?;
+            layout.luks.push(volume);
+            device
+        }
+        None => root_partition.clone()
+    };
+    let home_device = match (&home_partition, passphrase) {
+        (Some(part), Some(secret)) => {
+            let (device, volume) = luks(runner, part, "home", secret)?;
+            layout.luks.push(volume);
+            Some(device)
+        }
+        (Some(part), None) => Some(part.clone()),
+        (None, _) => None
+    };
+
+    mkfs(runner, disk.filesystem, "root", &root_device)?;
+    if let Some(home) = &home_device {
+        mkfs(runner, disk.filesystem, "home", home)?;
+    }
+    let boot_partition = partition_path(&disk.device, boot_part);
+    if uefi {
+        runner.run("mkfs.fat", &["-F", "32", "-n", "ESP", &boot_partition])?;
+    }
+
+    let fs_name = disk.filesystem.name().to_string();
+    let root_uuid = uuid_of(runner, &root_device)?;
+    // An encrypted root is named by its mapper device (the initramfs
+    // creates it), a plain one by its filesystem UUID.
+    let root_ref = if passphrase.is_some() {
+        root_device.clone()
+    } else {
+        format!("UUID={root_uuid}")
+    };
+    layout.root_device.clone_from(&root_ref);
+    layout.root_fstype.clone_from(&fs_name);
+
+    runner.stage(&format!("Mounting at {target_str}"));
+    if disk.filesystem == Filesystem::Btrfs {
+        runner.run("mount", &[&root_device, &target_str])?;
+        for (subvolume, _) in BTRFS_SUBVOLUMES {
+            runner.run(
+                "btrfs",
+                &["subvolume", "create", &format!("{target_str}/{subvolume}")]
+            )?;
+        }
+        runner.run("umount", &[&target_str])?;
+        for (subvolume, mount) in BTRFS_SUBVOLUMES {
+            let dir = format!("{}{}", target_str.trim_end_matches('/'), mount);
+            let options = format!("subvol={subvolume},{BTRFS_OPTIONS}");
+            if *mount != "/" {
+                runner.run("mkdir", &["-p", &dir])?;
+            }
+            runner.run("mount", &["-o", &options, &root_device, &dir])?;
+            layout.filesystems.push(MountedFs {
+                device: root_ref.clone(),
+                mount: (*mount).to_string(),
+                fstype: fs_name.clone(),
+                options
+            });
+        }
+        layout.root_subvolume = Some("@".to_string());
+    } else {
+        runner.run("mount", &[&root_device, &target_str])?;
+        layout.filesystems.push(MountedFs {
+            device: root_ref,
+            mount: "/".to_string(),
+            fstype: fs_name.clone(),
+            options: "defaults,noatime".to_string()
+        });
+        if let Some(home) = &home_device {
+            let dir = format!("{}/home", target_str.trim_end_matches('/'));
+            runner.run("mkdir", &["-p", &dir])?;
+            runner.run("mount", &[home, &dir])?;
+            let home_ref = if passphrase.is_some() {
+                home.clone()
+            } else {
+                format!("UUID={}", uuid_of(runner, home)?)
+            };
+            layout.filesystems.push(MountedFs {
+                device: home_ref,
+                mount: "/home".to_string(),
+                fstype: fs_name.clone(),
+                options: "defaults,noatime".to_string()
+            });
+        }
+    }
+
+    if uefi {
+        let esp = match bootloader {
+            Bootloader::SystemdBoot => "/boot",
+            Bootloader::Grub => "/boot/efi"
+        };
+        let dir = format!("{}{esp}", target_str.trim_end_matches('/'));
+        runner.run("mkdir", &["-p", &dir])?;
+        runner.run("mount", &["-o", "umask=0077", &boot_partition, &dir])?;
+        layout.filesystems.push(MountedFs {
+            device: format!("UUID={}", uuid_of(runner, &boot_partition)?),
+            mount: esp.to_string(),
+            fstype: "vfat".to_string(),
+            options: "umask=0077".to_string()
+        });
+        layout.esp = Some(esp.to_string());
+    } else {
+        layout.boot_disk = Some(disk.device.clone());
+    }
+    Ok(layout)
+}
+
+/// `findmnt --json` output.
+#[derive(Debug, Deserialize)]
+struct Findmnt {
+    /// The mounts.
+    filesystems: Vec<FindmntEntry>
+}
+
+/// One mount in `findmnt --json` output.
+#[derive(Debug, Deserialize)]
+struct FindmntEntry {
+    /// Mount point.
+    target: String,
+    /// Device, with `[/subvolume]` for btrfs subvolumes.
+    source: String,
+    /// Filesystem type.
+    fstype: String,
+    /// Mount options.
+    #[serde(default)]
+    options: String,
+    /// Filesystem UUID.
+    #[serde(default)]
+    uuid: Option<String>,
+    /// Mounts below it.
+    #[serde(default)]
+    children: Vec<FindmntEntry>
+}
+
+/// Filesystem types that are not disks (`/proc`, `/run`, ...).
+const VIRTUAL_FS: &[&str] = &[
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "tmpfs",
+    "efivarfs",
+    "cgroup2",
+    "securityfs",
+    "debugfs",
+    "tracefs",
+    "fusectl",
+    "configfs",
+    "overlay",
+    "squashfs",
+    "autofs",
+    "mqueue",
+    "hugetlbfs",
+    "binfmt_misc",
+    "pstore",
+    "bpf"
+];
+
+/// Mount options not worth keeping in `/etc/fstab` (they are defaults, or
+/// change between mounts).
+fn fstab_options(options: &str) -> String {
+    let kept: Vec<&str> = options
+        .split(',')
+        .filter(|o| {
+            !matches!(*o, "rw" | "relatime" | "seclabel")
+                && !o.starts_with("subvolid=")
+                && !o.starts_with("space_cache")
+        })
+        .collect();
+    if kept.is_empty() {
+        "defaults".to_string()
+    } else {
+        kept.join(",")
+    }
+}
+
+/// Reads a layout the user mounted at `target` from `findmnt` JSON,
+/// with the device and LUKS details `inspect` finds (`lsblk` and `blkid`
+/// queries; replaced in tests).
+///
+/// # Errors
+///
+/// Returns an error if nothing is mounted at `target`.
+pub fn parse_mounted(
+    json: &str,
+    target: &Path,
+    inspect: &dyn Fn(&str) -> Option<DeviceInfo>
+) -> Result<Layout> {
+    /// Flattens the mount tree.
+    fn walk(entry: FindmntEntry, out: &mut Vec<FindmntEntry>) {
+        let mut entry = entry;
+        let children = std::mem::take(&mut entry.children);
+        out.push(entry);
+        for child in children {
+            walk(child, out);
+        }
+    }
+    let findmnt: Findmnt =
+        serde_json::from_str(json).context("parsing findmnt")?;
+    let mut mounts = Vec::new();
+    for entry in findmnt.filesystems {
+        walk(entry, &mut mounts);
+    }
+    let target = target.to_string_lossy();
+    let target = target.trim_end_matches('/');
+    let mut layout = Layout::default();
+    for mount in mounts {
+        if VIRTUAL_FS.contains(&mount.fstype.as_str()) {
+            continue;
+        }
+        let Some(inside) = mount.target.strip_prefix(target) else {
+            continue;
+        };
+        let inside = if inside.is_empty() { "/" } else { inside }.to_string();
+        let source = mount.source.split('[').next().unwrap_or(&mount.source);
+        let info = inspect(source).unwrap_or_default();
+        let device = if let Some(name) = &info.crypt_name {
+            if let Some(uuid) = &info.luks_uuid
+                && !layout.luks.iter().any(|l| &l.uuid == uuid)
+            {
+                layout.luks.push(LuksVolume {
+                    uuid: uuid.clone(),
+                    name: name.clone()
+                });
+            }
+            source.to_string()
+        } else {
+            mount
+                .uuid
+                .as_ref()
+                .map_or_else(|| source.to_string(), |u| format!("UUID={u}"))
+        };
+        if inside == "/" {
+            layout.root_device.clone_from(&device);
+            layout.root_fstype.clone_from(&mount.fstype);
+            layout.root_subvolume = mount
+                .options
+                .split(',')
+                .find_map(|o| o.strip_prefix("subvol="))
+                .map(|s| s.trim_start_matches('/').to_string());
+            layout.boot_disk.clone_from(&info.disk);
+        }
+        if (inside == "/boot" || inside == "/boot/efi" || inside == "/efi")
+            && mount.fstype == "vfat"
+        {
+            layout.esp = Some(inside.clone());
+        }
+        layout.filesystems.push(MountedFs {
+            device,
+            mount: inside,
+            fstype: mount.fstype.clone(),
+            options: fstab_options(&mount.options)
+        });
+    }
+    if layout.root_device.is_empty() {
+        return Err(anyhow!(
+            "nothing is mounted at {target}: partition the disk (cfdisk, \
+             gdisk, parted), create the filesystems and mount the new / \
+             there, with the other filesystems under it"
+        ));
+    }
+    layout.filesystems.sort_by_key(|a| a.mount.len());
+    Ok(layout)
+}
+
+/// What the installer needs to know about a mounted device.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Its `/dev/mapper` name, when it is an opened LUKS volume.
+    pub crypt_name: Option<String>,
+    /// The UUID of the LUKS partition under it.
+    pub luks_uuid: Option<String>,
+    /// The whole disk it is on.
+    pub disk: Option<String>
+}
+
+/// Finds out about `device` with `lsblk` and `blkid`.
+#[must_use]
+pub fn inspect_device(device: &str) -> Option<DeviceInfo> {
+    let kind = Runner::query("lsblk", &["-ndo", "TYPE", device]).ok()?;
+    let mut info = DeviceInfo::default();
+    // The partition the filesystem (or the LUKS volume) is on.
+    let mut partition = device.to_string();
+    if kind.trim() == "crypt" {
+        info.crypt_name = Path::new(device)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let parent =
+            Runner::query("lsblk", &["-ndo", "PKNAME", device]).ok()?;
+        partition = format!("/dev/{}", parent.trim());
+        info.luks_uuid =
+            Runner::query("blkid", &["-s", "UUID", "-o", "value", &partition])
+                .ok()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty());
+    }
+    info.disk = Runner::query("lsblk", &["-ndo", "PKNAME", &partition])
+        .ok()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("/dev/{d}"));
+    Some(info)
+}
+
+/// Reads the layout mounted at `target`.
+///
+/// # Errors
+///
+/// Returns an error if nothing is mounted there.
+pub fn read_mounted(target: &Path) -> Result<Layout> {
+    let target_str = target.to_string_lossy();
+    let json = Runner::query(
+        "findmnt",
+        &[
+            "--json",
+            "-R",
+            "-o",
+            "TARGET,SOURCE,FSTYPE,OPTIONS,UUID",
+            &target_str
+        ]
+    )
+    .map_err(|_| {
+        anyhow!(
+            "nothing is mounted at {target_str}: mount the new system's / \
+             there first"
+        )
+    })?;
+    parse_mounted(&json, target, &inspect_device)
+}
+
+/// The mount point the installer works in.
+#[must_use]
+pub fn default_target() -> PathBuf {
+    PathBuf::from("/mnt")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partitions_are_named_after_their_disk() {
+        assert_eq!(partition_path("/dev/sda", 2), "/dev/sda2");
+        assert_eq!(partition_path("/dev/nvme0n1", 1), "/dev/nvme0n1p1");
+        assert_eq!(partition_path("/dev/mmcblk0", 3), "/dev/mmcblk0p3");
+    }
+
+    #[test]
+    fn only_free_writable_disks_are_offered() {
+        let json = r#"{"blockdevices":[
+          {"path":"/dev/sda","size":500107862016,"model":"Samsung SSD ","type":"disk","rm":false,"ro":false,"tran":"sata","mountpoints":[null],
+           "children":[{"path":"/dev/sda1","size":1,"type":"part","mountpoints":[null]}]},
+          {"path":"/dev/sdb","size":16000000000,"model":"USB","type":"disk","rm":true,"ro":false,"tran":"usb","mountpoints":[null],
+           "children":[{"path":"/dev/sdb1","size":1,"type":"part","mountpoints":["/run/initramfs/live"]}]},
+          {"path":"/dev/sr0","size":1,"type":"rom","rm":true,"ro":true,"mountpoints":[null]},
+          {"path":"/dev/loop0","size":1,"type":"loop","rm":false,"ro":true,"mountpoints":["/run/rootfsbase"]}
+        ]}"#;
+        let disks = parse_disks(json).expect("parses");
+        assert_eq!(disks.len(), 1);
+        let disk = disks.first().expect("one disk");
+        assert_eq!(disk.path, "/dev/sda");
+        assert_eq!(disk.describe(), "/dev/sda  500.1 GB  Samsung SSD (sata)");
+    }
+
+    #[test]
+    fn partition_scripts_follow_firmware_and_layout() {
+        let mut disk = WholeDisk {
+            device: "/dev/vda".to_string(),
+            filesystem: Filesystem::Ext4,
+            separate_home: true,
+            root_size_gib: 30,
+            encrypt: false
+        };
+        let (script, boot, root, home) = partition_script(&disk, true);
+        assert!(
+            script.starts_with("label: gpt\nsize=1GiB, type=U"),
+            "{script}"
+        );
+        assert!(script.contains("size=30GiB"), "{script}");
+        assert_eq!((boot, root, home), (1, 2, Some(3)));
+        disk.filesystem = Filesystem::Btrfs;
+        let (script, _, _, home) = partition_script(&disk, false);
+        assert!(script.contains(BIOS_BOOT_TYPE), "{script}");
+        assert_eq!(home, None, "btrfs keeps /home in a subvolume");
+    }
+
+    #[test]
+    fn a_mounted_layout_is_read_back() {
+        let json = r#"{"filesystems":[{"target":"/mnt","source":"/dev/mapper/root[/@]","fstype":"btrfs","options":"rw,relatime,compress=zstd:3,space_cache=v2,subvolid=256,subvol=/@","uuid":"aaaa",
+          "children":[
+            {"target":"/mnt/boot","source":"/dev/vda1","fstype":"vfat","options":"rw,relatime,fmask=0077","uuid":"BBBB-CCCC"},
+            {"target":"/mnt/home","source":"/dev/mapper/root[/@home]","fstype":"btrfs","options":"rw,subvol=/@home","uuid":"aaaa"},
+            {"target":"/mnt/proc","source":"proc","fstype":"proc","options":"rw","uuid":null}
+          ]}]}"#;
+        let inspect = |dev: &str| {
+            (dev == "/dev/mapper/root").then(|| DeviceInfo {
+                crypt_name: Some("root".to_string()),
+                luks_uuid: Some("luks-uuid".to_string()),
+                disk: Some("/dev/vda".to_string())
+            })
+        };
+        let layout =
+            parse_mounted(json, Path::new("/mnt"), &inspect).expect("layout");
+        assert_eq!(layout.root_device, "/dev/mapper/root");
+        assert_eq!(layout.root_subvolume.as_deref(), Some("@"));
+        assert_eq!(layout.esp.as_deref(), Some("/boot"));
+        assert_eq!(
+            layout.luks,
+            vec![LuksVolume {
+                uuid: "luks-uuid".to_string(),
+                name: "root".to_string()
+            }]
+        );
+        let mounts: Vec<&str> = layout
+            .filesystems
+            .iter()
+            .map(|f| f.mount.as_str())
+            .collect();
+        assert_eq!(mounts, ["/", "/boot", "/home"]);
+        let root = layout.filesystems.first().expect("root");
+        assert_eq!(root.options, "compress=zstd:3,subvol=/@");
+        assert!(
+            parse_mounted(r#"{"filesystems":[]}"#, Path::new("/mnt"), &inspect)
+                .is_err()
+        );
+    }
+}

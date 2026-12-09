@@ -1,0 +1,37 @@
+[package]
+name = "zoios-installer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Guided installer for ZoiOS distributions such as Parlex Linux"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+publish = false
+
+[lib]
+name = "zoios_installer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zoios-installer"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+zoi-core.workspace = true
+zoi-system.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+colored.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

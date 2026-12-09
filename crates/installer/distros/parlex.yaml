@@ -1,0 +1,82 @@
+# The distribution zoios-installer installs when no other is given: Parlex
+# Linux. Another ZoiOS distribution ships its own file like this one as
+# /usr/share/zoios-installer/distro.yaml (or passes --distro).
+
+name: Parlex Linux
+# Used for the bootloader's EFI directory and boot menu entries.
+id: parlex
+
+# Always installed.
+base_packages:
+  - "@core/parlex"
+
+# Extra registries the live system adds (zoi sync add) before installing;
+# the installed system gets them too. The official registry is always there.
+registries: []
+
+profiles:
+  - name: minimal
+    description: The base system only
+    packages: []
+  - name: server
+    description: OpenSSH server running at boot, and console tools
+    packages:
+      - "@main/tmux"
+      - "@main/htop"
+    services:
+      - sshd.service
+  - name: development
+    description: The build toolchain (GCC, make, autotools, pkgconf) and Git
+    packages:
+      - "@core/base:dev"
+      - "@core/git"
+default_profile: minimal
+
+# The packages a choice in the installer needs. Keys the installer knows:
+# ext4, btrfs, xfs, f2fs, vfat, luks, zram, wifi, networkmanager, grub,
+# grub-efi, systemd-boot, sudo, ssh.
+features:
+  ext4: ["@core/e2fsprogs"]
+  btrfs: ["@core/btrfs-progs"]
+  xfs: ["@core/xfsprogs"]
+  f2fs: ["@core/f2fs-tools"]
+  vfat: ["@core/dosfstools"]
+  luks: ["@core/cryptsetup"]
+  zram: ["@core/zram-generator"]
+  wifi: ["@core/iwd", "@core/wireless-regdb"]
+  networkmanager: ["@core/networkmanager"]
+  grub: ["@core/grub"]
+  grub-efi: ["@core/grub", "@core/efibootmgr"]
+  systemd-boot: ["@core/systemd"]
+  sudo: ["@core/sudo"]
+  ssh: ["@core/openssh"]
+
+# Firmware: everything, or what the machine's devices need.
+firmware:
+  all: ["@core/linux-firmware"]
+  # PCI vendor IDs (from /sys/bus/pci/devices/*/vendor).
+  pci_vendors:
+    "0x8086": ["@core/linux-firmware:intel"]
+    "0x1002": ["@core/linux-firmware:amdgpu", "@core/linux-firmware:radeon"]
+    "0x1022": ["@core/linux-firmware:amd"]
+    "0x10de": ["@core/linux-firmware:nvidia"]
+    "0x10ec": ["@core/linux-firmware:realtek"]
+    "0x168c": ["@core/linux-firmware:atheros"]
+    "0x17cb": ["@core/linux-firmware:qcom"]
+    "0x14e4": ["@core/linux-firmware:broadcom"]
+    "0x14c3": ["@core/linux-firmware:mediatek"]
+    "0x11ab": ["@core/linux-firmware:marvell"]
+    "0x1b4b": ["@core/linux-firmware:marvell"]
+    "0x15b3": ["@core/linux-firmware:mellanox"]
+    "0x1077": ["@core/linux-firmware:qlogic"]
+    "0x1013": ["@core/linux-firmware:cirrus"]
+    "0x104c": ["@core/linux-firmware:ti"]
+  # CPU vendors (vendor_id in /proc/cpuinfo): microcode.
+  cpu_vendors:
+    AuthenticAMD: ["@core/linux-firmware:amd_ucode"]
+
+defaults:
+  hostname: parlex
+  timezone: UTC
+  locale: en_US.UTF-8
+  keymap: us

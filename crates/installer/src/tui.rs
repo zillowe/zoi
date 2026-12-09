@@ -1,0 +1,1288 @@
+//! The guided installer: a menu of every choice, like archinstall's.
+//!
+//! Each line of the main menu is a choice and what is chosen; Enter changes
+//! it. Lists filter as you type. Nothing is written to a disk until
+//! "Install" is confirmed.
+
+use std::io::{self, Stdout};
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, Borders, List, ListItem, ListState, Paragraph, Wrap
+};
+
+use crate::config::{
+    Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
+    Firmware, InstallConfig, Network, StaticNetwork, Swap, User, WholeDisk
+};
+use crate::distro::Distro;
+use crate::{disk, hardware};
+
+/// The terminal, restored when dropped.
+struct Screen {
+    /// The ratatui terminal.
+    terminal: Terminal<CrosstermBackend<Stdout>>
+}
+
+impl Screen {
+    /// Switches to the full-screen interface.
+    fn open() -> Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        Ok(Self {
+            terminal: Terminal::new(CrosstermBackend::new(stdout))?
+        })
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+    }
+}
+
+/// The next key pressed.
+fn next_key() -> Result<event::KeyEvent> {
+    loop {
+        if let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            return Ok(key);
+        }
+    }
+}
+
+/// Whether `key` is Ctrl-C.
+fn is_interrupt(key: &event::KeyEvent) -> bool {
+    key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// Shows `options` and returns the index picked, or `None` on Esc. Typing
+/// filters the list.
+fn select(
+    screen: &mut Screen,
+    title: &str,
+    help: &str,
+    options: &[String],
+    current: usize
+) -> Result<Option<usize>> {
+    let mut filter = String::new();
+    let mut state = ListState::default();
+    state.select(Some(current.min(options.len().saturating_sub(1))));
+    loop {
+        let needle = filter.to_lowercase();
+        let shown: Vec<usize> = (0..options.len())
+            .filter(|&i| {
+                options
+                    .get(i)
+                    .is_some_and(|o| o.to_lowercase().contains(&needle))
+            })
+            .collect();
+        if state.selected().is_none_or(|s| s >= shown.len()) {
+            state.select((!shown.is_empty()).then_some(0));
+        }
+        screen.terminal.draw(|f| {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(3)])
+                .split(f.area());
+            let items: Vec<ListItem> = shown
+                .iter()
+                .filter_map(|&i| options.get(i))
+                .map(|o| ListItem::new(o.as_str()))
+                .collect();
+            let list = List::new(items)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(title.to_string())
+                )
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                )
+                .highlight_symbol("> ");
+            if let Some(area) = rows.first() {
+                f.render_stateful_widget(list, *area, &mut state);
+            }
+            let footer = if filter.is_empty() {
+                format!(
+                    "{help}  Type to filter, Enter to choose, Esc to go back."
+                )
+            } else {
+                format!(
+                    "Filter: {filter}  (Backspace to change, Esc to go back)"
+                )
+            };
+            if let Some(area) = rows.get(1) {
+                f.render_widget(
+                    Paragraph::new(footer)
+                        .wrap(Wrap { trim: true })
+                        .block(Block::default().borders(Borders::ALL)),
+                    *area
+                );
+            }
+        })?;
+        let key = next_key()?;
+        if is_interrupt(&key) {
+            return Ok(None);
+        }
+        match key.code {
+            KeyCode::Esc => return Ok(None),
+            KeyCode::Enter => {
+                return Ok(state
+                    .selected()
+                    .and_then(|s| shown.get(s).copied()));
+            }
+            KeyCode::Down => {
+                let next = state.selected().map_or(0, |s| s + 1);
+                if next < shown.len() {
+                    state.select(Some(next));
+                }
+            }
+            KeyCode::Up => {
+                state.select(Some(
+                    state.selected().unwrap_or(0).saturating_sub(1)
+                ));
+            }
+            KeyCode::PageDown => {
+                let next = state.selected().unwrap_or(0) + 10;
+                state.select(Some(next.min(shown.len().saturating_sub(1))));
+            }
+            KeyCode::PageUp => {
+                state.select(Some(
+                    state.selected().unwrap_or(0).saturating_sub(10)
+                ));
+            }
+            KeyCode::Backspace => {
+                filter.pop();
+            }
+            KeyCode::Char(c) => filter.push(c),
+            _ => {}
+        }
+    }
+}
+
+/// Asks for a line of text (shown as `*` with `secret`); `None` on Esc.
+fn input(
+    screen: &mut Screen,
+    title: &str,
+    help: &str,
+    initial: &str,
+    secret: bool
+) -> Result<Option<String>> {
+    let mut text = initial.to_string();
+    loop {
+        screen.terminal.draw(|f| {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(3)])
+                .split(f.area());
+            let shown = if secret {
+                "*".repeat(text.chars().count())
+            } else {
+                text.clone()
+            };
+            if let Some(area) = rows.first() {
+                f.render_widget(
+                    Paragraph::new(format!("{shown}_")).block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(title.to_string())
+                    ),
+                    *area
+                );
+            }
+            if let Some(area) = rows.get(1) {
+                f.render_widget(
+                    Paragraph::new(format!(
+                        "{help}\n\nEnter to confirm, Esc to go back."
+                    ))
+                    .wrap(Wrap { trim: true }),
+                    *area
+                );
+            }
+        })?;
+        let key = next_key()?;
+        if is_interrupt(&key) {
+            return Ok(None);
+        }
+        match key.code {
+            KeyCode::Esc => return Ok(None),
+            KeyCode::Enter => return Ok(Some(text)),
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(c) => text.push(c),
+            _ => {}
+        }
+    }
+}
+
+/// Shows `text` until a key is pressed.
+fn message(screen: &mut Screen, title: &str, text: &str) -> Result<()> {
+    screen.terminal.draw(|f| {
+        f.render_widget(
+            Paragraph::new(format!("{text}\n\nPress any key."))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(title.to_string())
+                ),
+            f.area()
+        );
+    })?;
+    next_key()?;
+    Ok(())
+}
+
+/// Asks a yes/no question; Esc is no.
+fn confirm(screen: &mut Screen, question: &str) -> Result<bool> {
+    let options = ["No".to_string(), "Yes".to_string()];
+    Ok(select(screen, question, "", &options, 0)? == Some(1))
+}
+
+/// Asks for a password twice; `None` if left or not repeated the same.
+fn new_password(screen: &mut Screen, what: &str) -> Result<Option<String>> {
+    let Some(first) = input(screen, what, "Type the password.", "", true)?
+    else {
+        return Ok(None);
+    };
+    if first.is_empty() {
+        message(screen, what, "The password is empty; nothing changed.")?;
+        return Ok(None);
+    }
+    let Some(second) = input(
+        screen,
+        &format!("{what} (again)"),
+        "Type it again.",
+        "",
+        true
+    )?
+    else {
+        return Ok(None);
+    };
+    if first != second {
+        message(screen, what, "The two passwords differ; nothing changed.")?;
+        return Ok(None);
+    }
+    Ok(Some(first))
+}
+
+/// Every file name under `dir` (recursively) ending in one of `suffixes`,
+/// without the suffix.
+fn names_under(dir: &Path, suffixes: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && let Some(stem) =
+                    suffixes.iter().find_map(|s| name.strip_suffix(s))
+            {
+                found.push(stem.to_string());
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The console keymaps available.
+fn keymaps() -> Vec<String> {
+    let found =
+        names_under(Path::new("/usr/share/kbd/keymaps"), &[".map.gz", ".map"]);
+    if found.is_empty() {
+        ["us", "uk", "de", "fr", "es", "it", "ar", "ru"]
+            .map(String::from)
+            .to_vec()
+    } else {
+        found
+    }
+}
+
+/// The locales glibc supports.
+fn locales() -> Vec<String> {
+    let found: Vec<String> =
+        std::fs::read_to_string("/usr/share/i18n/SUPPORTED")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|l| l.ends_with(".UTF-8"))
+            .map(String::from)
+            .collect();
+    if found.is_empty() {
+        vec!["en_US.UTF-8".to_string()]
+    } else {
+        found
+    }
+}
+
+/// The time zones.
+fn timezones() -> Vec<String> {
+    let root = Path::new("/usr/share/zoneinfo");
+    let mut zones = vec!["UTC".to_string()];
+    for region in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = region.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(|c: char| c.is_ascii_uppercase())
+            || matches!(name.as_str(), "Etc" | "SystemV" | "US")
+            || !region.path().is_dir()
+        {
+            continue;
+        }
+        for city in names_under(&region.path(), &[""]) {
+            zones.push(format!("{name}/{city}"));
+        }
+    }
+    zones.sort();
+    zones.dedup();
+    zones
+}
+
+/// What the main menu shows for each choice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Item {
+    /// Console keymap.
+    Keymap,
+    /// Locale.
+    Locale,
+    /// Disks.
+    Disk,
+    /// Disk encryption.
+    Encryption,
+    /// Swap.
+    Swap,
+    /// Bootloader.
+    Bootloader,
+    /// Host name.
+    Hostname,
+    /// Root password.
+    RootPassword,
+    /// User accounts.
+    Users,
+    /// Profile.
+    Profile,
+    /// Network.
+    Network,
+    /// Extra packages.
+    Packages,
+    /// Time zone.
+    Timezone,
+    /// NTP.
+    Ntp,
+    /// Firmware.
+    Firmware,
+    /// Extra registries (advanced).
+    Registries,
+    /// Save the configuration.
+    Save,
+    /// Install.
+    Install,
+    /// Leave.
+    Abort
+}
+
+/// What the guided installer ended with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Install the configuration.
+    Install,
+    /// Leave without installing.
+    Abort
+}
+
+/// The guided installer's state.
+struct Guided<'a> {
+    /// The distribution.
+    distro: &'a Distro,
+    /// The answers so far.
+    config: &'a mut InstallConfig,
+    /// The passwords so far.
+    credentials: &'a mut Credentials,
+    /// Whether the machine started with UEFI.
+    uefi: bool,
+    /// Show advanced choices.
+    advanced: bool,
+    /// Where "Save configuration" writes.
+    save_dir: PathBuf
+}
+
+impl Guided<'_> {
+    /// The menu's items, in order.
+    fn items(&self) -> Vec<Item> {
+        let mut items = vec![
+            Item::Keymap,
+            Item::Locale,
+            Item::Disk,
+            Item::Encryption,
+            Item::Swap,
+            Item::Bootloader,
+            Item::Hostname,
+            Item::RootPassword,
+            Item::Users,
+            Item::Profile,
+            Item::Network,
+            Item::Packages,
+            Item::Timezone,
+            Item::Ntp,
+            Item::Firmware,
+        ];
+        if self.advanced {
+            items.push(Item::Registries);
+        }
+        items.extend([Item::Save, Item::Install, Item::Abort]);
+        items
+    }
+
+    /// The whole disk being set up, if that is the disk configuration.
+    fn whole_disk(&mut self) -> Option<&mut WholeDisk> {
+        match &mut self.config.disk {
+            Some(DiskConfig::WholeDisk(disk)) => Some(disk),
+            _ => None
+        }
+    }
+
+    /// The label and current value of `item`.
+    fn line(&self, item: Item) -> (String, String) {
+        let c = &self.config;
+        let unset = || "(not set)".to_string();
+        let (label, value) = match item {
+            Item::Keymap => ("Keyboard layout", c.keymap.clone()),
+            Item::Locale => ("Locale", c.locale.clone()),
+            Item::Disk => (
+                "Disk configuration",
+                match &c.disk {
+                    None => unset(),
+                    Some(DiskConfig::PreMounted) => {
+                        "already mounted at the target".to_string()
+                    }
+                    Some(DiskConfig::WholeDisk(d)) => format!(
+                        "erase {}: {}{}",
+                        d.device,
+                        d.filesystem.name(),
+                        if d.separate_home && d.filesystem != Filesystem::Btrfs
+                        {
+                            format!(", / {} GiB + /home", d.root_size_gib)
+                        } else {
+                            String::new()
+                        }
+                    )
+                }
+            ),
+            Item::Encryption => (
+                "Disk encryption",
+                match &c.disk {
+                    Some(DiskConfig::WholeDisk(d)) if d.encrypt => {
+                        "LUKS2".to_string()
+                    }
+                    Some(DiskConfig::WholeDisk(_)) => "none".to_string(),
+                    _ => "(with a whole disk)".to_string()
+                }
+            ),
+            Item::Swap => (
+                "Swap",
+                match c.swap {
+                    Swap::Zram => "zram".to_string(),
+                    Swap::None => "none".to_string()
+                }
+            ),
+            Item::Bootloader => (
+                "Bootloader",
+                c.bootloader.as_ref().map_or_else(unset, |b| {
+                    format!(
+                        "{}{}",
+                        b.kind.label(),
+                        if b.removable { " (removable)" } else { "" }
+                    )
+                })
+            ),
+            Item::Hostname => ("Hostname", c.hostname.clone()),
+            Item::RootPassword => (
+                "Root password",
+                if self.credentials.root_password_hash.is_some() {
+                    "set".to_string()
+                } else {
+                    "(locked)".to_string()
+                }
+            ),
+            Item::Users => (
+                "User accounts",
+                if c.users.is_empty() {
+                    "none".to_string()
+                } else {
+                    c.users
+                        .iter()
+                        .map(|u| {
+                            if u.sudo {
+                                format!("{} (sudo)", u.name)
+                            } else {
+                                u.name.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ),
+            Item::Profile => ("Profile", c.profile.clone()),
+            Item::Network => (
+                "Network",
+                match &c.network {
+                    Network::Networkd => "systemd-networkd (DHCP)".to_string(),
+                    Network::NetworkManager => "NetworkManager".to_string(),
+                    Network::Static(n) => {
+                        format!("{} on {}", n.address, n.interface)
+                    }
+                    Network::None => "none".to_string()
+                }
+            ),
+            Item::Packages => (
+                "Additional packages",
+                if c.packages.is_empty() {
+                    "none".to_string()
+                } else {
+                    c.packages.join(" ")
+                }
+            ),
+            Item::Timezone => ("Timezone", c.timezone.clone()),
+            Item::Ntp => (
+                "Automatic time sync (NTP)",
+                if c.ntp { "yes" } else { "no" }.to_string()
+            ),
+            Item::Firmware => (
+                "Firmware",
+                match c.firmware {
+                    Firmware::Detect => "what this machine needs".to_string(),
+                    Firmware::All => "all".to_string(),
+                    Firmware::None => "none".to_string()
+                }
+            ),
+            Item::Registries => (
+                "Additional registries",
+                if c.registries.is_empty() {
+                    "none".to_string()
+                } else {
+                    c.registries.join(" ")
+                }
+            ),
+            Item::Save => ("Save configuration", String::new()),
+            Item::Install => ("Install", String::new()),
+            Item::Abort => ("Abort", String::new())
+        };
+        (label.to_string(), value)
+    }
+
+    /// Changes `item`. Returns the outcome when the menu should end.
+    #[allow(clippy::too_many_lines)]
+    fn edit(
+        &mut self,
+        screen: &mut Screen,
+        item: Item
+    ) -> Result<Option<Outcome>> {
+        match item {
+            Item::Keymap => {
+                let options = keymaps();
+                let current = options
+                    .iter()
+                    .position(|k| *k == self.config.keymap)
+                    .unwrap_or(0);
+                if let Some(i) =
+                    select(screen, "Keyboard layout", "", &options, current)?
+                    && let Some(keymap) = options.get(i)
+                {
+                    self.config.keymap.clone_from(keymap);
+                    // Also for the rest of this session.
+                    let _ = std::process::Command::new("loadkeys")
+                        .arg(keymap)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+            Item::Locale => {
+                let options = locales();
+                let current = options
+                    .iter()
+                    .position(|l| *l == self.config.locale)
+                    .unwrap_or(0);
+                if let Some(i) =
+                    select(screen, "Locale", "", &options, current)?
+                    && let Some(locale) = options.get(i)
+                {
+                    self.config.locale.clone_from(locale);
+                }
+            }
+            Item::Disk => self.edit_disk(screen)?,
+            Item::Encryption => {
+                if self.whole_disk().is_none() {
+                    message(
+                        screen,
+                        "Disk encryption",
+                        "Encryption is set up with \"Use a whole disk\". For \
+                         filesystems you mounted yourself, open the LUKS \
+                         volumes before installing; the installer unlocks \
+                         them at boot."
+                    )?;
+                } else {
+                    let options = [
+                        "No encryption".to_string(),
+                        "Encrypt / and /home (LUKS2)".to_string()
+                    ];
+                    if let Some(i) = select(
+                        screen,
+                        "Disk encryption",
+                        "The passphrase is asked at every boot.",
+                        &options,
+                        0
+                    )? {
+                        let encrypt = i == 1;
+                        if encrypt {
+                            if let Some(passphrase) =
+                                new_password(screen, "Encryption passphrase")?
+                            {
+                                self.credentials.encryption_password =
+                                    Some(passphrase);
+                                if let Some(disk) = self.whole_disk() {
+                                    disk.encrypt = true;
+                                }
+                                if self.uefi {
+                                    self.config.bootloader =
+                                        Some(BootloaderConfig {
+                                            kind: Bootloader::SystemdBoot,
+                                            removable: false,
+                                            timeout: Some(3)
+                                        });
+                                }
+                            }
+                        } else {
+                            self.credentials.encryption_password = None;
+                            if let Some(disk) = self.whole_disk() {
+                                disk.encrypt = false;
+                            }
+                        }
+                    }
+                }
+            }
+            Item::Swap => {
+                let options = [
+                    "zram: compressed swap in RAM".to_string(),
+                    "No swap".to_string()
+                ];
+                if let Some(i) = select(
+                    screen,
+                    "Swap",
+                    "",
+                    &options,
+                    usize::from(self.config.swap == Swap::None)
+                )? {
+                    self.config.swap =
+                        if i == 0 { Swap::Zram } else { Swap::None };
+                }
+            }
+            Item::Bootloader => {
+                let mut kinds = Vec::new();
+                if self.uefi {
+                    kinds.push(Bootloader::SystemdBoot);
+                }
+                kinds.push(Bootloader::Grub);
+                let options: Vec<String> = kinds
+                    .iter()
+                    .map(|k| match k {
+                        Bootloader::SystemdBoot => {
+                            "systemd-boot (the ESP is /boot)".to_string()
+                        }
+                        Bootloader::Grub => {
+                            if self.uefi {
+                                "GRUB (the ESP is /boot/efi)".to_string()
+                            } else {
+                                "GRUB (BIOS)".to_string()
+                            }
+                        }
+                    })
+                    .collect();
+                let help = if self.uefi {
+                    "This machine started with UEFI."
+                } else {
+                    "This machine started in BIOS mode, so only GRUB can boot \
+                     it."
+                };
+                if let Some(i) =
+                    select(screen, "Bootloader", help, &options, 0)?
+                    && let Some(kind) = kinds.get(i)
+                {
+                    let mut removable = false;
+                    if self.uefi && self.advanced {
+                        removable = confirm(
+                            screen,
+                            "Install to the removable-media path, without an \
+                             EFI boot entry?"
+                        )?;
+                    }
+                    self.config.bootloader = Some(BootloaderConfig {
+                        kind: *kind,
+                        removable,
+                        timeout: Some(3)
+                    });
+                }
+            }
+            Item::Hostname => {
+                if let Some(name) = input(
+                    screen,
+                    "Hostname",
+                    "Letters, digits and -.",
+                    &self.config.hostname,
+                    false
+                )? {
+                    self.config.hostname = name.trim().to_string();
+                }
+            }
+            Item::RootPassword => {
+                let options = [
+                    "Set a password".to_string(),
+                    "Lock root (use sudo instead)".to_string()
+                ];
+                match select(screen, "Root password", "", &options, 0)? {
+                    Some(0) => {
+                        if let Some(password) =
+                            new_password(screen, "Root password")?
+                        {
+                            self.credentials.root_password_hash = Some(
+                                zoi_system::secret::hash_password(&password)?
+                            );
+                        }
+                    }
+                    Some(_) => self.credentials.root_password_hash = None,
+                    None => {}
+                }
+            }
+            Item::Users => self.edit_users(screen)?,
+            Item::Profile => {
+                let profiles = &self.distro.profiles;
+                let options: Vec<String> = profiles
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.description))
+                    .collect();
+                let current = profiles
+                    .iter()
+                    .position(|p| p.name == self.config.profile)
+                    .unwrap_or(0);
+                if let Some(i) =
+                    select(screen, "Profile", "", &options, current)?
+                    && let Some(profile) = profiles.get(i)
+                {
+                    self.config.profile.clone_from(&profile.name);
+                }
+            }
+            Item::Network => {
+                let options = [
+                    "systemd-networkd: DHCP, and iwd for Wi-Fi".to_string(),
+                    "NetworkManager (nmcli)".to_string(),
+                    "A fixed address".to_string(),
+                    "None: set it up after booting".to_string()
+                ];
+                match select(screen, "Network", "", &options, 0)? {
+                    Some(0) => self.config.network = Network::Networkd,
+                    Some(1) => self.config.network = Network::NetworkManager,
+                    Some(2) => self.edit_static(screen)?,
+                    Some(_) => self.config.network = Network::None,
+                    None => {}
+                }
+            }
+            Item::Packages => {
+                if let Some(list) = input(
+                    screen,
+                    "Additional packages",
+                    "Space-separated, as zoi install takes them: @main/htop \
+                     @core/rsync",
+                    &self.config.packages.join(" "),
+                    false
+                )? {
+                    self.config.packages =
+                        list.split_whitespace().map(String::from).collect();
+                }
+            }
+            Item::Timezone => {
+                let options = timezones();
+                let current = options
+                    .iter()
+                    .position(|t| *t == self.config.timezone)
+                    .unwrap_or(0);
+                if let Some(i) =
+                    select(screen, "Timezone", "", &options, current)?
+                    && let Some(zone) = options.get(i)
+                {
+                    self.config.timezone.clone_from(zone);
+                }
+            }
+            Item::Ntp => {
+                self.config.ntp = confirm(
+                    screen,
+                    "Synchronise the clock over the network \
+                     (systemd-timesyncd)?"
+                )?;
+            }
+            Item::Firmware => {
+                let detected = hardware::detect_firmware(self.distro);
+                let options = [
+                    format!(
+                        "What this machine needs: {}",
+                        if detected.is_empty() {
+                            "nothing".to_string()
+                        } else {
+                            detected.join(" ")
+                        }
+                    ),
+                    "All firmware (for a disk that moves between machines)"
+                        .to_string(),
+                    "None (a virtual machine)".to_string()
+                ];
+                if let Some(i) = select(screen, "Firmware", "", &options, 0)? {
+                    self.config.firmware = match i {
+                        0 => Firmware::Detect,
+                        1 => Firmware::All,
+                        _ => Firmware::None
+                    };
+                }
+            }
+            Item::Registries => {
+                if let Some(list) = input(
+                    screen,
+                    "Additional registries",
+                    "Space-separated registry URLs (zoi sync add takes them). \
+                     Their signing keys are pinned on the first sync.",
+                    &self.config.registries.join(" "),
+                    false
+                )? {
+                    self.config.registries =
+                        list.split_whitespace().map(String::from).collect();
+                }
+            }
+            Item::Save => {
+                let default = self.save_dir.to_string_lossy().into_owned();
+                if let Some(dir) = input(
+                    screen,
+                    "Save configuration",
+                    "The directory to save zoios-install.json and \
+                     zoios-credentials.json in.",
+                    &default,
+                    false
+                )? {
+                    let text = match self
+                        .config
+                        .save(self.credentials, Path::new(dir.trim()))
+                    {
+                        Ok((config, creds)) => format!(
+                            "Saved {} and {}.\n\nInstall the same system \
+                             with:\n  zoios-installer --config {} --creds {}",
+                            config.display(),
+                            creds.display(),
+                            config.display(),
+                            creds.display()
+                        ),
+                        Err(e) => format!("Could not save: {e}")
+                    };
+                    message(screen, "Save configuration", &text)?;
+                }
+            }
+            Item::Install => {
+                let problems = self.config.problems(
+                    self.credentials,
+                    self.distro,
+                    self.uefi
+                );
+                if problems.is_empty() {
+                    let what = match &self.config.disk {
+                        Some(DiskConfig::WholeDisk(d)) => format!(
+                            "Everything on {} will be erased.",
+                            d.device
+                        ),
+                        _ => "The filesystems mounted at the target will be \
+                              used."
+                            .to_string()
+                    };
+                    if confirm(
+                        screen,
+                        &format!("Install {}? {what}", self.distro.name)
+                    )? {
+                        return Ok(Some(Outcome::Install));
+                    }
+                } else {
+                    message(
+                        screen,
+                        "Not ready to install",
+                        &format!("- {}", problems.join("\n- "))
+                    )?;
+                }
+            }
+            Item::Abort => {
+                if confirm(screen, "Leave without installing?")? {
+                    return Ok(Some(Outcome::Abort));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Chooses the disk configuration.
+    fn edit_disk(&mut self, screen: &mut Screen) -> Result<()> {
+        let options = [
+            "Use a whole disk (erases it)".to_string(),
+            "Use filesystems already mounted at the target (partition and \
+             mount them yourself)"
+                .to_string()
+        ];
+        match select(screen, "Disk configuration", "", &options, 0)? {
+            Some(0) => {}
+            Some(_) => {
+                self.config.disk = Some(DiskConfig::PreMounted);
+                message(
+                    screen,
+                    "Already mounted",
+                    "Partition with cfdisk, gdisk or parted, create the \
+                     filesystems, open any LUKS volumes, and mount the new / \
+                     at /mnt with the others under it (an EFI system \
+                     partition at /mnt/boot for systemd-boot, or \
+                     /mnt/boot/efi for GRUB). The installer writes /etc/fstab \
+                     from what is mounted."
+                )?;
+                return Ok(());
+            }
+            None => return Ok(())
+        }
+        let disks = disk::list_disks().unwrap_or_default();
+        if disks.is_empty() {
+            message(
+                screen,
+                "Disk configuration",
+                "No free disk was found (disks with something mounted are not \
+                 offered)."
+            )?;
+            return Ok(());
+        }
+        let names: Vec<String> =
+            disks.iter().map(disk::Disk::describe).collect();
+        let Some(i) = select(
+            screen,
+            "The disk to erase",
+            "Everything on it is lost.",
+            &names,
+            0
+        )?
+        else {
+            return Ok(());
+        };
+        let Some(chosen) = disks.get(i) else {
+            return Ok(());
+        };
+        let fs_names: Vec<String> = Filesystem::ALL
+            .iter()
+            .map(|f| match f {
+                Filesystem::Btrfs => "btrfs (subvolumes, zstd compression, \
+                                      snapshots)"
+                    .to_string(),
+                other => other.name().to_string()
+            })
+            .collect();
+        let Some(f) = select(screen, "Filesystem", "", &fs_names, 0)? else {
+            return Ok(());
+        };
+        let filesystem =
+            Filesystem::ALL.get(f).copied().unwrap_or(Filesystem::Ext4);
+        let mut separate_home = false;
+        let mut root_size_gib = 40;
+        if filesystem != Filesystem::Btrfs
+            && confirm(screen, "A separate /home partition?")?
+        {
+            separate_home = true;
+            if let Some(size) = input(
+                screen,
+                "Size of / (GiB)",
+                "/home gets the rest of the disk.",
+                "40",
+                false
+            )? && let Ok(size) = size.trim().parse::<u64>()
+            {
+                root_size_gib = size;
+            }
+        }
+        let encrypt = self.whole_disk().is_some_and(|d| d.encrypt);
+        self.config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
+            device: chosen.path.clone(),
+            filesystem,
+            separate_home,
+            root_size_gib,
+            encrypt
+        }));
+        if self.config.bootloader.is_none() {
+            self.config.bootloader = Some(BootloaderConfig {
+                kind: if self.uefi {
+                    Bootloader::SystemdBoot
+                } else {
+                    Bootloader::Grub
+                },
+                removable: false,
+                timeout: Some(3)
+            });
+        }
+        Ok(())
+    }
+
+    /// Adds, changes and removes user accounts.
+    fn edit_users(&mut self, screen: &mut Screen) -> Result<()> {
+        loop {
+            let mut options: Vec<String> = self
+                .config
+                .users
+                .iter()
+                .map(|u| {
+                    format!(
+                        "Remove {}{}",
+                        u.name,
+                        if u.sudo { " (sudo)" } else { "" }
+                    )
+                })
+                .collect();
+            options.push("Add a user".to_string());
+            options.push("Done".to_string());
+            let Some(i) = select(
+                screen,
+                "User accounts",
+                "",
+                &options,
+                options.len().saturating_sub(2)
+            )?
+            else {
+                return Ok(());
+            };
+            if i < self.config.users.len() {
+                let removed = self.config.users.remove(i);
+                self.credentials.users.remove(&removed.name);
+                continue;
+            }
+            if i > self.config.users.len() {
+                return Ok(());
+            }
+            let Some(name) = input(
+                screen,
+                "User name",
+                "Lowercase letters, digits, _ and -.",
+                "",
+                false
+            )?
+            else {
+                continue;
+            };
+            let name = name.trim().to_string();
+            if !crate::config::valid_username(&name) || name == "root" {
+                message(
+                    screen,
+                    "User name",
+                    &format!("'{name}' is not a user name to add.")
+                )?;
+                continue;
+            }
+            let Some(password) =
+                new_password(screen, &format!("Password for {name}"))?
+            else {
+                continue;
+            };
+            let sudo = confirm(
+                screen,
+                &format!("May {name} use sudo (administrator)?")
+            )?;
+            self.credentials.users.insert(
+                name.clone(),
+                zoi_system::secret::hash_password(&password)?
+            );
+            self.config.users.retain(|u| u.name != name);
+            self.config.users.push(User {
+                name,
+                sudo,
+                shell: None
+            });
+        }
+    }
+
+    /// Asks for a fixed network configuration.
+    fn edit_static(&mut self, screen: &mut Screen) -> Result<()> {
+        let interfaces = hardware::interfaces();
+        let interface = if interfaces.is_empty() {
+            match input(screen, "Interface", "", "", false)? {
+                Some(i) => i,
+                None => return Ok(())
+            }
+        } else {
+            match select(screen, "Interface", "", &interfaces, 0)?
+                .and_then(|i| interfaces.get(i))
+            {
+                Some(i) => i.clone(),
+                None => return Ok(())
+            }
+        };
+        let Some(address) = input(
+            screen,
+            "Address",
+            "With its prefix length: 192.168.1.15/24",
+            "",
+            false
+        )?
+        else {
+            return Ok(());
+        };
+        let gateway = input(screen, "Gateway", "Empty for none.", "", false)?
+            .filter(|g| !g.trim().is_empty());
+        let dns = input(screen, "DNS servers", "Space-separated.", "", false)?
+            .unwrap_or_default();
+        self.config.network = Network::Static(StaticNetwork {
+            interface,
+            address: address.trim().to_string(),
+            gateway: gateway.map(|g| g.trim().to_string()),
+            dns: dns.split_whitespace().map(String::from).collect()
+        });
+        Ok(())
+    }
+
+    /// Runs the main menu until Install or Abort.
+    fn run(&mut self, screen: &mut Screen) -> Result<Outcome> {
+        let mut state = ListState::default();
+        state.select(Some(0));
+        loop {
+            let items = self.items();
+            let lines: Vec<(String, String)> =
+                items.iter().map(|i| self.line(*i)).collect();
+            let problems =
+                self.config
+                    .problems(self.credentials, self.distro, self.uefi);
+            let title = format!(" {} installer ", self.distro.name);
+            screen.terminal.draw(|f| {
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(5), Constraint::Length(4)])
+                    .split(f.area());
+                let width =
+                    lines.iter().map(|(l, _)| l.len()).max().unwrap_or(0) + 2;
+                let list_items: Vec<ListItem> = lines
+                    .iter()
+                    .map(|(label, value)| {
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                format!("{label:<width$}"),
+                                Style::default().add_modifier(Modifier::BOLD)
+                            ),
+                            Span::styled(
+                                value.clone(),
+                                Style::default().fg(Color::Yellow)
+                            ),
+                        ]))
+                    })
+                    .collect();
+                let list = List::new(list_items)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(title.clone())
+                    )
+                    .highlight_style(
+                        Style::default().fg(Color::Black).bg(Color::Cyan)
+                    )
+                    .highlight_symbol("> ");
+                if let Some(area) = rows.first() {
+                    f.render_stateful_widget(list, *area, &mut state);
+                }
+                let status = if problems.is_empty() {
+                    "Ready to install. Enter to change a choice, Install to \
+                     start."
+                        .to_string()
+                } else {
+                    format!("Still to do: {}", problems.join("; "))
+                };
+                if let Some(area) = rows.get(1) {
+                    f.render_widget(
+                        Paragraph::new(status)
+                            .wrap(Wrap { trim: true })
+                            .block(Block::default().borders(Borders::ALL)),
+                        *area
+                    );
+                }
+            })?;
+            let key = next_key()?;
+            if is_interrupt(&key) {
+                return Ok(Outcome::Abort);
+            }
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let next = state.selected().map_or(0, |s| s + 1);
+                    if next < items.len() {
+                        state.select(Some(next));
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.select(Some(
+                        state.selected().unwrap_or(0).saturating_sub(1)
+                    ));
+                }
+                KeyCode::Enter => {
+                    if let Some(item) =
+                        state.selected().and_then(|s| items.get(s)).copied()
+                        && let Some(outcome) = self.edit(screen, item)?
+                    {
+                        return Ok(outcome);
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('q')
+                    if confirm(screen, "Leave without installing?")? =>
+                {
+                    return Ok(Outcome::Abort);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Runs the guided installer, filling in `config` and `credentials`.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be used.
+pub fn guided(
+    distro: &Distro,
+    config: &mut InstallConfig,
+    credentials: &mut Credentials,
+    uefi: bool,
+    advanced: bool,
+    save_dir: PathBuf
+) -> Result<Outcome> {
+    let mut screen = Screen::open()?;
+    let mut guided = Guided {
+        distro,
+        config,
+        credentials,
+        uefi,
+        advanced,
+        save_dir
+    };
+    guided.run(&mut screen)
+}

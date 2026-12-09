@@ -5004,6 +5004,7 @@ dependencies = [
  "zoi-telemetry",
  "zoi-transaction",
  "zoi-uninstall",
+ "zoios-installer",
  "zstd",
  "zync-rs",
 ]
@@ -5040,6 +5041,23 @@ dependencies = [
  "zoi-lua",
  "zoi-resolver",
  "zoi-telemetry",
+]
+
+[[package]]
+name = "zoios-installer"
+version = "1.33.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "colored",
+ "crossterm",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "yaml_serde",
+ "zoi-core",
+ "zoi-system",
 ]
 
 [[package]]

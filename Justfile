@@ -9,12 +9,12 @@ PREFIX := env("PREFIX", "/usr/local")
 PROFILE := env("PROFILE", "release")
 OS_NAME := env("OS_NAME", shell("uname -s | tr '[:upper:]' '[:lower:]'"))
 ARCH_NAME := env("ARCH_NAME", shell("uname -m"))
-WITH_BIN := env("WITH_BIN", "both")
+WITH_BIN := env("WITH_BIN", "zoi")
 
 # Cargo packages for WITH_BIN. Packages are named with -p because the
 # workspace's default-members is only zoi-rs, so `--bin zoi-mini` or
 # `--bin zoid` would not be found.
-CARGO_PKGS := if WITH_BIN == "zoi" { "-p zoi-rs" } else if WITH_BIN == "zoi-mini" { "-p zoi-mini" } else if WITH_BIN == "zoid" { "-p zoi-daemon" } else if WITH_BIN == "both" { "-p zoi-rs -p zoi-mini" } else { "-p zoi-rs -p zoi-mini -p zoi-daemon" }
+CARGO_PKGS := if WITH_BIN == "zoi" { "-p zoi-rs" } else if WITH_BIN == "zoi-mini" { "-p zoi-mini" } else if WITH_BIN == "zoid" { "-p zoi-daemon" } else if WITH_BIN == "zoios-installer" { "-p zoios-installer" } else { "-p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" }
 
 BINDIR := env("BINDIR", PREFIX + "/bin")
 MANDIR := env("MANDIR", PREFIX + "/share/man")
@@ -25,6 +25,7 @@ NAME := "zoi"
 
 MINI_NAME := "zoi-mini"
 DAEMON_NAME := "zoid"
+INSTALLER_NAME := "zoios-installer"
 # The checkout's commit from git; outside a git checkout (a source tarball),
 # `ZOI_COMMIT_HASH`, else the `COMMIT` file the release tarball ships. Git
 # comes first so a stale exported variable cannot mislabel a build.
@@ -34,9 +35,11 @@ EXE_EXT := if IS_WINDOWS == "1" { ".exe" } else { "" }
 SRC_BIN := "target/" + PROFILE + "/" + NAME + EXE_EXT
 MINI_SRC_BIN := "target/" + PROFILE + "/" + MINI_NAME + EXE_EXT
 DAEMON_SRC_BIN := "target/" + PROFILE + "/" + DAEMON_NAME + EXE_EXT
+INSTALLER_SRC_BIN := "target/" + PROFILE + "/" + INSTALLER_NAME + EXE_EXT
 DEBUG_SRC_BIN := "target/debug/" + NAME + EXE_EXT
 MINI_DEBUG_SRC_BIN := "target/debug/" + MINI_NAME + EXE_EXT
 DAEMON_DEBUG_SRC_BIN := "target/debug/" + DAEMON_NAME + EXE_EXT
+INSTALLER_DEBUG_SRC_BIN := "target/debug/" + INSTALLER_NAME + EXE_EXT
 
 export RUSTFLAGS := "-Dwarnings"
 export RUST_BACKTRACE := "1"
@@ -64,17 +67,21 @@ dev:
     set -a; source .env 2>/dev/null; export ZOI_COMMIT_HASH={{ COMMIT_HASH }}; \
     cargo build {{ CARGO_PKGS }}
     @mkdir -p "{{ DEV_BINDIR }}"
-    @if [ "{{ WITH_BIN }}" = "zoi" ] || [ "{{ WITH_BIN }}" = "all" ] || [ "{{ WITH_BIN }}" = "both" ]; then \
+    @if [ "{{ WITH_BIN }}" = "zoi" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
         cp -f "{{ DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ NAME }}{{ EXE_EXT }}"; \
         echo "Zoi (debug) copied to {{ DEV_BINDIR }}/{{ NAME }}{{ EXE_EXT }}"; \
     fi
-    @if [ "{{ WITH_BIN }}" = "zoi-mini" ] || [ "{{ WITH_BIN }}" = "all" ] || [ "{{ WITH_BIN }}" = "both" ]; then \
+    @if [ "{{ WITH_BIN }}" = "zoi-mini" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
         cp -f "{{ MINI_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ MINI_NAME }}{{ EXE_EXT }}"; \
         echo "Zoi Mini (debug) copied to {{ DEV_BINDIR }}/{{ MINI_NAME }}{{ EXE_EXT }}"; \
     fi
     @if [ "{{ WITH_BIN }}" = "zoid" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
         cp -f "{{ DAEMON_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ DAEMON_NAME }}{{ EXE_EXT }}"; \
         echo "Zoid (debug) copied to {{ DEV_BINDIR }}/{{ DAEMON_NAME }}{{ EXE_EXT }}"; \
+    fi
+    @if [ "{{ WITH_BIN }}" = "zoios-installer" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+        cp -f "{{ INSTALLER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ INSTALLER_NAME }}"; \
+        echo "ZoiOS installer (debug) copied to {{ DEV_BINDIR }}/{{ INSTALLER_NAME }}"; \
     fi
     @echo "Build complete for {{ OS_NAME }} ({{ ARCH_NAME }})."
 
@@ -83,7 +90,7 @@ install:
     @if [ "{{ _is_configured }}" != "true" ]; then echo "Error: Project not configured. Run 'just configure' first."; exit 1; fi
     @echo "Installing requested binaries to {{ BINDIR }}..."
     @mkdir -p "{{ BINDIR }}"
-    @if [ "{{ WITH_BIN }}" = "zoi" ] || [ "{{ WITH_BIN }}" = "all" ] || [ "{{ WITH_BIN }}" = "both" ]; then \
+    @if [ "{{ WITH_BIN }}" = "zoi" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
         if [ "{{ IS_WINDOWS }}" = "1" ]; then \
             cp -f "{{ SRC_BIN }}" "{{ BINDIR }}/{{ NAME }}.exe"; \
         else \
@@ -91,7 +98,7 @@ install:
         fi; \
         echo "Zoi installed successfully to {{ BINDIR }}/{{ NAME }}{{ EXE_EXT }}"; \
     fi
-    @if [ "{{ WITH_BIN }}" = "zoi-mini" ] || [ "{{ WITH_BIN }}" = "all" ] || [ "{{ WITH_BIN }}" = "both" ]; then \
+    @if [ "{{ WITH_BIN }}" = "zoi-mini" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
         if [ "{{ IS_WINDOWS }}" = "1" ]; then \
             cp -f "{{ MINI_SRC_BIN }}" "{{ BINDIR }}/{{ MINI_NAME }}.exe"; \
         else \
@@ -111,6 +118,14 @@ install:
                 echo "Zoid systemd service and D-Bus policy installed."; \
                 echo "Run 'sudo systemctl enable --now zoid' to start it at boot."; \
             fi; \
+        fi; \
+    fi
+    @if [ "{{ WITH_BIN }}" = "zoios-installer" ] || [ "{{ WITH_BIN }}" = "all" ]; then \
+        if [ "{{ IS_WINDOWS }}" = "1" ]; then \
+            echo "Error: zoios-installer is not supported on Windows."; \
+        else \
+            install -m 755 "{{ INSTALLER_SRC_BIN }}" "{{ BINDIR }}/{{ INSTALLER_NAME }}"; \
+            echo "ZoiOS installer installed successfully to {{ BINDIR }}/{{ INSTALLER_NAME }}"; \
         fi; \
     fi
     @echo "Make sure '{{ BINDIR }}' is in your PATH."

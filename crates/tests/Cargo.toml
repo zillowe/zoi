@@ -100,4 +100,5 @@ zoi-sandbox.workspace = true
 
 # Used by the integration tests in tests/, not by the (empty) library.
 [dev-dependencies]
+zoios-installer.workspace = true
 zoi.workspace = true

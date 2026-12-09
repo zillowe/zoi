@@ -207,6 +207,8 @@ for binary_path in "$COMPILED_DIR"/*; do
         binary_base="zoi-mini"
     elif [[ "$filename" == "zoid"* ]]; then
         binary_base="zoid"
+    elif [[ "$filename" == "zoios-installer"* ]]; then
+        binary_base="zoios-installer"
     else
         binary_base="zoi"
     fi
