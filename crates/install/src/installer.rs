@@ -320,27 +320,57 @@ pub fn download_and_cache_archive(
     // verification inside `apply_zpa_delta`, and their tar+zstd byte
     // stream will differ from the original, so skip the whole-archive
     // checksum for them.
-    if !delta_applied && let Some(hash_url) = &details.info.hash_url {
-        let hash = db::get_package_hash_from_db(
+    // The `.hash` `zoi sync` cached for this archive. Online the published
+    // one is fetched (it is current even if the archive was rebuilt since);
+    // offline the cached one is all there is.
+    let synced_hash = || {
+        db::get_package_hash_from_db(
             &node.registry_handle,
             &node.pkg.name,
             node.sub_package.as_deref(),
             &node.pkg.repo
         )
         .unwrap_or(None)
-        .filter(|hash| !hash.is_empty());
-        let hash = match hash {
-            Some(hash) => hash,
-            None => util::get_expected_hash(hash_url, Some(archive_filename))
-                .map_err(|error| {
+        .filter(|hash| !hash.is_empty())
+    };
+    let expected_hash = match &details.info.hash_url {
+        Some(_) if delta_applied => None,
+        Some(_) if zoi_core::offline::is_offline() => {
+            match synced_hash() {
+                Some(hash) => Some(hash),
+                // Without a checksum the archive's signature has to vouch for
+                // it: that is only possible with trusted keys, which make the
+                // signature check below mandatory.
+                None if has_pgp_identifiers => None,
+                None => {
+                    return Err(anyhow!(
+                        "Cannot verify {archive_filename} ({}) offline: its \
+                         checksum was not cached by 'zoi sync' and registry \
+                         '{}' has no trusted keys to check its signature. Run \
+                         'zoi sync' while online first.",
+                        node.pkg.name,
+                        node.registry_handle
+                    ));
+                }
+            }
+        }
+        Some(hash_url) => Some(
+            match util::get_expected_hash(hash_url, Some(archive_filename)) {
+                Ok(hash) => hash,
+                Err(error) => synced_hash().ok_or_else(|| {
                     anyhow!(
                         "Unable to obtain the required checksum for '{}': \
                          {error}",
                         node.pkg.name
                     )
                 })?
-        };
-
+            }
+        ),
+        None => None
+    };
+    if let (Some(hash_url), Some(hash)) =
+        (&details.info.hash_url, expected_hash)
+    {
         // A cached archive is checked silently first: one that is stale
         // (see below) is expected after a revision bump and only gets a
         // one-line note, not the full mismatch report.
@@ -1197,9 +1227,17 @@ pub fn prepare_node(
         None
     };
 
-    // Only registry downloads have their signature checked here; local
-    // archives and source builds are recorded as unverified.
+    // Only registry downloads and local archives carrying a trusted embedded
+    // signature are recorded as verified; source builds never are.
     let mut signature_verified = false;
+    let enforcement_enabled = config::read_config()?
+        .policy
+        .signature_enforcement
+        .is_some_and(|p| p.enable);
+    if enforcement_enabled {
+        signature_verified =
+            check_enforced_signature(node, action, build_type)?;
+    }
     let (archive_path, install_method, is_build) = match action {
         plan::InstallAction::DownloadAndInstall(details) => {
             // The bar keeps the package's name while it downloads.
@@ -1274,6 +1312,87 @@ pub fn prepare_node(
         is_build,
         signature_verified
     })
+}
+
+/// Applies `policy.signature_enforcement.enable` to what is not a registry
+/// download (that one is checked by [`download_and_cache_archive`]): a
+/// source build is refused, since nothing signs what it produces, and a
+/// local archive must carry an embedded signature by a trusted key. A
+/// package with nothing to build (a collection) passes.
+///
+/// Returns whether a local archive's signature verified.
+///
+/// # Errors
+///
+/// Returns an error if the action is refused, or the configuration or keys
+/// cannot be loaded.
+fn check_enforced_signature(
+    node: &InstallNode,
+    action: &plan::InstallAction,
+    build_type: Option<&str>
+) -> Result<bool> {
+    let name = &node.pkg.name;
+    match action {
+        plan::InstallAction::DownloadAndInstall(_) => Ok(false),
+        plan::InstallAction::BuildAndInstall => {
+            let builds = zoi_package::build::resolve_build_type(
+                build_type,
+                &node.pkg.types,
+                name
+            )?
+            .is_some();
+            if builds {
+                return Err(anyhow!(
+                    "Refusing to build '{name}' from source: signature \
+                     enforcement is enabled (policy.signature_enforcement), \
+                     and a package built on this machine carries no trusted \
+                     signature. Install a signed pre-built archive instead."
+                ));
+            }
+            Ok(false)
+        }
+        plan::InstallAction::InstallFromArchive(archive_path) => {
+            let config = config::read_config()?;
+            let identifiers =
+                trusted_identifiers(&config, &node.registry_handle)
+                    .filter(|keys| !keys.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Signature enforcement is active, but no trusted \
+                             PGP keys are configured"
+                        )
+                    })?;
+            let certs = pgp::get_certs_by_name_or_fingerprint(&identifiers)?;
+            let is_bundle = archive_path.to_string_lossy().ends_with(".zsa");
+            let verified = if is_bundle {
+                crate::archive_trust::verify_embedded_bundle_signature(
+                    archive_path,
+                    &certs
+                )
+                .map(|signer| signer.is_some())
+            } else {
+                try_verify_embedded_signature(archive_path, certs)
+            };
+            match verified {
+                // A signed source bundle may be built: its recipe and
+                // sources are what the signature covers. What the build
+                // produces is still recorded as unverified.
+                Ok(true) => Ok(!is_bundle),
+                Ok(false) => Err(anyhow!(
+                    "Refusing to install '{}' from {}: signature enforcement \
+                     is enabled and the archive carries no embedded signature.",
+                    name,
+                    archive_path.display()
+                )),
+                Err(e) => Err(anyhow!(
+                    "Refusing to install '{}' from {}: its signature does not \
+                     verify against the trusted keys: {e}",
+                    name,
+                    archive_path.display()
+                ))
+            }
+        }
+    }
 }
 
 /// Verifies the embedded `<name>.pkg.lua.sig` of a local `.zsa` source bundle

@@ -53,9 +53,8 @@ The `repo.yaml` file defines the configuration for a specific package repository
 
 ```yaml
 version: "2"
-name: "Zoidberg"
+name: "zoidberg"
 description: "Main repository configuration"
-handle: "zoidberg"
 advisory_prefix: "ZSA"
 git:
   - type: "main"
@@ -72,11 +71,11 @@ zrepo:
     url: "https://mirror.example.com/zoidberg/main.zrepo"
 pkg:
   - type: "main"
-    url: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa"
-    hash: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa.hash"
-    pgp: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa.sig"
-    size: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa.size"
-    files: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa.files"
+    url: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa"
+    hash: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa.hash"
+    pgp: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa.sig"
+    size: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa.size"
+    files: "https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa.files"
 pgp:
   - name: "zillowe-main"
     key: "https://zillowe.pages.dev/keys/zillowe-main.asc"
@@ -92,14 +91,15 @@ repos:
 ### Fields
 
 - **`version`** (String): Spec version. Defaults to `"2"`.
-- **`name`** (String): Repository/Registry display name.
+- **`name`** (String): The registry's handle: what users see in `@handle/repo/package` install syntax, and the directory and index name Zoi syncs it to. Must be a valid handle (letters, digits, `-`, `_`, `.`). A `handle` field is ignored.
 - **`description`** (String): Description of the repository collection.
-- **`handle`** (String): Short identifier used as the registry handle. This is what users see in `@handle/repo/package` install syntax.
 - **`advisory_prefix`** (String, Optional): Prefix used for security advisories (e.g. `ZSA`).
 - **`git`** (List of Objects, Optional): Git mirrors for the repository content. May be omitted entirely when the registry is published as a `zrepo` snapshot.
 - **`zrepo`** (List of Objects, Optional): Registry snapshots (`.zrepo`) and the zsync control files that make them transferable incrementally. Takes precedence over `git` when present, so a client downloads one immutable file instead of cloning.
-- **`pkg`** (List of Objects): Package download mirrors. Supports placeholders like `{repo}`, `{os}`, `{arch}`, `{version}`, `{id}`.
-- **`delta`** (List of Objects): Delta patch mirrors for bandwidth-efficient upgrades. Supports placeholders like `{repo}`, `{os}`, `{arch}`, `{version}`, `{id}`.
+- **`pkg`** (List of Objects): Package download mirrors. URL templates support the placeholders `{name}`, `{version}`, `{revision}`, `{full_version}` (`[epoch_]version-revision`, as archive file names carry it), `{repo}`, `{id}`, `{os}`, `{arch}` and `{platform}`. Each link has a `url` and optional `pgp`, `hash`, `size` and `files` templates; `zoi sync` caches the `.size`, `.files` and `.hash` they point to.
+- **`delta`** (List of Objects): Delta patch mirrors for bandwidth-efficient upgrades. Same placeholders as `pkg`, for the target version.
+- **`db`** (String, Optional): URL of a pre-indexed registry database (`{platform}`, `{os}` and `{arch}` are replaced), downloaded instead of indexing the registry locally.
+- **`db_hash`** (String, Optional): Digest of the `db` file, as `sha512-<hex>`, `sha256-<hex>` or bare SHA-512 hex. A database that does not match is discarded. A registry with authorities only uses `db` when `db_hash` is set, since the signature covers `repo.yaml` (and so the digest) but not the database.
 - **`pgp`** (List of Objects): Trusted PGP keys for signature verification.
 - **`repos`** (List of Objects, Optional): Sub-repositories contained within this registry.
   - **`name`** (String): Name of the sub-repo (e.g. `main`).
@@ -124,13 +124,13 @@ Delta patches are configured explicitly in the `delta` section of `repo.yaml` (n
 ```yaml
 delta:
   - type: main
-    url: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zdelta
-    pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zdelta.sig
-    hash: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zdelta.hash
-    size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zdelta.size
+    url: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta
+    pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta.sig
+    hash: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta.hash
+    size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta.size
   - type: mirror
-    url: https://mirror.example.com/deltas/{id}/{version}/{name}-{version}-{platform}.zdelta
-    hash: https://mirror.example.com/deltas/{id}/{version}/{name}-{version}-{platform}.zdelta.hash
+    url: https://mirror.example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta
+    hash: https://mirror.example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta.hash
 ```
 
 When upgrading, Zoi looks up the delta URL using the **target version** (the version being upgraded to). The delta patch is verified against its hash and signature before application. If no delta is configured, unavailable, or fails verification, Zoi silently falls back to downloading the full archive.

@@ -44,6 +44,139 @@ pub fn get_builtin_authorities() -> Vec<String> {
     }
 }
 
+/// Whether `url` is the official registry's Git URL: the one built into this
+/// Zoi (`ZOI_DEFAULT_REGISTRY`) or the built-in `set` registry's.
+#[must_use]
+pub fn is_official_registry_url(url: &str) -> bool {
+    same_git_url(url, &get_default_registry())
+        || crate::builtin::registry::get_set()
+            .ok()
+            .flatten()
+            .is_some_and(|set| same_git_url(url, &set.git))
+}
+
+/// Adds the authorities built into this Zoi to `reg` when it is the official
+/// registry, however it was configured (`zoi sync set <url>`, or an entry
+/// saved by an older Zoi that had fewer keys): a saved list only adds keys,
+/// so the official registry's commits are always checked.
+pub fn apply_builtin_authorities(reg: &mut Registry) {
+    if !is_official_registry_url(&reg.url) {
+        return;
+    }
+    let builtin = get_builtin_authorities();
+    let authorities = reg.authorities.get_or_insert_with(Vec::new);
+    for key in builtin {
+        let known = authorities.iter().any(|a| {
+            a.replace(' ', "")
+                .eq_ignore_ascii_case(&key.replace(' ', ""))
+        });
+        if !known {
+            authorities.push(key);
+        }
+    }
+    if authorities.is_empty() {
+        reg.authorities = None;
+    }
+}
+
+/// The package managers `zoi sync` detected on this machine. Kept in the
+/// cache directory, apart from the configuration, so detection never
+/// overwrites what the user configured.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DetectedPackageManagers {
+    /// The system's own package manager, if one was found.
+    #[serde(default)]
+    pub native: Option<String>,
+    /// Every package manager found on the system.
+    #[serde(default)]
+    pub available: Vec<String>
+}
+
+/// Where [`DetectedPackageManagers`] is stored.
+fn get_detected_package_managers_path() -> Result<PathBuf> {
+    Ok(crate::utils::get_user_cache_dir()?.join("package-managers.yaml"))
+}
+
+/// Reads what the last `zoi sync` detected, if it ran.
+fn read_detected_package_managers() -> Option<DetectedPackageManagers> {
+    let path = get_detected_package_managers_path().ok()?;
+    let content = fs::read_to_string(path).ok()?;
+    serde_yaml::from_str(&content).ok()
+}
+
+/// Records the package managers detected on this machine (see
+/// [`DetectedPackageManagers`]).
+///
+/// # Errors
+///
+/// Returns an error if the cache file cannot be written.
+pub fn write_detected_package_managers(
+    detected: &DetectedPackageManagers
+) -> Result<()> {
+    let path = get_detected_package_managers_path()?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_yaml::to_string(detected)?)?;
+    Ok(())
+}
+
+/// The value of top-level `key` as configured, project before user before
+/// system, without merging the rest of the configuration. Cheap enough to
+/// call while parsing every recipe.
+fn configured_value(key: &str) -> Option<Value> {
+    let paths = [
+        get_project_config_path().ok(),
+        get_user_config_path().ok(),
+        Some(get_system_config_path())
+    ];
+    paths.into_iter().flatten().find_map(|path| {
+        read_yaml_value(&path)
+            .ok()?
+            .get(key)
+            .filter(|v| !v.is_null())
+            .cloned()
+    })
+}
+
+/// The system package manager `native:` dependencies and recipes use: the
+/// configured `native_package_manager`, or the detected one.
+#[must_use]
+pub fn native_package_manager() -> Option<String> {
+    configured_value("native_package_manager")
+        .and_then(|v| v.as_str().map(ToString::to_string))
+        .filter(|s| !s.is_empty())
+        .or_else(crate::utils::get_native_package_manager)
+}
+
+/// Whether Zoi may install dependencies through `manager`: always, unless
+/// `package_managers` is configured, in which case only the managers it
+/// lists (`apt` and `apt-get`, `dnf` and `yum`, `xbps` and `xbps-install`
+/// name the same manager).
+#[must_use]
+pub fn package_manager_allowed(manager: &str) -> bool {
+    let Some(list) = configured_value("package_managers")
+        .and_then(|v| serde_yaml::from_value::<Vec<String>>(v).ok())
+    else {
+        return true;
+    };
+    let family = |name: &str| -> &'static [&'static str] {
+        match name {
+            "apt" | "apt-get" => &["apt", "apt-get"],
+            "dnf" | "yum" => &["dnf", "yum"],
+            "xbps" | "xbps-install" => &["xbps", "xbps-install"],
+            _ => &[]
+        }
+    };
+    let same = |a: &str, b: &str| a == b || family(a).contains(&b);
+    list.iter().any(|configured| {
+        same(manager, configured)
+            || (configured == "native"
+                && native_package_manager()
+                    .is_some_and(|native| same(manager, &native)))
+    })
+}
+
 /// Returns the path to the system-wide configuration file.
 fn get_system_config_path() -> PathBuf {
     crate::utils::get_system_config_dir().join("config.yaml")
@@ -415,25 +548,25 @@ pub fn read_config() -> Result<Config> {
             authorities,
             signing_keys: None
         });
-    } else if let Some(ref mut reg) = merged_cfg.default_registry
-        && same_git_url(&reg.url, &get_default_registry())
+    } else if let Some(ref mut reg) = merged_cfg.default_registry {
+        apply_builtin_authorities(reg);
+    }
+    for reg in &mut merged_cfg.added_registries {
+        apply_builtin_authorities(reg);
+    }
+
+    if merged_cfg.package_managers.is_none()
+        || merged_cfg.native_package_manager.is_none()
     {
-        // The official registry always trusts the keys built into this Zoi,
-        // also when its entry was saved by an older Zoi that had fewer (the
-        // post-quantum key came later): a saved list only adds keys.
-        let builtin = get_builtin_authorities();
-        let authorities = reg.authorities.get_or_insert_with(Vec::new);
-        for key in builtin {
-            let known = authorities.iter().any(|a| {
-                a.replace(' ', "")
-                    .eq_ignore_ascii_case(&key.replace(' ', ""))
-            });
-            if !known {
-                authorities.push(key);
-            }
+        // What the last `zoi sync` detected, for display: it is kept apart
+        // from the configuration, so a configured value is never replaced.
+        let detected = read_detected_package_managers();
+        if merged_cfg.package_managers.is_none() {
+            merged_cfg.package_managers =
+                detected.as_ref().map(|d| d.available.clone());
         }
-        if authorities.is_empty() {
-            reg.authorities = None;
+        if merged_cfg.native_package_manager.is_none() {
+            merged_cfg.native_package_manager = detected.and_then(|d| d.native);
         }
     }
 
@@ -572,6 +705,7 @@ pub fn verify_remote_file(
 /// cannot be written.
 pub fn add_repo(repo_name: &str) -> Result<()> {
     let mut config = read_config_from_path(&get_user_config_path()?)?;
+    seed_user_repos(&mut config)?;
     let lower_repo_name = repo_name.to_lowercase();
     if config.repos.contains(&lower_repo_name) {
         return Err(anyhow!(
@@ -582,6 +716,23 @@ pub fn add_repo(repo_name: &str) -> Result<()> {
     write_user_config(&config)
 }
 
+/// Fills an empty user `repos` list with the repositories active now.
+///
+/// While no configuration lists repositories, the default registry's
+/// `repo.yaml` decides which are active. Writing a list of one repository
+/// would replace all of those, so the first `zoi repo add` or `zoi repo rm`
+/// starts from what is active instead.
+///
+/// # Errors
+///
+/// Returns an error if the merged configuration cannot be read.
+fn seed_user_repos(user: &mut Config) -> Result<()> {
+    if user.repos.is_empty() {
+        user.repos = read_config()?.repos;
+    }
+    Ok(())
+}
+
 /// Removes a repository from the user-specific configuration.
 ///
 /// # Errors
@@ -590,9 +741,31 @@ pub fn add_repo(repo_name: &str) -> Result<()> {
 /// cannot be written.
 pub fn remove_repo(repo_name: &str) -> Result<()> {
     let mut config = read_config_from_path(&get_user_config_path()?)?;
+    seed_user_repos(&mut config)?;
     let lower_repo_name = repo_name.to_lowercase();
     if let Some(pos) = config.repos.iter().position(|r| r == &lower_repo_name) {
+        // A repository the system (or project) configuration enables stays
+        // active whatever the user list says.
+        let system = read_config_from_path(&get_system_config_path())
+            .unwrap_or_default();
+        let project = get_project_config_path()
+            .and_then(|path| read_config_from_path(&path))
+            .unwrap_or_default();
+        if system.repos.contains(&lower_repo_name)
+            || project.repos.contains(&lower_repo_name)
+        {
+            return Err(anyhow!(
+                "Repository '{repo_name}' is enabled by the system or project \
+                 configuration and cannot be removed from the user config."
+            ));
+        }
         config.repos.remove(pos);
+        if config.repos.is_empty() {
+            return Err(anyhow!(
+                "Cannot remove '{repo_name}': it is the last active \
+                 repository, and an empty list means the registry's defaults."
+            ));
+        }
         write_user_config(&config)
     } else {
         Err(anyhow!(
@@ -1211,6 +1384,15 @@ fn merge_policies(
     if remote.advisory_enforcement_unoverridable {
         base.advisory_enforcement_unoverridable = true;
     }
+    if remote.max_delta_steps_unoverridable {
+        base.max_delta_steps_unoverridable = true;
+    }
+    if remote.kernel_retention_unoverridable {
+        base.kernel_retention_unoverridable = true;
+    }
+    if remote.system_generations_limit_unoverridable {
+        base.system_generations_limit_unoverridable = true;
+    }
 
     if let Some(allowed) = &remote.allowed_licenses {
         base.allowed_licenses
@@ -1247,6 +1429,9 @@ fn merge_policies(
         if let Some(ref mut base_sig) = base.signature_enforcement {
             if remote_sig.enable {
                 base_sig.enable = true;
+            }
+            if remote_sig.require_post_quantum {
+                base_sig.require_post_quantum = true;
             }
             base_sig
                 .trusted_keys

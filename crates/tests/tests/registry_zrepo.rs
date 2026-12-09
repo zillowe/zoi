@@ -301,6 +301,58 @@ fn zrepo_sync_falls_back_to_a_full_download_without_a_control_file() {
     );
 }
 
+#[test]
+fn zrepo_sync_refuses_an_unsigned_snapshot_for_a_registry_with_authorities() {
+    let tmp = tempdir().expect("tempdir");
+    let serve_root = tmp.path().join("serve");
+    let tree = tmp.path().join("registry");
+    fs::create_dir_all(&serve_root).expect("serve dir");
+    make_registry_tree(
+        &tree,
+        "metadata({name=\"ripgrep\",version=\"14.1.0\"})",
+        2
+    )
+    .expect("tree");
+    zrepo::create_zrepo(&tree, &serve_root.join("testreg.zrepo"), None)
+        .expect("snapshot");
+
+    let (base, _served) = serve(serve_root);
+    let installed = tmp.path().join("registry-live");
+    let authorities = vec!["Registry Signer".to_string()];
+
+    // No `pgp` link at all.
+    let unsigned = served_link(&base);
+    zrepo::sync_zrepo(
+        &[&unsigned],
+        &tmp.path().join("db"),
+        "testreg",
+        &installed,
+        &authorities,
+        None,
+        false
+    )
+    .expect_err("an unsigned snapshot must be refused");
+
+    // A `pgp` link whose signature cannot be fetched.
+    let mut missing_sig = served_link(&base);
+    missing_sig.pgp = Some(format!("{base}/testreg.zrepo.sig"));
+    zrepo::sync_zrepo(
+        &[&missing_sig],
+        &tmp.path().join("db"),
+        "testreg",
+        &installed,
+        &authorities,
+        None,
+        false
+    )
+    .expect_err("a snapshot whose signature is unavailable must be refused");
+
+    assert!(
+        !installed.exists(),
+        "nothing may be installed from an unverified snapshot"
+    );
+}
+
 fn repo_config_with_zrepo_links(yaml: &str) -> RepoConfig {
     serde_yaml::from_str(yaml).expect("repo.yaml should parse")
 }

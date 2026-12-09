@@ -82,8 +82,13 @@ pub fn run(
 
         for manifest in installed {
             for (adv, repo, reg) in &all_advisories {
+                // An index written by an older Zoi recorded the advisory's
+                // repository with the package's directory (`core/curl`).
+                let repo_match = *repo == manifest.repo
+                    || repo.strip_suffix(&format!("/{}", adv.package))
+                        == Some(manifest.repo.as_str());
                 let package_match = adv.package == manifest.name
-                    && *repo == manifest.repo
+                    && repo_match
                     && *reg == manifest.registry_handle;
 
                 let sub_package_match =

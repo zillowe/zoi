@@ -728,6 +728,10 @@ impl PluginManager {
         let http_get = self
             .lua
             .create_function(|_, url: String| {
+                // Offline, plugins get the answer a failed request gives.
+                if zoi_core::offline::is_offline() {
+                    return Ok(None);
+                }
                 let client = reqwest::blocking::Client::builder()
                     .user_agent("zoi-plugin")
                     .build()
@@ -745,6 +749,9 @@ impl PluginManager {
         let http_download = self
             .lua
             .create_function(|_, (url, dest): (String, String)| {
+                if zoi_core::offline::is_offline() {
+                    return Ok(false);
+                }
                 let mut response = reqwest::blocking::get(&url)
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                 if !response.status().is_success() {
@@ -764,6 +771,9 @@ impl PluginManager {
         let http_post = self
             .lua
             .create_function(|_, (url, body): (String, String)| {
+                if zoi_core::offline::is_offline() {
+                    return Ok(None);
+                }
                 let client = reqwest::blocking::Client::builder()
                     .user_agent("zoi-plugin")
                     .build()

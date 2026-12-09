@@ -196,6 +196,20 @@ pub fn get_db_root() -> Result<PathBuf> {
     zoi_core::utils::get_db_base_dir(zoi_core::utils::default_db_scope())
 }
 
+/// The database root a global `zoi sync` writes to: `ZOI_DB_DIR`, else the
+/// default scope's database directory. Unlike [`get_db_root`], never a
+/// project's `.zoi/pkgs/db`.
+///
+/// # Errors
+///
+/// Returns an error if the database directory cannot be determined.
+pub fn global_db_root() -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("ZOI_DB_DIR") {
+        return Ok(PathBuf::from(path));
+    }
+    zoi_core::utils::get_db_base_dir(zoi_core::utils::default_db_scope())
+}
+
 /// Where registry `handle` is synced: under `db_root`, or, when resolution
 /// may fall back (on a sysroot or as root), in the system database or the
 /// invoking user's. Returns the `db_root` path when it is found nowhere, so
@@ -206,7 +220,16 @@ pub fn get_db_root() -> Result<PathBuf> {
 /// Returns an error if a database directory cannot be determined.
 fn synced_registry_path(db_root: &Path, handle: &str) -> Result<PathBuf> {
     let path = db_root.join(handle);
-    if path.exists() || !host_registry_fallback() {
+    if path.exists() {
+        return Ok(path);
+    }
+    // A project's database only holds the registries its `zoi.lua` declares;
+    // every other registry is the one `zoi sync` keeps globally.
+    let global = global_db_root()?.join(handle);
+    if global.exists() {
+        return Ok(global);
+    }
+    if !host_registry_fallback() {
         return Ok(path);
     }
     let mut candidates = vec![zoi_core::utils::get_db_base_dir(
@@ -511,18 +534,9 @@ fn find_package_in_db(
                 .ok_or_else(|| anyhow!("No default registry set."))?;
 
             let default_handle = default_registry.handle.clone();
-            let mut default_path = db_root.join(&default_handle);
-
-            if !default_path.exists() && host_registry_fallback() {
-                // Fallback to host metadata for resolution
-                if let Some(host_path) = get_host_db_roots()?
-                    .into_iter()
-                    .map(|root| root.join(&default_handle))
-                    .find(|path| path.exists())
-                {
-                    default_path = host_path;
-                }
-            }
+            // The project's copy, else the global one, else (on a sysroot or
+            // as root) the host's.
+            let default_path = synced_registry_path(&db_root, &default_handle)?;
 
             let (registry_path, effective_handle) = if default_path.exists()
                 && (default_path.join("repo.yaml").exists()
@@ -534,11 +548,16 @@ fn find_package_in_db(
                 let mut found_handle = default_handle.clone();
                 let mut found = false;
 
+                // Never a project's database: it holds the registries the
+                // project declares, and taking the first of them as the
+                // default would resolve `@core/x` from a project's own
+                // registry.
+                let global_root = global_db_root()?;
                 let roots_to_check = if host_registry_fallback() {
                     // When running inside a sysroot, sync targets the
                     // System scope, so the synced registry may live in the
                     // system DB root rather than the user DB root.
-                    let mut roots = vec![db_root.clone()];
+                    let mut roots = vec![global_root];
                     roots.extend(get_host_db_roots()?);
                     roots.push(zoi_core::utils::get_db_base_dir(
                         zoi_core::types::Scope::System
@@ -546,7 +565,7 @@ fn find_package_in_db(
                     roots.dedup();
                     roots
                 } else {
-                    vec![db_root.clone()]
+                    vec![global_root]
                 };
 
                 for root in roots_to_check {

@@ -373,15 +373,16 @@ fn download(url: &str, dest: &Path, pb: Option<&ProgressBar>) -> Result<()> {
 /// Verifies the detached PGP signature of `artifact` against the configured
 /// `authorities`.
 ///
-/// A missing signature or missing authorities is not an error: many registries
-/// rely on transport integrity alone. When both are present the signature must
-/// verify, because that is the only thing binding the snapshot to the registry
-/// operator.
+/// A registry without authorities is not verified: it relies on transport
+/// integrity alone. A registry with authorities must sign its snapshot, so a
+/// link without a `pgp` URL, or a signature that cannot be fetched, is an
+/// error like a signature that does not verify: the caller then tries the
+/// next link, or the registry's Git repository.
 ///
 /// # Errors
 ///
-/// Returns an error if a signature is present and configured but fails to
-/// verify.
+/// Returns an error if the registry has authorities and the snapshot's
+/// signature is missing, cannot be fetched, or does not verify.
 fn verify_signature(
     link: &ZrepoLink,
     artifact: &Path,
@@ -390,11 +391,8 @@ fn verify_signature(
     pb: Option<&ProgressBar>,
     verbose: bool
 ) -> Result<()> {
-    let Some(pgp_url) = &link.pgp else {
-        return Ok(());
-    };
     if authorities.is_empty() {
-        if verbose {
+        if verbose && link.pgp.is_some() {
             println!(
                 "{}",
                 "No trusted PGP keys configured for this registry; skipping \
@@ -404,19 +402,20 @@ fn verify_signature(
         }
         return Ok(());
     }
+    let Some(pgp_url) = &link.pgp else {
+        return Err(anyhow!(
+            "The registry snapshot at {} is not signed (no 'pgp' URL), but \
+             the registry has trusted authorities.",
+            link.url
+        ));
+    };
 
     let sig_path = work_dir.join("zrepo.sig");
-    if download(pgp_url, &sig_path, pb).is_err() {
-        // A configured signature that cannot be fetched is not silently
-        // ignored, but it is not fatal either: fall through to the warning so
-        // a partially-mirrored registry still syncs over the hash path.
-        if verbose {
-            println!(
-                "{} Signature file for the registry snapshot is unavailable.",
-                "Warning:".yellow()
-            );
-        }
-        return Ok(());
+    if let Err(e) = download(pgp_url, &sig_path, pb) {
+        return Err(anyhow!(
+            "Could not fetch the signature of the registry snapshot from \
+             {pgp_url}: {e}"
+        ));
     }
 
     let certs = pgp::get_certs_by_name_or_fingerprint(authorities)?;
@@ -500,7 +499,10 @@ fn extract_tar(tar_bytes: &[u8], dest: &Path) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if the staging directory cannot be swapped into place.
-fn swap_into_place(staging_dir: &Path, target_dir: &Path) -> Result<()> {
+pub(crate) fn swap_into_place(
+    staging_dir: &Path,
+    target_dir: &Path
+) -> Result<()> {
     let retired = target_dir.with_extension("zoi-old");
     if retired.exists() {
         // Leftover from an interrupted swap.
@@ -939,6 +941,15 @@ fn try_link(
     pb: Option<&ProgressBar>,
     verbose: bool
 ) -> Result<String> {
+    // An unsigned link cannot be used for a registry with authorities, so
+    // nothing is downloaded from it (see `verify_signature`).
+    if !authorities.is_empty() && link.pgp.is_none() {
+        return Err(anyhow!(
+            "The registry snapshot at {} is not signed (no 'pgp' URL), but \
+             the registry has trusted authorities.",
+            link.url
+        ));
+    }
     match zync_transfer(
         link,
         base_artifact,

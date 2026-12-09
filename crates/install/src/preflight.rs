@@ -643,8 +643,9 @@ pub fn check_for_vulnerabilities(
     let mut all_vulnerabilities = Vec::new();
 
     for node in graph.nodes.values() {
-        if let Ok(advisories) = zoi_db::get_advisories_for_package(
+        if let Ok(advisories) = zoi_db::get_advisories_for_package_in_repo(
             &node.registry_handle,
+            Some(&node.pkg.repo),
             &node.pkg.name,
             node.sub_package.as_deref()
         ) {

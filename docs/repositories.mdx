@@ -242,8 +242,7 @@ Here are the fields available in `repo.yaml`:
 
 | Field             | Type                  | Description                                                                                                                                                                                                                                                  |
 | ----------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `name`            | `string`              | The display name of the repository.                                                                                                                                                                                                                          |
-| `handle`          | `string`              | Short identifier used as the registry handle (e.g. `zoidberg`). This is what users see in `@handle/repo/package` install syntax.                                                                                                                             |
+| `name`            | `string`              | The registry's handle (e.g. `zoidberg`): what users see in `@handle/repo/package` install syntax, and the directory and index name Zoi syncs it to. It must be a valid handle (letters, digits, `-`, `_`, `.`). A `handle` field is ignored.                    |
 | `description`     | `string`              | A short description of the repository.                                                                                                                                                                                                                       |
 | `advisory_prefix` | `string`              | (Optional) Prefix used for advisory identifiers imported from this registry.                                                                                                                                                                                 |
 | `git`             | `list` of `GitLink`   | A list of git repository URLs. The `type` can be `main` for the primary repository or `mirror` for fallbacks.                                                                                                                                                |
@@ -266,9 +265,8 @@ A `.zrepo` file holds the whole registry tree - `repo.yaml`, `packages.json`, an
 Add a `zrepo` section to `repo.yaml` listing where the snapshots live. Like the `git` section, the `type` is `main` for the primary snapshot and `mirror` for fallbacks:
 
 ```yaml
-name: Zoidberg
+name: zoidberg
 description: Official Zoi packages repository
-handle: zoidberg
 advisory_prefix: ZSA
 git:
   - type: official
@@ -344,8 +342,9 @@ Use `zoi registry zrepo` to build the snapshot from a registry checkout:
 # Build main.zrepo, plus main.zrepo.zsync, from the registry in the current directory
 zoi registry zrepo . -o main.zrepo
 
-# Sign it with a key from your keyring, producing main.zrepo.sig
-zoi registry zrepo . -o main.zrepo --sign your-key-id
+# Sign it with a secret key file (or env:VAR holding the key), producing
+# main.zrepo.sig; an encrypted key is unlocked with ZOI_SIGNING_PASSWORD
+zoi registry zrepo . -o main.zrepo --sign ./zoi-signing.secret.asc
 ```
 
 The snapshot is **reproducible**: entries are sorted by name, timestamps are fixed to the epoch, and ownership is zeroed. Git plumbing and previous snapshots are excluded automatically. Reproducibility is load-bearing rather than cosmetic - because every unchanged file keeps a byte-identical compressed frame across publishes, that is precisely what lets a client skip fetching it.
@@ -389,7 +388,9 @@ If a registry has authorities configured, `zoi sync` will:
 1. Fetch the latest commit from the Git remote.
 2. Check for a PGP signature on that commit.
 3. Verify that the signature was made by one of the listed authorities.
-4. Abort the sync if verification fails.
+4. Abort the sync if verification fails, resetting the clone to the commit it had before. A clone this sync created is removed; nothing else on disk is.
+
+A registry with authorities that publishes `.zrepo` snapshots must sign them (a `pgp` link): an unsigned snapshot, or one whose signature cannot be fetched, is refused like one that does not verify.
 
 This establishes a "Chain of Trust" where the registry maintainer signs the entire repository state, guaranteeing that every `.pkg.lua` file and the `repo.yaml` itself have not been tampered with.
 
@@ -398,7 +399,9 @@ This establishes a "Chain of Trust" where the registry maintainer signs the enti
 The `url`, `pgp`, `hash`, `size`, and `files` fields within a `PkgLink` object can contain the following placeholders, which Zoi will replace at runtime:
 
 - `{name}`: The name of the package.
-- `{version}`: The version of the package.
+- `{version}`: The upstream version of the package.
+- `{revision}`: The package revision (`1` unless the recipe bumps it).
+- `{full_version}`: The whole build, `[epoch_]version-revision` (e.g. `1.2.0-1`), as archive file names carry it. Use it in file names: an archive built for revision 2 is a different file from revision 1. A template using it also finds archives published before archives carried the revision, named after the plain version.
 - `{id}`: A flattened unique identifier (repo path + name with slashes replaced by dots, e.g. `core.editors.vim`). Recommended for GitLab Generic Package Registry.
 - `{os}`: The operating system (e.g. `linux`, `macos`, `windows`).
 - `{arch}`: The CPU architecture (e.g. `amd64`, `arm64`).
@@ -411,6 +414,7 @@ The `url`, `pgp`, `hash`, and `size` fields within a `DeltaLink` object can cont
 
 - `{name}`: The name of the package.
 - `{version}`: The target version of the package (the version being upgraded to).
+- `{revision}`, `{full_version}`: The target build's revision and `[epoch_]version-revision`; `zoi package delta` names a delta after the new archive, so its file name carries the full version.
 - `{id}`: A flattened unique identifier (repo path + name with slashes replaced by dots, e.g. `core.editors.vim`).
 - `{os}`: The operating system (e.g. `linux`, `macos`, `windows`).
 - `{arch}`: The CPU architecture (e.g. `amd64`, `arm64`).
@@ -420,15 +424,14 @@ The `url`, `pgp`, `hash`, and `size` fields within a `DeltaLink` object can cont
 Zoi uses a smart URL construction strategy:
 
 - If your `url` template ends with `.zpa`, Zoi uses it as the archive path template. For split packages or sub-package requests (e.g. `zoi install linux:headers`), the `.zpa` suffix is automatically adjusted to `.{subpkg}.zpa` (and `.{subpkg}.zdelta` for delta patches).
-- If it does not end with `.zpa`, Zoi assumes the URL points to a directory and automatically appends the standard filename format: `{name}-{version}-{platform}.zpa` (or `{name}-{version}-{platform}.{subpkg}.zpa` for sub-packages).
-- Source bundles (`.zsa`) are shared across all sub-packages of a package and follow the standard `{name}-{version}.zsa` naming.
+- If it does not end with `.zpa`, Zoi assumes the URL points to a directory and automatically appends the standard filename format: `{name}-{full_version}-{platform}.zpa` (or `{name}-{full_version}-{platform}.{subpkg}.zpa` for sub-packages).
+- Source bundles (`.zsa`) are shared across all sub-packages of a package and follow the standard `{name}-{full_version}.zsa` naming.
 
 ### Example
 
 ```yaml
-name: Zoidberg
+name: zoidberg
 description: Official Zoi packages repository
-handle: zoidberg
 advisory_prefix: ZSA
 git:
   - type: main
@@ -440,25 +443,25 @@ git:
 pkg:
   # Pre-built packages (GitLab Generic Package Registry)
   - type: main
-    url: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa
-    pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa.sig
-    hash: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa.hash
-    size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa.size
-    files: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zpa.files
+    url: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa
+    pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa.sig
+    hash: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa.hash
+    size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa.size
+    files: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zpa.files
   # Source bundles
   - type: source-main
-    url: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}.zsa
-    hash: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}.zsa.hash
-    pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}.zsa.sig
-    size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}.zsa.size
-    files: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}.zsa.files
+    url: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}.zsa
+    hash: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}.zsa.hash
+    pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}.zsa.sig
+    size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}.zsa.size
+    files: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}.zsa.files
 delta:
   # Delta patches for bandwidth-efficient upgrades
   - type: main
-    url: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zdelta
-    pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zdelta.sig
-    hash: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zdelta.hash
-    size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{version}-{platform}.zdelta.size
+    url: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta
+    pgp: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta.sig
+    hash: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta.hash
+    size: https://gitlab.com/api/v4/projects/71125308/packages/generic/{id}/{version}/{name}-{full_version}-{platform}.zdelta.size
 pgp:
   - name: zillowe-main
     key: https://zillowe.pages.dev/keys/zillowe-main.asc
@@ -501,13 +504,13 @@ Delta patches are configured explicitly in the `delta` section of `repo.yaml`. E
 ```yaml
 delta:
   - type: main
-    url: https://example.com/deltas/{id}/{version}/{name}-{version}-{platform}.zdelta
-    pgp: https://example.com/deltas/{id}/{version}/{name}-{version}-{platform}.zdelta.sig
-    hash: https://example.com/deltas/{id}/{version}/{name}-{version}-{platform}.zdelta.hash
-    size: https://example.com/deltas/{id}/{version}/{name}-{version}-{platform}.zdelta.size
+    url: https://example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta
+    pgp: https://example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta.sig
+    hash: https://example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta.hash
+    size: https://example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta.size
   - type: mirror
-    url: https://mirror.example.com/deltas/{id}/{version}/{name}-{version}-{platform}.zdelta
-    hash: https://mirror.example.com/deltas/{id}/{version}/{name}-{version}-{platform}.zdelta.hash
+    url: https://mirror.example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta
+    hash: https://mirror.example.com/deltas/{id}/{version}/{name}-{full_version}-{platform}.zdelta.hash
 ```
 
 When upgrading, Zoi looks up the delta URL using the **target version** (the version being upgraded to). The delta patch is verified against its hash and signature before application. If no delta is configured, unavailable, or fails verification, Zoi silently falls back to downloading the full archive.
@@ -539,7 +542,7 @@ This file contains the cryptographic hash of the `.zpa` archive.
 - **Format:** Zoi supports standard hash file formats (like those generated by `sha512sum`).
 - **Parsing:** Zoi will search the file for a 128-character hex string (for SHA-512) that is associated with the archive's filename. If the file contains only a single hash string, Zoi will use that.
 - **Supported Algorithms:** SHA-512 (recommended) and SHA-256.
-- **Caching:** During `zoi sync`, Zoi downloads `.hash` files alongside `.size` and caches them in the local database. This means archive integrity verification does not require a network request during installation.
+- **Caching:** During `zoi sync`, Zoi downloads the `.hash` file of each package's archive (per sub-package for split packages) alongside `.size` and `.files`, and caches it in the local database. Online, an install fetches the archive's current `.hash` again (an archive can be rebuilt after the sync); offline, it checks the archive from the cache against the hash the last sync cached. Offline with no cached hash, a registry with trusted keys relies on the archive's signature, which is then mandatory; without trusted keys the install stops with an error asking you to sync while online.
 
 ### The `.size` File
 

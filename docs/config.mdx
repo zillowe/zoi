@@ -38,7 +38,7 @@ Here are all the fields available in `config.yaml`.
 
 ### `repos`
 
-A list of active repository tiers from the default registry that Zoi will search for packages.
+A list of active repository tiers from the default registry that Zoi will search for packages. While no configuration lists any, the tiers the default registry's `repo.yaml` marks `active` are used; the first `zoi repo add` or `zoi repo rm` starts the user list from those, so the defaults stay active.
 
 - **Type:** `list` of `string`
 - **Example:**
@@ -61,7 +61,7 @@ Configures the primary package database (registry) that Zoi syncs with. The `han
   - `name`: (string, optional) Display name. Populated automatically for built-in registries.
   - `description`: (string, optional) Short description. Populated automatically for built-in registries.
   - `advisory_prefix`: (string, optional) The prefix for security advisory IDs from this registry (e.g. `ZSA` for Zoidberg Security Advisories).
-  - `authorities`: (list of string, optional) PGP keys trusted as authorities for this registry, given as exact key names (as shown by `zoi pgp list`) or full 40/64-character fingerprints. Short key IDs and fingerprint prefixes are not accepted. Used to verify both registry git commit signatures and pre-built package archive signatures.
+  - `authorities`: (list of string, optional) PGP keys trusted as authorities for this registry, given as exact key names (as shown by `zoi pgp list`) or full 40/64-character fingerprints. Short key IDs and fingerprint prefixes are not accepted. Used to verify both registry git commit signatures and pre-built package archive signatures. The official registry always trusts the keys built into Zoi, however its entry was written (including `zoi sync set <its URL>`). A registry with authorities must sign its `.zrepo` snapshot: an unsigned snapshot, or one whose signature cannot be fetched, is refused (Zoi then tries the next snapshot link, then the Git repository with `--fallback`). Before a snapshot is verified, only keys its `repo.yaml` lists by a fingerprint that is itself an authority are imported; the rest are imported from the verified registry.
   - `signing_keys`: (list of string, optional) Fingerprints of the keys that sign this registry's packages. Zoi fills it in the first time it syncs a registry whose `repo.yaml` lists `pgp` keys, and prints them. Unlike `authorities`, these keys only verify archives, not Git commits. A later change to the registry's `repo.yaml` does not change them: to trust a registry's new keys, remove and add it again.
 - **Example:**
 
@@ -105,7 +105,7 @@ A list of raw Git repository URLs that contain Zoi packages. These are cloned in
 
 ### `package_managers`
 
-Restricts the dependency managers Zoi may use when installing non-Zoi dependencies. If unset, Zoi detects available managers.
+Restricts the dependency managers Zoi may use when installing non-Zoi dependencies: a dependency through a manager not listed is skipped with a warning. `apt`/`apt-get`, `dnf`/`yum` and `xbps`/`xbps-install` each name the same manager, and `native` allows the native package manager. If unset, every manager found on the system may be used; `zoi sync` records the ones it finds in Zoi's cache (shown by `zoi info`), never in this file.
 
 - **Type:** `list` of `string`
 - **Example:**
@@ -119,7 +119,7 @@ Restricts the dependency managers Zoi may use when installing non-Zoi dependenci
 
 ### `native_package_manager`
 
-Overrides the detected native package manager used by `native:` dependencies.
+Overrides the detected native package manager used by `native:` dependencies, compatibility hints, and the `SYSTEM.MANAGER` value recipes see.
 
 - **Type:** `string`
 - **Example:** `native_package_manager: pacman`
@@ -157,7 +157,7 @@ If `true`, Zoi will keep the previous version of a package when upgrading, allow
 
 ### `jobs`
 
-The number of parallel jobs to use during package installation. This can speed up the installation of multiple packages or packages with many dependencies. Setting this to `0` will use all available CPU cores.
+The number of packages Zoi prepares (downloads or builds) and installs at once. This can speed up the installation of multiple packages or packages with many dependencies. Setting this to `0` uses one job per CPU core.
 
 - **Type:** `integer`
 - **Default:** `3`
@@ -263,7 +263,9 @@ A list of base URLs used as fallbacks for archive downloads and archive metadata
 
 ### `remote_policy`
 
-A remotely-hosted policy that Zoi fetches and caches at a regular interval. This allows centralized policy management without updating every machine's `config.yaml`.
+A remotely-hosted policy that Zoi fetches, verifies and caches on every `zoi sync` (there is no other refresh: a machine that does not sync keeps the policy it cached last). This allows centralized policy management without updating every machine's `config.yaml`.
+
+The cached policy is merged into the system policy: its `*_unoverridable` flags and `signature_enforcement.enable`/`require_post_quantum` can only switch protections on, and its allow/deny lists and trusted keys are added to the local ones.
 
 - **Type:** `object`
 - **Must be set in:** System-level `config.yaml` only.
@@ -307,7 +309,7 @@ When a policy field is set to `true`, the corresponding configuration from the s
 - `rollback_enabled_unoverridable`: If `true`, the `rollback_enabled` setting is locked.
 - `protect_db_unoverridable`: If `true`, the `protect_db` setting is locked.
 - `jobs_unoverridable`: If `true`, the `jobs` setting is locked.
-- `advisory_enforcement_unoverridable`: If `true`, advisory enforcement policy cannot be overridden by lower-precedence configs.
+- `advisory_enforcement_unoverridable`: If `true`, installing a package with a known security advisory is refused outright instead of asking for confirmation. A user or project config can switch it on, but not off when the system config (or remote policy) sets it.
 - `system_generations_limit_unoverridable`: If `true`, the `system_generations_limit` setting is locked.
 - `max_delta_steps_unoverridable`: If `true`, the `max_delta_steps` setting is locked.
 - `kernel_retention_unoverridable`: If `true`, the `kernel_retention` setting is locked.
@@ -335,7 +337,7 @@ By default, a registry with trusted keys (`authorities`, or `signing_keys` pinne
 
 - **Type:** `object`
 - **Fields:**
-  - `enable`: (boolean) If `true`, Zoi will _only_ install pre-built packages (`.zpa` archives) that are signed by a trusted PGP key. It will fail on unsigned packages and will not fall back to building from source.
+  - `enable`: (boolean) If `true`, Zoi will _only_ install pre-built packages (`.zpa` archives) that are signed by a trusted PGP key. It fails on unsigned packages, refuses to build a package from source (including `--build`, and packages with no pre-built archive), and installs a local `.zpa` only when it carries an embedded signature by a trusted key. A local `.zsa` source bundle is only built when its embedded signature verifies.
   - `trusted_keys`: (list of string) A list of trusted PGP keys, as exact key names or full 40/64-character fingerprints (short IDs and prefixes are not accepted). These keys must already be present in the Zoi PGP keyring (see `zoi pgp list`).
   - `require_post_quantum`: (boolean, default `false`) If `true`, a package archive, source bundle, delta, registry snapshot or registry commit is only accepted when it carries a valid **post-quantum** signature (ML-DSA or SLH-DSA, RFC 9980) from a trusted key. Valid classical signatures alone are rejected, so an attacker who can forge them cannot strip the post-quantum one. This applies whenever such a signature is checked, whether or not `enable` is set. Signatures on upstream sources that package definitions check are not affected.
 
@@ -387,3 +389,9 @@ policy:
     - some-insecure-tool
     - another-unwanted-app
 ```
+
+---
+
+## Environment Variables
+
+- `ZOI_DB_DIR`: The directory holding the synced registries (`<dir>/<handle>/`) and their indexes (`<dir>/<handle>.db`), instead of the scope's database directory (`$XDG_DATA_HOME/zoi/pkgs/db`, or `/var/lib/zoi/pkgs/db` as root or on a sysroot). Package resolution reads it and `zoi sync` writes it, unless `--scope` is given.

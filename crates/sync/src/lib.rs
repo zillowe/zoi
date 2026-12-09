@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow};
@@ -82,9 +82,14 @@ fn unshallow_with_git(db_path: &Path, quiet: bool) -> Result<()> {
 /// - Fetches remote metadata (sizes and file lists) if configured in
 ///   `repo.yaml`.
 /// - Atomic Commit: Updates the `SQLite` tables within a single transaction.
+///
+/// The index is written to `<db_root>/<registry_handle>.db`: the caller names
+/// the database root, so a global sync never writes into a project's
+/// `.zoi/pkgs/db` because it ran inside one.
 fn refresh_registry_db(
     registry_handle: &str,
     registry_path: &Path,
+    db_root: &Path,
     m: Option<&MultiProgress>,
     verbose: bool,
     pb: Option<&ProgressBar>
@@ -101,7 +106,7 @@ fn refresh_registry_db(
         }
     }
 
-    let mut conn = db::open_connection(registry_handle)?;
+    let mut conn = db::open_connection_in(db_root, registry_handle)?;
 
     let mut pkg_files = Vec::new();
     let mut sec_files = Vec::new();
@@ -137,7 +142,13 @@ fn refresh_registry_db(
         .and_then(|p| p.files.as_ref())
         .is_some();
 
-    let client = if has_size_tpl || has_files_tpl {
+    let has_hash_tpl = repo_config
+        .as_ref()
+        .and_then(|rc| rc.pkg.iter().find(|p| p.link_type == "main"))
+        .and_then(|p| p.hash.as_ref())
+        .is_some();
+
+    let client = if has_size_tpl || has_files_tpl || has_hash_tpl {
         core_utils::get_http_client().ok()
     } else {
         None
@@ -201,8 +212,10 @@ fn refresh_registry_db(
                 && let Ok(rel_path) = path.strip_prefix(registry_path)
                 && let Some(parent) = rel_path.parent()
             {
-                let repo_path =
-                    parent.to_string_lossy().to_string().replace('\\', "/");
+                let repo_path = advisory_repo(
+                    &parent.to_string_lossy().replace('\\', "/"),
+                    &advisory.package
+                );
                 return Some((advisory, repo_path));
             }
             None
@@ -250,19 +263,21 @@ fn refresh_registry_db(
             .unwrap_or_else(|| "main".to_string());
         let sub_info =
             |sub: &str| entry.subs.iter().find(|info| info.sub == sub);
-        let (plain_files, plain_sizes) = if entry.subs.is_empty() {
-            (entry.files.as_ref(), entry.sizes)
+        let (plain_files, plain_sizes, plain_hash) = if entry.subs.is_empty() {
+            (entry.files.as_ref(), entry.sizes, entry.hash.as_deref())
         } else {
-            sub_info(main_sub.as_str())
-                .map_or((None, None), |info| (info.files.as_ref(), info.sizes))
+            sub_info(main_sub.as_str()).map_or((None, None, None), |info| {
+                (info.files.as_ref(), info.sizes, info.hash.as_deref())
+            })
         };
         if let Some((down_size, install_size)) = plain_sizes {
             let _ = db::set_package_sizes(&tx, pkg_id, down_size, install_size);
         }
-        // No archive hash is indexed: the installer fetches the `.hash` of
-        // the exact archive it downloads (one per sub-package). An empty
-        // value clears a hash recorded by an older Zoi.
-        let _ = db::set_package_hash(&tx, pkg_id, "");
+        // The archive's `.hash`, as published when this sync ran. Online,
+        // the installer fetches the `.hash` of the archive it downloads
+        // again; this copy is what an offline install from the cache checks
+        // against. An empty value clears a stale one.
+        let _ = db::set_package_hash(&tx, pkg_id, plain_hash.unwrap_or(""));
 
         if let Some(subs) = &pkg.sub_packages {
             for sub in subs {
@@ -299,7 +314,11 @@ fn refresh_registry_db(
                     if let Some(list) = info.and_then(|i| i.files.as_ref()) {
                         let _ = db::index_package_files(&tx, sub_id, list);
                     }
-                    let _ = db::set_package_hash(&tx, sub_id, "");
+                    let _ = db::set_package_hash(
+                        &tx,
+                        sub_id,
+                        info.and_then(|i| i.hash.as_deref()).unwrap_or("")
+                    );
                 }
             }
         }
@@ -388,7 +407,8 @@ fn index_recipe(
     let mut lookup = |sub: Option<&str>| {
         let files = fetch_archive_info(ctx, &pkg, sub, |p| p.files.as_ref());
         let sizes = fetch_archive_info(ctx, &pkg, sub, |p| p.size.as_ref());
-        complete &= files.is_ok() && sizes.is_ok();
+        let hash = fetch_archive_info(ctx, &pkg, sub, |p| p.hash.as_ref());
+        complete &= files.is_ok() && sizes.is_ok() && hash.is_ok();
         let files = files.ok().flatten().map(|text| {
             text.lines()
                 .map(|l| l.trim().to_string())
@@ -397,21 +417,27 @@ fn index_recipe(
         });
         let sizes =
             sizes.ok().flatten().and_then(|text| parse_size_file(&text));
-        (files, sizes)
+        let archive_name = archive_file_name(ctx, &pkg, sub);
+        let hash = hash
+            .ok()
+            .flatten()
+            .and_then(|text| parse_hash_file(&text, archive_name.as_deref()));
+        (files, sizes, hash)
     };
-    let (files, sizes) = if split_subs.is_empty() {
+    let (files, sizes, hash) = if split_subs.is_empty() {
         lookup(None)
     } else {
-        (None, None)
+        (None, None, None)
     };
     let subs = split_subs
         .iter()
         .map(|sub| {
-            let (files, sizes) = lookup(Some(sub));
+            let (files, sizes, hash) = lookup(Some(sub));
             db::SubArchiveInfo {
                 sub: sub.clone(),
                 files,
-                sizes
+                sizes,
+                hash
             }
         })
         .collect();
@@ -422,6 +448,7 @@ fn index_recipe(
         package_json: serde_json::to_string(&pkg).ok()?,
         files,
         sizes,
+        hash,
         subs,
         complete,
         fetched_at: now
@@ -484,25 +511,7 @@ fn fetch_archive_info<'a>(
     let Some(client) = ctx.client else {
         return Ok(None);
     };
-    let version = pkg.version.as_deref().unwrap_or("latest");
-    let full =
-        zoi_core::version::FullVersion::new(pkg.epoch, version, &pkg.revision);
-    let resolve = |template: &str| {
-        let url = install_util::resolve_url_placeholders(
-            template,
-            &pkg.name,
-            &pkg.repo,
-            full,
-            ctx.platform
-        );
-        // Sub-package archives are named
-        // `<name>-<version>-<platform>.<sub>.zpa`, as the installer downloads
-        // them.
-        match sub {
-            Some(sub) => url.replace(".zpa", &format!(".{sub}.zpa")),
-            None => url
-        }
-    };
+    let resolve = |template: &str| resolve_archive_url(ctx, pkg, sub, template);
     let mut response = client.get(resolve(template)).send().map_err(|_| ())?;
     // Builds published before archives carried the revision are named after
     // the plain version until they are rebuilt.
@@ -519,6 +528,82 @@ fn fetch_archive_info<'a>(
         return Err(());
     }
     response.text().map(Some).map_err(|_| ())
+}
+
+/// Resolves a `repo.yaml` URL template for the package's archive, of
+/// sub-package `sub`'s archive when given.
+fn resolve_archive_url(
+    ctx: &IndexContext,
+    pkg: &types::Package,
+    sub: Option<&str>,
+    template: &str
+) -> String {
+    let version = pkg.version.as_deref().unwrap_or("latest");
+    let full =
+        zoi_core::version::FullVersion::new(pkg.epoch, version, &pkg.revision);
+    let url = install_util::resolve_url_placeholders(
+        template,
+        &pkg.name,
+        &pkg.repo,
+        full,
+        ctx.platform
+    );
+    // Sub-package archives are named `<name>-<version>-<platform>.<sub>.zpa`,
+    // as the installer downloads them.
+    match sub {
+        Some(sub) => url.replace(".zpa", &format!(".{sub}.zpa")),
+        None => url
+    }
+}
+
+/// The file name of the package's archive (of sub-package `sub`'s, when
+/// given), which a `.hash` file listing several archives is keyed by.
+fn archive_file_name(
+    ctx: &IndexContext,
+    pkg: &types::Package,
+    sub: Option<&str>
+) -> Option<String> {
+    let template = archive_template(ctx, |p| Some(&p.url))?;
+    let url = resolve_archive_url(ctx, pkg, sub, template);
+    url.rsplit('/').next().map(ToString::to_string)
+}
+
+/// Reads the digest from a `.hash` file: the one on the line naming
+/// `file_name` (`sha512sum` output), else the first one. A digest is 128
+/// (SHA-512) or 64 (SHA-256) hex digits.
+fn parse_hash_file(content: &str, file_name: Option<&str>) -> Option<String> {
+    let is_digest = |s: &str| {
+        (s.len() == 128 || s.len() == 64)
+            && s.chars().all(|c| c.is_ascii_hexdigit())
+    };
+    file_name
+        .and_then(|name| {
+            content
+                .lines()
+                .filter(|line| line.contains(name))
+                .find_map(|line| first_digest(line, is_digest))
+        })
+        .or_else(|| first_digest(content, is_digest))
+        .map(str::to_lowercase)
+}
+
+/// The first whitespace-separated word of `text` that `is_digest` accepts.
+fn first_digest(text: &str, is_digest: impl Fn(&str) -> bool) -> Option<&str> {
+    text.split_whitespace().find(|w| is_digest(w))
+}
+
+/// The repository an advisory belongs to, from the directory its
+/// `.sec.yaml` sits in: advisories live next to the package's recipe
+/// (`core/curl/ZSA-....sec.yaml` is for `curl` in `core`), so the package's
+/// own directory is not part of the repository.
+fn advisory_repo(parent_dir: &str, package: &str) -> String {
+    if parent_dir == package {
+        return String::new();
+    }
+    parent_dir
+        .strip_suffix(&format!("/{package}"))
+        .unwrap_or(parent_dir)
+        .to_string()
 }
 
 /// Parses a `.size` file (`down: N` / `install: N` lines, or a bare
@@ -1392,11 +1477,42 @@ enum RegistrySource {
     /// verification fails.
     Git {
         /// The HEAD commit oid before this sync ran.
-        pre_sync_head: Option<git2::Oid>
+        pre_sync_head: Option<git2::Oid>,
+        /// Whether this sync created the clone at the target (there was
+        /// nothing there before), so a clone that fails verification can be
+        /// removed. Nothing this sync did not create is ever removed.
+        fresh: bool
     },
     /// Nothing was fetched because Zoi is offline and a usable copy is already
     /// on disk. The existing tree is left exactly as it is.
     Cached
+}
+
+/// The keys from an unverified `repo.yaml` that may be imported before the
+/// registry's content is verified.
+///
+/// Without authorities nothing is verified, so every key is. With
+/// authorities, only keys fetched by a fingerprint that is itself one of the
+/// authorities: a key downloaded from a URL, or named like an authority,
+/// could otherwise be planted by whoever serves `repo.yaml` and then vouch
+/// for their own snapshot. The keys are imported from the verified tree
+/// after the check instead.
+fn keys_importable_before_verification(
+    repo_config: &types::RepoConfig,
+    authorities: &[String]
+) -> types::RepoConfig {
+    let mut filtered = repo_config.clone();
+    if authorities.is_empty() {
+        return filtered;
+    }
+    filtered.pgp.retain(|key| {
+        key.key.len() == 40
+            && key.key.chars().all(|c| c.is_ascii_hexdigit())
+            && authorities.iter().any(|authority| {
+                authority.replace(' ', "").eq_ignore_ascii_case(&key.key)
+            })
+    });
+    filtered
 }
 
 /// Obtains the registry's content tree at `target_dir`, choosing between the
@@ -1408,11 +1524,14 @@ enum RegistrySource {
 /// its `git:` links are used, which keeps every existing registry working
 /// through exactly the same code path as before.
 ///
+/// The registry's configured URL is never changed: a mirror or a Git
+/// fallback that served this sync is used for this sync only.
+///
 /// # Errors
 ///
 /// Returns an error if the content cannot be obtained by any transport.
 fn fetch_registry_content(
-    reg: &mut types::Registry,
+    reg: &types::Registry,
     target_dir: &Path,
     db_root: &Path,
     verbose: bool,
@@ -1420,10 +1539,37 @@ fn fetch_registry_content(
     m: Option<&MultiProgress>,
     pb: Option<&ProgressBar>
 ) -> Result<RegistrySource> {
+    let is_local = Path::new(&reg.url).is_dir();
+
+    // Offline, nothing can be fetched: the copy on disk is the answer,
+    // whatever transport produced it. Going on would run the Git path on a
+    // snapshot tree, fail its signature check, and remove the tree.
+    if offline::is_offline() && !is_local {
+        if target_dir.exists() {
+            if verbose {
+                println!(
+                    "{}",
+                    format!(
+                        "Zoi is offline. Using the copy of registry '{}' on \
+                         disk.",
+                        reg.handle
+                    )
+                    .yellow()
+                );
+            }
+            return Ok(RegistrySource::Cached);
+        }
+        return Err(anyhow!(
+            "Cannot sync registry '{}': Zoi is offline and the registry has \
+             not been downloaded yet.",
+            reg.handle
+        ));
+    }
+
     // A `repo.yaml` URL is the canonical identity of a non-Git registry and
     // the only place its `zrepo:` links can come from, so fetch it up front.
     let published_config: Option<types::RepoConfig> =
-        if is_repo_yaml_url(&reg.url) && !offline::is_offline() {
+        if is_repo_yaml_url(&reg.url) {
             match fetch_repo_config_over_http(&reg.url) {
                 Ok(rc) => Some(rc),
                 Err(e) => {
@@ -1444,37 +1590,21 @@ fn fetch_registry_content(
             None
         };
 
+    let authorities = reg.authorities.clone().unwrap_or_default();
+
     if let Some(repo_config) = &published_config {
         let zrepo_links = zrepo::candidate_links(repo_config);
         if !zrepo_links.is_empty() {
-            if offline::is_offline() {
-                // Nothing can be fetched, so the previously synced tree is
-                // the best answer available. Returning here matters: falling
-                // through would send the sync down the Git path, which would
-                // then fail signature verification on a directory that is not
-                // a Git repository at all.
-                if !target_dir.exists() {
-                    return Err(anyhow!(
-                        "Cannot sync registry '{}': Zoi is offline and the \
-                         registry has not been downloaded yet.",
-                        reg.handle
-                    ));
-                }
-                if verbose {
-                    println!(
-                        "{}",
-                        "Zoi is offline. Skipping registry snapshot update."
-                            .yellow()
-                    );
-                }
-                return Ok(RegistrySource::Cached);
-            }
-
             // Import the registry's PGP keys before the snapshot is fetched:
-            // verifying its signature requires them in the keyring.
-            sync_pgp_keys(repo_config, verbose, pb);
+            // verifying its signature requires them in the keyring. Only keys
+            // that cannot vouch for a forged snapshot are taken from the
+            // unverified document (see the function).
+            sync_pgp_keys(
+                &keys_importable_before_verification(repo_config, &authorities),
+                verbose,
+                pb
+            );
 
-            let authorities = reg.authorities.clone().unwrap_or_default();
             if let Some(p) = pb {
                 p.set_message(format!(
                     "Fetching snapshot for {}",
@@ -1498,13 +1628,7 @@ fn fetch_registry_content(
                     // try that before giving up. The failure is always
                     // reported: a silently downgraded sync would hide a broken
                     // publishing pipeline.
-                    let git_urls: Vec<String> = repo_config
-                        .git
-                        .iter()
-                        .map(|link| link.url.clone())
-                        .collect();
-
-                    if !fallback || git_urls.is_empty() {
+                    if !fallback || repo_config.git.is_empty() {
                         return Err(e);
                     }
 
@@ -1557,33 +1681,112 @@ fn fetch_registry_content(
         }
     }
 
+    if is_local {
+        return sync_git_candidates(
+            &candidate_urls,
+            target_dir,
+            verbose,
+            m,
+            pb
+        )
+        .map(|()| RegistrySource::Git {
+            pre_sync_head: None,
+            fresh: false
+        });
+    }
+
+    // What is at the target may not be a Git clone of this registry: a
+    // `.zrepo` snapshot tree, or a link to a local registry (the user's own
+    // checkout). Git must never run there (`git pull` in a directory that is
+    // not a repository walks up to any repository above it), so the clone is
+    // made next to it, verified, and only then swapped in.
+    let occupied = target_dir.exists() || target_dir.is_symlink();
+    let is_own_clone = !target_dir.is_symlink()
+        && target_dir.join(".git").exists()
+        && Repository::open(target_dir).is_ok();
+    if occupied && !is_own_clone {
+        let staging = target_dir.with_extension("zoi-git");
+        if staging.exists() || staging.is_symlink() {
+            remove_path(&staging)?;
+        }
+        if let Err(e) =
+            sync_git_candidates(&candidate_urls, &staging, verbose, m, pb)
+        {
+            let _ = remove_path(&staging);
+            return Err(e);
+        }
+        if !authorities.is_empty()
+            && let Err(e) =
+                verify_registry_signature(&staging, &authorities, verbose)
+        {
+            let _ = remove_path(&staging);
+            return Err(e);
+        }
+        if let Err(e) = zrepo::swap_into_place(&staging, target_dir) {
+            let _ = remove_path(&staging);
+            return Err(e);
+        }
+        return Ok(RegistrySource::Git {
+            pre_sync_head: None,
+            fresh: false
+        });
+    }
+
     // Captured before the pull so a failed signature check can roll back to
     // the last known-good commit.
     let pre_sync_head = match Repository::open(target_dir) {
         Ok(repo) => repo.head().ok().and_then(|head| head.target()),
         Err(_) => None
     };
+    let fresh = !occupied;
 
+    sync_git_candidates(&candidate_urls, target_dir, verbose, m, pb)?;
+    Ok(RegistrySource::Git {
+        pre_sync_head,
+        fresh
+    })
+}
+
+/// Removes `path`: a link itself (never what it points to), else the
+/// directory tree.
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    if path.is_symlink() || path.is_file() {
+        fs::remove_file(path)
+    } else {
+        fs::remove_dir_all(path)
+    }
+}
+
+/// Clones or pulls the registry at `dir` from the first of `urls` that
+/// works.
+///
+/// # Errors
+///
+/// Returns the last error if every URL fails.
+fn sync_git_candidates(
+    urls: &[String],
+    dir: &Path,
+    verbose: bool,
+    m: Option<&MultiProgress>,
+    pb: Option<&ProgressBar>
+) -> Result<()> {
     let mut last_error = None;
-    for url in candidate_urls {
-        if let Err(e) = try_sync_at_path(&url, target_dir, verbose, m, pb) {
-            let msg = format!("Sync with {} failed: {}", url.yellow(), e);
-            if let Some(p) = pb {
-                p.println(&msg);
-            } else if let Some(m_ref) = m {
-                let _ = m_ref.println(&msg);
-            } else {
-                eprintln!("{msg}");
+    for url in urls {
+        match try_sync_at_path(url, dir, verbose, m, pb) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let msg = format!("Sync with {} failed: {}", url.yellow(), e);
+                if let Some(p) = pb {
+                    p.println(&msg);
+                } else if let Some(m_ref) = m {
+                    let _ = m_ref.println(&msg);
+                } else {
+                    eprintln!("{msg}");
+                }
+                last_error = Some(e);
             }
-            last_error = Some(e);
-        } else {
-            if url != reg.url {
-                reg.url = url;
-            }
-            return Ok(RegistrySource::Git { pre_sync_head });
         }
     }
-
     Err(last_error.unwrap_or_else(|| anyhow!("All sync candidates failed.")))
 }
 
@@ -1649,7 +1852,7 @@ fn sync_registry(
     let pb_ref = pb.as_ref();
 
     let source = match fetch_registry_content(
-        &mut reg,
+        &reg,
         &target_dir,
         db_root,
         verbose,
@@ -1670,15 +1873,29 @@ fn sync_registry(
 
     // Offline with a usable copy already on disk: nothing was fetched, so
     // there is nothing to verify, re-import, or re-index. Leave the registry
-    // exactly as it is.
+    // exactly as it is, only building its index if it has none (removed, or
+    // never written).
     if matches!(source, RegistrySource::Cached) {
+        if !db_root.join(format!("{}.db", reg.handle)).exists() {
+            refresh_registry_db(
+                &reg.handle,
+                &target_dir,
+                db_root,
+                m,
+                verbose,
+                pb_ref
+            )?;
+        }
         if let Some(p) = pb {
             p.finish_with_message(format!("Cached {}", reg.handle.cyan()));
         }
         return Ok((reg, reg_changed));
     }
 
-    if let RegistrySource::Git { pre_sync_head } = &source
+    if let RegistrySource::Git {
+        pre_sync_head,
+        fresh
+    } = &source
         && !is_local
         && let Some(authorities) = &reg.authorities
         && let Err(e) =
@@ -1705,9 +1922,13 @@ fn sync_registry(
             } else {
                 "Could not open repository for rollback.".to_string()
             }
-        } else {
+        } else if *fresh && Repository::open(&target_dir).is_ok() {
+            // Only a clone this sync created is removed; anything else at
+            // the target was there before and is not Zoi's to delete.
             let _ = fs::remove_dir_all(&target_dir);
             "Removed unsigned clone.".to_string()
+        } else {
+            "Left the registry as it was.".to_string()
         };
 
         let msg = format!(
@@ -1733,7 +1954,7 @@ fn sync_registry(
     // every `.pkg.lua` is skipped.
     let snapshot_unchanged = match &source {
         RegistrySource::Zrepo { hash } => {
-            match db::open_connection(&reg.handle) {
+            match db::open_connection_in(db_root, &reg.handle) {
                 Ok(conn) => {
                     let indexed =
                         db::get_meta(&conn, zrepo::ZREPO_HASH_META_KEY)
@@ -1792,7 +2013,8 @@ fn sync_registry(
                 &platform
             );
 
-            if let Ok(db_path) = db::get_db_path(&reg.handle) {
+            let db_path = db_root.join(format!("{}.db", reg.handle));
+            {
                 if let Some(p) = pb_ref {
                     p.set_message("Downloading pre-indexed DB...");
                 } else if verbose {
@@ -1835,13 +2057,20 @@ fn sync_registry(
         }
 
         if !db_downloaded {
-            refresh_registry_db(&reg.handle, &target_dir, m, verbose, pb_ref)?;
+            refresh_registry_db(
+                &reg.handle,
+                &target_dir,
+                db_root,
+                m,
+                verbose,
+                pb_ref
+            )?;
         }
 
         // Record which snapshot the index now reflects, so the next sync can
         // detect a no-op update.
         if let RegistrySource::Zrepo { hash } = &source
-            && let Ok(conn) = db::open_connection(&reg.handle)
+            && let Ok(conn) = db::open_connection_in(db_root, &reg.handle)
         {
             let _ = db::set_meta(&conn, zrepo::ZREPO_HASH_META_KEY, hash);
         }
@@ -1975,6 +2204,44 @@ fn registry_mirror_urls(url: &str, target_dir: &Path) -> Vec<String> {
     mirrors
 }
 
+/// Makes `target` a private copy of the local registry at `source`: a Git
+/// clone when `source` is a repository (so a revision can be checked out
+/// without touching `source`), else a copy of the directory. Whatever was
+/// at `target` before is replaced; a link there is removed, never followed.
+///
+/// # Errors
+///
+/// Returns an error if the copy or clone fails.
+fn copy_local_registry(source: &Path, target: &Path) -> Result<()> {
+    if target.exists() || target.is_symlink() {
+        remove_path(target)?;
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if source.join(".git").exists() {
+        let output = Command::new("git")
+            .arg("clone")
+            .arg("--quiet")
+            .arg("--")
+            .arg(source)
+            .arg(target)
+            .output()
+            .map_err(|e| anyhow!("Failed to run git clone: {e}"))?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "Failed to clone local registry {}: {}",
+                source.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        return Ok(());
+    }
+    core_utils::copy_dir_all(source, target).map_err(|e| {
+        anyhow!("Failed to copy local registry {}: {e}", source.display())
+    })
+}
+
 /// Performs a project-local sync of registries.
 ///
 /// In Specification v2, projects can have their own isolated package databases
@@ -1997,12 +2264,14 @@ pub fn run_local(
     );
     fs::create_dir_all(&local_db_root)?;
 
-    let registries: Vec<(String, String, String)> = if frozen {
+    // The revision is `None` when the project names none: a Git registry
+    // then checks out `main`, a plain local directory is used as it is.
+    let registries: Vec<(String, String, Option<String>)> = if frozen {
         let lockfile = zoi_project::lockfile::read_zoi_lock()?;
         lockfile
             .registries
             .into_iter()
-            .map(|(handle, lr)| (handle, lr.url, lr.revision))
+            .map(|(handle, lr)| (handle, lr.url, Some(lr.revision)))
             .collect()
     } else {
         let project = zoi_project::config::load_with_env(&HashMap::new())?;
@@ -2010,11 +2279,7 @@ pub fn run_local(
         project
             .registries
             .into_iter()
-            .map(|(handle, spec)| {
-                let rev =
-                    spec.revision.clone().unwrap_or_else(|| "main".to_string());
-                (handle, spec.url, rev)
-            })
+            .map(|(handle, spec)| (handle, spec.url, spec.revision))
             .collect()
     };
 
@@ -2031,7 +2296,10 @@ pub fn run_local(
 
     let results: Vec<((String, String), String)> = registries
         .into_par_iter()
-        .map(|(handle, url, revision)| {
+        .map(|(handle, url, requested_revision)| {
+            let revision = requested_revision
+                .clone()
+                .unwrap_or_else(|| "main".to_string());
             // Handles and revisions come from zoi.lua / zoi.lock, which may be
             // part of an untrusted checkout.
             core_utils::validate_registry_handle(&handle).map_err(|e| {
@@ -2046,11 +2314,17 @@ pub fn run_local(
 
             let target_dir = local_db_root.join(&handle);
 
-            if force && target_dir.exists() {
-                fs::remove_dir_all(&target_dir)?;
+            if force && (target_dir.exists() || target_dir.is_symlink()) {
+                remove_path(&target_dir)?;
             }
 
-            if let Err(primary_error) =
+            let local_source = Path::new(&url).is_dir();
+            if local_source {
+                // A registry in a local directory is copied, never linked:
+                // checking out the project's revision must not move the
+                // user's own checkout.
+                copy_local_registry(Path::new(&url), &target_dir)?;
+            } else if let Err(primary_error) =
                 try_sync_at_path(&url, &target_dir, verbose, m.as_ref(), None)
             {
                 if !fallback {
@@ -2095,7 +2369,18 @@ pub fn run_local(
                 }
             }
 
-            if !revision.is_empty() {
+            let is_git_tree = target_dir.join(".git").exists();
+            if local_source
+                && !is_git_tree
+                && requested_revision.as_deref().is_some_and(|r| !r.is_empty())
+            {
+                return Err(anyhow!(
+                    "Registry '{handle}' is a local directory that is not a \
+                     Git repository, so revision '{revision}' cannot be \
+                     checked out."
+                ));
+            }
+            if !revision.is_empty() && is_git_tree {
                 if verbose {
                     println!(
                         "  Checking out revision '{revision}' for registry \
@@ -2133,6 +2418,7 @@ pub fn run_local(
             refresh_registry_db(
                 &handle,
                 &target_dir,
+                &local_db_root,
                 m.as_ref(),
                 verbose,
                 None
@@ -2146,7 +2432,8 @@ pub fn run_local(
                     .and_then(|h| h.target().map(|oid| oid.to_string()))
                     .unwrap_or(revision.clone())
             } else {
-                revision.clone()
+                // A plain directory has no revision to pin.
+                requested_revision.clone().unwrap_or_default()
             };
 
             Ok(((handle, url), resolved_hash))
@@ -2168,13 +2455,54 @@ pub fn run_local(
     Ok(())
 }
 
+/// The database root a global sync writes to: `ZOI_DB_DIR` when it is set
+/// and no scope was asked for (as package resolution reads it), else the
+/// scope's database directory. Never a project's `.zoi/pkgs/db`: that one
+/// belongs to `zoi sync --local`.
+///
+/// # Errors
+///
+/// Returns an error if the database directory cannot be determined.
+pub fn global_db_root(scope: Option<types::Scope>) -> Result<PathBuf> {
+    if scope.is_none()
+        && let Some(dir) =
+            std::env::var_os("ZOI_DB_DIR").filter(|d| !d.is_empty())
+    {
+        return Ok(PathBuf::from(dir));
+    }
+    core_utils::get_db_base_dir(
+        scope.unwrap_or_else(core_utils::default_db_scope)
+    )
+}
+
+/// Copies what a sync learned about `synced` (its handle, its pinned
+/// signing keys, its advisory prefix) into `entry`, the user's own entry
+/// for the same registry. Nothing else is written back: the URL, the
+/// authorities and everything a system, project or built-in configuration
+/// contributed stay where they came from.
+fn record_sync_result(entry: &mut types::Registry, synced: &types::Registry) {
+    if entry.handle.is_empty() {
+        entry.handle.clone_from(&synced.handle);
+    }
+    if synced.signing_keys.is_some() {
+        entry.signing_keys.clone_from(&synced.signing_keys);
+    }
+    entry.advisory_prefix.clone_from(&synced.advisory_prefix);
+}
+
 /// The primary entry point for synchronizing Zoi registries and system state.
 ///
 /// This function:
-/// - Synchronizes all configured global registries.
+/// - Synchronizes every registry the merged configuration (system, user and
+///   project, with the built-in default) names, honouring system policy.
 /// - Updates local `SQLite` indexes.
-/// - Detects and records available native package managers.
+/// - Detects the available package managers and records them apart from the
+///   configuration.
 /// - Synchronizes the remote security policy if configured.
+///
+/// What a sync learns about a registry (its handle, its pinned keys) is
+/// written back to the user's configuration only for registries the user
+/// configured; nothing else in it is changed.
 /// # Errors
 ///
 /// Returns an error if the sync process fails.
@@ -2195,37 +2523,24 @@ pub fn run(
     }
 
     let effective_scope = scope.unwrap_or_else(core_utils::default_db_scope);
+    let db_root = global_db_root(scope)?;
 
-    if merged_config.protect_db || force {
-        let db_root = core_utils::get_db_base_dir(effective_scope)?;
-        if db_root.exists() {
-            if verbose || force {
-                println!("Making package database writable...");
-            }
-            if let Err(e) = core_utils::set_path_writable(&db_root) {
-                eprintln!("Warning: could not make db writable: {e}");
-            }
+    if (merged_config.protect_db || force) && db_root.exists() {
+        if verbose || force {
+            println!("Making package database writable...");
+        }
+        if let Err(e) = core_utils::set_path_writable(&db_root) {
+            eprintln!("Warning: could not make db writable: {e}");
         }
     }
 
-    let mut config = config::read_user_config()?;
-    let mut needs_config_update = false;
-
-    if config.default_registry.is_none() {
-        let merged_config = config::read_config()?;
-        if merged_config.default_registry.is_some() {
-            config.default_registry = merged_config.default_registry;
-        }
-    }
-
-    let db_root = core_utils::get_db_base_dir(effective_scope)?;
     let mut registries_to_sync = Vec::new();
 
-    if let Some(default_reg) = &config.default_registry {
+    if let Some(default_reg) = &merged_config.default_registry {
         registries_to_sync.push((default_reg.clone(), true));
     }
 
-    for reg in &config.added_registries {
+    for reg in &merged_config.added_registries {
         registries_to_sync.push((reg.clone(), false));
     }
 
@@ -2247,7 +2562,10 @@ pub fn run(
                 std::fs::remove_file(&db_file)?;
             }
             let clone_dir = db_root.join(&reg.handle);
-            if clone_dir.exists() {
+            if clone_dir.is_symlink() {
+                // A local registry: drop the link, never the user's tree.
+                std::fs::remove_file(&clone_dir)?;
+            } else if clone_dir.exists() {
                 if verbose {
                     println!(
                         "Removing clone directory: {}",
@@ -2258,6 +2576,9 @@ pub fn run(
             }
         }
     }
+
+    let mut user_config = config::read_user_config()?;
+    let mut needs_config_update = false;
 
     if !registries_to_sync.is_empty() {
         println!("{} Syncing registries...", "::".bold().blue());
@@ -2282,54 +2603,148 @@ pub fn run(
                 })
                 .collect();
 
-        let mut updated_added_registries = Vec::new();
         for res in results {
             let (reg, changed, is_default) = res?;
-            if changed {
+            if !changed {
+                continue;
+            }
+            let entry = if is_default {
+                user_config
+                    .default_registry
+                    .as_mut()
+                    .filter(|entry| entry.url == reg.url)
+            } else {
+                user_config
+                    .added_registries
+                    .iter_mut()
+                    .find(|entry| entry.url == reg.url)
+            };
+            if let Some(entry) = entry {
+                record_sync_result(entry, &reg);
+                needs_config_update = true;
+            } else if is_default
+                && user_config.default_registry.is_none()
+                && user_config.registry.as_deref() == Some(reg.url.as_str())
+            {
+                // The legacy `registry: <url>` key: record the registry it
+                // names in its place, as earlier versions did.
+                let mut entry = reg.clone();
+                if config::is_official_registry_url(&entry.url) {
+                    // Added back from this Zoi's own keys on every read.
+                    entry.authorities = None;
+                }
+                user_config.default_registry = Some(entry);
+                user_config.registry = None;
                 needs_config_update = true;
             }
-            if is_default {
-                config.default_registry = Some(reg);
-            } else {
-                updated_added_registries.push(reg);
-            }
         }
-        config.added_registries = updated_added_registries;
     }
 
     if !no_pm {
         if verbose {
-            println!("\n{}", "Updating system configuration...".green());
+            println!("\n{}", "Detecting package managers...".green());
         }
-        config.native_package_manager =
-            core_utils::get_native_package_manager();
-        config.package_managers =
-            Some(core_utils::get_all_available_package_managers());
-        needs_config_update = true;
-        if verbose {
-            println!("System configuration updated.");
+        let detected = config::DetectedPackageManagers {
+            native: core_utils::get_native_package_manager(),
+            available: core_utils::get_all_available_package_managers()
+        };
+        if let Err(e) = config::write_detected_package_managers(&detected) {
+            eprintln!("Warning: could not record package managers: {e}");
+        }
+        // Older versions wrote the detected values into the user's own
+        // configuration, where they now read as settings. Values that are
+        // exactly what is detected now were almost certainly written that
+        // way, so they are removed; anything else is the user's.
+        if user_config.package_managers.as_ref() == Some(&detected.available) {
+            user_config.package_managers = None;
+            needs_config_update = true;
+        }
+        if user_config.native_package_manager.is_some()
+            && user_config.native_package_manager == detected.native
+        {
+            user_config.native_package_manager = None;
+            needs_config_update = true;
         }
     }
 
     if needs_config_update {
-        config::write_user_config(&config)?;
+        config::write_user_config(&user_config)?;
     }
 
     let _ = config::sync_remote_policy();
 
     sync_git_repos(verbose, effective_scope)?;
 
-    if merged_config.protect_db {
-        let db_root = core_utils::get_db_base_dir(effective_scope)?;
-        if db_root.exists() {
-            if verbose {
-                println!("Making package database read-only...");
-            }
-            if let Err(e) = core_utils::set_path_read_only(&db_root) {
-                eprintln!("Warning: could not make db read-only: {e}");
-            }
+    if merged_config.protect_db && db_root.exists() {
+        if verbose {
+            println!("Making package database read-only...");
+        }
+        if let Err(e) = core_utils::set_path_read_only(&db_root) {
+            eprintln!("Warning: could not make db read-only: {e}");
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the sync helpers.
+
+    use super::{
+        advisory_repo, keys_importable_before_verification, parse_hash_file
+    };
+
+    #[test]
+    fn advisory_repo_drops_the_package_directory() {
+        assert_eq!(advisory_repo("core/curl", "curl"), "core");
+        assert_eq!(advisory_repo("core/python/six", "six"), "core/python");
+        assert_eq!(advisory_repo("curl", "curl"), "");
+        assert_eq!(advisory_repo("core", "curl"), "core");
+    }
+
+    #[test]
+    fn hash_files_are_read_by_archive_name() {
+        let a = "a".repeat(128);
+        let b = "B".repeat(128);
+        let listing = format!("{a}  one-1.0-1-linux-amd64.zpa\n{b}  two.zpa\n");
+        assert_eq!(
+            parse_hash_file(&listing, Some("two.zpa")),
+            Some("b".repeat(128))
+        );
+        assert_eq!(parse_hash_file(&format!("{a}\n"), None), Some(a));
+        assert_eq!(parse_hash_file("not a hash", None), None);
+    }
+
+    #[test]
+    fn only_authority_fingerprints_are_imported_before_verification() {
+        let fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let repo_config: zoi_core::types::RepoConfig =
+            serde_yaml::from_str(&format!(
+                "name: r\ndescription: d\npgp:\n  - name: Signer\n    key: \
+                 https://example.invalid/key.asc\n  - name: Pinned\n    key: \
+                 {fingerprint}\n"
+            ))
+            .expect("repo.yaml");
+
+        let all = keys_importable_before_verification(&repo_config, &[]);
+        assert_eq!(all.pgp.len(), 2, "nothing is verified without authorities");
+
+        let by_name = keys_importable_before_verification(
+            &repo_config,
+            &["Signer".to_string()]
+        );
+        assert!(
+            by_name.pgp.is_empty(),
+            "a key named like an authority could be planted"
+        );
+
+        let by_fingerprint = keys_importable_before_verification(
+            &repo_config,
+            &[fingerprint.to_lowercase()]
+        );
+        let names: Vec<&str> =
+            by_fingerprint.pgp.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, vec!["Pinned"]);
+    }
 }

@@ -62,6 +62,21 @@ fn clone_repository(
     if let Some(revision) = revision {
         validate_revision(revision)?;
     }
+    if zoi_core::offline::is_offline() && !Path::new(&url).exists() {
+        // Offline the existing clone is the only copy there is: reuse it
+        // (checking out the revision asked for, which must be in it) rather
+        // than delete it for a clone that cannot happen.
+        if destination.join(".git").exists() {
+            if let Some(revision) = revision {
+                checkout_revision(destination, revision)?;
+            }
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "Cannot clone import '{repository}': Zoi is offline and it has \
+             not been cloned before."
+        ));
+    }
     if destination.exists() {
         std::fs::remove_dir_all(destination)?;
     }

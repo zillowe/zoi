@@ -361,7 +361,8 @@ where
 /// own package manager only (`sudo dnf install -y glibc` on Fedora).
 #[must_use]
 pub fn host_hint(spec: &Compat) -> Option<String> {
-    let manager = zoi_core::utils::get_native_package_manager()?;
+    // The configured `native_package_manager`, else the detected one.
+    let manager = zoi_core::config::native_package_manager()?;
     // Recipes may use the short names.
     let aliases: Vec<&str> = match manager.as_str() {
         "xbps-install" => vec!["xbps-install", "xbps"],

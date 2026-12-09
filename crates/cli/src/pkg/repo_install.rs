@@ -141,6 +141,10 @@ fn clone_repository(
              not start with '-'."
         ));
     }
+    // Only a repository on this machine can be cloned offline.
+    if zoi_core::offline::is_offline() && !Path::new(url).exists() {
+        return Err(anyhow!("Cannot clone '{url}': Zoi is offline."));
+    }
 
     let output = Command::new("git")
         .arg("clone")

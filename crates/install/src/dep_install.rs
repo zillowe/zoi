@@ -134,12 +134,21 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
             _ => utils::command_exists(dep.manager)
         };
 
-        if !is_available {
-            let msg = format!(
-                "Package manager '{}' not found on this system. Skipping \
-                 dependency '{}'.",
-                dep.manager, dep.package
-            );
+        let allowed = zoi_core::config::package_manager_allowed(dep.manager);
+        if !is_available || !allowed {
+            let msg = if allowed {
+                format!(
+                    "Package manager '{}' not found on this system. Skipping \
+                     dependency '{}'.",
+                    dep.manager, dep.package
+                )
+            } else {
+                format!(
+                    "Package manager '{}' is not in the configured \
+                     'package_managers'. Skipping dependency '{}'.",
+                    dep.manager, dep.package
+                )
+            };
             if let Some(p) = pb {
                 p.println(format!("{}: {}", "Warning".yellow(), msg));
             } else {
@@ -167,6 +176,18 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
 
         if let Some(p) = &pb {
             p.set_position(20);
+        }
+
+        // Every external manager installs from the network.
+        if zoi_core::offline::is_offline() {
+            if let Some(p) = pb {
+                p.abandon();
+            }
+            return Err(anyhow!(
+                "Cannot install dependency '{}:{}': Zoi is offline.",
+                dep.manager,
+                dep.package
+            ));
         }
 
         if dep.manager == "aur" {
@@ -246,15 +267,18 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
             return Ok(());
         }
 
-        let pm = utils::get_native_package_manager().ok_or_else(|| {
-            anyhow!(
-                "Native dependency '{}' is not available in PATH and no \
-                 supported native package manager was detected for this OS. \
-                 Please install '{}' using your system's package manager.",
-                dep.package,
-                dep.package
-            )
-        })?;
+        // The configured `native_package_manager`, else the detected one.
+        let pm =
+            zoi_core::config::native_package_manager().ok_or_else(|| {
+                anyhow!(
+                    "Native dependency '{}' is not available in PATH and no \
+                     supported native package manager was detected for this \
+                     OS. Please install '{}' using your system's package \
+                     manager.",
+                    dep.package,
+                    dep.package
+                )
+            })?;
         if pb.is_none() {
             println!("-> Using native package manager: {}", pm.cyan());
         }
@@ -283,6 +307,12 @@ pub fn install_dependency<S: std::hash::BuildHasher>(
 
 /// Installs a dependency from the Arch User Repository (AUR).
 fn install_aur_dependency(dep: &Dependency, yes: bool) -> Result<()> {
+    if zoi_core::offline::is_offline() {
+        return Err(anyhow!(
+            "Cannot clone AUR package '{}': Zoi is offline.",
+            dep.package
+        ));
+    }
     if !utils::command_exists("git") {
         return Err(anyhow!(
             "'git' command not found. Needed for AUR installation."
@@ -654,11 +684,12 @@ fn install_graph(
     // As many at a time as `zoi install` runs (the `jobs` setting, 3 by
     // default), whichever command got here: rayon's default pool has a
     // thread per CPU, too many downloads at once on a slow connection.
+    // `jobs: 0` asks for that pool size (one per CPU), as `zoi install` does:
+    // rayon takes 0 to mean its default.
     let jobs = zoi_core::config::read_config()
         .ok()
         .and_then(|config| config.jobs)
-        .unwrap_or(3)
-        .max(1);
+        .unwrap_or(3);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs)
         .build()

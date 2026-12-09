@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use zoi_core::types;
-use zoi_resolver::resolve::{get_db_root, get_host_db_roots};
+use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
 
 /// Gets the path to the database for a specific registry.
 ///
@@ -20,6 +20,16 @@ use zoi_resolver::resolve::{get_db_root, get_host_db_roots};
 pub fn get_db_path(registry_handle: &str) -> Result<PathBuf> {
     let target_root = get_db_root()?;
     let target_path = target_root.join(format!("{registry_handle}.db"));
+
+    // Inside a project, only the registries its `zoi.lua` declares are
+    // indexed in `.zoi/pkgs/db`; the others are the global index.
+    if !target_path.exists() {
+        let global_path =
+            global_db_root()?.join(format!("{registry_handle}.db"));
+        if global_path.exists() {
+            return Ok(global_path);
+        }
+    }
 
     if !target_path.exists() && zoi_core::sysroot::get_sysroot().is_some() {
         // Fallback to host metadata for bootstrapping
@@ -53,6 +63,27 @@ pub fn open_connection(registry_handle: &str) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Opens the database of registry `registry_handle` under `db_root`
+/// (`<db_root>/<handle>.db`) and ensures the schema is set up.
+///
+/// Unlike [`open_connection`], which uses the database root package
+/// resolution reads (a project's `.zoi/pkgs/db` when the current directory
+/// has one), the caller names the root: a global sync must never write into
+/// a project because it ran inside one.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be opened or if the schema setup
+/// fails.
+pub fn open_connection_in(
+    db_root: &std::path::Path,
+    registry_handle: &str
+) -> Result<Connection> {
+    let conn = open_path(&db_root.join(format!("{registry_handle}.db")))?;
+    setup_schema(&conn)?;
+    Ok(conn)
+}
+
 /// Opens a raw `SQLite` connection and configures high-performance pragmas.
 ///
 /// Performance Tuning:
@@ -65,7 +96,16 @@ pub fn open_connection(registry_handle: &str) -> Result<Connection> {
 /// Returns an error if the database cannot be opened or if PRAGMA configuration
 /// fails.
 pub fn open_connection_no_setup(registry_handle: &str) -> Result<Connection> {
-    let db_path = get_db_path(registry_handle)?;
+    open_path(&get_db_path(registry_handle)?)
+}
+
+/// Opens the `SQLite` database at `db_path`, creating its directory, with
+/// Zoi's pragmas (see [`open_connection_no_setup`]).
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be opened or configured.
+fn open_path(db_path: &std::path::Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -300,15 +340,15 @@ fn setup_schema(conn: &Connection) -> Result<()> {
     // fingerprint is unchanged. `clear_registry` leaves it alone.
     // A cache from an older layout is dropped: it only holds data a sync
     // fetches again.
-    let has_sub_info: bool = conn
+    let has_current_layout: bool = conn
         .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('index_cache') WHERE \
-             name='sub_info'",
+            "SELECT COUNT(*) FROM pragma_table_info('index_cache') WHERE name \
+             IN ('sub_info', 'archive_hash')",
             [],
             |row| row.get::<_, i64>(0)
         )
-        .is_ok_and(|n| n > 0);
-    if !has_sub_info {
+        .is_ok_and(|n| n == 2);
+    if !has_current_layout {
         conn.execute("DROP TABLE IF EXISTS index_cache", [])?;
     }
     conn.execute(
@@ -320,6 +360,7 @@ fn setup_schema(conn: &Connection) -> Result<()> {
             size_down INTEGER,
             size_install INTEGER,
             sub_info TEXT,
+            archive_hash TEXT,
             complete INTEGER NOT NULL,
             fetched_at INTEGER NOT NULL
         )",
@@ -931,27 +972,49 @@ pub fn get_advisories_for_package(
     package_name: &str,
     sub_package: Option<&str>
 ) -> Result<Vec<types::Advisory>> {
+    get_advisories_for_package_in_repo(
+        registry_handle,
+        None,
+        package_name,
+        sub_package
+    )
+}
+
+/// Retrieves the security advisories for package `package_name` of
+/// repository `repo` (every repository when `None`): an advisory for a
+/// package of the same name in another repository is not about it.
+///
+/// An index written by an older Zoi recorded an advisory's repository with
+/// the package's directory (`core/curl`); that spelling matches too.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn get_advisories_for_package_in_repo(
+    registry_handle: &str,
+    repo: Option<&str>,
+    package_name: &str,
+    sub_package: Option<&str>
+) -> Result<Vec<types::Advisory>> {
     let conn = open_connection(registry_handle)?;
 
-    let (query, params_vec): (String, Vec<rusqlite::types::Value>) =
-        match sub_package {
-            Some(sub) => (
-                "SELECT id, package, sub_package, summary, severity, cvss, \
-                 affected_range, fixed_in, description, references_json 
-             FROM package_advisories 
-             WHERE package = ?1 AND (sub_package IS ?2 OR sub_package IS NULL)"
-                    .to_string(),
-                vec![package_name.to_string().into(), sub.to_string().into()]
-            ),
-            None => (
-                "SELECT id, package, sub_package, summary, severity, cvss, \
-                 affected_range, fixed_in, description, references_json 
-             FROM package_advisories 
-             WHERE package = ?1 AND sub_package IS NULL"
-                    .to_string(),
-                vec![package_name.to_string().into()]
-            )
-        };
+    let sub_filter = if sub_package.is_some() {
+        "(sub_package IS ?2 OR sub_package IS NULL)"
+    } else {
+        "(?2 IS NULL AND sub_package IS NULL)"
+    };
+    let query = format!(
+        "SELECT id, package, sub_package, summary, severity, cvss, \
+         affected_range, fixed_in, description, references_json FROM \
+         package_advisories WHERE package = ?1 AND {sub_filter} AND (?3 IS \
+         NULL OR repo = ?3 OR repo = ?3 || '/' || package)"
+    );
+    let params_vec: Vec<rusqlite::types::Value> = vec![
+        package_name.to_string().into(),
+        sub_package.map(ToString::to_string).into(),
+        repo.map(ToString::to_string).into(),
+    ];
 
     let mut stmt = conn.prepare(&query)?;
 
@@ -1208,6 +1271,8 @@ pub struct IndexCacheEntry {
     pub files: Option<Vec<String>>,
     /// Download and installed size, if they were fetched.
     pub sizes: Option<(u64, u64)>,
+    /// The archive's published digest (its `.hash`), if it was fetched.
+    pub hash: Option<String>,
     /// The same for each sub-package archive of a split package.
     pub subs: Vec<SubArchiveInfo>,
     /// Whether every remote lookup succeeded (otherwise the next sync
@@ -1225,7 +1290,10 @@ pub struct SubArchiveInfo {
     /// The archive's file list, if it was fetched.
     pub files: Option<Vec<String>>,
     /// Download and installed size, if they were fetched.
-    pub sizes: Option<(u64, u64)>
+    pub sizes: Option<(u64, u64)>,
+    /// The archive's published digest (its `.hash`), if it was fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>
 }
 
 /// Loads the cached per-recipe index results, keyed by recipe path.
@@ -1238,7 +1306,8 @@ pub fn load_index_cache(
 ) -> Result<HashMap<String, IndexCacheEntry>> {
     let mut stmt = conn.prepare(
         "SELECT path, fingerprint, package_json, files, size_down, \
-         size_install, complete, fetched_at, sub_info FROM index_cache"
+         size_install, complete, fetched_at, sub_info, archive_hash FROM \
+         index_cache"
     )?;
     let rows = stmt.query_map([], |row| {
         let files: Option<String> = row.get(3)?;
@@ -1260,7 +1329,8 @@ pub fn load_index_cache(
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
             complete: row.get::<_, i64>(6)? != 0,
-            fetched_at: row.get(7)?
+            fetched_at: row.get(7)?,
+            hash: row.get(9)?
         })
     })?;
     Ok(rows
@@ -1282,8 +1352,8 @@ pub fn store_index_cache(
     conn.execute("DELETE FROM index_cache", [])?;
     let mut stmt = conn.prepare(
         "INSERT INTO index_cache (path, fingerprint, package_json, files, \
-         size_down, size_install, complete, fetched_at, sub_info) VALUES (?1, \
-         ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+         size_down, size_install, complete, fetched_at, sub_info, \
+         archive_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
     )?;
     for e in entries {
         let (down, install) = e
@@ -1304,7 +1374,8 @@ pub fn store_index_cache(
             install,
             i64::from(e.complete),
             e.fetched_at,
-            serde_json::to_string(&e.subs).ok()
+            serde_json::to_string(&e.subs).ok(),
+            e.hash
         ])?;
     }
     Ok(())

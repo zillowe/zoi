@@ -85,15 +85,15 @@ zoi registry check
 Builds a zstd-compressed `.zrepo` snapshot of the registry - a single file that clients download in place of cloning the Git repository. The snapshot contains the whole registry tree, so everything downstream behaves exactly as it does for a Git registry.
 
 - **Reproducible:** The same registry always produces byte-identical output, which is what makes incremental updates possible.
-- **Sidecars:** Writes a `.hash` and a `.size` file next to the snapshot, plus a `.sig` when `--sign` is given.
+- **Sidecars:** Writes a `.hash` and a `.size` file next to the snapshot, plus a `.sig` when `--sign` is given. `--sign` takes secret key file(s), comma-separated, or `env:VAR` to read a key from an environment variable; an encrypted key is unlocked with `ZOI_SIGNING_PASSWORD`. A registry whose users configure `authorities` must sign its snapshot: they refuse an unsigned one.
 - **zsync control file:** Also writes `<output>.zsync` beside the snapshot. Clients use it to transfer only the frames that changed since the snapshot they already hold, so there is no separate patch to build or publish.
 - **Exclusions:** Git plumbing and previously built snapshots are left out.
 
-If `-o` is omitted, the snapshot is written to `<handle>.zrepo` inside the registry directory, using the handle declared in `repo.yaml`.
+If `-o` is omitted, the snapshot is written to `<handle>.zrepo` inside the registry directory, using the handle `repo.yaml` declares as its `name`.
 
 ```sh
 zoi registry zrepo . -o main.zrepo
-zoi registry zrepo . -o main.zrepo --sign your-key-id
+zoi registry zrepo . -o main.zrepo --sign ./zoi-signing.secret.asc
 ```
 
 Publish the snapshot and its `.zsync` control file together, then add their URLs to the `zrepo` section of `repo.yaml` so clients can find them. See [Snapshot Registries](/docs/zds/zoi/repositories#snapshot-registries-zrepo) for the full configuration reference.
