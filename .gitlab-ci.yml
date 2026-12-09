@@ -1,10 +1,10 @@
-include:
-  - template: Jobs/SAST.gitlab-ci.yml
-  - template: Jobs/Secret-Detection.gitlab-ci.yml
-  - template: Jobs/Dependency-Scanning.latest.gitlab-ci.yml
+# SAST, secret detection and dependency scanning come from the project's
+# security configuration profiles (the *-profile-N jobs). Including the scan
+# templates as well ran every scanner twice, and the profile jobs, a stage
+# later, downloaded the template jobs' gl-sast-report.json and could not
+# overwrite it (permission denied), failing at random.
 
 variables:
-  DS_ENFORCE_NEW_ANALYZER: "true"
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
   SENTRY_ENVIRONMENT: "ci"
