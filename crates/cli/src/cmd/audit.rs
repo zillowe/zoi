@@ -4,7 +4,6 @@ use anyhow::Result;
 use colored::Colorize;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, ContentArrangement, Table};
-use semver::{Version, VersionReq};
 
 use crate::pkg::{config, db, local, types};
 
@@ -96,9 +95,14 @@ pub fn run(
 
                 if package_match
                     && sub_package_match
-                    && let Ok(version) = Version::parse(&manifest.version)
-                    && let Ok(req) = VersionReq::parse(&adv.affected_range)
-                    && req.matches(&version)
+                    && zoi_core::version::version_in_range(
+                        &adv.affected_range,
+                        zoi_core::version::FullVersion::new(
+                            manifest.epoch,
+                            &manifest.version,
+                            &manifest.revision
+                        )
+                    ) == Some(true)
                 {
                     vulnerable_installed.push((adv.clone(), manifest.clone()));
                 }

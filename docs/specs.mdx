@@ -216,7 +216,7 @@ references:
 - **`summary`** (String): A short summary of the vulnerability.
 - **`severity`** (String): The severity level (`low`, `medium`, `high`, `critical`).
 - **`cvss`** (String, Optional): The CVSS vector string.
-- **`affected_range`** (String): SemVer range affected (e.g. `<1.2.3`).
+- **`affected_range`** (String): The affected versions: comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`) joined by commas, alternatives by `||`, `*` for every version (e.g. `<1.2.3`, `>=2.40, <2.44`, `<9.9p2`). Versions compare like package versions (`9.9p2`, `2026-12-07`, `1_2.0` with an epoch), not only semver. A bound without a revision covers every build of that version (`<9.9p2`); `<9.9p2-2` also compares the revision, for a fix in a rebuild. Ranges with semver's `^` and `~` operators still work for semver versions.
 - **`fixed_in`** (String, Optional): The version where the issue was fixed.
 - **`description`** (String): Detailed description of the vulnerability.
 - **`references`** (List of Strings, Optional): URLs to external advisories, CVEs, or pull requests.

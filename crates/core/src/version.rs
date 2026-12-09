@@ -203,6 +203,111 @@ fn compare_numeric(a: &[u8], b: &[u8]) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(&b))
 }
 
+/// How the build `installed` orders against `bound`, a version in an
+/// advisory's range (`[epoch_]version[-revision]`).
+///
+/// A bound without a revision names an upstream version, so it equals every
+/// build of that version (`<9.9p2` is fixed by any build of 9.9p2). A bound
+/// that is the installed version plus `-<revision>` also compares revisions
+/// (`<9.9p2-2`: fixed by the second build).
+fn cmp_to_bound(installed: FullVersion<'_>, bound: &str) -> Ordering {
+    let (epoch, bound) = split_epoch(bound);
+    installed.epoch.cmp(&epoch).then_with(|| {
+        if bound == installed.version {
+            return Ordering::Equal;
+        }
+        if let Some(revision) = bound
+            .strip_prefix(installed.version)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .filter(|rest| {
+                !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit())
+            })
+        {
+            let installed_revision = if installed.revision.is_empty() {
+                "1"
+            } else {
+                installed.revision
+            };
+            return vercmp(installed_revision, revision);
+        }
+        vercmp(installed.version, bound)
+    })
+}
+
+/// Whether the build `installed` is in `range`, a security advisory's
+/// affected range: comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`; a bare
+/// version means `=`) joined by `,` or spaces, alternatives by `||`, and `*`
+/// for every version. Versions compare like [`vercmp`], so `9.9p2`,
+/// `2026-12-07` or `1_2.0` (epoch 1) work, unlike semver ranges.
+///
+/// Ranges that use semver's `^` or `~` operators (starting a comparison;
+/// `1.0~rc1` is a version) are matched as semver when the version is semver.
+/// `None` when the range cannot be read.
+#[must_use]
+pub fn version_in_range(
+    range: &str,
+    installed: FullVersion<'_>
+) -> Option<bool> {
+    let range = range.trim();
+    if range.is_empty() {
+        return None;
+    }
+    // `^` and `~` as operators (starting a comparison); inside a version a
+    // `~` is the pre-release marker `vercmp` reads (`1.0~rc1`).
+    let semver_operators = range
+        .split(|c: char| c == ',' || c == '|' || c.is_whitespace())
+        .any(|token| token.starts_with('^') || token.starts_with('~'));
+    if semver_operators {
+        let req = semver::VersionReq::parse(range).ok()?;
+        let version = semver::Version::parse(installed.version).ok()?;
+        return Some(req.matches(&version));
+    }
+    // `< 1.2` as `<1.2`, so splitting on spaces keeps each comparison whole.
+    let mut range = range.to_string();
+    for op in ["<=", ">=", "==", "!=", "<", ">", "="] {
+        let spaced = format!("{op} ");
+        while range.contains(&spaced) {
+            range = range.replace(&spaced, op);
+        }
+    }
+    let mut any = false;
+    for alternative in range.split("||") {
+        let mut all = true;
+        let mut seen = false;
+        for comparator in alternative
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|c| !c.is_empty())
+        {
+            seen = true;
+            if comparator == "*" {
+                continue;
+            }
+            let (op, bound) = ["<=", ">=", "==", "!=", "<", ">", "="]
+                .iter()
+                .find_map(|op| comparator.strip_prefix(op).map(|b| (*op, b)))
+                .unwrap_or(("=", comparator));
+            if bound.is_empty() {
+                return None;
+            }
+            let order = cmp_to_bound(installed, bound);
+            let holds = match op {
+                "<" => order == Ordering::Less,
+                "<=" => order != Ordering::Greater,
+                ">" => order == Ordering::Greater,
+                ">=" => order != Ordering::Less,
+                "!=" => order != Ordering::Equal,
+                _ => order == Ordering::Equal
+            };
+            all &= holds;
+        }
+        if !seen {
+            return None;
+        }
+        any |= all;
+    }
+    Some(any)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +373,57 @@ mod tests {
         assert!(!is_newer(v(0, "1.3", "1"), v(0, "1.2", "5")));
         assert!(!is_newer(v(1, "1.0", "1"), v(0, "9.9", "1")));
         assert!(!is_newer(v(0, "1.2", "1"), v(0, "1.2", "1")));
+    }
+
+    /// Advisory ranges on versions semver cannot read.
+    #[test]
+    fn advisory_ranges_match_distribution_versions() {
+        let build = |epoch, version, revision| {
+            FullVersion::new(epoch, version, revision)
+        };
+        let cases = [
+            // Fixed in 9.9p2 (any build), OpenSSH-style versions.
+            ("<9.9p2", build(0, "9.9p1", "3"), true),
+            ("<9.9p2", build(0, "9.9p2", "1"), false),
+            ("<=9.9p2", build(0, "9.9p2", "4"), true),
+            // Fixed in the second build of 9.9p2.
+            ("<9.9p2-2", build(0, "9.9p2", "1"), true),
+            ("<9.9p2-2", build(0, "9.9p2", "2"), false),
+            // Two-part, date and letter versions.
+            (">=2.40, <2.44", build(0, "2.43", "1"), true),
+            (">=2.40, <2.44", build(0, "2.44", "1"), false),
+            ("<2026-12-07", build(0, "2026-11-30", "1"), true),
+            ("<2026-12-07", build(0, "2026-12-07", "1"), false),
+            ("<2026f", build(0, "2026e", "1"), true),
+            // Epochs order first.
+            ("<1_2.0", build(0, "9.9", "1"), true),
+            ("<1_2.0", build(1, "2.0", "1"), false),
+            // Alternatives, exact versions, everything, spacing.
+            ("<1.0 || >=2.0, <2.3", build(0, "2.1", "1"), true),
+            ("<1.0 || >=2.0, <2.3", build(0, "1.5", "1"), false),
+            ("=1.4", build(0, "1.4", "7"), true),
+            ("1.4", build(0, "1.5", "1"), false),
+            ("!=1.4", build(0, "1.5", "1"), true),
+            ("*", build(0, "0.1", "1"), true),
+            (">= 1.0.0, < 1.1.0", build(0, "1.0.5", "1"), true),
+            // Semver's own operators still work for semver versions.
+            ("^1.2", build(0, "1.4.0", "1"), true),
+            ("~1.2", build(0, "1.3.0", "1"), false),
+            // A `~` inside a version is a pre-release, not semver's operator.
+            ("<1.0~rc2", build(0, "1.0~rc1", "1"), true),
+            ("<1.0~rc2", build(0, "1.0", "1"), false)
+        ];
+        for (range, installed, expected) in cases {
+            assert_eq!(
+                version_in_range(range, installed),
+                Some(expected),
+                "{range} against {installed:?}"
+            );
+        }
+        // Unreadable ranges are reported as such, not as a match.
+        for range in ["", "<", ">=1.0, <", "^1.2"] {
+            let installed = build(0, "9.9p2", "1");
+            assert_eq!(version_in_range(range, installed), None, "{range}");
+        }
     }
 }

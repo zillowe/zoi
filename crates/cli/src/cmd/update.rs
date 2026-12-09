@@ -814,8 +814,16 @@ fn run_update_single_logic(
             &old_manifest.registry_handle,
             &new_pkg.name,
             old_manifest.sub_package.as_deref(),
-            &old_manifest.version,
-            &new_version
+            zoi_core::version::FullVersion::new(
+                old_manifest.epoch,
+                &old_manifest.version,
+                &old_manifest.revision
+            ),
+            zoi_core::version::FullVersion::new(
+                new_pkg.epoch,
+                &new_version,
+                &new_pkg.revision
+            )
         ) {
             report = report.item(
                 "advisories",
@@ -1182,8 +1190,16 @@ fn run_update_all_logic(
             &manifest.registry_handle,
             &manifest.name,
             manifest.sub_package.as_deref(),
-            &manifest.version,
-            &new_version
+            zoi_core::version::FullVersion::new(
+                manifest.epoch,
+                &manifest.version,
+                &manifest.revision
+            ),
+            zoi_core::version::FullVersion::new(
+                new_pkg.epoch,
+                &new_version,
+                &new_pkg.revision
+            )
         )
         .unwrap_or((0, 0));
 
@@ -1853,36 +1869,28 @@ fn run_update_all_logic(
     Ok(())
 }
 
-/// Calculates the number of security advisories for a package at two different
-/// versions.
+/// Calculates the number of security advisories that affect a package at two
+/// builds, the installed one (`old`) and the update (`new`).
 fn advisory_counts(
     registry_handle: &str,
     package: &str,
     sub_package: Option<&str>,
-    old_version: &str,
-    new_version: &str
+    old: zoi_core::version::FullVersion<'_>,
+    new: zoi_core::version::FullVersion<'_>
 ) -> Result<(usize, usize)> {
     let advisories =
         db::get_advisories_for_package(registry_handle, package, sub_package)?;
-    let old_ver = Version::parse(old_version).map_err(|e| {
-        anyhow!("failed to parse old version '{old_version}': {e}")
-    })?;
-    let new_ver = Version::parse(new_version).map_err(|e| {
-        anyhow!("failed to parse new version '{new_version}': {e}")
-    })?;
-
-    let mut old_count = 0usize;
-    let mut new_count = 0usize;
-    for adv in advisories {
-        if let Ok(req) = semver::VersionReq::parse(&adv.affected_range) {
-            if req.matches(&old_ver) {
-                old_count += 1;
-            }
-            if req.matches(&new_ver) {
-                new_count += 1;
-            }
-        }
-    }
+    let affects = |range: &str, build| {
+        zoi_core::version::version_in_range(range, build) == Some(true)
+    };
+    let old_count = advisories
+        .iter()
+        .filter(|adv| affects(&adv.affected_range, old))
+        .count();
+    let new_count = advisories
+        .iter()
+        .filter(|adv| affects(&adv.affected_range, new))
+        .count();
     Ok((old_count, new_count))
 }
 

@@ -7,7 +7,6 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::MultiProgress;
 use rayon::prelude::*;
-use semver::{Version, VersionReq};
 use zoi_core::{types, utils};
 use zoi_db as db;
 
@@ -650,9 +649,14 @@ pub fn check_for_vulnerabilities(
             node.sub_package.as_deref()
         ) {
             for adv in advisories {
-                if let Ok(version) = Version::parse(&node.version)
-                    && let Ok(req) = VersionReq::parse(&adv.affected_range)
-                    && req.matches(&version)
+                if zoi_core::version::version_in_range(
+                    &adv.affected_range,
+                    zoi_core::version::FullVersion::new(
+                        node.pkg.epoch,
+                        &node.version,
+                        &node.revision
+                    )
+                ) == Some(true)
                 {
                     all_vulnerabilities.push((
                         adv,

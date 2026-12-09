@@ -78,6 +78,8 @@ references:
   - https://nvd.nist.gov/vuln/detail/CVE-2026-1234
 ```
 
+`affected_range` takes comparisons (`<`, `<=`, `>`, `>=`, `=`, `!=`) joined by commas, and alternatives joined by `||`. Versions are compared the way package versions are, so distribution versions work: `<9.9p2`, `>=2.40, <2.44`, `<2026-12-07`, `<1_2.0` (epoch 1). A bound without a revision covers every build of that version; write `<9.9p2-2` when the fix came in the package's second build of 9.9p2.
+
 ## Severity Levels & ID Format
 
 ZSA IDs follow the format `[PREFIX]-YYYY-[SeverityChar][Number]`. The severity character is **mandatory** and indicates the impact:
