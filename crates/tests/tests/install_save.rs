@@ -238,3 +238,55 @@ fn test_remove_packages_from_zoi_lua() {
     let cfg = zoi::project::config::load().expect("edited zoi.lua should load");
     assert_eq!(cfg.pkgs, vec!["@community/bat".to_string()]);
 }
+
+/// A dependency that fails to install stops the install: the package that
+/// needs it is not installed (its `post_install` hook never runs), and the
+/// command fails.
+#[test]
+fn failed_dependency_stops_the_install() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+
+    ctx.set_current_dir(&root);
+    fs::write(
+        root.join("zoi.lua"),
+        "project({ name = \"test-project\" })\n"
+    )
+    .expect("write zoi.lua");
+    let marker = root.join("app-installed");
+    fs::create_dir_all(root.join("broken")).expect("create broken dir");
+    fs::write(
+        root.join("broken/broken.pkg.lua"),
+        r#"metadata({ name = "broken", repo = "core", version = "1.0.0", description = "test fixture", types = {"source"}, maintainer = {name="test", email="test"} })
+hooks({ pre_install = { "exit 3" } })"#
+    )
+    .expect("write broken recipe");
+    let app = root.join("app.pkg.lua");
+    fs::write(
+        &app,
+        format!(
+            r#"metadata({{ name = "app", repo = "core", version = "1.0.0", description = "test fixture", types = {{"source"}}, maintainer = {{name="test", email="test"}} }})
+dependencies({{ runtime = {{ "zoi:./broken" }} }})
+hooks({{ post_install = {{ "touch '{}'" }} }})"#,
+            marker.display()
+        )
+    )
+    .expect("write app recipe");
+
+    let err = zoi::install_sources(
+        &[app.to_string_lossy().into_owned()],
+        &zoi::SourceInstallOptions {
+            yes: true,
+            scope_override: Some(zoi::Scope::Project),
+            ..Default::default()
+        }
+    )
+    .expect_err("a failed dependency fails the install");
+
+    assert!(err.to_string().contains("broken"), "{err}");
+    assert!(
+        !marker.exists(),
+        "the package needing the failed dependency was installed"
+    );
+}

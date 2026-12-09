@@ -449,38 +449,17 @@ pub fn run(
         ));
     }
 
-    if let Ok(modified_files) = transaction::get_modified_files(&transaction.id)
-    {
-        let modified_packages =
-            transaction::get_modified_packages(&transaction.id)
-                .unwrap_or_default();
-        let _ = crate::pkg::hooks::global::run_global_hooks(
-            crate::pkg::hooks::global::HookWhen::PostTransaction,
-            &modified_files,
-            &modified_packages,
-            "remove",
-            scope_override.unwrap_or_default()
-        );
-
-        // Removing a kernel leaves its boot entry pointing at deleted files,
-        // and the module index references a tree that is gone.
-        let scope = scope_override.unwrap_or_default();
-        if scope == zoi_core::types::Scope::System {
-            let _ = zoi_system::kernel::sync_after_transaction(&modified_files);
-        }
-
-        // Dropping the package's alternative registrations is what lets two
-        // implementations of the same command coexist: removing one must fall
-        // back to the other, not leave a dangling link.
-        if let Ok(changed) =
-            zoi_core::alternatives::reconcile(&modified_packages)
-        {
-            crate::cmd::alt::announce_changes(&changed);
-        }
-    }
+    // Global hooks, alternatives and, for a removed kernel, its boot entry
+    // and module index.
+    let mut problems = crate::cmd::post_transaction::run(
+        &transaction.id,
+        "remove",
+        scope_override.unwrap_or_default()
+    );
 
     if let Err(e) = transaction::commit(&transaction.id) {
-        eprintln!("Warning: Failed to commit transaction: {e}");
+        eprintln!("{} Failed to commit transaction: {e}", "Error:".red());
+        problems.push(format!("the transaction was not committed: {e}"));
     }
 
     if save
@@ -500,6 +479,12 @@ pub fn run(
         failed: 0,
         skipped: 0
     });
+    if !problems.is_empty() {
+        return Err(crate::cmd::post_transaction::failure(
+            "The packages were removed",
+            &problems
+        ));
+    }
     Ok(())
 }
 

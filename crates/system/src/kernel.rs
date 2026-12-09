@@ -1061,7 +1061,13 @@ pub struct SyncReport {
     pub boot_entries: Vec<String>,
     /// Bootloader that received the entries, when one was found.
     pub bootloader: Option<String>,
-    /// Non-fatal problems worth surfacing.
+    /// Failures that may leave a kernel unbootable: the module index, an
+    /// initramfs or the boot entries could not be written. Commands fail
+    /// with them.
+    pub errors: Vec<String>,
+    /// Problems worth surfacing that do not stop a kernel booting (no
+    /// bootloader found, as in a container or chroot; old kernels not
+    /// pruned).
     pub warnings: Vec<String>
 }
 
@@ -1087,6 +1093,9 @@ impl SyncReport {
         }
         for version in &self.boot_entries {
             println!("{} Boot entry installed for {version}", "::".blue());
+        }
+        for error in &self.errors {
+            eprintln!("{} {error}", "Error:".red().bold());
         }
         for warning in &self.warnings {
             eprintln!("{} {warning}", "Warning:".yellow().bold());
@@ -1116,14 +1125,14 @@ pub fn transaction_touched_kernel(modified_files: &[String]) -> bool {
 ///
 /// Called after any transaction that touched kernel paths. Every step is
 /// best-effort with respect to *fatality* but strict about correctness: a
-/// failure is recorded as a warning and the remaining steps still run, because
+/// failure is recorded in the report and the remaining steps still run, because
 /// a system with a stale module index but a valid initramfs is far more
 /// recoverable than one where an early failure skipped everything after it.
 ///
 /// # Errors
 ///
 /// Returns an error only when no step at all could be completed.
-/// Individual step failures are recorded as warnings in the returned
+/// Individual step failures are recorded in the returned
 /// [`SyncReport`], because a system with a stale module index but a valid
 /// initramfs is far more recoverable than one where an early failure
 /// skipped everything after it.
@@ -1183,7 +1192,7 @@ fn extract_kernel_params(content: &str) -> Option<String> {
 /// # Errors
 ///
 /// Returns an error only when no step at all could be completed.
-/// Individual step failures are recorded as warnings in the returned
+/// Individual step failures are recorded in the returned
 /// [`SyncReport`].
 pub fn regenerate_all(cmdline: &str) -> Result<SyncReport> {
     let mut report = SyncReport::default();
@@ -1197,7 +1206,7 @@ pub fn regenerate_all(cmdline: &str) -> Result<SyncReport> {
     // --- depmod ---
     if let Err(e) = run_depmod(&root, &versions) {
         report
-            .warnings
+            .errors
             .push(format!("Failed to rebuild the module index: {e}"));
     } else {
         // Reuses the existing allocation rather than allocating a second
@@ -1228,10 +1237,10 @@ pub fn regenerate_all(cmdline: &str) -> Result<SyncReport> {
                     ..kernel
                 });
             }
-            Ok(None) => report.warnings.push(format!(
+            Ok(None) => report.errors.push(format!(
                 "No initramfs could be generated or found for kernel {version}"
             )),
-            Err(e) => report.warnings.push(format!(
+            Err(e) => report.errors.push(format!(
                 "Failed to generate an initramfs for {version}: {e}"
             ))
         }
@@ -1277,7 +1286,7 @@ pub fn regenerate_all(cmdline: &str) -> Result<SyncReport> {
                 match bootloader.install_entries(&entries) {
                     Ok(installed) => report.boot_entries = installed,
                     Err(e) => report
-                        .warnings
+                        .errors
                         .push(format!("Failed to write boot entries: {e}"))
                 }
             }

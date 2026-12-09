@@ -1192,82 +1192,107 @@ impl<'a> Orchestrator<'a> {
             )?;
         }
 
+        // An error other than a package failing to install (a poisoned lock,
+        // the transaction log not written): rolled back like a failed
+        // package.
+        let mut stage_error: Option<anyhow::Error> = None;
+        let any_failed = || {
+            failed_packages
+                .lock()
+                .map_or(true, |failed| !failed.is_empty())
+        };
+
         if !dependencies.is_empty() || !non_zoi_deps.is_empty() {
             println!("\n{} Installing dependencies...", "::".bold().blue());
             let m_deps = MultiProgress::new();
 
             for stage in &stages {
-                stage.par_iter().try_for_each(|pkg_id| -> Result<()> {
-                    let node = graph.nodes.get(pkg_id).ok_or_else(|| {
-                        anyhow!(
-                            "Package node '{pkg_id}' missing from graph \
-                             during installation"
-                        )
-                    })?;
-                    if matches!(node.reason, types::InstallReason::Direct) {
-                        return Ok(());
-                    }
+                let res =
+                    stage.par_iter().try_for_each(|pkg_id| -> Result<()> {
+                        let node =
+                            graph.nodes.get(pkg_id).ok_or_else(|| {
+                                anyhow!(
+                                    "Package node '{pkg_id}' missing from \
+                                     graph during installation"
+                                )
+                            })?;
+                        if matches!(node.reason, types::InstallReason::Direct) {
+                            return Ok(());
+                        }
 
-                    let prepared = {
-                        let lock = prepared_nodes.lock().map_err(|e| {
-                            anyhow!(
-                                "Prepared nodes mutex poisoned during \
-                                 dependency install: {e}"
-                            )
-                        })?;
-                        lock.get(pkg_id).cloned().ok_or_else(|| {
-                            anyhow!("Prepared node missing for: {pkg_id}")
-                        })?
-                    };
+                        let prepared = {
+                            let lock = prepared_nodes.lock().map_err(|e| {
+                                anyhow!(
+                                    "Prepared nodes mutex poisoned during \
+                                     dependency install: {e}"
+                                )
+                            })?;
+                            lock.get(pkg_id).cloned().ok_or_else(|| {
+                                anyhow!("Prepared node missing for: {pkg_id}")
+                            })?
+                        };
 
-                    match installer::install_prepared_node(
-                        node,
-                        &prepared,
-                        Some(&m_deps),
-                        yes,
-                        true,
-                        true,
-                        verbose
-                    ) {
-                        Ok(manifest) => {
-                            dependency_installed_count
-                                .fetch_add(1, Ordering::Relaxed);
-                            let mut tx_lock =
-                                transaction.lock().map_err(|e| {
-                                    anyhow!(
-                                        "Transaction mutex poisoned during \
-                                         installation: {e}"
-                                    )
-                                })?;
-                            if let Err(e) = transaction::record_operation(
-                                &mut tx_lock,
-                                types::TransactionOperation::Install {
-                                    manifest: Box::new(manifest)
+                        match installer::install_prepared_node(
+                            node,
+                            &prepared,
+                            Some(&m_deps),
+                            yes,
+                            true,
+                            true,
+                            verbose
+                        ) {
+                            Ok(manifest) => {
+                                dependency_installed_count
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let mut tx_lock =
+                                    transaction.lock().map_err(|e| {
+                                        anyhow!(
+                                            "Transaction mutex poisoned \
+                                             during installation: {e}"
+                                        )
+                                    })?;
+                                if let Err(e) = transaction::record_operation(
+                                    &mut tx_lock,
+                                    types::TransactionOperation::Install {
+                                        manifest: Box::new(manifest)
+                                    }
+                                ) {
+                                    return Err(anyhow!(
+                                        "Transaction recording failed: {e}"
+                                    ));
                                 }
-                            ) {
-                                return Err(anyhow!(
-                                    "Transaction recording failed: {e}"
-                                ));
+                            }
+                            Err(e) => {
+                                let label =
+                                    node.sub_package.as_ref().map_or_else(
+                                        || node.pkg.name.clone(),
+                                        |sub| {
+                                            format!("{}:{sub}", node.pkg.name)
+                                        }
+                                    );
+                                failed_packages
+                                    .lock()
+                                    .expect("Failed packages mutex poisoned")
+                                    .push(label.clone());
+                                eprintln!("Error installing {label}: {e}");
                             }
                         }
-                        Err(e) => {
-                            let label = node.sub_package.as_ref().map_or_else(
-                                || node.pkg.name.clone(),
-                                |sub| format!("{}:{sub}", node.pkg.name)
-                            );
-                            failed_packages
-                                .lock()
-                                .expect("Failed packages mutex poisoned")
-                                .push(label.clone());
-                            eprintln!("Error installing {label}: {e}");
-                        }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    });
+                if let Err(e) = res {
+                    stage_error = Some(e);
+                }
+                // A later stage depends on this one: once a dependency has
+                // failed, nothing after it is installed.
+                if stage_error.is_some() || any_failed() {
+                    break;
+                }
             }
         }
 
-        if options.deps_only {
+        if stage_error.is_some() || any_failed() {
+            // Rolled back below; direct packages are not installed.
+        } else if options.deps_only {
             println!(
                 "\n{} Skipping direct packages (--deps-only).",
                 "::".bold().yellow()
@@ -1381,7 +1406,8 @@ impl<'a> Orchestrator<'a> {
                     }
                 );
 
-                if res.is_err() {
+                if let Err(e) = res {
+                    stage_error = Some(e);
                     break;
                 }
             }
@@ -1389,56 +1415,34 @@ impl<'a> Orchestrator<'a> {
 
         let failed = failed_packages
             .lock()
-            .expect("Failed packages mutex poisoned");
-        if !failed.is_empty() {
+            .expect("Failed packages mutex poisoned")
+            .clone();
+        if !failed.is_empty() || stage_error.is_some() {
             println!("\n{} Rolling back changes...", "::".bold().yellow());
             transaction::rollback(&transaction_id)?;
+            if failed.is_empty()
+                && let Some(e) = stage_error
+            {
+                return Err(e.context("Installation failed"));
+            }
             return Err(anyhow!(
                 "Installation failed for: {}",
                 failed.join(", ")
             ));
         }
 
-        // Run builtin/global transaction hooks (e.g. font-cache, ldconfig)
-        // exactly like update/uninstall do. Without this, `zoi install`
-        // never triggers PostTransaction hooks.
-        if let Ok(modified_files) =
-            transaction::get_modified_files(&transaction_id)
-        {
-            let modified_packages =
-                transaction::get_modified_packages(&transaction_id)
-                    .unwrap_or_default();
-            let _ = crate::pkg::hooks::global::run_global_hooks(
-                crate::pkg::hooks::global::HookWhen::PostTransaction,
-                &modified_files,
-                &modified_packages,
-                "install",
-                scope_override.unwrap_or_default()
-            );
-
-            // Reconcile the alternatives registry for whatever changed. Done by
-            // reconciliation rather than by recording an explicit registration,
-            // so it converges on the right state regardless of which path
-            // installed the package.
-            if let Ok(changed) =
-                zoi_core::alternatives::reconcile(&modified_packages)
-            {
-                crate::cmd::alt::announce_changes(&changed);
-            }
-
-            // Installing a kernel system-wide has to rebuild the initramfs and
-            // add a boot entry. This used to live only in the `zoid` daemon,
-            // which meant `zoi install linux` from a script left the machine
-            // unbootable.
-            let scope = scope_override.unwrap_or_default();
-            if scope == zoi_core::types::Scope::System {
-                let _ =
-                    zoi_system::kernel::sync_after_transaction(&modified_files);
-            }
-        }
+        // Global hooks (font cache, ldconfig, ...), alternatives and, for a
+        // kernel installed system-wide, its initramfs and boot entry. The
+        // packages stay installed if these fail, but the command fails.
+        let mut problems = crate::cmd::post_transaction::run(
+            &transaction_id,
+            "install",
+            scope_override.unwrap_or_default()
+        );
 
         if let Err(e) = transaction::commit(&transaction_id) {
-            eprintln!("Warning: Failed to commit transaction: {e}");
+            eprintln!("{} Failed to commit transaction: {e}", "Error:".red());
+            problems.push(format!("the transaction was not committed: {e}"));
         }
 
         let installed_manifests_vec = installed_manifests
@@ -1503,6 +1507,12 @@ impl<'a> Orchestrator<'a> {
             save_sources_to_zoi_lua(&sources_to_process, &installed);
         }
 
+        if !problems.is_empty() {
+            return Err(crate::cmd::post_transaction::failure(
+                "The packages were installed",
+                &problems
+            ));
+        }
         println!("\n{} Installation complete!", "Success:".green().bold());
         Ok(())
     }

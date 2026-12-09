@@ -573,6 +573,11 @@ fn apply_system_config(
     let cmdline = config.system.kernel_params.as_deref().unwrap_or("");
 
     match zoi_system::kernel::regenerate_all(cmdline) {
+        Ok(report) if !report.errors.is_empty() => {
+            report.print();
+            boot_msg =
+                format!(" (Boot update failed: {})", report.errors.join("; "));
+        }
         Ok(report) => {
             if !report.is_empty() {
                 report.print();

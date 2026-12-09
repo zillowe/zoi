@@ -980,6 +980,8 @@ fn perform_transaction(
         }
     }
 
+    // Steps after the upgrade that failed: the command fails with them.
+    let mut problems = Vec::new();
     if let Some(new_manifest) = new_manifest_option {
         // Record and commit
         transaction::record_operation(
@@ -990,37 +992,13 @@ fn perform_transaction(
             }
         )?;
 
-        if let Ok(modified_files) =
-            transaction::get_modified_files(&transaction.id)
-        {
-            let modified_packages =
-                transaction::get_modified_packages(&transaction.id)
-                    .unwrap_or_default();
-            let _ = crate::pkg::hooks::global::run_global_hooks(
-                crate::pkg::hooks::global::HookWhen::PostTransaction,
-                &modified_files,
-                &modified_packages,
-                "upgrade",
-                scope
-            );
-
-            // A re-registered package may have gained, lost or changed the
-            // priority of an alternative, so the registry is reconciled rather
-            // than assumed current.
-            if let Ok(changed) =
-                zoi_core::alternatives::reconcile(&modified_packages)
-            {
-                crate::cmd::alt::announce_changes(&changed);
-            }
-
-            // A kernel upgrade has to rebuild the initramfs and refresh the
-            // bootloader menu, otherwise the machine ends up with a new kernel
-            // it cannot boot and no fallback entry.
-            if scope == zoi_core::types::Scope::System {
-                let _ =
-                    zoi_system::kernel::sync_after_transaction(&modified_files);
-            }
-        }
+        // Global hooks, alternatives and, for a kernel, its initramfs and
+        // boot entries.
+        problems = crate::cmd::post_transaction::run(
+            &transaction.id,
+            "upgrade",
+            scope
+        );
 
         transaction::commit(&transaction.id)?;
 
@@ -1077,6 +1055,12 @@ fn perform_transaction(
         }
     }
 
+    if !problems.is_empty() {
+        return Err(crate::cmd::post_transaction::failure(
+            "The package was upgraded",
+            &problems
+        ));
+    }
     Ok(())
 }
 
@@ -1455,39 +1439,150 @@ fn run_update_all_logic(
 
     let m = MultiProgress::new();
 
-    candidates
-        .par_iter()
-        .try_for_each(|candidate| -> Result<()> {
-            println!(
-                "\n{} Upgrading {} to {}...",
-                "::".bold().blue(),
-                candidate.source.cyan(),
-                candidate.new_version.green()
-            );
+    let upgraded =
+        candidates
+            .par_iter()
+            .try_for_each(|candidate| -> Result<()> {
+                println!(
+                    "\n{} Upgrading {} to {}...",
+                    "::".bold().blue(),
+                    candidate.source.cyan(),
+                    candidate.new_version.green()
+                );
 
-            if let Some(hooks) = &candidate.new_pkg.hooks {
-                hooks::run_hooks(
-                    hooks,
-                    hooks::HookType::PreUpgrade,
+                if let Some(hooks) = &candidate.new_pkg.hooks {
+                    hooks::run_hooks(
+                        hooks,
+                        hooks::HookType::PreUpgrade,
+                        candidate.old_manifest.scope
+                    )?;
+                }
+
+                let (mut graph, _) =
+                    match install::resolver::resolve_dependency_graph(
+                        std::slice::from_ref(&candidate.source),
+                        Some(candidate.old_manifest.scope),
+                        true,
+                        yes,
+                        false,
+                        None,
+                        false,
+                        None
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            eprintln!(
+                                "{}: Failed to resolve dependencies for '{}': \
+                                 {}",
+                                "Error".red().bold(),
+                                candidate.source,
+                                e
+                            );
+                            failed_updates
+                                .lock()
+                                .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                                .push(candidate.source.clone());
+                            return Ok(());
+                        }
+                    };
+                if let Err(e) = drop_installed_dependencies(
+                    &mut graph,
+                    &candidate.new_pkg.name,
+                    &candidate.new_pkg.repo,
+                    candidate.old_manifest.sub_package.as_deref(),
                     candidate.old_manifest.scope
-                )?;
-            }
-
-            let (mut graph, _) =
-                match install::resolver::resolve_dependency_graph(
-                    std::slice::from_ref(&candidate.source),
-                    Some(candidate.old_manifest.scope),
-                    true,
-                    yes,
-                    false,
-                    None,
-                    false,
-                    None
                 ) {
-                    Ok(res) => res,
+                    eprintln!(
+                        "{}: Failed to read installed packages for '{}': {}",
+                        "Error".red().bold(),
+                        candidate.source,
+                        e
+                    );
+                    failed_updates
+                        .lock()
+                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                        .push(candidate.source.clone());
+                    return Ok(());
+                }
+
+                if let Err(e) =
+                    zoi_install::preflight::check_policy_compliance(&graph)
+                {
+                    eprintln!(
+                        "{}: Policy check failed for '{}': {}",
+                        "Error".red().bold(),
+                        candidate.source,
+                        e
+                    );
+                    failed_updates
+                        .lock()
+                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                        .push(candidate.source.clone());
+                    return Ok(());
+                }
+
+                // ZoiOS-only dependencies the host provides are not installed.
+                let _ = zoi_install::compat::prune_host_provided(&mut graph);
+                let _ = zoi_install::compat::mark_private(&mut graph);
+                if let Err(e) =
+                    zoi_install::preflight::check_zoios_compliance(&graph)
+                {
+                    eprintln!(
+                        "{}: ZoiOS check failed for '{}': {}",
+                        "Error".red().bold(),
+                        candidate.source,
+                        e
+                    );
+                    failed_updates
+                        .lock()
+                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                        .push(candidate.source.clone());
+                    return Ok(());
+                }
+
+                if let Err(e) =
+                    zoi_install::preflight::check_scope_compliance(&graph)
+                {
+                    eprintln!(
+                        "{}: Scope check failed for '{}': {}",
+                        "Error".red().bold(),
+                        candidate.source,
+                        e
+                    );
+                    failed_updates
+                        .lock()
+                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                        .push(candidate.source.clone());
+                    return Ok(());
+                }
+
+                if let Err(e) =
+                    zoi_install::preflight::check_for_vulnerabilities(
+                        &graph, yes
+                    )
+                {
+                    eprintln!(
+                        "{}: Security check failed for '{}': {}",
+                        "Error".red().bold(),
+                        candidate.source,
+                        e
+                    );
+                    failed_updates
+                        .lock()
+                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                        .push(candidate.source.clone());
+                    return Ok(());
+                }
+
+                let install_plan = match install::plan::create_install_plan(
+                    &graph.nodes,
+                    None,
+                    false
+                ) {
+                    Ok(plan) => plan,
                     Err(e) => {
                         eprintln!(
-                            "{}: Failed to resolve dependencies for '{}': {}",
+                            "{}: Failed to create install plan for '{}': {}",
                             "Error".red().bold(),
                             candidate.source,
                             e
@@ -1499,229 +1594,135 @@ fn run_update_all_logic(
                         return Ok(());
                     }
                 };
-            if let Err(e) = drop_installed_dependencies(
-                &mut graph,
-                &candidate.new_pkg.name,
-                &candidate.new_pkg.repo,
-                candidate.old_manifest.sub_package.as_deref(),
-                candidate.old_manifest.scope
-            ) {
-                eprintln!(
-                    "{}: Failed to read installed packages for '{}': {}",
-                    "Error".red().bold(),
-                    candidate.source,
-                    e
-                );
-                failed_updates
-                    .lock()
-                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                    .push(candidate.source.clone());
-                return Ok(());
-            }
 
-            if let Err(e) =
-                zoi_install::preflight::check_policy_compliance(&graph)
-            {
-                eprintln!(
-                    "{}: Policy check failed for '{}': {}",
-                    "Error".red().bold(),
-                    candidate.source,
-                    e
-                );
-                failed_updates
-                    .lock()
-                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                    .push(candidate.source.clone());
-                return Ok(());
-            }
+                let stages = match graph.toposort() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "{}: Failed to sort dependency graph for '{}': {}",
+                            "Error".red().bold(),
+                            candidate.source,
+                            e
+                        );
+                        failed_updates
+                            .lock()
+                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                            .push(candidate.source.clone());
+                        return Ok(());
+                    }
+                };
 
-            // ZoiOS-only dependencies the host provides are not installed.
-            let _ = zoi_install::compat::prune_host_provided(&mut graph);
-            let _ = zoi_install::compat::mark_private(&mut graph);
-            if let Err(e) =
-                zoi_install::preflight::check_zoios_compliance(&graph)
-            {
-                eprintln!(
-                    "{}: ZoiOS check failed for '{}': {}",
-                    "Error".red().bold(),
-                    candidate.source,
-                    e
-                );
-                failed_updates
-                    .lock()
-                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                    .push(candidate.source.clone());
-                return Ok(());
-            }
-
-            if let Err(e) =
-                zoi_install::preflight::check_scope_compliance(&graph)
-            {
-                eprintln!(
-                    "{}: Scope check failed for '{}': {}",
-                    "Error".red().bold(),
-                    candidate.source,
-                    e
-                );
-                failed_updates
-                    .lock()
-                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                    .push(candidate.source.clone());
-                return Ok(());
-            }
-
-            if let Err(e) =
-                zoi_install::preflight::check_for_vulnerabilities(&graph, yes)
-            {
-                eprintln!(
-                    "{}: Security check failed for '{}': {}",
-                    "Error".red().bold(),
-                    candidate.source,
-                    e
-                );
-                failed_updates
-                    .lock()
-                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                    .push(candidate.source.clone());
-                return Ok(());
-            }
-
-            let install_plan = match install::plan::create_install_plan(
-                &graph.nodes,
-                None,
-                false
-            ) {
-                Ok(plan) => plan,
-                Err(e) => {
-                    eprintln!(
-                        "{}: Failed to create install plan for '{}': {}",
-                        "Error".red().bold(),
-                        candidate.source,
-                        e
-                    );
-                    failed_updates
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push(candidate.source.clone());
-                    return Ok(());
+                // Preserve the current kernel before anything removes it. This
+                // has to happen before the first package is installed, because
+                // upgrading the kernel package deletes the previous
+                // version's files, and with them the only copy of the kernel
+                // this machine is currently running.
+                if updates_running_kernel(&candidate.old_manifest) {
+                    retain_kernels_before_upgrade();
                 }
-            };
 
-            let stages = match graph.toposort() {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!(
-                        "{}: Failed to sort dependency graph for '{}': {}",
-                        "Error".red().bold(),
-                        candidate.source,
-                        e
-                    );
-                    failed_updates
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push(candidate.source.clone());
-                    return Ok(());
-                }
-            };
-
-            // Preserve the current kernel before anything removes it. This has
-            // to happen before the first package is installed, because
-            // upgrading the kernel package deletes the previous
-            // version's files, and with them the only copy of the kernel
-            // this machine is currently running.
-            if updates_running_kernel(&candidate.old_manifest) {
-                retain_kernels_before_upgrade();
-            }
-
-            let mut new_manifest_option: Option<types::InstallManifest> = None;
-            for stage in stages {
-                for pkg_id in stage {
-                    let node = graph.nodes.get(&pkg_id).ok_or_else(|| {
-                        anyhow!(
-                            "Package node '{pkg_id}' missing from graph \
-                             during update"
-                        )
-                    })?;
-                    if let Some(action) = install_plan.get(&pkg_id) {
-                        match install::installer::install_node(
-                            node,
-                            action,
-                            Some(&m),
-                            None,
-                            yes,
-                            true,
-                            true,
-                            false,
-                            false
-                        ) {
-                            Ok(m) => {
-                                if m.name == candidate.new_pkg.name
-                                    && m.sub_package
-                                        == candidate.old_manifest.sub_package
-                                {
-                                    new_manifest_option = Some(m);
+                let mut new_manifest_option: Option<types::InstallManifest> =
+                    None;
+                for stage in stages {
+                    for pkg_id in stage {
+                        let node =
+                            graph.nodes.get(&pkg_id).ok_or_else(|| {
+                                anyhow!(
+                                    "Package node '{pkg_id}' missing from \
+                                     graph during update"
+                                )
+                            })?;
+                        if let Some(action) = install_plan.get(&pkg_id) {
+                            match install::installer::install_node(
+                                node,
+                                action,
+                                Some(&m),
+                                None,
+                                yes,
+                                true,
+                                true,
+                                false,
+                                false
+                            ) {
+                                Ok(m) => {
+                                    if m.name == candidate.new_pkg.name
+                                        && m.sub_package
+                                            == candidate
+                                                .old_manifest
+                                                .sub_package
+                                    {
+                                        new_manifest_option = Some(m);
+                                    }
                                 }
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "{}: Failed to upgrade '{}': {}",
-                                    "Error".red().bold(),
-                                    candidate.source,
-                                    e
-                                );
-                                failed_updates
-                                    .lock()
-                                    .map_err(|e| {
-                                        anyhow!("mutex poisoned: {e}")
-                                    })?
-                                    .push(candidate.source.clone());
-                                return Ok(());
+                                Err(e) => {
+                                    eprintln!(
+                                        "{}: Failed to upgrade '{}': {}",
+                                        "Error".red().bold(),
+                                        candidate.source,
+                                        e
+                                    );
+                                    failed_updates
+                                        .lock()
+                                        .map_err(|e| {
+                                            anyhow!("mutex poisoned: {e}")
+                                        })?
+                                        .push(candidate.source.clone());
+                                    return Ok(());
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if let Some(new_manifest) = new_manifest_option {
-                if let Err(e) = transaction::record_operation(
-                    &mut *transaction
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?,
-                    types::TransactionOperation::Upgrade {
-                        old_manifest: Box::new(candidate.old_manifest.clone()),
-                        new_manifest: Box::new(new_manifest.clone())
+                if let Some(new_manifest) = new_manifest_option {
+                    if let Err(e) = transaction::record_operation(
+                        &mut *transaction
+                            .lock()
+                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?,
+                        types::TransactionOperation::Upgrade {
+                            old_manifest: Box::new(
+                                candidate.old_manifest.clone()
+                            ),
+                            new_manifest: Box::new(new_manifest.clone())
+                        }
+                    ) {
+                        eprintln!(
+                            "Error: Failed to record transaction for {}: {}",
+                            candidate.source, e
+                        );
+                        failed_updates
+                            .lock()
+                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                            .push(candidate.source.clone());
+                    } else {
+                        successful_upgrades
+                            .lock()
+                            .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                            .push((
+                                candidate.old_manifest.clone(),
+                                new_manifest.clone(),
+                                candidate.new_pkg.clone()
+                            ));
                     }
-                ) {
+                } else {
                     eprintln!(
-                        "Error: Failed to record transaction for {}: {}",
-                        candidate.source, e
+                        "Failed to get new manifest for {}",
+                        candidate.source
                     );
                     failed_updates
                         .lock()
                         .map_err(|e| anyhow!("mutex poisoned: {e}"))?
                         .push(candidate.source.clone());
-                } else {
-                    successful_upgrades
-                        .lock()
-                        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                        .push((
-                            candidate.old_manifest.clone(),
-                            new_manifest.clone(),
-                            candidate.new_pkg.clone()
-                        ));
                 }
-            } else {
-                eprintln!(
-                    "Failed to get new manifest for {}",
-                    candidate.source
-                );
-                failed_updates
-                    .lock()
-                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
-                    .push(candidate.source.clone());
-            }
-            Ok(())
-        })?;
+                Ok(())
+            });
+    // An error other than a package failing to upgrade (a poisoned lock, a
+    // node missing from the graph) still undoes what was already upgraded.
+    if let Err(e) = upgraded {
+        eprintln!("\nError: The upgrade stopped. Rolling back all changes...");
+        transaction::rollback(&transaction_id)?;
+        return Err(e.context("Update failed"));
+    }
 
     let failed = failed_updates
         .into_inner()
@@ -1746,38 +1747,19 @@ fn run_update_all_logic(
         return Err(anyhow!("Update failed for some packages."));
     }
 
-    if let Ok(modified_files) = transaction::get_modified_files(&transaction_id)
-    {
-        let modified_packages =
-            transaction::get_modified_packages(&transaction_id)
-                .unwrap_or_default();
-        let upgrades_lock = successful_upgrades
-            .lock()
-            .map_err(|e| anyhow!("mutex poisoned: {e}"))?;
-        let first_scope = upgrades_lock
-            .first()
-            .map_or(types::Scope::User, |(old, _, _)| old.scope);
-        let _ = crate::pkg::hooks::global::run_global_hooks(
-            crate::pkg::hooks::global::HookWhen::PostTransaction,
-            &modified_files,
-            &modified_packages,
-            "upgrade",
-            first_scope
-        );
-
-        // `zoi update --all` is the rolling-release upgrade path for a ZoiOS
-        // system, so the kernel pipeline must run here too: a rolling distro
-        // whose kernel updates do not produce a boot entry is not upgradeable.
-        if first_scope == types::Scope::System {
-            let _ = zoi_system::kernel::sync_after_transaction(&modified_files);
-        }
-
-        if let Ok(changed) =
-            zoi_core::alternatives::reconcile(&modified_packages)
-        {
-            crate::cmd::alt::announce_changes(&changed);
-        }
-    }
+    let first_scope = successful_upgrades
+        .lock()
+        .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+        .first()
+        .map_or(types::Scope::User, |(old, _, _)| old.scope);
+    // Global hooks, alternatives and, on a ZoiOS system upgrading its kernel,
+    // the initramfs and boot entries: `zoi update --all` is its rolling
+    // upgrade path.
+    let problems = crate::cmd::post_transaction::run(
+        &transaction_id,
+        "upgrade",
+        first_scope
+    );
     transaction::commit(&transaction_id)?;
 
     if !plan_json {
@@ -1864,6 +1846,12 @@ fn run_update_all_logic(
                 + skipped_sources.len()
                 + up_to_date_sources.len()
         });
+    }
+    if !problems.is_empty() {
+        return Err(crate::cmd::post_transaction::failure(
+            "The packages were upgraded",
+            &problems
+        ));
     }
     Ok(())
 }

@@ -18,7 +18,7 @@ Zoi is packed with features designed to make package management and environment 
   - **Universal Distro Builder:** Bootstrap an entire ZoiOS distribution onto a manually partitioned and formatted disk or directory with a single command (`zoi system distro build`).
   - **Native Distro Chroot:** Enter any ZoiOS root directory with `zoi system distro chroot`, which automatically sets up a secure sandbox with `/dev`, `/proc`, and `/sys` mounted from the host.
   - **Declarative Accounts:** `system.lua` declares users and groups, which are reconciled directly against `/etc/passwd`, `/etc/shadow`, `/etc/group` and `/etc/gshadow`. The reconciliation is idempotent and deterministic, so re-applying writes nothing and two machines end up with identical UIDs.
-  - **Automatic Kernel Pipeline:** Any transaction touching kernel paths rebuilds the module index with `depmod`, regenerates the initramfs with `dracut`, `mkinitcpio` or `booster`, signs for UEFI Secure Boot with `sbsign` when the firmware is enforcing it, and writes boot entries.
+  - **Automatic Kernel Pipeline:** Any transaction touching kernel paths rebuilds the module index with `depmod`, regenerates the initramfs with `dracut`, `mkinitcpio` or `booster`, signs for UEFI Secure Boot with `sbsign` when the firmware is enforcing it, and writes boot entries. If the module index, the initramfs or the boot entries cannot be written, the command fails (the packages stay installed), so a kernel that may not boot is not reported as a success.
   - **Multiple Bootable Kernels:** Previous kernels are preserved before an upgrade removes them, so a bad kernel update is recovered from by selecting an earlier kernel. Controlled by `kernel_retention`.
   - **systemd-boot, GRUB 2 and Limine:** The bootloader is taken from `system.lua` or detected from the filesystem.
   - **PackageKit D-Bus Service:** `zoid` implements `org.freedesktop.PackageKit`, the cross-desktop standard, so GNOME Software, KDE Discover and `pkcon` work on a ZoiOS system Its D-Bus policy (`/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf`, shipped with `zoid`) lets the daemon claim the name on the system bus.
@@ -461,6 +461,8 @@ Notes:
 Installs one or more packages. For split packages, you can specify a sub-package using the `package:sub-package` syntax. If you specify a base package, Zoi will install the `main_subs` defined in the package.
 
 Zoi resolves dependencies, checks for conflicts, and then sequentially downloads and installs each package, showing progress bars for both download and installation phases.
+
+An install is one transaction. If a package fails to install, nothing that depends on it is installed, and everything the transaction already installed is rolled back. Steps that run after the packages are in place (global hooks, alternatives, the kernel pipeline) do not roll them back, but a failure there makes the command fail.
 
 If a requested package is already installed in the target scope at the same version and revision, Zoi skips it with an "already installed" message instead of reinstalling.
 If an older version is installed, Zoi skips it and prints a hint pointing to `zoi update <package>`.
