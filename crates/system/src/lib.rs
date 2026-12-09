@@ -10,6 +10,7 @@
 //! `zoi system distro build`.
 /// Declarative account reconciliation for `system.lua`.
 pub mod account;
+pub mod apply;
 pub mod boot;
 #[cfg(unix)]
 /// Client side of the `zoid` daemon protocol.

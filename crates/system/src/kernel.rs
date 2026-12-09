@@ -729,7 +729,10 @@ pub fn prune_retained_kernel(version: &str) -> Result<()> {
 
     // Take the menu entry with it, otherwise the bootloader keeps offering a
     // kernel whose files were just deleted.
-    if let Ok(bootloader) = crate::boot::detect_bootloader(None) {
+    let boot = configured_boot(&root);
+    if let Ok(bootloader) =
+        crate::boot::detect_bootloader_in(&root, boot.bootloader.as_ref())
+    {
         let _ = bootloader.remove_entry(version);
     }
 
@@ -1137,31 +1140,57 @@ pub fn transaction_touched_kernel(modified_files: &[String]) -> bool {
 /// initramfs is far more recoverable than one where an early failure
 /// skipped everything after it.
 pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
-    let cmdline = configured_cmdline();
     if !transaction_touched_kernel(modified_files) {
         return Ok(SyncReport::default());
     }
-    regenerate_all(&cmdline)
+    let root = system_root();
+    let boot = configured_boot(&root);
+    regenerate_all_in(&root, &boot.cmdline, boot.bootloader.as_ref())
 }
 
-/// Returns the kernel command line configured in `/etc/zoi/system.lua`.
+/// The boot settings of a system: its kernel command line and its
+/// `bootloader({...})` block.
+#[derive(Debug, Default, Clone)]
+pub struct BootSettings {
+    /// Parameters appended to the kernel command line.
+    pub cmdline: String,
+    /// The `bootloader({...})` block, when the configuration has one.
+    pub bootloader: Option<crate::config::BootloaderConfig>
+}
+
+/// The boot settings of the system under `root`: those of the configuration
+/// last applied to it (`zoi system apply`, a rollback, or
+/// `zoi system distro build`), else those of its `/etc/zoi/system.lua`.
 ///
-/// Read back from the applied system configuration rather than passed down from
-/// the caller, because the transaction hooks fire from `zoi install` and
-/// `zoi update` where no `system.lua` is in hand. A kernel installed by hand
-/// must still get the parameters the administrator configured.
-fn configured_cmdline() -> String {
-    let path = zoi_core::sysroot::apply_sysroot("/etc/zoi/system.lua");
+/// Read back rather than passed down from the caller, because the
+/// transaction hooks fire from `zoi install` and `zoi update` where no
+/// `system.lua` is in hand. A kernel installed by hand must still get the
+/// parameters and bootloader the administrator configured.
+#[must_use]
+pub fn configured_boot(root: &Path) -> BootSettings {
+    if let Some(config) = crate::apply::read_applied_state(root).config {
+        return BootSettings {
+            cmdline: config.system.kernel_params.unwrap_or_default(),
+            bootloader: config.bootloader
+        };
+    }
+    let path = root.join("etc/zoi/system.lua");
     let Ok(content) = fs::read_to_string(&path) else {
-        return String::new();
+        return BootSettings::default();
     };
 
     match crate::config::load_system_lua(&path) {
-        Ok(config) => config.system.kernel_params.unwrap_or_default(),
+        Ok(config) => BootSettings {
+            cmdline: config.system.kernel_params.unwrap_or_default(),
+            bootloader: config.bootloader
+        },
         // `load_system_lua` re-reads the file; on a parse error fall back to a
         // regex-free scan so a partially broken config still yields params
         // rather than silently booting with none.
-        Err(_) => extract_kernel_params(&content).unwrap_or_default()
+        Err(_) => BootSettings {
+            cmdline: extract_kernel_params(&content).unwrap_or_default(),
+            bootloader: None
+        }
     }
 }
 
@@ -1194,9 +1223,28 @@ fn extract_kernel_params(content: &str) -> Option<String> {
 /// Returns an error only when no step at all could be completed.
 /// Individual step failures are recorded in the returned
 /// [`SyncReport`].
-pub fn regenerate_all(cmdline: &str) -> Result<SyncReport> {
+pub fn regenerate_all(
+    cmdline: &str,
+    bootloader: Option<&crate::config::BootloaderConfig>
+) -> Result<SyncReport> {
+    regenerate_all_in(&system_root(), cmdline, bootloader)
+}
+
+/// [`regenerate_all`] for the system under `root`. Everything happens
+/// inside it: the tools run in it, and the boot entries go to its
+/// bootloader (`bootloader` is its `bootloader({...})` block), never the
+/// host's.
+///
+/// # Errors
+///
+/// Returns an error only when no step at all could be completed.
+pub fn regenerate_all_in(
+    root: &Path,
+    cmdline: &str,
+    bootloader: Option<&crate::config::BootloaderConfig>
+) -> Result<SyncReport> {
     let mut report = SyncReport::default();
-    let root = system_root();
+    let root = root.to_path_buf();
 
     let versions = installed_versions(&root)?;
     if versions.is_empty() {
@@ -1273,7 +1321,7 @@ pub fn regenerate_all(cmdline: &str) -> Result<SyncReport> {
 
     let menu = all_bootable_kernels(&root)?;
     if !menu.is_empty() {
-        match crate::boot::detect_bootloader(None) {
+        match crate::boot::detect_bootloader_in(&root, bootloader) {
             Ok(bootloader) => {
                 report.bootloader = Some(bootloader.name().to_string());
                 let entries: Vec<crate::boot::BootEntry> = menu

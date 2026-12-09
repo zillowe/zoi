@@ -7,11 +7,10 @@ use zoi_system::distro::{
 };
 
 #[test]
-fn marker_is_a_valid_os_release_and_hostname_goes_to_etc_hostname() {
+fn marker_is_a_valid_os_release_and_nothing_else_is_written() {
     let dir = tempdir().expect("temp dir");
 
-    initialize_zoios_marker(dir.path(), Some("test-hostname"), false)
-        .expect("write marker");
+    initialize_zoios_marker(dir.path(), false).expect("write marker");
     zoi_core::sysroot::clear_sysroot();
 
     // The real /etc/os-release is left to the distribution's packages.
@@ -28,15 +27,15 @@ fn marker_is_a_valid_os_release_and_hostname_goes_to_etc_hostname() {
         );
     }
 
-    let hostname = fs::read_to_string(dir.path().join("etc/hostname"))
-        .expect("read hostname");
-    assert_eq!(hostname, "test-hostname\n");
+    // The hostname is set after the packages are installed, so it cannot
+    // clash with a package shipping /etc/hostname.
+    assert!(!dir.path().join("etc/hostname").exists());
 }
 
 #[test]
 fn marker_is_dropped_when_a_package_provides_os_release() {
     let dir = tempdir().expect("temp dir");
-    initialize_zoios_marker(dir.path(), None, false).expect("write marker");
+    initialize_zoios_marker(dir.path(), false).expect("write marker");
     zoi_core::sysroot::clear_sysroot();
 
     fs::create_dir_all(dir.path().join("usr/lib")).expect("mkdir");
@@ -51,7 +50,7 @@ fn marker_is_dropped_when_a_package_provides_os_release() {
 #[test]
 fn marker_becomes_os_release_when_no_package_provides_one() {
     let dir = tempdir().expect("temp dir");
-    initialize_zoios_marker(dir.path(), None, false).expect("write marker");
+    initialize_zoios_marker(dir.path(), false).expect("write marker");
     zoi_core::sysroot::clear_sysroot();
 
     finalize_zoios_marker(dir.path(), false).expect("finalize");

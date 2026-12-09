@@ -90,41 +90,122 @@ pub trait BootloaderManager {
     fn remove_entry(&self, version: &str) -> Result<()>;
 }
 
+/// `guest` (an absolute path inside the system) on the host: under `root`.
+fn in_root(root: &Path, guest: &str) -> PathBuf {
+    root.join(guest.trim_start_matches('/'))
+}
+
 /// `systemd-boot` (formerly systemd-bootctl).
 ///
 /// One `.conf` file per kernel in `/boot/loader/entries`, which is what
 /// `bootctl` itself does and what `systemctl reboot --boot-loader-entry=`
 /// understands.
 pub struct SystemdBoot {
-    /// Entries directory.
-    entries_dir: PathBuf
+    /// The root of the system the entries belong to (`/` for the running
+    /// system). Kernel paths are written as that system's bootloader sees
+    /// them, never looking above it.
+    root: PathBuf,
+    /// Entries directory, as a host path.
+    entries_dir: PathBuf,
+    /// Menu timeout to write to `loader.conf`, when configured.
+    timeout: Option<u32>
 }
 
 impl SystemdBoot {
     /// Creates a manager writing into `entries_dir` (e.g.
-    /// `/boot/loader/entries`).
+    /// `/boot/loader/entries`) for the running system.
     pub fn new(entries_dir: impl Into<PathBuf>) -> Self {
         Self {
-            entries_dir: entries_dir.into()
+            root: PathBuf::from("/"),
+            entries_dir: entries_dir.into(),
+            timeout: None
         }
     }
 
-    /// Finds the existing `systemd-boot` installation.
+    /// The same manager for the system under `root` (`entries_dir` is
+    /// still a host path, normally inside `root`).
+    #[must_use]
+    pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.root = root.into();
+        self
+    }
+
+    /// The same manager, also writing `timeout` to `loader.conf`.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Option<u32>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Finds the existing `systemd-boot` installation of the running
+    /// system.
+    pub fn detect() -> Option<Self> {
+        Self::detect_in(Path::new("/"), None)
+    }
+
+    /// Finds the existing `systemd-boot` installation of the system under
+    /// `root`, looking in `efi_dir` (a path inside it) first.
     ///
     /// The ESP is not always mounted at `/boot`. Fedora with a separate `/boot`
     /// partition mounts it at `/boot`, but a layout that keeps the whole ESP
     /// elsewhere mounts it at `/efi`. Probing both means the entries land on
     /// the filesystem the firmware actually reads rather than being
     /// silently written somewhere the bootloader never looks.
-    pub fn detect() -> Option<Self> {
-        for esp in ["/boot", DEFAULT_EFI_DIR, "/efi"] {
-            let entries = Path::new(esp).join("loader/entries");
-            if entries.is_dir() {
-                return Some(Self::new(entries));
-            }
-        }
-        None
+    pub fn detect_in(root: &Path, efi_dir: Option<&str>) -> Option<Self> {
+        efi_dir
+            .into_iter()
+            .chain(["/boot", DEFAULT_EFI_DIR, "/efi"])
+            .map(|esp| in_root(root, esp).join("loader/entries"))
+            .find(|entries| entries.is_dir())
+            .map(|entries| Self::new(entries).with_root(root))
     }
+
+    /// Sets `timeout` in `loader.conf` next to the entries directory,
+    /// keeping its other settings.
+    fn write_timeout(&self) -> Result<()> {
+        let Some(timeout) = self.timeout else {
+            return Ok(());
+        };
+        let Some(loader) = self.entries_dir.parent() else {
+            return Ok(());
+        };
+        let path = loader.join("loader.conf");
+        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let content = set_config_line(
+            &existing,
+            "timeout",
+            &format!("timeout {timeout}")
+        );
+        write_if_changed(&path, &content)
+    }
+}
+
+/// `existing` with the line whose first word is `key` (`key value`,
+/// `key=value` or `key: value`) replaced by `line`, or `line` appended when
+/// there is none.
+#[must_use]
+pub fn set_config_line(existing: &str, key: &str, line: &str) -> String {
+    let mut out = Vec::new();
+    let mut found = false;
+    for current in existing.lines() {
+        let word = current
+            .trim_start()
+            .split([' ', '\t', '=', ':'])
+            .next()
+            .unwrap_or_default();
+        if word == key && !found {
+            out.push(line.to_string());
+            found = true;
+        } else {
+            out.push(current.to_string());
+        }
+    }
+    if !found {
+        out.push(line.to_string());
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
 }
 
 impl BootloaderManager for SystemdBoot {
@@ -157,8 +238,8 @@ impl BootloaderManager for SystemdBoot {
             let content = format!(
                 "title {title}\nversion {}\nlinux {}\ninitrd {}\noptions{}\n",
                 entry.version,
-                path_on_its_filesystem(&entry.kernel).display(),
-                path_on_its_filesystem(&entry.initrd).display(),
+                path_on_its_filesystem_in(&self.root, &entry.kernel).display(),
+                path_on_its_filesystem_in(&self.root, &entry.initrd).display(),
                 if options.is_empty() {
                     String::new()
                 } else {
@@ -172,6 +253,7 @@ impl BootloaderManager for SystemdBoot {
             write_if_changed(&path, &content)?;
             installed.push(entry.version.clone());
         }
+        self.write_timeout()?;
 
         Ok(installed)
     }
@@ -197,15 +279,34 @@ impl BootloaderManager for SystemdBoot {
 /// is `/vmlinuz-x` as well. A path that cannot be examined is kept as is.
 #[must_use]
 pub fn path_on_its_filesystem(path: &Path) -> PathBuf {
+    path_on_its_filesystem_in(Path::new("/"), path)
+}
+
+/// [`path_on_its_filesystem`] for a system under `root`: the search for
+/// the filesystem's mount point stops at `root`, so a system built in a
+/// plain directory (not a mount point) gets paths from its own root, not
+/// the host's. A path that cannot be examined becomes its path inside
+/// `root`.
+#[must_use]
+pub fn path_on_its_filesystem_in(root: &Path, path: &Path) -> PathBuf {
     use std::os::unix::fs::MetadataExt;
 
-    let Ok(dev) = fs::metadata(path).map(|m| m.dev()) else {
-        return path.to_path_buf();
+    let guest = || {
+        path.strip_prefix(root).map_or_else(
+            |_| path.to_path_buf(),
+            |rest| Path::new("/").join(rest)
+        )
     };
-    // The highest directory above `path` still on the same filesystem is
-    // where that filesystem is mounted.
+    let Ok(dev) = fs::metadata(path).map(|m| m.dev()) else {
+        return guest();
+    };
+    // The highest directory above `path` (and not above `root`) still on
+    // the same filesystem is where that filesystem is mounted.
     let mut mount = path;
-    while let Some(parent) = mount.parent() {
+    while mount != root
+        && let Some(parent) = mount.parent()
+        && parent.starts_with(root)
+    {
         match fs::metadata(parent) {
             Ok(meta) if meta.dev() == dev => mount = parent,
             _ => break
@@ -213,7 +314,7 @@ pub fn path_on_its_filesystem(path: &Path) -> PathBuf {
     }
     match path.strip_prefix(mount) {
         Ok(rest) => Path::new("/").join(rest),
-        Err(_) => path.to_path_buf()
+        Err(_) => guest()
     }
 }
 
@@ -285,14 +386,20 @@ pub fn disable_grub_linux_script(grub_d_dir: &Path) -> Result<()> {
 /// written and the config regenerated. That also means GRUB needs no removal
 /// logic: an entry disappears when its kernel does.
 pub struct Grub2 {
-    /// Directory holding `grub.d` scripts.
+    /// The root of the system GRUB belongs to (`/` for the running system).
+    /// `grub-mkconfig` runs inside it.
+    root: PathBuf,
+    /// Directory holding `grub.d` scripts, as a host path.
     grub_d_dir: PathBuf,
-    /// Path `grub-mkconfig` writes to.
-    config_path: PathBuf
+    /// Path `grub-mkconfig` writes to, inside `root`.
+    config_path: PathBuf,
+    /// Menu timeout to write as `GRUB_TIMEOUT`, when configured.
+    timeout: Option<u32>
 }
 
 impl Grub2 {
-    /// Creates a manager writing a script into `grub_d_dir`.
+    /// Creates a manager writing a script into `grub_d_dir` of the running
+    /// system.
     ///
     /// Defaults match Fedora and Arch respectively, and are probed by
     /// [`Grub2::detect`] so the common case needs no configuration.
@@ -301,35 +408,79 @@ impl Grub2 {
         config_path: impl Into<PathBuf>
     ) -> Self {
         Self {
+            root: PathBuf::from("/"),
             grub_d_dir: grub_d_dir.into(),
-            config_path: config_path.into()
+            config_path: config_path.into(),
+            timeout: None
         }
     }
 
-    /// Finds an existing GRUB installation.
-    ///
-    /// `/etc/grub.d` is used as the primary signal because it exists as soon as
-    /// the grub2 package is installed, whereas `grub.cfg` only appears after
-    /// the first `grub-mkconfig`.
+    /// The same manager for the system under `root`.
+    #[must_use]
+    pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.root = root.into();
+        self
+    }
+
+    /// The same manager, also setting `GRUB_TIMEOUT`.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Option<u32>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Finds an existing GRUB installation of the running system.
     pub fn detect() -> Option<Self> {
+        Self::detect_in(Path::new("/"))
+    }
+
+    /// Finds an existing GRUB installation (a `grub.cfg`) of the system
+    /// under `root`.
+    pub fn detect_in(root: &Path) -> Option<Self> {
         let config_path = ["/boot/grub2/grub.cfg", "/boot/grub/grub.cfg"]
             .into_iter()
-            .find(|p| Path::new(p).exists())?;
+            .find(|p| in_root(root, p).exists())?;
+        Some(Self::for_root(root, config_path))
+    }
 
-        let grub_d_dir = if Path::new("/etc/grub.d").is_dir() {
-            "/etc/grub.d"
-        } else if Path::new("/etc/default/grub.d").is_dir() {
-            "/etc/default/grub.d"
+    /// A manager for GRUB in `root` that may not have written its
+    /// `grub.cfg` yet: present when GRUB's scripts or `grub-mkconfig` are.
+    fn installed_in(root: &Path) -> Option<Self> {
+        if let Some(found) = Self::detect_in(root) {
+            return Some(found);
+        }
+        let has_mkconfig = ["usr/bin", "usr/sbin", "bin", "sbin"]
+            .iter()
+            .any(|dir| root.join(dir).join("grub-mkconfig").is_file());
+        if !has_mkconfig && !root.join("etc/grub.d").is_dir() {
+            return None;
+        }
+        let config = if root.join("boot/grub2").is_dir() {
+            "/boot/grub2/grub.cfg"
         } else {
+            "/boot/grub/grub.cfg"
+        };
+        Some(Self::for_root(root, config))
+    }
+
+    /// The manager for `root` writing `config_path` (inside `root`).
+    fn for_root(root: &Path, config_path: &str) -> Self {
+        let grub_d_dir = ["etc/grub.d", "etc/default/grub.d"]
+            .iter()
+            .map(|dir| root.join(dir))
+            .find(|dir| dir.is_dir())
             // `/etc/default` is where a distro that split the scripts keeps
             // them; the snippets land in the same directory.
-            "/etc/default"
-        };
-
-        Some(Self::new(grub_d_dir, config_path))
+            .unwrap_or_else(|| root.join("etc/default"));
+        Self::new(grub_d_dir, config_path).with_root(root)
     }
 
     /// Writes the enumeration script and regenerates the config.
+    ///
+    /// `grub-mkconfig` runs inside the system's root. In a root other than
+    /// `/` that has no `grub.cfg` yet (GRUB is not installed into it yet),
+    /// the run is left to whoever installs GRUB there, which has to run it
+    /// after `grub-install` anyway.
     fn regenerate(&self) -> Result<()> {
         let script_path = self.grub_d_dir.join(GRUB_SCRIPT_NAME);
         let script = grub_script();
@@ -341,20 +492,52 @@ impl Grub2 {
         make_executable(&script_path)?;
         disable_grub_linux_script(&self.grub_d_dir)?;
 
-        let status = Command::new("grub-mkconfig")
-            .arg("-o")
-            .arg(&self.config_path)
-            .status()
-            .with_context(|| {
-                "Failed to run grub-mkconfig. Is the grub2 package installed \
-                 in this system?"
-            })?;
+        if let Some(timeout) = self.timeout {
+            let defaults = self.root.join("etc/default/grub");
+            let existing = fs::read_to_string(&defaults).unwrap_or_default();
+            if let Some(parent) = defaults.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            write_if_changed(
+                &defaults,
+                &set_config_line(
+                    &existing,
+                    "GRUB_TIMEOUT",
+                    &format!("GRUB_TIMEOUT={timeout}")
+                )
+            )?;
+        }
 
-        if !status.success() {
+        let live = self.root == Path::new("/");
+        let config_host =
+            in_root(&self.root, &self.config_path.to_string_lossy());
+        if !live && !config_host.exists() {
+            println!(
+                "GRUB has no {} in {} yet: run grub-mkconfig there after \
+                 grub-install.",
+                self.config_path.display(),
+                self.root.display()
+            );
+            return Ok(());
+        }
+
+        let mut cmd = Command::new("grub-mkconfig");
+        cmd.arg("-o").arg(&self.config_path);
+        let ok = crate::kernel::run_in_root(&self.root, &mut cmd).context(
+            "Failed to run grub-mkconfig. Is the grub2 package installed in \
+             this system?"
+        )?;
+        if !ok {
             bail!("grub-mkconfig exited with a failure status");
         }
 
         Ok(())
+    }
+
+    /// The `systemd-boot` style entries GRUB's script reads.
+    fn entries(&self) -> SystemdBoot {
+        SystemdBoot::new(in_root(&self.root, SYSTEMD_BOOT_ENTRIES))
+            .with_root(&self.root)
     }
 }
 
@@ -367,8 +550,7 @@ impl BootloaderManager for Grub2 {
         // GRUB reads the systemd-boot style files, so they become the
         // interchange format between the two backends. That way a machine can
         // switch bootloader and the kernel list is unchanged.
-        let manager = SystemdBoot::new(SYSTEMD_BOOT_ENTRIES);
-        let installed = manager.install_entries(entries)?;
+        let installed = self.entries().install_entries(entries)?;
 
         self.regenerate()?;
 
@@ -376,7 +558,7 @@ impl BootloaderManager for Grub2 {
     }
 
     fn remove_entry(&self, version: &str) -> Result<()> {
-        SystemdBoot::new(SYSTEMD_BOOT_ENTRIES).remove_entry(version)?;
+        self.entries().remove_entry(version)?;
         // The script enumerates from disk, so removing the source file is
         // enough. Regenerating keeps an already-written grub.cfg in sync.
         self.regenerate()
@@ -389,9 +571,13 @@ impl BootloaderManager for Grub2 {
 /// Limine reads besides ISO 9660), with a `/Title` block per entry. Zoi
 /// rewrites the entries after its marker and keeps everything before it.
 pub struct Limine {
-    /// Path to `limine.conf` (see [`Limine::CONFIG_PATHS`]).
+    /// The root of the system the entries belong to (`/` for the running
+    /// system).
+    root: PathBuf,
+    /// Path to `limine.conf` (see [`Limine::CONFIG_PATHS`]), as a host path.
     config_path: PathBuf,
-    /// Seconds the menu waits, written unless the file already sets it.
+    /// Seconds the menu waits. When set it replaces the file's `timeout:`;
+    /// when unset the file's own is kept.
     timeout: Option<u32>
 }
 
@@ -412,20 +598,60 @@ impl Limine {
         "/efi/limine/limine.conf"
     ];
 
-    /// Creates a manager writing `config_path`.
+    /// Creates a manager writing `config_path` for the running system.
     pub fn new(config_path: impl Into<PathBuf>, timeout: Option<u32>) -> Self {
         Self {
+            root: PathBuf::from("/"),
             config_path: config_path.into(),
             timeout
         }
     }
 
-    /// Finds an existing Limine installation by its config file.
+    /// The same manager for the system under `root` (`config_path` is
+    /// still a host path, normally inside `root`).
+    #[must_use]
+    pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.root = root.into();
+        self
+    }
+
+    /// The same manager with the menu timeout `timeout`.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Option<u32>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Finds an existing Limine installation of the running system by its
+    /// config file.
     pub fn detect() -> Option<Self> {
-        Self::CONFIG_PATHS
+        Self::detect_in(Path::new("/"), None)
+    }
+
+    /// Finds an existing Limine installation of the system under `root`,
+    /// looking under `efi_dir` (a path inside it) first.
+    pub fn detect_in(root: &Path, efi_dir: Option<&str>) -> Option<Self> {
+        let preferred: Vec<String> = efi_dir
+            .map(|dir| {
+                let dir = dir.trim_end_matches('/');
+                [
+                    "EFI/limine/limine.conf",
+                    "EFI/BOOT/limine.conf",
+                    "limine/limine.conf",
+                    "limine.conf"
+                ]
+                .iter()
+                .map(|file| format!("{dir}/{file}"))
+                .collect()
+            })
+            .unwrap_or_default();
+        preferred
             .iter()
-            .find(|p| Path::new(p).is_file())
-            .map(|p| Self::new(*p, None))
+            .map(String::as_str)
+            .chain(Self::CONFIG_PATHS.iter().copied())
+            .map(|p| in_root(root, p))
+            .find(|p| p.is_file())
+            .map(|p| Self::new(p, None).with_root(root))
     }
 
     /// Reads the existing config so hand-written settings survive.
@@ -456,13 +682,19 @@ impl Limine {
         use std::fmt::Write as _;
 
         let mut config = self.preserved_preamble();
-        // Global options must come before the first entry.
-        if !config
-            .lines()
-            .any(|l| l.trim_start().starts_with("timeout:"))
-            && let Some(timeout) = self.timeout
-        {
-            let _ = writeln!(config, "timeout: {timeout}");
+        // Global options must come before the first entry, which a
+        // hand-written one may already be: an existing `timeout:` is replaced
+        // in place, and a new one goes first.
+        if let Some(timeout) = self.timeout {
+            let line = format!("timeout: {timeout}");
+            if config
+                .lines()
+                .any(|l| l.trim_start().starts_with("timeout:"))
+            {
+                config = set_config_line(&config, "timeout", &line);
+            } else {
+                config = format!("{line}\n{config}");
+            }
         }
         if !config.ends_with("\n\n") {
             config.push('\n');
@@ -482,8 +714,8 @@ impl Limine {
                 config,
                 "\n/{label}\n    protocol: linux\n    path: boot():{}\n    \
                  module_path: boot():{}\n",
-                path_on_its_filesystem(&entry.kernel).display(),
-                path_on_its_filesystem(&entry.initrd).display()
+                path_on_its_filesystem_in(&self.root, &entry.kernel).display(),
+                path_on_its_filesystem_in(&self.root, &entry.initrd).display()
             );
             let cmdline = entry.cmdline.trim();
             if cmdline.is_empty() {
@@ -662,40 +894,73 @@ const KERNEL_PREFIXES: &[&str] =
 pub fn detect_bootloader(
     preferred: Option<&str>
 ) -> Result<Box<dyn BootloaderManager>> {
-    if let Some(name) = preferred
-        && !name.is_empty()
-    {
+    let config = preferred.map(|name| crate::config::BootloaderConfig {
+        boot_type: name.to_string(),
+        ..Default::default()
+    });
+    detect_bootloader_in(Path::new("/"), config.as_ref())
+}
+
+/// [`detect_bootloader`] for the system under `root`, with the whole
+/// `bootloader({...})` block: `type` (detected when empty), `efi_dir`
+/// (where to look first, and where a new configuration goes) and `timeout`.
+///
+/// Everything the returned manager reads, writes or runs is inside `root`:
+/// building a system into another directory never touches the host's
+/// bootloader.
+///
+/// # Errors
+///
+/// Returns an error if `type` names a bootloader `ZoiOS` does not support,
+/// or if no supported bootloader can be found in `root`.
+pub fn detect_bootloader_in(
+    root: &Path,
+    config: Option<&crate::config::BootloaderConfig>
+) -> Result<Box<dyn BootloaderManager>> {
+    let name = config.map_or("", |c| c.boot_type.trim());
+    let efi_dir = config.and_then(|c| c.efi_dir.as_deref());
+    let timeout = config.and_then(|c| c.timeout);
+
+    if !name.is_empty() {
         return match name {
             "systemd-boot" | "systemd_boot" | "bootctl" => Ok(Box::new(
-                SystemdBoot::detect()
-                    .unwrap_or_else(|| SystemdBoot::new(SYSTEMD_BOOT_ENTRIES))
+                SystemdBoot::detect_in(root, efi_dir)
+                    .unwrap_or_else(|| {
+                        SystemdBoot::new(
+                            in_root(root, efi_dir.unwrap_or("/boot"))
+                                .join("loader/entries")
+                        )
+                        .with_root(root)
+                    })
+                    .with_timeout(timeout)
             )),
-            "grub2" | "grub" => Grub2::detect()
-                .map(|m| Box::new(m) as Box<dyn BootloaderManager>)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "system.lua requests the grub2 bootloader, but no \
-                         GRUB installation was found. Is the grub2 package \
-                         installed?"
-                    )
-                }),
-            "limine" => Limine::detect()
-                .map(|m| Box::new(m) as Box<dyn BootloaderManager>)
-                .or_else(|| {
-                    // No config yet: a `system.lua` that names limine is a
-                    // clear enough statement of intent to start one.
-                    Some(
-                        Box::new(Limine::new("/boot/limine/limine.conf", None))
-                            as Box<dyn BootloaderManager>
-                    )
+            "grub2" | "grub" => Grub2::installed_in(root)
+                .map(|m| {
+                    Box::new(m.with_timeout(timeout))
+                        as Box<dyn BootloaderManager>
                 })
                 .ok_or_else(|| {
                     anyhow!(
-                        "system.lua requests the limine bootloader, but no \
-                         Limine installation was found. Is the limine package \
-                         installed?"
+                        "system.lua requests the grub2 bootloader, but no \
+                         GRUB installation was found in {}. Is the grub2 \
+                         package installed?",
+                        root.display()
                     )
                 }),
+            // No config yet: a `system.lua` that names limine is a clear
+            // enough statement of intent to start one.
+            "limine" => Ok(Box::new(
+                Limine::detect_in(root, efi_dir)
+                    .unwrap_or_else(|| {
+                        Limine::new(
+                            in_root(root, efi_dir.unwrap_or("/boot"))
+                                .join("limine/limine.conf"),
+                            None
+                        )
+                        .with_root(root)
+                    })
+                    .with_timeout(timeout)
+            )),
             other => bail!(
                 "Unsupported bootloader '{other}' in system.lua. Supported: \
                  systemd-boot, grub2, limine."
@@ -707,21 +972,22 @@ pub fn detect_bootloader(
     //
     // systemd-boot first because `/boot/loader` existing is a strong signal and
     // systemd-boot is the most likely intent when both are present.
-    if let Some(systemd_boot) = SystemdBoot::detect() {
-        return Ok(Box::new(systemd_boot));
+    if let Some(systemd_boot) = SystemdBoot::detect_in(root, efi_dir) {
+        return Ok(Box::new(systemd_boot.with_timeout(timeout)));
     }
 
-    if let Some(grub) = Grub2::detect() {
-        return Ok(Box::new(grub));
+    if let Some(grub) = Grub2::detect_in(root) {
+        return Ok(Box::new(grub.with_timeout(timeout)));
     }
 
-    if let Some(limine) = Limine::detect() {
-        return Ok(Box::new(limine));
+    if let Some(limine) = Limine::detect_in(root, efi_dir) {
+        return Ok(Box::new(limine.with_timeout(timeout)));
     }
 
     bail!(
-        "No supported bootloader found. Install systemd-boot, grub2 or \
-         limine, or set bootloader.type in system.lua."
+        "No supported bootloader found in {}. Install systemd-boot, grub2 or \
+         limine, or set bootloader.type in system.lua.",
+        root.display()
     )
 }
 
@@ -882,7 +1148,7 @@ mod tests {
         )
         .expect("write limine config");
 
-        let mgr = Limine::new(&config, Some(9));
+        let mgr = Limine::new(&config, None);
         mgr.install_entries(&[entry("6.11.1")]).expect("install");
 
         let content = fs::read_to_string(&config).expect("config");
@@ -892,9 +1158,123 @@ mod tests {
         );
         assert!(content.contains("/Windows"), "hand-written entries survive");
         assert!(!content.contains("6.9.0"), "old Zoi entries are replaced");
-        // The administrator's timeout wins over the config default.
+        // No timeout in system.lua: the file's own is kept.
         assert!(content.contains("timeout: 3"), "{content}");
-        assert!(!content.contains("timeout: 9"));
+
+        // A timeout in system.lua replaces it, in place.
+        Limine::new(&config, Some(9))
+            .install_entries(&[entry("6.11.1")])
+            .expect("install");
+        let content = fs::read_to_string(&config).expect("config");
+        assert!(content.starts_with("timeout: 9\n"), "{content}");
+        assert!(!content.contains("timeout: 3"), "{content}");
+        assert!(content.contains("wallpaper: boot():/bg.png"), "{content}");
+    }
+
+    #[test]
+    fn systemd_boot_writes_the_timeout_to_loader_conf() {
+        let dir = temp_dir();
+        let loader = dir.path().join("loader");
+        fs::create_dir_all(&loader).expect("loader dir");
+        fs::write(loader.join("loader.conf"), "default zoios-*\ntimeout 3\n")
+            .expect("loader.conf");
+        SystemdBoot::new(loader.join("entries"))
+            .with_timeout(Some(7))
+            .install_entries(&[entry("6.11.1")])
+            .expect("install");
+        let conf =
+            fs::read_to_string(loader.join("loader.conf")).expect("read");
+        assert_eq!(conf, "default zoios-*\ntimeout 7\n");
+    }
+
+    /// A system under another root gets paths from that root, and nothing
+    /// is looked for or written on the host.
+    #[test]
+    fn bootloaders_are_detected_and_written_inside_the_root() {
+        let dir = temp_dir();
+        let root = dir.path();
+        // No bootloader in the root: not the host's.
+        match detect_bootloader_in(root, None) {
+            Err(e) => assert!(e.to_string().contains("No supported")),
+            Ok(found) => panic!("found {} in an empty root", found.name())
+        }
+
+        fs::create_dir_all(root.join("efi/loader/entries")).expect("esp");
+        fs::create_dir_all(root.join("boot")).expect("boot");
+        fs::write(root.join("boot/vmlinuz-6.11.1"), "k").expect("kernel");
+        fs::write(root.join("boot/initramfs-6.11.1.img"), "i").expect("initrd");
+        let config = crate::config::BootloaderConfig {
+            efi_dir: Some("/efi".to_string()),
+            timeout: Some(2),
+            ..Default::default()
+        };
+        let manager =
+            detect_bootloader_in(root, Some(&config)).expect("detected");
+        assert_eq!(manager.name(), "systemd-boot");
+        let kernel = KernelImage {
+            version: "6.11.1".into(),
+            image: root.join("boot/vmlinuz-6.11.1"),
+            initrd: Some(root.join("boot/initramfs-6.11.1.img")),
+            modules: None
+        };
+        manager
+            .install_entries(&[
+                BootEntry::from_kernel(&kernel, "quiet").expect("entry")
+            ])
+            .expect("install");
+        let written = fs::read_to_string(
+            root.join("efi/loader/entries/zoios-6.11.1.conf")
+        )
+        .expect("entry in the root");
+        // Seen from the root, not from the host's `/`.
+        assert!(
+            written.contains("linux /boot/vmlinuz-6.11.1\n"),
+            "{written}"
+        );
+        let loader = fs::read_to_string(root.join("efi/loader/loader.conf"))
+            .expect("loader.conf");
+        assert_eq!(loader, "timeout 2\n");
+    }
+
+    #[test]
+    fn grub_in_another_root_does_not_run_on_the_host() {
+        let dir = temp_dir();
+        let root = dir.path();
+        fs::create_dir_all(root.join("etc/grub.d")).expect("grub.d");
+        fs::write(root.join("etc/grub.d/10_linux"), "#!/bin/sh\n")
+            .expect("10_linux");
+        let config = crate::config::BootloaderConfig {
+            boot_type: "grub2".to_string(),
+            timeout: Some(4),
+            ..Default::default()
+        };
+        let manager = detect_bootloader_in(root, Some(&config)).expect("grub");
+        assert_eq!(manager.name(), "grub2");
+        // No grub.cfg in the root yet: the script and entries are written
+        // there, and grub-mkconfig is not run anywhere.
+        manager.install_entries(&[]).expect("install");
+        assert!(root.join("etc/grub.d").join(GRUB_SCRIPT_NAME).is_file());
+        let defaults = fs::read_to_string(root.join("etc/default/grub"))
+            .expect("defaults");
+        assert_eq!(defaults, "GRUB_TIMEOUT=4\n");
+        assert!(!root.join("boot/grub/grub.cfg").exists());
+    }
+
+    #[test]
+    fn config_lines_are_replaced_or_added() {
+        assert_eq!(
+            set_config_line("a 1\ntimeout 3\n", "timeout", "timeout 5"),
+            "a 1\ntimeout 5\n"
+        );
+        assert_eq!(set_config_line("", "timeout", "timeout 5"), "timeout 5\n");
+        assert_eq!(
+            set_config_line(
+                "GRUB_TIMEOUT=5\n",
+                "GRUB_TIMEOUT",
+                "GRUB_TIMEOUT=1"
+            ),
+            "GRUB_TIMEOUT=1\n"
+        );
     }
 
     #[test]

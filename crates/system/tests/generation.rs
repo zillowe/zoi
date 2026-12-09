@@ -107,3 +107,54 @@ fn generation_records_written_with_chrono_timestamps_still_load() {
         "new records use jiff's UTC form: {written}"
     );
 }
+
+#[test]
+fn generations_record_every_transaction_and_their_configuration() {
+    let target = tempdir().expect("temp dir");
+    let manager = GenerationManager::with_root(
+        target.path().join("var/lib/zoi/generations")
+    )
+    .expect("store");
+    assert_eq!(manager.system_root(), target.path());
+
+    let mut config = zoi_system::config::SystemConfig::default();
+    config.system.kernel_params = Some("quiet".to_string());
+    config.source = Some("system({ kernel_params = \"quiet\" })\n".to_string());
+    let id = manager
+        .record_generation(
+            vec!["@core/parlex".to_string()],
+            vec!["first".to_string(), "second".to_string()],
+            Some(&config)
+        )
+        .expect("record");
+
+    let generation = manager.read_generation(id).expect("read");
+    assert_eq!(generation.transactions(), vec!["first", "second"]);
+    // The last one is still in `transaction_id` for older readers.
+    assert_eq!(generation.transaction_id.as_deref(), Some("second"));
+    assert!(!generation.rolled_back);
+
+    let saved = manager.generation_config(id).expect("config saved");
+    assert_eq!(saved.system.kernel_params.as_deref(), Some("quiet"));
+    let source = fs::read_to_string(
+        manager.root.join(id.to_string()).join("system.lua")
+    )
+    .expect("source saved");
+    assert!(source.contains("kernel_params"));
+
+    manager.mark_rolled_back(id).expect("mark");
+    assert!(manager.read_generation(id).expect("read").rolled_back);
+}
+
+#[test]
+fn a_store_outside_a_system_root_belongs_to_the_running_system() {
+    let dir = tempdir().expect("temp dir");
+    let manager = GenerationManager {
+        root: dir.path().join("generations")
+    };
+    assert_eq!(manager.system_root(), std::path::PathBuf::from("/"));
+    let live = GenerationManager {
+        root: std::path::PathBuf::from("/var/lib/zoi/generations")
+    };
+    assert_eq!(live.system_root(), std::path::PathBuf::from("/"));
+}

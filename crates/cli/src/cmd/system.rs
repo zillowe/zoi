@@ -338,11 +338,19 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 // Marker
                 zoi_system::distro::initialize_zoios_marker(
                     target_path,
-                    config.system.hostname.as_deref(),
+                    dry_run
+                )?;
+                // The target's own system.lua, read by the kernel pipeline
+                // while the packages install (kernel parameters, bootloader)
+                // and by `zoi system apply` once it runs.
+                zoi_system::distro::install_system_lua(
+                    target_path,
+                    &config,
                     dry_run
                 )?;
 
                 // Install packages into target sysroot
+                let before = transaction_ids();
                 if dry_run {
                     println!(
                         "  {} Would install base packages: {}",
@@ -362,90 +370,46 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                     // is still empty and archive signatures would not verify.
                     crate::pkg::pgp::ensure_builtin_keys()?;
 
-                    // Use CLI's install engine
-                    let project_config = zoi_project::config::ProjectConfig {
-                        name: "system".to_string(),
-                        registries: std::collections::HashMap::new(),
-                        packages: Vec::new(),
-                        pkgs: config.packages.clone(),
-                        pkgs_v2: config.packages_v2.clone(),
-                        config:
-                            zoi_project::config::ProjectLocalConfig::default(),
-                        commands: Vec::new(),
-                        environments: Vec::new(),
-                        shell: Some(zoi_project::config::ShellSpec::default()),
-                        imports: std::collections::BTreeMap::default(),
-                        package_export: None
-                    };
-
-                    crate::cmd::install::run(
-                        &config.packages,
-                        None,
-                        false, // force
-                        false, // all_optional
-                        yes,
-                        Some(crate::cli::InstallScope::System),
-                        false,
-                        false,
-                        false,
-                        false,
-                        false,
-                        None,
-                        false,
-                        None,
-                        false,
-                        false,
-                        false,
-                        false,
-                        3,
-                        false,
-                        false,
-                        Some(project_config)
-                    )?;
+                    install_system_packages(&config, yes)?;
                 }
+                let transactions = new_transactions(&before);
 
-                // Accounts. Done before the generation is finalised so a
-                // failure here aborts the build with the target still in a
-                // state the administrator can inspect and retry.
-                println!("{} Configuring accounts...", "::".bold().blue());
-                match zoi_system::account::apply_from_config(&config, dry_run) {
-                    Ok(report) if !dry_run => {
-                        zoi_system::account::print_report(&report);
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        return Err(anyhow!(
-                            "Failed to configure users/groups: {e}"
-                        ));
-                    }
-                }
-
-                // Settings (hostname, time zone, locales, keyboard,
-                // networking, fstab) and the services they and
-                // services({...}) name, written into the target.
-                println!("{} Applying system settings...", "::".bold().blue());
+                // Accounts, settings (hostname, time zone, locales,
+                // keyboard, networking, fstab) and the services they and
+                // services({...}) name, written into the target, never the
+                // host (a dry run reads only the target too). Done before
+                // the generation is finalised so a failure aborts the build
+                // with the target still in a state the administrator can
+                // inspect and retry.
+                println!(
+                    "{} Applying accounts and system settings...",
+                    "::".bold().blue()
+                );
                 let settings_root = std::fs::canonicalize(target_path)
                     .unwrap_or_else(|_| target_path.to_path_buf());
-                let settings = zoi_system::settings::apply_settings(
+                let outcome = zoi_system::apply::apply_configuration(
                     &settings_root,
                     &config,
                     dry_run
-                )
-                .map_err(|e| anyhow!("Failed to apply system settings: {e}"))?;
+                );
+                outcome.print();
                 if !dry_run {
-                    zoi_system::settings::print_report(&settings);
-                    rerun_hooks_for_settings(&settings_root, &settings.changed);
+                    rerun_hooks_for_settings(
+                        &settings_root,
+                        &outcome.settings.changed
+                    );
+                    // A system without a declared hostname still gets one,
+                    // unless a package provided it.
+                    let hostname = settings_root.join("etc/hostname");
+                    if config.system.hostname.is_none() && !hostname.exists() {
+                        std::fs::write(&hostname, "zoios\n")?;
+                    }
                 }
-                let failed = zoi_system::service::apply_services_in_root(
-                    &settings_root,
-                    &settings.services,
-                    dry_run
-                )?;
-                if !failed.is_empty() {
+                let problems = outcome.problems();
+                if !problems.is_empty() {
                     return Err(anyhow!(
-                        "Failed to enable or disable service(s) in the \
-                         target: {}",
-                        failed.join(", ")
+                        "Failed to configure the target:\n  {}",
+                        problems.join("\n  ")
                     ));
                 }
 
@@ -457,7 +421,8 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 // Finalize Generation
                 zoi_system::distro::finalize_first_generation(
                     target_path,
-                    config.packages.clone(),
+                    &config,
+                    transactions,
                     dry_run
                 )?;
 
@@ -767,21 +732,7 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 let response = send_request(Request::ListGenerations)?;
                 match response {
                     Response::Generations(gens) => {
-                        println!(
-                            "{:<5} {:<25} {:<50}",
-                            "ID", "Created At", "Packages"
-                        );
-                        println!("{:-<80}", "");
-                        for generation in gens {
-                            println!(
-                                "{:<5} {:<25} {:<50}",
-                                generation.id,
-                                generation
-                                    .created_at
-                                    .strftime("%Y-%m-%d %H:%M:%S UTC"),
-                                generation.packages.join(", ")
-                            );
-                        }
+                        print!("{}", format_generations(&gens));
                     }
                     _ => handle_response(response)?
                 }
@@ -848,6 +799,211 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Installs `config`'s `packages({...})` in system scope, with the options
+/// table entries carry (`version`, `options`, `optionals`,
+/// `sub_packages`, ...). Packages already installed are skipped; see
+/// [`reconcile_installed_versions`] for the ones at another version.
+///
+/// # Errors
+///
+/// Returns an error if the install fails (it is then rolled back).
+pub fn install_system_packages(
+    config: &zoi_system::config::SystemConfig,
+    yes: bool
+) -> Result<()> {
+    if config.packages.is_empty() {
+        return Ok(());
+    }
+    let project_config = zoi_project::config::ProjectConfig {
+        name: "system".to_string(),
+        registries: std::collections::HashMap::new(),
+        packages: Vec::new(),
+        pkgs: config.packages.clone(),
+        pkgs_v2: config.packages_v2.clone(),
+        config: zoi_project::config::ProjectLocalConfig::default(),
+        commands: Vec::new(),
+        environments: Vec::new(),
+        shell: Some(zoi_project::config::ShellSpec::default()),
+        imports: std::collections::BTreeMap::default(),
+        package_export: None
+    };
+
+    crate::cmd::install::run(
+        &config.packages,
+        None,
+        false, // force
+        false, // all_optional
+        yes,
+        Some(crate::cli::InstallScope::System),
+        false,
+        false,
+        false,
+        false,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+        false,
+        false,
+        3,
+        false,
+        false,
+        Some(project_config)
+    )
+}
+
+/// Brings `config`'s packages that are installed at a different version
+/// than the one their entry resolves to (a newer registry version, or a
+/// changed `version`) to that version with `zoi update`.
+///
+/// Zoi does not downgrade: an installed build newer than the one asked for
+/// is reported as a warning. Returns `(warnings, errors)`.
+pub fn reconcile_installed_versions(
+    config: &zoi_system::config::SystemConfig,
+    yes: bool
+) -> (Vec<String>, Vec<String>) {
+    use zoi_core::types::Scope;
+    use zoi_core::version::{FullVersion, is_newer};
+
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    for spec in &config.packages {
+        let Ok(request) = zoi_resolver::resolve::parse_source_string(spec)
+        else {
+            continue;
+        };
+        let request = zoi_resolver::resolve::PackageRequest {
+            version_spec: None,
+            ..request
+        };
+        let installed = zoi_resolver::local::find_installed_manifests_matching(
+            &request,
+            Scope::System
+        )
+        .unwrap_or_default();
+        let Some(current) = installed.first() else {
+            continue;
+        };
+        let (pkg, version, ..) =
+            match zoi_resolver::resolve::resolve_package_and_version(
+                spec,
+                Some(Scope::System),
+                true,
+                yes
+            ) {
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    warnings.push(format!(
+                        "could not check {spec} for a newer version: {e}"
+                    ));
+                    continue;
+                }
+            };
+        let wanted = FullVersion::new(pkg.epoch, &version, &pkg.revision);
+        let have = FullVersion::new(
+            current.epoch,
+            &current.version,
+            &current.revision
+        );
+        if wanted == have {
+            continue;
+        }
+        if is_newer(have, wanted) {
+            if let Err(e) = crate::cmd::update::run_scoped(
+                Some(Scope::System),
+                false,
+                std::slice::from_ref(spec),
+                yes,
+                false,
+                false,
+                false,
+                false,
+                false
+            ) {
+                errors.push(format!("Failed to update {spec}: {e:#}"));
+            }
+        } else {
+            warnings.push(format!(
+                "{spec}: {} is installed, newer than the {version} system.lua \
+                 resolves to; Zoi does not downgrade it (roll back, or \
+                 uninstall it, and apply again)",
+                current.version
+            ));
+        }
+    }
+    (warnings, errors)
+}
+
+/// The ids of every recorded package transaction (unfinished and
+/// committed).
+#[must_use]
+pub fn transaction_ids() -> std::collections::BTreeSet<String> {
+    zoi_transaction::list_transactions()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.id)
+        .collect()
+}
+
+/// The transactions recorded since `before` was taken with
+/// [`transaction_ids`], oldest first (ids are UUID v7, which sort by
+/// time).
+#[must_use]
+pub fn new_transactions(
+    before: &std::collections::BTreeSet<String>
+) -> Vec<String> {
+    transaction_ids()
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .collect()
+}
+
+/// The `zoi system list` table: id, creation time, state (pinned, rolled
+/// back), the transactions behind each generation and its packages.
+#[must_use]
+pub fn format_generations(
+    gens: &[zoi_system::generation::Generation]
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<5} {:<24} {:<20} {:<38} Packages",
+        "ID", "Created At", "State", "Transactions"
+    );
+    let _ = writeln!(out, "{:-<120}", "");
+    for generation in gens {
+        let mut state = Vec::new();
+        if generation.pinned {
+            state.push("pinned");
+        }
+        if generation.rolled_back {
+            state.push("rolled back");
+        }
+        let transactions = generation.transactions();
+        let transactions = if transactions.is_empty() {
+            "-".to_string()
+        } else {
+            transactions.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "{:<5} {:<24} {:<20} {:<38} {}",
+            generation.id,
+            generation.created_at.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            if state.is_empty() {
+                "-".to_string()
+            } else {
+                state.join(", ")
+            },
+            transactions,
+            generation.packages.join(", ")
+        );
+    }
+    out
 }
 
 /// Runs the `PostTransaction` hooks that depend on the settings files just

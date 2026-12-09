@@ -22,19 +22,18 @@ pub const BOOTSTRAP_OS_RELEASE: &str = "etc/zoi/bootstrap-os-release";
 /// Installing `zoios = true` packages requires the target to identify as
 /// `ZoiOS`. Until a package provides the real `/etc/os-release`, that is done
 /// with a temporary marker at [`BOOTSTRAP_OS_RELEASE`]; see
-/// [`finalize_zoios_marker`]. The hostname goes to `/etc/hostname`.
+/// [`finalize_zoios_marker`]. Nothing else is written before the packages
+/// are installed: a file there (such as `/etc/hostname`) could clash with
+/// one a package ships. The hostname is set with the other settings
+/// afterwards.
 ///
 /// # Errors
 ///
-/// Returns an error if the marker or hostname cannot be written.
-pub fn initialize_zoios_marker(
-    target: &Path,
-    hostname: Option<&str>,
-    dry_run: bool
-) -> Result<()> {
+/// Returns an error if the marker cannot be written.
+pub fn initialize_zoios_marker(target: &Path, dry_run: bool) -> Result<()> {
     if dry_run {
         println!(
-            "  {} Would mark {} as ZoiOS and set its hostname",
+            "  {} Would mark {} as ZoiOS",
             "[DRY-RUN]".dimmed(),
             target.display()
         );
@@ -46,9 +45,37 @@ pub fn initialize_zoios_marker(
 
     let marker = "ID=zoios\nNAME=ZoiOS\nPRETTY_NAME=\"ZoiOS\"\n";
     fs::write(target.join(BOOTSTRAP_OS_RELEASE), marker)?;
+    Ok(())
+}
 
-    let hostname = hostname.unwrap_or("zoios");
-    fs::write(target.join("etc/hostname"), format!("{hostname}\n"))?;
+/// Makes `config` the target's `/etc/zoi/system.lua` (when it was read from
+/// a file and that is not already it), so the built system can be managed
+/// with `zoi system apply`, and kernel updates in it use its kernel
+/// parameters and bootloader.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written.
+pub fn install_system_lua(
+    target: &Path,
+    config: &crate::config::SystemConfig,
+    dry_run: bool
+) -> Result<()> {
+    let Some(source) = &config.source else {
+        return Ok(());
+    };
+    let path = target.join("etc/zoi/system.lua");
+    if fs::read_to_string(&path).is_ok_and(|existing| existing == *source) {
+        return Ok(());
+    }
+    if dry_run {
+        println!("  {} Would write {}", "[DRY-RUN]".dimmed(), path.display());
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, source)?;
     Ok(())
 }
 
@@ -85,7 +112,8 @@ pub fn finalize_zoios_marker(target: &Path, dry_run: bool) -> Result<()> {
 /// Returns an error if the first generation record cannot be written.
 pub fn finalize_first_generation(
     target: &Path,
-    packages: Vec<String>,
+    config: &crate::config::SystemConfig,
+    transaction_ids: Vec<String>,
     dry_run: bool
 ) -> Result<()> {
     if dry_run {
@@ -99,7 +127,11 @@ pub fn finalize_first_generation(
 
     let gen_manager =
         GenerationManager::with_root(target.join("var/lib/zoi/generations"))?;
-    let id = gen_manager.create_generation(packages)?;
+    let id = gen_manager.record_generation(
+        config.packages.clone(),
+        transaction_ids,
+        Some(config)
+    )?;
     gen_manager.activate_generation(id)?;
     Ok(())
 }

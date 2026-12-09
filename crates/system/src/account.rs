@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use zoi_core::sysroot;
 
 use crate::config::{GroupConfig, SystemConfig, UserConfig};
@@ -85,7 +85,18 @@ pub struct AccountReport {
     /// Users whose uid, gid, home, shell, password or groups changed.
     pub updated_users: Vec<String>,
     /// Home directories created for new users.
-    pub created_homes: Vec<String>
+    pub created_homes: Vec<String>,
+    /// Users removed because `system.lua` no longer declares them (their
+    /// home directories are kept).
+    pub removed_users: Vec<String>,
+    /// Groups removed because `system.lua` no longer declares them.
+    pub removed_groups: Vec<String>,
+    /// Groups asked to be removed but kept, because they are still some
+    /// user's primary group.
+    pub kept_groups: Vec<String>,
+    /// Declarations that could not be fully honoured, such as a group
+    /// membership naming a group that does not exist.
+    pub warnings: Vec<String>
 }
 
 impl AccountReport {
@@ -95,6 +106,31 @@ impl AccountReport {
             && self.updated_groups.is_empty()
             && self.created_users.is_empty()
             && self.updated_users.is_empty()
+            && self.removed_users.is_empty()
+            && self.removed_groups.is_empty()
+    }
+
+    /// Human readable lines describing the report.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (verb, kind, list) in [
+            ("Created", "group", &self.created_groups),
+            ("Created", "user", &self.created_users),
+            ("Created", "home", &self.created_homes),
+            ("Updated", "group", &self.updated_groups),
+            ("Updated", "user", &self.updated_users),
+            ("Removed", "user", &self.removed_users),
+            ("Removed", "group", &self.removed_groups)
+        ] {
+            for name in list {
+                lines.push(format!("{verb} {kind} '{name}'"));
+            }
+        }
+        for warning in &self.warnings {
+            lines.push(format!("Warning: {warning}"));
+        }
+        lines
     }
 }
 
@@ -612,33 +648,63 @@ fn validate_group_name(name: &str) -> Result<()> {
 
 /// Creates a group if it is missing and records the change.
 ///
-/// An existing group is left completely alone. `system.lua` is a source of
-/// truth for *existence*, not for every attribute: `root`, `wheel`, `disk` and
-/// friends ship in the base packages with deliberate GIDs and memberships, and
-/// a declarative file that reassigns their GID on every apply would fight the
-/// packages that own them.
+/// A new group gets the `gid` `system.lua` declares, which must not belong
+/// to another group, or else the lowest free GID from 1000.
+///
+/// An existing group is left alone, GID included (a different declared GID
+/// is reported as a warning). `system.lua` is a source of truth for
+/// *existence*, not for every attribute: `root`, `wheel`, `disk` and friends
+/// ship in the base packages with deliberate GIDs and memberships, and a
+/// declarative file that reassigns their GID on every apply would fight the
+/// packages that own them (and orphan the files owned by the old GID).
+///
+/// # Errors
+///
+/// Returns an error if the name is invalid, or the declared GID belongs to
+/// another group.
 fn ensure_group(
     db: &mut AccountDb,
     name: &str,
-    _cfg: &GroupConfig,
+    cfg: &GroupConfig,
     report: &mut AccountReport
 ) -> Result<u32> {
     validate_group_name(name)?;
 
     if let Some(existing) = db.find_group(name) {
-        // The GID declared in system.lua wins for a group Zoi itself created,
-        // because otherwise there is no way to pin a GID for reproducibility.
-        // `gid` is optional; when unset we keep whatever exists.
+        if let Some(gid) = cfg.gid
+            && gid != existing.gid
+        {
+            report.warnings.push(format!(
+                "group '{name}' already exists with GID {}, not the {gid} \
+                 system.lua declares; its GID is left as it is",
+                existing.gid
+            ));
+        }
         return Ok(existing.gid);
     }
 
-    let gid = match db.find_gshadow(name) {
-        // Group exists in group but not gshadow (a half-written base image).
-        // Reuse its GID rather than leaking the old one.
-        Some(_) => db.find_group(name).map_or(0, |g| g.gid),
+    let gid = match cfg.gid {
+        Some(gid) => {
+            if let Some(other) = db.groups.iter().find(|g| g.gid == gid) {
+                bail!(
+                    "Group '{name}' cannot have GID {gid}: group '{}' already \
+                     has it",
+                    other.name
+                );
+            }
+            gid
+        }
         None => db.next_free_gid(FIRST_USER_GID)
     };
 
+    add_group(db, name, gid);
+    report.created_groups.push(name.to_string());
+    Ok(gid)
+}
+
+/// Adds group `name` with `gid` to `/etc/group`, and to `/etc/gshadow`
+/// unless it is there already (a half-written base image).
+fn add_group(db: &mut AccountDb, name: &str, gid: u32) {
     db.groups.push(GroupEntry {
         name: name.to_string(),
         password: "x".into(),
@@ -653,8 +719,6 @@ fn ensure_group(
             members: Vec::new()
         });
     }
-    report.created_groups.push(name.to_string());
-    Ok(gid)
 }
 
 /// Applies one declared user to the account databases.
@@ -669,33 +733,37 @@ fn ensure_user(
 ) -> Result<bool> {
     validate_username(name)?;
 
-    let is_new = db.find_passwd(name).is_none();
+    let existing_entry = db.find_passwd(name).cloned();
+    let is_new = existing_entry.is_none();
+
+    // --- Pick a UID ---
+    // An existing account keeps its UID. Changing a UID underneath a home
+    // directory full of files would orphan every one of them.
+    let uid = match &existing_entry {
+        Some(entry) => entry.uid,
+        None => db.next_free_uid(FIRST_USER_UID)
+    };
 
     // --- Primary group ---
-    // Prefer a same-named group, which is what every mainstream distro does.
-    // Fall back to `users`, then to the literal GID from an existing entry.
-    let primary_group = if db.find_group(name).is_some() {
-        name.to_string()
-    } else if db.find_group("users").is_some() {
-        "users".to_string()
+    // A same-named group, which is what every mainstream distro does. An
+    // existing account without one keeps its GID. A new account gets a
+    // private group named after it, as `useradd -U` makes, with the GID
+    // equal to its UID when that is free: a GID with no group behind it
+    // would leave its files owned by a nameless group.
+    let primary_gid = if let Some(group) = db.find_group(name) {
+        group.gid
+    } else if let Some(entry) = &existing_entry {
+        entry.gid
     } else {
-        // Last resort: a group named after the user may not exist yet but the
-        // user still needs a valid GID. `users` should have been created by
-        // the base package; creating it here keeps a minimal image working.
-        db.next_free_gid(FIRST_USER_GID).to_string()
-    };
-    let primary_gid =
-        match primary_group.parse::<u32>() {
-            Ok(gid) => gid,
-            Err(_) => db.find_group(&primary_group).map(|g| g.gid).ok_or_else(
-                || {
-                    anyhow!(
-                        "Primary group '{primary_group}' for user '{name}' \
-                         does not exist"
-                    )
-                }
-            )?
+        let gid = if db.groups.iter().any(|g| g.gid == uid) {
+            db.next_free_gid(FIRST_USER_GID)
+        } else {
+            uid
         };
+        add_group(db, name, gid);
+        report.created_groups.push(name.to_string());
+        gid
+    };
 
     // --- Supplementary groups ---
     // Union of the declared groups, the distro default, and whatever the
@@ -712,7 +780,6 @@ fn ensure_user(
         }
     }
 
-    let existing_entry = db.find_passwd(name).cloned();
     let home = cfg
         .home
         .clone()
@@ -740,14 +807,6 @@ fn ensure_user(
             })?)
         }
         _ => None
-    };
-
-    // --- Pick a UID ---
-    // An existing account keeps its UID. Changing a UID underneath a home
-    // directory full of files would orphan every one of them.
-    let uid = match &existing_entry {
-        Some(entry) => entry.uid,
-        None => db.next_free_uid(FIRST_USER_UID)
     };
 
     let gecos = name.to_string();
@@ -810,10 +869,10 @@ fn ensure_user(
         // apply over it would be worse: we report it and carry on.
         let Some(entry) = db.groups.iter_mut().find(|e| e.name == *group)
         else {
-            eprintln!(
-                "Warning: user '{name}' references group '{group}', which \
-                 does not exist. Skipping."
-            );
+            report.warnings.push(format!(
+                "user '{name}' references group '{group}', which does not \
+                 exist; skipped"
+            ));
             continue;
         };
 
@@ -1082,6 +1141,69 @@ pub fn apply_from_config(
     apply_accounts(&config.groups, &config.users, dry_run)
 }
 
+/// Removes `users` and then `groups` from the account databases under
+/// `root`: the accounts Zoi created for a `system.lua` that no longer
+/// declares them.
+///
+/// A user's entries in `/etc/passwd` and `/etc/shadow` and its group
+/// memberships go; its home directory is kept, so nothing it owned is lost
+/// (its files are left owned by the now unused UID). A group that is still
+/// some user's primary group is kept, with a warning. Names that do not
+/// exist are skipped. With `dry_run` the report says what would be removed
+/// and nothing is written.
+///
+/// # Errors
+///
+/// Returns an error if a database is malformed, or cannot be read or
+/// written under `root`.
+pub fn remove_accounts_in(
+    root: &Path,
+    users: &[String],
+    groups: &[String],
+    dry_run: bool
+) -> Result<AccountReport> {
+    let mut db = AccountDb::load(root)?;
+    let mut report = AccountReport::default();
+
+    for name in users {
+        if db.find_passwd(name).is_none() {
+            continue;
+        }
+        db.passwd.retain(|e| e.name != *name);
+        db.shadow.retain(|e| e.name != *name);
+        for group in &mut db.groups {
+            group.members.retain(|m| m != name);
+        }
+        for group in &mut db.gshadow {
+            group.members.retain(|m| m != name);
+            group.admins.retain(|m| m != name);
+        }
+        report.removed_users.push(name.clone());
+    }
+
+    for name in groups {
+        let Some(gid) = db.find_group(name).map(|g| g.gid) else {
+            continue;
+        };
+        if let Some(user) = db.passwd.iter().find(|u| u.gid == gid) {
+            report.warnings.push(format!(
+                "group '{name}' is kept: it is the primary group of user '{}'",
+                user.name
+            ));
+            report.kept_groups.push(name.clone());
+            continue;
+        }
+        db.groups.retain(|g| g.name != *name);
+        db.gshadow.retain(|g| g.name != *name);
+        report.removed_groups.push(name.clone());
+    }
+
+    if !dry_run && !report.is_empty() {
+        db.save(root)?;
+    }
+    Ok(report)
+}
+
 /// Prints a human readable summary of what [`apply_accounts`] changed.
 pub fn print_report(report: &AccountReport) {
     use colored::Colorize;
@@ -1100,6 +1222,15 @@ pub fn print_report(report: &AccountReport) {
     }
     for user in &report.updated_users {
         println!("{} user '{}'", "Updated".yellow(), user);
+    }
+    for user in &report.removed_users {
+        println!("{} user '{}' (home kept)", "Removed".yellow(), user);
+    }
+    for group in &report.removed_groups {
+        println!("{} group '{}'", "Removed".yellow(), group);
+    }
+    for warning in &report.warnings {
+        println!("{} {}", "Warning:".yellow(), warning);
     }
     if report.is_empty() {
         println!("{} accounts already match system.lua", "::".dimmed());
@@ -1493,5 +1624,136 @@ mod tests {
 
         let profile = root.path().join("home/alice/.profile");
         assert!(profile.is_file(), "skel must be copied into the new home");
+    }
+
+    /// The line for `name` in `file` under `root`.
+    fn line_of(root: &Path, file: &str, name: &str) -> Option<String> {
+        fs::read_to_string(root.join(file))
+            .ok()?
+            .lines()
+            .find(|l| l.split(':').next() == Some(name))
+            .map(ToString::to_string)
+    }
+
+    #[test]
+    fn declared_gid_is_used_for_a_new_group() {
+        let root = temp_root();
+        let groups = HashMap::from([(
+            "docker".to_string(),
+            GroupConfig { gid: Some(998) }
+        )]);
+        apply_accounts_in(root.path(), &groups, &HashMap::new(), false)
+            .expect("apply");
+        assert_eq!(
+            line_of(root.path(), "etc/group", "docker").as_deref(),
+            Some("docker:x:998:")
+        );
+    }
+
+    #[test]
+    fn declared_gid_taken_by_another_group_is_an_error() {
+        let root = temp_root();
+        fs::create_dir_all(root.path().join("etc")).expect("etc");
+        fs::write(root.path().join("etc/group"), "video:x:998:\n")
+            .expect("group");
+        let groups = HashMap::from([(
+            "docker".to_string(),
+            GroupConfig { gid: Some(998) }
+        )]);
+        let err =
+            apply_accounts_in(root.path(), &groups, &HashMap::new(), false)
+                .expect_err("GID 998 belongs to video");
+        assert!(err.to_string().contains("video"), "{err}");
+    }
+
+    #[test]
+    fn existing_group_keeps_its_gid_with_a_warning() {
+        let root = temp_root();
+        fs::create_dir_all(root.path().join("etc")).expect("etc");
+        fs::write(root.path().join("etc/group"), "docker:x:500:\n")
+            .expect("group");
+        let groups = HashMap::from([(
+            "docker".to_string(),
+            GroupConfig { gid: Some(998) }
+        )]);
+        let report =
+            apply_accounts_in(root.path(), &groups, &HashMap::new(), false)
+                .expect("apply");
+        assert_eq!(report.warnings.len(), 1, "{report:?}");
+        assert_eq!(
+            line_of(root.path(), "etc/group", "docker").as_deref(),
+            Some("docker:x:500:")
+        );
+    }
+
+    #[test]
+    fn a_new_user_gets_a_private_group() {
+        let root = temp_root();
+        fs::create_dir_all(root.path().join("etc")).expect("etc");
+        // GID 1000 is taken, so the private group takes the next free one.
+        fs::write(root.path().join("etc/group"), "users:x:1000:\n")
+            .expect("group");
+        let users =
+            HashMap::from([("alice".to_string(), cfg(None, None, None))]);
+        let report =
+            apply_accounts_in(root.path(), &HashMap::new(), &users, false)
+                .expect("apply");
+        assert!(report.created_groups.contains(&"alice".to_string()));
+        assert_eq!(
+            line_of(root.path(), "etc/group", "alice").as_deref(),
+            Some("alice:x:1001:")
+        );
+        assert_eq!(
+            line_of(root.path(), "etc/passwd", "alice").as_deref(),
+            Some("alice:x:1000:1001:alice:/home/alice:/bin/sh")
+        );
+        assert!(line_of(root.path(), "etc/gshadow", "alice").is_some());
+    }
+
+    #[test]
+    fn removed_users_lose_their_account_but_keep_their_home() {
+        let root = temp_root();
+        let groups =
+            HashMap::from([("docker".to_string(), GroupConfig { gid: None })]);
+        let users = HashMap::from([(
+            "alice".to_string(),
+            cfg(Some(vec!["docker"]), None, None)
+        )]);
+        apply_accounts_in(root.path(), &groups, &users, false).expect("apply");
+        assert!(root.path().join("home/alice").is_dir());
+
+        // The private group goes after the user (it is no longer anyone's
+        // primary group); a group still primary for someone is kept.
+        let report = remove_accounts_in(
+            root.path(),
+            &["alice".to_string()],
+            &["alice".to_string(), "docker".to_string()],
+            false
+        )
+        .expect("remove");
+        assert_eq!(report.removed_users, vec!["alice".to_string()]);
+        assert_eq!(
+            report.removed_groups,
+            vec!["alice".to_string(), "docker".to_string()]
+        );
+        assert!(line_of(root.path(), "etc/passwd", "alice").is_none());
+        assert!(line_of(root.path(), "etc/shadow", "alice").is_none());
+        assert!(line_of(root.path(), "etc/group", "docker").is_none());
+        assert!(root.path().join("home/alice").is_dir(), "home is kept");
+    }
+
+    #[test]
+    fn a_primary_group_is_not_removed() {
+        let root = temp_root();
+        let users =
+            HashMap::from([("alice".to_string(), cfg(None, None, None))]);
+        apply_accounts_in(root.path(), &HashMap::new(), &users, false)
+            .expect("apply");
+        let report =
+            remove_accounts_in(root.path(), &[], &["alice".to_string()], false)
+                .expect("remove");
+        assert_eq!(report.removed_groups, Vec::<String>::new());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(line_of(root.path(), "etc/group", "alice").is_some());
     }
 }

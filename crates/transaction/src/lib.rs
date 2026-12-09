@@ -370,15 +370,8 @@ pub fn delete_log(transaction_id: &str) -> Result<()> {
 ///
 /// Returns an error if the transaction directory cannot be read.
 pub fn list_transactions() -> Result<Vec<TransactionMetadata>> {
-    let dir = get_transactions_dir()?;
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
-
     let mut transactions = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
+    for path in transaction_log_paths()? {
         if !path.is_file()
             || path.extension().and_then(|s| s.to_str()) != Some("json")
         {
@@ -1026,32 +1019,36 @@ fn undo_pending(pending: &[types::PendingOperation]) -> bool {
 ///
 /// Returns an error if the transaction directory cannot be read.
 pub fn get_last_transaction_id() -> Result<Option<String>> {
+    // Ids are UUID v7, which sort by creation time. Committed logs are in
+    // `history/`, and a committed transaction is as much "the last one" as
+    // an unfinished one.
+    Ok(transaction_log_paths()?
+        .iter()
+        .filter_map(|path| path.file_stem().and_then(|s| s.to_str()))
+        .filter(|id| validate_transaction_id(id).is_ok())
+        .max()
+        .map(String::from))
+}
+
+/// Every transaction log file: unfinished ones in the transactions
+/// directory and committed ones in its `history/`.
+fn transaction_log_paths() -> Result<Vec<PathBuf>> {
     let dir = get_transactions_dir()?;
-    let mut last_modified_time = None;
-    let mut last_transaction_id = None;
-
-    if !dir.exists() {
-        return Ok(None);
-    }
-
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file()
-            && path.extension().and_then(|s| s.to_str()) == Some("json")
-        {
-            let metadata = fs::metadata(&path)?;
-            let modified_time = metadata.modified()?;
-
-            if last_modified_time.is_none_or(|last| modified_time > last) {
-                last_modified_time = Some(modified_time);
-                last_transaction_id =
-                    path.file_stem().and_then(|s| s.to_str()).map(String::from);
+    let mut paths = Vec::new();
+    for dir in [dir.clone(), dir.join("history")] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("json")
+            {
+                paths.push(path);
             }
         }
     }
-
-    Ok(last_transaction_id)
+    Ok(paths)
 }
 
 #[cfg(test)]

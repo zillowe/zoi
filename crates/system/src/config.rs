@@ -47,17 +47,21 @@ pub struct SystemMetadata {
     pub network: Option<String>,
     /// Parameters appended to the kernel command line.
     pub kernel_params: Option<String>,
-    /// Desktop environment to provision.
+    /// Accepted for compatibility but not acted on: a desktop is installed
+    /// by listing its packages in `packages({...})`. Applying a
+    /// configuration that sets it reports a warning.
     pub desktop: Option<String>
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 /// The `bootloader({...})` block.
 pub struct BootloaderConfig {
-    #[serde(rename = "type")]
-    /// Bootloader implementation to use.
-    pub boot_type: String, // "grub2", "systemd-boot", "limine"
-    /// EFI system partition mount point.
+    #[serde(rename = "type", default)]
+    /// Bootloader implementation to use (`"systemd-boot"`, `"grub2"` or
+    /// `"limine"`). Empty when unset: the bootloader is then detected.
+    pub boot_type: String,
+    /// Where the EFI system partition (or Limine's FAT `/boot`) is mounted,
+    /// e.g. `"/boot"` or `"/boot/efi"`. Probed when unset.
     pub efi_dir: Option<String>,
     /// Boot menu timeout in seconds.
     pub timeout: Option<u32>
@@ -122,7 +126,11 @@ pub struct SystemConfig {
     /// The `services({...})` block.
     pub services: HashMap<String, ServiceConfig>,
     /// The `filesystems({...})` block.
-    pub filesystems: Vec<FilesystemConfig>
+    pub filesystems: Vec<FilesystemConfig>,
+    /// The Lua source the configuration was read from, kept with each
+    /// system generation. `None` for a configuration built in code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>
 }
 
 /// Parses a `system.lua` file.
@@ -370,6 +378,7 @@ pub fn load_system_lua<P: AsRef<Path>>(path: P) -> Result<SystemConfig> {
         filesystems: filesystems_data
             .lock()
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
-            .clone()
+            .clone(),
+        source: Some(content)
     })
 }

@@ -11,6 +11,7 @@
 //! authentication (running as root, behind a 0600 socket) and lifetime (a
 //! single process that desktop tools can talk to).
 
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -341,19 +342,7 @@ fn handle_client(
             should_exit = true;
             Response::Ok
         }
-        Request::GetStatus => {
-            let current =
-                gen_manager.get_current_generation_id().unwrap_or(None);
-            let status_msg = match current {
-                Some(id) => {
-                    format!("zoid is active. Current generation: {id}")
-                }
-                None => {
-                    "zoid is active. No active generation found.".to_string()
-                }
-            };
-            Response::Status(status_msg)
-        }
+        Request::GetStatus => Response::Status(status_message(gen_manager)),
         Request::ListGenerations => match gen_manager.list_generations() {
             Ok(gens) => Response::Generations(gens),
             Err(e) => Response::Error(e.to_string())
@@ -397,7 +386,60 @@ fn acquire_store_lock() -> Result<zoi_core::lock::LockGuard> {
     })
 }
 
+/// The `zoi system status` answer: the active generation, the transactions
+/// that produced it, and whether a package transaction is unfinished (an
+/// interrupted install or removal, which `zoi transaction` can finish or
+/// roll back).
+fn status_message(gen_manager: &GenerationManager) -> String {
+    let mut lines = vec!["zoid is active.".to_string()];
+    match gen_manager.get_current_generation_id().unwrap_or(None) {
+        Some(id) => {
+            let generation = gen_manager.read_generation(id).ok();
+            let transactions = generation
+                .as_ref()
+                .map(zoi_system::generation::Generation::transactions)
+                .unwrap_or_default();
+            lines.push(format!("Current generation: {id}"));
+            lines.push(format!(
+                "Transactions: {}",
+                if transactions.is_empty() {
+                    "none recorded".to_string()
+                } else {
+                    transactions.join(", ")
+                }
+            ));
+            if generation.is_some_and(|g| g.pinned) {
+                lines.push("Pinned: yes".to_string());
+            }
+        }
+        None => lines.push("No active generation found.".to_string())
+    }
+    match zoi_transaction::interrupted() {
+        Ok(unfinished) if unfinished.is_empty() => {
+            lines.push("Transaction state: clean".to_string());
+        }
+        Ok(unfinished) => lines.push(format!(
+            "Transaction state: {} unfinished ({}); see 'zoi transaction'",
+            unfinished.len(),
+            unfinished
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        Err(e) => lines.push(format!("Transaction state: unknown ({e})"))
+    }
+    lines.join("\n")
+}
+
 /// Rolls the system back to an older generation.
+///
+/// The transactions of every generation after the target (that has not been
+/// rolled back already) are undone, newest first, and those generations are
+/// marked rolled back so a later rollback does not undo them twice. Then
+/// the target's saved configuration is applied again: users, groups,
+/// settings and services, and the boot entries with its kernel parameters
+/// and bootloader.
 ///
 /// Every failure is returned as an error so the caller can turn it into a
 /// [`Response::Error`]: the client is always owed a reply.
@@ -418,33 +460,66 @@ fn rollback_generation(
              generation {current_id}"
         )));
     }
+    match gens.iter().find(|g| g.id == target_id) {
+        None => {
+            return Ok(Response::Error(format!(
+                "Generation {target_id} does not exist"
+            )));
+        }
+        Some(target) if target.rolled_back => {
+            return Ok(Response::Error(format!(
+                "Generation {target_id} was rolled back already; its packages \
+                 are gone, so it cannot be returned to"
+            )));
+        }
+        Some(_) => {}
+    }
 
     let gens_to_rollback: Vec<_> = gens
         .into_iter()
-        .filter(|g| g.id > target_id && g.id <= current_id)
+        .filter(|g| g.id > target_id && g.id <= current_id && !g.rolled_back)
         .rev()
         .collect();
 
     let mut rolled_back_ids = Vec::new();
+    let mut notes = Vec::new();
 
     for g in gens_to_rollback {
-        if let Some(tid) = g.transaction_id {
+        let transactions = g.transactions();
+        if transactions.is_empty() {
+            notes.push(format!(
+                "generation {} recorded no transaction; nothing to undo for it",
+                g.id
+            ));
+        }
+        for tid in transactions.iter().rev() {
             println!(
                 "Rolling back transaction {} for generation {}...",
                 tid, g.id
             );
-            if let Err(e) = zoi_transaction::rollback(&tid) {
+            if let Err(e) = zoi_transaction::rollback(tid) {
                 return Ok(Response::Error(format!(
-                    "Failed to roll back transaction {} for generation {}: {}",
-                    tid, g.id, e
+                    "Failed to roll back transaction {} for generation {}: \
+                     {}{}",
+                    tid,
+                    g.id,
+                    e,
+                    if rolled_back_ids.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (generations {rolled_back_ids:?} were rolled \
+                             back)"
+                        )
+                    }
                 )));
             }
-        } else {
-            println!(
-                "Warning: Generation {} has no transaction ID. Performing \
-                 legacy activation.",
+        }
+        if let Err(e) = gen_manager.mark_rolled_back(g.id) {
+            notes.push(format!(
+                "could not mark generation {} as rolled back: {e}",
                 g.id
-            );
+            ));
         }
         rolled_back_ids.push(g.id);
     }
@@ -456,10 +531,61 @@ fn rollback_generation(
         )));
     }
 
-    Ok(Response::Success(format!(
-        "Successfully rolled back to generation {target_id}. (Rolled back \
-         generations: {rolled_back_ids:?})"
-    )))
+    // Packages are back; the rest of the target's configuration follows.
+    let mut problems = Vec::new();
+    match gen_manager.generation_config(target_id) {
+        Some(config) => {
+            let root = gen_manager.system_root();
+            let outcome =
+                zoi_system::apply::apply_configuration(&root, &config, false);
+            outcome.print();
+            notes.extend(
+                outcome
+                    .lines()
+                    .into_iter()
+                    .filter(|l| !l.starts_with("Error: "))
+            );
+            problems.extend(outcome.problems());
+            match zoi_system::kernel::regenerate_all_in(
+                &root,
+                config.system.kernel_params.as_deref().unwrap_or(""),
+                config.bootloader.as_ref()
+            ) {
+                Ok(report) => {
+                    report.print();
+                    problems.extend(
+                        report
+                            .errors
+                            .iter()
+                            .map(|e| format!("Boot update failed: {e}"))
+                    );
+                    notes.extend(report.warnings);
+                }
+                Err(e) => problems.push(format!("Boot update failed: {e}"))
+            }
+        }
+        None => notes.push(format!(
+            "generation {target_id} has no saved configuration (it predates \
+             saving one), so only its packages were restored"
+        ))
+    }
+
+    let mut message = format!(
+        "Rolled back to generation {target_id} (rolled back generations: \
+         {rolled_back_ids:?})."
+    );
+    for note in &notes {
+        let _ = write!(message, "\n  {note}");
+    }
+    if problems.is_empty() {
+        Ok(Response::Success(message))
+    } else {
+        Ok(Response::Error(format!(
+            "{message}\nBut some of its configuration could not be \
+             applied:\n  {}",
+            problems.join("\n  ")
+        )))
+    }
 }
 
 /// Returns the explicitly installed system packages that `config` no longer
@@ -521,118 +647,119 @@ fn apply_system_config(
         Err(e) => return Response::Error(e.to_string())
     };
 
-    // --- Phase 1: Installation ---
-    let install_options = zoi::SourceInstallOptions {
-        scope_override: Some(zoi::Scope::System),
-        yes: true,
-        ..Default::default()
-    };
+    let mut problems: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let before = zoi::cmd::system::transaction_ids();
 
-    if let Err(e) = zoi::install_sources(&config.packages, &install_options) {
+    // --- Phase 1: Installation ---
+    // With the options of packages({...}) table entries, as
+    // `zoi system distro build` installs them.
+    if let Err(e) = zoi::cmd::system::install_system_packages(config, true) {
         return Response::Error(format!(
-            "Failed to install system packages: {e}. No packages were removed."
+            "Failed to install system packages: {e:#}. No packages were \
+             removed and nothing else was changed."
         ));
     }
-    let transaction_id =
-        zoi_transaction::get_last_transaction_id().ok().flatten();
+
+    // Installed packages at another version than their entry asks for
+    // (an updated registry, or a changed `version`) are updated to it.
+    let (warnings, errors) =
+        zoi::cmd::system::reconcile_installed_versions(config, true);
+    notes.extend(warnings);
+    problems.extend(errors);
 
     // --- Phase 2: Declarative uninstallation ---
     // Explicitly installed system packages that the new configuration no
-    // longer lists are removed, now that everything it does list is in place.
+    // longer lists are removed, now that everything it does list is in
+    // place. Each removal is a transaction of its own, recorded in the
+    // generation so a rollback restores the package.
     for source in orphaned_system_packages(config) {
         println!("Removing package no longer in configuration: {source}...");
-        if let Err(e) = zoi_uninstall::run(
-            &source,
-            Some(zoi::Scope::System),
+        if let Err(e) = zoi::cmd::uninstall::run(
+            std::slice::from_ref(&source),
+            Some(zoi::cli::InstallScope::System),
+            false,
+            false,
+            false,
             true,
+            false,
+            None,
+            false,
             false,
             false
         ) {
-            eprintln!(
-                "Warning: failed to uninstall orphaned system package \
-                 {source}: {e}"
-            );
+            problems.push(format!(
+                "Failed to remove {source}, which system.lua no longer lists: \
+                 {e:#}"
+            ));
         }
     }
+    let transactions = zoi::cmd::system::new_transactions(&before);
 
-    let id = match gen_manager.create_generation_with_transaction(
-        config.packages.clone(),
-        transaction_id
-    ) {
-        Ok(id) => id,
-        Err(e) => return Response::Error(e.to_string())
-    };
+    // --- Accounts, settings, services ---
+    // One failing part does not stop the others; every failure is reported
+    // back to the client.
+    let root = std::path::Path::new("/");
+    let outcome = zoi_system::apply::apply_configuration(root, config, false);
+    outcome.print();
+    notes.extend(
+        outcome
+            .lines()
+            .into_iter()
+            .filter(|l| !l.starts_with("Error: "))
+    );
+    problems.extend(outcome.problems());
 
     // --- Boot ---
     //
     // The kernel pipeline (depmod, initramfs, Secure Boot signing, bootloader
     // entries) runs here as well as from the transaction hooks, because `zoi
     // system apply` is the path a fresh install takes and it has to be able
-    // to produce a bootable system on its own.
-    let mut boot_msg = String::new();
+    // to produce a bootable system on its own, and because the hooks ran
+    // before this configuration's kernel parameters and bootloader were
+    // recorded.
     let cmdline = config.system.kernel_params.as_deref().unwrap_or("");
-
-    match zoi_system::kernel::regenerate_all(cmdline) {
-        Ok(report) if !report.errors.is_empty() => {
-            report.print();
-            boot_msg =
-                format!(" (Boot update failed: {})", report.errors.join("; "));
-        }
+    match zoi_system::kernel::regenerate_all_in(
+        root,
+        cmdline,
+        config.bootloader.as_ref()
+    ) {
         Ok(report) => {
+            report.print();
+            problems.extend(
+                report
+                    .errors
+                    .iter()
+                    .map(|e| format!("Boot update failed: {e}"))
+            );
+            notes.extend(report.warnings.iter().cloned());
             if !report.is_empty() {
-                report.print();
-                boot_msg = format!(
-                    " (kernel prepared via {})",
+                notes.push(format!(
+                    "Kernel prepared via {}",
                     report
                         .bootloader
                         .as_deref()
                         .unwrap_or("no bootloader found")
-                );
+                ));
             }
         }
-        Err(e) => {
-            boot_msg = format!(" (Boot update failed: {e})");
-        }
+        Err(e) => problems.push(format!("Boot update failed: {e}"))
     }
 
-    if let Err(e) = gen_manager.activate_generation(id) {
-        return Response::Error(format!(
-            "Failed to activate new generation {id}: {e}"
-        ));
-    }
-
-    // Apply accounts. Groups are reconciled before users because a user's
-    // supplementary memberships have to resolve to real GIDs.
-    match zoi_system::account::apply_accounts(
-        &config.groups,
-        &config.users,
-        false
+    // --- Generation ---
+    let id = match gen_manager.record_generation(
+        config.packages.clone(),
+        transactions,
+        Some(config)
     ) {
-        Ok(report) => zoi_system::account::print_report(&report),
-        Err(e) => eprintln!("Warning: Failed to apply users/groups: {e}")
-    }
-
-    // Settings (hostname, time zone, locales, keyboard, networking, fstab;
-    // fstab only when filesystems({...}) lists any), then the services they
-    // and services({...}) name.
-    let root = std::path::Path::new("/");
-    match zoi_system::settings::apply_settings(root, config, false) {
-        Ok(settings) => {
-            zoi_system::settings::print_report(&settings);
-            match zoi_system::service::apply_services_in_root(
-                root,
-                &settings.services,
-                false
-            ) {
-                Ok(failed) if !failed.is_empty() => eprintln!(
-                    "Warning: Failed to change service(s): {}",
-                    failed.join(", ")
-                ),
-                Ok(_) => {}
-                Err(e) => eprintln!("Warning: Failed to apply services: {e}")
-            }
+        Ok(id) => id,
+        Err(e) => {
+            problems.push(format!("Failed to record a new generation: {e}"));
+            return Response::Error(problems.join("\n"));
         }
-        Err(e) => eprintln!("Warning: Failed to apply system settings: {e}")
+    };
+    if let Err(e) = gen_manager.activate_generation(id) {
+        problems.push(format!("Failed to activate new generation {id}: {e}"));
     }
 
     // Prune old generations
@@ -640,10 +767,22 @@ fn apply_system_config(
         && let Err(e) =
             gen_manager.prune_generations(zoi_cfg.system_generations_limit)
     {
-        eprintln!("Warning: Failed to prune old generations: {e}");
+        notes.push(format!("Failed to prune old generations: {e}"));
     }
 
-    Response::Success(format!(
-        "Applied system configuration. New generation: {id}{boot_msg}"
-    ))
+    let mut message =
+        format!("Applied system configuration. New generation: {id}.");
+    for note in &notes {
+        let _ = write!(message, "\n  {note}");
+    }
+    if problems.is_empty() {
+        Response::Success(message)
+    } else {
+        Response::Error(format!(
+            "{message}\nBut {} part(s) of the configuration were not \
+             applied:\n  {}",
+            problems.len(),
+            problems.join("\n  ")
+        ))
+    }
 }

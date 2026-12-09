@@ -72,7 +72,8 @@ fn read(root: &Path, path: &str) -> String {
 fn every_setting_is_written_under_the_root() {
     let root = fake_root();
     let r = root.path();
-    let report = apply_settings(r, &full_config(), false).expect("apply");
+    let report = apply_settings(r, &full_config(), false);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
 
     assert_eq!(read(r, "etc/hostname"), "box.example.org\n");
     let hosts = read(r, "etc/hosts");
@@ -134,9 +135,9 @@ fn every_setting_is_written_under_the_root() {
 fn applying_again_changes_nothing() {
     let root = fake_root();
     let config = full_config();
-    apply_settings(root.path(), &config, false).expect("first apply");
+    apply_settings(root.path(), &config, false);
     let hosts = read(root.path(), "etc/hosts");
-    let report = apply_settings(root.path(), &config, false).expect("again");
+    let report = apply_settings(root.path(), &config, false);
     assert!(report.changed.is_empty(), "changed: {:?}", report.changed);
     assert_eq!(read(root.path(), "etc/hosts"), hosts, "one managed block");
 }
@@ -144,8 +145,7 @@ fn applying_again_changes_nothing() {
 #[test]
 fn dry_run_writes_nothing() {
     let root = fake_root();
-    let report =
-        apply_settings(root.path(), &full_config(), true).expect("dry run");
+    let report = apply_settings(root.path(), &full_config(), true);
     assert!(report.changed.contains(&"/etc/hostname".to_string()));
     assert!(!root.path().join("etc/hostname").exists());
     assert!(!root.path().join("etc/localtime").exists());
@@ -169,9 +169,9 @@ fn unknown_or_malformed_values_are_errors() {
         let root = fake_root();
         let mut config = SystemConfig::default();
         set(&mut config);
-        let err = apply_settings(root.path(), &config, false)
-            .expect_err(what)
-            .to_string();
+        let report = apply_settings(root.path(), &config, false);
+        let err = report.errors.join("; ");
+        assert_eq!(report.errors.len(), 1, "{what}: {err}");
         assert!(err.to_lowercase().contains(what), "{what}: {err}");
     }
 }
@@ -182,7 +182,7 @@ fn missing_data_packages_are_warnings() {
     let mut config = SystemConfig::default();
     config.system.timezone = Some("UTC".to_string());
     config.system.keymap = Some("us".to_string());
-    let report = apply_settings(root.path(), &config, false).expect("apply");
+    let report = apply_settings(root.path(), &config, false);
     assert!(report.warnings.iter().any(|w| w.contains("@core/tzdata")));
     assert!(report.warnings.iter().any(|w| w.contains("@core/kbd")));
     assert!(!root.path().join("etc/localtime").exists());
@@ -194,8 +194,7 @@ fn missing_data_packages_are_warnings() {
 fn fstab_is_left_alone_without_filesystems() {
     let root = fake_root();
     fs::write(root.path().join("etc/fstab"), "# mine\n").expect("fstab");
-    apply_settings(root.path(), &SystemConfig::default(), false)
-        .expect("apply");
+    apply_settings(root.path(), &SystemConfig::default(), false);
     assert_eq!(read(root.path(), "etc/fstab"), "# mine\n");
 }
 
@@ -211,4 +210,86 @@ fn guest_paths_are_normalized_lexically() {
         normalize_guest_path(Path::new("/../..")),
         PathBuf::from("/")
     );
+}
+
+#[test]
+fn one_invalid_setting_does_not_stop_the_others() {
+    let root = fake_root();
+    let mut config = full_config();
+    config.system.timezone = Some("Mars/Base".into());
+    let report = apply_settings(root.path(), &config, false);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    // Everything after the time zone was still written.
+    assert_eq!(read(root.path(), "etc/hostname"), "box.example.org\n");
+    assert_eq!(
+        read(root.path(), "etc/vconsole.conf"),
+        "KEYMAP=de\nFONT=ter-v16n\n"
+    );
+    assert!(
+        root.path()
+            .join("etc/systemd/network/20-wired.network")
+            .exists()
+    );
+    assert!(!report.services.is_empty());
+    // The invalid setting still counts as managed, so nothing it wrote
+    // before is undone.
+    assert!(report.managed.contains(&"/etc/localtime".to_string()));
+}
+
+#[test]
+fn settings_removed_from_system_lua_are_undone() {
+    let root = fake_root();
+    let r = root.path();
+    let full = apply_settings(r, &full_config(), false);
+
+    // Everything but the hostname is dropped from the configuration.
+    let mut config = SystemConfig::default();
+    config.system.hostname = Some("box.example.org".to_string());
+    let mut report = apply_settings(r, &config, false);
+    let gone: Vec<String> = full
+        .managed
+        .iter()
+        .filter(|p| !report.managed.contains(p))
+        .cloned()
+        .collect();
+    zoi_system::settings::unmanage(r, &gone, false, &mut report);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    assert_eq!(read(r, "etc/hostname"), "box.example.org\n");
+    for gone in [
+        "etc/localtime",
+        "etc/locale.conf",
+        "etc/vconsole.conf",
+        "etc/X11/xorg.conf.d/00-keyboard.conf",
+        "etc/systemd/network/20-wired.network",
+        "etc/resolv.conf"
+    ] {
+        assert!(
+            fs::symlink_metadata(r.join(gone)).is_err(),
+            "{gone} should be removed"
+        );
+    }
+    // Only Zoi's block leaves the shared file; fstab is never removed.
+    assert_eq!(
+        read(r, "etc/locale.gen"),
+        "# Configuration file for locale-gen\n"
+    );
+    assert!(read(r, "etc/fstab").contains("LABEL=zoios"));
+}
+
+#[test]
+fn a_resolv_conf_not_pointing_at_resolved_is_kept() {
+    let root = fake_root();
+    let r = root.path();
+    fs::write(r.join("etc/resolv.conf"), "nameserver 1.1.1.1\n")
+        .expect("resolv.conf");
+    let mut report = zoi_system::settings::SettingsReport::default();
+    zoi_system::settings::unmanage(
+        r,
+        &["/etc/resolv.conf".to_string()],
+        false,
+        &mut report
+    );
+    assert_eq!(read(r, "etc/resolv.conf"), "nameserver 1.1.1.1\n");
+    assert_eq!(report.removed, Vec::<String>::new());
 }

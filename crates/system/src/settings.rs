@@ -51,13 +51,37 @@ const NETWORKD_SERVICES: &[&str] =
 /// The service `ntp = true` needs.
 const NTP_SERVICE: &str = "systemd-timesyncd.service";
 
+/// The file systemd-networkd's DHCP configuration is written to.
+const NETWORKD_FILE: &str = "/etc/systemd/network/20-wired.network";
+
+/// Where `/etc/resolv.conf` points with `network = "networkd"`.
+const RESOLVED_STUB: &str = "/run/systemd/resolve/stub-resolv.conf";
+
+/// The graphical keyboard layout file.
+const KEYBOARD_FILE: &str = "/etc/X11/xorg.conf.d/00-keyboard.conf";
+
+/// Prefix of a managed path that names Zoi's block in a shared file rather
+/// than a whole file.
+const BLOCK_PREFIX: &str = "block:";
+
 /// What [`apply_settings`] changed, and what the caller still has to do.
 #[derive(Debug, Default)]
 pub struct SettingsReport {
     /// Files written or changed (root-relative, e.g. `/etc/localtime`).
     pub changed: Vec<String>,
+    /// Files (or Zoi's blocks in shared files) removed because the setting
+    /// that wrote them is no longer in `system.lua`.
+    pub removed: Vec<String>,
     /// Settings that could not be applied, with the reason.
     pub warnings: Vec<String>,
+    /// Settings that are invalid or could not be written, with the reason.
+    /// The other settings are still applied.
+    pub errors: Vec<String>,
+    /// The paths the configuration's settings manage (whole files, or
+    /// `block:<file>` for Zoi's block in a shared file), whether or not they
+    /// changed. `/etc/fstab` is never among them: it is not removed when
+    /// `filesystems({...})` is.
+    pub managed: Vec<String>,
     /// Services to enable (`true`) or disable (`false`): the ones the
     /// settings imply (networkd, timesyncd), overridden by `services({...})`.
     pub services: BTreeMap<String, bool>
@@ -68,63 +92,133 @@ impl SettingsReport {
     fn changed(&mut self, path: &str) {
         self.changed.push(path.to_string());
     }
+
+    /// Human readable lines describing the report.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for path in &self.changed {
+            lines.push(format!("Configured {path}"));
+        }
+        for path in &self.removed {
+            lines.push(format!("Removed {path}"));
+        }
+        for warning in &self.warnings {
+            lines.push(format!("Warning: {warning}"));
+        }
+        for error in &self.errors {
+            lines.push(format!("Error: {error}"));
+        }
+        lines
+    }
 }
 
-/// Prints what [`apply_settings`] changed and any warnings.
+/// Prints what [`apply_settings`] changed, and any warnings and errors.
 pub fn print_report(report: &SettingsReport) {
     for path in &report.changed {
         println!("{} {}", "Configured".green(), path);
     }
+    for path in &report.removed {
+        println!("{} {}", "Removed".yellow(), path);
+    }
     for warning in &report.warnings {
         println!("{} {}", "Warning:".yellow(), warning);
     }
-    if report.changed.is_empty() && report.warnings.is_empty() {
+    for error in &report.errors {
+        eprintln!("{} {}", "Error:".red().bold(), error);
+    }
+    if report.changed.is_empty()
+        && report.removed.is_empty()
+        && report.warnings.is_empty()
+        && report.errors.is_empty()
+    {
         println!("{} settings already match system.lua", "::".dimmed());
     }
+}
+
+/// The paths `config`'s settings manage: a setting that is present manages
+/// its files whether or not it is valid, so a typo never undoes what an
+/// earlier apply wrote.
+#[must_use]
+pub fn managed_paths(config: &SystemConfig) -> Vec<String> {
+    let system = &config.system;
+    let mut paths: Vec<String> = Vec::new();
+    let mut add = |list: &[&str]| {
+        paths.extend(list.iter().map(|p| (*p).to_string()));
+    };
+    if system.hostname.is_some() {
+        add(&["/etc/hostname", "block:/etc/hosts"]);
+    }
+    if system.timezone.is_some() {
+        add(&["/etc/localtime"]);
+    }
+    if system.locale.is_some()
+        || system.locales.is_some()
+        || system.locale_settings.is_some()
+    {
+        add(&["block:/etc/locale.gen", "/etc/locale.conf"]);
+    }
+    if system.keymap.is_some() || system.console_font.is_some() {
+        add(&["/etc/vconsole.conf"]);
+    }
+    if system.keyboard.is_some() {
+        add(&[KEYBOARD_FILE]);
+    }
+    if system.network.as_deref().is_some_and(|n| n != "none") {
+        add(&[NETWORKD_FILE, "/etc/resolv.conf"]);
+    }
+    paths
 }
 
 /// Applies the `system({...})` settings and `filesystems({...})` to the
 /// system under `root` (`/` for the live system).
 ///
 /// Values that are malformed or name something the system does not have (an
-/// unknown time zone, locale or keymap) are errors. Settings whose data is
-/// not installed at all (no time zone database, no console keymaps) are
-/// skipped with a warning naming the package to add.
-///
-/// # Errors
-///
-/// Returns an error for an invalid setting, or if a file cannot be written.
+/// unknown time zone, locale or keymap), and files that cannot be written,
+/// are recorded in the report's `errors`; the other settings are still
+/// applied. Settings whose data is not installed at all (no time zone
+/// database, no console keymaps) are skipped with a warning naming the
+/// package to add.
 pub fn apply_settings(
     root: &Path,
     config: &SystemConfig,
     dry_run: bool
-) -> Result<SettingsReport> {
+) -> SettingsReport {
     let system = &config.system;
-    let mut report = SettingsReport::default();
+    let mut report = SettingsReport {
+        managed: managed_paths(config),
+        ..SettingsReport::default()
+    };
+    let mut errors = Vec::new();
     let mut w = Writer {
         root,
         dry_run,
         report: &mut report
     };
+    let mut check = |result: Result<()>| {
+        if let Err(e) = result {
+            errors.push(format!("{e:#}"));
+        }
+    };
 
     if let Some(hostname) = &system.hostname {
-        apply_hostname(&mut w, hostname)?;
+        check(apply_hostname(&mut w, hostname));
     }
     if let Some(timezone) = &system.timezone {
-        apply_timezone(&mut w, timezone)?;
+        check(apply_timezone(&mut w, timezone));
     }
-    apply_locale(&mut w, config)?;
-    apply_console(
+    check(apply_locale(&mut w, config));
+    check(apply_console(
         &mut w,
         system.keymap.as_deref(),
         system.console_font.as_deref()
-    )?;
+    ));
     if let Some(keyboard) = &system.keyboard {
-        apply_keyboard(&mut w, keyboard)?;
+        check(apply_keyboard(&mut w, keyboard));
     }
     if !config.filesystems.is_empty() {
         let fstab = crate::mount::generate_fstab(&config.filesystems);
-        w.write("/etc/fstab", &fstab)?;
+        check(w.write("/etc/fstab", &fstab));
     }
 
     let mut services = BTreeMap::new();
@@ -134,21 +228,85 @@ pub fn apply_settings(
     match system.network.as_deref() {
         None | Some("none") => {}
         Some("networkd") => {
-            apply_networkd(&mut w)?;
+            check(apply_networkd(&mut w));
             for service in NETWORKD_SERVICES {
                 services.insert((*service).to_string(), true);
             }
         }
-        Some(other) => bail!(
+        Some(other) => check(Err(anyhow!(
             "Unknown network '{other}' in system.lua: expected \"networkd\" \
              or \"none\""
-        )
+        )))
     }
     for (name, service) in &config.services {
         services.insert(name.clone(), service.enable);
     }
     report.services = services;
-    Ok(report)
+    report.errors = errors;
+    report
+}
+
+/// Undoes settings that are no longer in `system.lua`: removes each of
+/// `paths` (from an earlier [`SettingsReport::managed`]) from the system
+/// under `root`. A `block:<file>` loses only Zoi's block; `/etc/resolv.conf`
+/// only while it still points at systemd-resolved's stub. What was removed
+/// (or, with `dry_run`, would be) and what failed go into `report`.
+pub fn unmanage(
+    root: &Path,
+    paths: &[String],
+    dry_run: bool,
+    report: &mut SettingsReport
+) {
+    for path in paths {
+        if let Err(e) = unmanage_one(root, path, dry_run, report) {
+            report
+                .errors
+                .push(format!("Could not remove {path}: {e:#}"));
+        }
+    }
+}
+
+/// Undoes one managed path; see [`unmanage`].
+fn unmanage_one(
+    root: &Path,
+    path: &str,
+    dry_run: bool,
+    report: &mut SettingsReport
+) -> Result<()> {
+    if let Some(file) = path.strip_prefix(BLOCK_PREFIX) {
+        let host = root.join(file.trim_start_matches('/'));
+        let Ok(existing) = fs::read_to_string(&host) else {
+            return Ok(());
+        };
+        if !existing.lines().any(|l| l == BLOCK_BEGIN) {
+            return Ok(());
+        }
+        if !dry_run {
+            fs::write(&host, with_managed_block(&existing, &[]))?;
+        }
+        report.removed.push(format!("Zoi's block in {file}"));
+        return Ok(());
+    }
+    if path == "/etc/fstab" {
+        return Ok(());
+    }
+    let host = root.join(path.trim_start_matches('/'));
+    let Ok(meta) = fs::symlink_metadata(&host) else {
+        return Ok(());
+    };
+    if path == "/etc/resolv.conf"
+        && !fs::read_link(&host).is_ok_and(|t| t == Path::new(RESOLVED_STUB))
+    {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        return Ok(());
+    }
+    if !dry_run {
+        fs::remove_file(&host)?;
+    }
+    report.removed.push(path.to_string());
+    Ok(())
 }
 
 /// Writes files under the root, recording what changed.
@@ -246,9 +404,11 @@ fn make_symlink(_target: &str, _path: &Path) -> std::io::Result<()> {
 pub fn with_managed_block(existing: &str, lines: &[String]) -> String {
     let mut out = String::new();
     let mut skipping = false;
+    let mut had_block = false;
     for line in existing.lines() {
         if line == BLOCK_BEGIN {
             skipping = true;
+            had_block = true;
         } else if line == BLOCK_END && skipping {
             skipping = false;
         } else if !skipping {
@@ -256,7 +416,12 @@ pub fn with_managed_block(existing: &str, lines: &[String]) -> String {
             out.push('\n');
         }
     }
-    if !lines.is_empty() {
+    if lines.is_empty() {
+        // The blank line written before the block goes with it.
+        if had_block && out.ends_with("\n\n") {
+            out.pop();
+        }
+    } else {
         if !out.is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
         }
@@ -564,7 +729,7 @@ fn apply_keyboard(w: &mut Writer, keyboard: &KeyboardConfig) -> Result<()> {
          \"system-keyboard\"\n        MatchIsKeyboard \
          \"on\"\n{body}EndSection\n"
     );
-    w.write("/etc/X11/xorg.conf.d/00-keyboard.conf", &conf)
+    w.write(KEYBOARD_FILE, &conf)
 }
 
 /// DHCP on every wired interface, and name resolution through
@@ -586,6 +751,6 @@ fn apply_networkd(w: &mut Writer) -> Result<()> {
         ""
     ]
     .join("\n");
-    w.write("/etc/systemd/network/20-wired.network", &network)?;
-    w.symlink("/etc/resolv.conf", "/run/systemd/resolve/stub-resolv.conf")
+    w.write(NETWORKD_FILE, &network)?;
+    w.symlink("/etc/resolv.conf", RESOLVED_STUB)
 }

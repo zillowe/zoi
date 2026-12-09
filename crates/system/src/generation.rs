@@ -16,12 +16,39 @@ pub struct Generation {
     /// Packages this record refers to.
     pub packages: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// Id of the transaction that produced this record.
+    /// Id of the last transaction that produced this record. Kept for
+    /// records written before `transaction_ids`, and for older clients.
     pub transaction_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Every package transaction that produced this record, oldest first:
+    /// the install, any updates, and the removals.
+    pub transaction_ids: Vec<String>,
     #[serde(default)]
     /// Whether this record is exempt from pruning.
-    pub pinned: bool
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Set once `zoi system rollback` has undone this generation's
+    /// transactions, so a later rollback does not undo them again.
+    pub rolled_back: bool
 }
+
+impl Generation {
+    /// The transactions that produced this record, oldest first.
+    #[must_use]
+    pub fn transactions(&self) -> Vec<String> {
+        if self.transaction_ids.is_empty() {
+            self.transaction_id.iter().cloned().collect()
+        } else {
+            self.transaction_ids.clone()
+        }
+    }
+}
+
+/// The configuration a generation applied, saved in its directory.
+const GENERATION_CONFIG: &str = "system.json";
+
+/// The `system.lua` source a generation applied, saved for reference.
+const GENERATION_SOURCE: &str = "system.lua";
 
 /// Reads and writes the on-disk generation records.
 pub struct GenerationManager {
@@ -105,22 +132,114 @@ impl GenerationManager {
         packages: Vec<String>,
         transaction_id: Option<String>
     ) -> Result<u32> {
+        self.record_generation(
+            packages,
+            transaction_id.into_iter().collect(),
+            None
+        )
+    }
+
+    /// Records a generation produced by `transaction_ids` (oldest first),
+    /// saving the configuration it applied so a rollback can apply it
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the new record cannot be written.
+    pub fn record_generation(
+        &self,
+        packages: Vec<String>,
+        transaction_ids: Vec<String>,
+        config: Option<&crate::config::SystemConfig>
+    ) -> Result<u32> {
         let id = self.next_id()?;
         let gen_path = self.root.join(id.to_string());
         fs::create_dir_all(&gen_path)?;
+
+        if let Some(config) = config {
+            fs::write(
+                gen_path.join(GENERATION_CONFIG),
+                serde_json::to_string_pretty(config)?
+            )?;
+            if let Some(source) = &config.source {
+                fs::write(gen_path.join(GENERATION_SOURCE), source)?;
+            }
+        }
 
         let generation = Generation {
             id,
             created_at: Timestamp::now(),
             packages,
-            transaction_id,
-            pinned: false
+            transaction_id: transaction_ids.last().cloned(),
+            transaction_ids,
+            pinned: false,
+            rolled_back: false
         };
 
-        let meta_path = gen_path.join("generation.json");
-        fs::write(meta_path, serde_json::to_string_pretty(&generation)?)?;
-
+        self.write_record(&generation)?;
         Ok(id)
+    }
+
+    /// Writes a generation's `generation.json`.
+    fn write_record(&self, generation: &Generation) -> Result<()> {
+        let meta_path = self
+            .root
+            .join(generation.id.to_string())
+            .join("generation.json");
+        fs::write(meta_path, serde_json::to_string_pretty(generation)?)?;
+        Ok(())
+    }
+
+    /// Reads one generation's record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the generation does not exist or its record
+    /// cannot be read.
+    pub fn read_generation(&self, id: u32) -> Result<Generation> {
+        let meta_path = self.root.join(id.to_string()).join("generation.json");
+        if !meta_path.exists() {
+            return Err(anyhow!("Generation {id} does not exist"));
+        }
+        Ok(serde_json::from_str(&fs::read_to_string(meta_path)?)?)
+    }
+
+    /// The configuration generation `id` applied, when it was saved (it is
+    /// for every generation `zoi system apply` and
+    /// `zoi system distro build` record).
+    #[must_use]
+    pub fn generation_config(
+        &self,
+        id: u32
+    ) -> Option<crate::config::SystemConfig> {
+        let path = self.root.join(id.to_string()).join(GENERATION_CONFIG);
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    }
+
+    /// Marks generation `id` as rolled back: its transactions are undone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record cannot be read or rewritten.
+    pub fn mark_rolled_back(&self, id: u32) -> Result<()> {
+        let mut generation = self.read_generation(id)?;
+        generation.rolled_back = true;
+        self.write_record(&generation)
+    }
+
+    /// The root of the system these generations belong to: `<root>` for a
+    /// store at `<root>/var/lib/zoi/generations`, else `/`.
+    #[must_use]
+    pub fn system_root(&self) -> PathBuf {
+        let suffix = Path::new("var/lib/zoi/generations");
+        if !self.root.ends_with(suffix) {
+            return PathBuf::from("/");
+        }
+        self.root
+            .ancestors()
+            .nth(suffix.components().count())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
     }
 
     /// The active-generation marker, `pkgs/view/current` next to the
@@ -200,10 +319,11 @@ impl GenerationManager {
         &self,
         generation: &Generation
     ) -> Result<()> {
-        let Ok(kernels) = crate::kernel::discover_kernels(Path::new("/"))
-        else {
+        let system_root = self.system_root();
+        let Ok(kernels) = crate::kernel::discover_kernels(&system_root) else {
             return Ok(());
         };
+        let boot = crate::kernel::configured_boot(&system_root);
 
         let gen_path = self.root.join(generation.id.to_string());
         let gen_boot = gen_path.join("usr/boot");
@@ -225,8 +345,10 @@ impl GenerationManager {
                 continue;
             }
 
-            if let Ok(bootloader) = crate::boot::detect_bootloader(None)
-                && let Err(e) = bootloader.remove_entry(&kernel.version)
+            if let Ok(bootloader) = crate::boot::detect_bootloader_in(
+                &system_root,
+                boot.bootloader.as_ref()
+            ) && let Err(e) = bootloader.remove_entry(&kernel.version)
             {
                 eprintln!(
                     "Warning: failed to remove boot entry for {}: {}",
@@ -368,17 +490,9 @@ impl GenerationManager {
     /// Returns an error if the generation does not exist, or if its record
     /// cannot be rewritten.
     pub fn pin_generation(&self, id: u32, pinned: bool) -> Result<()> {
-        let gen_path = self.root.join(id.to_string());
-        let meta_path = gen_path.join("generation.json");
-        if !meta_path.exists() {
-            return Err(anyhow!("Generation {id} does not exist"));
-        }
-
-        let content = fs::read_to_string(&meta_path)?;
-        let mut generation: Generation = serde_json::from_str(&content)?;
+        let mut generation = self.read_generation(id)?;
         generation.pinned = pinned;
-
-        fs::write(meta_path, serde_json::to_string_pretty(&generation)?)?;
+        self.write_record(&generation)?;
 
         if pinned {
             println!("Generation {id} pinned successfully.");
