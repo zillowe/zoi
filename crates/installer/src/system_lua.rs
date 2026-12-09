@@ -84,6 +84,9 @@ pub fn packages(
             add_all(&mut list, distro.feature("grub-efi"));
         }
         Some(Bootloader::Grub) => add_all(&mut list, distro.feature("grub")),
+        Some(Bootloader::Limine) => {
+            add_all(&mut list, distro.feature("limine"));
+        }
         None => {}
     }
     if config.swap == Swap::Zram {
@@ -294,7 +297,7 @@ mod tests {
                 name: "root".to_string()
             }],
             esp: Some("/boot".to_string()),
-            boot_disk: None
+            ..Default::default()
         }
     }
 

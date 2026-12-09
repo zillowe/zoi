@@ -144,9 +144,9 @@ What it does:
 1. Partitions a whole disk (GPT: an EFI system partition, or a BIOS boot partition for GRUB on BIOS, then `/`, and `/home` if separate), optionally as LUKS2 volumes, and creates ext4, btrfs (with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`), XFS or F2FS filesystems. Or it uses filesystems you partitioned and mounted at `/mnt` yourself.
 2. Writes the new system's `/etc/zoi/system.lua` from your answers, with `kernel_params` naming the root filesystem (and the LUKS volumes to unlock), and the files packages do not provide: sudoers for `wheel`, zram swap, network files, and the Wi-Fi networks iwd knows on the live system.
 3. Runs `zoi system distro build` into `/mnt`.
-4. Generates the initramfs and installs systemd-boot (UEFI; the ESP is `/boot`) or GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) from inside the new system.
+4. Generates the initramfs and installs the bootloader from inside the new system: systemd-boot (UEFI; the ESP is `/boot`), GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) or Limine (BIOS or UEFI; `/boot` is a FAT partition: the ESP, or on BIOS a FAT boot partition beside the BIOS boot partition Limine's `bios-install` uses).
 
-An encrypted disk needs systemd-boot. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
+An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
 
 ### Other ZoiOS distributions
 
@@ -233,8 +233,8 @@ the filesystem when unset:
 | Type           | Notes                                                                                                        |
 | -------------- | ------------------------------------------------------------------------------------------------------------ |
 | `systemd-boot` | One `.conf` per kernel in `/boot/loader/entries`. The ESP location is probed (`/boot`, `/boot/efi`, `/efi`). |
-| `grub2`        | Writes a snippet into `/etc/grub.d` and runs `grub-mkconfig`. Reads the same per-kernel files.               |
-| `limine`       | Writes `/boot/limine.conf`, preserving any hand-written preamble. Runs `limine-install` when present.        |
+| `grub2`        | Writes `/etc/grub.d/15_zoios`, which lists the same per-kernel files (newest first, titled with the distribution's name), disables GRUB's own `10_linux` so kernels are not listed twice, and runs `grub-mkconfig`. |
+| `limine`       | Writes the Zoi entries into `limine.conf` (found next to Limine's EFI executable, in `/boot/limine/` or `/boot/`), keeping everything before them. Limine only reads FAT, so `/boot` is a FAT partition. |
 
 <Callout title="Several kernels stay bootable">
   Zoi keeps previous kernels so a bad update is recoverable. Before an upgrade

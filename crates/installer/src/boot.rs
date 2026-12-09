@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use zoi_system::boot::{BootEntry, BootloaderManager, SystemdBoot};
+use zoi_system::boot::{BootEntry, BootloaderManager, Limine, SystemdBoot};
 
 use crate::config::{Bootloader, BootloaderConfig};
 use crate::disk::Layout;
@@ -78,6 +78,71 @@ pub fn grub_defaults(existing: &str, values: &[(&str, String)]) -> String {
     text
 }
 
+/// Writes a boot entry for each kernel in the new system with `manager`
+/// (whose entries go to `place`, for the log).
+fn write_entries(
+    runner: &mut Runner,
+    target: &Path,
+    distro: &Distro,
+    kernel_params: &str,
+    manager: &dyn BootloaderManager,
+    place: &Path
+) -> Result<()> {
+    runner.stage("Writing the boot entries");
+    if runner.dry_run() {
+        runner.note(&format!(
+            "would write an entry per kernel to {} with options \
+             {kernel_params}",
+            place.display()
+        ));
+        return Ok(());
+    }
+    let kernels = zoi_system::kernel::discover_kernels(target)?;
+    let entries = kernels
+        .iter()
+        .map(|kernel| {
+            BootEntry::from_kernel(kernel, kernel_params).map(|mut e| {
+                e.label = Some(format!("{} {}", distro.name, kernel.version));
+                e
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let written = manager
+        .install_entries(&entries)
+        .context("writing the boot entries")?;
+    for version in written {
+        runner
+            .note(&format!("boot entry for {version} in {}", place.display()));
+    }
+    Ok(())
+}
+
+/// The disk a partition is on and its number (`/dev/sda1` -> `/dev/sda`,
+/// 1).
+fn disk_and_number(partition: &str) -> Option<(String, u32)> {
+    let out =
+        Runner::query("lsblk", &["-ndo", "PKNAME,PARTN", partition]).ok()?;
+    let mut fields = out.split_whitespace();
+    let disk = fields.next()?;
+    let number = fields.next()?.parse().ok()?;
+    Some((format!("/dev/{disk}"), number))
+}
+
+/// The number of the BIOS boot partition on `disk`, if it has one.
+fn bios_boot_partition(disk: &str) -> Option<u32> {
+    let out = Runner::query("lsblk", &["-nlo", "PARTN,PARTTYPE", disk]).ok()?;
+    out.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let number = fields.next()?.parse().ok()?;
+        fields
+            .next()
+            .filter(|t| {
+                t.eq_ignore_ascii_case("21686148-6947-6649-6e6f-744e65656246")
+            })
+            .map(|_| number)
+    })
+}
+
 /// Generates an initramfs for each kernel in the new system, installs the
 /// bootloader and writes its boot entries.
 ///
@@ -92,7 +157,8 @@ pub fn install(
     boot: &BootloaderConfig,
     layout: &Layout,
     distro: &Distro,
-    kernel_params: &str
+    kernel_params: &str,
+    uefi: bool
 ) -> Result<()> {
     let target_str = target.to_string_lossy().into_owned();
     let versions = if runner.dry_run() {
@@ -124,9 +190,10 @@ pub fn install(
 
     runner.stage(&format!("Installing {}", boot.kind.label()));
     let timeout = boot.timeout.unwrap_or(3);
+    let esp = layout.esp.as_deref();
     match boot.kind {
         Bootloader::SystemdBoot => {
-            let esp = layout.esp.as_deref().unwrap_or("/boot");
+            let esp = esp.unwrap_or("/boot");
             let mut command = format!("bootctl install --esp-path={esp}");
             if boot.removable {
                 command.push_str(" --no-variables");
@@ -138,36 +205,14 @@ pub fn install(
                 &format!("default zoios-*\ntimeout {timeout}\neditor no\n"),
                 0o644
             )?;
-            runner.stage("Writing the boot entries");
-            if runner.dry_run() {
-                runner.note(&format!(
-                    "would write {}/loader/entries/zoios-<version>.conf with \
-                     options {kernel_params}",
-                    esp_dir.display()
-                ));
-            } else {
-                let kernels = zoi_system::kernel::discover_kernels(target)?;
-                let entries = kernels
-                    .iter()
-                    .map(|kernel| {
-                        BootEntry::from_kernel(kernel, kernel_params).map(
-                            |mut e| {
-                                e.label = Some(format!(
-                                    "{} {}",
-                                    distro.name, kernel.version
-                                ));
-                                e
-                            }
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let written = SystemdBoot::new(esp_dir.join("loader/entries"))
-                    .install_entries(&entries)
-                    .context("writing the boot entries")?;
-                for version in written {
-                    runner.note(&format!("boot entry for {version}"));
-                }
-            }
+            write_entries(
+                runner,
+                target,
+                distro,
+                kernel_params,
+                &SystemdBoot::new(esp_dir.join("loader/entries")),
+                &esp_dir.join("loader/entries")
+            )?;
         }
         Bootloader::Grub => {
             let defaults = target.join("etc/default/grub");
@@ -179,13 +224,12 @@ pub fn install(
                     &existing,
                     &[
                         ("GRUB_DISTRIBUTOR", distro.name.clone()),
-                        ("GRUB_TIMEOUT", timeout.to_string()),
-                        ("GRUB_CMDLINE_LINUX", kernel_params.to_string())
+                        ("GRUB_TIMEOUT", timeout.to_string())
                     ]
                 ),
                 0o644
             )?;
-            let command = match (&layout.esp, &layout.boot_disk) {
+            let command = match (esp, &layout.boot_disk) {
                 (Some(esp), _) => {
                     let mut command = format!(
                         "grub-install --target=x86_64-efi \
@@ -208,11 +252,115 @@ pub fn install(
                 }
             };
             in_target(runner, zoi, target, &command)?;
+            // The menu is Zoi's: its entries and the script listing them,
+            // which kernel updates keep current; GRUB's own 10_linux would
+            // list every kernel a second time.
+            let entries_dir = target.join("boot/loader/entries");
+            write_entries(
+                runner,
+                target,
+                distro,
+                kernel_params,
+                &SystemdBoot::new(&entries_dir),
+                &entries_dir
+            )?;
+            let grub_d = target.join("etc/grub.d");
+            runner.write(
+                &grub_d.join(zoi_system::boot::GRUB_SCRIPT_NAME),
+                &zoi_system::boot::grub_script(),
+                0o755
+            )?;
+            runner.note("disable /etc/grub.d/10_linux");
+            if !runner.dry_run() {
+                zoi_system::boot::disable_grub_linux_script(&grub_d)?;
+            }
             in_target(
                 runner,
                 zoi,
                 target,
                 "grub-mkconfig -o /boot/grub/grub.cfg"
+            )?;
+        }
+        Bootloader::Limine => {
+            let esp = esp.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Limine needs a FAT /boot partition, and none is mounted"
+                )
+            })?;
+            let boot_dir = target.join(esp.trim_start_matches('/'));
+            let share = target.join("usr/share/limine");
+            let config = if uefi {
+                // Limine looks for its config next to its EFI executable
+                // first.
+                let dir = if boot.removable {
+                    "EFI/BOOT"
+                } else {
+                    "EFI/limine"
+                };
+                runner.copy(
+                    &share.join("BOOTX64.EFI"),
+                    &boot_dir.join(dir).join("BOOTX64.EFI")
+                )?;
+                if !boot.removable {
+                    let (disk, number) = match &layout.fat_partition {
+                        Some(part) if !runner.dry_run() => {
+                            disk_and_number(part).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "cannot tell which disk and partition \
+                                     {part} is"
+                                )
+                            })?
+                        }
+                        _ => ("<disk>".to_string(), 1)
+                    };
+                    in_target(
+                        runner,
+                        zoi,
+                        target,
+                        &format!(
+                            "efibootmgr --create --disk {disk} --part \
+                             {number} --label '{}' --loader \
+                             '\\EFI\\limine\\BOOTX64.EFI'",
+                            distro.name.replace('\'', "")
+                        )
+                    )?;
+                }
+                boot_dir.join(dir).join("limine.conf")
+            } else {
+                let disk = layout.boot_disk.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "cannot tell which disk to install Limine to"
+                    )
+                })?;
+                let number = match layout.bios_boot_partition {
+                    Some(n) => n,
+                    None if runner.dry_run() => 1,
+                    None => bios_boot_partition(&disk).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{disk} has no BIOS boot partition, which Limine \
+                             needs on a GPT disk"
+                        )
+                    })?
+                };
+                runner.copy(
+                    &share.join("limine-bios.sys"),
+                    &boot_dir.join("limine/limine-bios.sys")
+                )?;
+                in_target(
+                    runner,
+                    zoi,
+                    target,
+                    &format!("limine bios-install {disk} {number}")
+                )?;
+                boot_dir.join("limine/limine.conf")
+            };
+            write_entries(
+                runner,
+                target,
+                distro,
+                kernel_params,
+                &Limine::new(&config, Some(timeout)),
+                &config
             )?;
         }
     }

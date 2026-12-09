@@ -256,7 +256,8 @@ pub fn install(
         &boot,
         &layout,
         distro,
-        &extras.kernel_params
+        &extras.kernel_params,
+        options.uefi
     )?;
 
     if let Some(log) = runner.log_path().map(Path::to_path_buf) {
@@ -338,5 +339,57 @@ mod tests {
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
+    }
+
+    /// Limine on a BIOS machine, with an encrypted disk: a BIOS boot
+    /// partition for its stage 2, a FAT /boot, and `limine bios-install`.
+    #[test]
+    fn a_dry_run_installs_limine_on_bios() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
+            device: "/dev/vdz".to_string(),
+            filesystem: crate::config::Filesystem::Btrfs,
+            separate_home: false,
+            root_size_gib: 40,
+            encrypt: true
+        }));
+        config.bootloader = Some(crate::config::BootloaderConfig {
+            kind: crate::config::Bootloader::Limine,
+            removable: false,
+            timeout: None
+        });
+        let credentials = Credentials {
+            root_password_hash: Some("$y$x".to_string()),
+            encryption_password: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(&dir.path().join("log")));
+        install(
+            &mut runner,
+            &distro,
+            &config,
+            &credentials,
+            &Options {
+                target: dir.path().join("mnt"),
+                zoi: "zoi".to_string(),
+                uefi: false
+            }
+        )
+        .expect("dry run");
+        let log = std::fs::read_to_string(dir.path().join("log/install.log"))
+            .expect("log");
+        for step in [
+            "mkfs.fat -F 32 -n BOOT /dev/vdz2",
+            "cryptsetup luksFormat --type luks2 --batch-mode --key-file=- \
+             /dev/vdz3",
+            "limine bios-install /dev/vdz 1",
+            "limine-bios.sys",
+            "boot/limine/limine.conf"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        assert!(!log.contains("secret"), "the passphrase is not logged");
     }
 }

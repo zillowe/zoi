@@ -667,10 +667,19 @@ impl Guided<'_> {
                                 if let Some(disk) = self.whole_disk() {
                                     disk.encrypt = true;
                                 }
-                                if self.uefi {
+                                // GRUB cannot read an encrypted /boot.
+                                let grub =
+                                    self.config.bootloader.as_ref().is_none_or(
+                                        |b| b.kind == Bootloader::Grub
+                                    );
+                                if grub {
                                     self.config.bootloader =
                                         Some(BootloaderConfig {
-                                            kind: Bootloader::SystemdBoot,
+                                            kind: if self.uefi {
+                                                Bootloader::SystemdBoot
+                                            } else {
+                                                Bootloader::Limine
+                                            },
                                             removable: false,
                                             timeout: Some(3)
                                         });
@@ -707,6 +716,7 @@ impl Guided<'_> {
                     kinds.push(Bootloader::SystemdBoot);
                 }
                 kinds.push(Bootloader::Grub);
+                kinds.push(Bootloader::Limine);
                 let options: Vec<String> = kinds
                     .iter()
                     .map(|k| match k {
@@ -720,13 +730,16 @@ impl Guided<'_> {
                                 "GRUB (BIOS)".to_string()
                             }
                         }
+                        Bootloader::Limine => {
+                            "Limine (/boot is a FAT partition)".to_string()
+                        }
                     })
                     .collect();
                 let help = if self.uefi {
                     "This machine started with UEFI."
                 } else {
-                    "This machine started in BIOS mode, so only GRUB can boot \
-                     it."
+                    "This machine started in BIOS mode, so GRUB or Limine can \
+                     boot it."
                 };
                 if let Some(i) =
                     select(screen, "Bootloader", help, &options, 0)?

@@ -159,7 +159,9 @@ pub enum Bootloader {
     /// systemd-boot (UEFI only), with the ESP at `/boot`.
     SystemdBoot,
     /// GRUB, for BIOS or UEFI (with the ESP at `/boot/efi`).
-    Grub
+    Grub,
+    /// Limine, for BIOS or UEFI, with a FAT `/boot` (the ESP on UEFI).
+    Limine
 }
 
 impl Bootloader {
@@ -168,7 +170,8 @@ impl Bootloader {
     pub fn system_lua_type(self) -> &'static str {
         match self {
             Self::SystemdBoot => "systemd-boot",
-            Self::Grub => "grub2"
+            Self::Grub => "grub2",
+            Self::Limine => "limine"
         }
     }
 
@@ -177,7 +180,8 @@ impl Bootloader {
     pub fn label(self) -> &'static str {
         match self {
             Self::SystemdBoot => "systemd-boot",
-            Self::Grub => "GRUB"
+            Self::Grub => "GRUB",
+            Self::Limine => "Limine"
         }
     }
 }
@@ -349,8 +353,8 @@ impl InstallConfig {
                         .is_some_and(|b| b.kind == Bootloader::Grub)
                 {
                     problems.push(
-                        "an encrypted disk needs systemd-boot: GRUB would \
-                         have to read /boot from the encrypted partition"
+                        "an encrypted disk needs systemd-boot or Limine: GRUB \
+                         would have to read /boot from the encrypted partition"
                             .to_string()
                     );
                 }
@@ -567,7 +571,7 @@ mod tests {
             timeout: None
         });
         let all = config.problems(&credentials, &distro, false).join("\n");
-        assert!(all.contains("needs systemd-boot"), "{all}");
+        assert!(all.contains("needs systemd-boot or Limine"), "{all}");
     }
 
     #[test]

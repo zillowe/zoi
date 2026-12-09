@@ -34,7 +34,7 @@ default_profile: minimal
 
 # The packages a choice in the installer needs. Keys the installer knows:
 # ext4, btrfs, xfs, f2fs, vfat, luks, zram, wifi, networkmanager, grub,
-# grub-efi, systemd-boot, sudo, ssh.
+# grub-efi, systemd-boot, limine, sudo, ssh.
 features:
   ext4: ["@core/e2fsprogs"]
   btrfs: ["@core/btrfs-progs"]
@@ -48,6 +48,7 @@ features:
   grub: ["@core/grub"]
   grub-efi: ["@core/grub", "@core/efibootmgr"]
   systemd-boot: ["@core/systemd"]
+  limine: ["@core/limine", "@core/efibootmgr"]
   sudo: ["@core/sudo"]
   ssh: ["@core/openssh"]
 
@@ -74,6 +75,7 @@ firmware:
   # CPU vendors (vendor_id in /proc/cpuinfo): microcode.
   cpu_vendors:
     AuthenticAMD: ["@core/linux-firmware:amd_ucode"]
+    GenuineIntel: ["@core/intel-ucode"]
 
 defaults:
   hostname: parlex

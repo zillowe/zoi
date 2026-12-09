@@ -200,11 +200,15 @@ pub struct Layout {
     pub root_subvolume: Option<String>,
     /// LUKS volumes to unlock at boot.
     pub luks: Vec<LuksVolume>,
-    /// Where the EFI system partition is mounted in the installed system
-    /// (`/boot` or `/boot/efi`).
+    /// Where the FAT boot partition (the ESP on UEFI, Limine's `/boot` on
+    /// BIOS) is mounted in the installed system (`/boot` or `/boot/efi`).
     pub esp: Option<String>,
-    /// The disk GRUB goes to on BIOS machines.
-    pub boot_disk: Option<String>
+    /// The FAT boot partition's device.
+    pub fat_partition: Option<String>,
+    /// The disk the system boots from (where GRUB or Limine goes on BIOS).
+    pub boot_disk: Option<String>,
+    /// The number of its BIOS boot partition, when known.
+    pub bios_boot_partition: Option<u32>
 }
 
 /// The UUID of the filesystem or LUKS header on `device`; a placeholder in
@@ -243,35 +247,96 @@ const HOME_TYPE: &str = "933AC7E1-2EB4-4F13-B844-0E14E2AEF915";
 /// GPT partition type of a BIOS boot partition (GRUB's core image).
 const BIOS_BOOT_TYPE: &str = "21686148-6947-6649-6E6F-744E65656246";
 
-/// The sfdisk script laying out `disk`, and the partition numbers of the
-/// ESP (or BIOS boot partition), `/` and `/home`.
+/// GPT partition type of an extended boot partition (a FAT `/boot`
+/// besides the ESP, here for Limine on BIOS).
+const XBOOTLDR_TYPE: &str = "BC13C2FF-59E6-4262-A352-B275FD6F7172";
+
+/// How a whole disk is partitioned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionPlan {
+    /// The sfdisk script.
+    pub script: String,
+    /// The BIOS boot partition (GRUB's or Limine's stage 2 on BIOS).
+    pub bios_boot: Option<u32>,
+    /// The FAT partition: the ESP on UEFI, or Limine's `/boot` on BIOS.
+    pub fat_boot: Option<u32>,
+    /// `/`.
+    pub root: u32,
+    /// `/home`, when separate.
+    pub home: Option<u32>
+}
+
+/// Where the FAT partition is mounted in the installed system, if there is
+/// one: `/boot` for systemd-boot and Limine, `/boot/efi` for GRUB on UEFI.
 #[must_use]
-pub fn partition_script(
+pub fn fat_boot_mount(
+    uefi: bool,
+    bootloader: Bootloader
+) -> Option<&'static str> {
+    match (uefi, bootloader) {
+        (true, Bootloader::Grub) => Some("/boot/efi"),
+        (true, _) | (false, Bootloader::Limine) => Some("/boot"),
+        (false, _) => None
+    }
+}
+
+/// How `disk` is partitioned for `bootloader` on a UEFI (`uefi`) or BIOS
+/// machine.
+#[must_use]
+pub fn partition_plan(
     disk: &WholeDisk,
-    uefi: bool
-) -> (String, u32, u32, Option<u32>) {
+    uefi: bool,
+    bootloader: Bootloader
+) -> PartitionPlan {
     let mut script = String::from("label: gpt\n");
+    let mut number = 0;
+    let mut next = || {
+        number += 1;
+        number
+    };
+    let mut bios_boot = None;
+    let mut fat_boot = None;
     if uefi {
         script.push_str("size=1GiB, type=U, name=\"ESP\"\n");
+        fat_boot = Some(next());
     } else {
         let _ = writeln!(
             script,
             "size=1MiB, type={BIOS_BOOT_TYPE}, name=\"BIOS boot\""
         );
+        bios_boot = Some(next());
+        if bootloader == Bootloader::Limine {
+            // Limine reads only FAT, so /boot is a FAT partition.
+            let _ = writeln!(
+                script,
+                "size=1GiB, type={XBOOTLDR_TYPE}, name=\"boot\""
+            );
+            fat_boot = Some(next());
+        }
     }
     let separate_home =
         disk.separate_home && disk.filesystem != Filesystem::Btrfs;
+    let root;
+    let mut home = None;
     if separate_home {
         let _ = writeln!(
             script,
             "size={}GiB, type={ROOT_TYPE}, name=\"root\"",
             disk.root_size_gib
         );
+        root = next();
         let _ = writeln!(script, "type={HOME_TYPE}, name=\"home\"");
-        (script, 1, 2, Some(3))
+        home = Some(next());
     } else {
         let _ = writeln!(script, "type={ROOT_TYPE}, name=\"root\"");
-        (script, 1, 2, None)
+        root = next();
+    }
+    PartitionPlan {
+        script,
+        bios_boot,
+        fat_boot,
+        root,
+        home
     }
 }
 
@@ -356,8 +421,10 @@ pub fn set_up_whole_disk(
         ));
     }
     let target_str = target.to_string_lossy().into_owned();
-    let (script, boot_part, root_part, home_part) =
-        partition_script(disk, uefi);
+    let plan = partition_plan(disk, uefi, bootloader);
+    let script = plan.script.clone();
+    let root_part = plan.root;
+    let home_part = plan.home;
 
     runner.stage(&format!("Partitioning {}", disk.device));
     runner.run("wipefs", &["--all", "--force", &disk.device])?;
@@ -411,9 +478,10 @@ pub fn set_up_whole_disk(
     if let Some(home) = &home_device {
         mkfs(runner, disk.filesystem, "home", home)?;
     }
-    let boot_partition = partition_path(&disk.device, boot_part);
-    if uefi {
-        runner.run("mkfs.fat", &["-F", "32", "-n", "ESP", &boot_partition])?;
+    let fat_partition = plan.fat_boot.map(|n| partition_path(&disk.device, n));
+    if let Some(part) = &fat_partition {
+        let label = if uefi { "ESP" } else { "BOOT" };
+        runner.run("mkfs.fat", &["-F", "32", "-n", label, part])?;
     }
 
     let fs_name = disk.filesystem.name().to_string();
@@ -479,24 +547,23 @@ pub fn set_up_whole_disk(
         }
     }
 
-    if uefi {
-        let esp = match bootloader {
-            Bootloader::SystemdBoot => "/boot",
-            Bootloader::Grub => "/boot/efi"
-        };
+    if let (Some(esp), Some(part)) =
+        (fat_boot_mount(uefi, bootloader), &fat_partition)
+    {
         let dir = format!("{}{esp}", target_str.trim_end_matches('/'));
         runner.run("mkdir", &["-p", &dir])?;
-        runner.run("mount", &["-o", "umask=0077", &boot_partition, &dir])?;
+        runner.run("mount", &["-o", "umask=0077", part, &dir])?;
         layout.filesystems.push(MountedFs {
-            device: format!("UUID={}", uuid_of(runner, &boot_partition)?),
+            device: format!("UUID={}", uuid_of(runner, part)?),
             mount: esp.to_string(),
             fstype: "vfat".to_string(),
             options: "umask=0077".to_string()
         });
         layout.esp = Some(esp.to_string());
-    } else {
-        layout.boot_disk = Some(disk.device.clone());
     }
+    layout.fat_partition = fat_partition;
+    layout.boot_disk = Some(disk.device.clone());
+    layout.bios_boot_partition = plan.bios_boot;
     Ok(layout)
 }
 
@@ -639,6 +706,7 @@ pub fn parse_mounted(
             && mount.fstype == "vfat"
         {
             layout.esp = Some(inside.clone());
+            layout.fat_partition = Some(source.to_string());
         }
         layout.filesystems.push(MountedFs {
             device,
@@ -766,17 +834,32 @@ mod tests {
             root_size_gib: 30,
             encrypt: false
         };
-        let (script, boot, root, home) = partition_script(&disk, true);
+        let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
+        let script = &plan.script;
         assert!(
             script.starts_with("label: gpt\nsize=1GiB, type=U"),
             "{script}"
         );
         assert!(script.contains("size=30GiB"), "{script}");
-        assert_eq!((boot, root, home), (1, 2, Some(3)));
+        assert_eq!(
+            (plan.fat_boot, plan.root, plan.home),
+            (Some(1), 2, Some(3))
+        );
         disk.filesystem = Filesystem::Btrfs;
-        let (script, _, _, home) = partition_script(&disk, false);
-        assert!(script.contains(BIOS_BOOT_TYPE), "{script}");
-        assert_eq!(home, None, "btrfs keeps /home in a subvolume");
+        let plan = partition_plan(&disk, false, Bootloader::Grub);
+        assert!(plan.script.contains(BIOS_BOOT_TYPE), "{}", plan.script);
+        assert_eq!((plan.bios_boot, plan.fat_boot), (Some(1), None));
+        assert_eq!(plan.home, None, "btrfs keeps /home in a subvolume");
+        // Limine on BIOS: its stage 2 partition, then a FAT /boot.
+        let plan = partition_plan(&disk, false, Bootloader::Limine);
+        assert_eq!(
+            (plan.bios_boot, plan.fat_boot, plan.root),
+            (Some(1), Some(2), 3)
+        );
+        assert!(plan.script.contains(XBOOTLDR_TYPE), "{}", plan.script);
+        assert_eq!(fat_boot_mount(false, Bootloader::Limine), Some("/boot"));
+        assert_eq!(fat_boot_mount(true, Bootloader::Grub), Some("/boot/efi"));
+        assert_eq!(fat_boot_mount(false, Bootloader::Grub), None);
     }
 
     #[test]
