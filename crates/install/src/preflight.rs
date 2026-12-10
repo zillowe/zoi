@@ -1007,15 +1007,20 @@ pub fn get_conflicts_from_list(
 /// Returns a list of files that would conflict with the system by inspecting an
 /// archive.
 ///
+/// Only legacy `data/` archives are checked here (pooled archives are
+/// checked as they are installed). The archive's entry list is read
+/// without unpacking anything.
+///
 /// # Errors
 ///
-/// Returns an error if the archive cannot be read or unpacked.
+/// Returns an error if the archive cannot be read.
 pub fn get_file_conflicts_from_archive(
     archive_path: &Path,
     pkg: &types::Package,
     sub_package_to_check: Option<&str>
 ) -> Result<Vec<String>> {
     use std::fs::File;
+    use std::path::Component;
 
     use tar::Archive;
     use zstd::stream::read::Decoder as ZstdDecoder;
@@ -1023,74 +1028,70 @@ pub fn get_file_conflicts_from_archive(
     let file = File::open(archive_path)?;
     let decoder = ZstdDecoder::new(file)?;
     let mut archive = Archive::new(decoder);
-    let temp_dir = tempfile::Builder::new()
-        .prefix("zoi-conflict-check-")
-        .tempdir()?;
-    archive.unpack(temp_dir.path())?;
 
-    let mut conflicts = Vec::new();
-    let data_dir = temp_dir.path().join("data");
-    if !data_dir.exists() {
-        return Ok(conflicts);
-    }
-
-    let subs_to_check = if let Some(sub) = sub_package_to_check {
-        vec![sub.to_string()]
-    } else {
-        vec![String::new()]
-    };
-
-    for sub in subs_to_check {
-        let sub_data_dir = if sub.is_empty() {
-            data_dir.clone()
-        } else {
-            data_dir.join(&sub)
-        };
-
-        if !sub_data_dir.exists() {
+    let sub = sub_package_to_check.filter(|s| !s.is_empty());
+    let root_dest = zoi_core::sysroot::apply_sysroot(PathBuf::from("/"));
+    let home_dest = utils::get_target_user_home();
+    let mut seen = std::collections::HashSet::new();
+    let mut root_conflicts = Vec::new();
+    let mut home_conflicts = Vec::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let entry_type = entry.header().entry_type();
+        // What unpacking would have made a regular file.
+        if !entry_type.is_file() && !entry_type.is_hard_link() {
             continue;
         }
-
-        let usrroot_src = sub_data_dir.join("usrroot");
-        if usrroot_src.exists() && pkg.scope == types::Scope::System {
-            let root_dest =
-                zoi_core::sysroot::apply_sysroot(PathBuf::from("/"));
-            for entry in walkdir::WalkDir::new(&usrroot_src)
-                .into_iter()
-                .filter_map(std::result::Result::ok)
-                .skip(1)
-            {
-                if entry.file_type().is_file() {
-                    let relative_path =
-                        entry.path().strip_prefix(&usrroot_src)?;
-                    let dest_path = root_dest.join(relative_path);
-                    if dest_path.exists() {
-                        conflicts.push(dest_path.to_string_lossy().to_string());
-                    }
-                }
+        let path = entry.path()?.into_owned();
+        let mut parts = Vec::new();
+        let mut escapes = false;
+        for component in path.components() {
+            match component {
+                Component::Normal(part) => parts.push(part.to_os_string()),
+                Component::ParentDir => escapes = true,
+                _ => {}
             }
         }
-
-        let usrhome_src = sub_data_dir.join("usrhome");
-        if usrhome_src.exists()
-            && let Some(home_dest) = utils::get_target_user_home()
+        // A pooled archive: its files are checked as it is installed, and
+        // nothing under `data/` would be installed from it.
+        if parts.first().is_some_and(|p| p == "pool") {
+            return Ok(Vec::new());
+        }
+        if escapes || !seen.insert(parts.clone()) {
+            continue;
+        }
+        let mut parts = parts.into_iter();
+        if parts.next().is_none_or(|p| p != "data") {
+            continue;
+        }
+        if let Some(sub) = sub
+            && parts.next().is_none_or(|p| p != sub)
         {
-            for entry in walkdir::WalkDir::new(&usrhome_src)
-                .into_iter()
-                .filter_map(std::result::Result::ok)
-                .skip(1)
-            {
-                if entry.file_type().is_file() {
-                    let relative_path =
-                        entry.path().strip_prefix(&usrhome_src)?;
-                    let dest_path = home_dest.join(relative_path);
-                    if dest_path.exists() {
-                        conflicts.push(dest_path.to_string_lossy().to_string());
-                    }
-                }
+            continue;
+        }
+        let Some(area) = parts.next() else {
+            continue;
+        };
+        let relative: PathBuf = parts.collect();
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        if area == "usrroot" && pkg.scope == types::Scope::System {
+            let dest_path = root_dest.join(&relative);
+            if dest_path.exists() {
+                root_conflicts.push(dest_path.to_string_lossy().to_string());
+            }
+        } else if area == "usrhome"
+            && let Some(home_dest) = &home_dest
+        {
+            let dest_path = home_dest.join(&relative);
+            if dest_path.exists() {
+                home_conflicts.push(dest_path.to_string_lossy().to_string());
             }
         }
     }
 
+    let mut conflicts = root_conflicts;
+    conflicts.append(&mut home_conflicts);
     Ok(conflicts)
 }

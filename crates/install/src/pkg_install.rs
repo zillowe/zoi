@@ -1,14 +1,16 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use tar::Archive;
-use tempfile::Builder;
+use tempfile::{Builder, TempPath};
 use walkdir::WalkDir;
-use zoi_core::hash::calculate_file_hash;
+use zoi_core::hash::{
+    HashAlgorithm, calculate_file_hash, calculate_reader_hash
+};
 use zoi_core::types;
 use zoi_core::utils::{self, copy_dir_all};
 use zoi_db as db;
@@ -582,9 +584,13 @@ impl Drop for RemoveIfEmpty {
 /// Performs the low-level extraction and staging of a package archive.
 ///
 /// Atomic Staging Pattern:
-/// - The archive is unpacked into a temporary system `temp_dir`.
-/// - Files are then moved into a `.tmp-install-` subdirectory within the target
-///   store.
+/// - A first pass over the archive reads its manifest and package definition
+///   without writing anything, and every check runs on those.
+/// - A second pass streams each pool object, hashing it as it goes, into a
+///   `.tmp-install-` staging directory within the package's store directory
+///   (files outside the store are written next to their destination under a
+///   temporary name and renamed into place, and put back if the install fails).
+///   Legacy `data/` archives are unpacked into the store's `.zoi-tmp/` first.
 /// - Only after ALL files are staged and shims are verified does Zoi move the
 ///   staging folder to its final versioned path (`{version}/`).
 ///
@@ -658,9 +664,174 @@ pub fn run(
         ));
     }
 
-    file.rewind()
-        .map_err(|e| anyhow!("Failed to rewind archive file: {e}"))?;
+    drop(file);
 
+    // A pooled archive is read twice. The first pass reads only its trust
+    // entries (manifest, signatures, package definition) and writes
+    // nothing, so every check below runs before anything touches the
+    // system. The second streams each pool object straight to where it is
+    // installed (see `extract_pooled_zpa`): nothing is unpacked to a
+    // temporary directory first.
+    let trust = scan_trust_entries(package_file)?;
+    let pooled_manifest = trust.manifest.as_deref().and_then(|manifest| {
+        serde_json::from_slice::<types::PooledZpaManifest>(manifest).ok()
+    });
+    if let Some(pooled_manifest) = pooled_manifest
+        && let Some((name, bytes)) = trust.single_pkg_lua()?
+    {
+        // The package definition is parsed (and so executed) before
+        // anything is installed. When the manifest records its digest,
+        // which signed manifests from current builds do, it must match.
+        if let Some(manifest) = &trust.manifest {
+            crate::archive_trust::check_pkg_lua_binding(manifest, Some(bytes))?;
+        }
+        // Parsed from a copy in a private directory: a definition is a few
+        // kilobytes, and the payload never goes there.
+        utils::validate_path_component(name)?;
+        let definition_dir = Builder::new().prefix("zoi-install-").tempdir()?;
+        let definition = definition_dir.path().join(name);
+        fs::write(&definition, bytes)?;
+        let metadata =
+            read_definition(&definition, version_override, scope, &own_subs)?;
+        drop(definition_dir);
+        return extract_pooled_zpa(
+            PoolSource::Archive(package_file),
+            &pooled_manifest,
+            scope,
+            &metadata,
+            sub_packages,
+            &own_subs,
+            link_bins,
+            pb,
+            yes,
+            registry_handle
+        );
+    }
+
+    run_unpacked(
+        package_file,
+        scope,
+        registry_handle,
+        version_override,
+        yes,
+        sub_packages,
+        &own_subs,
+        link_bins,
+        pb
+    )
+}
+
+/// Reads the trust entries of an archive (see [`crate::archive_trust`])
+/// without writing anything: the first pass over a pooled archive. The
+/// whole archive is read, so a truncated or corrupted one is refused here.
+fn scan_trust_entries(
+    package_file: &Path
+) -> Result<crate::archive_trust::ArchiveTrustEntries> {
+    let file = File::open(package_file)
+        .map_err(|e| anyhow!("Failed to open package archive: {e}"))?;
+    let decoder = ZstdDecoder::new(file)
+        .map_err(|e| anyhow!("Failed to initialize zstd decoder: {e}"))?;
+    let mut archive = Archive::new(decoder);
+    let mut trust_scan = crate::archive_trust::TrustScan::default();
+    for entry_res in archive
+        .entries()
+        .map_err(|e| anyhow!("Failed to read archive entries: {e}"))?
+    {
+        let mut entry = entry_res.map_err(|e| {
+            anyhow!(
+                "Failed to process archive entry: {e}. The archive may be \
+                 truncated or corrupted."
+            )
+        })?;
+        let path = entry
+            .path()
+            .map_err(|e| anyhow!("Failed to get entry path: {e}"))?
+            .into_owned();
+        let Some((kind, top_level)) =
+            crate::archive_trust::classify_entry(&path)
+        else {
+            continue;
+        };
+        let is_regular_file = entry.header().entry_type().is_file();
+        let data = if top_level.is_some() && is_regular_file {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(|e| {
+                anyhow!("Failed to read '{}': {e}", path.display())
+            })?;
+            Some(buf)
+        } else {
+            None
+        };
+        trust_scan.record(kind, top_level.as_deref(), is_regular_file, data)?;
+    }
+    trust_scan.finish().map_err(|e| {
+        anyhow!("Refusing to install '{}': {e}", package_file.display())
+    })
+}
+
+/// Parses the package definition at `path` for this platform, as the
+/// version being installed, narrowed to the sub-packages this install
+/// produces.
+fn read_definition(
+    path: &Path,
+    version_override: Option<&str>,
+    scope: types::Scope,
+    own_subs: &[Option<String>]
+) -> Result<types::Package> {
+    let platform = utils::get_platform()?;
+    let mut metadata = zoi_lua::parser::parse_lua_package_for_platform(
+        path.to_str().ok_or_else(|| {
+            anyhow!(
+                "Path contains invalid UTF-8 characters: {}",
+                path.display()
+            )
+        })?,
+        &platform,
+        version_override,
+        Some(scope),
+        true
+    )?;
+    // The version being installed wins over the one the definition names:
+    // an archive built with `--version-override` keeps its recipe as is.
+    if let Some(version) = version_override {
+        metadata.version = Some(version.to_string());
+    }
+    narrow_bins_to_subs(&mut metadata, own_subs);
+    Ok(metadata)
+}
+
+/// A temporary directory for unpacking a whole archive, on the store's
+/// filesystem rather than in `/tmp` (often a small tmpfs): in
+/// `<store>/.zoi-tmp/`, which store scans skip. Falls back to the system
+/// temporary directory when the store cannot be written.
+fn unpack_dir(scope: types::Scope) -> Result<tempfile::TempDir> {
+    if let Ok(base) = local::get_store_base_dir(scope) {
+        let parent = base.join(".zoi-tmp");
+        if fs::create_dir_all(&parent).is_ok()
+            && let Ok(dir) =
+                Builder::new().prefix(".unpack-").tempdir_in(&parent)
+        {
+            return Ok(dir);
+        }
+    }
+    Ok(Builder::new().prefix("zoi-install-").tempdir()?)
+}
+
+/// Installs an archive by unpacking it completely first: legacy `data/`
+/// archives, and pooled ones without a package definition at their root.
+fn run_unpacked(
+    package_file: &Path,
+    scope: types::Scope,
+    registry_handle: &str,
+    version_override: Option<&str>,
+    yes: bool,
+    sub_packages: Option<Vec<String>>,
+    own_subs: &[Option<String>],
+    link_bins: bool,
+    pb: Option<&indicatif::ProgressBar>
+) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    let file = File::open(package_file)
+        .map_err(|e| anyhow!("Failed to open package archive: {e}"))?;
     let decoder = ZstdDecoder::new(file)
         .map_err(|e| anyhow!("Failed to initialize zstd decoder: {e}"))?;
     let mut archive = Archive::new(decoder);
@@ -668,7 +839,7 @@ pub fn run(
     #[cfg(target_os = "linux")]
     archive.set_unpack_xattrs(true);
 
-    let temp_dir = Builder::new().prefix("zoi-install-").tempdir()?;
+    let temp_dir = unpack_dir(scope)?;
     let unpack_path = temp_dir.path().to_path_buf();
 
     // Later entries must never replace earlier ones. Built archives never
@@ -776,25 +947,8 @@ pub fn run(
         })?
     };
 
-    let platform = utils::get_platform()?;
-    let mut metadata = zoi_lua::parser::parse_lua_package_for_platform(
-        pkg_lua_path.to_str().ok_or_else(|| {
-            anyhow!(
-                "Path contains invalid UTF-8 characters: {}",
-                pkg_lua_path.display()
-            )
-        })?,
-        &platform,
-        version_override,
-        Some(scope),
-        true
-    )?;
-    // The version being installed wins over the one the definition names:
-    // an archive built with `--version-override` keeps its recipe as is.
-    if let Some(version) = version_override {
-        metadata.version = Some(version.to_string());
-    }
-    narrow_bins_to_subs(&mut metadata, &own_subs);
+    let metadata =
+        read_definition(&pkg_lua_path, version_override, scope, own_subs)?;
 
     // Only the root `manifest.json` recorded during extraction counts; a file
     // that merely ended up at that path some other way is ignored.
@@ -803,12 +957,12 @@ pub fn run(
             serde_json::from_slice::<types::PooledZpaManifest>(manifest)
     {
         return extract_pooled_zpa(
+            PoolSource::Dir(&unpack_path.join("pool")),
             &pooled_manifest,
-            &unpack_path,
             scope,
             &metadata,
             sub_packages,
-            &own_subs,
+            own_subs,
             link_bins,
             pb,
             yes,
@@ -846,6 +1000,8 @@ pub fn run(
         .tempdir_in(&package_dir)?;
 
     let mut installed_files: Vec<String> = Vec::new();
+    // What is written outside the store, undone if the install fails.
+    let mut changes = SystemChanges::default();
     // Each build gets its own directory: `[epoch_]version-revision`.
     let version_dir = package_dir.join(zoi_core::version::file_version(
         metadata.epoch,
@@ -855,7 +1011,7 @@ pub fn run(
 
     let data_dir = temp_dir.path().join("data");
     if data_dir.exists() {
-        let label = match own_subs.as_slice() {
+        let label = match own_subs {
             [Some(sub)] => format!("{}:{sub}", metadata.name),
             _ => metadata.name.clone()
         };
@@ -949,7 +1105,7 @@ pub fn run(
                     yes,
                     pb
                 )?;
-                copy_dir_all(&usrroot_src, &root_dest)?;
+                place_tree(&usrroot_src, &root_dest, &mut changes)?;
                 for entry in WalkDir::new(&usrroot_src)
                     .into_iter()
                     .filter_map(std::result::Result::ok)
@@ -984,7 +1140,7 @@ pub fn run(
                     yes,
                     pb
                 )?;
-                copy_dir_all(&usrhome_src, &home_dest)?;
+                place_tree(&usrhome_src, &home_dest, &mut changes)?;
                 for entry in WalkDir::new(&usrhome_src)
                     .into_iter()
                     .filter_map(std::result::Result::ok)
@@ -1027,7 +1183,7 @@ pub fn run(
     let replaced = place_version_dir(
         staging_dir.path(),
         &version_dir,
-        &own_subs,
+        own_subs,
         metadata
             .sub_packages
             .as_ref()
@@ -1044,6 +1200,7 @@ pub fn run(
         pb,
         &mut installed_files
     )?;
+    changes.commit();
 
     if let Some(p) = pb {
         p.set_position(100);
@@ -1270,11 +1427,500 @@ pub fn narrow_bins_to_subs(
     metadata.bins = Some(bins);
 }
 
-/// Extracts and installs a pooled ZPA package using its manifest
-/// to map files from the pool to their final destinations.
+/// Where the pool objects of a pooled archive are read from.
+#[derive(Clone, Copy)]
+enum PoolSource<'a> {
+    /// Streamed out of the archive itself, entry by entry.
+    Archive(&'a Path),
+    /// Files in an already unpacked `pool/` directory.
+    Dir(&'a Path)
+}
+
+/// One destination a pool object is installed at.
+struct Placement {
+    /// The destination as recorded in `installed_files`.
+    tracked: String,
+    /// The absolute destination.
+    dest: PathBuf,
+    /// The mode it is installed with (see [`installed_mode`]).
+    mode: u32,
+    /// The owner and group it is given (system scope only).
+    owner: Option<(String, String)>,
+    /// Whether the destination is in the package's staging directory, as
+    /// opposed to somewhere on the system.
+    in_store: bool,
+    /// Whether it is a configuration (`backup`) file.
+    backup: bool
+}
+
+/// A pool object and every destination it is installed at.
+struct PoolObject {
+    /// The algorithm of its digest.
+    algo: HashAlgorithm,
+    /// Its expected digest, in hex.
+    hex: String,
+    /// Its expected size in bytes.
+    size: u64,
+    /// Where it is installed, in mapping order.
+    placements: Vec<Placement>
+}
+
+/// What placing pool objects needs besides the objects themselves.
+struct PlaceContext<'a> {
+    /// The package's staging directory, which holds the pristine copies of
+    /// configuration files.
+    staging: &'a Path,
+    /// What this package last installed at each tracked path.
+    previous_digests: &'a BTreeMap<String, String>,
+    /// The progress bar notes are printed above, if any.
+    pb: Option<&'a indicatif::ProgressBar>,
+    /// What is written outside the store, undone if the install fails.
+    changes: &'a mut SystemChanges
+}
+
+/// A reader that writes everything read through it to `out` as well, so a
+/// pool object is hashed while it is written.
+struct TeeReader<'a> {
+    /// Where the bytes come from.
+    inner: &'a mut dyn Read,
+    /// Where they are written as they are read.
+    out: &'a mut dyn Write
+}
+
+impl Read for TeeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let chunk = buf
+            .get(..n)
+            .ok_or_else(|| std::io::Error::other("read past the buffer"))?;
+        self.out.write_all(chunk)?;
+        Ok(n)
+    }
+}
+
+/// What an install changed outside its package's staging directory, so a
+/// failed install puts it back: files and links it created are removed,
+/// files it replaced are restored (a hard link to each is kept until the
+/// install completes) and directories it created are removed when empty.
+#[derive(Default)]
+struct SystemChanges {
+    /// Paths that did not exist before.
+    created: Vec<PathBuf>,
+    /// Replaced paths, each with a hard link to what was there.
+    replaced: Vec<(PathBuf, TempPath)>,
+    /// Directories that did not exist before.
+    created_dirs: Vec<PathBuf>,
+    /// Every path recorded, so only the state before the install is kept.
+    seen: HashSet<PathBuf>,
+    /// Set once the install succeeded: nothing is undone.
+    committed: bool
+}
+
+impl SystemChanges {
+    /// Records that `dest` is about to be written or replaced.
+    fn before_write(&mut self, dest: &Path) {
+        if !self.seen.insert(dest.to_path_buf()) {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(dest) else {
+            self.created.push(dest.to_path_buf());
+            return;
+        };
+        let Some(parent) = dest.parent() else {
+            return;
+        };
+        if meta.is_dir() {
+            return;
+        }
+        // On a filesystem without hard links the previous content is not
+        // kept, as before.
+        if let Ok(saved) = Builder::new()
+            .prefix(".zoi-old-")
+            .suffix(".tmp")
+            .make_in(parent, |path| fs::hard_link(dest, path))
+        {
+            self.replaced
+                .push((dest.to_path_buf(), saved.into_temp_path()));
+        }
+    }
+
+    /// Records a directory the install created.
+    fn created_dir(&mut self, dir: &Path) {
+        self.created_dirs.push(dir.to_path_buf());
+    }
+
+    /// Keeps every change: the install succeeded.
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SystemChanges {
+    fn drop(&mut self) {
+        // Once committed, dropping `replaced` removes the kept links.
+        if self.committed {
+            return;
+        }
+        for path in self.created.iter().rev() {
+            let _ = fs::remove_file(path);
+        }
+        for (dest, saved) in self.replaced.drain(..).rev() {
+            let _ = saved.persist(&dest);
+        }
+        for dir in self.created_dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// A builder for the temporary names files are written under before they
+/// are renamed into place.
+fn temp_builder() -> Builder<'static, 'static> {
+    let mut builder = Builder::new();
+    builder.prefix(".zoi-").suffix(".tmp");
+    builder
+}
+
+/// Creates the directory `path` is written in and returns it.
+fn parent_dir(path: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow!("Invalid destination: {}", path.display()))?;
+    fs::create_dir_all(parent)?;
+    Ok(parent.to_path_buf())
+}
+
+/// Renames the temporary file `temp` over `dest`.
+fn persist(temp: TempPath, dest: &Path) -> Result<()> {
+    temp.persist(dest).map_err(|e| {
+        anyhow!("Failed to install '{}': {}", dest.display(), e.error)
+    })
+}
+
+/// Creates the symbolic link `dest` pointing to `target`, replacing what is
+/// there in one step: the link is made under a temporary name and renamed
+/// over it.
+fn place_symlink(
+    target: &Path,
+    dest: &Path,
+    in_store: bool,
+    changes: &mut SystemChanges
+) -> Result<()> {
+    let parent = parent_dir(dest)?;
+    let temp = temp_builder()
+        .make_in(&parent, |path| utils::symlink_file(target, path))?
+        .into_temp_path();
+    if !in_store {
+        changes.before_write(dest);
+    }
+    persist(temp, dest)
+}
+
+/// Installs the tree `src` (an unpacked legacy `usrroot/` or `usrhome/`)
+/// into `root` as `copy_dir_all` would, except that each file is written
+/// under a temporary name and renamed into place, so no path is ever seen
+/// half-written, and that what it changes is recorded in `changes`.
+fn place_tree(
+    src: &Path,
+    root: &Path,
+    changes: &mut SystemChanges
+) -> Result<()> {
+    if fs::symlink_metadata(root).is_err() {
+        fs::create_dir_all(root)?;
+        changes.created_dir(root);
+    }
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let dest = root.join(entry.file_name());
+        if file_type.is_dir() {
+            place_tree(&entry.path(), &dest, changes)?;
+        } else if file_type.is_symlink() {
+            let target = fs::read_link(entry.path())?;
+            place_symlink(&target, &dest, false, changes)?;
+        } else {
+            let source = entry.path();
+            let temp = temp_builder()
+                .make_in(root, |path| fs::copy(&source, path).map(|_| ()))?
+                .into_temp_path();
+            if let Ok(meta) = entry.metadata()
+                && let Ok(mtime) = meta.modified()
+                && let Ok(file) = File::options().write(true).open(&temp)
+            {
+                let _ =
+                    file.set_times(fs::FileTimes::new().set_modified(mtime));
+            }
+            changes.before_write(&dest);
+            persist(temp, &dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Gives `path` the owner (system scope only) and mode of `placement`.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps, unused_variables))]
+fn apply_owner_and_mode(path: &Path, placement: &Placement) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Ownership first: changing it clears setuid/setgid.
+        if let Some((owner, group)) = &placement.owner {
+            let _ = utils::set_path_owner(path, owner, group);
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(placement.mode))?;
+    }
+    Ok(())
+}
+
+/// Where the content of `placement` is written: its destination, or next to
+/// it as `<file>.zoinew` for a configuration file the administrator changed,
+/// which is kept (and merged by an upgrade when it can be).
+fn write_target(
+    placement: &Placement,
+    digest: &str,
+    ctx: &PlaceContext<'_>
+) -> Result<PathBuf> {
+    if !placement.backup
+        || !keep_modified_config(
+            &placement.dest,
+            digest,
+            ctx.previous_digests
+                .get(&placement.tracked)
+                .map(String::as_str)
+        )?
+    {
+        return Ok(placement.dest.clone());
+    }
+    let kept = utils::zoinew_path(&placement.dest);
+    let note = format!(
+        "{} Kept {} as it was changed; the package's version is saved as {}",
+        "::".bold().yellow(),
+        placement.dest.display(),
+        kept.display()
+    );
+    match ctx.pb {
+        Some(p) => p.println(note),
+        None => println!("{note}")
+    }
+    Ok(kept)
+}
+
+/// Installs one pool object (`key`, read from `reader`) at every
+/// destination it is mapped to.
+///
+/// The content is read once: it is hashed while it is written to a
+/// temporary file next to the first destination, and checked against the
+/// manifest before anything is put in place. Other destinations get a hard
+/// link to it when they are in the store with the same mode and owner and
+/// neither is a configuration file, otherwise a copy (which the kernel
+/// reflinks where the filesystem can): a hard link between the store and the
+/// system, or to a file the administrator edits, would let a change to one
+/// path change the other. Each copy is given its owner and mode under its
+/// temporary name and then renamed over its destination, so a destination
+/// is never seen half-written or with the wrong mode, and a symlink there is
+/// replaced, never written through.
+fn place_pool_object(
+    reader: &mut dyn Read,
+    key: &str,
+    object: &PoolObject,
+    ctx: &mut PlaceContext<'_>
+) -> Result<()> {
+    let mut targets = Vec::with_capacity(object.placements.len());
+    for placement in &object.placements {
+        targets.push(write_target(placement, key, ctx)?);
+    }
+    let Some((first, first_target)) =
+        object.placements.first().zip(targets.first())
+    else {
+        return Ok(());
+    };
+
+    let mut primary = temp_builder().tempfile_in(parent_dir(first_target)?)?;
+    {
+        let mut out =
+            std::io::BufWriter::with_capacity(1 << 18, primary.as_file_mut());
+        let (len, hex) = calculate_reader_hash(
+            &mut TeeReader {
+                inner: reader,
+                out: &mut out
+            },
+            object.algo
+        )?;
+        out.flush()?;
+        if len != object.size {
+            return Err(anyhow!(
+                "Pool file size does not match manifest: {key}"
+            ));
+        }
+        if !hex.eq_ignore_ascii_case(&object.hex) {
+            return Err(anyhow!(
+                "Pool file hash does not match manifest: {key}"
+            ));
+        }
+    }
+    let primary = primary.into_temp_path();
+
+    // The pristine copy kept for merges is always the package's version.
+    for placement in object.placements.iter().filter(|p| p.backup) {
+        let orig = utils::backup_original_path(ctx.staging, &placement.dest);
+        if let Some(parent) = orig.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&primary, &orig)?;
+    }
+
+    // Every other copy is made before any mode is applied: an installed
+    // mode may leave the owner unable to read the file (a setuid helper is
+    // 4110).
+    let mut others = Vec::with_capacity(targets.len());
+    for (placement, target) in object.placements.iter().zip(&targets).skip(1) {
+        let dir = parent_dir(target)?;
+        let linkable = placement.in_store
+            && first.in_store
+            && !placement.backup
+            && !first.backup
+            && placement.mode == first.mode
+            && placement.owner == first.owner;
+        let linked = if linkable {
+            temp_builder()
+                .make_in(&dir, |path| fs::hard_link(&primary, path))
+                .ok()
+        } else {
+            None
+        };
+        let temp = match linked {
+            Some(temp) => temp,
+            None => temp_builder()
+                .make_in(&dir, |path| fs::copy(&primary, path).map(|_| ()))?
+        };
+        others.push(temp.into_temp_path());
+    }
+
+    for ((placement, target), temp) in object
+        .placements
+        .iter()
+        .zip(&targets)
+        .zip(std::iter::once(primary).chain(others))
+    {
+        apply_owner_and_mode(&temp, placement)?;
+        if !placement.in_store {
+            ctx.changes.before_write(target);
+        }
+        persist(temp, target)?;
+    }
+    Ok(())
+}
+
+/// The pool key of an archive entry path (`pool/<key>`), if it is one.
+fn pool_entry_key(path: &Path) -> Option<String> {
+    let mut parts = path.components().filter(|c| {
+        !matches!(
+            c,
+            Component::CurDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    let (Some(Component::Normal(dir)), Some(Component::Normal(name)), None) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    (dir == "pool").then(|| name.to_string_lossy().into_owned())
+}
+
+/// Streams the pool objects in `objects` out of the archive at
+/// `package_file` straight into place: the second pass over a pooled
+/// archive.
+fn stream_pool_objects(
+    package_file: &Path,
+    objects: &HashMap<String, PoolObject>,
+    ctx: &mut PlaceContext<'_>
+) -> Result<()> {
+    let file = File::open(package_file)
+        .map_err(|e| anyhow!("Failed to open package archive: {e}"))?;
+    let decoder = ZstdDecoder::new(file)
+        .map_err(|e| anyhow!("Failed to initialize zstd decoder: {e}"))?;
+    let mut archive = Archive::new(decoder);
+    let mut placed: HashSet<&str> = HashSet::new();
+    for entry_res in archive
+        .entries()
+        .map_err(|e| anyhow!("Failed to read archive entries: {e}"))?
+    {
+        let mut entry = entry_res.map_err(|e| {
+            anyhow!(
+                "Failed to process archive entry: {e}. The archive may be \
+                 truncated or corrupted."
+            )
+        })?;
+        let path = entry
+            .path()
+            .map_err(|e| anyhow!("Failed to get entry path: {e}"))?
+            .into_owned();
+        let Some(key) = pool_entry_key(&path) else {
+            continue;
+        };
+        let Some((key, object)) = objects.get_key_value(key.as_str()) else {
+            continue;
+        };
+        // Built archives never repeat a path.
+        if !placed.insert(key.as_str()) {
+            return Err(anyhow!(
+                "Archive contains more than one 'pool/{key}' entry"
+            ));
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(anyhow!("Pool entry '{key}' is not a regular file"));
+        }
+        place_pool_object(&mut entry, key, object, ctx)?;
+    }
+    if let Some(missing) =
+        objects.keys().find(|key| !placed.contains(key.as_str()))
+    {
+        return Err(anyhow!("Pool file missing: {missing}"));
+    }
+    Ok(())
+}
+
+/// Installs the pool objects in `objects` from an unpacked `pool/`
+/// directory.
+fn copy_pool_objects(
+    pool_dir: &Path,
+    objects: &HashMap<String, PoolObject>,
+    ctx: &mut PlaceContext<'_>
+) -> Result<()> {
+    let mut keys: Vec<&String> = objects.keys().collect();
+    keys.sort();
+    for key in keys {
+        let Some(object) = objects.get(key) else {
+            continue;
+        };
+        let pool_file = utils::safe_join(pool_dir, Path::new(key))?;
+        if !pool_file.is_file() {
+            return Err(anyhow!("Pool file missing: {key}"));
+        }
+        if pool_file.metadata()?.len() != object.size {
+            return Err(anyhow!(
+                "Pool file size does not match manifest: {key}"
+            ));
+        }
+        let mut reader = File::open(&pool_file)?;
+        place_pool_object(&mut reader, key, object, ctx)?;
+    }
+    Ok(())
+}
+
+/// Installs a pooled ZPA package, using its manifest to map the pool's
+/// files to their destinations.
+///
+/// Every check (host compatibility, admission, path collisions, conflicts)
+/// runs before anything is written. Store files are written into a staging
+/// directory inside the package's directory, which is renamed into place
+/// once complete; files outside the store are written under a temporary
+/// name next to their destination and renamed over it, and are put back as
+/// they were if the install fails.
 fn extract_pooled_zpa(
+    source: PoolSource<'_>,
     pooled_manifest: &types::PooledZpaManifest,
-    unpack_path: &Path,
     scope: types::Scope,
     metadata: &types::Package,
     sub_packages: Option<Vec<String>>,
@@ -1337,8 +1983,6 @@ fn extract_pooled_zpa(
     } else {
         vec![String::new()]
     };
-
-    let pool_dir = unpack_path.join("pool");
 
     let mut owned_files = HashSet::new();
     // What this package last installed at each path, to tell configuration
@@ -1490,6 +2134,13 @@ fn extract_pooled_zpa(
         pb
     )?;
 
+    // The plan: every pool object with the destinations it is installed
+    // at, and the mappings whose directories and links are created.
+    let mut objects: HashMap<String, PoolObject> = HashMap::new();
+    // The pool object planned at each destination: a path mapped twice
+    // gets the last mapping, as when the files were written in turn.
+    let mut planned: HashMap<PathBuf, String> = HashMap::new();
+    let mut mappings: Vec<&types::ScopeMapping> = Vec::new();
     for sub in subs_to_install {
         let Some(sub_mapping) = pooled_manifest.mappings.get(&sub) else {
             if pb.is_none() {
@@ -1511,54 +2162,7 @@ fn extract_pooled_zpa(
             continue;
         };
 
-        // Step 1: Create directories
-        for mapped_dir in &scope_mapping.dirs {
-            let dest_path = expand_pooled_path(
-                &mapped_dir.path,
-                staging_dir.path(),
-                scope
-            )?;
-            // A directory that already exists (`/usr/bin`, `~/.config`, or
-            // one another package created) is shared: the archive's
-            // recorded mode and owner only apply to directories this install
-            // creates. Older archives record every intermediate directory,
-            // so this must not rely on the build having filtered them.
-            let existed = fs::symlink_metadata(&dest_path).is_ok();
-            fs::create_dir_all(&dest_path)?;
-
-            #[cfg(unix)]
-            {
-                if !existed {
-                    // Ownership first: changing it clears setuid/setgid.
-                    if let (Some(owner), Some(group)) = recorded_owner(
-                        mapped_dir.owner.as_deref(),
-                        mapped_dir.group.as_deref(),
-                        scope
-                    ) {
-                        let _ = utils::set_path_owner(&dest_path, owner, group);
-                    }
-                    if let Some(mode) = mapped_dir.mode {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(
-                            &dest_path,
-                            fs::Permissions::from_mode(installed_mode(
-                                mode, scope
-                            ))
-                        )?;
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = existed;
-        }
-
-        // Step 2: Extract files
         for mapped_file in &scope_mapping.files {
-            let pool_file =
-                utils::safe_join(&pool_dir, Path::new(&mapped_file.hash))?;
-            if !pool_file.exists() {
-                return Err(anyhow!("Pool file missing: {}", mapped_file.hash));
-            }
             // `sha512-` keys, or `sha256-` from archives built before.
             let (algo, expected_hash) = zoi_core::hash::parse_digest(
                 &mapped_file.hash
@@ -1572,119 +2176,123 @@ fn extract_pooled_zpa(
                 .ok_or_else(|| {
                     anyhow!("Pool manifest entry missing: {}", mapped_file.hash)
                 })?;
-            if pool_file.metadata()?.len() != pool_entry.size {
-                return Err(anyhow!(
-                    "Pool file size does not match manifest: {}",
-                    mapped_file.hash
-                ));
-            }
-            let actual_hash = calculate_file_hash(&pool_file, algo)?;
-            if !actual_hash.eq_ignore_ascii_case(expected_hash) {
-                return Err(anyhow!(
-                    "Pool file hash does not match manifest: {}",
-                    mapped_file.hash
-                ));
-            }
-
-            let dest_path = expand_pooled_path(
+            let dest = expand_pooled_path(
                 &mapped_file.dest,
                 staging_dir.path(),
                 scope
             )?;
-
-            if let Some(parent) = dest_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-
             let tracked = track_dest(&mapped_file.dest)?;
-
-            // A configuration file the administrator changed is kept, and the
-            // package's version goes next to it as <file>.zoinew (merged by
-            // an upgrade when it can be). The pristine copy kept for those
-            // merges is always the package's own version.
-            let mut write_path = dest_path.clone();
-            if backup_dests.contains(&mapped_file.dest) {
-                let orig =
-                    utils::backup_original_path(staging_dir.path(), &dest_path);
-                if let Some(parent) = orig.parent() {
-                    fs::create_dir_all(parent)?;
+            let owner = match recorded_owner(
+                mapped_file.owner.as_deref(),
+                mapped_file.group.as_deref(),
+                scope
+            ) {
+                (Some(owner), Some(group)) => {
+                    Some((owner.to_string(), group.to_string()))
                 }
-                fs::copy(&pool_file, &orig)?;
-
-                if keep_modified_config(
-                    &dest_path,
-                    &mapped_file.hash,
-                    previous_digests.get(&tracked).map(String::as_str)
-                )? {
-                    write_path = utils::zoinew_path(&dest_path);
-                    let note = format!(
-                        "{} Kept {} as it was changed; the package's version \
-                         is saved as {}",
-                        "::".bold().yellow(),
-                        dest_path.display(),
-                        write_path.display()
-                    );
-                    match pb {
-                        Some(p) => p.println(note),
-                        None => println!("{note}")
-                    }
-                }
-            }
-
-            // Never write through a symlink sitting at the destination: that
-            // would modify whatever file it points to instead of replacing
-            // the link.
-            if write_path.is_symlink() {
-                fs::remove_file(&write_path)?;
-            }
-            fs::copy(&pool_file, &write_path)?;
-
-            #[cfg(unix)]
+                _ => None
+            };
+            if let Some(previous) =
+                planned.insert(dest.clone(), mapped_file.hash.clone())
+                && let Some(object) = objects.get_mut(&previous)
             {
-                use std::os::unix::fs::PermissionsExt;
-                // Ownership first: changing it clears setuid/setgid.
-                if let (Some(owner), Some(group)) = recorded_owner(
-                    mapped_file.owner.as_deref(),
-                    mapped_file.group.as_deref(),
-                    scope
-                ) {
-                    let _ = utils::set_path_owner(&write_path, owner, group);
-                }
-                fs::set_permissions(
-                    &write_path,
-                    fs::Permissions::from_mode(installed_mode(
-                        mapped_file.mode,
-                        scope
-                    ))
-                )?;
+                object.placements.retain(|p| p.dest != dest);
             }
-
+            objects
+                .entry(mapped_file.hash.clone())
+                .or_insert_with(|| PoolObject {
+                    algo,
+                    hex: expected_hash.to_string(),
+                    size: pool_entry.size,
+                    placements: Vec::new()
+                })
+                .placements
+                .push(Placement {
+                    tracked: tracked.clone(),
+                    dest,
+                    mode: installed_mode(mapped_file.mode, scope),
+                    owner,
+                    in_store: mapped_file.dest.starts_with("${pkgstore}"),
+                    backup: backup_dests.contains(&mapped_file.dest)
+                });
             file_digests.insert(tracked.clone(), mapped_file.hash.clone());
             installed_files.push(tracked);
         }
-
-        // Step 3: Create symlinks
         for mapped_link in &scope_mapping.symlinks {
-            let dest_path = expand_pooled_path(
-                &mapped_link.link,
-                staging_dir.path(),
-                scope
-            )?;
-
-            if let Some(parent) = dest_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-
-            if dest_path.exists() || dest_path.is_symlink() {
-                fs::remove_file(&dest_path).ok();
-            }
-
-            // Resolve target placeholders if any
-            let target = mapped_link.target.clone();
-
-            utils::symlink_file(Path::new(&target), &dest_path)?;
             installed_files.push(track_dest(&mapped_link.link)?);
         }
+        mappings.push(scope_mapping);
+    }
+    objects.retain(|_, object| !object.placements.is_empty());
+
+    // What is written outside the store, undone if the install fails.
+    let mut changes = SystemChanges::default();
+
+    // Step 1: Create directories
+    for mapped_dir in mappings.iter().flat_map(|m| &m.dirs) {
+        let dest_path =
+            expand_pooled_path(&mapped_dir.path, staging_dir.path(), scope)?;
+        // A directory that already exists (`/usr/bin`, `~/.config`, or
+        // one another package created) is shared: the archive's recorded
+        // mode and owner only apply to directories this install creates.
+        // Older archives record every intermediate directory, so this must
+        // not rely on the build having filtered them.
+        let existed = fs::symlink_metadata(&dest_path).is_ok();
+        fs::create_dir_all(&dest_path)?;
+        if !existed && !mapped_dir.path.starts_with("${pkgstore}") {
+            changes.created_dir(&dest_path);
+        }
+
+        #[cfg(unix)]
+        {
+            if !existed {
+                // Ownership first: changing it clears setuid/setgid.
+                if let (Some(owner), Some(group)) = recorded_owner(
+                    mapped_dir.owner.as_deref(),
+                    mapped_dir.group.as_deref(),
+                    scope
+                ) {
+                    let _ = utils::set_path_owner(&dest_path, owner, group);
+                }
+                if let Some(mode) = mapped_dir.mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(
+                        &dest_path,
+                        fs::Permissions::from_mode(installed_mode(mode, scope))
+                    )?;
+                }
+            }
+        }
+    }
+
+    // Step 2: Install files, each pool object read once
+    {
+        let mut ctx = PlaceContext {
+            staging: staging_dir.path(),
+            previous_digests: &previous_digests,
+            pb,
+            changes: &mut changes
+        };
+        match source {
+            PoolSource::Archive(archive) => {
+                stream_pool_objects(archive, &objects, &mut ctx)?;
+            }
+            PoolSource::Dir(pool_dir) => {
+                copy_pool_objects(pool_dir, &objects, &mut ctx)?;
+            }
+        }
+    }
+
+    // Step 3: Create symlinks
+    for mapped_link in mappings.iter().flat_map(|m| &m.symlinks) {
+        let dest_path =
+            expand_pooled_path(&mapped_link.link, staging_dir.path(), scope)?;
+        place_symlink(
+            Path::new(&mapped_link.target),
+            &dest_path,
+            mapped_link.link.starts_with("${pkgstore}"),
+            &mut changes
+        )?;
     }
 
     // Finalize staging-to-store move
@@ -1708,6 +2316,7 @@ fn extract_pooled_zpa(
         pb,
         &mut installed_files
     )?;
+    changes.commit();
 
     if let Some(p) = pb {
         p.set_position(100);
@@ -2097,6 +2706,144 @@ fn expand_pooled_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pool object holding `content`, placed at `placements`.
+    fn object(content: &[u8], placements: Vec<Placement>) -> PoolObject {
+        let digest = zoi_core::hash::bytes_digest(content);
+        let (algo, hex) =
+            zoi_core::hash::parse_digest(&digest).expect("digest");
+        PoolObject {
+            algo,
+            hex: hex.to_string(),
+            size: content.len() as u64,
+            placements
+        }
+    }
+
+    /// A placement at `dest` with `mode`.
+    fn placement(dest: PathBuf, mode: u32, in_store: bool) -> Placement {
+        Placement {
+            tracked: dest.to_string_lossy().to_string(),
+            dest,
+            mode,
+            owner: None,
+            in_store,
+            backup: false
+        }
+    }
+
+    /// Places `object` from `content` with no previous install.
+    fn place(
+        staging: &Path,
+        content: &[u8],
+        object: &PoolObject,
+        changes: &mut SystemChanges
+    ) -> Result<()> {
+        let previous = BTreeMap::new();
+        let mut ctx = PlaceContext {
+            staging,
+            previous_digests: &previous,
+            pb: None,
+            changes
+        };
+        let mut reader: &[u8] = content;
+        place_pool_object(&mut reader, "key", object, &mut ctx)
+    }
+
+    #[test]
+    fn pool_objects_are_checked_before_anything_is_placed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("bin/tool");
+        let wrong =
+            object(b"expected", vec![placement(dest.clone(), 0o755, false)]);
+        let mut changes = SystemChanges::default();
+        let err = place(dir.path(), b"tampered", &wrong, &mut changes)
+            .expect_err("the content does not match its digest");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert!(fs::symlink_metadata(&dest).is_err());
+        let left: Vec<_> = fs::read_dir(dir.path().join("bin"))
+            .expect("read_dir")
+            .collect();
+        assert!(left.is_empty(), "temporary files left behind: {left:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn duplicate_content_is_linked_only_inside_the_store() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("store");
+        let system = dir.path().join("system");
+        let content = b"same bytes";
+        let obj = object(
+            content,
+            vec![
+                placement(store.join("a"), 0o644, true),
+                placement(store.join("b"), 0o644, true),
+                placement(store.join("c"), 0o755, true),
+                placement(system.join("d"), 0o644, false),
+            ]
+        );
+        let mut changes = SystemChanges::default();
+        place(&store, content, &obj, &mut changes).expect("placed");
+        changes.commit();
+        let ino = |name: &Path| fs::metadata(name).expect("metadata").ino();
+        assert_eq!(ino(&store.join("a")), ino(&store.join("b")));
+        assert_ne!(ino(&store.join("a")), ino(&store.join("c")));
+        assert_ne!(ino(&store.join("a")), ino(&system.join("d")));
+        for name in [store.join("c"), system.join("d")] {
+            assert_eq!(fs::read(&name).expect("read"), content);
+        }
+        let mode = |name: &Path| fs::metadata(name).expect("m").mode() & 0o7777;
+        assert_eq!(mode(&store.join("c")), 0o755);
+        assert_eq!(mode(&system.join("d")), 0o644);
+    }
+
+    #[test]
+    fn a_failed_install_puts_the_system_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("store");
+        let replaced = dir.path().join("etc/existing");
+        let created = dir.path().join("etc/new");
+        fs::create_dir_all(dir.path().join("etc")).expect("mkdir");
+        fs::write(&replaced, "old").expect("write");
+        {
+            let mut changes = SystemChanges::default();
+            let obj = object(
+                b"new",
+                vec![
+                    placement(replaced.clone(), 0o644, false),
+                    placement(created.clone(), 0o644, false),
+                ]
+            );
+            place(&store, b"new", &obj, &mut changes).expect("placed");
+            assert_eq!(fs::read(&replaced).expect("read"), b"new");
+            // Dropped without `commit`: the install failed later on.
+        }
+        assert_eq!(fs::read(&replaced).expect("read"), b"old");
+        assert!(fs::symlink_metadata(&created).is_err());
+        let left: Vec<_> = fs::read_dir(dir.path().join("etc"))
+            .expect("read_dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+
+        // Once committed, the changes stay and nothing else is left.
+        let mut changes = SystemChanges::default();
+        let obj =
+            object(b"new", vec![placement(replaced.clone(), 0o644, false)]);
+        place(&store, b"new", &obj, &mut changes).expect("placed");
+        changes.commit();
+        drop(changes);
+        assert_eq!(fs::read(&replaced).expect("read"), b"new");
+        assert_eq!(
+            fs::read_dir(dir.path().join("etc"))
+                .expect("read_dir")
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn user_scope_keeps_the_sticky_bit_and_drops_setuid() {

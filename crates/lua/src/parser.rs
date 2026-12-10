@@ -56,7 +56,19 @@ pub fn parse_lua_package_from_archive_for_platform(
     let temp_dir = tempfile::Builder::new()
         .prefix("zoi-arch-parse-")
         .tempdir()?;
-    archive.unpack(temp_dir.path())?;
+    // Everything but a pooled archive's payload (`pool/`), which can be
+    // hundreds of megabytes and is never read here: unpacking it would only
+    // fill the temporary directory (often a small tmpfs).
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let in_pool = entry.path()?.components().find_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part == "pool"),
+            _ => None
+        });
+        if in_pool != Some(true) {
+            entry.unpack_in(temp_dir.path())?;
+        }
+    }
 
     let mut pkg_lua = select_root_definition(temp_dir.path())?;
     if pkg_lua.is_none() {
