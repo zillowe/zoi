@@ -33,7 +33,7 @@ set: true
 ### Fields
 
 - **`version`** (String): Spec version. Defaults to `"2"`.
-- **`handle`** (String): The short, unique name of the registry (e.g. `zoidberg`). This is what users reference in `@handle/repo/package` and `zoi sync` commands.
+- **`handle`** (String): The short, unique name of the registry (e.g. `zoidberg`). This is what users reference in `#handle@repo/package` and `zoi sync` commands.
 - **`name`** (String): Full display name of the registry.
 - **`description`** (String): A short description of the registry's purpose.
 - **`git`** (String): The Git repository URL where the registry is hosted.
@@ -91,7 +91,7 @@ repos:
 ### Fields
 
 - **`version`** (String): Spec version. Defaults to `"2"`.
-- **`name`** (String): The registry's handle: what users see in `@handle/repo/package` install syntax, and the directory and index name Zoi syncs it to. Must be a valid handle (letters, digits, `-`, `_`, `.`). A `handle` field is ignored.
+- **`name`** (String): The registry's handle: what users name in `#handle@repo/package` install syntax, and the directory and index name Zoi syncs it to. Must be a valid handle (letters, digits, `-`, `_`, `.`). A `handle` field is ignored.
 - **`description`** (String): Description of the repository collection.
 - **`advisory_prefix`** (String, Optional): Prefix used for security advisories (e.g. `ZSA`).
 - **`git`** (List of Objects, Optional): Git mirrors for the repository content. May be omitted entirely when the registry is published as a `zrepo` snapshot.

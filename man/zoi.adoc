@@ -221,15 +221,18 @@ write the download to.
   Clone the upstream git repository of a package, optionally into
   _LOCATION_.
 
-*exec*, *x* _SOURCE_ [_ARGS_...] [_OPTIONS_]::
+*exec*, *x* [_OPTIONS_] _SOURCE_ [_ARGS_...]::
   Execute a package binary directly with its dependencies resolved,
-  without a permanent install.
+  without a permanent install. The packages it installed (and their
+  completion links) are removed afterwards, also after Ctrl-C, which goes
+  to the program; Zoi exits with the program's exit code.
 +
 *--bin*=_BIN_:: Select the binary. Without it, the package's only binary
 or the one named after the package runs; other multi-binary packages need
 *--bin*.
 *-v*, *--verbose*:: Verbose output. Options go before _SOURCE_: everything
-after it, flags included, is passed to the binary.
+after it, flags included (even *-h*, *-v*, *-y*, *--bin*, *--offline* or
+*--*), is passed to the binary.
 
 == Inspection and query
 
@@ -610,6 +613,9 @@ instead of writing.
   directory _APP-NAME_ (default: the package name). Every `${appname}` in
   the template's text files and file names becomes that directory's name.
   A template that stages no files to `${createpkgdir}` is an error.
+  *-y* answers the prompts. In a directory that is not empty the
+  template's files are added, but an existing file is never replaced: if
+  one would be, nothing is created and the files are listed.
 
 == Registry authoring
 
@@ -655,12 +661,17 @@ in the new recipe's *replaces* instead.
   `config.local = false`) under the store lock.
 +
 *-r*, *--run*=_CMD_:: Run a command instead of opening an interactive
-shell. *--repo*=_REPO_:: Use a temporary clone.
+shell. *--repo*=_REPO_:: Use a temporary clone of _REPO_ (a URL,
+`provider:owner/repo`, `owner/repo` on GitHub, or a local path or
+`file://` URL, cloned without going to a hosting provider).
 
 *run* [_ALIAS_] [_ARGS_...]::
   Execute a command defined in the local zoi.lua task runner. With no
-  alias, offers interactive selection. Every argument after the alias,
-  flags included, is appended to the task's command quoted as one word.
+  alias, offers interactive selection (or lists the tasks without a
+  terminal). Every argument after the alias, flags included (even *-h*,
+  *-y* or *--*), is appended to the task's command quoted as one word;
+  Zoi's own options go before the alias. Tasks run with ./.zoi/pkgs/bin
+  first on PATH; a failing task's exit code is Zoi's.
 
 *env* [_ALIAS_] [_OPTIONS_]::
   Manage and set up project environments defined in zoi.lua.
@@ -904,7 +915,7 @@ Enter a development shell for the current project:
 
 Execute a binary without installing it:
 
-  zoi exec @core/ripgrep -- --version
+  zoi exec @core/ripgrep --version
 
 == Bugs
 

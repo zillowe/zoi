@@ -18,6 +18,12 @@ A plugin runs with your permissions, so Zoi only runs plugins you have trusted. 
 
 With `-y`/`--yes` nothing is asked: an untrusted plugin is skipped with a warning (it is never trusted implicitly). Run Zoi once interactively to trust it.
 
+The warnings and the trust prompt go to stderr. Plugins are not loaded at all by what the shell hook runs at every prompt (`zoi env --export-shell`, `zoi shell --hook`), so a plugin can never print into, or prompt from, the script the shell evaluates.
+
+A plugin that raises an error while it loads is reported with its file and line (for example `test.lua:3: attempt to index nil with 'open'`), and Zoi carries on with the command and the other plugins. Your trust answer is saved even then, so you are not asked again until the file changes.
+
+Plugins run in Luau: there is no `io` library, and `os` only has its time functions (no `os.exit` or `os.execute`). Use `zoi.fs` to read and write files and `zoi.sh` to run commands.
+
 ---
 
 ## Command API
@@ -115,11 +121,9 @@ The `on_resolve_shim_version` hook is special because it allows plugins to influ
 ```lua
 zoi.on_resolve_shim_version(function(bin_name)
     if bin_name == "node" or bin_name == "npm" then
-        local f = io.open(".nvmrc", "r")
-        if f then
-            local version = f:read("*a"):gsub("%s+", "")
-            f:close()
-            return version
+        local content = zoi.fs.read(".nvmrc")
+        if content then
+            return (content:gsub("%s+", ""))
         end
     end
     return nil
@@ -311,7 +315,8 @@ zoi.on_pre_install(function(pkg)
     if restricted[pkg.license] then
         zoi.ui.print("SECURITY ALERT: " .. pkg.name .. " uses " .. pkg.license, "red")
         if not zoi.ui.confirm("This license is restricted in this environment. Continue?") then
-            os.exit(1)
+            -- An error raised by an on_pre_install hook stops the install.
+            error("Installation of " .. pkg.name .. " refused by the license policy")
         end
     end
 end)

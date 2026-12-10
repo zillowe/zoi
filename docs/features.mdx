@@ -228,7 +228,7 @@ Scans installed packages for known security vulnerabilities. It can also be used
 
 ### `zoi autoremove`
 
-Removes packages that were installed as dependencies but are no longer needed.
+Removes packages that were installed as dependencies but are no longer needed. The removals are recorded as one transaction, so `zoi transaction undo` brings them back.
 
 **Options:**
 
@@ -244,7 +244,7 @@ Manage Zoi's local package archive cache.
 
 - `add <FILES...>`: Add `.zpa` archives to the local cache.
 - `list` (alias: `ls`): List all archives currently in the cache.
-- `mirror add <URL>`: Add a binary/cache mirror base URL.
+- `mirror add <URL>`: Add a binary/cache mirror base URL. It must be an `http://` or `https://` URL; archives are fetched from `<URL>/<archive file>`.
 - `mirror remove <URL>`: Remove a configured binary/cache mirror.
 - `mirror list` (alias: `ls`): List configured binary/cache mirrors.
 - `clear` (alias: `clean`): Clear the entire Zoi cache, including downloaded archives and cached package definitions. `--dry-run` only shows what would be removed.
@@ -273,7 +273,7 @@ Enter a development shell for the current project. This command reads `zoi.lua`,
 **Options:**
 
 - `-r`, `--run <COMMAND>`: Run a command in the dev shell instead of starting an interactive shell.
-- `--repo <REPO>`: Clone a git repository into a temporary directory and enter its development shell instead of using the current project. Accepts a full URL, a `provider:owner/repo` shorthand (e.g. `gl:zillowe/hello`), or `owner/repo` (GitHub).
+- `--repo <REPO>`: Clone a git repository into a temporary directory and enter its development shell instead of using the current project. Accepts a full URL, a `provider:owner/repo` shorthand (e.g. `gl:zillowe/hello`), `owner/repo` (GitHub), or a repository on this machine: an existing path or a `file://` URL, cloned from where it is (nothing is sent to a hosting provider). The temporary clone is removed when the shell or command ends, whatever its exit code.
 
 ---
 
@@ -293,13 +293,15 @@ Downloads the binary archive (`.zpa`) or source bundle (`.zsa`) for a package wi
 - `--source`: Download the source bundle (`.zsa`). Cannot be combined with `--archive`.
 - `-o`, `--output-dir <DIR>`: Directory to save the downloaded file to instead of the archive cache.
 
+Without `-o`, an archive already in the cache is not downloaded again.
+
 ---
 
 ### `zoi downgrade <package>`
 
 (alias: `dg`)
 
-Interactively choose and install an older version of an installed package from the local store or archive cache. Zoi finds the installed package first (asking which one when it is installed in several scopes), offers the full versions (`[epoch_]version-revision`) of its builds, shows the installed one as the current version, and installs the chosen version into the same scope.
+Interactively choose and install an older version of an installed package from the local store or archive cache. Zoi finds the installed package first (asking which one when it is installed in several scopes), offers the full versions (`[epoch_]version-revision`) of its older builds (never the installed one, nor a newer build that happens to be cached) and the recipe's channels, shows the installed one as the current version, and installs the chosen version into the same scope. With no older build available it says so and exits without prompting.
 
 **Arguments:**
 
@@ -315,6 +317,8 @@ Create an application using a package template.
 
 - `<source>`: Package name, `@repo/name`, local `.pkg.lua` path, or URL.
 - `[app_name]`: The directory to create (default: the template's package name). Its name replaces every `${appname}` in the template's file contents (text files) and in its file and directory names. A template that stages no files to `${createpkgdir}` is an error.
+
+`-y` answers the prompts (a local recipe's warning, a directory that is not empty). Creating into a directory that is not empty adds the template's files next to the ones there, but never replaces one: if any of the template's files already exists, Zoi lists them and creates nothing.
 
 ---
 
@@ -336,12 +340,12 @@ Manage and set up project environments from a local `zoi.lua` file.
 
 (alias: `x`)
 
-Resolve a package and its dependencies into an ephemeral environment, then run the specified binary directly. Uses `bwrap` for sandboxed packages. Cleans up ephemeral packages after execution.
+Resolve a package and its dependencies into an ephemeral environment, then run the specified binary directly. Uses `bwrap` for sandboxed packages. Cleans up ephemeral packages (and the shell-completion links they made) after execution, however the program ends: Ctrl-C goes to the program while it runs and Zoi cleans up once it has exited; Ctrl-C during the install stops it and removes what was installed. Zoi exits with the program's exit code (`128 + signal` when a signal ended it). `zoi shell -p` does the same.
 
 **Arguments:**
 
 - `<SOURCE>`: Package name, local path, or URL to execute.
-- `[ARGS]...`: Arguments to pass to the executed binary. Everything after `<SOURCE>` is passed on, flags included (`zoi exec ripgrep --version`).
+- `[ARGS]...`: Arguments to pass to the executed binary. Everything after `<SOURCE>` is passed on, flags included, even ones Zoi knows (`zoi exec ripgrep --version`, `zoi exec ./tool.pkg.lua -h -v --bin x`).
 
 **Options:** (given before `<SOURCE>`)
 
@@ -468,14 +472,18 @@ Notes:
 
 (aliases: `i`, `in`, `add`)
 
-Installs one or more packages. For split packages, you can specify a sub-package using the `package:sub-package` syntax. If you specify a base package, Zoi will install the `main_subs` defined in the package.
+Installs one or more packages. For split packages, you can specify a sub-package using the `package:sub-package` syntax. If you specify a base package, Zoi installs every sub-package its `main_subs` lists. Asking for a sub-package the package does not have is an error that names the ones it has.
+
+A sub-package's archive (`name-1.0.0-1-linux-amd64.cli.zpa`) installs that sub-package. A package installed from a local archive or recipe is recorded as installed directly, like one from a registry.
+
+`name@version-revision` (`bat@0.27.0-2`) asks for that build. A build the registry has moved on from is installed when its archive is in the archive cache (as `zoi downgrade` offers it), and is an error otherwise. A version the registry does not offer is reported as such.
 
 Zoi resolves dependencies, checks for conflicts, and then sequentially downloads and installs each package, showing progress bars for both download and installation phases.
 
 An install is one transaction. If a package fails to install, nothing that depends on it is installed, and everything the transaction already installed is rolled back. Steps that run after the packages are in place (global hooks, alternatives, the kernel pipeline) do not roll them back, but a failure there makes the command fail.
 
 If a requested package is already installed in the target scope at the same version and revision, Zoi skips it with an "already installed" message instead of reinstalling.
-If an older version is installed, Zoi skips it and prints a hint pointing to `zoi update <package>`.
+If an older version is installed, Zoi skips it and prints a hint pointing to `zoi update <package>`. A package installed from a local archive or recipe is in no registry, so `zoi update` cannot find its new version: installing a file with another version replaces the installed one (an upgrade, or a downgrade).
 If the package is installed in a different scope than requested, Zoi notes that but proceeds installing into the requested scope. `--force` bypasses these checks entirely and reinstalls.
 
 **Arguments:**
@@ -501,7 +509,7 @@ If the package is installed in a different scope than requested, Zoi notes that 
 - `-v`, `--verbose`: Show additional install details, including package origins and preflight information.
 - `--explain`: Print a dependency-selection and install-decision explanation, including why each package was chosen and which action will be taken.
 - `--plan-json`: Emit machine-readable install plan JSON (requires `--dry-run`).
-- `--dry-run`: Do not actually install, just show what would be done.
+- `--dry-run`: Do not actually install, just show what would be done. A dry run makes the checks that would refuse the install (the policy, ZoiOS-only packages on another system, allowed scopes) and fails as the install would.
 
 ---
 
@@ -509,7 +517,7 @@ If the package is installed in a different scope than requested, Zoi notes that 
 
 (alias: `ls`)
 
-Lists installed or all available packages.
+Lists installed or all available packages. The installed packages are read from the stores (each package's install manifest) of every scope, the project scope being the current project's.
 
 **Options:**
 
@@ -536,7 +544,7 @@ The argument is a package (`zoi man @core/acl`, `zoi man 7zip`) or a page, with 
 **Options:**
 
 - `--upstream`: Show the registry's page even when the package is installed.
-- `--raw`: Print the page instead of opening a viewer.
+- `--raw`: Print the page instead of opening a viewer. The page is printed as roff source both for installed pages and registry pages; a registry page only published rendered is taken from its archive, and printed as text only when that fails.
 - `--page <PAGE>`: Show a specific page of the package (e.g. `zbsdiff.3`, or `getfacl` for its section 1). Defaults to the page named after the package.
 - `-l`, `--list`: List the package's pages instead (commands first), marking the installed ones and, for split packages, the sub-package shipping each. With `--raw`, only the page names, one per line.
 
@@ -553,13 +561,15 @@ Modify the installation reason of one or more packages. Only the installed packa
 - `--as-dependency` (alias: `--asdeps`): Mark packages as dependencies.
 - `--as-explicit` (alias: `--asexpl`): Mark packages as explicitly installed.
 
+The command fails when any of the packages is not installed.
+
 ---
 
 ### `zoi owner <path>`
 
 (alias: `owns`)
 
-Find which package owns a file.
+Find which package owns a file. Exits with an error when no package owns it.
 
 **Arguments:**
 
@@ -648,7 +658,7 @@ Manage PGP keys for package signature verification.
 
 **Subcommands:**
 
-- `add`: Add a PGP key from a file, URL, or a keyserver.
+- `add`: Add a PGP key from a file, URL, or a keyserver. The keyring holds public keys only: given a secret key, Zoi stores just its public part.
   - `--path <PATH>`: Path to the PGP key file.
   - `--fingerprint <FINGERPRINT>`: Fingerprint of the PGP key to fetch.
   - `--url <URL>`: URL of the PGP key to import.
@@ -685,6 +695,8 @@ This writes two stores, because they answer different questions:
 - The `versions:` map in `config.yaml` records "which version should the shim launch?", keyed by binary name. It is the last fallback in shim resolution, after the `ZOI_<BIN>_VERSION` env var, plugin hooks, `zoi.lua`, and `.tool-versions`.
 
 Every binary the package declares in `metadata.bins` gets an entry; a package with no declared `bins` gets one keyed by its own name. `zoi unpin` clears both.
+
+The version must be one the registry offers (its index, the recipe's version or a channel's) or a build in a store; another is refused with the known versions. When the registry offers no versions of the package (offline, or not synced) the pin is made with a warning. Pinning a package that is already pinned is an error: unpin it first.
 
 A pin names the package, so it covers all of its sub-packages and every way of writing it (`name`, `@repo/name`, `name:sub`): `zoi update` skips the package in each case. A pin does not change the version `zoi install` picks.
 
@@ -763,12 +775,12 @@ To revert an entire transaction, use `zoi transaction undo` instead.
 
 ### `zoi run [cmd_alias] [args]...`
 
-Execute a command defined in a local `zoi.lua` file.
+Execute a command defined in a local `zoi.lua` file. Tasks run with the project's `./.zoi/pkgs/bin` first on `PATH`. A task that fails stops the run, and `zoi run` exits with its exit code.
 
 **Arguments:**
 
-- `[cmd_alias]`: The alias of the command to execute.
-- `[args]...`: Arguments to pass to the command. Everything after the alias is passed on, flags included (`zoi run test --release`), and each argument is appended to the task's command quoted as one word, so it is never run as shell code. Only the task named gets them, not the tasks it depends on.
+- `[cmd_alias]`: The alias of the command to execute. Without it, Zoi asks which one on a terminal, and otherwise lists the tasks.
+- `[args]...`: Arguments to pass to the command. Everything after the alias is passed on, flags included, even ones Zoi knows (`zoi run test --release -h -y --`), and each argument is appended to the task's command quoted as one word, so it is never run as shell code. Only the task named gets them, not the tasks it depends on. Zoi's own options (`-y`, `--offline`, ...) go before the alias.
 
 ---
 
@@ -776,7 +788,7 @@ Execute a command defined in a local `zoi.lua` file.
 
 (alias: `s`)
 
-Searches for packages by name or description.
+Searches for packages by name or description. Without `--repo`, the default registry's packages are listed only from the active repositories (those a bare package name resolves in); `--repo` searches the repository asked for, active or not.
 
 **Arguments:**
 
@@ -785,10 +797,10 @@ Searches for packages by name or description.
 **Options:**
 
 - `--registry <HANDLE>`: Filter by specific registry handle.
-- `--repo <REPO>`: Filter by repository.
+- `--repo <REPO>`: Filter by repository (`core`, or a nested `core/python`).
 - `--type <TYPE>`: Filter by package type.
-- `-t`, `--tag <TAGS>`: Filter by tags (comma-separated).
-- `--sort <name|repo|type>`: Sort results by field (default: `name`).
+- `-t`, `--tag <TAGS>`: Filter by tags (comma-separated, or repeat `-t`).
+- `--sort <name|repo|type|version>`: Sort results by field (default: `name`). `version` lists the newest first, comparing versions as versions (`1.10` after `1.9`). Any other value is an error.
 - `-f`, `--files`: Search for files provided by packages instead of package names.
 - `-i`, `--interactive`: Open results in an interactive TUI.
 - `-s`, `--sub-packages`: List each sub-package of a split package as its own result (`systemd:libs`). By default a split package is one result.
@@ -933,7 +945,7 @@ Visualize the dependency tree of one or more packages. This command uses the Pub
 
 (aliases: `un`, `rm`, `remove`)
 
-Uninstalls one or more packages. To uninstall a sub-package, use the `package:sub-package` syntax. Uninstalling a base package will remove all its installed sub-packages.
+Uninstalls one or more packages. To uninstall a sub-package, use the `package:sub-package` syntax. Uninstalling a base package will remove all its installed sub-packages, whether the package came from a registry or a local recipe or archive; `zoi rollback <base>` likewise rolls back each of them.
 
 **Arguments:**
 
@@ -950,7 +962,7 @@ If multiple installed packages match the same name, Zoi will prompt you to choos
 With no scope flag, the scope is resolved the same way `zoi install` resolves it: a directory containing a `zoi.lua` uses the project scope, otherwise the user scope.
 
 - `--save`: Remove the package from the project's `zoi.lua`. Only applies to project-scoped uninstalls. Works with both plain entries and keyed entries such as `["@core/fzf"] = { version = "0.44.1" }`. Removing a base package also removes its sub-package entries; removing `name:sub` removes only that sub-package.
-- `-r`, `--recursive`: Recursively remove dependencies that are no longer needed.
+- `-r`, `--recursive`: Recursively remove dependencies that are no longer needed: those installed as dependencies that no installed package outside the removal still needs (by its install manifest or the dependency's store links). What the registry says depends on a package does not count. Dependents are removed before their dependencies.
 - `--explain`: Show uninstall reasoning and reverse-dependency impact.
 - `--dry-run`: Do not actually uninstall, just show what would be done.
 - `--plan-json`: Emit machine-readable uninstall plan JSON (requires `--dry-run`).

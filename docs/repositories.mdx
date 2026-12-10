@@ -242,7 +242,7 @@ Here are the fields available in `repo.yaml`:
 
 | Field             | Type                  | Description                                                                                                                                                                                                                                                  |
 | ----------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `name`            | `string`              | The registry's handle (e.g. `zoidberg`): what users see in `@handle/repo/package` install syntax, and the directory and index name Zoi syncs it to. It must be a valid handle (letters, digits, `-`, `_`, `.`). A `handle` field is ignored.                    |
+| `name`            | `string`              | The registry's handle (e.g. `zoidberg`): what users name in `#handle@repo/package` install syntax, and the directory and index name Zoi syncs it to. It must be a valid handle (letters, digits, `-`, `_`, `.`). A `handle` field is ignored.                    |
 | `description`     | `string`              | A short description of the repository.                                                                                                                                                                                                                       |
 | `advisory_prefix` | `string`              | (Optional) Prefix used for advisory identifiers imported from this registry.                                                                                                                                                                                 |
 | `git`             | `list` of `GitLink`   | A list of git repository URLs. The `type` can be `main` for the primary repository or `mirror` for fallbacks.                                                                                                                                                |
@@ -347,7 +347,7 @@ zoi registry zrepo . -o main.zrepo
 zoi registry zrepo . -o main.zrepo --sign ./zoi-signing.secret.asc
 ```
 
-The snapshot is **reproducible**: entries are sorted by name, timestamps are fixed to the epoch, and ownership is zeroed. Git plumbing and previous snapshots are excluded automatically. Reproducibility is load-bearing rather than cosmetic - because every unchanged file keeps a byte-identical compressed frame across publishes, that is precisely what lets a client skip fetching it.
+The snapshot is **reproducible**: entries are sorted by name, timestamps are fixed to the epoch, and ownership is zeroed. Git plumbing, previous snapshots, and package build outputs (`.zpa`, `.zsa`, `.zdelta` and their `.files`/`.hash`/`.size`/`.sig` sidecars) are excluded automatically. Reproducibility is load-bearing rather than cosmetic - because every unchanged file keeps a byte-identical compressed frame across publishes, that is precisely what lets a client skip fetching it.
 
 The command writes three files: `main.zrepo`, the `main.zrepo.zsync` control file, and a `.hash`/`.size` sidecar pair (plus `.sig` when signing), matching the convention already used for `.zpa` artifacts.
 

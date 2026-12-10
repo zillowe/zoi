@@ -140,12 +140,13 @@ checks({
   - `cmd`: (string) Task alias.
   - `run`: (string or platform map) Command to execute.
   - `depends_on`: (list of string) Task aliases that must run first.
-  - `cache_files`: (list of string) Glob patterns for cache invalidation.
+  - `cache_files`: (list of string) Glob patterns, relative to the project root, of the files the task reads. `*`, `?` and `[...]` match within a name and `**` any number of directories (`src/**/*.rs`); a pattern that matches a directory (`src`, `src/**`) covers every file below it. The task is skipped ("up to date") when its command line (with the arguments given to `zoi run`), its `env` and the names and contents of those files are all what they were the last time it succeeded. When the patterns match no file, the task always runs. The cache is kept in `.zoi/cache/tasks.json`.
   - `env`: (object or platform map) Environment variables for the task.
+  - Tasks run with the project's `./.zoi/pkgs/bin` first on `PATH` (when `config.local` is true), as in `zoi dev` and the shell hook, unless the task's `env` sets `PATH` itself. A task that fails stops `zoi run`, which exits with the task's exit code ("Task 'build' exited with code 5").
 - **`environments`**: An array of environment setup objects (runnable via `zoi env <alias>`).
   - `name`: (string) Display name.
   - `cmd`: (string) Alias for `zoi env <cmd>`.
-  - `run`: (list of string or platform map) Commands to execute.
+  - `run`: (list of string or platform map) Commands to execute, with the project's `./.zoi/pkgs/bin` first on `PATH` as for tasks. The first that fails stops the setup, and `zoi env` exits with its exit code.
   - `env`: (object or platform map) Environment variables.
 - **`shell`**: Ephemeral shell configuration merged by `zoi dev`.
   - `env`: (object or platform map) Environment variables for the dev shell.
@@ -213,6 +214,7 @@ Zoi Specification v2 lockfiles are designed for absolute reproducibility. They p
       "hash": "sha512-...",
       "platform": "linux-amd64",
       "why": "direct",
+      "install_method": "pre-compiled",
       "definition_hash": "sha512-...",
       "source": {
         "kind": "registry",
@@ -230,6 +232,14 @@ Zoi Specification v2 lockfiles are designed for absolute reproducibility. They p
 }
 ```
 
+`zoi.lock` holds no path specific to your machine, so it can be committed and used by anyone:
+
+- A package from a registry is recorded by its registry source (`kind: "registry"`, `request: "#handle@repo/name[:sub]@version"`), never by the path of its recipe in your local copy of the registry. `--frozen` installs it from the registry like a normal install (a published archive when there is one).
+- A local recipe (`kind: "local"`) inside the project, such as an import's export, is recorded relative to the project root, as are `imports.*.exports` (`.zoi/imports/base/shared.pkg.lua`). A recipe outside the project keeps its absolute path.
+- `install_method` is how this install got the package: `"pre-compiled"` for a published archive, `"source"` when it was built.
+
+Lockfiles written by older versions, which recorded registry packages as `kind: "local"` with the absolute path of the recipe in the user's registry copy, are still read: such an entry is installed from its registry (`#registry@repo/name@version`).
+
 ### Verification
 
 When `zoi.lock` already exists, `zoi install` (without package names) checks the project against it after installing: every package in the lockfile must be installed in `./.zoi/pkgs` at its locked version, nothing may be installed there that the lockfile does not list, and each package's files must still hash to the value recorded when it was installed.
@@ -239,8 +249,8 @@ When `zoi.lock` already exists, `zoi install` (without package names) checks the
 ## CLI Usage
 
 - **Install project dependencies**: `zoi install` with no package names (or `zoi install --local`). Without a `zoi.lua`, a plugin's `on_project_install` hook may handle the directory instead.
-- **Enter a dev shell**: `zoi dev`. If the repository is remote, use `zoi dev --repo <url>`.
-- **Run a task**: `zoi run <alias> [args...]`. The arguments, flags included, are appended to the task's command, each quoted as one word.
+- **Enter a dev shell**: `zoi dev`. For another repository, use `zoi dev --repo <url>`; an existing local path or a `file://` URL is cloned from where it is, without going to a hosting provider.
+- **Run a task**: `zoi run <alias> [args...]`. Everything after the alias is passed to the task, flags included (even `-h`, `-y` or `--`), each appended to the task's command quoted as one word; Zoi's own options go before the alias. Without an alias, `zoi run` asks which task to run (on a terminal) or lists the tasks.
 - **Set up environment**: `zoi env <alias>`.
 - **Activate projects automatically**: add `eval "$(zoi shell --hook bash)"` (or `zsh`) or `zoi shell --hook fish | source` to your shell's startup file. In a project (found from the current directory upward), the hook puts `./.zoi/pkgs/bin` first on `PATH` when `config.local` is true and exports the `shell()` environment; leaving the project restores the previous `PATH` and variables. Outside a project it does nothing.
 - **Sync local registries**: `zoi sync --local` (pins revisions from `zoi.lua`).

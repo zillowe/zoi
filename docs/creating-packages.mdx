@@ -585,7 +585,7 @@ A system-wide package's hooks run as root: when Zoi asks for `sudo` or `doas` to
 
 ### Hook Definition
 
-Each hook can be defined as a simple list of command strings or as a platform-specific map.
+Each hook can be defined as a simple list of command strings or as a platform-specific map. A map's keys are tried in order: the full platform (`linux-amd64`), then the OS alone (`linux`), then `default`.
 
 ```lua
 hooks({
@@ -862,7 +862,7 @@ zoi package build --type <build-type> --test /path/to/your-package.pkg.lua
 **`zoi package build` Flags:**
 
 - `--type <TYPE>`: The build type to use (e.g. `source`). If omitted, Zoi chooses `pre-compiled`, then `source`, then the first listed type, once, for both the bundling and the build.
-- `--platform <PLATFORM>`: Build for a specific platform (e.g. `linux-arm64`); can be repeated. Defaults to `current`, your own platform. `all` builds every platform the package declares in `platforms` (`linux` meaning `linux-amd64` and `linux-arm64`, a `ci:<target>:<builder>` entry its target); it is an error for a package that declares none.
+- `--platform <PLATFORM>`: Build for a specific platform (e.g. `linux-arm64`); can be repeated. Defaults to `current`, your own platform. `all` builds every platform the package declares in `platforms` (`linux` meaning `linux-amd64` and `linux-arm64`, a `ci:<target>:<builder>` entry its target); it is an error for a package that declares none. When the programs or libraries staged for a platform are built for another architecture (an x86-64 binary staged for `linux-arm64`), the build warns.
 - `--no-zsa`: Skip creating the intermediate source bundle and build directly from the `.pkg.lua` file.
 - `--verbose`: Report every dependency installed for the build (with `--pure` or `--install-deps`) on its own lines: downloaded, hash and signature verified, installed. By default, on a terminal, the build environment and the build dependencies are installed as one set and shown as summary progress bars (the archives downloading, how many are ready and verified, how many are installed); warnings and errors still show in full. Output that is not a terminal, such as a CI log, always gets the full lines.
 - `--keep-zsa`: Keep the intermediate source bundle, copying it to the output directory next to the built archives, instead of discarding it. Not compatible with `--no-zsa`.
@@ -871,7 +871,7 @@ zoi package build --type <build-type> --test /path/to/your-package.pkg.lua
 - `--sign-mode <embed|file>`: How to attach the signature when `--sign` is used. Default: `embed`. The `embed` mode stores a `manifest.sig` entry inside the archive so the signature travels with it. The `file` mode writes a detached `<archive>.sig` sidecar file (legacy behavior).
 - `--test`: Run the `test()` function on each sub-package's staged files during the build; the archive is only written if it passes.
 - `--install-deps`: Automatically install build-time dependencies from other package managers (e.g. Pacman, APT, Cargo) before building.
-- `--version-override <VERSION>`: Override the package version defined in the `.pkg.lua` file.
+- `--version-override <VERSION>`: Override the package version defined in the `.pkg.lua` file. The archive records the version it was built as (the bundled `.pkg.lua` is kept as written), so it installs as that version.
 - `--method <native|bwrap|docker>`: The build method to use. Defaults to `native`. `bwrap` builds in a Bubblewrap sandbox (Linux only) and `docker` in a container (with `--image`). Both run `zoi package build` again inside, which bundles the source archive there, so `prepare()` never runs on the host; `--no-zsa` and `--keep-zsa` are passed on to it.
 - `--pure`: Build in a clean, isolated sysroot using Bubblewrap (Linux only, not compatible with `--method docker`). Zoi copies the registries you have synced into the sysroot, then installs the root package and the package's build dependencies (plus test dependencies with `--test`) into it from their prebuilt archives, so `--install-deps` is implied. The build then only sees those packages, not your host system. Dependencies are resolved for the ZoiOS sysroot, so `SYSTEM.DISTRO` is `zoios` while they are evaluated. Every build dependency must be a Zoi package (e.g. `zoi:@core/make`). Dependencies from host package managers such as `pacman:` or `native:` would be installed on the host rather than the sysroot, so Zoi rejects them before populating the sysroot. The same restriction applies for the whole build, including the build dependencies of any Zoi package that has to be built from source along the way. Everything that runs package code happens inside the sysroot: bundling the source archive (so `prepare()`, which fetches, patches and vendors the sources), the tests with `--test`, and the build itself. `prepare()` therefore only sees the sysroot's packages, never the host's tools, and must declare every tool it uses (such as `patch`, `curl` or `cargo`) as a build dependency. The sandbox runs with a minimal `/dev`, a read-only `/sys`, and network access for fetching sources, using the host's DNS configuration (`/etc/resolv.conf`, bound read-only). Its `/tmp`, where the build tree lives, is the sysroot's own directory on the host's disk rather than a memory-backed tmpfs, so large builds such as Rust fit.
 - `--root-package <SOURCE>`: The base package to install into the sysroot when using `--pure`. Defaults to `@core/base:dev`, the minimal base system plus the standard build toolchain.
@@ -895,10 +895,12 @@ Then install the built archive to ensure it works for end-users.
 zoi package install /path/to/your-package-1.0.0-linux-amd64.zpa
 ```
 
+This is the same install as `zoi install ./your-package-1.0.0-linux-amd64.zpa`: the host and scope checks, dependencies, the installed manifest and records, and a transaction, so the package can afterwards be listed, run, updated and uninstalled like any other. Installing an archive of another version of an installed package replaces it. A sub-package's archive (`name-1.0.0-1-linux-amd64.cli.zpa`) installs that sub-package.
+
 **`zoi package install` Flags:**
 
 - `--scope <user|system>`: Override the installation scope.
-- `--sub <SUB_PACKAGE...>`: For a split package, install only the specified sub-packages from the archive.
+- `--sub <SUB_PACKAGE...>`: For a split package, install the specified sub-packages from the archive (as `zoi install <archive>:<sub>` does).
 - `--yes`: Automatically answer yes to prompts.
 
 ---
