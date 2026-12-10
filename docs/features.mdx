@@ -527,16 +527,17 @@ Lists installed or all available packages.
 
 Shows a manual page in your system's `man` viewer (falling back to `info`).
 
-The argument is a package (`zoi man @core/acl`), a program it provides (`zoi man iwctl`) or a page name (`zoi man getfacl`, `zoi man ls.1`). A page name without a section picks the commands' section first, as `man` does.
+The argument is a package (`zoi man @core/acl`, `zoi man 7zip`) or a page, with its section (`zoi man zoi.1`). A name that is no package is taken as a page without its section: when there is one page by that name it is shown (`zoi man iwctl`), and when there are several (`passwd.1`, `passwd.5`) they are listed, to give the section in the name.
 
 - **Installed packages:** the pages come from the package's installed files; compressed pages (`.gz`, `.zst`) are read too.
+- **Viewing:** pages are opened with `man`; pages that only exist as the registry's rendered HTML are laid out as `man` lays out pages, bold and underlined text included, in the pager `man` uses (`$MANPAGER`, `$PAGER`, else `less`).
 - **Packages that are not installed:** the registry says which package ships a page (its `man-index.json`, synced with it), and the page comes from the registry: the rendered pages its CI publishes next to each archive (`<archive>.zpa.man.json.gz`, the same ones the website's man page viewer shows), or, for archives built before those were published, the archive itself. This needs the network.
 
 **Options:**
 
 - `--upstream`: Show the registry's page even when the package is installed.
 - `--raw`: Print the page instead of opening a viewer.
-- `--page <PAGE>`: Show a specific page of the package (e.g. `zbsdiff.3`, or `getfacl` for its section 1). Defaults to the page named after the package (or after the program asked for).
+- `--page <PAGE>`: Show a specific page of the package (e.g. `zbsdiff.3`, or `getfacl` for its section 1). Defaults to the page named after the package.
 - `-l`, `--list`: List the package's pages instead (commands first), marking the installed ones and, for split packages, the sub-package shipping each. With `--raw`, only the page names, one per line.
 
 ---

@@ -328,8 +328,10 @@ rather than risk clobbering an existing project.
 
 *man* _PACKAGE_|_PAGE_ [_OPTIONS_]::
   Show a manual page with the system *man* viewer (falling back to
-  *info*). The argument is a package, a program it provides, or a page
-  name (*getfacl*, *ls.1*). Installed packages' pages are read from their
+  *info*). The argument is a package, or a page with its section
+  (*zoi.1*). A name that is no package is taken as a page without its
+  section: its only page is shown, or, when several sections have one,
+  they are listed. Installed packages' pages are read from their
   files; other pages come from the registry, which lists the pages each
   package ships (*man-index.json*) and publishes them next to its
   archives.

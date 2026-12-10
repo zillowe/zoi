@@ -845,7 +845,8 @@ enum Commands {
 
     /// Shows a manual page: a package's, a program's, or one by name
     Man {
-        /// A package, a program it provides, or a page name (`ls`, `ls.1`)
+        /// A package, or a page (`zoi.1`; without the section, the only page
+        /// so named)
         #[arg(value_name = "ALL_PACKAGES")]
         package_name: String,
         /// Show the registry's page even when the package is installed

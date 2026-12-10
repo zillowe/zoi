@@ -48,7 +48,44 @@ pub fn run(
 ) -> Result<()> {
     let indexes = load_indexes();
 
-    if let Ok((pkg, handle)) = resolve_package_for_man(term) {
+    // A page name with its section (`zoi.1`), else a package.
+    if split_page(term).is_some() {
+        let (chosen, owners) = find_page(&indexes, term)
+            .ok_or_else(|| anyhow!("No manual page named '{term}'."))?;
+        if !upstream
+            && let Some((name, content)) = installed_page(&owners, &chosen)
+        {
+            return show_roff(&name, &content, raw);
+        }
+        return show_published(&chosen, &owners, raw);
+    }
+
+    let Some((pkg, handle)) = resolve_package(term) else {
+        // A page's name without its section: its only page, or the
+        // sections to choose from.
+        let pages = pages_named(&indexes, term);
+        return match pages.as_slice() {
+            [] => Err(anyhow!("No package or manual page named '{term}'.")),
+            [only] => {
+                let (chosen, owners) = find_page(&indexes, only)
+                    .ok_or_else(|| anyhow!("No manual page named '{only}'."))?;
+                if !upstream
+                    && let Some((name, content)) =
+                        installed_page(&owners, &chosen)
+                {
+                    return show_roff(&name, &content, raw);
+                }
+                show_published(&chosen, &owners, raw)
+            }
+            several => Err(anyhow!(
+                "'{term}' is a page in several sections: {}. Give the section \
+                 in the name, as in `zoi man {}`.",
+                several.join(", "),
+                several.first().map_or(term, String::as_str)
+            ))
+        };
+    };
+    {
         if !upstream {
             let pages = gather_manual_pages(&pkg, handle.as_deref(), false)?;
             if !pages.is_empty() {
@@ -66,31 +103,52 @@ pub fn run(
         }
         let names: Vec<String> =
             available.iter().map(|(_, page)| page.clone()).collect();
-        // `zoi man iwctl` resolves to iwd, but means iwctl's page.
-        let term_page = (page.is_none()
-            && term != pkg.name
-            && names
-                .iter()
-                .any(|p| split_page(p).is_some_and(|(stem, _)| stem == term)))
-        .then_some(term);
-        let chosen = choose_page(&names, &pkg.name, page.or(term_page))?;
+        let chosen = choose_page(&names, &pkg.name, page)?;
         let owners: Vec<Owner> = available
             .into_iter()
             .filter(|(_, p)| *p == chosen)
             .map(|(owner, _)| owner)
             .collect();
-        return show_published(&chosen, &owners, raw);
+        show_published(&chosen, &owners, raw)
     }
+}
 
-    let wanted = page.unwrap_or(term);
-    let (chosen, owners) = find_page(&indexes, wanted).ok_or_else(|| {
-        anyhow!("No package or manual page named '{wanted}'.")
-    })?;
-    if !upstream && let Some((name, content)) = installed_page(&owners, &chosen)
+/// The package named `term`, with its registry: from its recipe, else
+/// from a registry's index by its exact name.
+fn resolve_package(term: &str) -> Option<(types::Package, Option<String>)> {
+    if let Ok((pkg, _, _, _, handle, _, _)) =
+        resolve::resolve_package_and_version(term, None, true, false)
     {
-        return show_roff(&name, &content, raw);
+        return Some((pkg, handle));
     }
-    show_published(&chosen, &owners, raw)
+    let config = crate::pkg::config::read_config().ok()?;
+    registry_handles(&config).into_iter().find_map(|handle| {
+        db::find_provides(&handle, term)
+            .ok()?
+            .into_iter()
+            .find(|(pkg, _)| pkg.name == term)
+            .map(|(pkg, _)| (pkg, Some(handle)))
+    })
+}
+
+/// The pages named `stem` in any section (`iwctl` -> `iwctl.1`), commands
+/// first.
+fn pages_named(indexes: &[(String, ManIndex)], stem: &str) -> Vec<String> {
+    let mut pages: Vec<String> = indexes
+        .iter()
+        .flat_map(|(_, index)| index.packages.values())
+        .flat_map(|entry| entry.subs.values().flatten())
+        .filter(|page| split_page(page).is_some_and(|(s, _)| s == stem))
+        .cloned()
+        .collect();
+    pages.sort_by_key(|p| {
+        (
+            split_page(p).map_or(usize::MAX, |(_, s)| section_rank(s)),
+            p.clone()
+        )
+    });
+    pages.dedup();
+    pages
 }
 
 /// Lists a package's manual pages: the ones its registry publishes and the
@@ -101,8 +159,9 @@ pub fn run(
 ///
 /// Returns an error if no package matches `term`, or if it has no pages.
 pub fn list(term: &str, upstream: bool, raw: bool) -> Result<()> {
-    let (pkg, handle) = resolve_package_for_man(term)?;
     let indexes = load_indexes();
+    let (pkg, handle) = resolve_package(term)
+        .ok_or_else(|| anyhow!("No package named '{term}'."))?;
     let installed: BTreeMap<String, String> = if upstream {
         BTreeMap::new()
     } else {
@@ -871,24 +930,23 @@ fn show_with_viewer(name: &str, content: &str) -> Result<()> {
     write_stdout_lossless(content)
 }
 
-/// Shows text in a pager (`$PAGER`, else `less -R`) on a terminal, else
-/// prints it.
+/// Shows text in the pager `man` uses (`$MANPAGER`, `$PAGER`, else
+/// `less`) on a terminal, else prints it.
 ///
 /// # Errors
 ///
 /// Returns an error if the text cannot be written.
 fn show_text(text: &str) -> Result<()> {
     if io::stdout().is_terminal() {
-        let pager =
-            std::env::var("PAGER").ok().filter(|p| !p.trim().is_empty());
+        let pager = ["MANPAGER", "PAGER"].iter().find_map(|var| {
+            std::env::var(var).ok().filter(|p| !p.trim().is_empty())
+        });
         let mut cmd = if let Some(p) = &pager {
             let mut c = std::process::Command::new("sh");
             c.arg("-c").arg(p);
             c
         } else {
-            let mut c = std::process::Command::new("less");
-            c.arg("-R");
-            c
+            std::process::Command::new("less")
         };
         if let Ok(mut child) = cmd.stdin(std::process::Stdio::piped()).spawn() {
             if let Some(mut stdin) = child.stdin.take() {
@@ -998,11 +1056,11 @@ struct Style {
 }
 
 /// Lays mandoc's HTML out as text: paragraphs wrapped to `width`, indented
-/// definitions and blocks, `<pre>` as it is, bold and underline as ANSI
-/// styles when `color` is set.
-pub fn html_to_text(html: &str, color: bool, width: usize) -> String {
+/// definitions and blocks, `<pre>` as it is; with `styled`, bold and
+/// underlined text overstruck as `man` writes it.
+pub fn html_to_text(html: &str, styled: bool, width: usize) -> String {
     let mut out = Layout {
-        color,
+        styled,
         width,
         ..Layout::default()
     };
@@ -1045,8 +1103,8 @@ struct Layout {
     underline: usize,
     /// Inside `<pre>`.
     pre: bool,
-    /// Use ANSI styles.
-    color: bool,
+    /// Overstrike bold and underlined text.
+    styled: bool,
     /// The width to wrap at.
     width: usize
 }
@@ -1267,19 +1325,25 @@ impl Layout {
         let _ = writeln!(self.out, "{}{line}", " ".repeat(self.indent));
     }
 
-    /// `text` in `style`, as ANSI escapes when colored.
+    /// `text` in `style`, overstruck as `man` writes it for a pager
+    /// (`X\bX` bold, `_\bX` underlined), which pagers show bold and
+    /// underlined, or in the colors set for them (`LESS_TERMCAP_*`).
     fn paint(&self, text: &str, style: Style) -> String {
-        if !self.color || style == Style::default() {
+        if !self.styled || style == Style::default() {
             return text.to_string();
         }
-        let mut codes = Vec::new();
-        if style.bold {
-            codes.push("1");
+        let mut out = String::with_capacity(text.len() * 3);
+        for c in text.chars() {
+            if style.underline {
+                out.push_str("_\u{8}");
+            }
+            out.push(c);
+            if style.bold {
+                out.push('\u{8}');
+                out.push(c);
+            }
         }
-        if style.underline {
-            codes.push("4");
-        }
-        format!("\u{1b}[{}m{text}\u{1b}[0m", codes.join(";"))
+        out
     }
 }
 
@@ -1373,5 +1437,7 @@ mod tests {
             "{text:?}"
         );
         assert!(!text.contains('\u{0}'));
+        let styled = html_to_text("<p><b>ls</b> <i>x</i></p>", true, 80);
+        assert!(styled.contains("l\u{8}ls\u{8}s _\u{8}x"), "{styled:?}");
     }
 }
