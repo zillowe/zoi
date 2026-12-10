@@ -20,10 +20,11 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 use zoi_core::types::SourceType;
+use zoi_core::utils::FileStamp;
 use zoi_core::{cache, config, types};
 
 /// Represents a source that has been resolved to a local path.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ResolvedSource {
     /// The path to the resolved `.pkg.lua` or manifest file.
     pub path: PathBuf,
@@ -76,6 +77,114 @@ static MAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
 static CONFIRMED_UNTRUSTED_SOURCES: LazyLock<
     Mutex<std::collections::HashSet<String>>
 > = LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Identifies one evaluation of a recipe: its path, the version it was
+/// evaluated for, the scope, the sysroot and the working directory (a
+/// project's configuration is visible to recipes).
+type RecipeKey = (
+    PathBuf,
+    Option<String>,
+    String,
+    Option<PathBuf>,
+    Option<PathBuf>
+);
+
+/// One recipe evaluation [`parse_recipe`] keeps for the run.
+struct ParsedRecipe {
+    /// The recipe file's stamp when it was evaluated.
+    stamp: FileStamp,
+    /// Whether it was evaluated quietly. `quiet` only silences messages, so
+    /// a loud evaluation serves quiet requests too, but not the reverse.
+    quiet: bool,
+    /// [`zoi_core::utils::run_cache_generation`] then.
+    generation: u64,
+    /// The evaluated package.
+    pkg: types::Package
+}
+
+/// Recipe evaluations of this run.
+static PARSED_RECIPES: LazyLock<Mutex<HashMap<RecipeKey, ParsedRecipe>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Evaluates the recipe at `path` (as `zoi_lua::parser::parse_lua_package`
+/// does), reusing an earlier evaluation of this run with the same inputs
+/// while the file is unchanged.
+///
+/// Resolving one package used to evaluate its recipe up to five times
+/// (finding it, checking for an `alt` source, picking the version, then
+/// evaluating that version), and the solver resolves each package many
+/// times. A recipe written moments ago (a downloaded or test recipe) is
+/// evaluated every time, as its timestamp cannot tell a rewrite apart.
+///
+/// # Errors
+///
+/// Returns an error if the path is not UTF-8 or the recipe fails to
+/// evaluate.
+pub fn parse_recipe(
+    path: &Path,
+    version: Option<&str>,
+    scope: Option<types::Scope>,
+    quiet: bool
+) -> Result<types::Package> {
+    let path_str = path.to_str().ok_or_else(|| {
+        anyhow!("Path contains invalid UTF-8 characters: {}", path.display())
+    })?;
+    let stamp = FileStamp::of(path);
+    let generation = zoi_core::utils::run_cache_generation();
+    let key: RecipeKey = (
+        path.to_path_buf(),
+        version.map(ToString::to_string),
+        format!("{scope:?}"),
+        zoi_core::sysroot::get_sysroot(),
+        std::env::current_dir().ok()
+    );
+    if let Some(stamp) = stamp
+        && let Some(hit) = PARSED_RECIPES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .filter(|hit| {
+                hit.stamp == stamp
+                    && hit.generation == generation
+                    && (quiet || !hit.quiet)
+            })
+    {
+        return Ok(hit.pkg.clone());
+    }
+    let loaded_at = std::time::SystemTime::now();
+    let pkg =
+        zoi_lua::parser::parse_lua_package(path_str, version, scope, quiet)?;
+    if let Some(stamp) = stamp
+        && stamp.settled_before(loaded_at)
+        && FileStamp::of(path) == Some(stamp)
+    {
+        PARSED_RECIPES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                key,
+                ParsedRecipe {
+                    stamp,
+                    quiet,
+                    generation,
+                    pkg: pkg.clone()
+                }
+            );
+    }
+    Ok(pkg)
+}
+
+/// Identifies one source resolution: the source string, scope, sysroot,
+/// database root, configuration token and run cache generation.
+type SourceKey = (String, String, Option<PathBuf>, PathBuf, u64, u64);
+
+/// One registry source resolution [`resolve_source`] keeps for the run,
+/// with the stamp of the recipe it found.
+type CachedSource = (ResolvedSource, FileStamp);
+
+/// Registry source resolutions of this run.
+static RESOLVED_SOURCES: LazyLock<Mutex<HashMap<SourceKey, CachedSource>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Splits a source string that explicitly points to a file into its components.
 fn split_explicit_file_source(
@@ -439,17 +548,7 @@ fn find_package_in_db(
         registry_db_path: &Path,
         quiet: bool
     ) -> Result<FoundPackage> {
-        let pkg: types::Package = zoi_lua::parser::parse_lua_package(
-            path.to_str().ok_or_else(|| {
-                anyhow!(
-                    "Path contains invalid UTF-8 characters: {}",
-                    path.display()
-                )
-            })?,
-            None,
-            None,
-            quiet
-        )?;
+        let pkg: types::Package = parse_recipe(&path, None, None, quiet)?;
         let major_repo = repo_name
             .split('/')
             .next()
@@ -703,18 +802,10 @@ fn find_package_in_db(
                         && e.file_name().to_string_lossy().ends_with(".pkg.lua")
                 })
             {
-                if let Ok(pkg) = zoi_lua::parser::parse_lua_package(
-                    entry.path().to_str().ok_or_else(|| {
-                        anyhow!(
-                            "Path contains invalid UTF-8 characters: {}",
-                            entry.path().display()
-                        )
-                    })?,
-                    None,
-                    None,
-                    true
-                ) && default_install_provides(&pkg)
-                    .is_some_and(|provides| provides.contains(&request.name))
+                if let Ok(pkg) = parse_recipe(entry.path(), None, None, true)
+                    && default_install_provides(&pkg).is_some_and(|provides| {
+                        provides.contains(&request.name)
+                    })
                 {
                     let major_repo = repo_name
                         .split('/')
@@ -1426,17 +1517,7 @@ pub fn resolve_requested_version_spec(
     };
 
     let resolved_source = resolve_source(source_str, scope, quiet, yes)?;
-    let mut pkg = zoi_lua::parser::parse_lua_package(
-        resolved_source.path.to_str().ok_or_else(|| {
-            anyhow!(
-                "Path contains invalid UTF-8 characters: {}",
-                resolved_source.path.display()
-            )
-        })?,
-        None,
-        scope,
-        quiet
-    )?;
+    let mut pkg = parse_recipe(&resolved_source.path, None, scope, quiet)?;
 
     if let Some(repo_name) = resolved_source.repo_name {
         pkg.repo = repo_name;
@@ -1483,10 +1564,55 @@ pub fn resolve_source(
     quiet: bool,
     yes: bool
 ) -> Result<ResolvedSource> {
-    let config = config::read_config().unwrap_or_default();
+    let (config, config_token) =
+        config::read_config_versioned().unwrap_or_default();
     let max_depth = config.max_resolution_depth.unwrap_or(7);
-    let resolved =
-        resolve_source_recursive(source, 0, max_depth, scope, quiet)?;
+    // Registry lookups are reused for the run: the solver resolves the same
+    // sources many times. The key holds everything the lookup reads (the
+    // configuration's state through its token); a result is reused only
+    // while its recipe is unchanged.
+    let key = config_token
+        .zip(get_db_root().ok())
+        .map(|(token, db_root)| {
+            (
+                source.to_string(),
+                format!("{scope:?}"),
+                zoi_core::sysroot::get_sysroot(),
+                db_root,
+                token,
+                zoi_core::utils::run_cache_generation()
+            )
+        });
+    let cached = key.as_ref().and_then(|key| {
+        RESOLVED_SOURCES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .filter(|(hit, stamp)| FileStamp::of(&hit.path) == Some(*stamp))
+            .map(|(hit, _)| hit.clone())
+    });
+    let resolved = if let Some(hit) = cached {
+        hit
+    } else {
+        let loaded_at = std::time::SystemTime::now();
+        let resolved =
+            resolve_source_recursive(source, 0, max_depth, scope, quiet)?;
+        if let Some(key) = key
+            && matches!(
+                resolved.source_type,
+                SourceType::OfficialRepo | SourceType::UntrustedRepo(_)
+            )
+            && resolved.sharable_manifest.is_none()
+            && let Some(stamp) = FileStamp::of(&resolved.path)
+            && stamp.settled_before(loaded_at)
+        {
+            RESOLVED_SOURCES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, (resolved.clone(), stamp));
+        }
+        resolved
+    };
 
     if !quiet {
         let confirmation_key = match &resolved.source_type {
@@ -1558,7 +1684,8 @@ pub fn resolve_package_and_version(
     let key = (
         source_str.to_string(),
         format!("{scope:?}"),
-        zoi_core::sysroot::get_sysroot()
+        zoi_core::sysroot::get_sysroot(),
+        zoi_core::utils::run_cache_generation()
     );
     let cache = RESOLVED_PACKAGES.get_or_init(Mutex::default);
     // A recipe fetched from a URL can live in a temporary file that is gone
@@ -1614,9 +1741,10 @@ pub type ResolvedPackage = (
     Option<String>
 );
 
-/// Packages resolved during this run, keyed by source, scope and sysroot.
+/// Packages resolved during this run, keyed by source, scope, sysroot and
+/// run cache generation (a sync or configuration write starts a new one).
 static RESOLVED_PACKAGES: std::sync::OnceLock<
-    Mutex<HashMap<(String, String, Option<PathBuf>), ResolvedPackage>>
+    Mutex<HashMap<(String, String, Option<PathBuf>, u64), ResolvedPackage>>
 > = std::sync::OnceLock::new();
 
 /// [`resolve_package_and_version`] without the per-run cache.
@@ -1633,17 +1761,7 @@ fn resolve_package_and_version_uncached(
     let pkg_lua_path = resolved_source.path.clone();
     let git_sha = resolved_source.git_sha.clone();
 
-    let pkg_template = zoi_lua::parser::parse_lua_package(
-        resolved_source.path.to_str().ok_or_else(|| {
-            anyhow!(
-                "Path contains invalid UTF-8 characters: {}",
-                resolved_source.path.display()
-            )
-        })?,
-        None,
-        scope,
-        quiet
-    )?;
+    let pkg_template = parse_recipe(&resolved_source.path, None, scope, quiet)?;
 
     let mut pkg_with_repo = pkg_template;
     if let Some(repo_name) = resolved_source.repo_name.clone() {
@@ -1672,13 +1790,8 @@ fn resolve_package_and_version_uncached(
     };
     let version_string = pin.version.clone();
 
-    let mut pkg = zoi_lua::parser::parse_lua_package(
-        resolved_source.path.to_str().ok_or_else(|| {
-            anyhow!(
-                "Path contains invalid UTF-8 characters: {}",
-                resolved_source.path.display()
-            )
-        })?,
+    let mut pkg = parse_recipe(
+        &resolved_source.path,
         Some(&version_string),
         scope,
         quiet
@@ -2041,17 +2154,8 @@ fn resolve_source_recursive(
         find_package_in_db(&request, quiet)?
     };
 
-    let pkg_for_alt_check = zoi_lua::parser::parse_lua_package(
-        resolved_source.path.to_str().ok_or_else(|| {
-            anyhow!(
-                "Path contains invalid UTF-8 characters: {}",
-                resolved_source.path.display()
-            )
-        })?,
-        None,
-        scope,
-        quiet
-    )?;
+    let pkg_for_alt_check =
+        parse_recipe(&resolved_source.path, None, scope, quiet)?;
 
     if let Some(alt_source) = pkg_for_alt_check.alt {
         println!("Found 'alt' source. Resolving from: {}", alt_source.cyan());

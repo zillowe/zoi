@@ -2044,10 +2044,16 @@ fn sync_registry(
                             reg.handle
                         );
                         let _ = fs::remove_file(&temp_db_path);
-                    } else if fs::rename(&temp_db_path, &db_path).is_ok() {
-                        db_downloaded = true;
-                        if verbose {
-                            println!("Successfully downloaded pre-indexed DB.");
+                    } else {
+                        // No connection may stay open on the file replaced.
+                        db::close_cached_connections();
+                        if fs::rename(&temp_db_path, &db_path).is_ok() {
+                            db_downloaded = true;
+                            if verbose {
+                                println!(
+                                    "Successfully downloaded pre-indexed DB."
+                                );
+                            }
                         }
                     }
                 } else {
@@ -2256,6 +2262,7 @@ pub fn run_local(
     force: bool,
     frozen: bool
 ) -> Result<()> {
+    let _caches = RunCacheReset::new();
     let local_db_root = zoi_core::sysroot::apply_sysroot(
         std::env::current_dir()?
             .join(".zoi")
@@ -2455,6 +2462,28 @@ pub fn run_local(
     Ok(())
 }
 
+/// Drops the run-scoped caches (pooled database connections, parsed
+/// configuration and recipes, resolved sources) when created and when
+/// dropped, so a sync neither replaces a database under an open connection
+/// nor leaves lookups later in the run reading what it replaced.
+struct RunCacheReset;
+
+impl RunCacheReset {
+    /// Drops the caches and returns the guard that drops them again.
+    fn new() -> Self {
+        db::close_cached_connections();
+        core_utils::invalidate_run_caches();
+        Self
+    }
+}
+
+impl Drop for RunCacheReset {
+    fn drop(&mut self) {
+        db::close_cached_connections();
+        core_utils::invalidate_run_caches();
+    }
+}
+
 /// The database root a global sync writes to: `ZOI_DB_DIR` when it is set
 /// and no scope was asked for (as package resolution reads it), else the
 /// scope's database directory. Never a project's `.zoi/pkgs/db`: that one
@@ -2513,6 +2542,7 @@ pub fn run(
     force: bool,
     scope: Option<types::Scope>
 ) -> Result<()> {
+    let _caches = RunCacheReset::new();
     let merged_config = config::read_config()?;
     if force {
         println!(
@@ -2559,6 +2589,7 @@ pub fn run(
                 if verbose {
                     println!("Removing database: {}", db_file.display());
                 }
+                db::close_cached_connections();
                 std::fs::remove_file(&db_file)?;
             }
             let clone_dir = db_root.join(&reg.handle);

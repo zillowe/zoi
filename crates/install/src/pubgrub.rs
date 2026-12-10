@@ -277,13 +277,7 @@ fn parse_recipe_cached(
     {
         return Some(pkg.clone());
     }
-    let pkg = zoi_lua::parser::parse_lua_package(
-        &path.to_string_lossy(),
-        None,
-        scope,
-        true
-    )
-    .ok()?;
+    let pkg = resolve::parse_recipe(path, None, scope, true).ok()?;
     cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

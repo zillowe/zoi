@@ -383,3 +383,26 @@ fn usrroot_paths_expand_without_a_doubled_slash() {
         format!("{}/usr/bin/zoi", root.path().display())
     );
 }
+
+#[test]
+fn file_cache_rereads_a_file_rewritten_moments_ago() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().expect("temporary directory should exist");
+    let path = dir.path().join("value.txt");
+    let cache = zoi_core::utils::FileCache::<String>::new();
+    let read = || {
+        cache.get_or_load(&path, || {
+            fs::read_to_string(&path).map_err(|e| e.to_string())
+        })
+    };
+
+    fs::write(&path, "one").expect("file should be written");
+    assert_eq!(read().expect("file should be read"), "one");
+    // Same length, written within the file system's timestamp granularity:
+    // only the settle window tells the two versions apart.
+    fs::write(&path, "two").expect("file should be written");
+    assert_eq!(read().expect("file should be read"), "two");
+    fs::remove_file(&path).expect("file should be removed");
+    assert!(read().is_err());
+}

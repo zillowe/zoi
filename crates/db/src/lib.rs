@@ -5,10 +5,12 @@
 //! advisories.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use zoi_core::types;
 use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
 
@@ -123,6 +125,190 @@ fn open_path(db_path: &std::path::Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// An idle read-only connection kept for reuse.
+struct PooledConnection {
+    /// The connection.
+    conn: Connection,
+    /// The file it was opened on.
+    file: FileId,
+    /// [`POOL_GENERATION`] when it was opened.
+    generation: u64
+}
+
+/// Identity of a database file: device and inode. A database replaced by
+/// another file at the same path (a downloaded index renamed into place, a
+/// test's new temporary database) has a different one.
+type FileId = (u64, u64);
+
+/// Idle read-only connections, by database path. A connection is taken out
+/// while in use, so it is never shared between threads.
+static READ_POOL: Mutex<Option<HashMap<PathBuf, Vec<PooledConnection>>>> =
+    Mutex::new(None);
+
+/// Bumped by [`close_cached_connections`]; connections opened before are
+/// closed instead of returned to the pool.
+static POOL_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// At most this many idle connections are kept per database.
+const POOL_IDLE_LIMIT: usize = 8;
+
+/// Closes the idle read connections the query functions keep open. Call it
+/// before replacing or removing a database file, which must not happen
+/// under an open connection.
+pub fn close_cached_connections() {
+    POOL_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let mut pool = READ_POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *pool = None;
+}
+
+/// The identity of the file at `path`, or `None` when there is none.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Opens `path` read-only for queries, migrating it first (read-write) when
+/// its schema is out of date. Falls back to a read-write connection when a
+/// read-only one cannot be opened (a WAL database whose `-shm` file cannot
+/// be created read-only).
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be opened or migrated.
+fn open_read_only(path: &Path) -> Result<Connection> {
+    let open = || -> Result<Connection> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn)
+    };
+    let current = open().and_then(|conn| {
+        let version = schema_version(&conn)?;
+        Ok((conn, version))
+    });
+    let conn = match current {
+        Ok((conn, version)) if version >= SCHEMA_VERSION => conn,
+        Ok((conn, _)) => {
+            drop(conn);
+            let writer = open_path(path)?;
+            setup_schema(&writer)?;
+            drop(writer);
+            open()?
+        }
+        Err(_) => {
+            let writer = open_path(path)?;
+            setup_schema(&writer)?;
+            writer
+        }
+    };
+    conn.set_prepared_statement_cache_capacity(64);
+    Ok(conn)
+}
+
+/// A connection for read-only queries, from [`read_connection`]. Dropping
+/// it returns a pooled connection to the pool.
+struct ReadConnection {
+    /// The pooled connection and the path of its database (taken when the
+    /// value is dropped). Exactly one of `pooled` and `owned` is set.
+    pooled: Option<(PooledConnection, PathBuf)>,
+    /// A connection that is not pooled (where file identities are not
+    /// available, or the database was just created).
+    owned: Option<Connection>
+}
+
+impl std::ops::Deref for ReadConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match (&self.pooled, &self.owned) {
+            (Some((pooled, _)), _) => &pooled.conn,
+            (None, Some(conn)) => conn,
+            // Constructed with exactly one of the two.
+            (None, None) => unreachable!("ReadConnection without connection")
+        }
+    }
+}
+
+impl Drop for ReadConnection {
+    fn drop(&mut self) {
+        let Some((pooled, path)) = self.pooled.take() else {
+            return;
+        };
+        if POOL_GENERATION.load(Ordering::SeqCst) != pooled.generation {
+            return;
+        }
+        let mut pool = READ_POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idle = pool
+            .get_or_insert_with(HashMap::new)
+            .entry(path)
+            .or_default();
+        if idle.len() < POOL_IDLE_LIMIT {
+            idle.push(pooled);
+        }
+    }
+}
+
+/// A connection for read-only queries against the database of registry
+/// `registry_handle` (resolved as [`open_connection`] does).
+///
+/// An idle pooled connection is reused while the file at the path is the
+/// one it was opened on; otherwise a read-only one is opened. A database
+/// that does not exist yet is created with its schema, as
+/// [`open_connection`] does.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be opened.
+fn read_connection(registry_handle: &str) -> Result<ReadConnection> {
+    let path = get_db_path(registry_handle)?;
+    #[cfg(unix)]
+    {
+        if let Some(file) = file_id(&path) {
+            let generation = POOL_GENERATION.load(Ordering::SeqCst);
+            let idle = {
+                let mut pool = READ_POOL
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pool.as_mut().and_then(|map| {
+                    let idle = map.get_mut(&path)?;
+                    // Connections to a replaced file or from before a
+                    // `close_cached_connections` are closed.
+                    idle.retain(|p| {
+                        p.file == file && p.generation == generation
+                    });
+                    idle.pop()
+                })
+            };
+            let pooled = match idle {
+                Some(pooled) => pooled,
+                None => PooledConnection {
+                    conn: open_read_only(&path)?,
+                    file,
+                    generation
+                }
+            };
+            return Ok(ReadConnection {
+                pooled: Some((pooled, path)),
+                owned: None
+            });
+        }
+    }
+    let conn = open_path(&path)?;
+    setup_schema(&conn)?;
+    Ok(ReadConnection {
+        pooled: None,
+        owned: Some(conn)
+    })
+}
+
 /// Initializes or migrates the Zoi registry metadata schema.
 ///
 /// Schema Highlights:
@@ -133,7 +319,63 @@ fn open_path(db_path: &std::path::Path) -> Result<Connection> {
 ///
 /// FTS5 Search: Uses `SQLite`'s virtual tables for sub-millisecond full-text
 /// search across thousands of package descriptions and tags.
+///
+/// The migration runs only when the database's `PRAGMA user_version` is
+/// older than [`SCHEMA_VERSION`], inside an immediate transaction, so an
+/// up-to-date database is only read: a query or a dry run writes nothing.
 fn setup_schema(conn: &Connection) -> Result<()> {
+    if schema_version(conn)? >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match migrate_locked(conn) {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// The version of Zoi's schema a database was last migrated to. Bump it
+/// whenever [`migrate`] changes, so existing databases run it again.
+const SCHEMA_VERSION: i64 = 1;
+
+/// The schema version recorded in the database (`PRAGMA user_version`; 0
+/// for a new database or one only older Zoi versions have used).
+///
+/// # Errors
+///
+/// Returns an error if the pragma cannot be read.
+fn schema_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+/// Runs [`migrate`] inside the transaction [`setup_schema`] opened, unless
+/// another process finished it meanwhile, and records [`SCHEMA_VERSION`].
+///
+/// # Errors
+///
+/// Returns an error if a migration step fails.
+fn migrate_locked(conn: &Connection) -> Result<()> {
+    if schema_version(conn)? >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    migrate(conn)?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+/// Creates the schema, or brings one an older Zoi left up to date. Every
+/// step is idempotent.
+///
+/// # Errors
+///
+/// Returns an error if a migration step fails.
+fn migrate(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS packages (
             id INTEGER PRIMARY KEY,
@@ -275,6 +517,13 @@ fn setup_schema(conn: &Connection) -> Result<()> {
     )?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_packages_repo ON packages(repo)",
+        []
+    )?;
+    // The resolver's lookups (`get_all_versions`, `get_package_dependencies`,
+    // `get_package_id`) filter on these columns.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_packages_lookup ON packages(name, \
+         repo, sub_package, version)",
         []
     )?;
 
@@ -624,12 +873,14 @@ pub fn get_package_id(
     repo: &str,
     registry: &str
 ) -> Result<i64> {
-    let id = conn.query_row(
-        "SELECT id FROM packages WHERE name = ?1 AND sub_package IS ?2 AND \
-         repo = ?3 AND registry IS ?4 ORDER BY id DESC LIMIT 1",
-        params![name, sub_package, repo, registry],
-        |row| row.get(0)
-    )?;
+    let id = conn
+        .prepare_cached(
+            "SELECT id FROM packages WHERE name = ?1 AND sub_package IS ?2 \
+             AND repo = ?3 AND registry IS ?4 ORDER BY id DESC LIMIT 1"
+        )?
+        .query_row(params![name, sub_package, repo, registry], |row| {
+            row.get(0)
+        })?;
     Ok(id)
 }
 
@@ -708,7 +959,7 @@ pub fn get_package_version_from_db(
     sub_package: Option<&str>,
     repo: &str
 ) -> Result<Option<(Option<String>, Option<String>)>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let Ok(pkg_id) =
         get_package_id(&conn, name, sub_package, repo, registry_handle)
     else {
@@ -734,7 +985,7 @@ pub fn get_package_hash_from_db(
     sub_package: Option<&str>,
     repo: &str
 ) -> Result<Option<String>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let Ok(pkg_id) =
         get_package_id(&conn, name, sub_package, repo, registry_handle)
     else {
@@ -762,8 +1013,8 @@ pub fn get_package_sizes_from_db(
     name: &str,
     sub_package: Option<&str>
 ) -> Result<Option<(u64, u64)>> {
-    let conn = open_connection(registry_handle)?;
-    let mut stmt = conn.prepare(
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare_cached(
         "SELECT archive_size, installed_size FROM packages WHERE name = ?1 \
          AND (sub_package IS ?2) AND archive_size IS NOT NULL LIMIT 1"
     )?;
@@ -794,14 +1045,15 @@ pub fn get_package_files_from_db(
     sub_package: Option<&str>,
     repo: &str
 ) -> Result<Option<Vec<String>>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let Ok(pkg_id) =
         get_package_id(&conn, name, sub_package, repo, registry_handle)
     else {
         return Ok(None);
     };
-    let mut stmt =
-        conn.prepare("SELECT path FROM package_files WHERE package_id = ?1")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT path FROM package_files WHERE package_id = ?1"
+    )?;
     let rows = stmt.query_map(params![pkg_id], |row| row.get(0))?;
     let mut files = Vec::new();
     for row in rows {
@@ -836,7 +1088,7 @@ pub struct CompletionEntry {
 pub fn get_packages_for_completion(
     registry_handle: &str
 ) -> Result<Vec<CompletionEntry>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let mut stmt = conn.prepare(
         "SELECT name, repo, description, sub_package FROM packages ORDER BY \
          name"
@@ -917,7 +1169,7 @@ pub fn update_advisory(
 pub fn list_all_advisories(
     registry_handle: &str
 ) -> Result<Vec<(types::Advisory, String)>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let mut stmt = conn.prepare(
         "SELECT id, package, sub_package, summary, severity, cvss, \
          affected_range, fixed_in, description, references_json, repo FROM \
@@ -997,7 +1249,7 @@ pub fn get_advisories_for_package_in_repo(
     package_name: &str,
     sub_package: Option<&str>
 ) -> Result<Vec<types::Advisory>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
 
     let sub_filter = if sub_package.is_some() {
         "(sub_package IS ?2 OR sub_package IS NULL)"
@@ -1481,7 +1733,7 @@ pub fn find_provides(
     registry_handle: &str,
     term: &str
 ) -> Result<Vec<(types::Package, String)>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
 
     let mut stmt = conn.prepare(
         "SELECT name, repo, version, description, package_type, tags, bins, \
@@ -1755,7 +2007,7 @@ pub fn search_packages(
     registry_handle: &str,
     term: &str
 ) -> Result<Vec<types::Package>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let mut stmt = conn.prepare(
         "SELECT name, repo, version, description, package_type, tags, \
          license, sub_package, revision, epoch 
@@ -1820,7 +2072,7 @@ pub fn search_files(
     registry_handle: &str,
     term: &str
 ) -> Result<Vec<(types::Package, String)>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let like_query = format!("%{term}%");
 
     let has_fts = conn
@@ -1914,7 +2166,7 @@ pub fn search_files(
 /// Returns an error if the database connection cannot be opened or the query
 /// fails.
 pub fn list_all_packages(registry_handle: &str) -> Result<Vec<types::Package>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let mut stmt = conn.prepare(
         "SELECT name, repo, version, description, package_type, tags, \
          license, sub_package, scope, registry, reason, revision, epoch FROM \
@@ -2004,7 +2256,7 @@ pub fn get_indexed_package(
     repo: &str,
     name: &str
 ) -> Result<Option<types::Package>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let path = format!("{repo}/{name}/{name}.pkg.lua");
     let json: Option<String> = conn
         .query_row(
@@ -2028,8 +2280,8 @@ pub fn get_all_versions(
     name: &str,
     repo: &str
 ) -> Result<Vec<String>> {
-    let conn = open_connection(registry_handle)?;
-    let mut stmt = conn.prepare(
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare_cached(
         "SELECT version FROM packages WHERE name = ?1 AND repo = ?2"
     )?;
     let rows = stmt.query_map(params![name, repo], |row| row.get(0))?;
@@ -2053,8 +2305,8 @@ pub fn get_package_dependencies(
     sub_package: Option<&str>,
     repo: &str
 ) -> Result<Option<String>> {
-    let conn = open_connection(registry_handle)?;
-    let mut stmt = conn.prepare(
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare_cached(
         "SELECT dependencies FROM packages 
          WHERE name = ?1 AND version = ?2 AND (sub_package IS ?3) AND repo = ?4",
     )?;
@@ -2092,7 +2344,7 @@ pub struct RuntimeDependencyEntry {
 pub fn list_runtime_dependencies(
     registry_handle: &str
 ) -> Result<Vec<RuntimeDependencyEntry>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let mut stmt = conn.prepare(
         "SELECT repo, name, sub_package, version, dependencies FROM packages"
     )?;
@@ -2131,7 +2383,7 @@ pub fn get_dependents(
     target_package_name: &str,
     target_sub_package: Option<&str>
 ) -> Result<Vec<types::Package>> {
-    let conn = open_connection(registry_handle)?;
+    let conn = read_connection(registry_handle)?;
     let mut stmt = conn.prepare(
         "SELECT name, repo, version, description, package_type, tags, \
          license, sub_package, scope, registry, reason, revision, epoch, \

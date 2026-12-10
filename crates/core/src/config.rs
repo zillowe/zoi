@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -9,7 +10,9 @@ use serde_yaml::Value;
 
 use crate::sysroot::apply_sysroot;
 use crate::types::{Config, Registry, RepoConfig};
-use crate::utils::{get_db_root, get_user_config_dir, get_user_data_dir};
+use crate::utils::{
+    FileCache, FileStamp, get_db_root, get_user_config_dir, get_user_data_dir
+};
 
 /// Returns the default registry URL for Zoi.
 ///
@@ -118,6 +121,7 @@ pub fn write_detected_package_managers(
         fs::create_dir_all(parent)?;
     }
     fs::write(path, serde_yaml::to_string(detected)?)?;
+    crate::utils::invalidate_run_caches();
     Ok(())
 }
 
@@ -206,12 +210,19 @@ fn get_remote_policy_cache_path() -> PathBuf {
 }
 
 /// Reads a YAML value from the specified path.
+///
+/// The parsed value is reused for the run while the file is unchanged (see
+/// [`FileCache`]): [`configured_value`] runs for every recipe evaluated.
 fn read_yaml_value(path: &Path) -> Result<Value> {
-    if !path.exists() {
-        return Ok(Value::Null);
-    }
-    let content = fs::read_to_string(path)?;
-    serde_yaml::from_str(&content).map_err(Into::into)
+    /// Parsed YAML files, by path.
+    static YAML_VALUES: FileCache<Value> = FileCache::new();
+    YAML_VALUES.get_or_load(path, || {
+        if !path.exists() {
+            return Ok(Value::Null);
+        }
+        let content = fs::read_to_string(path)?;
+        serde_yaml::from_str(&content).map_err(Into::into)
+    })
 }
 
 /// Reads a Zoi configuration from the specified path.
@@ -238,7 +249,144 @@ fn read_config_from_path(path: &Path) -> Result<Config> {
 /// # Errors
 ///
 /// Returns an error if any of the configuration files cannot be read or parsed.
+///
+/// The merged configuration is reused for the rest of the run while none of
+/// the files it came from changed (see [`read_config_versioned`]).
 pub fn read_config() -> Result<Config> {
+    read_config_versioned().map(|(config, _)| config)
+}
+
+/// A merged configuration [`read_config`] keeps for the run.
+struct CachedConfig {
+    /// The paths of the files it was merged from, with their stamps then.
+    /// The first [`config_input_paths`] entries are those paths; a last one
+    /// may follow, the default registry's `repo.yaml`.
+    inputs: Vec<(PathBuf, Option<FileStamp>)>,
+    /// When the files were read.
+    loaded_at: std::time::SystemTime,
+    /// [`crate::utils::run_cache_generation`] when they were read.
+    generation: u64,
+    /// The merged configuration.
+    config: Config
+}
+
+/// The merged configurations of this run, one per set of input paths (the
+/// working directory, sysroot and environment decide those paths).
+static CONFIG_CACHE: Mutex<Vec<CachedConfig>> = Mutex::new(Vec::new());
+
+/// Where [`config_input_paths`] puts the database root.
+const DB_ROOT_INPUT: usize = 5;
+
+/// At most this many merged configurations are kept.
+const CONFIG_CACHE_LIMIT: usize = 8;
+
+/// The files [`read_config`] reads, plus the database root its fallback
+/// `repo.yaml` lives under (part of the key, never stamped as a file).
+fn config_input_paths() -> Result<Vec<PathBuf>> {
+    Ok(vec![
+        get_system_config_path(),
+        get_user_config_path()?,
+        get_project_config_path()?,
+        get_remote_policy_cache_path(),
+        get_detected_package_managers_path()?,
+        get_db_root()?,
+    ])
+}
+
+/// [`read_config`], with a token identifying the files it was merged from
+/// and their state: two calls returning the same `Some` token returned the
+/// same configuration, so callers can key their own run caches by it.
+/// `None` when a file changed too recently for its state to be trusted.
+///
+/// # Errors
+///
+/// Returns an error if any of the configuration files cannot be read or parsed.
+pub fn read_config_versioned() -> Result<(Config, Option<u64>)> {
+    let paths = config_input_paths()?;
+    let generation = crate::utils::run_cache_generation();
+    {
+        let cache = CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = cache.iter().find(|entry| {
+            entry.generation == generation
+                && entry.inputs.len() >= paths.len()
+                && entry.inputs.iter().zip(&paths).all(|((p, _), q)| p == q)
+        }) && let Some(token) = inputs_token(&hit.inputs, hit.loaded_at)
+        {
+            return Ok((hit.config.clone(), Some(token)));
+        }
+    }
+
+    let loaded_at = std::time::SystemTime::now();
+    let mut inputs: Vec<(PathBuf, Option<FileStamp>)> = paths
+        .iter()
+        .map(|path| (path.clone(), FileStamp::of(path)))
+        .collect();
+    let config = read_config_uncached()?;
+    if let Some(handle) = config
+        .default_registry
+        .as_ref()
+        .map(|reg| reg.handle.as_str())
+        .filter(|handle| !handle.is_empty())
+        && let Some(db_root) = paths.last()
+    {
+        let repo_yaml = db_root.join(handle).join("repo.yaml");
+        let stamp = FileStamp::of(&repo_yaml);
+        inputs.push((repo_yaml, stamp));
+    }
+    // Stamped before reading: a file changed meanwhile fails the check.
+    let token = inputs_token(&inputs, loaded_at);
+    if token.is_some() {
+        let mut cache = CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|entry| {
+            entry.inputs.len() < paths.len()
+                || !entry.inputs.iter().zip(&paths).all(|((p, _), q)| p == q)
+        });
+        if cache.len() >= CONFIG_CACHE_LIMIT {
+            cache.remove(0);
+        }
+        cache.push(CachedConfig {
+            inputs,
+            loaded_at,
+            generation,
+            config: config.clone()
+        });
+    }
+    Ok((config, token))
+}
+
+/// A token for the state of `inputs` (each path with the stamp recorded at
+/// `loaded_at`), or `None` when a file's stamp changed since or the file
+/// changed too shortly before `loaded_at` to be trusted. The database root
+/// (a directory) is only part of the key.
+fn inputs_token(
+    inputs: &[(PathBuf, Option<FileStamp>)],
+    loaded_at: std::time::SystemTime
+) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    for (index, (path, recorded)) in inputs.iter().enumerate() {
+        path.hash(&mut hasher);
+        if index == DB_ROOT_INPUT {
+            continue;
+        }
+        let current = FileStamp::of(path);
+        if current != *recorded
+            || current.is_some_and(|s| !s.settled_before(loaded_at))
+        {
+            return None;
+        }
+        current.hash(&mut hasher);
+    }
+    Some(hasher.finish())
+}
+
+/// Reads and merges the configuration files (see [`read_config`]), without
+/// the run cache.
+fn read_config_uncached() -> Result<Config> {
     let system_path = get_system_config_path();
     let system_val = read_yaml_value(&system_path)?;
     let user_val = read_yaml_value(&get_user_config_path()?)?;
@@ -371,6 +519,19 @@ pub fn read_config() -> Result<Config> {
         merged_cfg.jobs = user_cfg.jobs;
     } else {
         merged_cfg.jobs = system_cfg.jobs;
+    }
+
+    // Locked along with `jobs`: both say how much Zoi does at once.
+    if project_val.get("download_jobs").is_some()
+        && !system_policy.jobs_unoverridable
+    {
+        merged_cfg.download_jobs = project_cfg.download_jobs;
+    } else if user_val.get("download_jobs").is_some()
+        && !system_policy.jobs_unoverridable
+    {
+        merged_cfg.download_jobs = user_cfg.download_jobs;
+    } else {
+        merged_cfg.download_jobs = system_cfg.download_jobs;
     }
 
     if project_val.get("protect_db").is_some()
@@ -647,6 +808,7 @@ pub fn write_user_config(config: &Config) -> Result<()> {
     fs::create_dir_all(parent_dir)?;
     let content = serde_yaml::to_string(config)?;
     fs::write(config_path, content)?;
+    crate::utils::invalidate_run_caches();
     Ok(())
 }
 
@@ -1272,16 +1434,23 @@ pub fn remove_added_registry(handle_or_url: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if `repo.yaml` is not found or cannot be parsed.
+///
+/// The parsed file is reused for the run while it is unchanged (see
+/// [`FileCache`]): resolution reads it for every package it looks up.
 pub fn read_repo_config(db_path: &Path) -> Result<RepoConfig> {
+    /// Parsed `repo.yaml` files, by path.
+    static REPO_CONFIGS: FileCache<RepoConfig> = FileCache::new();
     let config_path = crate::utils::safe_join(db_path, Path::new("repo.yaml"))?;
-    if !config_path.exists() {
-        return Err(anyhow!(
-            "repo.yaml not found in the root of the package database."
-        ));
-    }
-    let content = fs::read_to_string(config_path)?;
-    let config: RepoConfig = serde_yaml::from_str(&content)?;
-    Ok(config)
+    REPO_CONFIGS.get_or_load(&config_path, || {
+        if !config_path.exists() {
+            return Err(anyhow!(
+                "repo.yaml not found in the root of the package database."
+            ));
+        }
+        let content = fs::read_to_string(&config_path)?;
+        let config: RepoConfig = serde_yaml::from_str(&content)?;
+        Ok(config)
+    })
 }
 
 /// Reads the user-specific configuration.
@@ -1358,6 +1527,7 @@ pub fn sync_remote_policy() -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     fs::write(cache_path, policy_content)?;
+    crate::utils::invalidate_run_caches();
 
     println!(
         "{}",

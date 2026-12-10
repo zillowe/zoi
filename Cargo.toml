@@ -173,8 +173,11 @@ regex = { version = "1.13.2", default-features = false, features = [
     "perf",
     "unicode",
 ] }
+# `http2`: archives from one host share a connection (negotiated over ALPN,
+# HTTP/1.1 otherwise).
 reqwest = { version = "0.13.5", default-features = false, features = [
     "blocking",
+    "http2",
     "json",
     "rustls",
 ] }
@@ -235,6 +238,7 @@ sevenz-rust2 = { version = "0.27.0", default-features = false, features = [
 phf = { version = "0.14.0", default-features = false, features = ["std"] }
 rusqlite = { version = "0.43.0", default-features = false, features = [
     "bundled",
+    "cache",
 ] }
 glob = { version = "0.3.4", default-features = false }
 pubgrub = { version = "0.4.0", default-features = false }

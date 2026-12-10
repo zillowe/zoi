@@ -14,32 +14,101 @@ use crossterm::tty::IsTty;
 use nix;
 use sha2::{Digest, Sha512};
 
-/// Creates an HTTP client with Zoi's default configuration.
+/// How long connecting to a server (DNS, TCP and TLS) may take. A dead host or
+/// mirror fails this fast instead of holding a download slot for a whole
+/// stall timeout.
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long one step of a metadata request may take: waiting for the
+/// response headers, and reading the whole body with `text()`, `bytes()` or
+/// `json()`. Those bodies are small (hashes, sizes, file lists, repo.yaml),
+/// so this bounds the request as a whole.
+pub const HTTP_METADATA_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// How long a streamed download may go without receiving a single byte
+/// before it is given up as stalled. A download that is slow but still
+/// progressing is never cut off, however long it takes.
+pub const HTTP_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The builder both of Zoi's HTTP clients start from: rustls, HTTP/2 when
+/// the server offers it over ALPN (HTTP/1.1 otherwise), and a connect
+/// timeout.
+///
+/// The blocking client applies `timeout` per operation, not to the request
+/// as a whole: sending waits that long for the response headers, every
+/// `Read::read` on the response that long for its next bytes, and `text()`
+/// and friends that long for the whole body.
+fn http_client_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .user_agent("zoi")
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .tls_backend_rustls()
+}
+
+/// Returns the shared client stored in `cell`, building it with `build` on
+/// first use. Fails in offline mode.
+fn shared_http_client(
+    cell: &'static OnceLock<reqwest::blocking::Client>,
+    build: fn() -> reqwest::blocking::ClientBuilder
+) -> Result<&'static reqwest::blocking::Client> {
+    if crate::offline::is_offline() {
+        return Err(anyhow!(
+            "Cannot create HTTP client: Zoi is in offline mode."
+        ));
+    }
+    if let Some(client) = cell.get() {
+        return Ok(client);
+    }
+    let client = build()
+        .build()
+        .map_err(|e| anyhow!("Failed to build HTTP client: {e}"))?;
+    let _ = cell.set(client);
+    cell.get()
+        .ok_or_else(|| anyhow!("HTTP client should be set but was missing"))
+}
+
+/// Creates an HTTP client with Zoi's default configuration, for metadata
+/// and other small requests: each step is bounded by
+/// [`HTTP_METADATA_TIMEOUT`], so reading a whole response with `text()` or
+/// `bytes()` cannot hang.
+///
+/// Archives and other large files are streamed with
+/// [`get_download_client`] instead.
 ///
 /// # Errors
 ///
 /// Returns an error if Zoi is in offline mode or if the HTTP client cannot be
 /// built.
 pub fn get_http_client() -> Result<&'static reqwest::blocking::Client> {
+    /// The client, built on first use.
     static HTTP_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-    if crate::offline::is_offline() {
-        return Err(anyhow!(
-            "Cannot create HTTP client: Zoi is in offline mode."
-        ));
-    }
-    if let Some(client) = HTTP_CLIENT.get() {
-        return Ok(client);
-    }
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("zoi")
-        .timeout(Duration::from_mins(1))
-        .use_rustls_tls()
-        .build()
-        .map_err(|e| anyhow!("Failed to build HTTP client: {e}"))?;
-    let _ = HTTP_CLIENT.set(client);
-    HTTP_CLIENT
-        .get()
-        .ok_or_else(|| anyhow!("HTTP_CLIENT should be set but was missing"))
+    shared_http_client(&HTTP_CLIENT, || {
+        http_client_builder(HTTP_METADATA_TIMEOUT)
+    })
+}
+
+/// Creates the HTTP client for streaming downloads (archives, signatures,
+/// deltas). It has no limit on a download's total time: only a stall, no
+/// byte arriving for [`HTTP_STALL_TIMEOUT`], fails one. Shared by every
+/// download in the process, so over HTTP/2 the archives from one host share
+/// a single connection; its flow-control window adapts to the link, so one
+/// large archive is not held back by HTTP/2's small default window.
+///
+/// Read the response with `Read` (or `copy_to`) in chunks: reading it whole
+/// with `bytes()` is bounded by the stall timeout as a whole.
+///
+/// # Errors
+///
+/// Returns an error if Zoi is in offline mode or if the HTTP client cannot be
+/// built.
+pub fn get_download_client() -> Result<&'static reqwest::blocking::Client> {
+    /// The client, built on first use.
+    static DOWNLOAD_CLIENT: OnceLock<reqwest::blocking::Client> =
+        OnceLock::new();
+    shared_http_client(&DOWNLOAD_CLIENT, || {
+        http_client_builder(HTTP_STALL_TIMEOUT).http2_adaptive_window(true)
+    })
 }
 
 /// Builds a blocking HTTP client with a custom timeout.
@@ -126,26 +195,204 @@ pub fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
 }
 
 /// Checks if a command exists in the system's PATH.
+///
+/// A name with a `/` names a file directly. Otherwise every `PATH` entry is
+/// searched for an executable file of that name (an empty entry is the
+/// current directory), as `command -v` does, without starting a shell.
 pub fn command_exists(command: &str) -> bool {
     if cfg!(target_os = "windows") {
-        Command::new("where")
+        return Command::new("where")
             .arg(command)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|status| status.success())
-    } else {
-        Command::new("bash")
-            .arg("-c")
-            // Pass the command as a positional argument so metadata supplied
-            // names cannot alter the shell program being executed.
-            .arg("command -v -- \"$1\"")
-            .arg("zoi-command-exists")
-            .arg(command)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .is_ok_and(|status| status.success());
+    }
+    if command.is_empty() {
+        return false;
+    }
+    if command.contains('/') {
+        return is_executable_file(Path::new(command));
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let dir = if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir
+        };
+        is_executable_file(&dir.join(command))
+    })
+}
+
+/// How long before a cached read a file must have last changed for the
+/// cache to trust its timestamp. File systems store modification times at a
+/// coarse granularity (a few milliseconds, up to 2 s on FAT), so a file
+/// written twice within one tick keeps its timestamp; a value read from a
+/// file that changed this recently is not reused.
+const STAMP_SETTLE: Duration = Duration::from_secs(2);
+
+/// What a file looked like when a value was derived from it: its identity,
+/// size and modification time. A [`FileCache`] reuses the value only while
+/// the stamp is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileStamp {
+    /// Size in bytes.
+    len: u64,
+    /// Modification time, in nanoseconds since the Unix epoch.
+    modified_ns: i128,
+    /// Device number (0 where the platform has none).
+    dev: u64,
+    /// Inode number (0 where the platform has none).
+    ino: u64
+}
+
+impl FileStamp {
+    /// The stamp of the file at `path` (links followed), or `None` when there
+    /// is no such file.
+    #[must_use]
+    pub fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        let modified_ns = metadata.modified().ok().map_or(0, |time| match time
+            .duration_since(std::time::UNIX_EPOCH)
+        {
+            Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
+            Err(e) => i128::try_from(e.duration().as_nanos())
+                .map_or(i128::MIN, |n| -n)
+        });
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        Some(Self {
+            len: metadata.len(),
+            modified_ns,
+            dev,
+            ino
+        })
+    }
+
+    /// Whether the file last changed long enough before `read_at` that any
+    /// later write is bound to change the stamp (see [`STAMP_SETTLE`]).
+    #[must_use]
+    pub fn settled_before(&self, read_at: std::time::SystemTime) -> bool {
+        let Ok(read_ns) = read_at.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        let read_ns = i128::try_from(read_ns.as_nanos()).unwrap_or(i128::MAX);
+        let settle = i128::try_from(STAMP_SETTLE.as_nanos()).unwrap_or(0);
+        self.modified_ns.saturating_add(settle) <= read_ns
+    }
+}
+
+/// Generation of the run-scoped caches; see [`invalidate_run_caches`].
+static RUN_CACHE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The current generation of the run-scoped caches. A cached value recorded
+/// under an older generation is not reused.
+#[must_use]
+pub fn run_cache_generation() -> u64 {
+    RUN_CACHE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Drops every run-scoped cache ([`FileCache`]s, the merged configuration,
+/// resolved sources and evaluated recipes). Code that rewrites what those
+/// caches derive from (a sync, a configuration write) calls this, so a
+/// lookup later in the same run sees the change.
+pub fn invalidate_run_caches() {
+    RUN_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// One value a [`FileCache`] holds.
+struct FileCacheEntry<V> {
+    /// The file's stamp when the value was derived (`None`: no file).
+    stamp: Option<FileStamp>,
+    /// When the value was derived.
+    loaded_at: std::time::SystemTime,
+    /// [`run_cache_generation`] when the value was derived.
+    generation: u64,
+    /// The value.
+    value: V
+}
+
+/// A run-scoped cache of values derived from single files (a parsed
+/// configuration or `repo.yaml`), keyed by path.
+///
+/// A value is reused only while the file's [`FileStamp`] is unchanged, the
+/// file had settled before the value was read (a file written moments ago is
+/// read again every time) and no [`invalidate_run_caches`] happened since.
+/// Checking costs one `stat`.
+pub struct FileCache<V> {
+    /// The cached values, by path.
+    entries: std::sync::Mutex<Option<HashMap<PathBuf, FileCacheEntry<V>>>>
+}
+
+impl<V: Clone> Default for FileCache<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V: Clone> FileCache<V> {
+    /// An empty cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(None)
+        }
+    }
+
+    /// The value derived from the file at `path`: the cached one while it is
+    /// current, else `load()`'s (cached when the file did not change while
+    /// it ran). Errors are not cached.
+    ///
+    /// # Errors
+    ///
+    /// Returns `load`'s error.
+    pub fn get_or_load<E>(
+        &self,
+        path: &Path,
+        load: impl FnOnce() -> std::result::Result<V, E>
+    ) -> std::result::Result<V, E> {
+        let stamp = FileStamp::of(path);
+        let generation = run_cache_generation();
+        {
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.as_ref().and_then(|map| map.get(path))
+                && entry.generation == generation
+                && entry.stamp == stamp
+                && stamp.is_none_or(|s| s.settled_before(entry.loaded_at))
+            {
+                return Ok(entry.value.clone());
+            }
+        }
+        let loaded_at = std::time::SystemTime::now();
+        let value = load()?;
+        if FileStamp::of(path) == stamp {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get_or_insert_with(HashMap::new).insert(
+                path.to_path_buf(),
+                FileCacheEntry {
+                    stamp,
+                    loaded_at,
+                    generation,
+                    value: value.clone()
+                }
+            );
+        }
+        Ok(value)
     }
 }
 
@@ -903,34 +1150,49 @@ pub fn retry_backoff_sleep(attempt: u32) {
 /// Falls back to `/usr/lib/os-release`, as os-release(5) specifies, and last
 /// to the temporary marker `zoi system distro build` writes into a target
 /// before its packages provide a real os-release.
+///
+/// Each file's parsed contents are cached for the run while the file is
+/// unchanged (see [`FileCache`]): every recipe evaluation asks for them.
 pub fn get_linux_distribution_info() -> Option<HashMap<String, String>> {
-    let contents = [
+    /// Parsed os-release files (`None`: unreadable), by path.
+    static OS_RELEASE: FileCache<Option<HashMap<String, String>>> =
+        FileCache::new();
+    let info = [
         "/etc/os-release",
         "/usr/lib/os-release",
         "/etc/zoi/bootstrap-os-release"
     ]
     .into_iter()
     .find_map(|path| {
-        fs::read_to_string(crate::sysroot::apply_sysroot(path)).ok()
-    });
-    if let Some(contents) = contents {
-        let info: HashMap<String, String> = contents
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.splitn(2, '=');
-                let key = parts.next()?;
-                let value = parts.next()?.trim_matches('"').to_string();
-                if key.is_empty() {
-                    None
-                } else {
-                    Some((key.to_string(), value))
-                }
+        let path = crate::sysroot::apply_sysroot(path);
+        OS_RELEASE
+            .get_or_load(&path, || {
+                Ok::<_, std::convert::Infallible>(
+                    fs::read_to_string(&path)
+                        .ok()
+                        .map(|contents| parse_os_release(&contents))
+                )
             })
-            .collect();
-        if info.is_empty() { None } else { Some(info) }
-    } else {
-        None
-    }
+            .unwrap_or_default()
+    })?;
+    if info.is_empty() { None } else { Some(info) }
+}
+
+/// The `KEY=value` pairs of an os-release file, quotes removed.
+fn parse_os_release(contents: &str) -> HashMap<String, String> {
+    contents
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(2, '=');
+            let key = parts.next()?;
+            let value = parts.next()?.trim_matches('"').to_string();
+            if key.is_empty() {
+                None
+            } else {
+                Some((key.to_string(), value))
+            }
+        })
+        .collect()
 }
 
 /// Detects the general family of a Linux distribution (e.g. "debian", "arch",
