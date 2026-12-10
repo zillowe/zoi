@@ -216,7 +216,7 @@ fmt:
     elif cargo +nightly --version >/dev/null 2>&1; then \
         cargo +nightly fmt --all; \
     else \
-        echo "Error: Nightly rustfmt is required. Please enter the Nix dev shell or install nightly via rustup."; \
+        echo "Error: Nightly rustfmt is required. Install nightly with rustup: rustup toolchain install nightly --component rustfmt"; \
         exit 1; \
     fi
 
@@ -227,7 +227,7 @@ fmt-check:
     elif cargo +nightly --version >/dev/null 2>&1; then \
         cargo +nightly fmt --all --check; \
     else \
-        echo "Error: Nightly rustfmt is required. Please enter the Nix dev shell or install nightly via rustup."; \
+        echo "Error: Nightly rustfmt is required. Install nightly with rustup: rustup toolchain install nightly --component rustfmt"; \
         exit 1; \
     fi
 
@@ -246,14 +246,6 @@ lint-fix:
 # Run Zoi test suite
 test:
     @cargo test --workspace --all-targets --all-features
-
-# Enter the Nix development shell with the current shell (or run a command)
-nix *args:
-    @if [ -z "{{ args }}" ]; then \
-        nix develop -c "$SHELL"; \
-    else \
-        nix develop --command {{ args }}; \
-    fi
 
 # Bump Zoi version
 bump *args:

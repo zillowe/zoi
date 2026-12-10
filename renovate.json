@@ -1,12 +1,6 @@
 {
 	"$schema": "https://docs.renovatebot.com/renovate-schema.json",
 	"extends": ["config:recommended", ":gitSignOff"],
-	"enabledManagers": ["cargo", "nix"],
-	"rangeStrategy": "bump",
-	"packageRules": [
-		{
-			"matchManagers": ["nix"],
-			"groupName": "nix flake inputs"
-		}
-	]
+	"enabledManagers": ["cargo"],
+	"rangeStrategy": "bump"
 }

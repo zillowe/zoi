@@ -13,7 +13,6 @@ making our project better. Every contribution, no matter how small, is valuable 
 - [Development](#development)
   - [Prerequisites](#prerequisites)
   - [Installation locally](#installation-locally)
-  - [Development with Nix](#development-with-nix)
   - [Faster builds](#faster-builds)
   - [Development Commands](#development-commands)
 - [Crash Reports](#crash-reports)
@@ -92,53 +91,9 @@ To test Zoi locally you must first build and install it manually using
    sudo just install
    ```
 
-### Development with Nix
-
-If you use [Nix](https://nixos.org) with flakes enabled, a fully configured development shell is provided with all required compilers, tools, and libraries (pinned Rust toolchain, nightly rustfmt, LLVM/Clang, `libclang`, `pkg-config`, `just`, OpenSSL, and runtime dependencies).
-
-The shell also sets up some build speedups (see [Faster builds](#faster-builds)):
-
-- **[kache](https://github.com/kunobi-ninja/kache)** caches compiled crates (`RUSTC_WRAPPER`), so clean builds, new worktrees and switching between `just dev`, `just lint` and `just test` reuse earlier work.
-- **[mold](https://github.com/rui314/mold)** links on Linux, set as the host target's linker.
-- **System libraries:** OpenSSL, libgit2 and SQLite are linked from the shell instead of being compiled from source.
-
-These only apply inside the shell. `nix build` is unaffected.
-
-#### Using `direnv` (Recommended)
-
-If you have [`direnv`](https://direnv.net) and [`nix-direnv`](https://github.com/nix-community/nix-direnv) installed, entering the repository directory will automatically load the environment via `.envrc`:
-
-```sh
-direnv allow
-```
-
-#### Using `nix develop` or `just nix`
-
-You can enter the development shell using the convenient `just nix` recipe or `nix develop -c $SHELL` to preserve your current interactive shell (e.g. `zsh`, `fish`) and your personal prompt/configs:
-
-```sh
-just nix
-# or:
-nix develop -c $SHELL
-```
-
-Or run standard isolated Bash:
-
-```sh
-nix develop
-```
-
-Or run any development command directly inside the shell without entering an interactive prompt:
-
-```sh
-just nix cargo check
-# or:
-nix develop --command just build
-```
-
 ### Faster builds
 
-Two tools make local builds faster. The Nix shell sets both up; elsewhere they are optional.
+Two optional tools make local builds faster.
 
 **kache** (compiler cache). Install it from [its installation guide](https://ninja.kunobi.com/docs/kache/getting-started/installation) and point Cargo at it:
 
@@ -156,7 +111,7 @@ linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 ```
 
-The Justfile exports `RUSTFLAGS`, which overrides `rustflags` from Cargo config. Under `just`, use a wrapper set as `linker` instead (that is what the Nix shell does), or run `cargo` directly.
+The Justfile exports `RUSTFLAGS`, which overrides `rustflags` from Cargo config. Under `just`, use a wrapper script set as `linker` instead, or run `cargo` directly.
 
 **System libraries.** By default OpenSSL, libgit2 and SQLite are compiled from source (vendored/bundled), so release binaries don't depend on the libraries installed on a user's machine. OpenSSL alone takes a large share of a clean build. For development, link the installed libraries instead:
 
