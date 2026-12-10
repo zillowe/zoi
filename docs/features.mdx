@@ -879,6 +879,7 @@ Indexing is incremental: a recipe that has not changed since the last sync is le
 - `--no-pm`: Do not detect the installed package managers.
 - `--force`: Rebuild all registry databases from scratch by removing existing caches, git clones, and re-cloning. Installed packages and their records are preserved.
 - `--full-history`: Clone registries with their full Git history, and deepen existing shallow clones, instead of fetching only the latest commit. `--pure` builds use the history to fall back to a package's last published version. Cannot be combined with `--local`.
+- `--no-outdated`: Do not list outdated packages afterwards. By default, a successful sync ends by listing the installed packages that have a newer version in the freshly synced index, as `zoi list --outdated` does (with how to update them), or saying everything is up to date. The check reads only the local index.
 - `--local`: Sync registries to the project's local `.zoi/pkgs/db/` using revisions from `zoi.lua`. A registry in a local directory is cloned (or, if it is not a Git repository, copied) into the project, so checking out the project's revision never moves your own checkout.
 - `--frozen`: Sync using revisions from `zoi.lock` instead of `zoi.lua`. Requires `--local`.
 - `--scope <user|system>`: The scope to sync the registries to. Cannot be combined with `--local`.

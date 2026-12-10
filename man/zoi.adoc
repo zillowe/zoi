@@ -382,6 +382,8 @@ the latest commit; `--pure` builds use it to find a package's last
 published version. *--local*:: Sync into ./.zoi/pkgs/db
 from zoi.lua. *--frozen*:: With *--local*, use zoi.lock.
 *--scope*=_user|system_:: Sync scope (conflicts with *--local*).
+*--no-outdated*:: Do not list, after the sync, the installed packages that
+have updates (as *list --outdated* does), which it does by default.
 +
 A global sync syncs every registry the merged system, user and project
 configuration names, writes to the scope's database (or *ZOI_DB_DIR*),

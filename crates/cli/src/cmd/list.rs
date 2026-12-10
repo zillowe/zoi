@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, anyhow};
+use colored::Colorize;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, Color, ContentArrangement, Table};
 use rayon::prelude::*;
@@ -90,6 +91,45 @@ fn run_list_outdated(
     repo_filter: Option<&str>,
     type_filter: Option<types::PackageType>
 ) -> Result<()> {
+    match outdated_table(registry_filter, repo_filter, type_filter)? {
+        Some((table, _)) => println!("{table}"),
+        None => println!("No outdated packages found.")
+    }
+    Ok(())
+}
+
+/// After `zoi sync`: the installed packages the new index has updates for,
+/// as `zoi list --outdated` lists them, with how to update them. A failure
+/// here does not fail the sync; it is reported as a warning.
+pub fn show_outdated_after_sync() {
+    match outdated_table(None, None, None) {
+        Ok(Some((table, count))) => {
+            println!(
+                "\n{} {count} installed package{} can be updated:",
+                "::".bold().blue(),
+                if count == 1 { "" } else { "s" }
+            );
+            println!("{table}");
+            println!("Run {} to update them.", "zoi update --all".cyan());
+        }
+        Ok(None) => println!(
+            "{} All installed packages are up to date.",
+            "::".bold().blue()
+        ),
+        Err(e) => eprintln!(
+            "{}: could not check for outdated packages: {e}",
+            "Warning".yellow()
+        )
+    }
+}
+
+/// The table of installed packages that have a newer version in their
+/// registry, and how many there are; `None` when there are none.
+fn outdated_table(
+    registry_filter: Option<&str>,
+    repo_filter: Option<&str>,
+    type_filter: Option<types::PackageType>
+) -> Result<Option<(Table, usize)>> {
     let installed_packages = local::get_installed_packages()?;
 
     let mut table = Table::new();
@@ -105,7 +145,7 @@ fn run_list_outdated(
             Cell::new("Scope").add_attribute(Attribute::Bold),
         ]);
 
-    let mut found_outdated = false;
+    let mut found_outdated = 0;
 
     for manifest in installed_packages {
         if let Some(registry_f) = registry_filter
@@ -181,17 +221,11 @@ fn run_list_outdated(
                 Cell::new(format!("{:?}", manifest.scope).to_lowercase())
                     .fg(Color::DarkGrey),
             ]);
-            found_outdated = true;
+            found_outdated += 1;
         }
     }
 
-    if found_outdated {
-        println!("{table}");
-    } else {
-        println!("No outdated packages found.");
-    }
-
-    Ok(())
+    Ok((found_outdated > 0).then_some((table, found_outdated)))
 }
 
 /// Lists installed packages.

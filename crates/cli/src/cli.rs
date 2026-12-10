@@ -373,7 +373,11 @@ enum Commands {
 
         /// The scope to sync the registries to
         #[arg(long, value_enum, conflicts_with = "local")]
-        scope: Option<SetupScope>
+        scope: Option<SetupScope>,
+
+        /// Do not list the installed packages that have updates afterwards
+        #[arg(long, conflicts_with = "local")]
+        no_outdated: bool
     },
 
     /// Lists installed or all available packages
@@ -1355,7 +1359,8 @@ pub fn run() -> anyhow::Result<()> {
                 full_history,
                 local,
                 frozen,
-                scope
+                scope,
+                no_outdated
             } => {
                 if let Some(cmd) = command {
                     match cmd {
@@ -1387,6 +1392,11 @@ pub fn run() -> anyhow::Result<()> {
                         scope
                     );
                     plugin_manager.trigger_hook_nonfatal("on_post_sync", None);
+                    // What the new index offers for what is installed, as
+                    // `zoi list --outdated` shows it.
+                    if res.is_ok() && !no_outdated {
+                        cmd::list::show_outdated_after_sync();
+                    }
                     res
                 }
             }
