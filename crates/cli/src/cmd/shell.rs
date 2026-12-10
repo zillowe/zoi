@@ -573,7 +573,8 @@ pub fn enter_ephemeral_shell(
         Some(crate::pkg::types::Scope::User),
         false,
         true,
-        true,
+        // Optional dependencies only when chosen, as `zoi install` does.
+        false,
         None,
         !verbose,
         None
@@ -695,9 +696,7 @@ pub fn enter_ephemeral_shell(
         let package_dir =
             local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name)?;
         let version_dir = package_dir.join(node.store_version());
-        let bin_dir = version_dir.join("bin");
-
-        if bin_dir.exists() {
+        for bin_dir in store_bin_dirs(&version_dir) {
             for entry in fs::read_dir(bin_dir)? {
                 let entry = entry?;
                 let path = entry.path();
@@ -706,7 +705,10 @@ pub fn enter_ephemeral_shell(
                         anyhow!("Path has no file name: {}", path.display())
                     })?;
                     let dest = temp_bin_dir.join(file_name);
-                    utils::symlink_file(&path, &dest)?;
+                    // A program in `bin` wins over one in `usr/bin`.
+                    if !dest.exists() {
+                        utils::symlink_file(&path, &dest)?;
+                    }
                 }
             }
         }
@@ -865,6 +867,40 @@ pub fn enter_ephemeral_shell(
     }
 
     Ok(())
+}
+
+/// The directories of a package's store version that hold its programs,
+/// those that exist: `bin`, or the `usr/bin` a recipe staging a system
+/// layout into its store has.
+pub fn store_bin_dirs(version_dir: &std::path::Path) -> Vec<PathBuf> {
+    ["bin", "usr/bin", "usr/local/bin", "sbin", "usr/sbin"]
+        .iter()
+        .map(|dir| version_dir.join(dir))
+        .filter(|dir| dir.is_dir())
+        .collect()
+}
+
+/// The program `name` in a package's store version: in a program directory
+/// (see [`store_bin_dirs`]), else anywhere in it, as `zoi install` finds the
+/// programs it makes shims for.
+pub fn find_store_program(
+    version_dir: &std::path::Path,
+    name: &str
+) -> Option<PathBuf> {
+    store_bin_dirs(version_dir)
+        .into_iter()
+        .map(|dir| dir.join(name))
+        .find(|path| zoi_core::utils::is_executable_file(path))
+        .or_else(|| {
+            walkdir::WalkDir::new(version_dir)
+                .into_iter()
+                .filter_map(std::result::Result::ok)
+                .find(|entry| {
+                    entry.file_name().to_string_lossy() == name
+                        && zoi_core::utils::is_executable_file(entry.path())
+                })
+                .map(walkdir::DirEntry::into_path)
+        })
 }
 
 /// Removes what an ephemeral session started installing when it stops

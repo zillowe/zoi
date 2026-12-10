@@ -83,7 +83,8 @@ pub fn run(
         Some(crate::pkg::types::Scope::User),
         false,
         true,
-        true,
+        // Optional dependencies only when chosen, as `zoi install` does.
+        false,
         None,
         !verbose,
         None
@@ -260,8 +261,7 @@ pub fn run(
             continue;
         };
         let version_dir = pkg_dir.join(gnode.store_version());
-        let bin_dir = version_dir.join("bin");
-        if bin_dir.exists() {
+        for bin_dir in crate::cmd::shell::store_bin_dirs(&version_dir) {
             for entry in fs::read_dir(bin_dir)? {
                 let entry = entry?;
                 let path = entry.path();
@@ -269,8 +269,10 @@ pub fn run(
                     && let Some(file_name) = path.file_name()
                 {
                     let dest = temp_bin_dir.join(file_name);
-                    let _ = fs::remove_file(&dest);
-                    let _ = crate::utils::symlink_file(&path, &dest);
+                    // A program in `bin` wins over one in `usr/bin`.
+                    if !dest.exists() {
+                        let _ = crate::utils::symlink_file(&path, &dest);
+                    }
                 }
             }
         }
@@ -283,15 +285,15 @@ pub fn run(
         &node.pkg.name
     )?;
     let version_dir = package_dir.join(node.store_version());
-    let actual_bin_path = version_dir.join("bin").join(&bin_name);
-
-    if !actual_bin_path.exists() {
-        return Err(anyhow!(
-            "Binary '{}' not found in package '{}'",
-            bin_name,
-            node.pkg.name
-        ));
-    }
+    let actual_bin_path =
+        crate::cmd::shell::find_store_program(&version_dir, &bin_name)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Binary '{}' not found in package '{}'",
+                    bin_name,
+                    node.pkg.name
+                )
+            })?;
 
     let mut new_path = temp_bin_dir.to_string_lossy().to_string();
     if let Ok(old_path) = std::env::var("PATH") {

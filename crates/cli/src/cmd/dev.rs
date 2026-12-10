@@ -100,7 +100,8 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
         Some(scope),
         false,
         true,
-        true,
+        // Optional dependencies only when chosen, as `zoi install` does.
+        false,
         None,
         true,
         Some(config.clone())
@@ -249,10 +250,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name)?;
         let version_dir = package_dir.join(node.store_version());
 
-        let bin_dir = version_dir.join("bin");
-        if bin_dir.exists() {
-            bin_paths.push(bin_dir);
-        }
+        bin_paths.extend(crate::cmd::shell::store_bin_dirs(&version_dir));
 
         let lib_dir = version_dir.join("lib");
         if lib_dir.exists() {
