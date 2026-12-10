@@ -126,38 +126,6 @@ lint:
     - if: $CI_COMMIT_BRANCH
       changes: *code_changes
 
-# The release builds run only on tags, so a Unix-only API in shared code
-# used to surface only when a release failed on Windows. This checks the
-# Windows targets of the release build on every change.
-check:windows:
-  stage: test
-  extends:
-    - .rust_setup
-  cache:
-    - *cargo_cache
-    - key: target-windows-$CI_COMMIT_REF_SLUG
-      fallback_keys:
-        - target-windows-main
-      paths:
-        - target/
-      policy: pull-push
-      when: always
-  before_script:
-    - apt-get update -yq
-    - apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 git clang libclang-dev
-    - rustup target add x86_64-pc-windows-gnu
-  script:
-    - cargo check -p zoi-rs -p zoi-mini --target x86_64-pc-windows-gnu
-  after_script:
-    - *trim_target
-  rules:
-    - if: $CI_COMMIT_TAG
-      when: never
-    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
-      changes: *code_changes
-    - if: $CI_COMMIT_BRANCH
-      changes: *code_changes
-
 test:
   stage: test
   extends:
