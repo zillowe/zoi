@@ -811,12 +811,15 @@ fn dependent_ids_match(
 }
 
 /// Whether the package a dependent ID (`#handle@repo/name[:sub]@version`)
-/// names is installed in any scope.
+/// names is installed in `scope`, the scope of the package it depends on:
+/// installs link a package's dependencies within its own scope only. (A
+/// project-scope package is only visible from its project, so looking at
+/// other scopes could take a project's link for a stale one.)
 ///
 /// An install that failed part-way can leave a dependent link to a package
 /// that was never installed; such a link must not keep its dependency from
 /// being uninstalled. An ID of another shape is taken to be installed.
-pub fn dependent_is_installed(id: &str) -> bool {
+pub fn dependent_is_installed(id: &str, scope: Scope) -> bool {
     let parts = parse_dependent_id(id);
     let Some((_, repo_and_name)) = parts
         .base
@@ -835,12 +838,8 @@ pub fn dependent_is_installed(id: &str) -> bool {
         sub_package: parts.sub_package.map(ToString::to_string),
         version_spec: None
     };
-    [Scope::Project, Scope::User, Scope::System]
-        .into_iter()
-        .any(|scope| {
-            find_installed_manifests_matching(&request, scope)
-                .map_or(true, |found| !found.is_empty())
-        })
+    find_installed_manifests_matching(&request, scope)
+        .map_or(true, |found| !found.is_empty())
 }
 
 /// Returns a list of all dependent IDs for a package.

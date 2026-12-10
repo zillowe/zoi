@@ -147,7 +147,8 @@ test:
     - *mold
     - *system_libs
   script:
-    - cargo test --workspace --all-targets --all-features
+    # Every test binary runs, so one push shows every failure.
+    - cargo test --workspace --all-targets --all-features --no-fail-fast
   after_script:
     - *trim_target
   rules:

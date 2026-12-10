@@ -1540,7 +1540,7 @@ fn run_with_options(
     // installed names nothing and does not count.
     let dependents: Vec<String> = local::get_dependents(&package_dir)?
         .into_iter()
-        .filter(|id| local::dependent_is_installed(id))
+        .filter(|id| local::dependent_is_installed(id, scope))
         .collect();
     if !opts.keep_dependents && !dependents.is_empty() {
         return Err(anyhow::anyhow!(

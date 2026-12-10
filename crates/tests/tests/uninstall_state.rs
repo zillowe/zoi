@@ -312,7 +312,8 @@ fn test_collection_uninstall_removes_its_zoi_dependencies_only() {
     )
     .expect("unwrap failed");
     local::add_dependent(&shared_dir, collection_id).expect("unwrap failed");
-    // Another package still needs this one.
+    // Another installed package still needs this one.
+    stage(&manifest("other-app", "2.0.0", types::Scope::User), &root);
     local::add_dependent(&shared_dir, "#local@core/other-app@2.0.0")
         .expect("unwrap failed");
 

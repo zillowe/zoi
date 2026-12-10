@@ -170,11 +170,18 @@ fn dependents_that_are_not_installed_do_not_count() {
     let manifest = sample_manifest("krb5", "core", "zoidberg");
     local::write_manifest(&manifest).expect("unwrap failed");
 
-    assert!(local::dependent_is_installed("#zoidberg@core/krb5@1.0.0"));
-    assert!(!local::dependent_is_installed("#zoidberg@core/never@1.0.0"));
+    assert!(local::dependent_is_installed(
+        "#zoidberg@core/krb5@1.0.0",
+        manifest.scope
+    ));
     assert!(!local::dependent_is_installed(
-        "#zoidberg@core/krb5:docs@1.0.0"
+        "#zoidberg@core/never@1.0.0",
+        manifest.scope
+    ));
+    assert!(!local::dependent_is_installed(
+        "#zoidberg@core/krb5:docs@1.0.0",
+        manifest.scope
     ));
     // An ID of another shape is kept, to be safe.
-    assert!(local::dependent_is_installed("install"));
+    assert!(local::dependent_is_installed("install", manifest.scope));
 }
