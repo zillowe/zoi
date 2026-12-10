@@ -91,7 +91,12 @@ fn print_files(pkg: &types::InstallManifest) -> Result<()> {
         Some(sub) => format!("{}:{sub}", pkg.name),
         None => pkg.name.clone()
     };
-    println!("Files for {} {}:", label.cyan(), pkg.version.yellow());
+    let version = zoi_core::version::display_version(
+        pkg.epoch,
+        &pkg.version,
+        &pkg.revision
+    );
+    println!("Files for {} {}:", label.cyan(), version.yellow());
 
     let version_dir = local::get_package_version_dir(
         pkg.scope,

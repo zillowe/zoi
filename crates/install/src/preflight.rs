@@ -402,13 +402,25 @@ pub fn check_graph(
         .map(|n| (&n.pkg, n.sub_package.as_deref()))
         .collect();
     check_for_conflicts(&packages, yes)?;
+    check_refusals(graph)?;
+    check_for_vulnerabilities(graph, yes)?;
+    check_file_conflicts(graph, yes, m)
+}
+
+/// The checks of [`check_graph`] that refuse a graph outright, without a
+/// prompt or any download: the policy, `ZoiOS`-only packages on another
+/// system and allowed scopes. A dry run makes these, so it never reports a
+/// plan the real install would refuse.
+///
+/// # Errors
+///
+/// Returns an error naming the first check that refused the graph.
+pub fn check_refusals(graph: &crate::resolver::DependencyGraph) -> Result<()> {
     check_policy_compliance(graph)?;
     // Before the scope check: a ZoiOS package on another system is the
     // reason a system-only package (filesystem) is in the graph.
     check_zoios_compliance(graph)?;
-    check_scope_compliance(graph)?;
-    check_for_vulnerabilities(graph, yes)?;
-    check_file_conflicts(graph, yes, m)
+    check_scope_compliance(graph)
 }
 
 /// Checks if the dependency graph complies with the system-wide policy.

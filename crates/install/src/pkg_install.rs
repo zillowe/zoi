@@ -232,12 +232,20 @@ fn recorded_owner<'a>(
 /// System-scope installs keep setuid, setgid and sticky bits: a distribution
 /// needs setuid `passwd`, `su` and `mount` and a sticky `/tmp`, and a
 /// system-scope package already installs root-owned files and runs hooks as
-/// root, so the bits grant nothing new. User-scope installs drop them.
+/// root, so the bits grant nothing new. User-scope installs drop setuid and
+/// setgid but keep the sticky bit, which only restricts who may delete
+/// entries: a `1777` directory stays `1777`. Whatever the scope, nothing is
+/// left writable by others without the sticky bit.
 fn installed_mode(mode: u32, scope: types::Scope) -> u32 {
-    if scope == types::Scope::System {
+    let mode = if scope == types::Scope::System {
         mode & 0o7777
     } else {
-        mode & 0o777
+        mode & 0o1777
+    };
+    if mode & 0o1000 == 0 {
+        mode & !0o002
+    } else {
+        mode
     }
 }
 
@@ -558,6 +566,19 @@ fn check_and_handle_file_conflicts(
     }
 }
 
+/// Removes a package's store directory when dropped if nothing is left in
+/// it: an install that fails or is refused before its files are in place
+/// must not leave an empty directory behind. A directory holding anything
+/// (an install, another version) is never touched.
+struct RemoveIfEmpty(PathBuf);
+
+impl Drop for RemoveIfEmpty {
+    fn drop(&mut self) {
+        // `remove_dir` only removes an empty directory.
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 /// Performs the low-level extraction and staging of a package archive.
 ///
 /// Atomic Staging Pattern:
@@ -768,6 +789,11 @@ pub fn run(
         Some(scope),
         true
     )?;
+    // The version being installed wins over the one the definition names:
+    // an archive built with `--version-override` keeps its recipe as is.
+    if let Some(version) = version_override {
+        metadata.version = Some(version.to_string());
+    }
     narrow_bins_to_subs(&mut metadata, &own_subs);
 
     // Only the root `manifest.json` recorded during extraction counts; a file
@@ -812,6 +838,8 @@ pub fn run(
         &metadata.name
     )?;
     fs::create_dir_all(&package_dir)?;
+    // Declared before the staging directory, so it is dropped after it.
+    let _package_dir_guard = RemoveIfEmpty(package_dir.clone());
 
     let staging_dir = tempfile::Builder::new()
         .prefix(".tmp-install-")
@@ -1279,6 +1307,8 @@ fn extract_pooled_zpa(
         &metadata.name
     )?;
     fs::create_dir_all(&package_dir)?;
+    // Declared before the staging directory, so it is dropped after it.
+    let _package_dir_guard = RemoveIfEmpty(package_dir.clone());
 
     let staging_dir = tempfile::Builder::new()
         .prefix(".tmp-install-")
@@ -2067,6 +2097,19 @@ fn expand_pooled_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_scope_keeps_the_sticky_bit_and_drops_setuid() {
+        let user = types::Scope::User;
+        let system = types::Scope::System;
+        assert_eq!(installed_mode(0o1777, user), 0o1777);
+        assert_eq!(installed_mode(0o4755, user), 0o755);
+        assert_eq!(installed_mode(0o2755, user), 0o755);
+        assert_eq!(installed_mode(0o0777, user), 0o775);
+        assert_eq!(installed_mode(0o4755, system), 0o4755);
+        assert_eq!(installed_mode(0o1777, system), 0o1777);
+        assert_eq!(installed_mode(0o0777, system), 0o775);
+    }
 
     /// A root laid out like Parlex: `lib64 -> usr/lib`, `usr/sbin -> bin`.
     #[cfg(unix)]

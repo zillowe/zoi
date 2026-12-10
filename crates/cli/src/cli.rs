@@ -527,14 +527,20 @@ enum Commands {
     /// Execute a command defined in a local zoi.lua file
     #[command(long_about = "Execute a command from zoi.lua. If no command is \
                             specified, it will launch an interactive prompt \
-                            to choose one.")]
+                            to choose one. Everything after the task is \
+                            passed to it, flags included (even -h, -y or \
+                            --), each as one quoted word; Zoi's own options \
+                            go before the task.")]
     Run {
-        /// The alias of the command to execute
-        cmd_alias: Option<String>,
-        /// Arguments to pass to the command, flags included (each is passed
-        /// as one quoted word)
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>
+        /// The task to run, followed by the arguments to pass to it (flags
+        /// included, each passed as one quoted word)
+        #[arg(
+            value_name = "TASK [ARGS]",
+            num_args = 0..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        task_and_args: Vec<String>
     },
 
     /// Manage and set up project environments from a local zoi.lua file
@@ -666,9 +672,9 @@ enum Commands {
         #[arg(long = "type")]
         package_type: Option<String>,
         /// Filter by tags (any match). Multiple via comma or repeated -t
-        #[arg(short = 't', long = "tag", value_delimiter = ',', num_args = 1..)]
+        #[arg(short = 't', long = "tag", value_delimiter = ',', num_args = 1)]
         tags: Option<Vec<String>>,
-        /// Sort results by field (name, repo, type)
+        /// Sort results by field (name, repo, type, version)
         #[arg(long, default_value = "name")]
         sort: String,
         /// Search for files provided by packages instead of package names
@@ -724,14 +730,12 @@ enum Commands {
                       Without --bin it runs the package's only binary, or the \
                       one named after the package; a package with several \
                       other binaries needs --bin. Everything after the \
-                      package is passed to the binary, flags included. Uses \
-                      bwrap for sandboxed packages."
+                      package is passed to the binary, flags included (even \
+                      -h, -v, -y, --bin, --offline or --); Zoi's own options \
+                      go before the package. Uses bwrap for sandboxed \
+                      packages."
     )]
     Exec {
-        /// The package source identifier.
-        #[arg(value_name = "ALL_SOURCES", help = PKG_SOURCE_HELP)]
-        source: String,
-
         /// Specific binary to run (required if package provides multiple
         /// binaries)
         #[arg(long)]
@@ -741,13 +745,16 @@ enum Commands {
         #[arg(long, short)]
         verbose: bool,
 
-        /// Arguments to pass to the executed binary, flags included
+        /// The package to run, followed by the arguments to pass to its
+        /// binary (flags included)
         #[arg(
-            value_name = "ARGS",
+            value_name = "PACKAGE [ARGS]",
+            required = true,
+            num_args = 1..,
             trailing_var_arg = true,
             allow_hyphen_values = true
         )]
-        args: Vec<String>
+        package_and_args: Vec<String>
     },
 
     /// Clones the git repository of a package
@@ -1195,8 +1202,19 @@ pub fn run() -> anyhow::Result<()> {
     //   except for telemetry-management commands: opting out (or inspecting
     //   crashes) must never be gated behind an upload prompt for potentially
     //   sensitive reports.
-    let prompt_pending_crashes =
-        !matches!(cli.command, Some(Commands::Telemetry { .. }));
+    // What the shell hook runs at every prompt: its stdout is evaluated by
+    // the shell, so nothing may prompt or print there (plugins included).
+    let is_hook_command = matches!(
+        cli.command,
+        Some(
+            Commands::Env {
+                export_shell: Some(_),
+                ..
+            } | Commands::Shell { hook: true, .. }
+        )
+    );
+    let prompt_pending_crashes = !is_hook_command
+        && !matches!(cli.command, Some(Commands::Telemetry { .. }));
     let _telemetry_guards =
         zoi_telemetry::init_telemetry(prompt_pending_crashes);
 
@@ -1241,7 +1259,7 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let plugin_manager = crate::pkg::plugin::PluginManager::new()?;
-    if let Err(e) = plugin_manager.load_all(cli.yes) {
+    if !is_hook_command && let Err(e) = plugin_manager.load_all(cli.yes) {
         eprintln!("{}: Failed to load plugins: {}", "Warning".yellow(), e);
     }
 
@@ -1446,8 +1464,12 @@ pub fn run() -> anyhow::Result<()> {
             Commands::Uninstall(args) => args
                 .run_with_plugins(cli.yes, Some(&plugin_manager))
                 .map_err(|e| cmd::ux::with_failure_hint("uninstall", e)),
-            Commands::Run { cmd_alias, args } => {
-                cmd::run::run(cmd_alias.as_deref(), &args)
+            Commands::Run { task_and_args } => {
+                let (task, args) = match task_and_args.split_first() {
+                    Some((task, args)) => (Some(task.as_str()), args),
+                    None => (None, &[][..])
+                };
+                cmd::run::run(task, args)
             }
             Commands::Env {
                 env_alias,
@@ -1541,11 +1563,15 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             Commands::Exec {
-                source,
                 bin,
                 verbose,
-                args
-            } => cmd::exec::run(&source, bin, &args, verbose),
+                package_and_args
+            } => match package_and_args.split_first() {
+                Some((source, args)) => {
+                    cmd::exec::run(source, bin, args, verbose)
+                }
+                None => Err(anyhow::anyhow!("No package given to run"))
+            },
             Commands::Download {
                 package,
                 archive: _,
@@ -1739,13 +1765,18 @@ pub fn run() -> anyhow::Result<()> {
 
         if let Err(e) = result {
             eprintln!("Error: {e}");
+            // A task or environment step that failed: Zoi exits with its
+            // code, as `zoi exec` does with the program's.
+            let code = e
+                .downcast_ref::<zoi_project::executor::CommandFailed>()
+                .map_or(1, zoi_project::executor::CommandFailed::exit_code);
             // Flush queued Sentry events (e.g. the failure report above)
             // before exiting: `process::exit` skips destructors, so without
             // this the telemetry guard would never drain the transport queue.
             // Bounded to ~2s inside `shutdown_sentry`, then the process exits
             // regardless of delivery.
             zoi_telemetry::shutdown_sentry();
-            std::process::exit(1);
+            std::process::exit(code);
         }
     }
     Ok(())
@@ -1757,30 +1788,59 @@ mod tests {
 
     use super::{Cli, Commands};
 
+    /// The task and its arguments `zoi run` parsed from `argv`.
+    fn parse_run(argv: &[&str]) -> Vec<String> {
+        let cli =
+            Cli::try_parse_from(argv).expect("run arguments should parse");
+        let Some(Commands::Run { task_and_args }) = cli.command else {
+            panic!("expected the run command");
+        };
+        task_and_args
+    }
+
+    /// The `--bin`, `--verbose`, package and arguments `zoi exec` parsed
+    /// from `argv`.
+    fn parse_exec(argv: &[&str]) -> (Option<String>, bool, Vec<String>) {
+        let cli =
+            Cli::try_parse_from(argv).expect("exec arguments should parse");
+        let Some(Commands::Exec {
+            bin,
+            verbose,
+            package_and_args
+        }) = cli.command
+        else {
+            panic!("expected the exec command");
+        };
+        (bin, verbose, package_and_args)
+    }
+
     /// Everything after the task name goes to the task, flags included.
     #[test]
     fn run_passes_flags_to_the_task() {
-        let cli = Cli::try_parse_from([
-            "zoi",
-            "run",
-            "test",
-            "--release",
-            "-x",
-            "value"
-        ])
-        .expect("run arguments should parse");
-        let Some(Commands::Run { cmd_alias, args }) = cli.command else {
-            panic!("expected the run command");
-        };
-        assert_eq!(cmd_alias.as_deref(), Some("test"));
-        assert_eq!(args, ["--release", "-x", "value"]);
+        assert_eq!(
+            parse_run(&["zoi", "run", "test", "--release", "-x", "value"]),
+            ["test", "--release", "-x", "value"]
+        );
+    }
+
+    /// Even Zoi's own flags go to the task when they follow it.
+    #[test]
+    fn run_passes_zoi_flags_after_the_task() {
+        for flag in ["-h", "--help", "-y", "--offline", "--", "-v"] {
+            assert_eq!(
+                parse_run(&["zoi", "run", "echo", flag, "hi"]),
+                ["echo", flag, "hi"],
+                "{flag} should reach the task"
+            );
+        }
+        assert_eq!(parse_run(&["zoi", "run"]), Vec::<String>::new());
     }
 
     /// Everything after the package goes to the binary, flags included,
     /// while `zoi exec`'s own flags still work before the package.
     #[test]
     fn exec_passes_flags_to_the_binary() {
-        let cli = Cli::try_parse_from([
+        let (bin, verbose, rest) = parse_exec(&[
             "zoi",
             "exec",
             "--bin",
@@ -1788,20 +1848,36 @@ mod tests {
             "ripgrep",
             "--version",
             "-v"
-        ])
-        .expect("exec arguments should parse");
-        let Some(Commands::Exec {
-            source,
-            bin,
-            verbose,
-            args
-        }) = cli.command
-        else {
-            panic!("expected the exec command");
-        };
-        assert_eq!(source, "ripgrep");
+        ]);
         assert_eq!(bin.as_deref(), Some("rg"));
         assert!(!verbose);
-        assert_eq!(args, ["--version", "-v"]);
+        assert_eq!(rest, ["ripgrep", "--version", "-v"]);
+    }
+
+    /// Flags `zoi exec` knows go to the binary when they follow the
+    /// package, even as its first argument.
+    #[test]
+    fn exec_passes_zoi_flags_after_the_package() {
+        for flag in [
+            "-h",
+            "--help",
+            "-v",
+            "--verbose",
+            "-y",
+            "--bin",
+            "--offline",
+            "--"
+        ] {
+            let (bin, verbose, rest) =
+                parse_exec(&["zoi", "exec", "./pkg.lua", flag, "x"]);
+            assert_eq!(bin, None, "{flag}");
+            assert!(!verbose, "{flag}");
+            assert_eq!(rest, ["./pkg.lua", flag, "x"], "{flag}");
+        }
+        let (bin, verbose, rest) =
+            parse_exec(&["zoi", "exec", "-v", "--bin", "a", "pkg", "-v"]);
+        assert_eq!(bin.as_deref(), Some("a"));
+        assert!(verbose);
+        assert_eq!(rest, ["pkg", "-v"]);
     }
 }

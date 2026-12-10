@@ -448,6 +448,81 @@ fn pkg_key_as_str(s: &String) -> &String {
     s
 }
 
+/// Whether the version request `spec` (`1.2.0`, `1.2.0-2`, `1_1.2.0-2`)
+/// asks for the solved `version`.
+fn pin_names_version(spec: &str, version: &SemVersion) -> bool {
+    let solved = version.to_string();
+    if spec == solved {
+        return true;
+    }
+    let (_, rest) = zoi_core::version::split_epoch(spec);
+    zoi_core::version::split_revision(rest).0 == solved
+}
+
+/// Fails unless `pkg` has the sub-package `sub`.
+///
+/// # Errors
+///
+/// Returns an error naming the package's sub-packages when it has no `sub`,
+/// or saying it is not a split package.
+fn check_sub_package(pkg: &Package, sub: &str) -> Result<()> {
+    match pkg.sub_packages.as_ref().filter(|subs| !subs.is_empty()) {
+        Some(subs) if subs.iter().any(|s| s == sub) => Ok(()),
+        Some(subs) => Err(anyhow!(
+            "'{}' has no sub-package '{sub}'. Its sub-packages are: {}.",
+            pkg.name,
+            subs.join(", ")
+        )),
+        None => Err(anyhow!(
+            "'{}' is not a split package, so it has no sub-package '{sub}'.",
+            pkg.name
+        ))
+    }
+}
+
+/// For a split package requested without a sub-package, the `main_subs`
+/// entries after the first (which the request itself stands for, see
+/// `pubgrub::requested_sub_package`); empty for any other package.
+fn other_main_subs(
+    source: &str,
+    scope: Option<types::Scope>,
+    yes: bool
+) -> Vec<String> {
+    let Ok((pkg, ..)) =
+        resolve::resolve_package_and_version(source, scope, true, yes)
+    else {
+        return Vec::new();
+    };
+    if pkg.sub_packages.as_ref().is_none_or(Vec::is_empty) {
+        return Vec::new();
+    }
+    let first = pkg.effective_sub_package(None).map(str::to_string);
+    let mut subs: Vec<String> = Vec::new();
+    for sub in pkg.main_subs.iter().flatten() {
+        if Some(sub) != first.as_ref() && !subs.contains(sub) {
+            subs.push(sub.clone());
+        }
+    }
+    subs
+}
+
+/// The graph node ID of the solved package `name` at `version`: the one
+/// recorded when its node was built, else `name@version[:sub]`.
+fn solved_node_id(
+    node_ids: &HashMap<PkgName, String>,
+    name: &PkgName,
+    version: &SemVersion
+) -> String {
+    if let Some(id) = node_ids.get(name) {
+        return id.clone();
+    }
+    if let Some(sub) = &name.sub_package {
+        format!("{}@{}:{}", name.name, version, sub)
+    } else {
+        format!("{}@{}", name.name, version)
+    }
+}
+
 /// Computes the complete dependency graph for a set of input sources.
 ///
 /// This is the core "Resolution Engine" of Zoi. It:
@@ -478,6 +553,10 @@ pub fn resolve_dependency_graph(
 
     let mut non_zoi_deps = Vec::new();
     let mut root_deps = FxHashMap::default();
+    // The version each requested package was asked for, as typed: the
+    // solver works with versions alone, so a pinned build (`1.2.0-2`) is
+    // resolved again from it once solved.
+    let mut root_specs: HashMap<PkgName, String> = HashMap::new();
 
     for source in initial_sources {
         let parse_result = dependencies::parse_dependency_string(source);
@@ -492,6 +571,20 @@ pub fn resolve_dependency_graph(
         let resolved =
             resolve::resolve_source(source, scope_override, quiet, yes)?;
 
+        let named_sub = request.sub_package.clone().filter(|s| !s.is_empty());
+        // Checked before solving, so the user gets the reason (no such
+        // sub-package, a build the registry no longer has) instead of a
+        // failure about some other version later.
+        let (requested_pkg, ..) = resolve::resolve_package_and_version(
+            source,
+            scope_override,
+            true,
+            yes
+        )?;
+        if let Some(sub) = &named_sub {
+            check_sub_package(&requested_pkg, sub)?;
+        }
+        let version_spec = request.version_spec.clone();
         let pkg_name = PkgName {
             name: request.name,
             sub_package: crate::pubgrub::requested_sub_package(
@@ -512,6 +605,13 @@ pub fn resolve_dependency_graph(
             )
             .then(|| source.clone())
         };
+        // A split package asked for without a sub-package installs every
+        // sub-package its `main_subs` lists; the first is `pkg_name` itself.
+        let extra_subs = if named_sub.is_none() {
+            other_main_subs(source, scope_override, yes)
+        } else {
+            Vec::new()
+        };
 
         let range = if request.version_spec.is_some() {
             let resolved_version = resolve::resolve_requested_version_spec(
@@ -529,6 +629,17 @@ pub fn resolve_dependency_graph(
             Ranges::full()
         };
 
+        for sub in extra_subs {
+            let mut sub_name = pkg_name.clone();
+            sub_name.sub_package = Some(sub);
+            if let Some(spec) = &version_spec {
+                root_specs.insert(sub_name.clone(), spec.clone());
+            }
+            root_deps.insert(sub_name, range.clone());
+        }
+        if let Some(spec) = version_spec {
+            root_specs.insert(pkg_name.clone(), spec);
+        }
         root_deps.insert(pkg_name, range);
     }
 
@@ -563,15 +674,26 @@ pub fn resolve_dependency_graph(
         root_version
     ) {
         Ok(solution) => {
+            // The node ID of each solved package. It is built from the
+            // resolved recipe (its real name and version), which for an
+            // archive or a local recipe is not the name the request was
+            // parsed into, so edges must be looked up here rather than
+            // rebuilt from the solver's names.
+            let mut node_ids: HashMap<PkgName, String> = HashMap::new();
             for (name, version) in solution.iter() {
                 if name.name == "$root" {
                     continue;
                 }
 
-                let source = name
-                    .explicit_source
-                    .clone()
-                    .unwrap_or_else(|| format!("{name}@{version}"));
+                let source =
+                    name.explicit_source.clone().unwrap_or_else(|| {
+                        match root_specs.get(name) {
+                            Some(spec) if pin_names_version(spec, version) => {
+                                format!("{name}@{spec}")
+                            }
+                            _ => format!("{name}@{version}")
+                        }
+                    });
                 let (
                     pkg,
                     version_str,
@@ -634,16 +756,15 @@ pub fn resolve_dependency_graph(
                     dependencies: all_req_deps,
                     git_sha
                 };
+                node_ids.insert(name.clone(), pkg_id.clone());
                 final_nodes.insert(pkg_id, node);
             }
 
             for (name, version) in solution.iter() {
                 let from_id = if name.name == "$root" {
                     "$root".to_string()
-                } else if let Some(sub) = &name.sub_package {
-                    format!("{}@{}:{}", name.name, version, sub)
                 } else {
-                    format!("{}@{}", name.name, version)
+                    solved_node_id(&node_ids, name, version)
                 };
 
                 if let Ok(pubgrub::Dependencies::Available(deps)) =
@@ -651,15 +772,11 @@ pub fn resolve_dependency_graph(
                 {
                     for (dep_name, _) in deps {
                         if let Some(dep_version) = solution.get(&dep_name) {
-                            let to_id = if let Some(sub) = &dep_name.sub_package
-                            {
-                                format!(
-                                    "{}@{}:{}",
-                                    dep_name.name, dep_version, sub
-                                )
-                            } else {
-                                format!("{}@{}", dep_name.name, dep_version)
-                            };
+                            let to_id = solved_node_id(
+                                &node_ids,
+                                &dep_name,
+                                dep_version
+                            );
                             final_adj
                                 .entry(from_id.clone())
                                 .or_default()
@@ -760,7 +877,18 @@ pub fn resolve_dependency_graph(
                     "Dependency resolution failed: {error_msg}"
                 ));
             }
-            return Err(anyhow!("Dependency resolution failed: {e}"));
+            // "Retrieving dependencies of X failed" alone does not say which
+            // dependency, or why: the cause is in the source chain.
+            let mut message = e.to_string();
+            let mut source = std::error::Error::source(&e);
+            while let Some(cause) = source {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut message,
+                    format_args!(": {cause}")
+                );
+                source = cause.source();
+            }
+            return Err(anyhow!("Dependency resolution failed: {message}"));
         }
     }
 

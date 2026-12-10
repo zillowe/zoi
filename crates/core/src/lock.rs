@@ -79,30 +79,11 @@ pub fn acquire_lock() -> Result<LockGuard> {
         }
     };
 
-    if file.try_lock_exclusive().is_err() {
+    if file.try_lock_exclusive().is_err()
+        && let Err(e) = wait_for_lock(&file, &lock_path)
+    {
         LOCK_COUNT.with(|c| c.set(c.get() - 1));
-        let mut content = String::new();
-        if let Ok(mut f) = fs::File::open(&lock_path) {
-            let _ = f.read_to_string(&mut content);
-        }
-
-        let pid_info = if content.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" (held by PID {})", content.trim())
-        };
-
-        eprintln!(
-            "{}: Another Zoi process{} may be running.",
-            "Error".red().bold(),
-            pid_info
-        );
-        eprintln!(
-            "If you are absolutely sure no other Zoi process is running, you \
-             can manually remove the lock file:"
-        );
-        eprintln!("  {}", lock_path.display());
-        return Err(anyhow!("Could not acquire lock."));
+        return Err(e);
     }
 
     let mut file = file;
@@ -115,6 +96,61 @@ pub fn acquire_lock() -> Result<LockGuard> {
         file: Some(file),
         is_recursive: false
     })
+}
+
+/// How long to wait for another Zoi process to release the lock: the
+/// `ZOI_LOCK_TIMEOUT` environment variable in seconds (`0` fails at once),
+/// else two minutes.
+fn lock_timeout() -> std::time::Duration {
+    let secs = std::env::var("ZOI_LOCK_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(120);
+    std::time::Duration::from_secs(secs)
+}
+
+/// The PID another Zoi process wrote into the lock file, if any.
+fn lock_holder(lock_path: &std::path::Path) -> Option<String> {
+    let mut content = String::new();
+    fs::File::open(lock_path)
+        .ok()?
+        .read_to_string(&mut content)
+        .ok()?;
+    let pid = content.trim();
+    (!pid.is_empty()).then(|| pid.to_string())
+}
+
+/// Waits for the process holding the lock on `file` to release it.
+///
+/// The lock is an `flock`, which the kernel releases when its holder exits,
+/// so a held lock always belongs to a live process: it is never stale, and
+/// deleting the file would only let two processes write at once.
+///
+/// # Errors
+///
+/// Returns an error naming the holder if the lock is still held after
+/// [`lock_timeout`].
+fn wait_for_lock(file: &fs::File, lock_path: &std::path::Path) -> Result<()> {
+    let timeout = lock_timeout();
+    let holder = lock_holder(lock_path)
+        .map_or_else(String::new, |pid| format!(" (PID {pid})"));
+    if !timeout.is_zero() {
+        eprintln!(
+            "{} Waiting for another Zoi process{holder} to finish...",
+            "::".bold().yellow()
+        );
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if file.try_lock_exclusive().is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err(anyhow!(
+        "Another Zoi process{holder} is running and holds the store lock. \
+         Wait for it to finish, then try again."
+    ))
 }
 
 /// Returns an error because only dropping the owning [`LockGuard`] can release

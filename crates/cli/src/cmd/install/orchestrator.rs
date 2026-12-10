@@ -65,40 +65,154 @@ pub struct Orchestrator<'a> {
     options: InstallOptions<'a>
 }
 
+/// A package the installer finished: its repository, name, sub-package and
+/// the source it was installed from (a recipe path, typically).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstalledIdentity {
+    /// The repository, e.g. `main` or `core/python`.
+    repo: String,
+    /// The package name.
+    name: String,
+    /// The sub-package installed, if any.
+    sub_package: Option<String>,
+    /// The resolved source (`InstallNode::source`).
+    source: String
+}
+
+impl InstalledIdentity {
+    /// The identity of the package `node` installs.
+    fn of(node: &resolver::InstallNode) -> Self {
+        Self {
+            repo: node.pkg.repo.clone(),
+            name: node.pkg.name.clone(),
+            sub_package: node.sub_package.clone(),
+            source: node.source.clone()
+        }
+    }
+
+    /// Whether the user's request `requested` names this package: the same
+    /// name, the same repository when it names one, the same sub-package
+    /// when it names one, or the very source it was installed from.
+    fn matches(&self, requested: &str) -> bool {
+        if requested == self.source {
+            return true;
+        }
+        let Ok(request) = zoi_resolver::resolve::parse_source_string(requested)
+        else {
+            return false;
+        };
+        let repo_matches = request.repo.as_deref().is_none_or(|repo| {
+            repo.trim_start_matches('@')
+                .eq_ignore_ascii_case(self.repo.trim_start_matches('@'))
+        });
+        let sub_matches = request
+            .sub_package
+            .as_deref()
+            .is_none_or(|sub| self.sub_package.as_deref() == Some(sub));
+        request.name.eq_ignore_ascii_case(&self.name)
+            && repo_matches
+            && sub_matches
+    }
+}
+
+/// Installs a prepared node, running its upgrade hooks (`pre_upgrade`,
+/// `post_upgrade`) around the install when it replaces an installed build
+/// (`--force`, or another version), as the docs promise; install hooks
+/// only run on a first install (see `installer::runs_install_hooks`).
+///
+/// # Errors
+///
+/// Returns an error if a hook or the install fails.
+fn install_with_upgrade_hooks(
+    node: &resolver::InstallNode,
+    prepared: &installer::PreparedNode,
+    m: Option<&MultiProgress>,
+    yes: bool,
+    verbose: bool
+) -> Result<types::InstallManifest> {
+    let pkg = &node.pkg;
+    let upgrade_hooks = pkg.hooks.as_ref().filter(|_| {
+        !pkg.install_private
+            && local::is_package_installed(
+                &pkg.name,
+                Some(&pkg.repo),
+                node.sub_package.as_deref(),
+                pkg.scope
+            )
+            .ok()
+            .flatten()
+            .is_some()
+    });
+    if let Some(hooks) = upgrade_hooks {
+        run_upgrade_hooks(hooks, zoi_hooks::HookType::PreUpgrade, pkg.scope)?;
+    }
+    let manifest = installer::install_prepared_node(
+        node, prepared, m, yes, true, true, verbose
+    )?;
+    if let Some(hooks) = upgrade_hooks {
+        run_upgrade_hooks(hooks, zoi_hooks::HookType::PostUpgrade, pkg.scope)?;
+    }
+    Ok(manifest)
+}
+
+/// Runs upgrade hooks, as root through `zoi helper` for a system package
+/// installed without root.
+///
+/// # Errors
+///
+/// Returns an error if a hook fails.
+fn run_upgrade_hooks(
+    hooks: &types::Hooks,
+    hook_type: zoi_hooks::HookType,
+    scope: types::Scope
+) -> Result<()> {
+    if zoi_core::utils::system_scope_needs_escalation(scope) {
+        let helper = match hook_type {
+            zoi_hooks::HookType::PostUpgrade => "post-upgrade-hooks",
+            _ => "pre-upgrade-hooks"
+        };
+        crate::pkg::helper::run_helper_as_root(helper, hooks)
+    } else {
+        zoi_hooks::run_hooks(hooks, hook_type, scope)
+    }
+}
+
 /// Records the requested packages in the project's `zoi.lua` for `--save`.
 ///
-/// `installed` is every source the installer actually finished, which includes
-/// transitive dependencies. Only the packages the user asked for are recorded:
-/// writing the whole graph into `packages({...})` would pin every dependency
-/// into the project file and make the project no longer track updates.
+/// `installed` is every package the installer actually finished, which
+/// includes transitive dependencies. Only the packages the user asked for
+/// are recorded, as the user typed them: writing the whole graph into
+/// `packages({...})` would pin every dependency into the project file and
+/// make the project no longer track updates. A request is matched to what
+/// was installed by package identity (repository, name, sub-package), since
+/// the installer only knows the recipe it resolved the request to.
 ///
 /// Failures are warnings rather than errors, because by the time this runs the
 /// packages are installed and the transaction is committed, so there is
 /// nothing sensible to roll back to.
-fn save_sources_to_zoi_lua(requested: &[String], installed: &[String]) {
-    let requested_set: HashSet<&str> =
-        requested.iter().map(String::as_str).collect();
-    let mut to_save: Vec<String> = installed
+fn save_sources_to_zoi_lua(
+    requested: &[String],
+    installed: &[InstalledIdentity]
+) {
+    // In the order the user typed them in, rather than the order the
+    // parallel install happened to finish in.
+    let mut to_save: Vec<String> = requested
         .iter()
-        .filter(|src| requested_set.contains(src.as_str()))
+        .filter(|src| installed.iter().any(|pkg| pkg.matches(src)))
         .cloned()
         .collect();
-
-    // Preserve the order the user typed them in, rather than the order the
-    // parallel install happened to finish in.
-    to_save.sort_by_key(|src| {
-        requested
-            .iter()
-            .position(|s| s == src)
-            .unwrap_or(usize::MAX)
-    });
     to_save.dedup();
+    save_requested_to_zoi_lua(&to_save);
+}
 
+/// Writes `to_save` (requests as the user typed them) into the project's
+/// `zoi.lua` and reports it; see [`save_sources_to_zoi_lua`].
+fn save_requested_to_zoi_lua(to_save: &[String]) {
     if to_save.is_empty() {
         return;
     }
 
-    if let Err(e) = project::config::add_packages_to_config(&to_save) {
+    if let Err(e) = project::config::add_packages_to_config(to_save) {
         eprintln!(
             "{}: Failed to save packages to zoi.lua: {}",
             "Warning".yellow().bold(),
@@ -668,6 +782,32 @@ impl<'a> Orchestrator<'a> {
                 // update hint would only mislead.
                 let is_direct =
                     matches!(node.reason, types::InstallReason::Direct);
+                // A local archive or recipe is not in any registry, so
+                // `zoi update` cannot find its new version: installing a
+                // file with another version is how such a package is
+                // upgraded (or downgraded).
+                let is_local = node.registry_handle == "local";
+                if is_direct && is_local && !already_at_target {
+                    if !options.plan_json {
+                        let current = installed
+                            .first()
+                            .map(types::InstallManifest::store_version)
+                            .unwrap_or_default();
+                        println!(
+                            "{} Replacing installed '{}' {} with {}.",
+                            "::".bold().blue(),
+                            node.pkg.name.cyan(),
+                            current.yellow(),
+                            zoi_core::version::file_version(
+                                node.pkg.epoch,
+                                &node.version,
+                                &node.revision
+                            )
+                            .green()
+                        );
+                    }
+                    continue;
+                }
                 // Only the packages the user asked for are reported: an
                 // installed dependency being reused is the expected case.
                 if !options.plan_json && is_direct {
@@ -709,7 +849,13 @@ impl<'a> Orchestrator<'a> {
                             available_spec.cyan()
                         );
                     }
-                    if !(options.deps_only && is_direct) {
+                    if is_local && !options.deps_only {
+                        println!(
+                            "   {} To reinstall it, run: {}",
+                            "Hint:".bold().blue(),
+                            "zoi install --force <file>".italic()
+                        );
+                    } else if !(options.deps_only && is_direct) {
                         println!(
                             "   {} To update it, run: {}",
                             "Hint:".bold().blue(),
@@ -812,10 +958,7 @@ impl<'a> Orchestrator<'a> {
             if options.save {
                 // Everything was skipped as already-installed, so every
                 // requested source counts as successfully present.
-                save_sources_to_zoi_lua(
-                    &sources_to_process,
-                    &sources_to_process
-                );
+                save_requested_to_zoi_lua(&sources_to_process);
             }
             if !options.dry_run {
                 verify_project(
@@ -871,7 +1014,10 @@ impl<'a> Orchestrator<'a> {
             .map(|n| (&n.pkg, n.sub_package.as_deref()))
             .collect();
 
-        if !options.dry_run {
+        if options.dry_run {
+            // A dry run must not report a plan the install would refuse.
+            preflight::check_refusals(&graph)?;
+        } else {
             for (pkg, _) in &packages_to_install {
                 if !util::display_updates(pkg, options.yes)? {
                     return Err(anyhow!("Installation aborted by user."));
@@ -904,6 +1050,17 @@ impl<'a> Orchestrator<'a> {
             &install_plan
         );
         if !unpublished.is_empty() {
+            let unoffered = zoi_install::published::unoffered_versions(
+                &graph.nodes,
+                &install_plan
+            );
+            if !unoffered.is_empty() {
+                return Err(anyhow!(
+                    "No such version: {}.\nAsk for a version the registry \
+                     offers, or build this one on this machine with --build.",
+                    unoffered.join(", ")
+                ));
+            }
             return Err(anyhow!(
                 "Not published yet: {}.\nThe registry has the new recipe, but \
                  its build has not been uploaded (it is usually still being \
@@ -990,8 +1147,30 @@ impl<'a> Orchestrator<'a> {
         }
 
         if options.dry_run {
+            // The plan itself is listed below the dry-run return otherwise.
+            let names = |nodes: &[&resolver::InstallNode]| {
+                nodes
+                    .iter()
+                    .map(|n| format!("{}@{}", n.pkg.name, n.version))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            };
             println!(
-                "\n{} Dry-run: installation plan above would be executed.",
+                "\n{} Packages ({}): {}",
+                "::".bold().blue(),
+                direct_packages.len(),
+                names(&direct_packages)
+            );
+            if !dependencies.is_empty() {
+                println!(
+                    "{} Dependencies ({}): {}",
+                    "::".bold().blue(),
+                    dependencies.len(),
+                    names(&dependencies)
+                );
+            }
+            println!(
+                "\n{} Dry-run: nothing was installed.",
                 "::".bold().yellow()
             );
             return Ok(());
@@ -1394,13 +1573,11 @@ impl<'a> Orchestrator<'a> {
                             node.pending("install")?
                         )?;
 
-                        match installer::install_prepared_node(
+                        match install_with_upgrade_hooks(
                             node,
                             &prepared,
                             Some(&m_deps),
                             yes,
-                            true,
-                            true,
                             verbose
                         ) {
                             Ok(manifest) => {
@@ -1436,7 +1613,7 @@ impl<'a> Orchestrator<'a> {
                                     .lock()
                                     .expect("Failed packages mutex poisoned")
                                     .push(label.clone());
-                                eprintln!("Error installing {label}: {e}");
+                                eprintln!("Error installing {label}: {e:#}");
                             }
                         }
                         Ok(())
@@ -1519,13 +1696,11 @@ impl<'a> Orchestrator<'a> {
                             node.pending("install")?
                         )?;
 
-                        match installer::install_prepared_node(
+                        match install_with_upgrade_hooks(
                             node,
                             &prepared,
                             Some(&m_pkg),
                             yes,
-                            true,
-                            true,
                             verbose
                         ) {
                             Ok(manifest) => {
@@ -1555,7 +1730,7 @@ impl<'a> Orchestrator<'a> {
                                         "Successfully installed sources mutex \
                                          poisoned"
                                     )
-                                    .push(node.source.clone());
+                                    .push(InstalledIdentity::of(node));
                                 Ok(())
                             }
                             Err(e) => {
@@ -1570,7 +1745,7 @@ impl<'a> Orchestrator<'a> {
                                     .lock()
                                     .expect("Failed packages mutex poisoned")
                                     .push(label.clone());
-                                eprintln!("Error installing {label}: {e}");
+                                eprintln!("Error installing {label}: {e:#}");
                                 Err(e)
                             }
                         }
@@ -1725,6 +1900,25 @@ mod tests {
             graph.nodes.insert(id.to_string(), test_node(deps));
         }
         graph
+    }
+
+    /// `--save` matches what the user typed to what was installed by
+    /// package identity, not by the recipe path the installer resolved.
+    #[test]
+    fn save_matches_requests_by_package_identity() {
+        let installed = InstalledIdentity {
+            repo: "main".to_string(),
+            name: "tree".to_string(),
+            sub_package: None,
+            source: "/db/zoidberg/main/tree/tree.pkg.lua".to_string()
+        };
+        assert!(installed.matches("tree"));
+        assert!(installed.matches("@main/tree"));
+        assert!(installed.matches("#zoidberg@main/tree@2.1.0"));
+        assert!(installed.matches("/db/zoidberg/main/tree/tree.pkg.lua"));
+        assert!(!installed.matches("@core/tree"));
+        assert!(!installed.matches("jq"));
+        assert!(!installed.matches("tree:docs"));
     }
 
     #[test]

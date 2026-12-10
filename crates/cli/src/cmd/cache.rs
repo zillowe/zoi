@@ -161,6 +161,20 @@ fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<usize> {
 ///
 /// This function does not explicitly panic.
 pub fn add_mirror(url: &str) -> Result<()> {
+    // Archives are fetched from `<mirror>/<file>`, so a mirror is an HTTP(S)
+    // base URL with a host.
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .map(|rest| rest.split('/').next().unwrap_or_default());
+    if host.is_none_or(|host| {
+        host.is_empty() || host.contains(char::is_whitespace)
+    }) {
+        return Err(anyhow::anyhow!(
+            "'{url}' is not a mirror URL: use an http:// or https:// base \
+             URL, such as https://mirror.example.org/zoi"
+        ));
+    }
     crate::pkg::config::add_cache_mirror(url)?;
     println!("Added cache mirror '{}'.", url.cyan());
     Ok(())

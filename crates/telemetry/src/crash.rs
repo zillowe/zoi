@@ -299,9 +299,28 @@ pub fn write_crash_report(
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = write_crash_report(&panic_message(info));
+        let message = panic_message(info);
+        // Output piped into a program that stopped reading (`zoi list |
+        // head`) is not a crash: exit quietly, as a program killed by
+        // SIGPIPE would.
+        if is_broken_pipe_panic(&message) {
+            std::process::exit(BROKEN_PIPE_EXIT_CODE);
+        }
+        let _ = write_crash_report(&message);
         previous(info);
     }));
+}
+
+/// The exit status after stdout or stderr was closed by its reader: that
+/// of a process killed by `SIGPIPE` (128 + 13), as a shell reports it.
+const BROKEN_PIPE_EXIT_CODE: i32 = 141;
+
+/// Whether a panic message is the standard library's report of a failed
+/// write to a closed stdout or stderr (`println!` panics on `EPIPE`).
+pub(crate) fn is_broken_pipe_panic(message: &str) -> bool {
+    (message.contains("failed printing to stdout")
+        || message.contains("failed printing to stderr"))
+        && (message.contains("Broken pipe") || message.contains("os error 32"))
 }
 
 /// Uploads a saved crash envelope to Sentry.
@@ -342,6 +361,15 @@ mod tests {
     #[test]
     fn crash_extension_constant() {
         assert_eq!(CRASH_EXTENSION, "zoicrash");
+    }
+
+    #[test]
+    fn broken_pipe_panics_are_not_crashes() {
+        assert!(is_broken_pipe_panic(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(!is_broken_pipe_panic("failed printing to stdout: Other"));
+        assert!(!is_broken_pipe_panic("called `Option::unwrap()` on None"));
     }
 
     #[test]

@@ -29,6 +29,19 @@ pub fn run(
             &request, scope
         )?);
     }
+    if candidates.is_empty() && request.sub_package.is_none() {
+        // A split package's name stands for its installed sub-packages.
+        let subs = crate::cmd::utils::expand_split_packages(
+            &[package_name.to_string()],
+            "Rolling back"
+        )?;
+        if subs.len() > 1 || subs.first().is_some_and(|s| s != package_name) {
+            for sub in &subs {
+                run(sub, yes, plugin_manager)?;
+            }
+            return Ok(());
+        }
+    }
     if candidates.is_empty() {
         return Err(anyhow!("Package '{package_name}' is not installed."));
     }

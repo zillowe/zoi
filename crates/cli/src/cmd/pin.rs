@@ -2,10 +2,104 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use colored::Colorize;
 
-use crate::pkg::{config, pin, resolve};
+use crate::pkg::{config, db, local, pin, resolve, types};
+
+/// The versions of a package a pin may name.
+struct KnownVersions {
+    /// What the registry offers: its index's versions, the recipe's
+    /// version and its channels' versions.
+    registry: Vec<String>,
+    /// The builds installed or kept in a store (full versions).
+    installed: Vec<String>
+}
+
+impl KnownVersions {
+    /// Whether `version` (`1.2.0`, or a full `1.2.0-2`) is one of them.
+    fn contains(&self, version: &str) -> bool {
+        self.registry.iter().chain(&self.installed).any(|known| {
+            known == version || {
+                let (_, rest) = zoi_core::version::split_epoch(known);
+                zoi_core::version::split_revision(rest).0 == version
+            }
+        })
+    }
+
+    /// Every known version, sorted and without repeats.
+    fn all(&self) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .registry
+            .iter()
+            .chain(&self.installed)
+            .cloned()
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+}
+
+/// The versions of `pkg` the registry offers and the stores hold.
+fn known_versions(
+    pkg: &types::Package,
+    registry_handle: Option<&str>
+) -> KnownVersions {
+    let mut registry = Vec::new();
+    if let Some(handle) = registry_handle
+        && let Ok(versions) = db::get_all_versions(handle, &pkg.name, &pkg.repo)
+    {
+        registry.extend(versions);
+    }
+    if let Some(version) = &pkg.version {
+        registry.push(version.clone());
+    }
+    if let Some(channels) = &pkg.versions {
+        for channel in channels.keys() {
+            if let Ok(version) = resolve::resolve_channel(channels, channel) {
+                registry.push(version);
+            }
+        }
+    }
+
+    let mut installed = Vec::new();
+    for scope in [
+        types::Scope::Project,
+        types::Scope::User,
+        types::Scope::System
+    ] {
+        let Ok(store) = local::get_store_base_dir(scope) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(store) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(&format!("-{}", pkg.name)) {
+                continue;
+            }
+            let Ok(versions) = std::fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for version in versions.flatten() {
+                let v = version.file_name().to_string_lossy().to_string();
+                if v != "latest"
+                    && v != "dependents"
+                    && !v.starts_with('.')
+                    && version.path().is_dir()
+                {
+                    installed.push(v);
+                }
+            }
+        }
+    }
+    KnownVersions {
+        registry,
+        installed
+    }
+}
 
 /// Pins a package to a specific version.
 ///
@@ -30,17 +124,33 @@ use crate::pkg::{config, pin, resolve};
 /// Returns an error if the package cannot be resolved, or if the pinned
 /// packages file or the user config cannot be read or written.
 pub fn run(source: &str, version: &str, yes: bool) -> Result<()> {
-    let (pkg, _, _, _, _registry_handle, _, _) =
+    let (pkg, _, _, _, registry_handle, _, _) =
         resolve::resolve_package_and_version(source, None, false, yes)?;
     let mut pinned_packages = pin::get_pinned_packages()?;
 
     if pinned_packages.iter().any(|p| p.source == pkg.name) {
-        println!(
+        return Err(anyhow!(
             "Package '{}' is already pinned. Unpin it first to change the \
              version.",
             pkg.name
+        ));
+    }
+
+    let known = known_versions(&pkg, registry_handle.as_deref());
+    if known.registry.is_empty() {
+        eprintln!(
+            "{} Cannot check that {} {} exists: the registry offers no \
+             versions of it here (offline, or not synced). Pinning anyway.",
+            "Warning:".yellow(),
+            pkg.name,
+            version
         );
-        return Ok(());
+    } else if !known.contains(version) {
+        return Err(anyhow!(
+            "'{}' has no version {version}. Known versions: {}.",
+            pkg.name,
+            known.all().join(", ")
+        ));
     }
 
     let new_pin = pin::PinnedPackage {

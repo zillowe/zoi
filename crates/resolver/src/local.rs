@@ -257,6 +257,89 @@ fn manifest_paths_in_latest(latest: &Path) -> Vec<PathBuf> {
     json_paths
 }
 
+/// The sub-package a store manifest file name records: `Some(sub)` for
+/// `manifest-{sub}.json` (or `.yaml`), `None` for the package's own
+/// `manifest.json` and for files that are not manifests.
+fn manifest_file_sub(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    stem.strip_prefix("manifest-")
+        .filter(|sub| !sub.is_empty())
+        .map(ToString::to_string)
+}
+
+/// The version directories of a package directory, newest build first.
+fn version_dirs_newest_first(package_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(package_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            (name != "latest"
+                && name != "dependents"
+                && !name.starts_with('.')
+                && !path.is_symlink()
+                && path.is_dir())
+            .then_some((name, path))
+        })
+        .collect();
+    let full = |name: &str| {
+        let (epoch, rest) = zoi_core::version::split_epoch(name);
+        let (version, revision) = zoi_core::version::split_revision(rest);
+        (
+            epoch,
+            version.to_string(),
+            revision.unwrap_or("1").to_string()
+        )
+    };
+    dirs.sort_by(|(a, _), (b, _)| {
+        let (ea, va, ra) = full(a);
+        let (eb, vb, rb) = full(b);
+        zoi_core::version::FullVersion::new(eb, &vb, &rb)
+            .cmp(&zoi_core::version::FullVersion::new(ea, &va, &ra))
+    });
+    dirs.into_iter().map(|(_, path)| path).collect()
+}
+
+/// The manifests of what is installed from one package directory.
+///
+/// A package's install is the version `latest` points at. A split
+/// package's sub-packages can be at different versions, though (one was
+/// reinstalled from a newer recipe, the other was not), and `latest` follows
+/// the last one written: a sub-package whose manifest is not under `latest`
+/// is installed at the newest version directory that holds its manifest.
+/// Uninstalling a sub-package removes its manifest from every version, so
+/// only installed sub-packages are found there; a whole package's
+/// `manifest.json` is only ever read from `latest`, as older builds kept
+/// for a rollback are not installed.
+#[must_use]
+pub fn installed_manifest_paths(package_dir: &Path) -> Vec<PathBuf> {
+    let latest = package_dir.join("latest");
+    let mut paths = manifest_paths_in_latest(&latest);
+    let mut seen: std::collections::HashSet<String> = paths
+        .iter()
+        .filter_map(|path| manifest_file_sub(path))
+        .collect();
+    let latest_target = fs::canonicalize(&latest).ok();
+    for dir in version_dirs_newest_first(package_dir) {
+        if latest_target.is_some()
+            && fs::canonicalize(&dir).ok() == latest_target
+        {
+            continue;
+        }
+        for path in manifest_paths_in_latest(&dir) {
+            if let Some(sub) = manifest_file_sub(&path)
+                && seen.insert(sub)
+            {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
 /// Returns a list of all installed packages across all scopes.
 ///
 /// # Errors
@@ -279,16 +362,11 @@ pub fn get_installed_packages() -> Result<Vec<InstallManifest>> {
                     if !path.is_dir() {
                         continue;
                     }
-                    let latest_path = path.join("latest");
-                    if latest_path.is_symlink() || latest_path.is_dir() {
-                        for manifest_path in
-                            manifest_paths_in_latest(&latest_path)
+                    for manifest_path in installed_manifest_paths(&path) {
+                        if let Ok(manifest) =
+                            read_store_manifest(&manifest_path)
                         {
-                            if let Ok(manifest) =
-                                read_store_manifest(&manifest_path)
-                            {
-                                manifests.push(manifest);
-                            }
+                            manifests.push(manifest);
                         }
                     }
                 }
@@ -371,23 +449,18 @@ pub fn is_package_installed(
                 && parts.get(1) == Some(&package_name)
                 && parts.first().is_some_and(|p| p.len() == 32)
             {
-                let latest_path = path.join("latest");
-                if latest_path.is_symlink() || latest_path.is_dir() {
-                    for manifest_path in manifest_paths_in_latest(&latest_path)
+                for manifest_path in installed_manifest_paths(&path) {
+                    let Ok(manifest) = read_store_manifest(&manifest_path)
+                    else {
+                        continue;
+                    };
+                    if manifest.name == package_name
+                        && manifest.sub_package.as_deref() == sub_package_name
+                        && repo.is_none_or(|r| {
+                            manifest.repo.eq_ignore_ascii_case(r)
+                        })
                     {
-                        let Ok(manifest) = read_store_manifest(&manifest_path)
-                        else {
-                            continue;
-                        };
-                        if manifest.name == package_name
-                            && manifest.sub_package.as_deref()
-                                == sub_package_name
-                            && repo.is_none_or(|r| {
-                                manifest.repo.eq_ignore_ascii_case(r)
-                            })
-                        {
-                            return Ok(Some(manifest));
-                        }
+                        return Ok(Some(manifest));
                     }
                 }
             }
@@ -419,12 +492,7 @@ pub fn get_installed_manifests_in_scope(
             continue;
         }
 
-        let latest_path = path.join("latest");
-        if !(latest_path.is_symlink() || latest_path.is_dir()) {
-            continue;
-        }
-
-        for manifest_path in manifest_paths_in_latest(&latest_path) {
+        for manifest_path in installed_manifest_paths(&path) {
             // One corrupt or half-written manifest must not make every
             // lookup in this scope (install, uninstall, list, rollback) fail.
             match read_store_manifest(&manifest_path) {
@@ -740,6 +808,39 @@ fn dependent_ids_match(
         (None, Some(_)) => false,
         (_, None) => true
     }
+}
+
+/// Whether the package a dependent ID (`#handle@repo/name[:sub]@version`)
+/// names is installed in any scope.
+///
+/// An install that failed part-way can leave a dependent link to a package
+/// that was never installed; such a link must not keep its dependency from
+/// being uninstalled. An ID of another shape is taken to be installed.
+pub fn dependent_is_installed(id: &str) -> bool {
+    let parts = parse_dependent_id(id);
+    let Some((_, repo_and_name)) = parts
+        .base
+        .strip_prefix('#')
+        .and_then(|rest| rest.split_once('@'))
+    else {
+        return true;
+    };
+    let Some((repo, name)) = repo_and_name.rsplit_once('/') else {
+        return true;
+    };
+    let request = PackageRequest {
+        handle: None,
+        repo: Some(repo.trim_start_matches('@').to_lowercase()),
+        name: name.to_lowercase(),
+        sub_package: parts.sub_package.map(ToString::to_string),
+        version_spec: None
+    };
+    [Scope::Project, Scope::User, Scope::System]
+        .into_iter()
+        .any(|scope| {
+            find_installed_manifests_matching(&request, scope)
+                .map_or(true, |found| !found.is_empty())
+        })
 }
 
 /// Returns a list of all dependent IDs for a package.

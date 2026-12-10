@@ -59,6 +59,12 @@ pub fn run(
     interactive: bool,
     show_sub_packages: bool
 ) -> Result<()> {
+    if !SORT_FIELDS.contains(&sort_by) {
+        return Err(anyhow!(
+            "Invalid sort field '{sort_by}'. Use one of: {}.",
+            SORT_FIELDS.join(", ")
+        ));
+    }
     if !interactive {
         let mode = if files { "files" } else { "packages" };
         println!(
@@ -102,13 +108,26 @@ pub fn run(
             registries.push(reg.handle.clone());
         }
 
-        let results: Vec<Result<Vec<Package>>> = registries
+        let default_handle =
+            config.default_registry.as_ref().map(|r| r.handle.clone());
+        let results: Vec<(String, Result<Vec<Package>>)> = registries
             .into_par_iter()
-            .map(|handle| crate::pkg::db::search_packages(&handle, search_term))
+            .map(|handle| {
+                let found =
+                    crate::pkg::db::search_packages(&handle, search_term);
+                (handle, found)
+            })
             .collect();
 
-        for res in results {
-            if let Ok(pkgs) = res {
+        for (handle, res) in results {
+            if let Ok(mut pkgs) = res {
+                // A bare name resolves only in the default registry's
+                // active repositories, so only those are listed unless a
+                // repository is asked for.
+                if repo.is_none() && default_handle.as_deref() == Some(&handle)
+                {
+                    pkgs.retain(|pkg| repo_is_active(&pkg.repo, &config.repos));
+                }
                 all_packages.extend(pkgs);
             } else {
                 db_failed = true;
@@ -204,6 +223,11 @@ pub fn run(
                     {
                         return false;
                     }
+                    if let Some(wanted) = repo
+                        && !repo_matches(&pkg.repo, wanted)
+                    {
+                        return false;
+                    }
 
                     if !wanted_tags.is_empty() {
                         if pkg.tags.is_empty() {
@@ -247,12 +271,30 @@ pub fn run(
             }
 
             match sort_by {
-                "name" => matches.sort_by(|a, b| a.name.cmp(&b.name)),
                 "repo" => matches.sort_by(|a, b| a.repo.cmp(&b.repo)),
                 "type" => matches.sort_by(|a, b| {
                     format!("{:?}", a.package_type)
                         .cmp(&format!("{:?}", b.package_type))
                 }),
+                // Newest first, compared as versions (`1.10` after `1.9`).
+                "version" => {
+                    let version = |pkg: &Package| {
+                        crate::pkg::resolve::get_default_version(
+                            pkg,
+                            handle_for_version
+                        )
+                        .unwrap_or_default()
+                    };
+                    let mut keyed: Vec<(String, Package)> = matches
+                        .into_iter()
+                        .map(|pkg| (version(&pkg), pkg))
+                        .collect();
+                    keyed.sort_by(|(va, a), (vb, b)| {
+                        zoi_core::version::vercmp(vb, va)
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                    matches = keyed.into_iter().map(|(_, pkg)| pkg).collect();
+                }
                 _ => matches.sort_by(|a, b| a.name.cmp(&b.name))
             }
 
@@ -366,6 +408,32 @@ pub(crate) fn collapse_sub_packages(
     out
 }
 
+/// The fields `zoi search --sort` accepts.
+const SORT_FIELDS: [&str; 4] = ["name", "repo", "type", "version"];
+
+/// Whether a package in repository `repo` matches the `--repo` filter
+/// `wanted`: the whole repository path (`core/python`) when the filter has
+/// a `/`, else any of its parts (`core`, `python`).
+fn repo_matches(repo: &str, wanted: &str) -> bool {
+    let wanted = wanted.trim_start_matches('@');
+    if wanted.contains('/') {
+        repo == wanted
+    } else {
+        repo.split('/').any(|part| part == wanted)
+    }
+}
+
+/// Whether repository `repo` (possibly nested, `core/python`) is one of the
+/// `active` repositories or inside one.
+fn repo_is_active(repo: &str, active: &[String]) -> bool {
+    active.iter().any(|a| {
+        repo == a
+            || repo
+                .strip_prefix(a.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// A search result's name: `name:sub` for a sub-package.
 fn display_name(pkg: &Package) -> String {
     match &pkg.sub_package {
@@ -416,14 +484,10 @@ fn run_file_search(
         {
             return false;
         }
-        if let Some(rf) = &repo {
-            if rf.contains('/') {
-                if pkg.repo != *rf {
-                    return false;
-                }
-            } else if !pkg.repo.split('/').any(|part| part == *rf) {
-                return false;
-            }
+        if let Some(rf) = repo
+            && !repo_matches(&pkg.repo, rf)
+        {
+            return false;
         }
         true
     });
@@ -710,6 +774,20 @@ mod tests {
             sub_package: sub.map(ToString::to_string),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn repo_filters_match_whole_paths_or_parts() {
+        assert!(repo_matches("core", "core"));
+        assert!(repo_matches("core/python", "python"));
+        assert!(repo_matches("core/python", "core/python"));
+        assert!(!repo_matches("core", "extra"));
+        assert!(!repo_matches("main", "core/main"));
+        let active = ["core".to_string(), "main".to_string()];
+        assert!(repo_is_active("core/python", &active));
+        assert!(repo_is_active("main", &active));
+        assert!(!repo_is_active("zillowe", &active));
+        assert!(!repo_is_active("corex", &active));
     }
 
     #[test]

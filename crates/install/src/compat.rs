@@ -409,9 +409,13 @@ pub fn prune_host_provided_with(
     }
     let mut provided = Vec::new();
     let mut removed = HashSet::new();
+    // What was asked for is never left out, whatever its recorded reason.
+    let requested: HashSet<String> =
+        graph.adj.get("$root").cloned().unwrap_or_default();
     for (id, node) in &graph.nodes {
         if node.pkg.zoios != Some(true)
             || matches!(node.reason, types::InstallReason::Direct)
+            || requested.contains(id)
         {
             continue;
         }

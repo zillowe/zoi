@@ -8,6 +8,58 @@ use rayon::prelude::*;
 
 use crate::pkg::{config, db};
 
+/// How well a matched path names what a package provides, for picking one
+/// of several spellings of the same file: an absolute path best, then a
+/// store path (`${pkgstore}/usr/bin/x`), then a bare command (`bin/x`).
+fn path_rank(path: &str) -> u8 {
+    if path.starts_with('/') {
+        0
+    } else if path.starts_with("${") {
+        1
+    } else {
+        2
+    }
+}
+
+/// One row per package and provided file: a command matches by its `bins`
+/// entry (`bin/x`), its recorded file (`${pkgstore}/usr/bin/x`) and that
+/// file's installed path (`/usr/bin/x`), which are the same thing.
+fn dedup_matches(
+    results: Vec<(crate::pkg::types::Package, String)>
+) -> Vec<(crate::pkg::types::Package, String)> {
+    let mut best: std::collections::BTreeMap<
+        (String, String, Option<String>, String),
+        (crate::pkg::types::Package, String)
+    > = std::collections::BTreeMap::new();
+    for (pkg, path) in results {
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        let is_command = path.starts_with("bin/")
+            || path.contains("/bin/")
+            || path.contains("/sbin/");
+        let file = if is_command {
+            format!("command:{name}")
+        } else {
+            // `${pkgstore}/usr/share/x` and `/usr/share/x` are one file.
+            path.split_once('}')
+                .map_or(path.as_str(), |(_, rest)| rest)
+                .to_string()
+        };
+        let key = (
+            pkg.name.clone(),
+            pkg.repo.clone(),
+            pkg.sub_package.clone(),
+            file
+        );
+        let better = best
+            .get(&key)
+            .is_none_or(|(_, kept)| path_rank(&path) < path_rank(kept));
+        if better {
+            best.insert(key, (pkg, path));
+        }
+    }
+    best.into_values().collect()
+}
+
 /// Searches for packages that provide a specific file or command.
 ///
 /// This queries the configured registries to find which packages contain the
@@ -37,15 +89,12 @@ pub fn run(term: &str) -> Result<()> {
         registries.push(reg.handle.clone());
     }
 
-    let mut all_results: Vec<(crate::pkg::types::Package, String)> = registries
+    let all_results: Vec<(crate::pkg::types::Package, String)> = registries
         .into_par_iter()
         .filter_map(|handle| db::find_provides(&handle, term).ok())
         .flatten()
         .collect();
-    // A command can match both by `bins` and by its file.
-    all_results.dedup_by(|a, b| {
-        a.0.name == b.0.name && a.0.repo == b.0.repo && a.1 == b.1
-    });
+    let all_results = dedup_matches(all_results);
 
     if all_results.is_empty() {
         println!(
@@ -72,10 +121,13 @@ pub fn run(term: &str) -> Result<()> {
 
     for (pkg, matched_path) in all_results {
         let repo_display = &pkg.repo;
+        let version = pkg.version.as_deref().map_or_else(
+            || "N/A".to_string(),
+            |v| zoi_core::version::display_version(pkg.epoch, v, &pkg.revision)
+        );
         table.add_row(vec![
             Cell::new(pkg.name).fg(comfy_table::Color::Cyan),
-            Cell::new(pkg.version.unwrap_or_else(|| "N/A".to_string()))
-                .fg(comfy_table::Color::Yellow),
+            Cell::new(version).fg(comfy_table::Color::Yellow),
             Cell::new(matched_path).fg(comfy_table::Color::Green),
             Cell::new(repo_display.clone()).fg(comfy_table::Color::DarkGrey),
         ]);

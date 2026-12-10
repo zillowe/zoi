@@ -107,6 +107,8 @@ pub fn run(path: &Path) -> Result<()> {
         }
     }
 
-    println!("No package owns file: {}", absolute_path.display());
-    Ok(())
+    Err(anyhow::anyhow!(
+        "No package owns file: {}",
+        absolute_path.display()
+    ))
 }

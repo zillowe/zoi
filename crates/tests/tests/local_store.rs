@@ -244,3 +244,71 @@ fn latest_links_are_relative_and_found_under_a_relative_root() {
         "the package must be listed as installed"
     );
 }
+
+/// The installed (sub-)packages named `name`, as `sub@version` labels.
+fn installed_labels(name: &str) -> Vec<String> {
+    let mut labels: Vec<String> = local::get_installed_packages()
+        .expect("installed packages are listed")
+        .into_iter()
+        .filter(|m| m.name == name)
+        .map(|m| {
+            format!(
+                "{}@{}",
+                m.sub_package.as_deref().unwrap_or_default(),
+                m.store_version()
+            )
+        })
+        .collect();
+    labels.sort();
+    labels
+}
+
+#[test]
+fn split_sub_packages_at_different_versions_are_all_installed() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+
+    let sub = |sub: &str, version: &str| {
+        let mut manifest = sample_manifest("split", version);
+        manifest.sub_package = Some(sub.to_string());
+        manifest
+    };
+    // `extra` stays at 1.0.0 while `main` moves to 2.0.0, which moves
+    // `latest` to a version without `extra`'s manifest.
+    local::write_manifest(&sub("main", "1.0.0")).expect("write");
+    local::write_manifest(&sub("extra", "1.0.0")).expect("write");
+    local::write_manifest(&sub("main", "2.0.0")).expect("write");
+    // The build `main` was upgraded from is kept for a rollback.
+    assert_eq!(installed_labels("split"), ["extra@1.0.0-1", "main@2.0.0-1"]);
+
+    let found = local::is_package_installed(
+        "split",
+        Some("core"),
+        Some("extra"),
+        types::Scope::User
+    )
+    .expect("lookup");
+    assert_eq!(found.map(|m| m.version).as_deref(), Some("1.0.0"));
+
+    // `main` uninstalled: `latest` names a version that is gone, and
+    // `extra` is still found.
+    let package_dir =
+        local::get_package_dir(types::Scope::User, "local", "core", "split")
+            .expect("package dir");
+    fs::remove_dir_all(package_dir.join("2.0.0-1")).expect("remove");
+    fs::remove_file(package_dir.join("1.0.0-1/manifest-main.json"))
+        .expect("remove");
+    assert_eq!(installed_labels("split"), ["extra@1.0.0-1"]);
+}
+
+#[test]
+fn an_older_whole_package_build_is_not_installed() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+
+    local::write_manifest(&sample_manifest("whole", "1.0.0")).expect("write");
+    local::write_manifest(&sample_manifest("whole", "2.0.0")).expect("write");
+    assert_eq!(installed_labels("whole"), ["@2.0.0-1"]);
+}

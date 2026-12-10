@@ -364,7 +364,13 @@ fn install_panic_hook() {
     INSTALL.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            report_panic(info);
+            // A write to a closed pipe is not a crash; the local hook
+            // exits quietly for it.
+            if !crate::crash::is_broken_pipe_panic(
+                &crate::crash::panic_message(info)
+            ) {
+                report_panic(info);
+            }
             previous(info);
         }));
     });

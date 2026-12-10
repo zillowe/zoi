@@ -895,6 +895,48 @@ pub fn run_scoped(
     Ok(())
 }
 
+/// Whether `request` names an installed package that came from a local
+/// archive or recipe (registry `local`) rather than a registry.
+fn installed_from_local_file(request: &str) -> bool {
+    let Ok(mut request) = resolve::parse_source_string(request) else {
+        return false;
+    };
+    request.version_spec = None;
+    [
+        types::Scope::Project,
+        types::Scope::User,
+        types::Scope::System
+    ]
+    .into_iter()
+    .any(|scope| {
+        local::find_installed_manifests_matching(&request, scope).is_ok_and(
+            |found| found.iter().any(|m| m.registry_handle == "local")
+        )
+    })
+}
+
+/// Prints the `--plan-json` plan of a single-package update that has
+/// nothing to do: no package, and why (`pinned`, `up_to_date`).
+///
+/// # Errors
+///
+/// Returns an error if the plan cannot be written.
+fn emit_no_update_plan(
+    package_name: &str,
+    dry_run: bool,
+    reason: &str
+) -> Result<()> {
+    ux::emit_plan_json_v1(
+        "update",
+        json!({
+            "dry_run": dry_run,
+            "request": package_name,
+            "skipped": reason,
+            "package": null,
+        })
+    )
+}
+
 /// Logic for updating a single package.
 ///
 /// Returns whether the package was upgraded or skipped (already up to date,
@@ -917,12 +959,25 @@ fn run_update_single_logic(
     }
 
     let (new_pkg, new_version, _, _, registry_handle, _, _) =
-        resolve::resolve_package_and_version(package_name, None, true, yes)?;
+        resolve::resolve_package_and_version(package_name, None, true, yes)
+            .map_err(|e| {
+                if installed_from_local_file(package_name) {
+                    anyhow!(
+                        "'{package_name}' was installed from a local archive \
+                         or recipe, which no registry updates. Install the \
+                         new file to upgrade it: zoi install <file>"
+                    )
+                } else {
+                    e
+                }
+            })?;
 
     // `zoi pin` records the package's name: the request may be `@repo/name`,
     // `name:sub` or another spelling of it.
     if pin::is_pinned(&new_pkg.name)? {
-        if !plan_json {
+        if plan_json {
+            emit_no_update_plan(package_name, dry_run, "pinned")?;
+        } else {
             println!(
                 "Package '{}' is pinned. Skipping update.",
                 package_name.yellow()
@@ -992,7 +1047,9 @@ fn run_update_single_logic(
             &new_pkg.revision
         )
     ) {
-        if !plan_json {
+        if plan_json {
+            emit_no_update_plan(package_name, dry_run, "up_to_date")?;
+        } else {
             println!("\nPackage '{package_name}' is already up to date.");
         }
         return Ok(UpdateOutcome::Skipped);
@@ -1563,6 +1620,27 @@ fn run_update_all_logic(
         for skipped in &skipped_sources {
             eprintln!("  - {skipped}");
         }
+    }
+
+    if candidates.is_empty() && plan_json {
+        // A plan with nothing to do is still a plan.
+        let plan = json!({
+            "dry_run": dry_run,
+            "interactive": interactive,
+            "totals": {
+                "candidates": 0,
+                "pinned_skipped": pinned_sources.len(),
+                "other_skipped": skipped_sources.len(),
+                "up_to_date": up_to_date_sources.len(),
+                "download_bytes": 0,
+                "net_size_bytes": 0,
+            },
+            "pinned": pinned_sources,
+            "skipped": skipped_sources,
+            "packages": [],
+        });
+        ux::emit_plan_json_v1("update", plan)?;
+        return Ok(());
     }
 
     if candidates.is_empty() {

@@ -48,6 +48,18 @@ fn parse_full_version(
         .then(|| zoi_core::version::FullVersion::new(epoch, version, revision))
 }
 
+/// Whether `candidate` (a full version, or a `@channel`) may be offered as a
+/// downgrade from `current`: a channel always, a build only when older.
+fn is_downgrade_candidate(candidate: &str, current: &str) -> bool {
+    if candidate.starts_with('@') {
+        return true;
+    }
+    match (parse_full_version(candidate), parse_full_version(current)) {
+        (Some(candidate), Some(current)) => candidate < current,
+        _ => candidate != current
+    }
+}
+
 /// Runs the `downgrade` command to switch to an older version of a package.
 ///
 /// # Errors
@@ -158,9 +170,13 @@ pub fn run(
         }
     }
 
+    // A downgrade offers only older builds: never the installed one, nor a
+    // newer one that happens to be cached.
+    versions.retain(|v| is_downgrade_candidate(v, &current_version));
+
     if versions.is_empty() {
         return Err(anyhow!(
-            "No other versions found for '{}' in local store or cache.",
+            "No older versions of '{}' found in the local store or cache.",
             installed.name
         ));
     }

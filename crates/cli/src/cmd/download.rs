@@ -90,14 +90,26 @@ pub fn run(
         .next_back()
         .unwrap_or("package.archive");
 
-    let dest_path = if let Some(dir) = output_dir {
-        std::fs::create_dir_all(&dir)?;
-        dir.join(filename)
-    } else {
-        let cache_root = cache::get_archive_cache_root()?;
-        std::fs::create_dir_all(&cache_root)?;
-        cache_root.join(filename)
+    let to_cache = output_dir.is_none();
+    let dest_dir = match output_dir {
+        Some(dir) => dir,
+        None => cache::get_archive_cache_root()?
     };
+    std::fs::create_dir_all(&dest_dir).map_err(|e| {
+        anyhow::anyhow!("Cannot create '{}': {e}", dest_dir.display())
+    })?;
+    let dest_path = dest_dir.join(filename);
+
+    // The archive cache already holding it is what a download is for (an
+    // install verifies it before use).
+    if to_cache && dest_path.is_file() {
+        println!(
+            "{} Already in the cache: {}",
+            "::".bold().green(),
+            dest_path.display()
+        );
+        return Ok(());
+    }
 
     println!(
         "{} Downloading to: {}",

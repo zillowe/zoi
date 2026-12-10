@@ -122,13 +122,45 @@ fn resolve_package(term: &str) -> Option<(types::Package, Option<String>)> {
         return Some((pkg, handle));
     }
     let config = crate::pkg::config::read_config().ok()?;
-    registry_handles(&config).into_iter().find_map(|handle| {
-        db::find_provides(&handle, term)
-            .ok()?
-            .into_iter()
-            .find(|(pkg, _)| pkg.name == term)
-            .map(|(pkg, _)| (pkg, Some(handle)))
-    })
+    registry_handles(&config)
+        .into_iter()
+        .find_map(|handle| {
+            db::find_provides(&handle, term)
+                .ok()?
+                .into_iter()
+                .find(|(pkg, _)| pkg.name == term)
+                .map(|(pkg, _)| (pkg, Some(handle)))
+        })
+        .or_else(|| installed_package(term))
+}
+
+/// The installed package `term` names, for one installed from a local
+/// recipe or archive that no registry knows: from the definition the store
+/// keeps, else from its install manifest.
+fn installed_package(term: &str) -> Option<(types::Package, Option<String>)> {
+    let (manifest, path) = crate::cmd::show::installed_definition(term)
+        .or_else(|| {
+            let request = resolve::parse_source_string(term).ok()?;
+            let manifest = local::get_installed_packages()
+                .ok()?
+                .into_iter()
+                .find(|m| m.name == request.name)?;
+            Some((manifest, std::path::PathBuf::new()))
+        })?;
+    let mut pkg = path
+        .to_str()
+        .filter(|p| !p.is_empty())
+        .and_then(|p| {
+            crate::pkg::lua::parser::parse_lua_package(p, None, None, true).ok()
+        })
+        .unwrap_or_else(|| types::Package {
+            name: manifest.name.clone(),
+            description: manifest.description.clone(),
+            version: Some(manifest.version.clone()),
+            ..Default::default()
+        });
+    pkg.repo.clone_from(&manifest.repo);
+    Some((pkg, Some(manifest.registry_handle)))
 }
 
 /// The pages named `stem` in any section (`iwctl` -> `iwctl.1`), commands
@@ -753,6 +785,10 @@ fn show_published(page: &str, owners: &[Owner], raw: bool) -> Result<()> {
     if !raw {
         eprintln!("Not installed; showing {page} from the registry...");
     }
+    // `--raw` prints roff, as it does for an installed page: a page the
+    // registry only has rendered is taken from the archive first, and
+    // printed as text only when that fails.
+    let mut rendered_pages = Vec::new();
     for owner in owners {
         let Ok(Some(rendered)) = fetch_rendered(owner) else {
             continue;
@@ -762,11 +798,14 @@ fn show_published(page: &str, owners: &[Owner], raw: bool) -> Result<()> {
             return show_roff(key, source, raw);
         }
         if let Some(html) = rendered.pages.get(key) {
-            return show_text(&html_to_text(
-                html,
-                !raw && io::stdout().is_terminal(),
-                terminal_width()
-            ));
+            if !raw {
+                return show_text(&html_to_text(
+                    html,
+                    io::stdout().is_terminal(),
+                    terminal_width()
+                ));
+            }
+            rendered_pages.push(html.clone());
         }
     }
     // Archives built before the registry rendered pages: the page is taken
@@ -775,6 +814,9 @@ fn show_published(page: &str, owners: &[Owner], raw: bool) -> Result<()> {
         if let Ok(Some(content)) = page_from_archive(owner, page) {
             return show_roff(page, &content, raw);
         }
+    }
+    if let Some(html) = rendered_pages.first() {
+        return show_text(&html_to_text(html, false, terminal_width()));
     }
     Err(anyhow!(
         "'{page}' is listed in the registry, but neither its published pages \

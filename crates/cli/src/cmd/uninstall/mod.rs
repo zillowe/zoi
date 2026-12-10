@@ -126,6 +126,11 @@ pub fn run(
         return Ok(());
     }
 
+    // The order packages were collected in puts each package before the
+    // dependencies `--recursive` added for it: a dependency cannot be
+    // removed while what needs it is still installed.
+    let collected_order: Vec<String> =
+        manifests_to_uninstall.iter().map(unversioned_key).collect();
     manifests_to_uninstall.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
@@ -143,6 +148,15 @@ pub fn run(
             && a.scope == b.scope
             && a.version == b.version
     });
+    if recursive {
+        manifests_to_uninstall.sort_by_key(|m| {
+            let key = unversioned_key(m);
+            collected_order
+                .iter()
+                .position(|k| *k == key)
+                .unwrap_or(usize::MAX)
+        });
+    }
 
     let mut total_size_freed_bytes: u64 = 0;
     for manifest in &manifests_to_uninstall {
@@ -284,7 +298,7 @@ pub fn run(
     if plan_json {
         let plan = json!({
             "recursive": recursive,
-            "scope_override": format!("{:?}", scope_override),
+            "scope_override": scope_override.map(|s| format!("{s:?}")),
             "totals": {
                 "packages": manifests_to_uninstall.len(),
                 "dangerous_removals": dangerous.len(),
@@ -679,6 +693,92 @@ fn resolve_and_add_manifest(
     }
 }
 
+/// Whether the installed manifest `m` is the package `request` names,
+/// whatever its version.
+fn manifest_is(
+    m: &types::InstallManifest,
+    request: &pkg::resolve::PackageRequest
+) -> bool {
+    m.name.eq_ignore_ascii_case(&request.name)
+        && m.sub_package == request.sub_package
+        && request
+            .repo
+            .as_ref()
+            .is_none_or(|repo| m.repo.eq_ignore_ascii_case(repo))
+        && request
+            .handle
+            .as_ref()
+            .is_none_or(|handle| m.registry_handle.eq_ignore_ascii_case(handle))
+}
+
+/// Whether `a` and `b` are the same installed (sub-)package.
+fn same_package(
+    a: &types::InstallManifest,
+    b: &types::InstallManifest
+) -> bool {
+    a.name == b.name
+        && a.sub_package == b.sub_package
+        && a.repo == b.repo
+        && a.registry_handle == b.registry_handle
+        && a.scope == b.scope
+}
+
+/// Whether the installed dependency `dm` is still needed by an installed
+/// package that is not being removed (`removing` and `adding`): one whose
+/// installed manifest lists it as a dependency, or one a dependent link in
+/// its store directory names. What the registry says depends on it does not
+/// matter: only what is installed can need it.
+///
+/// # Errors
+///
+/// Returns an error if the package's store directory cannot be read.
+fn still_needed(
+    dm: &types::InstallManifest,
+    removing: &[types::InstallManifest],
+    adding: &[&types::InstallManifest],
+    installed: &[types::InstallManifest]
+) -> Result<bool> {
+    let is_removed = |m: &types::InstallManifest| {
+        removing.iter().any(|r| same_package(r, m))
+            || adding.iter().any(|r| same_package(r, m))
+    };
+    let names_dm = |dep_str: &str| {
+        pkg::dependencies::parse_dependency_string(dep_str)
+            .ok()
+            .filter(|dep| dep.manager == "zoi")
+            .and_then(|dep| pkg::resolve::parse_source_string(dep.package).ok())
+            .is_some_and(|request| manifest_is(dm, &request))
+    };
+    let needed_by_manifest = installed.iter().any(|m| {
+        !same_package(m, dm)
+            && !is_removed(m)
+            && m.installed_dependencies.iter().any(|d| names_dm(d))
+    });
+    if needed_by_manifest {
+        return Ok(true);
+    }
+
+    let pkg_dir = pkg::local::get_package_dir(
+        dm.scope,
+        &dm.registry_handle,
+        &dm.repo,
+        &dm.name
+    )?;
+    Ok(pkg::local::get_dependents(&pkg_dir)?.iter().any(|id| {
+        let Ok(request) = pkg::resolve::parse_source_string(id) else {
+            return true;
+        };
+        // A link to a package that is not installed (anymore) names
+        // nothing; one to a package being removed goes with it.
+        let installed_dependent = installed
+            .iter()
+            .filter(|m| manifest_is(m, &request))
+            .collect::<Vec<_>>();
+        !installed_dependent.is_empty()
+            && !installed_dependent.iter().all(|m| is_removed(m))
+    }))
+}
+
 /// Recursively finds dependency-reason packages that would become orphaned if
 /// the target packages were removed.
 ///
@@ -744,99 +844,17 @@ fn collect_recursive_uninstalls(
                             continue;
                         }
 
-                        let pkg_dir = pkg::local::get_package_dir(
-                            dm.scope,
-                            &dm.registry_handle,
-                            &dm.repo,
-                            &dm.name
-                        )?;
-                        let dependents_from_store =
-                            pkg::local::get_dependents(&pkg_dir)?;
-                        let dependents_from_db = pkg::db::get_dependents(
-                            &dm.registry_handle,
-                            &dm.name,
-                            dm.sub_package.as_deref()
-                        )?;
-
-                        let mut all_dependents = HashSet::new();
-                        for dep_id in dependents_from_store {
-                            all_dependents.insert(dep_id);
-                        }
-                        for dep_pkg in dependents_from_db {
-                            let dep_id = if let Some(sub) = &dep_pkg.sub_package
-                            {
-                                format!(
-                                    "#{}@{}/{}@{}:{}",
-                                    dep_pkg
-                                        .registry_handle
-                                        .as_deref()
-                                        .unwrap_or("local"),
-                                    dep_pkg.repo,
-                                    dep_pkg.name,
-                                    dep_pkg
-                                        .version
-                                        .as_deref()
-                                        .unwrap_or("unknown"),
-                                    sub
-                                )
-                            } else {
-                                format!(
-                                    "#{}@{}/{}@{}",
-                                    dep_pkg
-                                        .registry_handle
-                                        .as_deref()
-                                        .unwrap_or("local"),
-                                    dep_pkg.repo,
-                                    dep_pkg.name,
-                                    dep_pkg
-                                        .version
-                                        .as_deref()
-                                        .unwrap_or("unknown")
-                                )
-                            };
-                            all_dependents.insert(dep_id);
+                        if still_needed(
+                            dm,
+                            manifests_to_uninstall,
+                            &new_to_add,
+                            installed_packages
+                        )? {
+                            continue;
                         }
 
-                        let all_dependents_will_be_removed =
-                            all_dependents.iter().all(|dep_id| {
-                                manifests_to_uninstall.iter().any(|m| {
-                                    let m_id_short =
-                                        if let Some(sub) = &m.sub_package {
-                                            format!(
-                                                "{}@{}:{}",
-                                                m.name, m.version, sub
-                                            )
-                                        } else {
-                                            format!("{}@{}", m.name, m.version)
-                                        };
-                                    let m_id_full =
-                                        if let Some(sub) = &m.sub_package {
-                                            format!(
-                                                "#{}@{}/{}@{}:{}",
-                                                m.registry_handle,
-                                                m.repo,
-                                                m.name,
-                                                m.version,
-                                                sub
-                                            )
-                                        } else {
-                                            format!(
-                                                "#{}@{}/{}@{}",
-                                                m.registry_handle,
-                                                m.repo,
-                                                m.name,
-                                                m.version
-                                            )
-                                        };
-                                    *dep_id == m_id_short
-                                        || *dep_id == m_id_full
-                                })
-                            });
-
-                        if all_dependents_will_be_removed {
-                            new_to_add.push(dm);
-                            changed = true;
-                        }
+                        new_to_add.push(dm);
+                        changed = true;
                     }
                 }
             }

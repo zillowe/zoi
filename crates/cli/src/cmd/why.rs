@@ -38,6 +38,18 @@ pub fn run(package_name: &str) -> Result<()> {
         &manifest.name
     )?;
     let mut reasons = Vec::new();
+    // The installed build, revision included, as `zoi list` shows it.
+    let label = local::package_source_string(
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        manifest.sub_package.as_deref(),
+        &zoi_core::version::display_version(
+            manifest.epoch,
+            &manifest.version,
+            &manifest.revision
+        )
+    );
 
     if manifest.reason == types::InstallReason::Direct {
         reasons.push("it was installed directly by the user".to_string());
@@ -58,19 +70,19 @@ pub fn run(package_name: &str) -> Result<()> {
             println!(
                 "Package '{}' is installed as a dependency, but no packages \
                  list it as a requirement. It may be an orphan.",
-                local::installed_manifest_source(&manifest).bold()
+                label.bold()
             );
         } else {
             println!(
                 "Package '{}' is installed, but its installation reason is \
                  unclear.",
-                local::installed_manifest_source(&manifest).bold()
+                label.bold()
             );
         }
     } else {
         println!(
             "Package '{}' is installed because {}.",
-            local::installed_manifest_source(&manifest).bold(),
+            label.bold(),
             reasons.join(" and ")
         );
     }

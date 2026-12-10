@@ -93,6 +93,51 @@ pub fn unpublished_downloads<
     missing
 }
 
+/// Of the labels [`unpublished_downloads`] reports, those whose version
+/// the registry does not offer at all (`bat 9.9.9`, an old version), as
+/// `name version (the registry offers X)`: the request named a version that
+/// was never published, which is not a build still being uploaded.
+#[must_use]
+pub fn unoffered_versions<
+    S: std::hash::BuildHasher,
+    T: std::hash::BuildHasher
+>(
+    nodes: &std::collections::HashMap<String, InstallNode, S>,
+    plan: &std::collections::HashMap<String, InstallAction, T>
+) -> Vec<String> {
+    let mut unoffered: Vec<String> = plan
+        .iter()
+        .filter_map(|(id, action)| {
+            let InstallAction::DownloadAndInstall(details) = action else {
+                return None;
+            };
+            if !crate::util::archive_missing_cached(&details.info) {
+                return None;
+            }
+            let node = nodes.get(id)?;
+            let offered = zoi_db::get_all_versions(
+                &node.registry_handle,
+                &node.pkg.name,
+                &node.pkg.repo
+            )
+            .ok()
+            .filter(|versions| !versions.is_empty())?;
+            if offered.contains(&node.version) {
+                return None;
+            }
+            Some(format!(
+                "{} {} (the registry offers {})",
+                node.pkg.name,
+                node.version,
+                offered.join(", ")
+            ))
+        })
+        .collect();
+    unoffered.sort();
+    unoffered.dedup();
+    unoffered
+}
+
 /// The packages the recipe at `recipe` described in its registry's Git
 /// history, newest first: one per earlier version other than `current`, at
 /// most `limit` of them. Empty when the recipe is not in a Git clone with

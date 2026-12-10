@@ -42,6 +42,7 @@ pub fn run(
         "explicit".green()
     };
 
+    let mut failed = 0usize;
     for name in package_names {
         println!("Marking '{}' as {}...", name.blue().bold(), reason_str);
 
@@ -61,6 +62,7 @@ pub fn run(
                 "{}: Package '{name}' is not installed.",
                 "Error".red().bold()
             );
+            failed += 1;
             continue;
         }
 
@@ -73,6 +75,7 @@ pub fn run(
                 Ok(manifest) => manifest,
                 Err(e) => {
                     eprintln!("{}: {}", "Error".red().bold(), e);
+                    failed += 1;
                     continue;
                 }
             };
@@ -88,6 +91,12 @@ pub fn run(
         );
     }
 
+    if failed > 0 {
+        return Err(anyhow!(
+            "{failed} of {} package(s) could not be marked.",
+            package_names.len()
+        ));
+    }
     Ok(())
 }
 

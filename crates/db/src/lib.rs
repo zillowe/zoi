@@ -1531,12 +1531,10 @@ pub fn find_provides(
     let mut results = Vec::new();
     for row in rows {
         let (pkg, bins) = row?;
-        if bins.is_empty() {
+        // The package named `term` provides the command `term`; its other
+        // commands are not what was asked for.
+        if bins.is_empty() || bins.iter().any(|bin| bin == term) {
             results.push((pkg, format!("bin/{term}")));
-        } else {
-            for bin in &bins {
-                results.push((pkg.clone(), format!("bin/{bin}")));
-            }
         }
     }
 

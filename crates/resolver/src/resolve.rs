@@ -304,6 +304,24 @@ fn default_install_provides(pkg: &types::Package) -> Option<Vec<String>> {
     pkg.provides
 }
 
+/// The sub-package a package archive holds, from its file name: a
+/// sub-package's archive is `{name}-{version}-{platform}.{sub}.zpa`, so the
+/// part after the last `-` (the platform's architecture) carries a `.sub`
+/// suffix that a whole package's `{name}-{version}-{platform}.zpa` lacks.
+#[must_use]
+pub fn archive_sub_package(path: &Path) -> Option<String> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zpa"))
+    {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let (_, last) = stem.rsplit_once('-')?;
+    let (_, sub) = last.split_once('.')?;
+    (!sub.is_empty() && !sub.contains('.')).then(|| sub.to_string())
+}
+
 /// Parses a source string into a `PackageRequest`.
 ///
 /// # Errors
@@ -322,11 +340,13 @@ pub fn parse_source_string(source_str: &str) -> Result<PackageRequest> {
         } else {
             file_stem.to_string()
         };
+        let sub_package =
+            sub_package_from_path.or_else(|| archive_sub_package(path));
         return Ok(PackageRequest {
             handle: None,
             repo: None,
             name,
-            sub_package: sub_package_from_path,
+            sub_package,
             version_spec
         });
     }
@@ -1560,6 +1580,27 @@ pub fn resolve_package_and_version(
     Ok(resolved)
 }
 
+/// Whether the archive cache holds a prebuilt archive of `name` at the full
+/// version `full_version` (`{name}-{full_version}-{platform}[.sub].zpa`).
+fn cached_build_exists(name: &str, full_version: &str) -> bool {
+    let Ok(root) = zoi_core::cache::get_archive_cache_root() else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    let prefix = format!("{name}-{full_version}-");
+    entries.flatten().any(|entry| {
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        Path::new(&file_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zpa"))
+            && file_name.strip_prefix(&prefix).is_some_and(|platform| {
+                platform.starts_with(|c: char| c.is_ascii_alphabetic())
+            })
+    })
+}
+
 /// What [`resolve_package_and_version`] returns: the package, its version,
 /// the shared install manifest (if any), the recipe path, the registry
 /// handle, the repository type and the registry's git revision.
@@ -1647,9 +1688,26 @@ fn resolve_package_and_version_uncached(
     }
     pkg.version = Some(version_string.clone());
 
-    let revision_mismatch =
-        pin.revision.as_ref().filter(|r| **r != pkg.revision);
+    let mut revision_mismatch =
+        pin.revision.clone().filter(|r| *r != pkg.revision);
     let epoch_mismatch = pin.epoch.filter(|e| *e != pkg.epoch);
+    // An earlier build the registry has moved on from can still be
+    // installed from its archive when that is in the cache (as `zoi
+    // downgrade` offers it).
+    if let Some(revision) = revision_mismatch.clone()
+        && epoch_mismatch.is_none()
+        && cached_build_exists(
+            &pkg.name,
+            &zoi_core::version::file_version(
+                pkg.epoch,
+                &version_string,
+                &revision
+            )
+        )
+    {
+        pkg.revision = revision;
+        revision_mismatch = None;
+    }
     if revision_mismatch.is_some() || epoch_mismatch.is_some() {
         return Err(anyhow!(
             "'{source_str}' asks for build {} of '{}', but the registry has \
@@ -2086,6 +2144,36 @@ mod tests {
             revision: "1".to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn sub_package_archives_name_their_sub_package() {
+        use std::path::Path;
+
+        use super::{archive_sub_package, parse_source_string};
+        assert_eq!(
+            archive_sub_package(Path::new(
+                "./zt-split-2.0.0-1-linux-amd64.cli.zpa"
+            ))
+            .as_deref(),
+            Some("cli")
+        );
+        assert_eq!(
+            archive_sub_package(Path::new("eza-0.23.5-3-linux-amd64.zpa")),
+            None
+        );
+        assert_eq!(
+            archive_sub_package(Path::new("tool-1.0.0-1-linux-amd64.zsa")),
+            None
+        );
+        let request =
+            parse_source_string("./base-2026.11-1-linux-amd64.main.zpa")
+                .expect("archive source should parse");
+        assert_eq!(request.sub_package.as_deref(), Some("main"));
+        let request =
+            parse_source_string("./zt-1.0-1-linux-amd64.main.zpa:dev")
+                .expect("archive source should parse");
+        assert_eq!(request.sub_package.as_deref(), Some("dev"));
     }
 
     #[test]

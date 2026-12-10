@@ -49,8 +49,57 @@ pub fn list() -> Result<()> {
 /// Returns an error if the modified files for the given transaction ID cannot
 /// be retrieved.
 pub fn files(transaction_id: &str) -> Result<()> {
-    let mut modified_files = transaction::get_modified_files(transaction_id)?;
+    let transaction = transaction::read_transaction(transaction_id)?;
+    let mut manifests = Vec::new();
+    for op in &transaction.operations {
+        match op {
+            types::TransactionOperation::Install { manifest }
+            | types::TransactionOperation::Uninstall { manifest } => {
+                manifests.push(manifest.as_ref());
+            }
+            types::TransactionOperation::Upgrade {
+                old_manifest,
+                new_manifest
+            } => {
+                manifests.push(old_manifest.as_ref());
+                manifests.push(new_manifest.as_ref());
+            }
+        }
+    }
+
+    // Files are recorded relative to their package's store directory
+    // (`${pkgstore}/...`); each is shown expanded, with its package.
+    let mut modified_files: Vec<(String, String)> = Vec::new();
+    for manifest in manifests {
+        let label = match &manifest.sub_package {
+            Some(sub) => format!("{}:{sub}", manifest.name),
+            None => manifest.name.clone()
+        };
+        let version_dir = crate::pkg::local::get_package_version_dir(
+            manifest.scope,
+            &manifest.registry_handle,
+            &manifest.repo,
+            &manifest.name,
+            &manifest.store_version()
+        );
+        for file in &manifest.installed_files {
+            let path = version_dir
+                .as_ref()
+                .ok()
+                .and_then(|dir| {
+                    crate::pkg::utils::expand_placeholders(
+                        file,
+                        dir,
+                        manifest.scope
+                    )
+                    .ok()
+                })
+                .unwrap_or_else(|| file.clone());
+            modified_files.push((path, label.clone()));
+        }
+    }
     modified_files.sort();
+    modified_files.dedup();
 
     if modified_files.is_empty() {
         println!(
@@ -64,8 +113,8 @@ pub fn files(transaction_id: &str) -> Result<()> {
         "::".bold().blue(),
         transaction_id.cyan()
     );
-    for path in modified_files {
-        println!("  - {path}");
+    for (path, package) in modified_files {
+        println!("  - {path} ({})", package.cyan());
     }
     Ok(())
 }

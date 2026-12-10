@@ -395,3 +395,4 @@ policy:
 ## Environment Variables
 
 - `ZOI_DB_DIR`: The directory holding the synced registries (`<dir>/<handle>/`) and their indexes (`<dir>/<handle>.db`), instead of the scope's database directory (`$XDG_DATA_HOME/zoi/pkgs/db`, or `/var/lib/zoi/pkgs/db` as root or on a sysroot). Package resolution reads it and `zoi sync` writes it, unless `--scope` is given.
+- `ZOI_LOCK_TIMEOUT`: How many seconds a command that changes the store waits for another Zoi process to release the store lock before it gives up (default `120`; `0` fails at once). The lock is held by a live process for as long as it runs and is released when it exits, so it never needs to be removed by hand.

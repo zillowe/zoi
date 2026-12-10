@@ -210,15 +210,6 @@ fn run_list_installed(
         active_registries.insert(reg.handle.clone());
     }
 
-    let mut db_failed = false;
-    let packages_from_db =
-        if let Ok(pkgs) = crate::pkg::db::list_all_packages("local") {
-            pkgs
-        } else {
-            db_failed = true;
-            Vec::new()
-        };
-
     let mut table = Table::new();
     table
         .load_style(UTF8_FULL)
@@ -232,189 +223,77 @@ fn run_list_installed(
             Cell::new("Scope").add_attribute(Attribute::Bold),
         ]);
 
+    // What is installed is what the stores hold (the install manifests),
+    // not the `local` database's rows: those can be left behind by a
+    // removed store, or be missing for a package that is installed. The
+    // project scope's store is the current project's.
+    let packages = local::get_installed_packages()?;
+    if packages.is_empty() {
+        println!("No packages installed by Zoi.");
+        return Ok(());
+    }
+
     let mut found_packages = false;
-    // Belt-and-braces display dedupe: legacy databases may still hold
-    // identical rows written before the NULL-safe upsert fix.
     let mut seen_rows = HashSet::new();
-
-    if !db_failed && !packages_from_db.is_empty() {
-        for pkg in packages_from_db {
-            if foreign
-                && let Some(reg) = &pkg.registry_handle
-                && active_registries.contains(reg)
-            {
-                continue;
-            }
-
-            if let Some(reg_f) = registry_filter
-                && pkg.registry_handle.as_deref() != Some(reg_f)
-            {
-                continue;
-            }
-
-            if let Some(repo_f) = repo_filter {
-                let repo_matches = if repo_f.contains('/') {
-                    pkg.repo == repo_f
-                } else {
-                    pkg.repo.split('/').any(|part| part == repo_f)
-                };
-                if !repo_matches {
-                    continue;
-                }
-            }
-            if type_filter.is_some()
-                && pkg.package_type
-                    != type_filter.ok_or_else(|| {
-                        anyhow!("type_filter missing despite being set")
-                    })?
-            {
-                continue;
-            }
-
-            let version_display = if pkg.revision == "1" {
-                pkg.version.as_deref().unwrap_or("N/A").to_string()
-            } else {
-                format!(
-                    "{}-{}",
-                    pkg.version.as_deref().unwrap_or("N/A"),
-                    pkg.revision
-                )
-            };
-
-            let scope_display = format!("{:?}", pkg.scope).to_lowercase();
-            let row_key = format!(
-                "{}/{}/{}/{}/{}/{}/{}",
-                pkg.registry_handle.as_deref().unwrap_or("none"),
-                pkg.repo,
-                pkg.name,
-                pkg.sub_package.as_deref().unwrap_or(""),
-                scope_display,
-                version_display,
-                pkg.revision,
-            );
-            if !seen_rows.insert(row_key) {
-                continue;
-            }
-
-            let package_display = if let Some(sub) = &pkg.sub_package {
-                format!("{}:{}", pkg.name, sub)
-            } else {
-                pkg.name
-            };
-
-            let repo_display = &pkg.repo;
-
-            table.add_row(vec![
-                Cell::new(package_display).fg(Color::Cyan),
-                Cell::new(version_display).fg(Color::Yellow),
-                Cell::new(repo_display.clone()).fg(Color::Green),
-                Cell::new(
-                    pkg.registry_handle.unwrap_or_else(|| "none".to_string())
-                )
-                .fg(Color::DarkGrey),
-                Cell::new(format!("{:?}", pkg.package_type))
-                    .fg(Color::DarkGrey),
-                Cell::new(scope_display).fg(Color::DarkGrey),
-            ]);
-            found_packages = true;
+    for m in packages {
+        if foreign && active_registries.contains(&m.registry_handle) {
+            continue;
         }
-    } else {
-        let packages = local::get_installed_packages_with_type()?;
-        if packages.is_empty() {
-            println!("No packages installed by Zoi.");
-            return Ok(());
+        if let Some(reg_f) = registry_filter
+            && m.registry_handle != reg_f
+        {
+            continue;
+        }
+        if let Some(repo_f) = repo_filter {
+            let repo_matches = if repo_f.contains('/') {
+                m.repo == repo_f
+            } else {
+                m.repo.split('/').any(|part| part == repo_f)
+            };
+            if !repo_matches {
+                continue;
+            }
+        }
+        if let Some(wanted) = type_filter
+            && m.package_type != wanted
+        {
+            continue;
         }
 
-        for pkg in packages {
-            let manifest = local::is_package_installed(
-                &pkg.name,
-                Some(&pkg.repo),
-                pkg.sub_package.as_deref(),
-                types::Scope::User
-            )?
-            .or(local::is_package_installed(
-                &pkg.name,
-                Some(&pkg.repo),
-                pkg.sub_package.as_deref(),
-                types::Scope::System
-            )?)
-            .or(local::is_package_installed(
-                &pkg.name,
-                Some(&pkg.repo),
-                pkg.sub_package.as_deref(),
-                types::Scope::Project
-            )?);
-
-            let Some(m) = manifest else { continue };
-
-            if foreign && active_registries.contains(&m.registry_handle) {
-                continue;
-            }
-
-            if let Some(reg_f) = registry_filter
-                && m.registry_handle != reg_f
-            {
-                continue;
-            }
-            if let Some(repo_f) = repo_filter {
-                let repo_matches = if repo_f.contains('/') {
-                    pkg.repo == repo_f
-                } else {
-                    pkg.repo.split('/').any(|part| part == repo_f)
-                };
-                if !repo_matches {
-                    continue;
-                }
-            }
-            if type_filter.is_some()
-                && pkg.package_type
-                    != type_filter.ok_or_else(|| {
-                        anyhow!("type_filter missing despite being set")
-                    })?
-            {
-                continue;
-            }
-
-            let version_display = if m.revision == "1" {
-                pkg.version.clone()
-            } else {
-                format!("{}-{}", pkg.version, m.revision)
-            };
-
-            let scope_display = format!("{:?}", m.scope).to_lowercase();
-            let row_key = format!(
-                "{}/{}/{}/{}/{}/{}/{}",
-                m.registry_handle,
-                pkg.repo,
-                pkg.name,
-                pkg.sub_package.as_deref().unwrap_or(""),
-                scope_display,
-                version_display,
-                m.revision,
-            );
-            if !seen_rows.insert(row_key) {
-                continue;
-            }
-
-            let package_display = if let Some(sub) = &pkg.sub_package {
-                format!("{}:{}", pkg.name, sub)
-            } else {
-                pkg.name
-            };
-
-            let repo_display = &pkg.repo;
-
-            table.add_row(vec![
-                Cell::new(package_display).fg(Color::Cyan),
-                Cell::new(version_display).fg(Color::Yellow),
-                Cell::new(repo_display.clone()).fg(Color::Green),
-                Cell::new(m.registry_handle).fg(Color::DarkGrey),
-                Cell::new(format!("{:?}", pkg.package_type))
-                    .fg(Color::DarkGrey),
-                Cell::new(scope_display).fg(Color::DarkGrey),
-            ]);
-            found_packages = true;
+        let version_display = zoi_core::version::display_version(
+            m.epoch,
+            &m.version,
+            &m.revision
+        );
+        let scope_display = format!("{:?}", m.scope).to_lowercase();
+        let row_key = format!(
+            "{}/{}/{}/{}/{}/{}",
+            m.registry_handle,
+            m.repo,
+            m.name,
+            m.sub_package.as_deref().unwrap_or(""),
+            scope_display,
+            version_display
+        );
+        if !seen_rows.insert(row_key) {
+            continue;
         }
+
+        let package_display = if let Some(sub) = &m.sub_package {
+            format!("{}:{}", m.name, sub)
+        } else {
+            m.name.clone()
+        };
+
+        table.add_row(vec![
+            Cell::new(package_display).fg(Color::Cyan),
+            Cell::new(version_display).fg(Color::Yellow),
+            Cell::new(m.repo.clone()).fg(Color::Green),
+            Cell::new(m.registry_handle.clone()).fg(Color::DarkGrey),
+            Cell::new(format!("{:?}", m.package_type)).fg(Color::DarkGrey),
+            Cell::new(scope_display).fg(Color::DarkGrey),
+        ]);
+        found_packages = true;
     }
 
     if found_packages {

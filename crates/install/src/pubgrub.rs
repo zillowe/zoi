@@ -359,7 +359,11 @@ pub struct ZoiDependencyProvider {
             (PkgName, SemVersion),
             (Vec<String>, Vec<String>, Vec<String>)
         >
-    >
+    >,
+    /// What the user picked in each `options` group, by package and group
+    /// name, so a group is asked about once however many versions the
+    /// solver tries.
+    pub option_choices: RefCell<FxHashMap<(String, String), Vec<String>>>
 }
 
 /// Whether `req` names a channel (`stable`, `lts`, `latest`): those are
@@ -579,8 +583,120 @@ impl ZoiDependencyProvider {
             pkgs_v2_constraints,
             build_type,
             deps_cache: RefCell::new(FxHashMap::default()),
-            chosen_cache: RefCell::new(FxHashMap::default())
+            chosen_cache: RefCell::new(FxHashMap::default()),
+            option_choices: RefCell::new(FxHashMap::default())
         })
+    }
+
+    /// Settles each runtime `options` group of `deps` that nothing in
+    /// `chosen` (the project's `packages({ options = ... })`) answers yet:
+    /// the user picks one dependency (`all = false`) or any number of them
+    /// (`all = true`). With `-y`, or without a terminal to ask on, a group
+    /// that needs exactly one choice is an error rather than silently left
+    /// out; a multiple-choice group is then left empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a required choice cannot be asked for, or the
+    /// prompt fails.
+    fn choose_options(
+        &self,
+        deps: &types::Dependencies,
+        package: &PkgName,
+        version: &str,
+        chosen: &mut Vec<String>
+    ) -> Result<(), ZoiSolverError> {
+        let Some(types::DependencyGroup::Complex(runtime)) = &deps.runtime
+        else {
+            return Ok(());
+        };
+        let mut groups: Vec<&types::DependencyOptionGroup> =
+            runtime.options.iter().collect();
+        let subs = match &package.sub_package {
+            Some(sub) => vec![sub.clone()],
+            None => self.default_subs(package, version)
+        };
+        for sub in &subs {
+            if let Some(types::DependencyGroup::Complex(group)) =
+                runtime.sub_packages.as_ref().and_then(|map| map.get(sub))
+            {
+                groups.extend(group.options.iter());
+            }
+        }
+        for group in groups {
+            if group.depends.is_empty()
+                || group.depends.iter().any(|dep| chosen.contains(dep))
+            {
+                continue;
+            }
+            let key = (package.name.clone(), group.name.clone());
+            if let Some(picked) = self.option_choices.borrow().get(&key) {
+                chosen.extend(picked.iter().cloned());
+                continue;
+            }
+            let picked = self.ask_option_group(package, group)?;
+            chosen.extend(picked.iter().cloned());
+            self.option_choices.borrow_mut().insert(key, picked);
+        }
+        Ok(())
+    }
+
+    /// Asks which dependencies of `group` to install (see
+    /// [`Self::choose_options`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the choice cannot be asked for, or the prompt
+    /// fails.
+    fn ask_option_group(
+        &self,
+        package: &PkgName,
+        group: &types::DependencyOptionGroup
+    ) -> Result<Vec<String>, ZoiSolverError> {
+        use std::io::IsTerminal;
+        let can_ask = !self.yes && std::io::stdin().is_terminal();
+        if !can_ask {
+            if group.all {
+                return Ok(Vec::new());
+            }
+            return Err(ZoiSolverError::Dependency(format!(
+                "'{}' needs a choice in its options group '{}' ({}): one of \
+                 {}. {} Name the choice in the project's packages({{ options \
+                 = {{ ... }} }}), or install interactively.",
+                package.name,
+                group.name,
+                group.desc,
+                group.depends.join(", "),
+                if self.yes {
+                    "-y does not choose for you."
+                } else {
+                    "There is no terminal to ask on."
+                }
+            )));
+        }
+        let prompt =
+            format!("{}: {} ({})", package.name, group.name, group.desc);
+        let theme = dialoguer::theme::ColorfulTheme::default();
+        let picked: Vec<usize> = if group.all {
+            dialoguer::MultiSelect::with_theme(&theme)
+                .with_prompt(prompt)
+                .items(&group.depends)
+                .interact()
+                .map_err(|e| ZoiSolverError::Other(e.to_string()))?
+        } else {
+            vec![
+                dialoguer::Select::with_theme(&theme)
+                    .with_prompt(prompt)
+                    .items(&group.depends)
+                    .default(0)
+                    .interact()
+                    .map_err(|e| ZoiSolverError::Other(e.to_string()))?,
+            ]
+        };
+        Ok(picked
+            .into_iter()
+            .filter_map(|i| group.depends.get(i).cloned())
+            .collect())
     }
 
     /// Resolves a package's declared dependencies for the sub-packages the
@@ -872,6 +988,12 @@ impl DependencyProvider for ZoiDependencyProvider {
             })
             && let Some(v1_deps) = &spec.dependencies
         {
+            self.choose_options(
+                v1_deps,
+                package,
+                &version_str,
+                &mut chosen_opts
+            )?;
             package_deps = Some(self.resolve_for_package(
                 v1_deps,
                 package,
@@ -936,15 +1058,21 @@ impl DependencyProvider for ZoiDependencyProvider {
                 }
             };
 
-            package_deps = v1_deps.map(|d| {
-                self.resolve_for_package(
+            if let Some(d) = v1_deps {
+                self.choose_options(
+                    &d,
+                    package,
+                    &version_str,
+                    &mut chosen_opts
+                )?;
+                package_deps = Some(self.resolve_for_package(
                     &d,
                     package,
                     &version_str,
                     &chosen_opts,
                     &chosen_opts_opt
-                )
-            });
+                ));
+            }
         }
 
         let mut deps = FxHashMap::default();

@@ -83,10 +83,11 @@ fn test_owner_matches_expanded_pkgstore_file() {
 
     assert!(owner::run(&symlink_path).is_ok());
 
-    // Querying a nonexistent or non-owned file
+    // A file no package owns is an error, so scripts can tell.
     let unowned_file = root.join("random_unowned_file.txt");
     fs::write(&unowned_file, "random").expect("write unowned");
-    assert!(owner::run(&unowned_file).is_ok());
+    let err = owner::run(&unowned_file).expect_err("no package owns it");
+    assert!(err.to_string().contains("No package owns file"), "{err}");
 }
 
 #[test]

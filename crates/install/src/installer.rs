@@ -1272,6 +1272,13 @@ pub fn prepare_node(
                     None => (PathBuf::new(), "meta".to_string(), false)
                 }
             } else {
+                if !enforcement_enabled {
+                    signature_verified = check_local_archive_signature(
+                        node,
+                        archive_path,
+                        pb.as_ref()
+                    )?;
+                }
                 if let Some(p) = &pb {
                     p.set_message("Using local archive...");
                     p.finish();
@@ -1392,6 +1399,72 @@ fn check_enforced_signature(
                 ))
             }
         }
+    }
+}
+
+/// Checks the embedded signature of a local `.zpa` archive when signature
+/// enforcement is off (see [`check_enforced_signature`] for when it is on).
+///
+/// When trusted keys apply to the node's registry (its authorities), the
+/// signature must verify against them; a missing one is installed with a
+/// warning. Otherwise a signature by a key in the local keyring must
+/// verify; one by an unknown key is left unchecked. A signature that is
+/// present but does not verify is always an error: the archive was changed
+/// after it was signed.
+///
+/// Returns whether the signature verified against the registry's trusted
+/// keys.
+///
+/// # Errors
+///
+/// Returns an error if the signature does not verify, or the configuration,
+/// keys or archive cannot be read.
+fn check_local_archive_signature(
+    node: &InstallNode,
+    archive_path: &Path,
+    pb: Option<&ProgressBar>
+) -> Result<bool> {
+    let config = config::read_config()?;
+    let refuse = |reason: String| {
+        anyhow!(
+            "Refusing to install '{}' from {}: its embedded signature does \
+             not verify: {reason}",
+            node.pkg.name,
+            archive_path.display()
+        )
+    };
+    if let Some(identifiers) =
+        trusted_identifiers(&config, &node.registry_handle)
+            .filter(|keys| !keys.is_empty())
+    {
+        let certs = pgp::get_certs_by_name_or_fingerprint(&identifiers)?;
+        return match try_verify_embedded_signature(archive_path, certs) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                let msg = format!(
+                    "Warning: '{}' carries no embedded signature; installing \
+                     it unverified.",
+                    archive_path.display()
+                );
+                if let Some(p) = pb {
+                    p.println(msg.yellow().to_string());
+                } else {
+                    eprintln!("{}", msg.yellow());
+                }
+                Ok(false)
+            }
+            Err(e) => Err(refuse(e.to_string()))
+        };
+    }
+    let keyring = pgp::get_all_local_certs().unwrap_or_default();
+    match crate::archive_trust::check_embedded_signature(
+        archive_path,
+        &keyring
+    )? {
+        crate::archive_trust::EmbeddedSignature::Invalid(reason) => {
+            Err(refuse(reason))
+        }
+        _ => Ok(false)
     }
 }
 
@@ -1873,7 +1946,9 @@ pub fn install_prepared_node(
     };
 
     if prepared.is_build {
-        let _ = fs::remove_file(archive_path);
+        // Only the private build directory is removed; a path anywhere
+        // else is never deleted.
+        prebuilt::remove_built_archive(archive_path);
     }
 
     if record {
@@ -1895,7 +1970,7 @@ pub fn install_prepared_node(
             );
         }
 
-        if let Err(e) = recorder::record_package(
+        if let Err(e) = recorder::record_package_as(
             pkg,
             &node.reason,
             &node.dependencies,
@@ -1905,7 +1980,8 @@ pub fn install_prepared_node(
             &node.chosen_optionals,
             sub_package_to_install.as_deref(),
             &node.source,
-            node.git_sha.as_deref()
+            node.git_sha.as_deref(),
+            Some(prepared.is_build)
         ) {
             eprintln!(
                 "Warning: failed to record package installation for '{}': {}",

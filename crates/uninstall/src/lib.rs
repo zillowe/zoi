@@ -1536,7 +1536,12 @@ fn run_with_options(
 
     // Checked before a collection touches its dependencies, so a refused
     // uninstall leaves everything as it was.
-    let dependents = local::get_dependents(&package_dir)?;
+    // A link left by an install that failed before its package was
+    // installed names nothing and does not count.
+    let dependents: Vec<String> = local::get_dependents(&package_dir)?
+        .into_iter()
+        .filter(|id| local::dependent_is_installed(id))
+        .collect();
     if !opts.keep_dependents && !dependents.is_empty() {
         return Err(anyhow::anyhow!(
             "Cannot uninstall '{}' because other packages depend on it:\n  \
@@ -1804,7 +1809,28 @@ fn remove_remaining_versions(
             );
         }
     }
+    relink_dangling_latest(package_dir);
     cleanup_package_dir(package_dir, quiet);
+}
+
+/// Points `latest` at the newest version that still holds an installed
+/// manifest when the version it pointed at is gone: a split package's other
+/// sub-packages can be installed at an older version than the one just
+/// removed.
+fn relink_dangling_latest(package_dir: &std::path::Path) {
+    let latest = package_dir.join("latest");
+    if latest.is_dir() {
+        return;
+    }
+    let Some(version) = local::installed_manifest_paths(package_dir)
+        .iter()
+        .filter_map(|path| path.parent()?.file_name()?.to_str())
+        .map(ToString::to_string)
+        .next()
+    else {
+        return;
+    };
+    let _ = core_utils::link_latest(package_dir, &version);
 }
 
 /// Whether a package directory entry is a stored version: a directory other
