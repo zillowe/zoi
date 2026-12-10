@@ -289,16 +289,30 @@ pub fn path_on_its_filesystem(path: &Path) -> PathBuf {
 /// `root`.
 #[must_use]
 pub fn path_on_its_filesystem_in(root: &Path, path: &Path) -> PathBuf {
-    use std::os::unix::fs::MetadataExt;
-
     let guest = || {
         path.strip_prefix(root).map_or_else(
             |_| path.to_path_buf(),
             |rest| Path::new("/").join(rest)
         )
     };
+    // Boot entries are a Unix (ZoiOS) matter; elsewhere there are no device
+    // numbers to find the mount point with.
+    #[cfg(not(unix))]
+    return guest();
+    #[cfg(unix)]
+    {
+        on_its_filesystem_unix(root, path).unwrap_or_else(guest)
+    }
+}
+
+/// The Unix half of [`path_on_its_filesystem_in`]; `None` when `path`
+/// cannot be examined.
+#[cfg(unix)]
+fn on_its_filesystem_unix(root: &Path, path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
     let Ok(dev) = fs::metadata(path).map(|m| m.dev()) else {
-        return guest();
+        return None;
     };
     // The highest directory above `path` (and not above `root`) still on
     // the same filesystem is where that filesystem is mounted.
@@ -312,10 +326,9 @@ pub fn path_on_its_filesystem_in(root: &Path, path: &Path) -> PathBuf {
             _ => break
         }
     }
-    match path.strip_prefix(mount) {
-        Ok(rest) => Path::new("/").join(rest),
-        Err(_) => guest()
-    }
+    path.strip_prefix(mount)
+        .ok()
+        .map(|rest| Path::new("/").join(rest))
 }
 
 /// The name of the `/etc/grub.d` script listing Zoi's boot entries.
@@ -365,6 +378,20 @@ pub fn grub_script() -> String {
 ///
 /// Returns an error if its permissions cannot be changed.
 pub fn disable_grub_linux_script(grub_d_dir: &Path) -> Result<()> {
+    // GRUB's scripts are only skipped by their executable bit, which only
+    // Unix has.
+    #[cfg(not(unix))]
+    {
+        let _ = grub_d_dir;
+        Ok(())
+    }
+    #[cfg(unix)]
+    disable_grub_linux_script_unix(grub_d_dir)
+}
+
+/// The Unix body of [`disable_grub_linux_script`].
+#[cfg(unix)]
+fn disable_grub_linux_script_unix(grub_d_dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let path = grub_d_dir.join("10_linux");

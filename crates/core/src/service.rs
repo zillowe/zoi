@@ -663,6 +663,7 @@ fn openrc_set_enabled(target: &Target, name: &str, enable: bool) -> Result<()> {
             if let Some(dir) = link.parent() {
                 fs::create_dir_all(dir)?;
             }
+            #[cfg(unix)]
             if !link.is_symlink() {
                 std::os::unix::fs::symlink(
                     format!("/etc/init.d/{name}"),
