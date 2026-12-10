@@ -102,6 +102,15 @@ fn write_entries(
         return Ok(());
     }
     let kernels = zoi_system::kernel::discover_kernels(target)?;
+    // Without an entry the bootloader has nothing to boot: an installation
+    // that would leave the disk unbootable fails here instead.
+    if kernels.is_empty() {
+        anyhow::bail!(
+            "found no kernel with an initramfs in {}/boot to write a boot \
+             entry for",
+            target.display()
+        );
+    }
     let entries = kernels
         .iter()
         .map(|kernel| {

@@ -266,11 +266,37 @@ pub fn latest_kernel(root: &Path) -> Result<Option<KernelImage>> {
         .max_by(|a, b| compare_kernel_versions(&a.version, &b.version)))
 }
 
+/// The package name of the kernel `version` (`linux`, `linux-lts`), from
+/// its module tree's `pkgbase` file. Kernel packages that write it install
+/// their image and initramfs as `/boot/vmlinuz-<pkgbase>` and
+/// `/boot/initramfs-<pkgbase>.img`, as Arch Linux does, so the names carry
+/// no version.
+fn kernel_pkgbase(root: &Path, version: &str) -> Option<String> {
+    let pkgbase = fs::read_to_string(
+        root.join(MODULES_DIR).join(version).join("pkgbase")
+    )
+    .ok()?;
+    let pkgbase = pkgbase.trim();
+    let valid = !pkgbase.is_empty()
+        && pkgbase
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
+    valid.then(|| pkgbase.to_string())
+}
+
 /// Searches `/boot` for a kernel image matching `version`.
 fn find_kernel_image(root: &Path, version: &str) -> Option<PathBuf> {
     let boot = root.join(BOOT_DIR);
     if !boot.is_dir() {
         return None;
+    }
+
+    // A kernel named after its package (`vmlinuz-linux`).
+    if let Some(pkgbase) = kernel_pkgbase(root, version) {
+        let image = boot.join(format!("vmlinuz-{pkgbase}"));
+        if image.is_file() {
+            return Some(image);
+        }
     }
 
     // Exact `<prefix><version>` first, because a distro may ship both a
@@ -317,6 +343,15 @@ fn find_initrd(root: &Path, version: &str) -> Option<PathBuf> {
     let boot = root.join(BOOT_DIR);
     if !boot.is_dir() {
         return None;
+    }
+
+    // An initramfs named after its kernel's package
+    // (`initramfs-linux.img`).
+    if let Some(pkgbase) = kernel_pkgbase(root, version) {
+        let initrd = boot.join(format!("initramfs-{pkgbase}.img"));
+        if initrd.is_file() {
+            return Some(initrd);
+        }
     }
 
     // Prefer the exact name, then the shortest match. Shortest matters when
@@ -1365,6 +1400,27 @@ mod tests {
         fs::write(root.path().join(BOOT_DIR).join(image), "kernel")
             .expect("write fixture file");
         root
+    }
+
+    #[test]
+    fn finds_kernels_named_after_their_package() {
+        // Zoidberg's linux and dracut: /boot/vmlinuz-linux and
+        // /boot/initramfs-linux.img, named by the module tree's pkgbase.
+        let root = seeded_root("6.18.1-1", "vmlinuz-linux");
+        let modules = root.path().join(MODULES_DIR).join("6.18.1-1");
+        fs::write(modules.join("pkgbase"), "linux\n").expect("pkgbase");
+        fs::write(root.path().join("boot/initramfs-linux.img"), "initrd")
+            .expect("initramfs");
+
+        let kernels = discover_kernels(root.path()).expect("discover");
+        let only = kernels.first().expect("the kernel is found");
+        assert_eq!(only.version, "6.18.1-1");
+        assert!(only.image.ends_with("boot/vmlinuz-linux"));
+        assert!(
+            only.initrd
+                .as_ref()
+                .is_some_and(|i| i.ends_with("boot/initramfs-linux.img"))
+        );
     }
 
     #[test]
