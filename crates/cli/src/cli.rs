@@ -857,7 +857,10 @@ enum Commands {
         /// Show a specific manual page (e.g. 'zbsdiff.1' or 'zbsdiff.3').
         /// Defaults to the page matching the package name in section 1.
         #[arg(long)]
-        page: Option<String>
+        page: Option<String>,
+        /// List the package's manual pages instead of showing one
+        #[arg(short, long, conflicts_with = "page")]
+        list: bool
     },
 
     /// Build, create, and manage Zoi packages
@@ -1637,8 +1640,15 @@ pub fn run() -> anyhow::Result<()> {
                 package_name,
                 upstream,
                 raw,
-                page
-            } => cmd::man::run(&package_name, upstream, raw, page.as_deref()),
+                page,
+                list
+            } => {
+                if list {
+                    cmd::man::list(&package_name, upstream, raw)
+                } else {
+                    cmd::man::run(&package_name, upstream, raw, page.as_deref())
+                }
+            }
             Commands::Package(args) => cmd::package::run(args),
             Commands::Pgp(args) => cmd::pgp::run(args),
             Commands::Helper(args) => cmd::helper::run(args),

@@ -93,6 +93,80 @@ pub fn run(
     show_published(&chosen, &owners, raw)
 }
 
+/// Lists a package's manual pages: the ones its registry publishes and the
+/// installed ones, marked. `raw` prints only the page names, one per line.
+/// With `upstream`, installed pages are not looked at.
+///
+/// # Errors
+///
+/// Returns an error if no package matches `term`, or if it has no pages.
+pub fn list(term: &str, upstream: bool, raw: bool) -> Result<()> {
+    let (pkg, handle) = resolve_package_for_man(term)?;
+    let indexes = load_indexes();
+    let installed: BTreeMap<String, String> = if upstream {
+        BTreeMap::new()
+    } else {
+        gather_manual_pages(&pkg, handle.as_deref(), false)?
+    };
+
+    // Page -> the sub-packages shipping it.
+    let mut pages: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (owner, page) in package_pages(&indexes, &pkg, handle.as_deref()) {
+        let subs = pages.entry(page).or_default();
+        if !owner.sub.is_empty() && !subs.contains(&owner.sub) {
+            subs.push(owner.sub);
+        }
+    }
+    for name in installed.keys() {
+        pages
+            .entry(strip_page_suffix(name).to_string())
+            .or_default();
+    }
+    if pages.is_empty() {
+        return Err(anyhow!("Package '{}' has no manual pages.", pkg.name));
+    }
+
+    let mut sorted: Vec<(&String, &Vec<String>)> = pages.iter().collect();
+    sorted.sort_by_key(|(page, _)| {
+        (
+            split_page(page).map_or(usize::MAX, |(_, s)| section_rank(s)),
+            (*page).clone()
+        )
+    });
+    let mut out = String::new();
+    if raw {
+        for (page, _) in &sorted {
+            let _ = writeln!(out, "{page}");
+        }
+        return write_stdout_lossless(&out);
+    }
+
+    let width = sorted.iter().map(|(p, _)| p.len()).max().unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "Manual pages of @{}/{} ({}):",
+        pkg.repo,
+        pkg.name,
+        sorted.len()
+    );
+    for (page, subs) in &sorted {
+        let mut notes = Vec::new();
+        if !subs.is_empty() {
+            notes.push(format!("in {}", subs.join(", ")));
+        }
+        if installed
+            .keys()
+            .any(|k| strip_page_suffix(k) == page.as_str())
+        {
+            notes.push("installed".to_string());
+        }
+        let line = format!("  {page:<width$}  {}", notes.join(", "));
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
+    let _ = writeln!(out, "\nShow one with: zoi man {term} --page <page>");
+    write_stdout_lossless(&out)
+}
+
 /// Picks which manual page to display.
 ///
 /// An explicit `--page` value matches a page file name exactly

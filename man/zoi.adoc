@@ -336,7 +336,9 @@ rather than risk clobbering an existing project.
 +
 *--upstream*:: Show the registry's page even when installed. *--raw*::
 Print the page instead of opening a viewer. *--page*=_PAGE_:: Show a
-specific page of the package, e.g. *zbsdiff.3*.
+specific page of the package, e.g. *zbsdiff.3*. *-l*, *--list*:: List
+the package's pages, marking the installed ones (with *--raw*, only the
+names).
 
 *history* [_OPTIONS_]::
   Show the history of package operations.
