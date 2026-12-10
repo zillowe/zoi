@@ -21,11 +21,42 @@ use goblin::elf::symver::VER_FLG_BASE;
 const SHN_UNDEF: usize = 0;
 
 /// `data` parsed as an ELF file, or `None` when it is not one.
+///
+/// Read permissively, with strings looked up through [`DynStr`]: goblin
+/// insists that every byte of the dynamic string table is UTF-8, and a
+/// file whose RUNPATH was set (see `zoi_package::relocate`) can keep that
+/// table over its own ELF header, whose bytes need not be. Such files load
+/// fine, so they must not read as having no shared object name or symbols.
 fn parse(data: &[u8]) -> Option<Elf<'_>> {
     if data.get(..4)? != b"\x7fELF" {
         return None;
     }
-    Elf::parse(data).ok()
+    Elf::parse(data).ok().or_else(|| {
+        Elf::parse_with_opts(data, &goblin::options::ParseOptions::permissive())
+            .ok()
+    })
+}
+
+/// The dynamic string table of an ELF file, read one string at a time, so
+/// bytes that are not UTF-8 elsewhere in it do not hide every string.
+struct DynStr<'a>(&'a [u8]);
+
+impl<'a> DynStr<'a> {
+    /// The dynamic string table of `elf`, parsed from `data`.
+    fn of(elf: &Elf<'_>, data: &'a [u8]) -> Self {
+        let table = elf.dynamic.as_ref().and_then(|dynamic| {
+            let start = dynamic.info.strtab;
+            data.get(start..start.checked_add(dynamic.info.strsz)?)
+        });
+        Self(table.unwrap_or_default())
+    }
+
+    /// The string at `offset`, if it is one and is UTF-8.
+    fn get(&self, offset: usize) -> Option<&'a str> {
+        let rest = self.0.get(offset..)?;
+        let end = rest.iter().position(|b| *b == 0)?;
+        std::str::from_utf8(rest.get(..end)?).ok()
+    }
 }
 
 /// Whether `elf` has a dynamic section with contents. Split debug files keep
@@ -47,13 +78,14 @@ pub fn needed_versions(data: &[u8]) -> BTreeMap<String, BTreeSet<String>> {
     let Some(verneed) = &elf.verneed else {
         return needed;
     };
+    let strings = DynStr::of(&elf, data);
     for need in verneed {
-        let Some(library) = elf.dynstrtab.get_at(need.vn_file) else {
+        let Some(library) = strings.get(need.vn_file) else {
             continue;
         };
         let versions: BTreeSet<String> = need
             .iter()
-            .filter_map(|aux| elf.dynstrtab.get_at(aux.vna_name))
+            .filter_map(|aux| strings.get(aux.vna_name))
             .map(str::to_string)
             .collect();
         if !versions.is_empty() {
@@ -68,18 +100,19 @@ pub fn needed_versions(data: &[u8]) -> BTreeMap<String, BTreeSet<String>> {
 
 /// The version names `elf` defines, by version index (`vd_ndx`), without
 /// the entry naming the library itself.
-fn version_names(elf: &Elf<'_>) -> BTreeMap<u16, String> {
+fn version_names(elf: &Elf<'_>, data: &[u8]) -> BTreeMap<u16, String> {
     let mut names = BTreeMap::new();
     let Some(verdef) = &elf.verdef else {
         return names;
     };
+    let strings = DynStr::of(elf, data);
     for def in verdef {
         if def.vd_flags & VER_FLG_BASE != 0 {
             continue;
         }
         // The first Verdaux names the version; later ones its parents.
         if let Some(aux) = def.iter().next()
-            && let Some(name) = elf.dynstrtab.get_at(aux.vda_name)
+            && let Some(name) = strings.get(aux.vda_name)
         {
             names.insert(def.vd_ndx, name.to_string());
         }
@@ -93,7 +126,7 @@ fn version_names(elf: &Elf<'_>) -> BTreeMap<u16, String> {
 #[must_use]
 pub fn defined_versions(data: &[u8]) -> BTreeSet<String> {
     parse(data)
-        .map(|elf| version_names(&elf).into_values().collect())
+        .map(|elf| version_names(&elf, data).into_values().collect())
         .unwrap_or_default()
 }
 
@@ -106,7 +139,11 @@ pub fn soname(data: &[u8]) -> Option<String> {
     if !has_dynamic_section(&elf) {
         return None;
     }
-    elf.soname.map(str::to_string)
+    let offset = elf.dynamic.as_ref()?.info.soname;
+    if offset == 0 {
+        return None;
+    }
+    DynStr::of(&elf, data).get(offset).map(str::to_string)
 }
 
 /// The symbols `data` (a shared library) exports: defined, global or weak
@@ -124,14 +161,15 @@ pub fn exported_symbols(data: &[u8]) -> BTreeSet<String> {
     if !has_dynamic_section(&elf) {
         return exported;
     }
-    let versions = version_names(&elf);
+    let versions = version_names(&elf, data);
+    let strings = DynStr::of(&elf, data);
     for (index, sym) in elf.dynsyms.iter().enumerate() {
         if sym.st_shndx == SHN_UNDEF
             || !matches!(sym.st_bind(), STB_GLOBAL | STB_WEAK)
         {
             continue;
         }
-        let Some(name) = elf.dynstrtab.get_at(sym.st_name) else {
+        let Some(name) = strings.get(sym.st_name) else {
             continue;
         };
         if name.is_empty() {

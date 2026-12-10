@@ -219,6 +219,19 @@ pub fn run_hooks_for(
     )
 }
 
+/// Picks a platform map's commands for `platform` (`linux-amd64`): the
+/// exact platform first, then its OS (`linux`), then `default`.
+fn select_platform_commands<'a, V>(
+    platform_map: &'a std::collections::HashMap<String, V>,
+    platform: &str
+) -> Option<&'a V> {
+    let os = platform.split('-').next().unwrap_or(platform);
+    platform_map
+        .get(platform)
+        .or_else(|| platform_map.get(os))
+        .or_else(|| platform_map.get("default"))
+}
+
 /// Selects the commands for `hook_type` and runs them.
 fn run_hooks_inner(
     hooks: &Hooks,
@@ -240,9 +253,9 @@ fn run_hooks_inner(
     if let Some(platform_or_string_vec) = commands_to_run {
         let cmds = match platform_or_string_vec {
             PlatformOrStringVec::StringVec(cmds) => Some(cmds),
-            PlatformOrStringVec::Platform(platform_map) => platform_map
-                .get(&platform)
-                .or_else(|| platform_map.get("default"))
+            PlatformOrStringVec::Platform(platform_map) => {
+                select_platform_commands(platform_map, &platform)
+            }
         };
         if let Some(cmds) = cmds {
             execute_commands(cmds, scope, hook_name, reporter)?;
@@ -250,4 +263,23 @@ fn run_hooks_inner(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::select_platform_commands;
+
+    #[test]
+    fn a_platform_map_falls_back_to_the_os_then_default() {
+        let map: HashMap<String, u8> =
+            [("linux".to_string(), 1), ("default".to_string(), 2)].into();
+        assert_eq!(select_platform_commands(&map, "linux-amd64"), Some(&1));
+        assert_eq!(select_platform_commands(&map, "macos-arm64"), Some(&2));
+        let exact: HashMap<String, u8> =
+            [("linux-amd64".to_string(), 0), ("linux".to_string(), 1)].into();
+        assert_eq!(select_platform_commands(&exact, "linux-amd64"), Some(&0));
+        assert_eq!(select_platform_commands(&exact, "windows-amd64"), None);
+    }
 }

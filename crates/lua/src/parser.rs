@@ -58,28 +58,99 @@ pub fn parse_lua_package_from_archive_for_platform(
         .tempdir()?;
     archive.unpack(temp_dir.path())?;
 
-    let mut pkg_lua = None;
-    for entry in WalkDir::new(temp_dir.path())
-        .into_iter()
-        .filter_map(Result::ok)
-    {
-        if entry.file_name().to_string_lossy().ends_with(".pkg.lua") {
-            pkg_lua = Some(entry.path().to_path_buf());
-            break;
+    let mut pkg_lua = select_root_definition(temp_dir.path())?;
+    if pkg_lua.is_none() {
+        for entry in WalkDir::new(temp_dir.path())
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if entry.file_name().to_string_lossy().ends_with(".pkg.lua") {
+                pkg_lua = Some(entry.path().to_path_buf());
+                break;
+            }
         }
     }
 
     let pkg_lua_path =
         pkg_lua.ok_or_else(|| anyhow!("No .pkg.lua in archive"))?;
-    parse_lua_package_from_file_for_platform(
+    // An archive built with `--version-override` records the version it was
+    // built as; its definition still names its own.
+    let recorded = recorded_package_version(temp_dir.path())?;
+    let mut package = parse_lua_package_from_file_for_platform(
         pkg_lua_path
             .to_str()
             .ok_or_else(|| anyhow!("Invalid path"))?,
         platform,
-        version_override,
+        version_override.or(recorded.as_deref()),
         scope,
         quiet
-    )
+    )?;
+    if version_override.is_none()
+        && let Some(version) = recorded
+    {
+        package.version = Some(version);
+    }
+    Ok(package)
+}
+
+/// The key under which `zoi package build --version-override` records the
+/// version it built in an archive's `manifest.json`.
+pub const PACKAGE_VERSION_KEY: &str = "package_version";
+
+/// The version an extracted archive's root `manifest.json` records under
+/// [`PACKAGE_VERSION_KEY`], if any.
+///
+/// # Errors
+///
+/// Returns an error if the recorded version is not a plain version.
+fn recorded_package_version(dir: &Path) -> Result<Option<String>> {
+    let Ok(bytes) = fs::read(dir.join("manifest.json")) else {
+        return Ok(None);
+    };
+    let version = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| {
+            value
+                .get(PACKAGE_VERSION_KEY)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    if let Some(version) = &version {
+        validate_package_version("manifest package_version", version)?;
+    }
+    Ok(version)
+}
+
+/// Picks the package's own definition among the top-level `*.pkg.lua`
+/// files of an extracted archive, as `zoi package build` does: the signed
+/// one, else the one the bundle marker (`.zoi-prepared`) names, else the
+/// first by name. A source bundle can also carry the recipes of local
+/// dependencies next to its own.
+///
+/// # Errors
+///
+/// Returns an error if the directory cannot be read.
+fn select_root_definition(dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    let mut definitions = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".pkg.lua") && entry.file_type()?.is_file() {
+            definitions.push(name);
+        }
+    }
+    definitions.sort();
+    let signed = definitions
+        .iter()
+        .find(|name| dir.join(format!("{name}.sig")).is_file());
+    let marked = fs::read_to_string(dir.join(".zoi-prepared"))
+        .ok()
+        .map(|name| name.trim().to_string())
+        .and_then(|name| definitions.iter().find(|d| **d == name));
+    Ok(signed
+        .or(marked)
+        .or_else(|| definitions.first())
+        .map(|name| dir.join(name)))
 }
 
 /// Parses a Lua package definition from either a file or an archive for a
@@ -152,30 +223,38 @@ fn parse_lua_package_from_file_for_platform(
         anyhow!("Failed to setup Lua environment for '{file_path}': {e}")
     })?;
 
-    lua.load(&lua_code).exec().map_err(|e| {
-        use colored::Colorize;
-        let error_msg = format!("{e}");
-        let enriched_msg = if let Some(line) = extract_line_number(&error_msg) {
-            let lines: Vec<&str> = lua_code.lines().collect();
-            if let Some(code_line) =
-                lines.get((line as usize).saturating_sub(1))
+    // Named after the recipe, so errors point at its file and line.
+    let chunk_name = file_path.to_string();
+    lua.load(&lua_code)
+        .set_name(format!("@{chunk_name}"))
+        .exec()
+        .map_err(|e| {
+            use colored::Colorize;
+            let error_msg = format!("{e}");
+            let enriched_msg = if let Some(line) =
+                extract_line_number(&error_msg, &chunk_name)
             {
-                format!(
-                    "{}\n\n{} | {}\n   | ^",
-                    error_msg.red().bold(),
-                    format!("{line:4}").dimmed(),
-                    code_line.cyan()
-                )
+                let lines: Vec<&str> = lua_code.lines().collect();
+                if let Some(code_line) =
+                    lines.get((line as usize).saturating_sub(1))
+                {
+                    format!(
+                        "{}\n\n{} | {}\n   | ^",
+                        error_msg.red().bold(),
+                        format!("{line:4}").dimmed(),
+                        code_line.cyan()
+                    )
+                } else {
+                    error_msg
+                }
             } else {
                 error_msg
-            }
-        } else {
-            error_msg
-        };
-        anyhow!(
-            "Failed to execute Lua package file '{file_path}':\n{enriched_msg}"
-        )
-    })?;
+            };
+            anyhow!(
+                "Failed to execute Lua package file \
+                 '{file_path}':\n{enriched_msg}"
+            )
+        })?;
 
     let final_pkg_meta: Table = lua
         .globals()
@@ -289,7 +368,91 @@ fn parse_lua_package_from_file_for_platform(
         })?;
     }
 
+    validate_package_identity(&package).map_err(|e| {
+        anyhow!("Invalid metadata in package file '{file_path}': {e}")
+    })?;
+
     Ok(package)
+}
+
+/// Checks that a package's name, version, revision and sub-package names
+/// are each a single, plain path component.
+///
+/// They become parts of archive names, build directories and store paths,
+/// so a value such as `../../evil` or `1.0/../../x` would point those
+/// outside the directories they belong in.
+///
+/// # Errors
+///
+/// Returns an error naming the first value that is not allowed.
+pub fn validate_package_identity(package: &types::Package) -> Result<()> {
+    validate_package_name("name", &package.name)?;
+    // A version may name a URL the version is read from; what it resolves
+    // to is checked where it is used (see `validate_package_version`).
+    let is_url =
+        |v: &str| v.starts_with("http://") || v.starts_with("https://");
+    if let Some(version) = package.version.as_deref().filter(|v| !is_url(v)) {
+        validate_package_version("version", version)?;
+    }
+    for (channel, version) in package.versions.iter().flatten() {
+        if !is_url(version) {
+            validate_package_version(&format!("versions.{channel}"), version)?;
+        }
+    }
+    validate_package_version("revision", &package.revision)?;
+    for sub in package.sub_packages.iter().flatten() {
+        validate_package_name("sub_packages entry", sub)?;
+    }
+    for sub in package.main_subs.iter().flatten() {
+        validate_package_name("main_subs entry", sub)?;
+    }
+    Ok(())
+}
+
+/// Checks a package or sub-package name: ASCII letters, digits, `.`, `_`,
+/// `+` and `-`, not starting with `.` or `-`.
+///
+/// # Errors
+///
+/// Returns an error when `value` is not such a name.
+pub fn validate_package_name(field: &str, value: &str) -> Result<()> {
+    validate_component(field, value, &['.', '_', '+', '-'])
+}
+
+/// Checks a version or revision: ASCII letters, digits, `.`, `_`, `+`, `~`
+/// and `-`, not starting with `.` or `-`.
+///
+/// # Errors
+///
+/// Returns an error when `value` is not such a version.
+pub fn validate_package_version(field: &str, value: &str) -> Result<()> {
+    validate_component(field, value, &['.', '_', '+', '~', '-'])
+}
+
+/// Checks that `value` is non-empty, made of ASCII letters, digits and
+/// `extra`, and does not start with `.` or `-` (so it is never `.`, `..`,
+/// a hidden file or an option).
+fn validate_component(field: &str, value: &str, extra: &[char]) -> Result<()> {
+    let allowed = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c));
+    if value.is_empty()
+        || value.starts_with(['.', '-'])
+        || !allowed
+        || value.len() > 128
+    {
+        return Err(anyhow!(
+            "{field} '{}' is not allowed: use only ASCII letters, digits and \
+             {}, not starting with '.' or '-' (at most 128 characters).",
+            value.escape_debug(),
+            extra
+                .iter()
+                .map(|c| format!("'{c}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// Parses a Lua package definition from either a file or an archive.
@@ -315,14 +478,13 @@ pub fn parse_lua_package(
 }
 
 /// Extracts the line number from a Lua error message.
-fn extract_line_number(error: &str) -> Option<u32> {
-    // Lua error format: [string "code"]:10: error message
-    if let Some(idx) = error.find("]:") {
-        let after_bracket = &error[idx + 2..];
-        if let Some(colon_idx) = after_bracket.find(':') {
-            let line_str = &after_bracket[..colon_idx];
-            return line_str.parse::<u32>().ok();
-        }
-    }
-    None
+fn extract_line_number(error: &str, chunk_name: &str) -> Option<u32> {
+    // `<chunk>:10: error message`, where the chunk is the recipe's path, or
+    // `[string "code"]:10: error message` for an unnamed chunk.
+    let after = error
+        .find(&format!("{chunk_name}:"))
+        .and_then(|idx| error.get(idx + chunk_name.len() + 1..))
+        .or_else(|| error.find("]:").and_then(|idx| error.get(idx + 2..)))?;
+    let colon_idx = after.find(':')?;
+    after.get(..colon_idx)?.parse::<u32>().ok()
 }

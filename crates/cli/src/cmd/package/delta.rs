@@ -38,6 +38,10 @@ pub struct DeltaCommand {
 /// Returns an error if either archive cannot be read or the delta cannot be
 /// generated.
 pub fn run(cmd: &DeltaCommand) -> Result<()> {
+    if let Some(keys) = &cmd.sign {
+        zoi_core::pgp::check_signing_keys(keys)?;
+    }
+    warn_unusual_pair(&cmd.old, &cmd.new);
     let output = cmd
         .output
         .clone()
@@ -48,6 +52,18 @@ pub fn run(cmd: &DeltaCommand) -> Result<()> {
         &output,
         cmd.sign.as_deref()
     )?;
+    if let (Ok(delta), Ok(full)) =
+        (std::fs::metadata(&output), std::fs::metadata(&cmd.new))
+        && delta.len() >= full.len()
+    {
+        println!(
+            "{} The delta ({}) is not smaller than the new archive ({}): \
+             clients gain nothing from it over downloading the archive.",
+            "Note:".yellow(),
+            zoi_core::utils::format_bytes(delta.len()),
+            zoi_core::utils::format_bytes(full.len())
+        );
+    }
     println!(
         "{} Publish it next to the new archive, where the registry's delta \
          URL template points: 'zoi install' and 'zoi update' fetch and apply \
@@ -55,6 +71,49 @@ pub fn run(cmd: &DeltaCommand) -> Result<()> {
         "::".bold().blue()
     );
     Ok(())
+}
+
+/// Warns when `old` and `new` are not two builds of one package with `new`
+/// the later one: a delta between different packages, or to an older
+/// build, is never fetched by `zoi update`.
+fn warn_unusual_pair(old: &std::path::Path, new: &std::path::Path) {
+    let parse = |path: &std::path::Path| {
+        crate::pkg::lua::parser::parse_lua_package_from_archive(
+            path, None, None, true
+        )
+        .ok()
+    };
+    let (Some(old_pkg), Some(new_pkg)) = (parse(old), parse(new)) else {
+        return;
+    };
+    if old_pkg.name != new_pkg.name {
+        println!(
+            "{} The archives are of different packages ('{}' and '{}').",
+            "Warning:".yellow().bold(),
+            old_pkg.name,
+            new_pkg.name
+        );
+        return;
+    }
+    let old_version = old_pkg.version.as_deref().unwrap_or_default();
+    let new_version = new_pkg.version.as_deref().unwrap_or_default();
+    let order = zoi_core::version::FullVersion::new(
+        new_pkg.epoch,
+        new_version,
+        &new_pkg.revision
+    )
+    .cmp(&zoi_core::version::FullVersion::new(
+        old_pkg.epoch,
+        old_version,
+        &old_pkg.revision
+    ));
+    if order != std::cmp::Ordering::Greater {
+        println!(
+            "{} The new archive ({new_version}) is not newer than the old one \
+             ({old_version}); updates only apply deltas to a newer build.",
+            "Warning:".yellow().bold()
+        );
+    }
 }
 
 /// Derives the default output path of a delta from the new archive's

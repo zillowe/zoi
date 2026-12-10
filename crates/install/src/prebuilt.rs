@@ -119,6 +119,19 @@ pub fn build_archive(
         p.set_message(format!("Building {}...", display_name.cyan()));
     }
 
+    // The archive is written to a private directory, never next to the
+    // recipe: that directory may hold the user's own builds under the same
+    // file names, or be a registry's source tree.
+    remove_abandoned_build_outputs();
+    let output_dir = tempfile::Builder::new()
+        .prefix(BUILD_OUTPUT_PREFIX)
+        .tempdir()?
+        .keep();
+    std::fs::write(
+        output_dir.join(BUILD_OUTPUT_OWNER),
+        std::process::id().to_string()
+    )?;
+    let output_dir_clone = output_dir.clone();
     let pkg_lua_path_clone = pkg_lua_path.to_path_buf();
     let build_type_clone = build_type.clone();
     let current_platform_clone = current_platform.clone();
@@ -132,7 +145,7 @@ pub fn build_archive(
             std::slice::from_ref(&current_platform_clone),
             None,
             zoi_core::types::SignMode::Embed,
-            None,
+            Some(&output_dir_clone),
             Some(&version_clone),
             sub_packages,
             quiet,
@@ -145,10 +158,12 @@ pub fn build_archive(
     });
 
     let build_result = build_handle.join().map_err(|_| {
+        remove_build_output(&output_dir);
         anyhow!("Build thread panicked for package '{}'", pkg.name)
     })?;
 
     if let Err(e) = build_result {
+        remove_build_output(&output_dir);
         if let Some(p) = pb {
             p.finish_with_message(format!(
                 "{}: {}",
@@ -164,20 +179,15 @@ pub fn build_archive(
         ));
     }
 
-    let output_dir = pkg_lua_path.parent().ok_or_else(|| {
-        anyhow!(
-            "pkg_lua_path should have a parent: {}",
-            pkg_lua_path.display()
-        )
-    })?;
     let archive_path = built_archive_path(
-        output_dir,
+        &output_dir,
         pkg,
         sub_package,
         version,
         &current_platform
     );
     if !archive_path.exists() {
+        remove_build_output(&output_dir);
         return Err(anyhow!(
             "Package archive '{}' was not created after a successful build. \
              This is an unexpected error.",
@@ -192,6 +202,67 @@ pub fn build_archive(
     }
 
     Ok(Some(archive_path))
+}
+
+/// The prefix of the private directories [`build_archive`] writes its
+/// archives to.
+const BUILD_OUTPUT_PREFIX: &str = "zoi-install-build-";
+
+/// Removes the private directory [`build_archive`] wrote `archive` (and its
+/// sidecar files) to, once the archive has been installed or the install
+/// failed. Paths outside such a directory are left alone.
+pub fn remove_built_archive(archive: &std::path::Path) {
+    if let Some(dir) = archive.parent() {
+        remove_build_output(dir);
+    }
+}
+
+/// The file in a [`build_archive`] output directory naming the process that
+/// made it.
+const BUILD_OUTPUT_OWNER: &str = ".zoi-owner";
+
+/// Removes the output directories of earlier installs whose process is gone
+/// (an install that failed after building, or was interrupted, never got to
+/// remove its own).
+fn remove_abandoned_build_outputs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(BUILD_OUTPUT_PREFIX)
+        {
+            continue;
+        }
+        let Some(pid) = std::fs::read_to_string(path.join(BUILD_OUTPUT_OWNER))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        #[cfg(target_os = "linux")]
+        let gone = !std::path::Path::new(&format!("/proc/{pid}")).exists();
+        #[cfg(not(target_os = "linux"))]
+        let gone = false;
+        if gone {
+            remove_build_output(&path);
+        }
+    }
+}
+
+/// Removes `dir` when it is one of [`build_archive`]'s private output
+/// directories; anything else (a user's directory) is never touched.
+fn remove_build_output(dir: &std::path::Path) {
+    let is_private = dir
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(BUILD_OUTPUT_PREFIX))
+        && dir.parent() == Some(std::env::temp_dir().as_path());
+    if is_private {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Returns the archive a source build produced for `pkg` in `output_dir`.
@@ -231,4 +302,33 @@ pub fn built_archive_path(
         })
         .filter(|path| path.exists())
         .unwrap_or(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BUILD_OUTPUT_PREFIX, remove_built_archive};
+
+    #[test]
+    fn an_archive_next_to_a_recipe_is_never_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = dir.path().join("pkg-1.0.0-1-linux-amd64.zpa");
+        std::fs::write(&archive, b"user's own build").expect("write");
+        remove_built_archive(&archive);
+        assert!(archive.exists());
+    }
+
+    #[test]
+    fn the_private_build_directory_is_removed_with_its_sidecars() {
+        let dir = tempfile::Builder::new()
+            .prefix(BUILD_OUTPUT_PREFIX)
+            .tempdir()
+            .expect("tempdir")
+            .keep();
+        let archive = dir.join("pkg-1.0.0-1-linux-amd64.zpa");
+        std::fs::write(&archive, b"built").expect("write");
+        std::fs::write(dir.join("pkg-1.0.0-1-linux-amd64.zpa.hash"), b"h")
+            .expect("write");
+        remove_built_archive(&archive);
+        assert!(!dir.exists());
+    }
 }

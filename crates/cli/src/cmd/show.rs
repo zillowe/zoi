@@ -9,6 +9,35 @@ use colored::Colorize;
 use crate::pkg::{local, resolve, types};
 use crate::utils;
 
+/// The installed package `term` names (`name`, `name:sub` or
+/// `@repo/name`), with the definition the store keeps for it: for a package
+/// installed from a local recipe or archive, which no registry knows.
+/// `None` when nothing installed matches, or its definition was not kept.
+pub(crate) fn installed_definition(
+    term: &str
+) -> Option<(types::InstallManifest, std::path::PathBuf)> {
+    let request = resolve::parse_source_string(term).ok()?;
+    let mut manifests: Vec<types::InstallManifest> =
+        local::get_installed_packages()
+            .ok()?
+            .into_iter()
+            .filter(|m| {
+                m.name == request.name
+                    && request.repo.as_ref().is_none_or(|r| *r == m.repo)
+                    && request
+                        .sub_package
+                        .as_ref()
+                        .is_none_or(|s| m.sub_package.as_ref() == Some(s))
+            })
+            .collect();
+    // The base package's own manifest first, then its sub-packages.
+    manifests.sort_by_key(|m| m.sub_package.is_some());
+    manifests.into_iter().find_map(|manifest| {
+        let path = local::get_package_source_path(&manifest).ok()?;
+        path.is_file().then_some((manifest, path))
+    })
+}
+
 /// Prints a dependency group with the specified indentation.
 fn print_dependency_group(group: &types::DependencyGroup, indent: usize) {
     let prefix = " ".repeat(indent * 2);
@@ -86,33 +115,43 @@ pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
             crate::pkg::purl::fetch_and_store_purl_package(&source_str)?;
     }
     let source = source_str.as_str();
-    let resolved_source = resolve::resolve_source(source, None, false, false)?;
+    // A package installed from a local recipe or archive is in no registry;
+    // its definition is kept in the store.
+    let (path, repo_name, registry_handle) =
+        match resolve::resolve_source(source, None, false, false) {
+            Ok(resolved) => {
+                (resolved.path, resolved.repo_name, resolved.registry_handle)
+            }
+            Err(e) => match installed_definition(source) {
+                Some((manifest, path)) => {
+                    (path, Some(manifest.repo), Some(manifest.registry_handle))
+                }
+                None => return Err(e)
+            }
+        };
 
     if raw {
-        let content = fs::read_to_string(&resolved_source.path)?;
+        let content = fs::read_to_string(&path)?;
         println!("{content}");
         return Ok(());
     }
     let mut pkg: types::Package = crate::pkg::lua::parser::parse_lua_package(
-        resolved_source.path.to_str().ok_or_else(|| {
+        path.to_str().ok_or_else(|| {
             anyhow!(
                 "Path contains invalid UTF-8 characters: {}",
-                resolved_source.path.display()
+                path.display()
             )
         })?,
         None,
         None,
         false
     )?;
-    if let Some(repo_name) = resolved_source.repo_name {
+    if let Some(repo_name) = repo_name {
         pkg.repo = repo_name;
     }
     pkg.version = Some(
-        resolve::get_default_version(
-            &pkg,
-            resolved_source.registry_handle.as_deref()
-        )
-        .unwrap_or_else(|_| "N/A".to_string())
+        resolve::get_default_version(&pkg, registry_handle.as_deref())
+            .unwrap_or_else(|_| "N/A".to_string())
     );
 
     let request = resolve::parse_source_string(source)?;

@@ -104,9 +104,9 @@ pub fn init(path: &Path) -> Result<()> {
         let content = r#"# Zoi Registry Configuration
 # For detailed documentation, visit: https://zillowe.qzz.io/docs/zds/zoi/repositories#the-repoyaml-file
 
-name: "My-Registry"
+# The registry's handle: users install with `#my-registry@main/package`.
+name: "my-registry"
 description: "A custom Zoi package registry"
-handle: "my-registry"
 advisory_prefix: "RSA" # Prefix for security advisories, e.g. RSA-2026-A0001
 
 # Git mirrors for this registry
@@ -274,7 +274,7 @@ end
 
 -- function test()
 --   -- Integration tests (run via zoi package test)
---   -- local _, _, code = cmd(STAGING_DIR .. "/data/pkgstore/bin/{name} --version")
+--   -- local _, _, code = cmd(STAGING_DIR .. "/pkgstore/bin/{name} --version")
 --   -- return code == 0
 -- end
 
@@ -415,29 +415,59 @@ pub fn add_advisory(
         "For detailed documentation, visit: https://zillowe.qzz.io/docs/zds/zoi/guides/security-advisories\n"
     );
 
-    let summary = get_input("Summary (short description)");
-    let severity = get_input("Severity (low, medium, high, critical)");
+    // Every answer is required but the reference; end of input (Ctrl-D, or
+    // no terminal) stops here instead of writing an empty advisory.
+    let ask = |prompt: &str, required: bool| -> Result<String> {
+        print!("{prompt}: ");
+        let _ = stdout().flush();
+        let mut input = String::new();
+        if stdin().read_line(&mut input)? == 0 {
+            return Err(anyhow!(
+                "Input ended before the advisory was complete; nothing was \
+                 written."
+            ));
+        }
+        let input = input.trim().to_string();
+        if required && input.is_empty() {
+            return Err(anyhow!("{prompt} is required; nothing was written."));
+        }
+        Ok(input)
+    };
+
+    let summary = ask("Summary (short description)", true)?;
+    let severity_input = ask("Severity (low, medium, high, critical)", true)?;
+    let severity: types::Severity =
+        serde_yaml::from_str(&severity_input.to_lowercase()).map_err(|_| {
+            anyhow!(
+                "Unknown severity '{severity_input}': use low, medium, high \
+                 or critical."
+            )
+        })?;
     let affected_range =
-        get_input("Affected version range (e.g. >=1.0.0, <1.2.3)");
-    let fixed_in = get_input("Fixed in version");
-    let description = get_input("Detailed description");
-    let reference = get_input("Reference URL (optional)");
+        ask("Affected version range (e.g. >=1.0.0, <1.2.3)", true)?;
+    validate_affected_range(&affected_range)?;
+    let fixed_in = ask("Fixed in version (optional)", false)?;
+    let description = ask("Detailed description", true)?;
+    let reference = ask("Reference URL (optional)", false)?;
 
+    let advisory = types::Advisory {
+        id: format!("{prefix}-{current_year}-TEMP"),
+        package: package_name.clone(),
+        sub_package: None,
+        summary,
+        severity,
+        cvss: None,
+        affected_range,
+        fixed_in: (!fixed_in.is_empty()).then_some(fixed_in),
+        description,
+        references: (!reference.is_empty()).then(|| vec![reference])
+    };
+    // Serialized rather than templated, so quotes or colons in an answer
+    // cannot break (or add to) the YAML.
     let content = format!(
-        r#"# Zoi Security Advisory
-# For schema details: https://zillowe.qzz.io/docs/zds/zoi/guides/security-advisories#advisory-schema
-
-id: "{prefix}-{current_year}-TEMP"
-package: "{package_name}"
-summary: "{summary}"
-severity: "{severity}"
-affected_range: "{affected_range}"
-fixed_in: "{fixed_in}"
-description: |
-  {description}
-references:
-  - "{reference}"
-"#,
+        "# Zoi Security Advisory\n# For schema details: \
+         https://zillowe.qzz.io/docs/zds/zoi/guides/security-advisories#advisory-schema\n\n{}",
+        serde_yaml::to_string(&advisory)?
     );
 
     fs::write(&adv_file_path, content)?;
@@ -453,6 +483,74 @@ references:
     );
 
     Ok(())
+}
+
+/// Reads and checks a `.sec.yaml` advisory: it must match the schema, name
+/// its package, summary and description, and have an affected range Zoi
+/// can read. Returns it with its YAML, to rewrite the ID in.
+///
+/// # Errors
+///
+/// Returns an error describing what is wrong with the advisory.
+fn read_advisory(path: &Path) -> Result<(types::Advisory, serde_yaml::Value)> {
+    let content = fs::read_to_string(path)?;
+    let value: serde_yaml::Value = serde_yaml::from_str(&content)?;
+    // Parsed from the text, so errors name the field and line.
+    let advisory: types::Advisory = serde_yaml::from_str(&content)?;
+    validate_advisory(&advisory)?;
+    Ok((advisory, value))
+}
+
+/// Checks the fields of an advisory the schema alone does not: required
+/// text that is empty, and the affected range.
+///
+/// # Errors
+///
+/// Returns an error naming the first problem.
+pub fn validate_advisory(advisory: &types::Advisory) -> Result<()> {
+    for (field, value) in [
+        ("package", &advisory.package),
+        ("summary", &advisory.summary),
+        ("description", &advisory.description)
+    ] {
+        if value.trim().is_empty() {
+            return Err(anyhow!("'{field}' is empty"));
+        }
+    }
+    validate_affected_range(&advisory.affected_range)
+}
+
+/// Checks an advisory's `affected_range`: comparisons such as `>=1.0, <1.2`
+/// (see `zoi_core::version::version_in_range`), each bound a version that
+/// contains a digit, or `*`.
+///
+/// # Errors
+///
+/// Returns an error when Zoi could not match versions against the range.
+pub fn validate_affected_range(range: &str) -> Result<()> {
+    let invalid = || {
+        anyhow!(
+            "affected_range '{range}' is not a version range (e.g. \">=1.0.0, \
+             <1.2.3\", \"<2.0 || =2.1.0\" or \"*\")"
+        )
+    };
+    let probe = zoi_core::version::FullVersion::new(0, "0", "1");
+    if zoi_core::version::version_in_range(range, probe).is_none() {
+        return Err(invalid());
+    }
+    let bounds_ok = range
+        .split(|c: char| c == ',' || c == '|' || c.is_whitespace())
+        .map(|token| token.trim_start_matches(['<', '>', '=', '!', '^', '~']))
+        .filter(|bound| !bound.is_empty())
+        .all(|bound| {
+            bound == "*"
+                || (bound.chars().any(|c| c.is_ascii_digit())
+                    && bound.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '.' | '_' | '+' | '~' | '-' | '*')
+                    }))
+        });
+    if bounds_ok { Ok(()) } else { Err(invalid()) }
 }
 
 /// Validates the `advisory_prefix` from a registry's `repo.yaml`.
@@ -532,47 +630,64 @@ pub fn generate_metadata(registry_root: &Path) -> Result<()> {
         adv_registry.last_id = 0;
     }
 
+    // Every advisory is checked before any new one is given its ID: a
+    // broken one must not leave the others renamed and the index stale.
+    let mut temp_advisories = Vec::new();
+    let mut problems = Vec::new();
     for entry in WalkDir::new(registry_root)
+        .sort_by_file_name()
         .into_iter()
         .filter_map(Result::ok)
     {
         let file_name = entry.file_name().to_string_lossy();
-        if file_name.ends_with("-TEMP.sec.yaml") {
-            let path = entry.path();
-            let content_str = fs::read_to_string(path)?;
-            let mut content: serde_yaml::Value =
-                serde_yaml::from_str(&content_str)?;
-            let severity = content
-                .get("severity")
-                .and_then(|v| v.as_str())
-                .unwrap_or("low")
-                .to_lowercase();
-            let sev_char = match severity.as_str() {
-                "medium" => "B",
-                "high" => "C",
-                "critical" => "D",
-                _ => "A"
-            };
-
-            adv_registry.last_id += 1;
-            let final_id = format!(
-                "{advisory_prefix}-{current_year}-{sev_char}{:04}",
-                adv_registry.last_id
-            );
-
-            if let Some(mapping) = content.as_mapping_mut() {
-                mapping.insert(
-                    serde_yaml::Value::String("id".to_string()),
-                    serde_yaml::Value::String(final_id.clone())
-                );
-            }
-
-            let final_path =
-                path.with_file_name(format!("{final_id}.sec.yaml"));
-            fs::write(&final_path, serde_yaml::to_string(&content)?)?;
-            fs::remove_file(path)?;
-            println!("Assigned ID {} to {}", final_id.green(), path.display());
+        if !file_name.ends_with(".sec.yaml") || !entry.file_type().is_file() {
+            continue;
         }
+        let path = entry.path().to_path_buf();
+        match read_advisory(&path) {
+            Ok((advisory, value)) => {
+                if file_name.ends_with("-TEMP.sec.yaml") {
+                    temp_advisories.push((path, advisory, value));
+                }
+            }
+            Err(e) => problems.push(format!("{}: {e}", path.display()))
+        }
+    }
+    if !problems.is_empty() {
+        return Err(anyhow!(
+            "{} invalid advisor{}; no IDs were assigned and the index was not \
+             updated:\n  {}",
+            problems.len(),
+            if problems.len() == 1 { "y" } else { "ies" },
+            problems.join("\n  ")
+        ));
+    }
+
+    for (path, advisory, mut content) in temp_advisories {
+        let sev_char = match advisory.severity {
+            types::Severity::Low => "A",
+            types::Severity::Medium => "B",
+            types::Severity::High => "C",
+            types::Severity::Critical => "D"
+        };
+
+        adv_registry.last_id += 1;
+        let final_id = format!(
+            "{advisory_prefix}-{current_year}-{sev_char}{:04}",
+            adv_registry.last_id
+        );
+
+        if let Some(mapping) = content.as_mapping_mut() {
+            mapping.insert(
+                serde_yaml::Value::String("id".to_string()),
+                serde_yaml::Value::String(final_id.clone())
+            );
+        }
+
+        let final_path = path.with_file_name(format!("{final_id}.sec.yaml"));
+        fs::write(&final_path, serde_yaml::to_string(&content)?)?;
+        fs::remove_file(&path)?;
+        println!("Assigned ID {} to {}", final_id.green(), path.display());
     }
 
     let mut advisories_map = std::collections::BTreeMap::new();
@@ -586,8 +701,7 @@ pub fn generate_metadata(registry_root: &Path) -> Result<()> {
         if file_name.ends_with(".sec.yaml")
             && !file_name.ends_with("-TEMP.sec.yaml")
         {
-            let content_str = fs::read_to_string(entry.path())?;
-            let content: types::Advisory = serde_yaml::from_str(&content_str)?;
+            let (content, _) = read_advisory(entry.path())?;
             if let Some(last_part) = content.id.split('-').next_back() {
                 let id_num_str = if last_part.len() > 4 {
                     &last_part[1..]

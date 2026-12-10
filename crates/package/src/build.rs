@@ -44,9 +44,16 @@ pub const PKG_LUA_HASH_KEY: &str = "pkg_lua_digest";
 /// `sha256-<hex>`. Still read so those archives keep verifying.
 pub const LEGACY_PKG_LUA_HASH_KEY: &str = "pkg_lua_sha256";
 
+/// The key under which a build made with `--version-override` records the
+/// version it built in the pooled `manifest.json`: the bundled definition
+/// still names its own version, and the archive must install as the one it
+/// was built as. Read back by `zoi_lua::parser` for archives.
+pub const PACKAGE_VERSION_KEY: &str = zoi_lua::parser::PACKAGE_VERSION_KEY;
+
 /// Serializes a pooled manifest for an archive whose bundled package
 /// definition is `package_file`, recording the definition's digest under
-/// [`PKG_LUA_HASH_KEY`].
+/// [`PKG_LUA_HASH_KEY`] and an overridden version under
+/// [`PACKAGE_VERSION_KEY`].
 ///
 /// # Errors
 ///
@@ -54,7 +61,8 @@ pub const LEGACY_PKG_LUA_HASH_KEY: &str = "pkg_lua_sha256";
 /// cannot be hashed.
 fn pooled_manifest_json(
     manifest: &PooledZpaManifest,
-    package_file: &Path
+    package_file: &Path,
+    version_override: Option<&str>
 ) -> Result<String> {
     let mut value = serde_json::to_value(manifest)?;
     let digest = zoi_core::hash::file_digest(package_file)?;
@@ -65,6 +73,12 @@ fn pooled_manifest_json(
         PKG_LUA_HASH_KEY.to_string(),
         serde_json::Value::String(digest)
     );
+    if let Some(version) = version_override {
+        object.insert(
+            PACKAGE_VERSION_KEY.to_string(),
+            serde_json::Value::String(version.to_string())
+        );
+    }
     Ok(serde_json::to_string_pretty(&value)?)
 }
 
@@ -591,8 +605,12 @@ pub fn run_test_function(
     }
     match test_fn.call::<mlua::Value>(args) {
         Ok(mlua::Value::Boolean(true)) => Ok(()),
+        Ok(mlua::Value::Boolean(false)) if sub_package.is_empty() => {
+            Err(anyhow!("Package tests failed for '{}'.", pkg.name))
+        }
         Ok(mlua::Value::Boolean(false)) => Err(anyhow!(
-            "Package tests failed for sub-package '{sub_package}'."
+            "Package tests failed for sub-package '{}:{sub_package}'.",
+            pkg.name
         )),
         Ok(mlua::Value::Nil) => Err(anyhow!(
             "The 'test' function in '{}' returned nil. It must explicitly \
@@ -661,6 +679,16 @@ fn build_for_platform(
         quiet
     )?;
 
+    // A sub-package listed twice would be built and packaged twice.
+    if let Some(subs) = &pkg_for_meta.sub_packages {
+        let mut seen = std::collections::HashSet::new();
+        if let Some(dup) = subs.iter().find(|sub| !seen.insert(sub.as_str())) {
+            return Err(anyhow!(
+                "metadata.sub_packages lists '{dup}' more than once."
+            ));
+        }
+    }
+
     if let Some(allowed_platforms) = &pkg_for_meta.platforms
         && !utils::is_platform_compatible(platform, allowed_platforms)
     {
@@ -697,6 +725,9 @@ fn build_for_platform(
     } else {
         resolve::get_default_version(&pkg_for_meta, None)?
     };
+    // The version names the archive, so a resolved one (an override, or one
+    // read from a URL) must be as plain as one written in the recipe.
+    zoi_lua::parser::validate_package_version("version", &version)?;
     // Archives are named after the full build, `[epoch_]version-revision`,
     // so each revision gets its own file and URL.
     let file_version = zoi_core::version::file_version(
@@ -732,6 +763,8 @@ fn build_for_platform(
 
     let mut pool: BTreeMap<String, PoolFileEntry> = BTreeMap::new();
     let mut mappings: BTreeMap<String, SubPackageMapping> = BTreeMap::new();
+    // Each scope stages the same programs; one warning is enough.
+    let mut architecture_checked = false;
 
     // Stripping only understands ELF, and needs the host's binutils, so it
     // runs for Linux targets built on Linux.
@@ -1003,6 +1036,10 @@ fn build_for_platform(
                 }
                 // Never package a binary that cannot be loaded.
                 super::relocate::check_load_alignment(v_staging.path())?;
+                if !architecture_checked {
+                    architecture_checked =
+                        warn_foreign_architecture(v_staging.path(), platform)?;
+                }
                 // What it needs from the system's libraries, checked when
                 // installing on another distribution.
                 for (library, versions) in
@@ -1067,6 +1104,7 @@ fn build_for_platform(
                 fakeroot,
                 sign_key.map(std::string::String::as_str),
                 sign_mode,
+                version_override,
                 quiet
             )?;
         }
@@ -1077,8 +1115,11 @@ fn build_for_platform(
             mappings
         };
 
-        let manifest_json =
-            pooled_manifest_json(&pooled_manifest, package_file)?;
+        let manifest_json = pooled_manifest_json(
+            &pooled_manifest,
+            package_file,
+            version_override
+        )?;
         fs::write(staging_dir.join("manifest.json"), manifest_json)?;
 
         fs::copy(
@@ -1148,12 +1189,42 @@ fn build_for_platform(
                 fakeroot,
                 sign_key.map(std::string::String::as_str),
                 sign_mode,
+                version_override,
                 quiet
             )?;
         }
     }
 
     Ok(())
+}
+
+/// Warns when programs or libraries staged for `platform` are built for
+/// another architecture (`--platform linux-arm64` on an x86-64 host whose
+/// recipe compiled for the host). Not an error: a cross toolchain or a
+/// firmware package ships files for other machines on purpose. Returns
+/// whether it warned.
+///
+/// # Errors
+///
+/// Returns an error if the staging directory cannot be read.
+fn warn_foreign_architecture(staging: &Path, platform: &str) -> Result<bool> {
+    let foreign =
+        super::relocate::foreign_architecture_elfs(staging, platform)?;
+    let Some((first, machine)) = foreign.first() else {
+        return Ok(false);
+    };
+    let target =
+        super::relocate::platform_architecture(platform).unwrap_or(platform);
+    eprintln!(
+        "{} {} ELF file{} staged for {platform} {} not built for {target} \
+         (e.g. {first} is {machine}). Build it for the target, or with \
+         --platform matching the machine it was built on.",
+        "Warning:".yellow().bold(),
+        foreign.len(),
+        if foreign.len() == 1 { "" } else { "s" },
+        if foreign.len() == 1 { "is" } else { "are" }
+    );
+    Ok(true)
 }
 
 /// Writes the `.zpa` archive of one sub-package: the pool files its mapping
@@ -1173,6 +1244,7 @@ fn write_sub_archive(
     fakeroot: bool,
     sign_key: Option<&str>,
     sign_mode: types::SignMode,
+    version_override: Option<&str>,
     quiet: bool
 ) -> Result<()> {
     let sub_id = if sub_package.is_empty() {
@@ -1219,7 +1291,8 @@ fn write_sub_archive(
         mappings: sub_mappings
     };
 
-    let manifest_json = pooled_manifest_json(&sub_manifest, package_file)?;
+    let manifest_json =
+        pooled_manifest_json(&sub_manifest, package_file, version_override)?;
     fs::write(sub_staging.path().join("manifest.json"), manifest_json)?;
 
     fs::copy(

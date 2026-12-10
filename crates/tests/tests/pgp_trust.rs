@@ -14,6 +14,7 @@ use zoi_core::pgp::{self, sequoia_openpgp as openpgp};
 mod common;
 
 use openpgp::cert::CertBuilder;
+use openpgp::parse::Parse;
 use openpgp::serialize::SerializeInto;
 
 /// Generates a fresh certificate and returns it with its armored public key.
@@ -172,4 +173,68 @@ fn add_pgp_key_from_lua_rejects_unsafe_names() {
         .eval()
         .expect("valid name should work");
     assert!(ok);
+}
+
+#[test]
+fn a_secret_key_is_stored_as_its_public_part_only() {
+    if running_as_root() {
+        return;
+    }
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate_keyring(&mut ctx, tmp.path());
+
+    let (cert, _) = new_cert("Signer <signer@example.org>");
+    let secret = cert.as_tsk().armored().to_vec().expect("armor secret");
+    let key_file = tmp.path().join("signer.secret.asc");
+    fs::write(&key_file, &secret).expect("write secret key");
+
+    pgp::add_key_from_path(
+        key_file.to_str().expect("utf-8 path"),
+        Some("signer"),
+        true
+    )
+    .expect("a secret key is imported as its public part");
+
+    let stored_path = pgp::get_pgp_dir().expect("pgp dir").join("signer.asc");
+    let stored = fs::read_to_string(&stored_path).expect("stored key");
+    assert!(!stored.contains("PRIVATE KEY"), "{stored}");
+    let stored_cert =
+        openpgp::Cert::from_bytes(stored.as_bytes()).expect("parse stored");
+    assert!(
+        !stored_cert.is_tsk(),
+        "no secret key material may be stored"
+    );
+    assert_eq!(stored_cert.fingerprint(), cert.fingerprint());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&stored_path).expect("meta").permissions();
+        assert_eq!(mode.mode() & 0o777, 0o644);
+    }
+}
+
+#[test]
+fn a_file_that_is_not_a_key_is_refused_before_it_is_called_valid() {
+    if running_as_root() {
+        return;
+    }
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate_keyring(&mut ctx, tmp.path());
+    let not_a_key = tmp.path().join("hostname");
+    fs::write(&not_a_key, "host\n").expect("write");
+    let err = pgp::add_key_from_path(
+        not_a_key.to_str().expect("utf-8 path"),
+        Some("host"),
+        true
+    )
+    .expect_err("not a key");
+    assert!(err.to_string().contains("Not a valid PGP key"), "{err}");
+    assert!(
+        !pgp::get_pgp_dir()
+            .expect("pgp dir")
+            .join("host.asc")
+            .exists()
+    );
 }

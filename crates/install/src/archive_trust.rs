@@ -374,3 +374,75 @@ pub fn verify_embedded_bundle_signature(
     }
     Ok(verified)
 }
+
+/// What an archive's embedded `manifest.sig` says, checked against the keys
+/// at hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmbeddedSignature {
+    /// The archive carries no embedded signature.
+    Absent,
+    /// The signature verifies against one of the keys, and the signed
+    /// manifest's `.pkg.lua` digest matches the bundled definition.
+    Valid {
+        /// The fingerprint of the certificate that verified it.
+        signer: String
+    },
+    /// The signature was made by a key that is not among those checked
+    /// against, so it could not be verified either way.
+    Unchecked,
+    /// The signature was made by one of the keys but does not verify: the
+    /// manifest (or the signature) was changed after signing.
+    Invalid(String)
+}
+
+/// Checks an archive's embedded `manifest.sig` against `certs` (the local
+/// keyring, say), telling a signature by an unknown key
+/// ([`EmbeddedSignature::Unchecked`]) apart from one by a known key that
+/// does not verify ([`EmbeddedSignature::Invalid`]).
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be read or is ambiguous.
+pub fn check_embedded_signature(
+    archive_path: &Path,
+    certs: &[pgp::sequoia_openpgp::Cert]
+) -> Result<EmbeddedSignature> {
+    let entries = scan_archive(archive_path)?;
+    let (Some(manifest), Some(sig)) =
+        (&entries.manifest, &entries.manifest_sig)
+    else {
+        return Ok(EmbeddedSignature::Absent);
+    };
+    let issuers = match pgp::signature_issuer_certs(sig, certs) {
+        Ok(issuers) => issuers,
+        Err(e) => return Ok(EmbeddedSignature::Invalid(e.to_string()))
+    };
+    if issuers.is_empty() {
+        return Ok(EmbeddedSignature::Unchecked);
+    }
+    for cert in &issuers {
+        // Whether the bytes match is the question here; whether a classical
+        // signature is still accepted is the installer's policy.
+        if pgp::verify_signature_bytes_with_policy(
+            manifest,
+            sig,
+            vec![cert.clone()],
+            false
+        )
+        .is_ok()
+        {
+            let pkg_lua = entries.single_pkg_lua()?.map(|(_, bytes)| bytes);
+            if let Err(e) = check_pkg_lua_binding(manifest, pkg_lua) {
+                return Ok(EmbeddedSignature::Invalid(e.to_string()));
+            }
+            return Ok(EmbeddedSignature::Valid {
+                signer: cert.fingerprint().to_hex()
+            });
+        }
+    }
+    Ok(EmbeddedSignature::Invalid(
+        "the embedded signature does not match the archive's manifest (it was \
+         changed after signing)"
+            .to_string()
+    ))
+}

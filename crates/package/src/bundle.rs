@@ -436,8 +436,12 @@ pub fn run_excluding(
         .map_err(|e| anyhow!(e.to_string()))?;
 
     let version = resolved_version
-        .or(pkg_meta.version)
+        .or(pkg_meta.version.clone())
         .unwrap_or_else(|| "unknown".to_string());
+    // Both name the bundle's file: a value such as `../../x` would write it
+    // outside the output directory.
+    zoi_lua::parser::validate_package_identity(&pkg_meta)?;
+    zoi_lua::parser::validate_package_version("version", &version)?;
     let output_filename = format!(
         "{}-{}.zsa",
         pkg_meta.name,
@@ -592,12 +596,16 @@ pub fn run_excluding(
     }
     println!("  Included {fetched} fetched files");
 
-    // Mark as a full bundle so build knows to skip prepare
+    // Mark as a full bundle so build knows to skip prepare. The marker
+    // names the bundle's own definition: a bundle can also carry the
+    // recipes of local dependencies next to it (`zoi:./helper.pkg.lua`).
+    let main_definition = pkg_filename.to_string_lossy().into_owned();
     let mut header = tar::Header::new_gnu();
-    header.set_path(".zoi-prepared")?;
-    header.set_size(0);
+    header.set_path(BUNDLE_MARKER)?;
+    header.set_size(main_definition.len() as u64);
+    header.set_mode(0o644);
     header.set_cksum();
-    tar_builder.append(&header, &[][..])?;
+    tar_builder.append(&header, main_definition.as_bytes())?;
 
     // Embedded signatures are added to the archive itself so they travel
     // with the bundle. The anchor is the `.pkg.lua` definition, which
@@ -658,8 +666,10 @@ pub fn run_excluding(
 /// where [`run`] places the definition and where its embedded
 /// `<name>.pkg.lua.sig` signature sits. A definition with a signature beside
 /// it wins, so the file that gets built is the one the installer verified.
-/// Without a signature a single definition is used as-is, and several are
-/// resolved by name order so the choice is at least deterministic.
+/// Without a signature, the definition the bundle's marker file names (the
+/// recipe it was bundled from) is used; bundles made before the marker
+/// named it fall back to name order, so the choice is at least
+/// deterministic.
 ///
 /// Returns `None` when the bundle has no top-level definition.
 ///
@@ -679,10 +689,20 @@ pub fn select_bundle_pkg_lua(extract_dir: &Path) -> Result<Option<PathBuf>> {
     let signed = definitions
         .iter()
         .find(|name| extract_dir.join(format!("{name}.sig")).is_file());
+    let marked = fs::read_to_string(extract_dir.join(BUNDLE_MARKER))
+        .ok()
+        .map(|name| name.trim().to_string())
+        .and_then(|name| definitions.iter().find(|d| **d == name));
     Ok(signed
+        .or(marked)
         .or_else(|| definitions.first())
         .map(|name| extract_dir.join(name)))
 }
+
+/// The marker file at the root of a source bundle: its presence means the
+/// sources were fetched already, and it holds the file name of the
+/// bundle's own definition.
+pub const BUNDLE_MARKER: &str = ".zoi-prepared";
 
 /// Returns the target a symlink found while bundling should be stored with.
 ///

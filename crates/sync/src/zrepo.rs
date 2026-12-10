@@ -110,6 +110,10 @@ pub struct ZrepoStats {
 /// `main.zrepo.size`, `main.zrepo.sig` and `main.zrepo.zsync` - all carry a
 /// different extension, so an extension check would republish the previous
 /// snapshot's sidecars inside the next one.
+///
+/// Package archives built next to a recipe (`.zpa`, `.zsa`, `.zdelta`) and
+/// their `.files`/`.hash`/`.size`/`.sig` sidecars are build outputs, not
+/// registry content: archives are published at the `pkgs` URLs.
 fn is_excluded_from_snapshot(relative: &Path) -> bool {
     relative.components().any(|component| {
         matches!(
@@ -117,9 +121,23 @@ fn is_excluded_from_snapshot(relative: &Path) -> bool {
             std::path::Component::Normal(name)
                 if name == ".git"
         )
-    }) || relative
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().contains(".zrepo"))
+    }) || relative.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.contains(".zrepo") || is_package_build_output(&name)
+    })
+}
+
+/// Whether `file_name` is a package archive (`.zpa`, `.zsa`, `.zdelta`) or
+/// one of its sidecars.
+fn is_package_build_output(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let base = [".files", ".hash", ".size", ".sig"]
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix))
+        .unwrap_or(&lower);
+    [".zpa", ".zsa", ".zdelta"]
+        .iter()
+        .any(|ext| base.ends_with(ext))
 }
 
 /// Collects the files a snapshot includes, sorted by archive path.
@@ -419,7 +437,13 @@ fn verify_signature(
     }
 
     let certs = pgp::get_certs_by_name_or_fingerprint(authorities)?;
-    pgp::verify_trusted_signature(artifact, &sig_path, certs)?;
+    pgp::verify_trusted_signature(artifact, &sig_path, certs).map_err(|e| {
+        anyhow!(
+            "The registry snapshot {} does not verify against its signature \
+             {pgp_url}: {e}",
+            link.url
+        )
+    })?;
     if verbose {
         println!("{}", "Registry snapshot signature verified.".green());
     }
@@ -1356,6 +1380,23 @@ mod tests {
             err.to_string().contains("no repo.yaml"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn package_build_outputs_are_left_out_of_the_snapshot() {
+        for name in [
+            "community/foo/foo-1.0.0-1-linux-amd64.zpa",
+            "community/foo/foo-1.0.0-1-linux-amd64.zpa.files",
+            "community/foo/foo-1.0.0-1-linux-amd64.zpa.hash",
+            "community/foo/foo-1.0.0-1-linux-amd64.cli.zpa.size",
+            "community/foo/foo-1.0.0-1.zsa.sig",
+            "community/foo/a-b.zdelta"
+        ] {
+            assert!(is_excluded_from_snapshot(Path::new(name)), "{name}");
+        }
+        for name in ["community/foo/foo.pkg.lua", "repo.yaml", "zpa.md"] {
+            assert!(!is_excluded_from_snapshot(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

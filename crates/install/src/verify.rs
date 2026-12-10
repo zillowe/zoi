@@ -62,6 +62,13 @@ pub struct ArchiveReport {
     pub archive: String,
     /// Whether an embedded `manifest.sig` signature entry is present.
     pub signed_embed: bool,
+    /// What the embedded signature says against the local keyring:
+    /// `absent`, `valid`, `unchecked` (signed by a key not in the keyring)
+    /// or `invalid`.
+    pub signature: String,
+    /// The fingerprint of the key the embedded signature verified against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
     /// Number of pooled files checked.
     pub checked: usize,
     /// Human-readable descriptions of every problem found.
@@ -167,10 +174,44 @@ pub fn verify_archive(archive_path: &Path) -> Result<ArchiveReport> {
         }
     }
 
+    // The pool only proves the files match the manifest; the manifest
+    // itself is covered by the bundled definition's digest and the embedded
+    // signature, both of which installation checks.
+    let entries = crate::archive_trust::scan_archive(archive_path)?;
+    let manifest_bytes = entries.manifest.as_deref().unwrap_or_default();
+    let pkg_lua = entries.single_pkg_lua()?.map(|(_, bytes)| bytes);
+    if let Err(e) =
+        crate::archive_trust::check_pkg_lua_binding(manifest_bytes, pkg_lua)
+    {
+        issues.push(e.to_string());
+    }
+    let keyring = zoi_core::pgp::get_all_local_certs().unwrap_or_default();
+    let (signature, signer) =
+        match crate::archive_trust::check_embedded_signature(
+            archive_path,
+            &keyring
+        )? {
+            crate::archive_trust::EmbeddedSignature::Absent => ("absent", None),
+            crate::archive_trust::EmbeddedSignature::Valid { signer } => {
+                ("valid", Some(signer))
+            }
+            crate::archive_trust::EmbeddedSignature::Unchecked => {
+                ("unchecked", None)
+            }
+            crate::archive_trust::EmbeddedSignature::Invalid(reason) => {
+                if !issues.contains(&reason) {
+                    issues.push(format!("embedded signature: {reason}"));
+                }
+                ("invalid", None)
+            }
+        };
+
     let ok = issues.is_empty();
     Ok(ArchiveReport {
         archive: archive_path.to_string_lossy().to_string(),
         signed_embed,
+        signature: signature.to_string(),
+        signer,
         checked,
         issues,
         ok

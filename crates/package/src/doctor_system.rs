@@ -30,9 +30,35 @@ fn get_bin_root(scope: Scope) -> Result<PathBuf> {
     }
 }
 
-/// Checks for broken symlinks in all binary shim directories.
+/// Whether the symlink `link` in `scope`'s binary directory is one Zoi
+/// made: a shim (a link to the `zoi` binary) or a link into the scope's
+/// store. The directory is shared (`/usr/bin`, `~/.local/bin`), so other
+/// programs' broken links are not Zoi's to report.
+fn is_zoi_link(link: &std::path::Path, scope: Scope) -> bool {
+    let Ok(target) = fs::read_link(link) else {
+        return false;
+    };
+    let is_zoi_binary = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "zoi" || name == "zoi.exe");
+    if is_zoi_binary {
+        return true;
+    }
+    let target = if target.is_relative() {
+        link.parent()
+            .map_or(target.clone(), |dir| dir.join(&target))
+    } else {
+        target
+    };
+    local::get_store_base_dir(scope)
+        .is_ok_and(|store| target.starts_with(store))
+}
+
+/// Checks for broken symlinks Zoi made in all binary shim directories.
 ///
-/// Returns a list of paths to symlinks that point to non-existent locations.
+/// Returns a list of paths to Zoi's shims and links that point to
+/// non-existent locations.
 ///
 /// # Errors
 ///
@@ -53,7 +79,7 @@ pub fn check_broken_symlinks() -> Result<Vec<PathBuf>> {
                         && ft.is_symlink()
                     {
                         let path = entry.path();
-                        if !path.exists() {
+                        if !path.exists() && is_zoi_link(&path, scope) {
                             links.push(path);
                         }
                     }

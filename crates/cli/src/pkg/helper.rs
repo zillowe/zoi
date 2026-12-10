@@ -322,9 +322,10 @@ pub mod validate {
         println!("{} Validating {path}...", "::".bold().blue());
 
         if file_name == "repo.yaml" || file_name == "repo.yml" {
-            let _: crate::pkg::types::RepoConfig =
+            let config: crate::pkg::types::RepoConfig =
                 serde_yaml::from_str(&content)
                     .map_err(|e| anyhow!("Invalid repo.yaml spec: {e}"))?;
+            check_repo_config(&config)?;
             println!("{} file is a valid repo.yaml spec.", "OK".bold().green());
         } else if file_name == "advisories.json" {
             let _: crate::pkg::types::AdvisoryRegistry =
@@ -346,10 +347,13 @@ pub mod validate {
         } else if file_name.ends_with(".sec.yaml")
             || file_name.ends_with(".sec.yml")
         {
-            let _: crate::pkg::types::Advisory = serde_yaml::from_str(&content)
-                .map_err(|e| {
+            let advisory: crate::pkg::types::Advisory =
+                serde_yaml::from_str(&content).map_err(|e| {
                     anyhow!("Invalid security advisory (.sec.yaml) spec: {e}")
                 })?;
+            crate::pkg::registry::validate_advisory(&advisory).map_err(
+                |e| anyhow!("Invalid security advisory (.sec.yaml) spec: {e}")
+            )?;
             println!("{} file is a valid .sec.yaml spec.", "OK".bold().green());
         } else if file_name.ends_with(".hook.yaml")
             || file_name.ends_with(".hook.yml")
@@ -372,6 +376,19 @@ pub mod validate {
                 path_str, None, None, true
             )
             .map_err(|e| anyhow!("Invalid package recipe: {e:#}"))?;
+            // The same checks as `zoi package doctor`, so the two agree.
+            let report = crate::pkg::package::doctor::run(file, None, None)?;
+            for warning in &report.warnings {
+                println!("{} {warning}", "Warning:".yellow().bold());
+            }
+            if !report.errors.is_empty() {
+                return Err(anyhow!(
+                    "Invalid package recipe ({} error{}):\n  {}",
+                    report.errors.len(),
+                    if report.errors.len() == 1 { "" } else { "s" },
+                    report.errors.join("\n  ")
+                ));
+            }
             println!(
                 "{} file is a valid package recipe ({}@{}).",
                 "OK".bold().green(),
@@ -406,18 +423,20 @@ pub mod validate {
         } else if file.extension().and_then(|e| e.to_str()) == Some("yaml")
             || file.extension().and_then(|e| e.to_str()) == Some("yml")
         {
-            if serde_yaml::from_str::<crate::pkg::types::RepoConfig>(&content)
-                .is_ok()
+            if let Ok(config) =
+                serde_yaml::from_str::<crate::pkg::types::RepoConfig>(&content)
             {
+                check_repo_config(&config)?;
                 println!(
                     "{} file matches repo.yaml spec.",
                     "OK".bold().green()
                 );
-            } else if serde_yaml::from_str::<crate::pkg::types::Advisory>(
-                &content
-            )
-            .is_ok()
+            } else if let Ok(advisory) =
+                serde_yaml::from_str::<crate::pkg::types::Advisory>(&content)
             {
+                crate::pkg::registry::validate_advisory(&advisory).map_err(
+                    |e| anyhow!("Invalid security advisory spec: {e}")
+                )?;
                 println!(
                     "{} file matches .sec.yaml spec.",
                     "OK".bold().green()
@@ -433,8 +452,10 @@ pub mod validate {
                 );
             } else {
                 return Err(anyhow!(
-                    "File does not match any known Zoi YAML spec (repo.yaml \
-                     or .sec.yaml)"
+                    "File does not match any known Zoi YAML spec (repo.yaml, \
+                     a .sec.yaml advisory, a .hook.yaml global hook, or a \
+                     built-in registry YAML). Name a .sec.yaml or .hook.yaml \
+                     file so, to have it checked as one."
                 ));
             }
         } else {
@@ -445,5 +466,17 @@ pub mod validate {
         }
 
         Ok(())
+    }
+
+    /// Checks what the `repo.yaml` schema alone does not: the registry's
+    /// `name` is its handle (`#handle@repo/package`), so it must be one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is not a valid registry handle.
+    fn check_repo_config(config: &crate::pkg::types::RepoConfig) -> Result<()> {
+        zoi_core::utils::validate_registry_handle(&config.name).map_err(|e| {
+            anyhow!("Invalid repo.yaml: 'name' is the registry's handle: {e}")
+        })
     }
 }

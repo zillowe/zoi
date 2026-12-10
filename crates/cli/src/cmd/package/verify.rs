@@ -80,8 +80,21 @@ fn run_archive(cmd: &VerifyCommand) -> Result<()> {
             "::".bold().blue(),
             report.archive
         );
-        if report.signed_embed {
-            println!("  Embedded signature: present");
+        match report.signature.as_str() {
+            "valid" => println!(
+                "  Embedded signature: {} (key {})",
+                "valid".green(),
+                report.signer.as_deref().unwrap_or("?")
+            ),
+            "unchecked" => println!(
+                "  Embedded signature: {} (signed by a key that is not in the \
+                 keyring; add it with `zoi pgp add` to check it)",
+                "unchecked".yellow()
+            ),
+            "invalid" => {
+                println!("  Embedded signature: {}", "INVALID".red().bold());
+            }
+            _ => println!("  Embedded signature: none")
         }
         println!("  Pooled files checked: {}", report.checked);
 
@@ -107,28 +120,24 @@ fn run_installed(cmd: &VerifyCommand) -> Result<()> {
         all
     } else {
         let wanted = &cmd.packages;
-        let mut found = Vec::new();
-        for manifest in all {
-            let matches_name = wanted.iter().any(|p| {
-                p.eq_ignore_ascii_case(&manifest.name)
-                    || p.eq_ignore_ascii_case(&manifest.repo)
-                    || manifest.sub_package.as_deref() == Some(p.as_str())
-                    || format!("@{}/{}", manifest.repo, manifest.name)
-                        .eq_ignore_ascii_case(p)
-            });
-            if matches_name {
-                found.push(manifest);
-            } else {
+        let matches = |p: &String, manifest: &types::InstallManifest| {
+            p.eq_ignore_ascii_case(&manifest.name)
+                || p.eq_ignore_ascii_case(&manifest.repo)
+                || manifest.sub_package.as_deref() == Some(p.as_str())
+                || format!("@{}/{}", manifest.repo, manifest.name)
+                    .eq_ignore_ascii_case(p)
+        };
+        for p in wanted {
+            if !all.iter().any(|manifest| matches(p, manifest)) {
                 eprintln!(
-                    "{}: Package not installed: {}",
-                    "Warning".yellow().bold(),
-                    // Reconstruct which name failed is ambiguous; report the
-                    // unmatched package by its identity instead.
-                    local::installed_manifest_source(&manifest)
+                    "{}: Package not installed: {p}",
+                    "Warning".yellow().bold()
                 );
             }
         }
-        found
+        all.into_iter()
+            .filter(|manifest| wanted.iter().any(|p| matches(p, manifest)))
+            .collect()
     };
 
     let manifests: Vec<_> = manifests

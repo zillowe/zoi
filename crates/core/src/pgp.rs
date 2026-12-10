@@ -195,6 +195,16 @@ fn store_key_bytes(
 ) -> Result<()> {
     validate_key_name(name)?;
 
+    let (cert, public_bytes) = public_key_bytes(key_bytes)?;
+    validate_cert(&cert)?;
+    if public_bytes.is_some() && !quiet {
+        println!(
+            "{} '{name}' is a secret key; only its public part is stored.",
+            "Note:".yellow(),
+        );
+    }
+    let key_bytes = public_bytes.as_deref().unwrap_or(key_bytes);
+
     let pgp_dir = get_pgp_dir()?;
     let dest_path = pgp_dir.join(format!("{name}.asc"));
 
@@ -207,9 +217,6 @@ fn store_key_bytes(
     } else {
         None
     };
-
-    let cert = Cert::from_bytes(key_bytes)?;
-    validate_cert(&cert)?;
 
     if let Some(existing_bytes) = existing_bytes {
         if let Ok(existing) = Cert::from_bytes(&existing_bytes) {
@@ -239,11 +246,52 @@ fn store_key_bytes(
         }
     }
 
-    fs::write(&dest_path, key_bytes)?;
+    write_public_key_file(&dest_path, key_bytes)?;
     if !quiet {
         println!("Successfully added/updated key '{}'.", name.cyan());
     }
 
+    Ok(())
+}
+
+/// Parses `key_bytes` as one certificate. When it carries secret key
+/// material, also returns its public part, armored: the keyring holds
+/// public keys only, readable by everyone.
+///
+/// # Errors
+///
+/// Returns an error if the bytes are not an `OpenPGP` certificate.
+fn public_key_bytes(key_bytes: &[u8]) -> Result<(Cert, Option<Vec<u8>>)> {
+    use sequoia_openpgp::serialize::SerializeInto;
+    let cert = Cert::from_bytes(key_bytes)
+        .map_err(|e| anyhow!("Not a valid PGP key: {e}"))?;
+    if !cert.is_tsk() {
+        return Ok((cert, None));
+    }
+    let public = cert.strip_secret_key_material();
+    let armored = public.armored().to_vec()?;
+    Ok((public, Some(armored)))
+}
+
+/// Writes a public key file, readable by everyone (`0644`), replacing it
+/// through a temporary file so a reader never sees half a key.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written.
+fn write_public_key_file(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = dest
+        .parent()
+        .ok_or_else(|| anyhow!("Invalid key path: {}", dest.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    tmp.persist(dest).map_err(|e| anyhow!(e.error))?;
     Ok(())
 }
 
@@ -272,10 +320,13 @@ pub fn add_key_from_path(
             .unwrap_or("unnamed")
     });
 
+    validate_key_name(key_name)?;
     if !quiet {
         println!("Validating PGP key file...");
     }
     let key_bytes = fs::read(key_path)?;
+    let (cert, _) = public_key_bytes(&key_bytes)?;
+    validate_cert(&cert)?;
     if !quiet {
         println!("{}", "Key is valid.".green());
     }
@@ -319,10 +370,12 @@ pub fn add_key_from_fingerprint(
 
     let key_bytes = response.bytes()?.to_vec();
 
+    validate_key_name(name)?;
     if !quiet {
         println!("Validating PGP key...");
     }
-    Cert::from_bytes(&key_bytes)?;
+    let (cert, _) = public_key_bytes(&key_bytes)?;
+    validate_cert(&cert)?;
     if !quiet {
         println!("{}", "Key is valid.".green());
     }
@@ -356,10 +409,12 @@ pub fn add_key_from_url(url: &str, name: &str, quiet: bool) -> Result<()> {
 
     let key_bytes = response.bytes()?.to_vec();
 
+    validate_key_name(name)?;
     if !quiet {
         println!("Validating PGP key...");
     }
-    Cert::from_bytes(&key_bytes)?;
+    let (cert, _) = public_key_bytes(&key_bytes)?;
+    validate_cert(&cert)?;
     if !quiet {
         println!("{}", "Key is valid.".green());
     }
@@ -599,6 +654,7 @@ pub fn search_keys(term: &str) -> Result<()> {
 /// Returns an error if the key with the given name is not found or cannot be
 /// read.
 pub fn show_key(name: &str) -> Result<()> {
+    use sequoia_openpgp::serialize::SerializeInto;
     validate_key_name(name)?;
     let pgp_dir = get_pgp_dir()?;
     let key_path = pgp_dir.join(format!("{name}.asc"));
@@ -607,8 +663,11 @@ pub fn show_key(name: &str) -> Result<()> {
         return Err(anyhow!("Key with name '{name}' not found."));
     }
 
-    let key_contents = fs::read_to_string(&key_path)?;
-    println!("{key_contents}");
+    // Only the public key is printed, even from a key file stored by an
+    // older Zoi that kept secret key material.
+    let (cert, _) = public_key_bytes(&fs::read(&key_path)?)?;
+    let armored = String::from_utf8(cert.armored().to_vec()?)?;
+    println!("{armored}");
 
     Ok(())
 }
@@ -653,6 +712,43 @@ pub fn get_all_local_keys_info() -> Result<Vec<KeyInfo>> {
     }
     keys.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(keys)
+}
+
+/// Returns the certificates among `certs` that hold a key which issued one
+/// of the signatures in `signature` (a detached signature, armored or
+/// binary), going by the issuer recorded in each signature.
+///
+/// This tells a signature by a key that is not known apart from one by a
+/// known key that does not verify (the data was changed).
+///
+/// # Errors
+///
+/// Returns an error if `signature` cannot be parsed.
+pub fn signature_issuer_certs(
+    signature: &[u8],
+    certs: &[Cert]
+) -> Result<Vec<Cert>> {
+    use sequoia_openpgp::{Packet, PacketPile};
+    let pile = PacketPile::from_bytes(signature)
+        .map_err(|e| anyhow!("Not a valid PGP signature: {e}"))?;
+    let issuers: Vec<KeyHandle> = pile
+        .descendants()
+        .filter_map(|packet| match packet {
+            Packet::Signature(sig) => Some(sig.get_issuers()),
+            _ => None
+        })
+        .flatten()
+        .collect();
+    Ok(certs
+        .iter()
+        .filter(|cert| {
+            cert.keys().any(|key| {
+                let handle = key.key().key_handle();
+                issuers.iter().any(|issuer| issuer.aliases(&handle))
+            })
+        })
+        .cloned()
+        .collect())
 }
 
 /// Retrieves all PGP certificates stored in the local keyring.
@@ -1072,6 +1168,33 @@ pub fn sign_reader(
         message.finalize()?;
     }
     Ok(signature)
+}
+
+/// Checks that every key in `keys` (as in [`sign_detached`]) can sign:
+/// it is readable, has a usable secret signing key, and an encrypted one is
+/// unlocked by its passphrase. Commands that build before they sign call it
+/// first, so a missing or wrong passphrase fails at once rather than after
+/// the build.
+///
+/// # Errors
+///
+/// Returns the error signing would fail with.
+pub fn check_signing_keys(keys: &str) -> Result<()> {
+    let password = signing_password();
+    let mut any = false;
+    for entry in keys.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (spec, own_password) = split_password_env(entry)?;
+        load_signing_keypair(
+            spec,
+            own_password.as_deref().or(password.as_deref())
+        )?;
+        any = true;
+    }
+    if any {
+        Ok(())
+    } else {
+        Err(anyhow!("No signing key was given."))
+    }
 }
 
 /// The passphrase [`sign_detached`] unlocks encrypted keys with:

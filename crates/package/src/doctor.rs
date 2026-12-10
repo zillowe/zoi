@@ -76,6 +76,13 @@ pub fn run(
             "metadata.license is empty; set an SPDX license expression."
                 .to_string()
         );
+    } else if spdx::Expression::parse(&package.license).is_err() {
+        report.warnings.push(format!(
+            "metadata.license '{}' is not an SPDX license expression (use an \
+             identifier such as 'MIT', an expression such as 'MIT OR \
+             Apache-2.0', or 'LicenseRef-<name>' for another license).",
+            package.license
+        ));
     }
     if package.maintainer.name.trim().is_empty() {
         report
@@ -141,6 +148,8 @@ pub fn run(
             }
         }
     }
+
+    validate_sub_package_keys(&package, &mut report);
 
     if let Some(deps) = &package.dependencies {
         if let Some(runtime) = &deps.runtime {
@@ -280,10 +289,122 @@ fn validate_dependency_string(
     bucket: &str,
     report: &mut DoctorReport
 ) {
-    if let Err(err) = dependencies::parse_dependency_string(dep) {
-        report.errors.push(format!(
+    match dependencies::parse_dependency_string(dep) {
+        Err(err) => report.errors.push(format!(
             "Invalid dependency '{dep}' in {context}.{bucket}: {err}",
-        ));
+        )),
+        // `name:rest` without a known manager is the Zoi package `name`
+        // with sub-package `rest` (`gcc:libgcc`), which a mistyped manager
+        // (`bogus-manager:foo`) also reads as.
+        Ok(parsed) if parsed.manager == "zoi" && !dep.starts_with("zoi:") => {
+            if let Some((prefix, _)) = dep.split_once(':')
+                && !prefix.starts_with(['@', '#', '.', '/'])
+            {
+                report.warnings.push(format!(
+                    "Dependency '{dep}' in {context}.{bucket} has no known \
+                     manager prefix, so it reads as the Zoi package \
+                     '{prefix}' (with a sub-package). Write 'zoi:{dep}' if \
+                     that is meant, or use a known manager."
+                ));
+            }
+        }
+        Ok(_) => {}
+    }
+}
+
+/// Reports `sub_*` metadata keyed by a sub-package the package does not
+/// declare (`sub_bins = { ghost = ... }`): such entries are ignored.
+fn validate_sub_package_keys(
+    package: &types::Package,
+    report: &mut DoctorReport
+) {
+    let mut declared: HashSet<&str> = package
+        .sub_packages
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    if !declared.is_empty() {
+        declared.insert("main");
+    }
+    if package.debug.as_ref().is_some_and(|d| d.sub_package) {
+        declared.insert("debug");
+    }
+    let mut keyed: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "sub_bins",
+            package
+                .sub_bins
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect()
+        ),
+        (
+            "sub_provides",
+            package
+                .sub_provides
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect()
+        ),
+        (
+            "sub_conflicts",
+            package
+                .sub_conflicts
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect()
+        ),
+        (
+            "sub_backup",
+            package
+                .sub_backup
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect()
+        ),
+        (
+            "sub_scopes",
+            package
+                .sub_scopes
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect()
+        ),
+        (
+            "sub_zoios",
+            package
+                .sub_zoios
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect()
+        ),
+        (
+            "sub_compat",
+            package
+                .sub_compat
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect()
+        ),
+    ];
+    for (field, keys) in &mut keyed {
+        keys.sort_unstable();
+        for key in keys.iter() {
+            if !declared.contains(key) {
+                report.errors.push(format!(
+                    "metadata.{field} has an entry for '{key}', which \
+                     metadata.sub_packages does not declare."
+                ));
+            }
+        }
     }
 }
 

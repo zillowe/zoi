@@ -161,3 +161,49 @@ fn soname_is_read_from_real_files() {
     assert_eq!(soname(&std::fs::read(exe).expect("read binary")), None);
     assert_eq!(soname(b"#!/bin/sh\n"), None);
 }
+
+/// Builds `libztone.so.1`, exporting `one` under `ONE_1`, with `cc`, and
+/// sets its RUNPATH as `zoi package build` does. `None` without `cc`.
+fn build_one_symbol_library(dir: &std::path::Path) -> Option<Vec<u8>> {
+    let src = dir.join("one.c");
+    let map = dir.join("one.map");
+    let lib = dir.join("libztone.so.1");
+    std::fs::write(&src, "int one(void) { return 1; }\n").ok()?;
+    std::fs::write(&map, "ONE_1 { global: one; local: *; };\n").ok()?;
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-Wl,-soname,libztone.so.1"])
+        .arg(format!("-Wl,--version-script={}", map.display()))
+        .arg("-o")
+        .arg(&lib)
+        .arg(&src)
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    zoi::pkg::package::relocate::set_runpath(&lib, "$ORIGIN/../lib").ok()?;
+    std::fs::read(&lib).ok()
+}
+
+#[test]
+fn a_relocated_single_symbol_library_is_still_read() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let Some(mut data) = build_one_symbol_library(tmp.path()) else {
+        eprintln!("skipping: no C compiler");
+        return;
+    };
+    // The relocated dynamic string table can sit over the ELF header, whose
+    // bytes need not be UTF-8: an unused identification byte stands in for
+    // one (an `e_shoff` such as 0x5f8 did in the report).
+    if let Some(pad) = data.get_mut(10) {
+        *pad = 0xf8;
+    }
+    assert_eq!(
+        zoi_core::elf_versions::soname(&data).as_deref(),
+        Some("libztone.so.1")
+    );
+    assert!(
+        zoi_core::elf_versions::exported_symbols(&data).contains("one@ONE_1")
+    );
+    assert!(zoi_core::elf_versions::defined_versions(&data).contains("ONE_1"));
+}

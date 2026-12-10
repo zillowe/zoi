@@ -52,7 +52,11 @@ pub enum HelperCommands {
 
     /// Internal: Run a system package's pre-upgrade hooks as root
     #[command(hide = true)]
-    PreUpgradeHooks(InputJsonCommand)
+    PreUpgradeHooks(InputJsonCommand),
+
+    /// Internal: Run a system package's post-upgrade hooks as root
+    #[command(hide = true)]
+    PostUpgradeHooks(InputJsonCommand)
 }
 
 /// Arguments for internal helpers that read one JSON input file.
@@ -193,6 +197,15 @@ pub fn run(args: HelperCommand) -> Result<()> {
             crate::pkg::hooks::run_hooks(
                 &hooks,
                 crate::pkg::hooks::HookType::PreUpgrade,
+                crate::pkg::types::Scope::System
+            )
+        }
+        HelperCommands::PostUpgradeHooks(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            let hooks: crate::pkg::types::Hooks = serde_json::from_str(&input)?;
+            crate::pkg::hooks::run_hooks(
+                &hooks,
+                crate::pkg::hooks::HookType::PostUpgrade,
                 crate::pkg::types::Scope::System
             )
         }

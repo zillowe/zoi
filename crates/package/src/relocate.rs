@@ -309,6 +309,87 @@ pub fn check_load_alignment(staging_dir: &Path) -> Result<()> {
     }
 }
 
+/// The ELF machine (`e_machine`) and its name for the architecture of a
+/// Zoi platform (`linux-amd64` -> `EM_X86_64`), or `None` for one Zoi does
+/// not know.
+fn platform_machine(platform: &str) -> Option<(u16, &'static str)> {
+    match platform.rsplit('-').next()? {
+        "amd64" => Some((62, "x86-64")),
+        "arm64" => Some((183, "AArch64")),
+        "386" => Some((3, "x86")),
+        "arm" => Some((40, "ARM")),
+        "riscv64" => Some((243, "RISC-V")),
+        _ => None
+    }
+}
+
+/// The name of ELF machine `machine`, for messages.
+fn machine_name(machine: u16) -> String {
+    match machine {
+        3 => "x86".to_string(),
+        40 => "ARM".to_string(),
+        62 => "x86-64".to_string(),
+        183 => "AArch64".to_string(),
+        243 => "RISC-V".to_string(),
+        other => format!("machine {other}")
+    }
+}
+
+/// The programs and libraries in the package store under `staging_dir`
+/// that are built for another architecture than `platform`'s (an x86-64
+/// binary staged for `linux-arm64`), with the architecture each is built
+/// for. Empty for a platform whose architecture is not known.
+///
+/// # Errors
+///
+/// Returns an error if the directory cannot be walked or a file read.
+pub fn foreign_architecture_elfs(
+    staging_dir: &Path,
+    platform: &str
+) -> Result<Vec<(String, String)>> {
+    let Some((expected, _)) = platform_machine(platform) else {
+        return Ok(Vec::new());
+    };
+    let mut foreign = Vec::new();
+    for entry in WalkDir::new(staging_dir).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file()
+            || !in_package_store(entry.path(), staging_dir)
+            || !is_elf(entry.path())?
+        {
+            continue;
+        }
+        let mut header = [0u8; 20];
+        let mut file = fs::File::open(entry.path())?;
+        if std::io::Read::read_exact(&mut file, &mut header).is_err() {
+            continue;
+        }
+        let [.., m0, m1] = header;
+        let machine = if header.get(5) == Some(&2) {
+            u16::from_be_bytes([m0, m1])
+        } else {
+            u16::from_le_bytes([m0, m1])
+        };
+        if machine != expected {
+            foreign.push((
+                entry
+                    .path()
+                    .strip_prefix(staging_dir)
+                    .unwrap_or(entry.path())
+                    .display()
+                    .to_string(),
+                machine_name(machine)
+            ));
+        }
+    }
+    Ok(foreign)
+}
+
+/// The architecture name of `platform`, for messages.
+#[must_use]
+pub fn platform_architecture(platform: &str) -> Option<&'static str> {
+    platform_machine(platform).map(|(_, name)| name)
+}
+
 /// Whether every `PT_LOAD` segment of an ELF image satisfies
 /// `p_offset % p_align == p_vaddr % p_align`, which the kernel and the
 /// dynamic loader require. A file whose headers cannot be read counts as

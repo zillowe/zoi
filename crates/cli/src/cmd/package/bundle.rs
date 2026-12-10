@@ -43,6 +43,10 @@ pub struct BundleCommand {
 /// Returns an error if the package cannot be bundled, if there are missing
 /// dependencies, or if there is an error writing the bundle file.
 pub fn run(args: BundleCommand) -> Result<()> {
+    // Checked before `prepare()` fetches anything.
+    if let Some(keys) = &args.sign {
+        zoi_core::pgp::check_signing_keys(keys)?;
+    }
     crate::pkg::package::bundle::run(
         &args.package_file,
         args.output_dir.as_deref(),

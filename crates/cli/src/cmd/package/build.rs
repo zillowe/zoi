@@ -123,6 +123,12 @@ pub struct BuildCommand {
 /// Returns an error if the build fails, dependencies cannot be installed, or
 /// the pure environment cannot be initialized.
 pub fn run(mut args: BuildCommand) -> Result<()> {
+    // A key that cannot sign (no passphrase, a wrong one) fails now, not
+    // after the whole build.
+    if let Some(keys) = &args.sign {
+        zoi_core::pgp::check_signing_keys(keys)?;
+    }
+
     // A package distributed only as its package file (`zpa = false`) has no
     // archives to publish: whoever installs it builds it on their own
     // machine (through `zoi install`, which does not go through this
