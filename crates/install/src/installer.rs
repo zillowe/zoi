@@ -218,8 +218,10 @@ pub fn download_and_cache_archive(
         }
 
         let mut last_error = None;
-        let candidate_urls =
-            cache::mirror_candidate_urls(&details.info.final_url);
+        // The main link, the registry's mirrors, then `cache_mirrors`; a
+        // download that fails or stalls moves on to the next. The hash and
+        // signature checks below apply whichever one served it.
+        let candidate_urls = util::archive_candidate_urls(&details.info);
         let mut downloaded = false;
         for candidate_url in candidate_urls {
             match util::download_file_with_progress(

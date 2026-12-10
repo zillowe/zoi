@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock, PoisonError};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -203,7 +205,289 @@ pub fn get_text_from_candidate_urls(
     ))
 }
 
+/// Archives downloaded at once from one server when `download_jobs` is not
+/// set.
+pub const DEFAULT_DOWNLOAD_JOBS: usize = 6;
+
+/// Further attempts a download may make after attempts that did receive
+/// data, on top of the retry setting: a flaky connection that keeps
+/// delivering is resumed rather than given up on, but not forever.
+const MAX_PROGRESSING_RETRIES: u32 = 10;
+
+/// How many archives Zoi downloads at once, and at most from one server: the
+/// `download_jobs` setting, [`DEFAULT_DOWNLOAD_JOBS`] when it is unset and
+/// one per CPU when it is 0. Separate from `jobs`, which limits builds and
+/// installs: downloads mostly wait on the network.
+pub fn download_jobs() -> usize {
+    /// The value, read from the configuration once per process.
+    static JOBS: OnceLock<usize> = OnceLock::new();
+    *JOBS.get_or_init(|| {
+        match zoi_core::config::read_config()
+            .ok()
+            .and_then(|config| config.download_jobs)
+        {
+            None => DEFAULT_DOWNLOAD_JOBS,
+            Some(0) => std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get),
+            Some(jobs) => jobs
+        }
+    })
+}
+
+/// The downloads running from each host, for [`HostSlot`], and the
+/// condition a waiting download sleeps on until one finishes.
+static HOST_SLOTS: LazyLock<(Mutex<HashMap<String, usize>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(HashMap::new()), Condvar::new()));
+
+/// One of a host's [`download_jobs`] download slots, held while a download
+/// runs and given back when dropped. Whichever pool a download runs on (the
+/// install preparation, `zoi download`, a dependency install, sync), no
+/// server gets more than that many at once.
+struct HostSlot {
+    /// The host the slot belongs to.
+    host: String
+}
+
+impl HostSlot {
+    /// Waits for a free slot on the host of `url` and takes it.
+    fn acquire(url: &str) -> Self {
+        let host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_default();
+        let limit = download_jobs().max(1);
+        let (lock, freed) = &*HOST_SLOTS;
+        let mut running = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while running.get(&host).copied().unwrap_or(0) >= limit {
+            running =
+                freed.wait(running).unwrap_or_else(PoisonError::into_inner);
+        }
+        *running.entry(host.clone()).or_default() += 1;
+        Self { host }
+    }
+}
+
+impl Drop for HostSlot {
+    fn drop(&mut self) {
+        let (lock, freed) = &*HOST_SLOTS;
+        let mut running = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = running.get_mut(&self.host) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                running.remove(&self.host);
+            }
+        }
+        freed.notify_all();
+    }
+}
+
+/// Why one attempt at a download failed.
+enum AttemptError {
+    /// The network failed or stalled: worth another attempt, which resumes
+    /// from what has arrived. Carries whether the attempt received data
+    /// before its connection was lost, which does not use up a retry (a
+    /// stall always does).
+    Retry(anyhow::Error, bool),
+    /// Another attempt would fail the same way (an HTTP error status, the
+    /// destination not writable).
+    Fatal(anyhow::Error)
+}
+
+/// The file next to `dest_path` recording the `ETag` (or `Last-Modified`) of
+/// the response that started it, so it can be resumed with `If-Range`.
+fn validator_path(dest_path: &Path) -> PathBuf {
+    let mut name = dest_path.as_os_str().to_owned();
+    name.push(".validator");
+    PathBuf::from(name)
+}
+
+/// Whether an error reading a response body is the download client's stall
+/// timeout firing.
+fn is_stall(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::TimedOut
+        || error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
+}
+
+/// Describes a request that got no response.
+fn describe_send_error(error: &reqwest::Error) -> anyhow::Error {
+    if error.is_connect() {
+        anyhow!("could not connect: {error}")
+    } else if error.is_timeout() {
+        anyhow!(
+            "no response within {} s",
+            zoi_core::utils::HTTP_STALL_TIMEOUT.as_secs()
+        )
+    } else {
+        anyhow!("{error}")
+    }
+}
+
+/// Makes one attempt at downloading `url` into `dest_path`, resuming a
+/// partial file there when its recorded validator lets it.
+fn download_attempt(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    dest_path: &Path,
+    pb: &ProgressBar,
+    expected_size: Option<u64>
+) -> std::result::Result<(), AttemptError> {
+    let fatal = |e: std::io::Error| AttemptError::Fatal(e.into());
+
+    // A partial download is only resumed with `If-Range`, carrying the
+    // ETag (or Last-Modified) of the response that started it: when the file
+    // on the server has changed since (a rebuilt package under the same
+    // name), the server sends the whole new file instead of the rest of the
+    // old one, which would otherwise be joined to it. A partial file without
+    // a recorded validator is not resumed.
+    let validator_path = validator_path(dest_path);
+    let validator = fs::read_to_string(&validator_path)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let mut partial_size = match &validator {
+        Some(_) if dest_path.exists() => {
+            dest_path.metadata().map_err(fatal)?.len()
+        }
+        _ => 0
+    };
+
+    let mut request = client.get(url);
+    if partial_size > 0
+        && let Some(validator) = &validator
+    {
+        pb.set_message(format!("Resuming download from byte {partial_size}"));
+        request = request
+            .header(reqwest::header::RANGE, format!("bytes={partial_size}-"))
+            .header(reqwest::header::IF_RANGE, validator.as_str());
+    }
+
+    let response = request
+        .send()
+        .map_err(|e| AttemptError::Retry(describe_send_error(&e), false))?;
+
+    let status = response.status();
+    let is_resumed =
+        status == reqwest::StatusCode::PARTIAL_CONTENT && partial_size > 0;
+    if is_resumed {
+        // Appended to below.
+    } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        && partial_size > 0
+    {
+        // The partial file is no prefix of what the server has (it is as
+        // long as the whole file, or longer): start over.
+        fs::remove_file(dest_path).ok();
+        fs::remove_file(&validator_path).ok();
+        return Err(AttemptError::Retry(
+            anyhow!("the server cannot resume from byte {partial_size}"),
+            false
+        ));
+    } else if status.is_success() {
+        partial_size = 0;
+        // Remember what this download is of, for resuming it later.
+        let header = |name: reqwest::header::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        match header(reqwest::header::ETAG)
+            .filter(|etag| !etag.starts_with("W/"))
+            .or_else(|| header(reqwest::header::LAST_MODIFIED))
+        {
+            Some(v) => fs::write(&validator_path, v).map_err(fatal)?,
+            None => {
+                fs::remove_file(&validator_path).ok();
+            }
+        }
+    } else {
+        return Err(AttemptError::Fatal(anyhow!(
+            "Failed to download (HTTP {status}): {url}"
+        )));
+    }
+
+    let body_length = response.content_length();
+    let total_size = expected_size
+        .unwrap_or_else(|| partial_size + body_length.unwrap_or(0));
+    pb.set_length(total_size);
+    pb.set_position(partial_size);
+    pb.set_message(format!("Downloading {}", download_label(url)));
+
+    let mut dest_file = if is_resumed {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dest_path)
+            .map_err(fatal)?
+    } else {
+        File::create(dest_path).map_err(fatal)?
+    };
+
+    let mut stream = response;
+    let mut buffer = vec![0; 64 * 1024];
+    let mut received = 0u64;
+    loop {
+        let bytes_read = match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let have = partial_size + received;
+                // A stall always counts against the retries, data or not:
+                // the server stopped answering, and a mirror may not have.
+                if is_stall(&e) {
+                    return Err(AttemptError::Retry(
+                        anyhow!(
+                            "stalled: no data received for {} s (after {have} \
+                             bytes)",
+                            zoi_core::utils::HTTP_STALL_TIMEOUT.as_secs()
+                        ),
+                        false
+                    ));
+                }
+                return Err(AttemptError::Retry(
+                    anyhow!("connection lost after {have} bytes: {e}"),
+                    received > 0
+                ));
+            }
+        };
+        dest_file
+            .write_all(buffer.get(..bytes_read).ok_or_else(|| {
+                AttemptError::Fatal(anyhow!("buffer slice out of bounds"))
+            })?)
+            .map_err(fatal)?;
+        received += bytes_read as u64;
+        pb.inc(bytes_read as u64);
+    }
+
+    // The body ended before the length the server announced: the connection
+    // closed early. Resume the rest.
+    if let Some(length) = body_length
+        && received < length
+    {
+        return Err(AttemptError::Retry(
+            anyhow!(
+                "the connection closed after {} of {} bytes",
+                partial_size + received,
+                partial_size + length
+            ),
+            received > 0
+        ));
+    }
+    Ok(())
+}
+
 /// Downloads a file from a URL with progress reporting.
+///
+/// No limit applies to how long the download takes as a whole: only a
+/// stall (no data for [`zoi_core::utils::HTTP_STALL_TIMEOUT`]) or a lost
+/// connection fails an attempt, and the next attempt resumes from the bytes
+/// already in `dest_path`. A connection lost after receiving data does not
+/// use up the retry setting (up to a limit), so a flaky link still finishes;
+/// a stall does, so callers move on to a mirror. At most [`download_jobs`]
+/// downloads run at once from one host.
 ///
 /// # Errors
 ///
@@ -245,130 +529,36 @@ pub fn download_file_with_progress(
         })?
     };
 
-    let client = zoi_core::utils::get_http_client()?;
-    let mut attempt = 0u32;
-
-    // A partial download is only resumed with `If-Range`, carrying the
-    // ETag (or Last-Modified) of the response that started it: when the file
-    // on the server has changed since (a rebuilt package under the same
-    // name), the server sends the whole new file instead of the rest of the
-    // old one, which would otherwise be joined to it. A partial file without
-    // a recorded validator is not resumed.
-    let validator_path = {
-        let mut name = dest_path.as_os_str().to_owned();
-        name.push(".validator");
-        PathBuf::from(name)
-    };
-    let validator = fs::read_to_string(&validator_path)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
-    let mut partial_size = 0;
-    if dest_path.exists() {
-        partial_size = dest_path.metadata()?.len();
-    }
-    if partial_size > 0 && validator.is_none() {
-        partial_size = 0;
-    }
-
-    let mut request = client.get(url);
-    if partial_size > 0
-        && let Some(validator) = &validator
-    {
-        let msg = format!("Resuming download from byte {partial_size}");
-        pb.set_message(msg);
-        request = request
-            .header("Range", format!("bytes={partial_size}-"))
-            .header("If-Range", validator.as_str());
-    }
+    let client = zoi_core::utils::get_download_client()?;
+    let _slot = HostSlot::acquire(url);
 
     let max_attempts = get_download_retry_attempts();
-    let response = loop {
-        attempt += 1;
-        match request
-            .try_clone()
-            .ok_or_else(|| anyhow!("Failed to clone request"))?
-            .send()
-        {
-            Ok(resp) => break resp,
-            Err(e) => {
-                if attempt < max_attempts {
-                    let msg = format!("Download failed ({e}). Retrying...");
-                    pb.set_message(msg);
-                    zoi_core::utils::retry_backoff_sleep(attempt);
-                    continue;
-                }
-                return Err(anyhow!(
-                    "Failed to download '{url}' after {attempt} attempts: {e}"
-                ));
-            }
-        }
-    };
-
-    let mut is_resumed = false;
-    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
-        && partial_size > 0
-    {
-        is_resumed = true;
-    } else if response.status().is_success() {
-        partial_size = 0;
-        // Remember what this download is of, for resuming it later.
-        let header = |name: reqwest::header::HeaderName| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        };
-        match header(reqwest::header::ETAG)
-            .filter(|etag| !etag.starts_with("W/"))
-            .or_else(|| header(reqwest::header::LAST_MODIFIED))
-        {
-            Some(v) => fs::write(&validator_path, v)?,
-            None => {
-                fs::remove_file(&validator_path).ok();
-            }
-        }
-    } else {
-        return Err(anyhow!(
-            "Failed to download (HTTP {}): {}",
-            response.status(),
-            url
-        ));
-    }
-
-    let total_size = if let Some(s) = expected_size {
-        s
-    } else {
-        partial_size + response.content_length().unwrap_or(0)
-    };
-
-    pb.set_length(total_size);
-    pb.set_position(partial_size);
-    pb.set_message(format!("Downloading {}", download_label(url)));
-
-    let mut dest_file = if is_resumed {
-        std::fs::OpenOptions::new().append(true).open(dest_path)?
-    } else {
-        File::create(dest_path)?
-    };
-
-    let mut stream = response;
-    let mut buffer = [0; 8192];
+    let mut attempt = 0u32;
+    let mut progressing_retries = 0u32;
     loop {
-        let bytes_read = stream.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
+        attempt += 1;
+        match download_attempt(client, url, dest_path, pb, expected_size) {
+            Ok(()) => break,
+            Err(AttemptError::Fatal(e)) => return Err(e),
+            Err(AttemptError::Retry(e, progressed)) => {
+                // An attempt that got data is not held against the retry
+                // setting: the link works, just not for long at a time.
+                if progressed && progressing_retries < MAX_PROGRESSING_RETRIES {
+                    progressing_retries += 1;
+                    attempt -= 1;
+                } else if attempt >= max_attempts {
+                    return Err(anyhow!(
+                        "Failed to download '{url}' after {} attempts: {e}",
+                        attempt + progressing_retries
+                    ));
+                }
+                pb.set_message(format!("Download failed ({e}). Retrying..."));
+                zoi_core::utils::retry_backoff_sleep(attempt.max(1));
+            }
         }
-        dest_file.write_all(
-            buffer
-                .get(..bytes_read)
-                .ok_or_else(|| anyhow!("buffer slice out of bounds"))?
-        )?;
-        pb.inc(bytes_read as u64);
     }
 
-    fs::remove_file(&validator_path).ok();
+    fs::remove_file(validator_path(dest_path)).ok();
     if let Some(p) = internal_pb {
         p.finish_and_clear();
         println!("Downloaded {}", download_label(url));
@@ -664,15 +854,31 @@ pub fn find_registry_info_for_package(
                 .cloned()
         );
 
-        if let Some(pkg_link) = pkg_links_to_try.into_iter().next() {
+        let mut links = pkg_links_to_try.into_iter();
+        if let Some(pkg_link) = links.next() {
             let info = info_from_link(
                 &pkg_link, pkg, version, &platform, is_source, false
             );
-            return Ok(Some(with_legacy_fallback(info, || {
-                info_from_link(
-                    &pkg_link, pkg, version, &platform, is_source, true
-                )
-            })));
+            let legacy = info_from_link(
+                &pkg_link, pkg, version, &platform, is_source, true
+            );
+            let use_legacy = legacy.final_url != info.final_url
+                && uses_legacy_name(&info, &legacy);
+            let mut info = if use_legacy { legacy } else { info };
+            // The mirrors hold the archive under the name the main link
+            // turned out to publish it under. Its hash, signature, size and
+            // file list stay the main link's: a mirror only serves the
+            // bytes, and they are checked against those.
+            info.mirror_urls = links
+                .map(|link| {
+                    info_from_link(
+                        &link, pkg, version, &platform, is_source, use_legacy
+                    )
+                    .final_url
+                })
+                .filter(|url| *url != info.final_url)
+                .collect();
+            return Ok(Some(info));
         }
     }
 
@@ -682,8 +888,6 @@ pub fn find_registry_info_for_package(
 /// Whether the archive at `info` is known to be missing, asked once per
 /// process for each archive.
 pub(crate) fn archive_missing_cached(info: &types::PrebuiltInfo) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
     static MISSING: LazyLock<Mutex<HashMap<String, bool>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let key = info
@@ -709,19 +913,13 @@ pub(crate) fn archive_missing_cached(info: &types::PrebuiltInfo) -> bool {
 ///
 /// Only a 404 counts as missing, so offline or on network errors the
 /// full-version names are kept.
-fn with_legacy_fallback(
-    info: types::PrebuiltInfo,
-    legacy: impl FnOnce() -> types::PrebuiltInfo
-) -> types::PrebuiltInfo {
-    let legacy = legacy();
-    if legacy.final_url == info.final_url
-        || zoi_core::offline::is_offline()
-        || !archive_missing_cached(&info)
-        || archive_missing_cached(&legacy)
-    {
-        return info;
-    }
-    legacy
+fn uses_legacy_name(
+    info: &types::PrebuiltInfo,
+    legacy: &types::PrebuiltInfo
+) -> bool {
+    !zoi_core::offline::is_offline()
+        && archive_missing_cached(info)
+        && !archive_missing_cached(legacy)
 }
 
 /// The archive URLs a registry link names for a package. `legacy` uses the
@@ -817,8 +1015,26 @@ fn info_from_link(
         pgp_url,
         hash_url,
         size_url,
-        files_url
+        files_url,
+        mirror_urls: Vec::new()
     }
+}
+
+/// Every URL an archive can be downloaded from, in the order to try them:
+/// the registry's main link, its `mirror` links, then the configured
+/// `cache_mirrors`. A download that fails or stalls moves on to the next.
+pub fn archive_candidate_urls(info: &types::PrebuiltInfo) -> Vec<String> {
+    let mut urls = vec![info.final_url.clone()];
+    urls.extend(info.mirror_urls.iter().cloned());
+    for url in cache::mirror_candidate_urls(&info.final_url)
+        .into_iter()
+        .skip(1)
+    {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
 }
 
 /// Finds prebuilt info for a prebuilt package.
@@ -1065,7 +1281,7 @@ mod tests {
     use zoi_core::types;
 
     use super::{
-        get_download_retry_attempts, info_from_link,
+        archive_candidate_urls, get_download_retry_attempts, info_from_link,
         set_download_retry_attempts
     };
 
@@ -1110,6 +1326,32 @@ mod tests {
         assert_eq!(
             legacy.hash_url.as_deref(),
             Some("https://example.org/core.tool/1.2.0/tool-1.2.0.zpa.hash")
+        );
+    }
+
+    #[test]
+    fn archive_candidates_try_the_main_link_then_its_mirrors() {
+        let info = types::PrebuiltInfo {
+            final_url: "https://main.example/a.zpa".to_string(),
+            pgp_url: None,
+            hash_url: None,
+            size_url: None,
+            files_url: None,
+            mirror_urls: vec![
+                "https://one.example/a.zpa".to_string(),
+                "https://two.example/a.zpa".to_string(),
+            ]
+        };
+        let urls = archive_candidate_urls(&info);
+        assert_eq!(
+            urls.get(..3),
+            Some(
+                &[
+                    "https://main.example/a.zpa".to_string(),
+                    "https://one.example/a.zpa".to_string(),
+                    "https://two.example/a.zpa".to_string()
+                ][..]
+            )
         );
     }
 

@@ -1735,6 +1735,10 @@ pub struct Config {
     /// The maximum number of concurrent jobs to use for builds and downloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<usize>,
+    /// The maximum number of archives downloaded at once from one server,
+    /// separate from `jobs` (6 when unset, one per CPU when 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_jobs: Option<usize>,
     /// Whether to protect the Zoi database from unauthorized modifications.
     #[serde(default)]
     pub protect_db: bool,
@@ -1810,6 +1814,7 @@ impl Default for Config {
             policy: Policy::default(),
             remote_policy: None,
             jobs: None,
+            download_jobs: None,
             protect_db: false,
             max_resolution_depth: None,
             offline_mode: false,
@@ -2452,7 +2457,11 @@ pub struct PrebuiltInfo {
     /// Optional URL for the size information.
     pub size_url: Option<String>,
     /// Optional URL for the file list.
-    pub files_url: Option<String>
+    pub files_url: Option<String>,
+    /// The archive at the registry's `mirror` links, tried in order when
+    /// `final_url` fails or stalls. The archive's hash and signature are
+    /// checked the same whichever one it came from.
+    pub mirror_urls: Vec<String>
 }
 
 /// Information about a delta patch.

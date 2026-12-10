@@ -157,11 +157,20 @@ If `true`, Zoi will keep the previous version of a package when upgrading, allow
 
 ### `jobs`
 
-The number of packages Zoi prepares (downloads or builds) and installs at once. This can speed up the installation of multiple packages or packages with many dependencies. Setting this to `0` uses one job per CPU core.
+The number of packages Zoi builds and installs at once. This can speed up the installation of multiple packages or packages with many dependencies. Setting this to `0` uses one job per CPU core. Downloads have their own limit, `download_jobs`.
 
 - **Type:** `integer`
 - **Default:** `3`
 - **Example:** `jobs: 5`
+
+### `download_jobs`
+
+The number of archives Zoi downloads (and verifies) at once, and the most it downloads at once from any one server. Downloads mostly wait on the network, so more of them run in parallel than `jobs`. Where a server supports HTTP/2, they share one connection to it. Setting this to `0` uses one per CPU core. Locked by `jobs_unoverridable`, like `jobs`.
+
+- **Type:** `integer`
+- **Default:** `6`
+- **Example:** `download_jobs: 2`
+- **Note:** A download is never cut off for taking long. It fails only when it connects to nothing within 15 seconds or receives no data for 30 seconds; each retry (`--retry`) resumes from the bytes already downloaded. When it still fails, Zoi tries the registry's `mirror` archive links, then `cache_mirrors`. Every archive is checked against its hash and signature whichever source served it.
 
 ### `protect_db`
 
@@ -308,7 +317,7 @@ When a policy field is set to `true`, the corresponding configuration from the s
 - `audit_log_enabled_unoverridable`: If `true`, the `audit_log_enabled` setting is locked.
 - `rollback_enabled_unoverridable`: If `true`, the `rollback_enabled` setting is locked.
 - `protect_db_unoverridable`: If `true`, the `protect_db` setting is locked.
-- `jobs_unoverridable`: If `true`, the `jobs` setting is locked.
+- `jobs_unoverridable`: If `true`, the `jobs` and `download_jobs` settings are locked.
 - `advisory_enforcement_unoverridable`: If `true`, installing a package with a known security advisory is refused outright instead of asking for confirmation. A user or project config can switch it on, but not off when the system config (or remote policy) sets it.
 - `system_generations_limit_unoverridable`: If `true`, the `system_generations_limit` setting is locked.
 - `max_delta_steps_unoverridable`: If `true`, the `max_delta_steps` setting is locked.

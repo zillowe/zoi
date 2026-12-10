@@ -683,7 +683,7 @@ fn install_graph(
 
     // As many at a time as `zoi install` runs (the `jobs` setting, 3 by
     // default), whichever command got here: rayon's default pool has a
-    // thread per CPU, too many downloads at once on a slow connection.
+    // thread per CPU, too many at once on a small machine.
     // `jobs: 0` asks for that pool size (one per CPU), as `zoi install` does:
     // rayon takes 0 to mean its default.
     let jobs = zoi_core::config::read_config()
@@ -760,24 +760,31 @@ fn install_graph(
         }
         _ => None
     };
-    let prepared: HashMap<String, PreparedNode> = pool.install(|| {
-        resolved
-            .par_iter()
-            .filter(|(_, (_, action))| {
-                matches!(action, InstallAction::DownloadAndInstall(_))
-            })
-            .map(|(id, (node, action))| {
-                let prepared = crate::installer::prepare_node(
-                    node, action, m, None, false, false
-                )
-                .map(|prepared| (id.clone(), prepared));
-                if let Some(bar) = &ready_bar {
-                    bar.inc(1);
-                }
-                prepared
-            })
-            .collect::<Result<_>>()
-    })?;
+    // Downloads wait on the network, not the CPU: they get their own pool
+    // of `download_jobs` (6 by default), apart from the `jobs` that install.
+    let download_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(crate::util::download_jobs())
+        .build()
+        .map_err(|e| anyhow!("Failed to start the download jobs: {e}"))?;
+    let prepared: HashMap<String, PreparedNode> =
+        download_pool.install(|| {
+            resolved
+                .par_iter()
+                .filter(|(_, (_, action))| {
+                    matches!(action, InstallAction::DownloadAndInstall(_))
+                })
+                .map(|(id, (node, action))| {
+                    let prepared = crate::installer::prepare_node(
+                        node, action, m, None, false, false
+                    )
+                    .map(|prepared| (id.clone(), prepared));
+                    if let Some(bar) = &ready_bar {
+                        bar.inc(1);
+                    }
+                    prepared
+                })
+                .collect::<Result<_>>()
+        })?;
     if let Some(bar) = &ready_bar {
         bar.finish_and_clear();
         let signed = prepared.values().filter(|p| p.signature_verified).count();

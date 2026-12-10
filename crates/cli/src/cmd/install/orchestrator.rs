@@ -1470,46 +1470,67 @@ impl<'a> Orchestrator<'a> {
         // stale cached bytes.
         let force_redownload = options.force;
 
-        stages
-            .par_iter()
-            .flatten()
-            .try_for_each(|pkg_id| -> Result<()> {
-                let node = graph.nodes.get(pkg_id).ok_or_else(|| {
-                    anyhow!(
-                        "Package node '{pkg_id}' missing from graph during \
-                         preparation"
-                    )
-                })?;
-                let action = install_plan.get(pkg_id).ok_or_else(|| {
-                    anyhow!(
-                        "Install action missing for package '{pkg_id}' during \
-                         preparation"
-                    )
-                })?;
+        // Archives to download get their own pool of `download_jobs`
+        // threads (6 by default): downloads wait on the network, so more of
+        // them run at once than the `jobs` that build and install. Builds
+        // and local archives stay on the `jobs` pool, alongside.
+        let (downloads, others): (Vec<&String>, Vec<&String>) =
+            stages.iter().flatten().partition(|id| {
+                matches!(
+                    install_plan.get(*id),
+                    Some(plan::InstallAction::DownloadAndInstall(_))
+                )
+            });
+        let download_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(util::download_jobs())
+            .build()
+            .map_err(|e| anyhow!("Failed to start the download jobs: {e}"))?;
 
-                let (build_type, _) = node_build_settings(
-                    project_config_ref,
-                    node,
-                    default_build_type,
-                    default_build
-                )?;
-                let prepared = installer::prepare_node(
-                    node,
-                    action,
-                    Some(&m_prep),
-                    build_type,
-                    verbose,
-                    force_redownload
-                )?;
-
-                let mut lock = prepared_nodes.lock().map_err(|e| {
-                    anyhow!(
-                        "Prepared nodes mutex poisoned during preparation: {e}"
-                    )
-                })?;
-                lock.insert(pkg_id.clone(), prepared);
-                Ok(())
+        let prepare_one = |pkg_id: &&String| -> Result<()> {
+            let pkg_id: &String = pkg_id;
+            let node = graph.nodes.get(pkg_id).ok_or_else(|| {
+                anyhow!(
+                    "Package node '{pkg_id}' missing from graph during \
+                     preparation"
+                )
             })?;
+            let action = install_plan.get(pkg_id).ok_or_else(|| {
+                anyhow!(
+                    "Install action missing for package '{pkg_id}' during \
+                     preparation"
+                )
+            })?;
+
+            let (build_type, _) = node_build_settings(
+                project_config_ref,
+                node,
+                default_build_type,
+                default_build
+            )?;
+            let prepared = installer::prepare_node(
+                node,
+                action,
+                Some(&m_prep),
+                build_type,
+                verbose,
+                force_redownload
+            )?;
+
+            let mut lock = prepared_nodes.lock().map_err(|e| {
+                anyhow!("Prepared nodes mutex poisoned during preparation: {e}")
+            })?;
+            lock.insert(pkg_id.clone(), prepared);
+            Ok(())
+        };
+        let (downloaded, built) = rayon::join(
+            || {
+                download_pool
+                    .install(|| downloads.par_iter().try_for_each(prepare_one))
+            },
+            || others.par_iter().try_for_each(prepare_one)
+        );
+        downloaded?;
+        built?;
 
         // Before anything is installed: the libraries this system would load
         // must define every symbol version the downloaded packages need.

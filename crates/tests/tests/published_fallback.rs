@@ -185,7 +185,8 @@ fn download_node(
             pgp_url: None,
             hash_url: Some(format!("{url}.hash")),
             size_url: None,
-            files_url: None
+            files_url: None,
+            mirror_urls: Vec::new()
         },
         download_size: 0,
         installed_size: 0

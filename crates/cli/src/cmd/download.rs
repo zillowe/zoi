@@ -123,12 +123,43 @@ pub fn run(
         &node.version
     );
 
-    util::download_file_with_progress(
-        &info.final_url,
-        &dest_path,
-        None,
-        Some(down_size)
-    )?;
+    if zoi_core::offline::is_offline() {
+        return Err(anyhow!(
+            "Cannot download '{filename}': Zoi is in offline mode."
+        ));
+    }
+
+    // Into `<file>.part`, renamed once complete, as `zoi install` downloads:
+    // an interrupted download is resumed next time instead of being taken
+    // for the finished file, and the two share the partial file in the
+    // cache.
+    let part_path = dest_dir.join(format!("{filename}.part"));
+    let mut last_error = None;
+    for url in util::archive_candidate_urls(&info) {
+        match util::download_file_with_progress(
+            &url,
+            &part_path,
+            None,
+            (down_size > 0).then_some(down_size)
+        ) {
+            Ok(()) => {
+                last_error = None;
+                break;
+            }
+            Err(e) => {
+                eprintln!("{} {e}", "Warning:".yellow());
+                last_error = Some(e);
+            }
+        }
+    }
+    if let Some(e) = last_error {
+        return Err(e.context(format!(
+            "Could not download '{filename}' from any source"
+        )));
+    }
+    std::fs::rename(&part_path, &dest_path).map_err(|e| {
+        anyhow!("Cannot move the download to '{}': {e}", dest_path.display())
+    })?;
 
     println!(
         "{} Successfully downloaded: {}",
