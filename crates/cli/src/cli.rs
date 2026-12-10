@@ -68,7 +68,7 @@ const MAIN_HELP_TEMPLATE: &str = "\
                                   command or file
   \x1b[32mtree\x1b[0m                Visualize the dependency tree of a package
   \x1b[32mwhy\x1b[0m                 Explains why a package is installed
-  \x1b[32mman\x1b[0m                 Shows a package's manual page
+  \x1b[32mman\x1b[0m                 Shows a manual page by package or name
   \x1b[32mhistory\x1b[0m             Shows the history of package operations
   \x1b[32maudit\x1b[0m               Audit installed or all packages for \
                                   security vulnerabilities
@@ -843,15 +843,15 @@ enum Commands {
         package: String
     },
 
-    /// Shows a package's manual
+    /// Shows a manual page: a package's, a program's, or one by name
     Man {
-        /// The package identifier.
-        #[arg(value_name = "ALL_PACKAGES", help = PKG_SOURCE_HELP)]
+        /// A package, a program it provides, or a page name (`ls`, `ls.1`)
+        #[arg(value_name = "ALL_PACKAGES")]
         package_name: String,
-        /// Always look at the upstream manual even if it's downloaded
+        /// Show the registry's page even when the package is installed
         #[arg(long)]
         upstream: bool,
-        /// Print the manual to the terminal raw
+        /// Print the page instead of opening a viewer
         #[arg(long)]
         raw: bool,
         /// Show a specific manual page (e.g. 'zbsdiff.1' or 'zbsdiff.3').

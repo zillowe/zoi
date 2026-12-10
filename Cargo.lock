@@ -4527,6 +4527,7 @@ dependencies = [
  "diffy",
  "dirs",
  "dotenvy",
+ "flate2",
  "fs2",
  "hex",
  "indicatif",

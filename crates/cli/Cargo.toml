@@ -44,6 +44,7 @@ sha2.workspace = true
 spdx.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true
+flate2.workspace = true
 json5.workspace = true
 zfvm.workspace = true
 tar.workspace = true

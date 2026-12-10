@@ -1,59 +1,96 @@
-//! Command for displaying manual pages for packages.
+//! `zoi man`: a package's manual pages, or a manual page by name.
 //!
-//! Manual pages staged with `zman()` are opened with the system's `man`
-//! viewer, falling back to `info` and finally to plain stdout. `--page`
-//! selects which page to show when a package ships several, and `--raw`
-//! prints the raw page source so it can be piped elsewhere.
+//! The argument is a package (`7zip`, `@core/acl`) or a page (`ls`,
+//! `ls.1`, `getfacl`). Installed pages are read from the package's files
+//! (decompressing `.gz` and `.zst` pages) and shown with the system's `man`
+//! viewer. Pages of packages that are not installed come from the
+//! registry, as on the website's man page viewer: the registry's
+//! `man-index.json` (synced with it) says which package ships a page, and
+//! each published archive has its pages next to it, rendered by the
+//! registry's CI (`<archive>.zpa.man.json.gz`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use anyhow::{Result, anyhow};
+use serde::Deserialize;
 use walkdir::WalkDir;
 
 use crate::pkg::types::{self};
 use crate::pkg::{db, local, resolve};
 
-/// Runs the manual page viewer for the specified package.
+/// File name of a registry's manual page index.
+const MAN_INDEX_FILE: &str = "man-index.json";
+
+/// Suffix of the rendered pages published next to an archive.
+const RENDERED_SUFFIX: &str = ".man.json.gz";
+
+/// Shows a manual page.
 ///
-/// Without `--page`, the page matching the package name in section 1
-/// (`<name>.1`) is shown. Pass `--raw` to print the raw page source to
-/// stdout instead of opening a viewer.
+/// `term` is a package or a page name. For a package, `page` picks one of
+/// its pages (default: `<name>.1`); for a page name, `page` may name a
+/// section (`--page ls.1`). With `upstream`, installed pages are skipped
+/// and the registry's are shown. With `raw`, the page is printed instead
+/// of opened in a viewer.
 ///
 /// # Errors
 ///
-/// Returns an error if:
-/// - The package cannot be resolved.
-/// - No manual pages can be found, or the requested `--page` does not exist.
-/// - The selected viewer fails.
+/// Returns an error if neither a package nor a page matches `term`, if the
+/// package has no manual pages, or if the viewer fails.
 pub fn run(
-    package_name: &str,
+    term: &str,
     upstream: bool,
     raw: bool,
     page: Option<&str>
 ) -> Result<()> {
-    let (pkg, registry_handle) = resolve_package_for_man(package_name)?;
+    let indexes = load_indexes();
 
-    let pages =
-        gather_manual_pages(&pkg, registry_handle.as_deref(), upstream)?;
-
-    if pages.is_empty() {
-        return Err(anyhow!(
-            "Package '{}' does not have any manual pages.",
-            pkg.name
-        ));
+    if let Ok((pkg, handle)) = resolve_package_for_man(term) {
+        if !upstream {
+            let pages = gather_manual_pages(&pkg, handle.as_deref(), false)?;
+            if !pages.is_empty() {
+                let (name, content) = select_page(&pages, &pkg.name, page)?;
+                return show_roff(name, content, raw);
+            }
+        }
+        let available = package_pages(&indexes, &pkg, handle.as_deref());
+        if available.is_empty() {
+            return Err(anyhow!(
+                "Package '{}' has no manual pages{}.",
+                pkg.name,
+                if upstream { " in its registry" } else { "" }
+            ));
+        }
+        let names: Vec<String> =
+            available.iter().map(|(_, page)| page.clone()).collect();
+        // `zoi man iwctl` resolves to iwd, but means iwctl's page.
+        let term_page = (page.is_none()
+            && term != pkg.name
+            && names
+                .iter()
+                .any(|p| split_page(p).is_some_and(|(stem, _)| stem == term)))
+        .then_some(term);
+        let chosen = choose_page(&names, &pkg.name, page.or(term_page))?;
+        let owners: Vec<Owner> = available
+            .into_iter()
+            .filter(|(_, p)| *p == chosen)
+            .map(|(owner, _)| owner)
+            .collect();
+        return show_published(&chosen, &owners, raw);
     }
 
-    let (name, content) = select_page(&pages, &pkg.name, page)?;
-
-    if raw {
-        write_stdout_lossless(content)?;
-        return Ok(());
+    let wanted = page.unwrap_or(term);
+    let (chosen, owners) = find_page(&indexes, wanted).ok_or_else(|| {
+        anyhow!("No package or manual page named '{wanted}'.")
+    })?;
+    if !upstream && let Some((name, content)) = installed_page(&owners, &chosen)
+    {
+        return show_roff(&name, &content, raw);
     }
-
-    show_with_viewer(name, content)?;
-    Ok(())
+    show_published(&chosen, &owners, raw)
 }
 
 /// Picks which manual page to display.
@@ -110,8 +147,8 @@ pub fn select_page<'a>(
 
 /// Checks whether a stored page key refers to the requested page name.
 ///
-/// Upstream pages may carry a `[sub:Scope]` suffix on their key, so both
-/// the full key and the suffix-stripped form are accepted.
+/// Older page keys may carry a `[sub:Scope]` suffix, so both the full key
+/// and the suffix-stripped form are accepted.
 fn page_key_matches(key: &str, want: &str) -> bool {
     key == want || strip_page_suffix(key) == want
 }
@@ -123,6 +160,613 @@ fn strip_page_suffix(key: &str) -> &str {
     } else {
         key
     }
+}
+
+/// Resolves a package and optional registry handle for a given search term.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The package or binary cannot be found.
+/// - The project configuration cannot be read.
+pub fn resolve_package_for_man(
+    term: &str
+) -> Result<(types::Package, Option<String>)> {
+    if let Ok((pkg, _, _, _, registry_handle, _, _)) =
+        resolve::resolve_package_and_version(term, None, true, false)
+    {
+        return Ok((pkg, registry_handle));
+    }
+
+    let config = crate::pkg::config::read_config()?;
+    for handle in registry_handles(&config) {
+        if let Ok(results) = db::find_provides(&handle, term)
+            && let Some(result) = results.first()
+        {
+            return Ok((result.0.clone(), Some(handle)));
+        }
+    }
+
+    Err(anyhow!("Could not find package or binary named '{term}'."))
+}
+
+/// Gathers a package's installed manual pages: the ones its installation
+/// lists (`/usr/share/man/man<n>/...` for system packages,
+/// `<store>/man/man<n>/...` for others) and pages kept in its store
+/// directory (`man.md`, `man.txt`, `share/man`). Compressed pages are
+/// decompressed.
+///
+/// Pages are returned as `file name -> raw content`, so they stay pipeable
+/// into `man`. With `upstream` nothing installed is looked at and the map
+/// is empty: the registry's pages are fetched by [`run`].
+///
+/// # Errors
+///
+/// Returns an error if a store directory cannot be read.
+pub fn gather_manual_pages(
+    pkg: &types::Package,
+    registry_handle: Option<&str>,
+    upstream: bool
+) -> Result<BTreeMap<String, String>> {
+    let mut pages = BTreeMap::new();
+    if upstream {
+        return Ok(pages);
+    }
+
+    for manifest in local::get_installed_packages().unwrap_or_default() {
+        if manifest.name != pkg.name || manifest.repo != pkg.repo {
+            continue;
+        }
+        pages.extend(manifest_pages(&manifest, None));
+    }
+
+    let handle = registry_handle.unwrap_or("local");
+    for scope in [
+        types::Scope::Project,
+        types::Scope::User,
+        types::Scope::System
+    ] {
+        if let Ok(package_dir) =
+            local::get_package_dir(scope, handle, &pkg.repo, &pkg.name)
+        {
+            let latest_dir = package_dir.join("latest");
+            if latest_dir.exists() {
+                for (name, content) in find_local_man_pages(&latest_dir)? {
+                    pages.entry(name).or_insert(content);
+                }
+            }
+        }
+    }
+    Ok(pages)
+}
+
+/// The manual pages an installed (sub-)package's files include, by page
+/// name (`ls.1`); only `only` when given.
+fn manifest_pages(
+    manifest: &types::InstallManifest,
+    only: Option<&str>
+) -> BTreeMap<String, String> {
+    let mut pages = BTreeMap::new();
+    let Ok(version_dir) = local::get_package_version_dir(
+        manifest.scope,
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        &manifest.store_version()
+    ) else {
+        return pages;
+    };
+    for file in &manifest.installed_files {
+        if !file.contains("/man/man") {
+            continue;
+        }
+        let Some(name) = Path::new(file)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(page_name)
+        else {
+            continue;
+        };
+        if only.is_some_and(|want| want != name) {
+            continue;
+        }
+        let Ok(path) = crate::pkg::utils::expand_placeholders(
+            file,
+            &version_dir,
+            manifest.scope
+        ) else {
+            continue;
+        };
+        if let Some(content) = read_page(Path::new(&path)) {
+            pages.insert(name.to_string(), content);
+        }
+    }
+    pages
+}
+
+/// A page file's name without its compression suffix
+/// (`ls.1.gz` -> `ls.1`).
+fn page_name(file_name: &str) -> &str {
+    [".gz", ".zst", ".bz2", ".xz"]
+        .iter()
+        .find_map(|ext| file_name.strip_suffix(ext))
+        .unwrap_or(file_name)
+}
+
+/// Reads a page file, decompressing gzip and zstd pages. `None` when it
+/// cannot be read or is compressed some other way.
+fn read_page(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let text = match bytes.as_slice() {
+        [0x1f, 0x8b, ..] => {
+            let mut out = Vec::new();
+            flate2::read::GzDecoder::new(bytes.as_slice())
+                .read_to_end(&mut out)
+                .ok()?;
+            out
+        }
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => {
+            zstd::stream::decode_all(bytes.as_slice()).ok()?
+        }
+        // bzip2 and xz.
+        [b'B', b'Z', b'h', ..] | [0xfd, b'7', b'z', b'X', b'Z', ..] => {
+            return None;
+        }
+        _ => bytes
+    };
+    Some(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// Finds manual pages kept in a package's store directory.
+fn find_local_man_pages(latest_dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut pages = BTreeMap::new();
+
+    for doc in ["man.md", "man.txt"] {
+        if let Some(content) = read_page(&latest_dir.join(doc)) {
+            pages.insert("main".to_string(), content);
+            return Ok(pages);
+        }
+    }
+
+    let search_dirs =
+        [latest_dir.join("share").join("man"), latest_dir.join("man")];
+    for dir in search_dirs {
+        if !dir.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(&dir) {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy();
+            if let Some(content) = read_page(entry.path()) {
+                pages.insert(page_name(&file_name).to_string(), content);
+            }
+        }
+    }
+    Ok(pages)
+}
+
+/// A registry's `man-index.json`: the pages each package's published
+/// archives ship.
+#[derive(Debug, Default, Deserialize)]
+struct ManIndex {
+    /// Packages by id (`@core/acl`).
+    #[serde(default)]
+    packages: BTreeMap<String, IndexEntry>
+}
+
+/// One package in a [`ManIndex`].
+#[derive(Debug, Default, Deserialize)]
+struct IndexEntry {
+    /// Pages by sub-package; `""` for a package without sub-packages.
+    #[serde(default)]
+    subs: BTreeMap<String, Vec<String>>
+}
+
+/// A published archive that ships a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Owner {
+    /// The registry's handle.
+    handle: String,
+    /// The package's repo.
+    repo: String,
+    /// The package's name.
+    name: String,
+    /// The sub-package, or `""`.
+    sub: String
+}
+
+/// The handles of the configured registries, the default one first.
+fn registry_handles(config: &types::Config) -> Vec<String> {
+    config
+        .default_registry
+        .iter()
+        .chain(&config.added_registries)
+        .map(|r| r.handle.clone())
+        .collect()
+}
+
+/// The man page indexes of the synced registries, by handle. Registries
+/// without one are left out.
+fn load_indexes() -> Vec<(String, ManIndex)> {
+    let Ok(config) = crate::pkg::config::read_config() else {
+        return Vec::new();
+    };
+    registry_handles(&config)
+        .into_iter()
+        .filter_map(|handle| {
+            let dir = resolve::registry_dir(&handle).ok()?;
+            let text = fs::read_to_string(dir.join(MAN_INDEX_FILE)).ok()?;
+            let index = serde_json::from_str(&text).ok()?;
+            Some((handle, index))
+        })
+        .collect()
+}
+
+/// Splits a package id (`@core/acl`, `@zillowe/tools/x`) into its repo and
+/// name.
+fn split_id(id: &str) -> Option<(String, String)> {
+    let (repo, name) = id.trim_start_matches('@').rsplit_once('/')?;
+    Some((repo.to_string(), name.to_string()))
+}
+
+/// Every page a package's archives ship, with the archive shipping it:
+/// only its sub-package's pages when `pkg` names one.
+fn package_pages(
+    indexes: &[(String, ManIndex)],
+    pkg: &types::Package,
+    handle: Option<&str>
+) -> Vec<(Owner, String)> {
+    let id = format!("@{}/{}", pkg.repo, pkg.name);
+    let mut pages = Vec::new();
+    for (index_handle, index) in indexes {
+        if handle.is_some_and(|h| h != index_handle) {
+            continue;
+        }
+        let Some(entry) = index.packages.get(&id) else {
+            continue;
+        };
+        for (sub, list) in &entry.subs {
+            if pkg.sub_package.as_ref().is_some_and(|want| want != sub) {
+                continue;
+            }
+            for page in list {
+                pages.push((
+                    Owner {
+                        handle: index_handle.clone(),
+                        repo: pkg.repo.clone(),
+                        name: pkg.name.clone(),
+                        sub: sub.clone()
+                    },
+                    page.clone()
+                ));
+            }
+        }
+    }
+    pages
+}
+
+/// A page's stem and section: `ls.1` -> (`ls`, `1`). `None` for a name
+/// without a section.
+fn split_page(page: &str) -> Option<(&str, &str)> {
+    page.rsplit_once('.').filter(|(stem, section)| {
+        !stem.is_empty()
+            && section.chars().next().is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// How early a section is preferred when a page name has none: commands
+/// first, as `man` does.
+fn section_rank(section: &str) -> usize {
+    let order = ["1", "8", "6", "5", "7", "4", "3", "2", "9"];
+    order
+        .iter()
+        .position(|s| section.starts_with(s))
+        .unwrap_or(order.len())
+}
+
+/// Picks a package's page: `requested` (a page, or a page name without its
+/// section), else `<name>.1`, a page named after the package, or its only
+/// page.
+fn choose_page(
+    pages: &[String],
+    pkg_name: &str,
+    requested: Option<&str>
+) -> Result<String> {
+    let by_stem = |stem: &str| {
+        pages
+            .iter()
+            .filter(|p| split_page(p).is_some_and(|(s, _)| s == stem))
+            .min_by_key(|p| {
+                split_page(p).map_or(usize::MAX, |(_, s)| section_rank(s))
+            })
+            .cloned()
+    };
+    let listed = || {
+        let mut names: Vec<&str> = pages.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        names.dedup();
+        names.join(", ")
+    };
+    if let Some(want) = requested {
+        if pages.iter().any(|p| p == want) {
+            return Ok(want.to_string());
+        }
+        return by_stem(want).ok_or_else(|| {
+            anyhow!(
+                "Package '{pkg_name}' has no manual page '{want}'. Available: \
+                 {}",
+                listed()
+            )
+        });
+    }
+    if let Some(page) = by_stem(pkg_name) {
+        return Ok(page);
+    }
+    let mut unique: Vec<&String> = pages.iter().collect();
+    unique.sort_unstable();
+    unique.dedup();
+    if let [only] = unique.as_slice() {
+        return Ok((*only).clone());
+    }
+    Err(anyhow!(
+        "Package '{pkg_name}' has no page named after it. Pick one with \
+         --page. Available: {}",
+        listed()
+    ))
+}
+
+/// The page `wanted` names (`ls.1`, or `ls` for the preferred section) and
+/// the archives shipping it, main sub-packages first.
+fn find_page(
+    indexes: &[(String, ManIndex)],
+    wanted: &str
+) -> Option<(String, Vec<Owner>)> {
+    let mut found: Vec<(Owner, String)> = Vec::new();
+    for (handle, index) in indexes {
+        for (id, entry) in &index.packages {
+            let Some((repo, name)) = split_id(id) else {
+                continue;
+            };
+            for (sub, pages) in &entry.subs {
+                for page in pages {
+                    let matches = page == wanted
+                        || (split_page(wanted).is_none()
+                            && split_page(page)
+                                .is_some_and(|(stem, _)| stem == wanted));
+                    if matches {
+                        found.push((
+                            Owner {
+                                handle: handle.clone(),
+                                repo: repo.clone(),
+                                name: name.clone(),
+                                sub: sub.clone()
+                            },
+                            page.clone()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let chosen = found
+        .iter()
+        .map(|(_, page)| page)
+        .min_by_key(|page| {
+            (
+                split_page(page).map_or(usize::MAX, |(_, s)| section_rank(s)),
+                (*page).clone()
+            )
+        })?
+        .clone();
+    let mut owners: Vec<Owner> = found
+        .into_iter()
+        .filter(|(_, page)| *page == chosen)
+        .map(|(owner, _)| owner)
+        .collect();
+    owners.sort_by_key(|o| {
+        (
+            !(o.sub.is_empty() || o.sub == "main"),
+            o.repo.clone(),
+            o.name.clone()
+        )
+    });
+    owners.dedup();
+    Some((chosen, owners))
+}
+
+/// `page` from an installed package among `owners`, if one is installed.
+fn installed_page(owners: &[Owner], page: &str) -> Option<(String, String)> {
+    let installed = local::get_installed_packages().ok()?;
+    owners.iter().find_map(|owner| {
+        installed
+            .iter()
+            .filter(|m| m.name == owner.name && m.repo == owner.repo)
+            .find_map(|m| manifest_pages(m, Some(page)).into_iter().next())
+    })
+}
+
+/// The pages published next to an archive (see `render-man.sh` in the
+/// registry): HTML for the website, and, from newer builds, the page
+/// sources.
+#[derive(Debug, Default, Deserialize)]
+struct RenderedPages {
+    /// HTML fragments by page.
+    #[serde(default)]
+    pages: HashMap<String, String>,
+    /// Pages that are another page (`dir.1` -> `ls.1`).
+    #[serde(default)]
+    aliases: HashMap<String, String>,
+    /// The pages' roff sources, `.so` includes resolved.
+    #[serde(default)]
+    sources: HashMap<String, String>
+}
+
+/// Shows `page` from the first of `owners` whose published pages can be
+/// fetched.
+///
+/// # Errors
+///
+/// Returns an error when offline, or when no published pages have it.
+fn show_published(page: &str, owners: &[Owner], raw: bool) -> Result<()> {
+    if crate::pkg::offline::is_offline() {
+        return Err(anyhow!(
+            "'{page}' is not installed, and Zoi is offline: its registry's \
+             pages cannot be fetched."
+        ));
+    }
+    if !raw {
+        eprintln!("Not installed; showing {page} from the registry...");
+    }
+    for owner in owners {
+        let Ok(Some(rendered)) = fetch_rendered(owner) else {
+            continue;
+        };
+        let key = rendered.aliases.get(page).map_or(page, String::as_str);
+        if let Some(source) = rendered.sources.get(key) {
+            return show_roff(key, source, raw);
+        }
+        if let Some(html) = rendered.pages.get(key) {
+            return show_text(&html_to_text(
+                html,
+                !raw && io::stdout().is_terminal(),
+                terminal_width()
+            ));
+        }
+    }
+    // Archives built before the registry rendered pages: the page is taken
+    // out of the archive itself.
+    for owner in owners {
+        if let Ok(Some(content)) = page_from_archive(owner, page) {
+            return show_roff(page, &content, raw);
+        }
+    }
+    Err(anyhow!(
+        "'{page}' is listed in the registry, but neither its published pages \
+         nor its archive could be fetched. Install its package to read it."
+    ))
+}
+
+/// The archive of `owner`, as resolved now: its download information.
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be resolved.
+fn archive_info(owner: &Owner) -> Result<Option<types::PrebuiltInfo>> {
+    let source = format!("#{}@{}/{}", owner.handle, owner.repo, owner.name);
+    let (mut pkg, version, _, _, _, _, _) =
+        resolve::resolve_package_and_version(&source, None, true, false)?;
+    pkg.sub_package = (!owner.sub.is_empty()).then(|| owner.sub.clone());
+    crate::pkg::install::util::find_prebuilt_info_for_package(
+        &pkg,
+        &owner.handle,
+        &version
+    )
+}
+
+/// `page` taken out of `owner`'s published archive, downloaded for it.
+/// `None` when the archive has no such page.
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be downloaded or read.
+fn page_from_archive(owner: &Owner, page: &str) -> Result<Option<String>> {
+    let Some(info) = archive_info(owner)? else {
+        return Ok(None);
+    };
+    let client = crate::pkg::utils::get_http_client()?;
+    let size = info
+        .size_url
+        .as_ref()
+        .and_then(|url| client.get(url).send().ok())
+        .filter(|r| r.status().is_success())
+        .and_then(|r| r.text().ok())
+        .and_then(|t| t.trim().parse::<u64>().ok());
+    eprintln!(
+        "Its rendered pages are not published; downloading {}{} for it...",
+        owner.name,
+        size.map_or_else(String::new, |s| format!(
+            " ({:.1} MB)",
+            f64::from(u32::try_from(s / 1000).unwrap_or(u32::MAX)) / 1000.0
+        ))
+    );
+    let mut response = client.get(&info.final_url).send()?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let dir = tempfile::Builder::new().prefix("zoi-man-").tempdir()?;
+    let archive = dir.path().join("archive.zpa");
+    io::copy(&mut response, &mut fs::File::create(&archive)?)?;
+    let extracted = dir.path().join("x");
+    let decoder = zstd::stream::read::Decoder::new(fs::File::open(&archive)?)?;
+    tar::Archive::new(decoder).unpack(&extracted)?;
+
+    let manifest: types::PooledZpaManifest = serde_json::from_str(
+        &fs::read_to_string(extracted.join("manifest.json"))?
+    )?;
+    let pool = extracted.join("pool");
+    for mapping in manifest.mappings.values() {
+        for scope in mapping.scopes.values() {
+            for file in &scope.files {
+                let name = Path::new(&file.dest)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(page_name);
+                if !file.dest.contains("/man/man") || name != Some(page) {
+                    continue;
+                }
+                let Ok(path) =
+                    crate::pkg::utils::safe_join(&pool, Path::new(&file.hash))
+                else {
+                    continue;
+                };
+                if let Some(content) = read_page(&path) {
+                    return Ok(Some(content));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The pages published next to `owner`'s archive, or `None` when there are
+/// none (archives built before the registry rendered pages).
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be resolved.
+fn fetch_rendered(owner: &Owner) -> Result<Option<RenderedPages>> {
+    let Some(info) = archive_info(owner)? else {
+        return Ok(None);
+    };
+    let url = format!("{}{RENDERED_SUFFIX}", info.final_url);
+    let response = crate::pkg::utils::get_http_client()?.get(&url).send()?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let bytes = response.bytes()?;
+    let json = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_ref()).read_to_end(&mut out)?;
+        out
+    } else {
+        bytes.to_vec()
+    };
+    Ok(serde_json::from_slice(&json).ok())
+}
+
+/// Shows a roff page: printed with `raw`, else opened with `man`.
+///
+/// # Errors
+///
+/// Returns an error if the viewer fails.
+fn show_roff(name: &str, content: &str, raw: bool) -> Result<()> {
+    if raw {
+        return write_stdout_lossless(content);
+    }
+    show_with_viewer(name, content)
 }
 
 /// Displays a page with the system's `man` viewer, falling back to `info`
@@ -140,20 +784,56 @@ fn show_with_viewer(name: &str, content: &str) -> Result<()> {
     let path = dir.path().join(sanitize_filename(name));
     fs::write(&path, content)?;
 
-    match try_viewer("man", &path)? {
-        ViewerOutcome::Shown => return Ok(()),
-        ViewerOutcome::Missing => {}
-    }
-    match try_viewer("info", &path)? {
-        ViewerOutcome::Shown => return Ok(()),
-        ViewerOutcome::Missing => {}
+    for program in ["man", "info"] {
+        match try_viewer(program, &path)? {
+            ViewerOutcome::Shown => return Ok(()),
+            ViewerOutcome::Missing => {}
+        }
     }
 
     eprintln!(
         "Neither 'man' nor 'info' is installed; printing the raw page instead."
     );
-    write_stdout_lossless(content)?;
-    Ok(())
+    write_stdout_lossless(content)
+}
+
+/// Shows text in a pager (`$PAGER`, else `less -R`) on a terminal, else
+/// prints it.
+///
+/// # Errors
+///
+/// Returns an error if the text cannot be written.
+fn show_text(text: &str) -> Result<()> {
+    if io::stdout().is_terminal() {
+        let pager =
+            std::env::var("PAGER").ok().filter(|p| !p.trim().is_empty());
+        let mut cmd = if let Some(p) = &pager {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(p);
+            c
+        } else {
+            let mut c = std::process::Command::new("less");
+            c.arg("-R");
+            c
+        };
+        if let Ok(mut child) = cmd.stdin(std::process::Stdio::piped()).spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                // The reader quitting early closes the pipe; that is fine.
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            child.wait()?;
+            return Ok(());
+        }
+    }
+    write_stdout_lossless(text)
+}
+
+/// The terminal's width, for wrapping text; 80 when unknown.
+fn terminal_width() -> usize {
+    crossterm::terminal::size()
+        .ok()
+        .map_or(80, |(w, _)| usize::from(w))
+        .clamp(40, 120)
 }
 
 /// Outcome of attempting to display a page with an external viewer.
@@ -219,7 +899,6 @@ fn sanitize_filename(name: &str) -> PathBuf {
 ///
 /// Returns an error for any I/O failure other than a broken pipe.
 fn write_stdout_lossless(content: &str) -> Result<()> {
-    use std::io::Write;
     let stdout = io::stdout();
     let mut out = stdout.lock();
     match out.write_all(content.as_bytes()) {
@@ -235,327 +914,390 @@ fn write_stdout_lossless(content: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolves a package and optional registry handle for a given search term.
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - The package or binary cannot be found.
-/// - The project configuration cannot be read.
-pub fn resolve_package_for_man(
-    term: &str
-) -> Result<(types::Package, Option<String>)> {
-    if let Ok((pkg, _, _, _, registry_handle, _, _)) =
-        resolve::resolve_package_and_version(term, None, false, false)
-    {
-        return Ok((pkg, registry_handle));
-    }
+/// The text style of a word.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Style {
+    /// Bold (`<b>`, headings).
+    bold: bool,
+    /// Underlined (`<i>`, `<var>`).
+    underline: bool
+}
 
-    let config = crate::pkg::config::read_config()?;
-    let mut registries = Vec::new();
-    if let Some(default) = &config.default_registry {
-        registries.push(default.handle.clone());
+/// Lays mandoc's HTML out as text: paragraphs wrapped to `width`, indented
+/// definitions and blocks, `<pre>` as it is, bold and underline as ANSI
+/// styles when `color` is set.
+pub fn html_to_text(html: &str, color: bool, width: usize) -> String {
+    let mut out = Layout {
+        color,
+        width,
+        ..Layout::default()
+    };
+    let mut rest = html;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('<') {
+            let end = after.find('>').unwrap_or(after.len());
+            let tag = after.get(..end).unwrap_or_default();
+            out.tag(tag);
+            rest = after.get(end + 1..).unwrap_or_default();
+        } else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            let (text, after) = rest.split_at(end);
+            out.text(&decode_entities(text));
+            rest = after;
+        }
     }
-    for reg in &config.added_registries {
-        registries.push(reg.handle.clone());
-    }
+    out.flush();
+    let mut text = out.out.trim_end().to_string();
+    text.push('\n');
+    text
+}
 
-    for handle in registries {
-        if let Ok(results) = db::find_provides(&handle, term)
-            && let Some(result) = results.first()
-        {
-            return Ok((result.0.clone(), Some(handle)));
+/// State of [`html_to_text`].
+#[derive(Debug, Default)]
+struct Layout {
+    /// The text laid out so far.
+    out: String,
+    /// The current paragraph's words, with their styles.
+    words: Vec<(String, Style)>,
+    /// Whether the last character of the current paragraph was a space.
+    space_before: bool,
+    /// The current indent, in columns.
+    indent: usize,
+    /// Indents opened by elements, closed with them.
+    indents: Vec<(String, usize)>,
+    /// Nesting of `<b>`-like elements.
+    bold: usize,
+    /// Nesting of `<i>`-like elements.
+    underline: usize,
+    /// Inside `<pre>`.
+    pre: bool,
+    /// Use ANSI styles.
+    color: bool,
+    /// The width to wrap at.
+    width: usize
+}
+
+impl Layout {
+    /// The style of text at this point.
+    fn style(&self) -> Style {
+        Style {
+            bold: self.bold > 0,
+            underline: self.underline > 0
         }
     }
 
-    Err(anyhow!("Could not find package or binary named '{term}'."))
+    /// Handles a tag (the text between `<` and `>`).
+    fn tag(&mut self, tag: &str) {
+        let closing = tag.starts_with('/');
+        let body = tag.trim_start_matches('/').trim_end_matches('/');
+        let name = body
+            .split(|c: char| c.is_whitespace())
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let class = body
+            .split("class=\"")
+            .nth(1)
+            .and_then(|c| c.split('"').next())
+            .unwrap_or_default();
+        match name.as_str() {
+            "b" | "strong" | "h1" | "h2" | "h3" | "dt" | "th" => {
+                let heading = matches!(name.as_str(), "h1" | "h2" | "h3");
+                if heading || matches!(name.as_str(), "dt" | "th") {
+                    self.block();
+                }
+                if closing {
+                    self.bold = self.bold.saturating_sub(1);
+                } else {
+                    self.bold += 1;
+                }
+                // Section headings sit at the margin, subsections a little
+                // in, and the text under both at 7 columns, as `man` lays
+                // them out.
+                if heading {
+                    let columns = if closing {
+                        7
+                    } else if name == "h1" {
+                        0
+                    } else {
+                        3
+                    };
+                    self.indent_to(columns);
+                }
+            }
+            "i" | "em" | "var" | "u" => {
+                if closing {
+                    self.underline = self.underline.saturating_sub(1);
+                } else {
+                    self.underline += 1;
+                }
+            }
+            "pre" => {
+                self.block();
+                self.pre = !closing;
+            }
+            "br" => self.line_break(),
+            "dd" | "blockquote" => {
+                self.block();
+                if closing {
+                    self.close_indent(&name);
+                } else {
+                    self.open_indent(&name, 7);
+                }
+            }
+            "div" if class.contains("indent") || closing => {
+                self.block();
+                if closing {
+                    self.close_indent(&name);
+                } else {
+                    self.open_indent(&name, 4);
+                }
+            }
+            "li" => {
+                self.block();
+                if !closing {
+                    self.text("• ");
+                }
+            }
+            "td" => self.text(" "),
+            "p" | "div" | "section" | "table" | "tr" | "dl" | "ul" | "ol"
+            | "h4" => self.block(),
+            _ => {}
+        }
+    }
+
+    /// Sets the indent at a section heading, closing every open block.
+    fn indent_to(&mut self, columns: usize) {
+        self.indents.clear();
+        self.indent = columns;
+    }
+
+    /// Opens an indented block.
+    fn open_indent(&mut self, name: &str, columns: usize) {
+        self.indents.push((name.to_string(), columns));
+        self.indent += columns;
+    }
+
+    /// Closes the innermost indented block of `name`.
+    fn close_indent(&mut self, name: &str) {
+        if let Some(pos) = self.indents.iter().rposition(|(n, _)| n == name) {
+            let (_, columns) = self.indents.remove(pos);
+            self.indent = self.indent.saturating_sub(columns);
+        }
+    }
+
+    /// Adds text.
+    fn text(&mut self, text: &str) {
+        let style = self.style();
+        if self.pre {
+            for (i, line) in text.split('\n').enumerate() {
+                if i > 0 {
+                    self.out.push('\n');
+                }
+                if !line.is_empty() {
+                    if self.out.ends_with('\n') || self.out.is_empty() {
+                        self.out.push_str(&" ".repeat(self.indent));
+                    }
+                    self.out.push_str(&self.paint(line, style));
+                }
+            }
+            return;
+        }
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c.is_whitespace() {
+                self.space_before = true;
+                continue;
+            }
+            let mut word = String::from(c);
+            while let Some(&next) = chars.peek() {
+                if next.is_whitespace() {
+                    break;
+                }
+                word.push(next);
+                chars.next();
+            }
+            match self.words.last_mut() {
+                // Joins text split by tags (`<b>ls</b>(1)`).
+                Some((last, last_style))
+                    if !self.space_before && *last_style == style =>
+                {
+                    last.push_str(&word);
+                }
+                Some(_) if !self.space_before => {
+                    // A different style right after: no space between.
+                    self.words.push((format!("\u{0}{word}"), style));
+                }
+                _ => self.words.push((word, style))
+            }
+            self.space_before = false;
+        }
+    }
+
+    /// Ends the current line.
+    fn line_break(&mut self) {
+        self.flush();
+        self.out.push('\n');
+    }
+
+    /// Ends the current paragraph, with a blank line before the next.
+    fn block(&mut self) {
+        self.flush();
+        if !self.out.is_empty() && !self.out.ends_with("\n\n") {
+            if !self.out.ends_with('\n') {
+                self.out.push('\n');
+            }
+            self.out.push('\n');
+        }
+        self.space_before = false;
+    }
+
+    /// Wraps the current paragraph into the output.
+    fn flush(&mut self) {
+        if self.words.is_empty() {
+            return;
+        }
+        let words = std::mem::take(&mut self.words);
+        let room = self.width.saturating_sub(self.indent).max(20);
+        let mut line = String::new();
+        let mut line_len = 0;
+        for (word, style) in words {
+            let (glued, word) = match word.strip_prefix('\u{0}') {
+                Some(w) => (true, w.to_string()),
+                None => (false, word)
+            };
+            let len = word.chars().count();
+            let gap = usize::from(line_len > 0 && !glued);
+            if line_len > 0 && line_len + gap + len > room {
+                self.emit_line(&line);
+                line.clear();
+                line_len = 0;
+            } else if gap == 1 {
+                line.push(' ');
+                line_len += 1;
+            }
+            line.push_str(&self.paint(&word, style));
+            line_len += len;
+        }
+        self.emit_line(&line);
+    }
+
+    /// Adds one wrapped line at the current indent.
+    fn emit_line(&mut self, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+        let _ = writeln!(self.out, "{}{line}", " ".repeat(self.indent));
+    }
+
+    /// `text` in `style`, as ANSI escapes when colored.
+    fn paint(&self, text: &str, style: Style) -> String {
+        if !self.color || style == Style::default() {
+            return text.to_string();
+        }
+        let mut codes = Vec::new();
+        if style.bold {
+            codes.push("1");
+        }
+        if style.underline {
+            codes.push("4");
+        }
+        format!("\u{1b}[{}m{text}\u{1b}[0m", codes.join(";"))
+    }
 }
 
-/// Gathers raw manual page sources for a package, checking locally first
-/// and then upstream.
-///
-/// Pages are returned as `file name -> raw content` with no reformatting,
-/// so they stay pipeable into `man` and render natively in viewers.
-/// Informational notes go to stderr to keep stdout clean for `--raw`.
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - Local manual pages cannot be found.
-/// - Upstream manual pages cannot be gathered.
-pub fn gather_manual_pages(
-    pkg: &types::Package,
-    registry_handle: Option<&str>,
-    upstream: bool
-) -> Result<BTreeMap<String, String>> {
-    let mut pages = BTreeMap::new();
+/// Decodes HTML entities, and drops control characters a page could use
+/// to send escape sequences to the terminal.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(rest.get(..amp).unwrap_or_default());
+        let after = rest.get(amp + 1..).unwrap_or_default();
+        let Some(semi) = after.find(';').filter(|i| *i <= 10) else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = after.get(..semi).unwrap_or_default();
+        let decoded = match entity {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity.strip_prefix('#').and_then(|d| d.parse().ok())
+                })
+                .and_then(char::from_u32)
+        };
+        if let Some(c) = decoded {
+            out.push(c);
+            rest = after.get(semi + 1..).unwrap_or_default();
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
+}
 
-    if !upstream {
-        let handle = registry_handle.unwrap_or("local");
-        let scopes_to_check = [
-            types::Scope::Project,
-            types::Scope::User,
-            types::Scope::System
+#[cfg(test)]
+mod tests {
+    use super::{choose_page, html_to_text, page_name, split_page};
+
+    #[test]
+    fn pages_lose_their_compression_suffix() {
+        assert_eq!(page_name("acl.5.gz"), "acl.5");
+        assert_eq!(page_name("ls.1"), "ls.1");
+        assert_eq!(split_page("ls.1"), Some(("ls", "1")));
+        assert_eq!(split_page("x.conf"), None);
+    }
+
+    #[test]
+    fn a_package_page_is_chosen_by_name_then_section() {
+        let pages = vec![
+            "acl.5".to_string(),
+            "getfacl.1".to_string(),
+            "setfacl.1".to_string(),
         ];
-
-        for scope in scopes_to_check {
-            if let Ok(package_dir) =
-                local::get_package_dir(scope, handle, &pkg.repo, &pkg.name)
-            {
-                let latest_dir = package_dir.join("latest");
-                if latest_dir.exists() {
-                    let local_pages = find_local_man_pages(&latest_dir)?;
-                    if !local_pages.is_empty() {
-                        eprintln!(
-                            "Displaying locally installed manual from \
-                             {scope:?} scope..."
-                        );
-                        pages.extend(local_pages);
-                        break;
-                    }
-                }
-            }
-
-            // Also check standard system locations if scope is system
-            if scope == types::Scope::System {
-                let system_man = Path::new("/usr/share/man");
-                if system_man.exists() {
-                    let system_pages =
-                        find_man_pages_in_hierarchy(system_man, &pkg.name)?;
-                    if !system_pages.is_empty() {
-                        eprintln!(
-                            "Displaying manual from system /usr/share/man..."
-                        );
-                        pages.extend(system_pages);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if pages.is_empty() {
-        eprintln!(
-            "Package not installed or local manual not found. Fetching from \
-             upstream..."
+        assert_eq!(choose_page(&pages, "acl", None).ok(), Some("acl.5".into()));
+        assert_eq!(
+            choose_page(&pages, "acl", Some("getfacl")).ok(),
+            Some("getfacl.1".into())
         );
-        let upstream_pages =
-            gather_manual_pages_from_upstream(pkg, registry_handle)?;
-        pages.extend(upstream_pages);
+        assert!(choose_page(&pages, "acl", Some("nope")).is_err());
+        assert!(choose_page(&pages, "7zip", None).is_err());
     }
 
-    Ok(pages)
-}
-
-/// Recursively finds manual pages in a directory hierarchy.
-///
-/// # Errors
-///
-/// Returns an error if directory traversal or file reading fails.
-fn find_man_pages_in_hierarchy(
-    root: &Path,
-    term: &str
-) -> Result<BTreeMap<String, String>> {
-    let mut pages = BTreeMap::new();
-    if !root.exists() {
-        return Ok(pages);
-    }
-
-    for entry in WalkDir::new(root).max_depth(3) {
-        let entry = entry?;
-        if entry.file_type().is_file() {
-            let name = entry.file_name().to_string_lossy();
-            if name.starts_with(term) {
-                let content =
-                    crate::pkg::utils::read_file_within(root, entry.path())?;
-                pages.insert(name.to_string(), content);
-            }
-        }
-    }
-    Ok(pages)
-}
-
-/// Fetches manual pages for a package from the upstream registry.
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - Dependency resolution fails.
-/// - The package archive cannot be downloaded or extracted.
-/// - File reading fails.
-///
-/// # Panics
-///
-/// Panics if the internal dependency graph is inconsistent.
-fn gather_manual_pages_from_upstream(
-    pkg: &types::Package,
-    registry_handle: Option<&str>
-) -> Result<BTreeMap<String, String>> {
-    // Resolve the package to get its archive source
-    let source = registry_handle.map_or_else(
-        || pkg.name.clone(),
-        |handle| format!("#{handle}@{}", pkg.name)
-    );
-
-    let (mut graph, _) =
-        crate::pkg::install::resolver::resolve_dependency_graph(
-            &[source],
-            None,
+    #[test]
+    fn html_becomes_wrapped_text() {
+        let html = "<section class=\"Sh\"><h1 class=\"Sh\">NAME</h1><p \
+                    class=\"Pp\"><b>ls</b> &#x2014; list &lt;dir&gt; \
+                    <i>contents</i>, see <a>dir</a>(1)</p></section>";
+        let text = html_to_text(html, false, 80);
+        assert!(text.starts_with("NAME\n"), "{text:?}");
+        let two = html_to_text(
+            "<h1>NAME</h1><p>x</p><h1>SYNOPSIS</h1><p>y</p>",
             false,
-            true,
-            true,
-            None,
-            true,
-            None
-        )?;
-
-    if graph.nodes.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-
-    let node_id = graph
-        .nodes
-        .keys()
-        .next()
-        .expect("Graph should not be empty")
-        .clone();
-    let node = graph
-        .nodes
-        .remove(&node_id)
-        .expect("Node should exist in graph");
-
-    let install_plan = crate::pkg::install::plan::create_install_plan(
-        &HashMap::from([(node_id.clone(), node.clone())]),
-        None,
-        false
-    )?;
-
-    let action = install_plan
-        .get(&node_id)
-        .ok_or_else(|| anyhow!("No install action for package"))?;
-
-    // Prepare the node (download/build)
-    let prepared = crate::pkg::install::installer::prepare_node(
-        &node, action, None, None, false, false
-    )?;
-
-    // Extract to a temp directory
-    let temp_dir = tempfile::Builder::new()
-        .prefix("zoi-man-extract-")
-        .tempdir()?;
-    let extract_path = temp_dir.path();
-
-    if prepared.archive_path.exists() {
-        let file = fs::File::open(&prepared.archive_path)?;
-        let decoder = zstd::stream::read::Decoder::new(file)?;
-        let mut archive = tar::Archive::new(decoder);
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let path = entry.path()?.to_path_buf();
-            entry.unpack_in(extract_path).map_err(|e| {
-                anyhow!("Failed to unpack file '{}': {}", path.display(), e)
-            })?;
-        }
-    }
-
-    // Look for man pages in the extracted content
-    // We check:
-    // - manifest.json (for pooled ZPA)
-    // - data/pkgstore/man/
-    // - data/usrroot/usr/share/man/
-    // - any .pkg.lua in the root
-
-    let mut pages = BTreeMap::new();
-
-    let pooled_manifest = extract_path.join("manifest.json");
-    if pooled_manifest.exists() {
-        let content = fs::read_to_string(&pooled_manifest)?;
-        let manifest: types::PooledZpaManifest =
-            serde_json::from_str(&content)?;
-        let pool_dir = extract_path.join("pool");
-
-        for (sub_name, sub_mapping) in manifest.mappings {
-            for (scope, scope_mapping) in sub_mapping.scopes {
-                for file in scope_mapping.files {
-                    if file.dest.contains("/man/")
-                        || file.dest.ends_with(".1")
-                        || file.dest.ends_with(".5")
-                    {
-                        let pool_file = crate::pkg::utils::safe_join(
-                            &pool_dir,
-                            Path::new(&file.hash)
-                        )?;
-                        if pool_file.exists() {
-                            let content = crate::pkg::utils::read_file_within(
-                                &pool_dir, &pool_file
-                            )?;
-                            let file_name = Path::new(&file.dest)
-                                .file_name()
-                                .expect("Dest should have a file name")
-                                .to_string_lossy();
-                            let display_name =
-                                format!("{file_name}[{sub_name}:{scope:?}]");
-                            pages.insert(display_name, content);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let legacy_man = extract_path.join("data/pkgstore/man");
-    if legacy_man.exists() {
-        pages
-            .extend(find_local_man_pages(&extract_path.join("data/pkgstore"))?);
-    }
-
-    Ok(pages)
-}
-
-/// Finds manual pages in a package's installation directory.
-fn find_local_man_pages(latest_dir: &Path) -> Result<BTreeMap<String, String>> {
-    let mut pages = BTreeMap::new();
-
-    let md_path = latest_dir.join("man.md");
-    let txt_path = latest_dir.join("man.txt");
-
-    if md_path.exists() {
-        pages.insert(
-            "main".to_string(),
-            crate::pkg::utils::read_file_within(latest_dir, &md_path)?
+            80
         );
-        return Ok(pages);
-    }
-
-    if txt_path.exists() {
-        pages.insert(
-            "main".to_string(),
-            crate::pkg::utils::read_file_within(latest_dir, &txt_path)?
+        assert!(two.contains("\nSYNOPSIS\n"), "{two:?}");
+        assert!(
+            text.contains("       ls — list <dir> contents, see dir(1)"),
+            "{text:?}"
         );
-        return Ok(pages);
+        assert!(!text.contains('\u{0}'));
     }
-
-    let search_dirs =
-        [latest_dir.join("share").join("man"), latest_dir.join("man")];
-
-    for dir in search_dirs {
-        if dir.exists() {
-            for entry in WalkDir::new(&dir) {
-                let entry = entry?;
-                if entry.file_type().is_file() {
-                    let path = entry.path();
-                    let name = path
-                        .file_name()
-                        .expect("Path should have a file name")
-                        .to_string_lossy()
-                        .to_string();
-                    let content =
-                        crate::pkg::utils::read_file_within(&dir, path)?;
-                    pages.insert(name, content);
-                }
-            }
-        }
-    }
-
-    Ok(pages)
 }

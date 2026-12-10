@@ -74,7 +74,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Shell Completions via `zshell()`**: Bundle shell completion scripts (Bash, Zsh, Fish, Elvish) with your packages using the `zshell()` lifecycle function. Zoi links completions straight into the directories the shells read (bash-completion's, zsh's `site-functions` or Zoi's `fpath` directory, fish's `vendor_completions.d`), records them as the package's files, and removes them on uninstall. Supports versioned completions since each package version's files are stored separately in the Zoi store.
 
-- **Manual Pages via `zman()`**: Bundle manual pages with your packages using the `zman()` lifecycle function. Zoi automatically places them in standard locations (e.g. `/usr/share/man/` for system scope) and supports viewing them via `zoi man`, even for uninstalled packages.
+- **Manual Pages via `zman()`**: Bundle manual pages with your packages using the `zman()` lifecycle function. Zoi places them in standard locations (e.g. `/usr/share/man/` for system scope), and `zoi man` shows any package's pages, or a page by name, even for packages that are not installed.
 
 - **Generic Project Handlers via Plugins:** Extend `zoi install` to support any ecosystem (NPM, Pip, etc.) by implementing simple Lua hooks that detect project files and manage dependencies using native high-performance APIs.
 
@@ -523,19 +523,20 @@ Lists installed or all available packages.
 
 ---
 
-### `zoi man <package_name>`
+### `zoi man <package_or_page>`
 
-Shows a package's manual in your system's `man` viewer (falling back to `info`).
+Shows a manual page in your system's `man` viewer (falling back to `info`).
 
-**Arguments:**
+The argument is a package (`zoi man @core/acl`), a program it provides (`zoi man iwctl`) or a page name (`zoi man getfacl`, `zoi man ls.1`). A page name without a section picks the commands' section first, as `man` does.
 
-- `<package_name>`: The name of the package to show the manual for.
+- **Installed packages:** the pages come from the package's installed files; compressed pages (`.gz`, `.zst`) are read too.
+- **Packages that are not installed:** the registry says which package ships a page (its `man-index.json`, synced with it), and the page comes from the registry: the rendered pages its CI publishes next to each archive (`<archive>.zpa.man.json.gz`, the same ones the website's man page viewer shows), or, for archives built before those were published, the archive itself. This needs the network.
 
 **Options:**
 
-- `--upstream`: Always look at the upstream manual even if it's downloaded.
-- `--raw`: Print the manual to the terminal raw.
-- `--page <PAGE>`: Show a specific manual page (e.g. `zbsdiff.3`). Defaults to the page matching the package name in section 1.
+- `--upstream`: Show the registry's page even when the package is installed.
+- `--raw`: Print the page instead of opening a viewer.
+- `--page <PAGE>`: Show a specific page of the package (e.g. `zbsdiff.3`, or `getfacl` for its section 1). Defaults to the page named after the package (or after the program asked for).
 
 ---
 
