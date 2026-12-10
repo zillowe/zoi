@@ -82,7 +82,11 @@ fn graph() -> DependencyGraph {
     adj.insert("$root".to_string(), edges(&["tool"]));
     adj.insert("tool".to_string(), edges(&["glibc:main", "zlib"]));
     adj.insert("glibc:main".to_string(), edges(&["filesystem", "zlib"]));
-    DependencyGraph { nodes, adj }
+    DependencyGraph {
+        nodes,
+        adj,
+        ..DependencyGraph::default()
+    }
 }
 
 #[test]
@@ -140,7 +144,8 @@ fn a_requested_package_is_never_left_out() {
         adj: HashMap::from([(
             "$root".to_string(),
             HashSet::from(["glibc:main".to_string()])
-        )])
+        )]),
+        ..DependencyGraph::default()
     };
     assert_eq!(
         prune_host_provided_with(&mut graph, false, |_| true),

@@ -130,6 +130,21 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
         }
     }
 
+    // What `zoi install` checks, `zoi dev` checks, for what it installs.
+    if !missing_nodes.is_empty() {
+        let to_install = install::resolver::DependencyGraph {
+            nodes: missing_nodes.clone(),
+            adj: graph.adj.clone(),
+            host_provided: graph.host_provided.clone(),
+            private: graph.private.clone()
+        };
+        install::preflight::check_graph(
+            &to_install,
+            false,
+            &MultiProgress::new()
+        )?;
+    }
+
     let install_plan =
         install::plan::create_install_plan(&missing_nodes, None, false)?;
     if !install_plan.is_empty() {
@@ -169,6 +184,19 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
                 Ok(())
             }
         )?;
+
+        // The libraries this system would load must define the symbol
+        // versions the downloaded programs need.
+        {
+            let prepared = prepared_nodes.lock().map_err(|e| {
+                anyhow!("Prepared nodes mutex poisoned after preparation: {e}")
+            })?;
+            install::compat::check_prepared(
+                &graph.nodes,
+                &prepared,
+                &graph.host_provided
+            )?;
+        }
 
         let m = indicatif::MultiProgress::new();
         let stages = graph.toposort()?;

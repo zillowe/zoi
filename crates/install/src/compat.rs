@@ -548,7 +548,7 @@ pub fn parent_name(parent: &str) -> String {
 }
 
 /// `@repo/name` or `@repo/name:sub`.
-fn display_name(node: &crate::resolver::InstallNode) -> String {
+pub fn display_name(node: &crate::resolver::InstallNode) -> String {
     node.sub_package.as_ref().map_or_else(
         || format!("@{}/{}", node.pkg.repo, node.pkg.name),
         |sub| format!("@{}/{}:{sub}", node.pkg.repo, node.pkg.name)

@@ -566,9 +566,11 @@ pub fn enter_ephemeral_shell(
 
     let installed_manifests = local::get_installed_packages()?;
 
+    // Into the user scope, whatever scope a recipe defaults to: the
+    // packages are removed again afterwards, so this never needs root.
     let (graph, _non_zoi_deps) = install::resolver::resolve_dependency_graph(
         package_sources,
-        None,
+        Some(crate::pkg::types::Scope::User),
         false,
         true,
         true,
@@ -576,6 +578,13 @@ pub fn enter_ephemeral_shell(
         !verbose,
         None
     )?;
+
+    // What `zoi install` checks, `zoi shell -p` checks.
+    let m_check = indicatif::MultiProgress::new();
+    if !verbose {
+        m_check.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+    install::preflight::check_graph(&graph, false, &m_check)?;
 
     let mut install_plan =
         install::plan::create_install_plan(&graph.nodes, None, false)?;
@@ -585,6 +594,9 @@ pub fn enter_ephemeral_shell(
         &installed_manifests
     );
     let stages = graph.toposort()?;
+    // Removes what was installed if anything below fails.
+    let mut guard =
+        EphemeralGuard::new(&graph, &install_plan, &installed_manifests);
 
     let mut session_installed = Vec::new();
 
@@ -602,6 +614,43 @@ pub fn enter_ephemeral_shell(
         }
         let session_installed_mutex = Mutex::new(Vec::new());
 
+        // Everything is downloaded and checked before anything is
+        // installed.
+        let prepared_nodes = Mutex::new(HashMap::new());
+        {
+            use rayon::prelude::*;
+            stages.par_iter().flatten().try_for_each(
+                |pkg_id| -> Result<()> {
+                    let (Some(node), Some(action)) =
+                        (graph.nodes.get(pkg_id), install_plan.get(pkg_id))
+                    else {
+                        return Ok(());
+                    };
+                    let prepared = install::installer::prepare_node(
+                        node,
+                        action,
+                        Some(&m),
+                        None,
+                        verbose,
+                        false
+                    )?;
+                    prepared_nodes
+                        .lock()
+                        .map_err(|e| anyhow!("Prepared nodes poisoned: {e}"))?
+                        .insert(pkg_id.clone(), prepared);
+                    Ok(())
+                }
+            )?;
+        }
+        let prepared_nodes = prepared_nodes
+            .into_inner()
+            .map_err(|e| anyhow!("Prepared nodes poisoned: {e}"))?;
+        install::compat::check_prepared(
+            &graph.nodes,
+            &prepared_nodes,
+            &graph.host_provided
+        )?;
+
         for stage in stages {
             use rayon::prelude::*;
             stage.into_par_iter().try_for_each(|pkg_id| -> Result<()> {
@@ -609,20 +658,18 @@ pub fn enter_ephemeral_shell(
                     anyhow!("Package node missing from graph for '{pkg_id}'")
                 })?;
                 // Packages that are already installed have no plan entry.
-                let Some(action) = install_plan.get(&pkg_id) else {
+                let Some(prepared) = prepared_nodes.get(&pkg_id) else {
                     return Ok(());
                 };
 
-                let manifest = install::installer::install_node(
+                let manifest = install::installer::install_prepared_node(
                     node,
-                    action,
+                    prepared,
                     Some(&m),
-                    None,
                     true,
                     false,
                     false,
-                    verbose,
-                    false
+                    verbose
                 )?;
 
                 let mut session_lock = session_installed_mutex
@@ -809,6 +856,7 @@ pub fn enter_ephemeral_shell(
         &installed_manifests,
         verbose
     );
+    guard.disarm();
 
     drop(cleanup_lock);
 
@@ -817,6 +865,82 @@ pub fn enter_ephemeral_shell(
     }
 
     Ok(())
+}
+
+/// Removes what an ephemeral session started installing when it stops
+/// early (a failed download or install, a missing binary): the version
+/// directories of its planned packages, unless a package installed before
+/// the session uses them. The normal end of a session calls
+/// [`cleanup_ephemeral_installs`] and then [`EphemeralGuard::disarm`].
+pub struct EphemeralGuard {
+    /// Version directories the session may create, not used before it.
+    planned: Vec<PathBuf>,
+    /// Whether the session ended normally.
+    disarmed: bool
+}
+
+impl EphemeralGuard {
+    /// A guard for installing `plan`'s nodes of `graph`, given what was
+    /// installed before.
+    pub fn new<P>(
+        graph: &install::resolver::DependencyGraph,
+        plan: &HashMap<String, P>,
+        installed_before: &[types::InstallManifest]
+    ) -> Self {
+        let used: Vec<PathBuf> = installed_before
+            .iter()
+            .filter_map(|m| get_version_dir_from_manifest(m).ok())
+            .collect();
+        let planned = plan
+            .keys()
+            .filter_map(|id| graph.nodes.get(id))
+            .filter_map(|node| {
+                local::get_package_version_dir(
+                    node.pkg.scope,
+                    &node.registry_handle,
+                    &node.pkg.repo,
+                    &node.pkg.name,
+                    &node.store_version()
+                )
+                .ok()
+            })
+            .filter(|dir| !used.contains(dir))
+            .collect();
+        Self {
+            planned,
+            disarmed: false
+        }
+    }
+
+    /// The session ended normally and cleaned up after itself.
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for EphemeralGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        for dir in &self.planned {
+            if dir.exists() && fs::remove_dir_all(dir).is_err() {
+                eprintln!(
+                    "Warning: could not remove the unfinished ephemeral \
+                     package at {}",
+                    dir.display()
+                );
+            }
+            if let Some(package_dir) = dir.parent()
+                && let Ok(entries) = fs::read_dir(package_dir)
+                && entries.flatten().all(|e| {
+                    e.file_name() == "latest" || e.file_name() == "dependents"
+                })
+            {
+                let _ = fs::remove_dir_all(package_dir);
+            }
+        }
+    }
 }
 
 /// Removes the packages an ephemeral session installed.

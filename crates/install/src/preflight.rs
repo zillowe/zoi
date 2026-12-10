@@ -381,6 +381,36 @@ pub fn check_for_conflicts(
     Ok(())
 }
 
+/// Every check an installation makes before downloading: conflicts with
+/// installed packages and within the graph, the policy, `ZoiOS`-only
+/// packages on another system, allowed scopes, security advisories and
+/// file conflicts. Every way of installing (`zoi install`, `exec`, `shell
+/// -p`, `dev`) runs these, so none installs what another refuses.
+///
+/// # Errors
+///
+/// Returns an error naming the first check that refused the graph, or when
+/// the user declines a conflict or advisory prompt.
+pub fn check_graph(
+    graph: &crate::resolver::DependencyGraph,
+    yes: bool,
+    m: &MultiProgress
+) -> Result<()> {
+    let packages: Vec<(&types::Package, Option<&str>)> = graph
+        .nodes
+        .values()
+        .map(|n| (&n.pkg, n.sub_package.as_deref()))
+        .collect();
+    check_for_conflicts(&packages, yes)?;
+    check_policy_compliance(graph)?;
+    // Before the scope check: a ZoiOS package on another system is the
+    // reason a system-only package (filesystem) is in the graph.
+    check_zoios_compliance(graph)?;
+    check_scope_compliance(graph)?;
+    check_for_vulnerabilities(graph, yes)?;
+    check_file_conflicts(graph, yes, m)
+}
+
 /// Checks if the dependency graph complies with the system-wide policy.
 ///
 /// # Errors

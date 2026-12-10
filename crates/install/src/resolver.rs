@@ -108,7 +108,13 @@ pub struct DependencyGraph {
     pub nodes: HashMap<String, InstallNode>,
     /// The adjacency list representing the directed edges (dependencies)
     /// between packages.
-    pub adj: HashMap<String, HashSet<String>>
+    pub adj: HashMap<String, HashSet<String>>,
+    /// The `ZoiOS`-only dependencies the host provides, left out when the
+    /// graph was resolved (see [`crate::compat::prune_host_provided`]).
+    pub host_provided: Vec<crate::compat::HostProvided>,
+    /// The packages marked for a private install when the graph was
+    /// resolved (see [`crate::compat::mark_private`]).
+    pub private: Vec<String>
 }
 
 impl DependencyGraph {
@@ -758,11 +764,17 @@ pub fn resolve_dependency_graph(
         }
     }
 
-    Ok((
-        DependencyGraph {
-            nodes: final_nodes,
-            adj: final_adj
-        },
-        non_zoi_deps
-    ))
+    let mut graph = DependencyGraph {
+        nodes: final_nodes,
+        adj: final_adj,
+        ..DependencyGraph::default()
+    };
+    // Every install installs what this host needs: on a system other than
+    // ZoiOS, ZoiOS-only dependencies the host provides (its C library) are
+    // left out, and the libraries left that may be are installed privately.
+    // Done here so that no caller (install, exec, shell, dev, build
+    // dependencies, rollbacks) can install them by mistake.
+    graph.host_provided = crate::compat::prune_host_provided(&mut graph);
+    graph.private = crate::compat::mark_private(&mut graph);
+    Ok((graph, non_zoi_deps))
 }

@@ -84,7 +84,11 @@ fn graph() -> DependencyGraph {
         "bat".to_string(),
         HashSet::from(["libgit2".to_string(), "oniguruma".to_string()])
     );
-    DependencyGraph { nodes, adj }
+    DependencyGraph {
+        nodes,
+        adj,
+        ..DependencyGraph::default()
+    }
 }
 
 #[test]
@@ -126,7 +130,8 @@ fn nothing_is_marked_on_zoios_or_when_asked_for_directly() {
                 None
             )
         )]),
-        adj: HashMap::new()
+        adj: HashMap::new(),
+        ..DependencyGraph::default()
     };
     assert_eq!(
         mark_private_with(&mut direct, false),

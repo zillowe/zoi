@@ -76,9 +76,11 @@ pub fn run(
 
     let installed_manifests = local::get_installed_packages()?;
 
+    // Into the user scope, whatever scope a recipe defaults to: the
+    // packages are removed again afterwards, so this never needs root.
     let (graph, _non_zoi_deps) = install::resolver::resolve_dependency_graph(
         &[source.to_string()],
-        None,
+        Some(crate::pkg::types::Scope::User),
         false,
         true,
         true,
@@ -86,6 +88,13 @@ pub fn run(
         !verbose,
         None
     )?;
+
+    // What `zoi install` checks, `zoi exec` checks.
+    let m_check = MultiProgress::new();
+    if !verbose {
+        m_check.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+    install::preflight::check_graph(&graph, false, &m_check)?;
 
     let mut install_plan =
         install::plan::create_install_plan(&graph.nodes, None, false)?;
@@ -95,6 +104,12 @@ pub fn run(
         &installed_manifests
     );
     let stages = graph.toposort()?;
+    // Removes what was installed if anything below fails.
+    let mut guard = crate::cmd::shell::EphemeralGuard::new(
+        &graph,
+        &install_plan,
+        &installed_manifests
+    );
 
     let mut session_installed = Vec::new();
     if !install_plan.is_empty() {
@@ -139,6 +154,19 @@ pub fn run(
                 lock.insert(pkg_id.clone(), prepared);
                 Ok(())
             })?;
+
+        // The libraries this system would load must define the symbol
+        // versions the downloaded programs need.
+        {
+            let prepared = prepared_nodes.lock().map_err(|e| {
+                anyhow!("Prepared nodes mutex poisoned after preparation: {e}")
+            })?;
+            install::compat::check_prepared(
+                &graph.nodes,
+                &prepared,
+                &graph.host_provided
+            )?;
+        }
 
         if verbose {
             println!(
@@ -371,6 +399,7 @@ pub fn run(
         &installed_manifests,
         verbose
     );
+    guard.disarm();
 
     drop(cleanup_lock);
 

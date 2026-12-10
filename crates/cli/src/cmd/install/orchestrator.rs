@@ -760,8 +760,8 @@ impl<'a> Orchestrator<'a> {
         // On a system other than ZoiOS, ZoiOS-only dependencies the host
         // provides itself (its C library, say) are left out, with whatever
         // only they needed.
-        let host_provided =
-            zoi_install::compat::prune_host_provided(&mut graph);
+        // Left out by the resolver (see `resolve_dependency_graph`).
+        let host_provided = std::mem::take(&mut graph.host_provided);
         if !host_provided.is_empty() && !options.plan_json {
             println!("{} Provided by this system:", "::".bold().blue());
             for provided in &host_provided {
@@ -777,7 +777,17 @@ impl<'a> Orchestrator<'a> {
         }
         // The ZoiOS-only libraries left that may be installed privately,
         // for the programs that need them.
-        let private = zoi_install::compat::mark_private(&mut graph);
+        let private: Vec<String> = graph
+            .private
+            .iter()
+            .filter(|name| {
+                graph.nodes.values().any(|node| {
+                    node.pkg.install_private
+                        && zoi_install::compat::display_name(node) == **name
+                })
+            })
+            .cloned()
+            .collect();
         if !private.is_empty() && !options.plan_json {
             println!(
                 "{} Installed privately (libraries only, in lib/zoi-private):",
@@ -862,29 +872,17 @@ impl<'a> Orchestrator<'a> {
             .collect();
 
         if !options.dry_run {
-            preflight::check_for_conflicts(&packages_to_install, options.yes)?;
             for (pkg, _) in &packages_to_install {
                 if !util::display_updates(pkg, options.yes)? {
                     return Err(anyhow!("Installation aborted by user."));
                 }
             }
-            preflight::check_policy_compliance(&graph)?;
-            // Before the scope check: a ZoiOS package on another system is
-            // the reason a system-only package (filesystem) is in the graph.
-            preflight::check_zoios_compliance(&graph)?;
-            preflight::check_scope_compliance(&graph)?;
-            preflight::check_for_vulnerabilities(&graph, options.yes)?;
-
             let m_for_conflict_check = MultiProgress::new();
             if options.plan_json {
                 m_for_conflict_check
                     .set_draw_target(indicatif::ProgressDrawTarget::hidden());
             }
-            preflight::check_file_conflicts(
-                &graph,
-                options.yes,
-                &m_for_conflict_check
-            )?;
+            preflight::check_graph(&graph, options.yes, &m_for_conflict_check)?;
             let _ = m_for_conflict_check.clear();
         }
 
