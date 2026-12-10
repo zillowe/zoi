@@ -978,6 +978,7 @@ impl PluginManager {
             HashMap::new()
         };
         let mut trusted_changed = false;
+        let mut errors = Vec::new();
 
         for path in plugin_paths {
             let script = fs::read_to_string(&path)?;
@@ -1004,35 +1005,38 @@ impl PluginManager {
                 trusted_changed = true;
             }
 
+            // The name as printed: control characters (a terminal escape
+            // sequence in a file name, say) are shown escaped.
+            let shown_name = plugin_name.escape_debug().to_string();
             if !is_trusted {
+                // Warnings go to stderr: stdout can be what a script (or the
+                // shell hook) reads.
                 if yes {
-                    println!(
+                    eprintln!(
                         "\n{}: Skipping untrusted plugin: {}. Run Zoi \
                          interactively to trust it.",
                         "Warning".yellow().bold(),
-                        plugin_name.cyan()
+                        shown_name.cyan()
                     );
 
                     continue;
                 }
 
-                println!(
+                eprintln!(
                     "\n{}: Untrusted plugin detected: {}",
                     "SECURITY WARNING".yellow().bold(),
-                    plugin_name.cyan()
+                    shown_name.cyan()
                 );
-                println!(
+                eprintln!(
                     "Plugins can execute arbitrary commands and modify your \
                      system."
                 );
-                if utils::ask_for_confirmation(
-                    "Do you trust this plugin and want to execute it?",
-                    false
-                ) {
+                if ask_trust("Do you trust this plugin and want to execute it?")
+                {
                     trusted.insert(plugin_name.clone(), hash);
                     trusted_changed = true;
                 } else {
-                    println!("Skipping untrusted plugin: {plugin_name}");
+                    eprintln!("Skipping untrusted plugin: {shown_name}");
                     continue;
                 }
             }
@@ -1043,14 +1047,31 @@ impl PluginManager {
                  zoi.register_command_simple(a, b) else old_reg(a) end end; \
                  {script}"
             );
-            self.lua.load(&script_wrapper).exec().map_err(|e| {
-                anyhow!("Plugin error in {}: {}", path.display(), e)
-            })?;
+            // Named after the plugin's file, so an error points at the
+            // plugin's own line (the wrapper above adds no line).
+            if let Err(e) = self
+                .lua
+                .load(&script_wrapper)
+                .set_name(format!("@{}", path.display()))
+                .exec()
+            {
+                // The first line names the plugin's file and line; the
+                // traceback after it only repeats them.
+                let message = e.to_string();
+                let first = message.lines().next().unwrap_or_default();
+                errors.push(format!("{}: {first}", path.display()));
+            }
         }
 
+        // Saved even when a plugin failed to load: the user's answer still
+        // stands, and they would otherwise be asked again on every run.
         if trusted_changed {
             let content = serde_json::to_string_pretty(&trusted)?;
             fs::write(trusted_path, content)?;
+        }
+
+        if !errors.is_empty() {
+            return Err(anyhow!("Plugin error in {}", errors.join("\n")));
         }
 
         Ok(())
@@ -1241,4 +1262,20 @@ fn write_plugin_state(
     let content = serde_json::to_string_pretty(state)?;
     fs::write(path, content)?;
     Ok(())
+}
+
+/// Asks the user `prompt` on stderr and reads a yes/no answer from stdin;
+/// `false` without a terminal (or under `ZOI_TEST`).
+fn ask_trust(prompt: &str) -> bool {
+    use std::io::{IsTerminal, Write};
+    if std::env::var("ZOI_TEST").is_ok() || !std::io::stdin().is_terminal() {
+        return false;
+    }
+    eprint!("{prompt} [y/N]: ");
+    let _ = std::io::stderr().flush();
+    let mut input = String::new();
+    if std::io::stdin().read_line(&mut input).is_err() {
+        return false;
+    }
+    input.trim().eq_ignore_ascii_case("y")
 }

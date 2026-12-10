@@ -73,6 +73,8 @@ pub fn run(
     // before the user's program runs: holding it for the lifetime of an
     // interactive session would block every other Zoi command.
     let install_lock = crate::pkg::lock::acquire_lock()?;
+    // Ctrl-C must not kill Zoi before it removed what it installed.
+    let interrupts = crate::cmd::shell::InterruptGuard::install();
 
     let installed_manifests = local::get_installed_packages()?;
 
@@ -137,6 +139,7 @@ pub fn run(
                 let Some(action) = install_plan.get(pkg_id) else {
                     return Ok(());
                 };
+                crate::cmd::shell::InterruptGuard::check()?;
 
                 let prepared = install::installer::prepare_node(
                     node,
@@ -187,6 +190,7 @@ pub fn run(
                 if !install_plan.contains_key(&pkg_id) {
                     return Ok(());
                 }
+                crate::cmd::shell::InterruptGuard::check()?;
                 let node = graph.nodes.get(&pkg_id).ok_or_else(|| {
                     anyhow!("Package node missing from graph for '{pkg_id}'")
                 })?;
@@ -247,6 +251,7 @@ pub fn run(
         default_bin(&node.pkg.name, bins)?
     };
 
+    crate::cmd::shell::InterruptGuard::check()?;
     let temp_dir = tempfile::Builder::new().prefix("zoi-exec-").tempdir()?;
     let temp_bin_dir = temp_dir.path().join("bin");
     fs::create_dir_all(&temp_bin_dir)?;
@@ -404,9 +409,13 @@ pub fn run(
     guard.disarm();
 
     drop(cleanup_lock);
+    drop(interrupts);
 
     if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+        // `process::exit` runs no destructors: the temporary directory is
+        // removed first.
+        drop(temp_dir);
+        std::process::exit(crate::cmd::shell::exit_code_of(status));
     }
 
     Ok(())

@@ -720,6 +720,28 @@ pub fn add_repo(repo_name: &str) -> Result<()> {
     write_user_config(&config)
 }
 
+/// The `repos` list of the user configuration as written (empty when it
+/// lists none, which means the registry's defaults).
+///
+/// # Errors
+///
+/// Returns an error if the user configuration cannot be read.
+pub fn read_user_repos() -> Result<Vec<String>> {
+    Ok(read_config_from_path(&get_user_config_path()?)?.repos)
+}
+
+/// Replaces the `repos` list of the user configuration with `repos`
+/// exactly (an empty list stands for the registry's defaults again).
+///
+/// # Errors
+///
+/// Returns an error if the user configuration cannot be read or written.
+pub fn write_user_repos(repos: Vec<String>) -> Result<()> {
+    let mut config = read_config_from_path(&get_user_config_path()?)?;
+    config.repos = repos;
+    write_user_config(&config)
+}
+
 /// Fills an empty user `repos` list with the repositories active now.
 ///
 /// While no configuration lists repositories, the default registry's
@@ -1219,9 +1241,22 @@ pub fn remove_added_registry(handle_or_url: &str) -> Result<()> {
         let removed_registry = config.added_registries.remove(pos);
         if !removed_registry.handle.is_empty() {
             let db_root = get_db_root()?;
-            let repo_path = db_root.join(removed_registry.handle);
+            let repo_path = db_root.join(&removed_registry.handle);
             if repo_path.exists() {
                 fs::remove_dir_all(repo_path)?;
+            }
+            // Its package index (`<handle>.db`, with SQLite's journal
+            // files) goes with it.
+            if crate::utils::validate_registry_handle(&removed_registry.handle)
+                .is_ok()
+            {
+                for suffix in [".db", ".db-wal", ".db-shm", ".db-journal"] {
+                    let _ =
+                        fs::remove_file(db_root.join(format!(
+                            "{}{suffix}",
+                            removed_registry.handle
+                        )));
+                }
             }
         }
         write_user_config(&config)

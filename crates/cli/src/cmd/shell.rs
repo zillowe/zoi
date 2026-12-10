@@ -563,6 +563,8 @@ pub fn enter_ephemeral_shell(
     // before the user's program runs: holding it for the lifetime of an
     // interactive session would block every other Zoi command.
     let install_lock = crate::pkg::lock::acquire_lock()?;
+    // Ctrl-C must not kill Zoi before it removed what it installed.
+    let interrupts = InterruptGuard::install();
 
     let installed_manifests = local::get_installed_packages()?;
 
@@ -627,6 +629,7 @@ pub fn enter_ephemeral_shell(
                     else {
                         return Ok(());
                     };
+                    InterruptGuard::check()?;
                     let prepared = install::installer::prepare_node(
                         node,
                         action,
@@ -662,6 +665,7 @@ pub fn enter_ephemeral_shell(
                 let Some(prepared) = prepared_nodes.get(&pkg_id) else {
                     return Ok(());
                 };
+                InterruptGuard::check()?;
 
                 let manifest = install::installer::install_prepared_node(
                     node,
@@ -685,6 +689,7 @@ pub fn enter_ephemeral_shell(
             .expect("failed to get session_installed_mutex inner value");
     }
 
+    InterruptGuard::check()?;
     let temp_dir = tempfile::Builder::new().prefix("zoi-shell-").tempdir()?;
     let temp_bin_dir = temp_dir.path().join("bin");
     fs::create_dir_all(&temp_bin_dir)?;
@@ -861,9 +866,13 @@ pub fn enter_ephemeral_shell(
     guard.disarm();
 
     drop(cleanup_lock);
+    drop(interrupts);
 
     if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+        // `process::exit` runs no destructors: the temporary directory is
+        // removed first.
+        drop(temp_dir);
+        std::process::exit(exit_code_of(status));
     }
 
     Ok(())
@@ -901,6 +910,143 @@ pub fn find_store_program(
                 })
                 .map(walkdir::DirEntry::into_path)
         })
+}
+
+/// Set when Zoi receives `SIGINT`, `SIGQUIT` or `SIGHUP` while an
+/// [`InterruptGuard`] is installed.
+static INTERRUPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Notes that the user interrupted Zoi (see [`InterruptGuard`]).
+#[cfg(unix)]
+extern "C" fn note_interrupt(_signal: std::os::raw::c_int) {
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// While alive, Ctrl-C (`SIGINT`), `SIGQUIT` and `SIGHUP` do not kill Zoi:
+/// they are noted instead, so an ephemeral session (`zoi exec`,
+/// `zoi shell -p`) always removes the packages it installed.
+///
+/// While the program runs, the terminal sends Ctrl-C to it as well (it is
+/// in the same process group); the program decides what to do with it, and
+/// Zoi cleans up once it has exited. The signals are caught by a handler
+/// rather than ignored, because an ignored signal stays ignored in the
+/// programs Zoi starts. During the install, [`InterruptGuard::check`] turns
+/// an interruption into an error, which removes what was installed.
+pub struct InterruptGuard {
+    /// The dispositions the signals had before, restored on drop.
+    #[cfg(unix)]
+    previous: Vec<(nix::sys::signal::Signal, nix::sys::signal::SigAction)>
+}
+
+impl InterruptGuard {
+    /// Starts catching the signals.
+    pub fn install() -> Self {
+        INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{
+                SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction
+            };
+            let action = SigAction::new(
+                SigHandler::Handler(note_interrupt),
+                SaFlags::SA_RESTART,
+                SigSet::empty()
+            );
+            let mut previous = Vec::new();
+            for signal in [Signal::SIGINT, Signal::SIGQUIT, Signal::SIGHUP] {
+                // SAFETY: `note_interrupt` only stores to an atomic, which
+                // is async-signal-safe.
+                if let Ok(old) = unsafe { sigaction(signal, &action) } {
+                    previous.push((signal, old));
+                }
+            }
+            Self { previous }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Whether Zoi was interrupted since the guard was installed.
+    pub fn interrupted() -> bool {
+        INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Fails when Zoi was interrupted, so the session stops and cleans up.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an interrupt was received.
+    pub fn check() -> Result<()> {
+        if Self::interrupted() {
+            return Err(anyhow!("Interrupted"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for (signal, old) in &self.previous {
+            // SAFETY: restores the disposition saved by `install`.
+            let _ = unsafe { nix::sys::signal::sigaction(*signal, old) };
+        }
+    }
+}
+
+/// The code Zoi exits with after a program that ended with `status`: its
+/// own code, or `128 + signal` as shells report a program a signal ended.
+pub fn exit_code_of(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status)
+    {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(1)
+}
+
+/// Removes the shell-completion links (see `link_completions` in the
+/// installer) that point into `version_dir`, from the directories `scope`
+/// links completions into and the legacy per-user one, and those
+/// directories when this leaves them empty.
+pub fn remove_completion_links(
+    version_dir: &std::path::Path,
+    scope: types::Scope
+) {
+    let Ok(shells) = fs::read_dir(version_dir.join("shell")) else {
+        return;
+    };
+    for shell in shells.flatten() {
+        let shell_name = shell.file_name().to_string_lossy().to_string();
+        let mut dirs = Vec::new();
+        if let Ok(dir) =
+            zoi_core::utils::get_completions_dir(scope, &shell_name)
+        {
+            dirs.push(dir);
+        }
+        if let Ok(dir) =
+            zoi_core::utils::get_legacy_user_completions_dir(&shell_name)
+        {
+            dirs.push(dir);
+        }
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if fs::read_link(&path)
+                    .is_ok_and(|target| target.starts_with(version_dir))
+                {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            if fs::read_dir(&dir).is_ok_and(|mut e| e.next().is_none()) {
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+    }
 }
 
 /// Removes what an ephemeral session started installing when it stops
@@ -960,6 +1106,7 @@ impl Drop for EphemeralGuard {
             return;
         }
         for dir in &self.planned {
+            remove_completion_links(dir, types::Scope::User);
             if dir.exists() && fs::remove_dir_all(dir).is_err() {
                 eprintln!(
                     "Warning: could not remove the unfinished ephemeral \
@@ -1042,6 +1189,7 @@ pub fn cleanup_ephemeral_installs(
             continue;
         }
 
+        remove_completion_links(&version_dir, manifest.scope);
         if version_dir.exists()
             && let Err(e) = fs::remove_dir_all(&version_dir)
         {

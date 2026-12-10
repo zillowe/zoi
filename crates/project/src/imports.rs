@@ -440,6 +440,21 @@ fn resolve_export_paths(
     Ok(paths)
 }
 
+/// `path` relative to the project root `root` when it is inside it, so
+/// `zoi.lock` records `.zoi/imports/...` rather than a path that only exists
+/// on this machine.
+fn project_relative(root: &Path, path: &str) -> String {
+    let path = Path::new(path);
+    let root_canonical =
+        root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    path.strip_prefix(root)
+        .or_else(|_| path.strip_prefix(&root_canonical))
+        .map_or_else(
+            |_| path.to_string_lossy().into_owned(),
+            |relative| relative.to_string_lossy().into_owned()
+        )
+}
+
 /// A repository import that has been cloned, verified, and fully expanded.
 struct ResolvedImport {
     /// The package exports declared by the repository manifest.
@@ -460,7 +475,10 @@ struct ImportResolver<'a> {
     /// cycles.
     active: Vec<String>,
     /// Lock entries for every resolved import, keyed by nested import key.
-    locked: BTreeMap<String, LockImportV2>
+    locked: BTreeMap<String, LockImportV2>,
+    /// The project root, which the exports recorded in the lock are
+    /// relative to.
+    project_root: PathBuf
 }
 
 impl ImportResolver<'_> {
@@ -574,7 +592,15 @@ impl ImportResolver<'_> {
                 resolved_revision: actual_revision,
                 manifest_hash,
                 path: None,
-                exports: export_paths.clone()
+                exports: export_paths
+                    .iter()
+                    .map(|(selector, path)| {
+                        (
+                            selector.clone(),
+                            project_relative(&self.project_root, path)
+                        )
+                    })
+                    .collect()
             }
         );
         Ok(ResolvedImport {
@@ -606,7 +632,8 @@ pub fn resolve(
     let mut resolver = ImportResolver {
         frozen_lock: frozen_lock.as_ref(),
         active: Vec::new(),
-        locked: BTreeMap::new()
+        locked: BTreeMap::new(),
+        project_root: project_root.to_path_buf()
     };
     let imports = resolver.resolve_level(&config.imports, project_root, "")?;
 

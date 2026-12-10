@@ -659,7 +659,9 @@ fn evaluate_zoi_lua<S: ::std::hash::BuildHasher>(
     let state = Arc::new(Mutex::new(EvaluatorState::default()));
     register_functions(&lua, env, state.clone())
         .map_err(|error| anyhow!(error.to_string()))?;
+    // Named after the file, so an error points at its line.
     lua.load(&content)
+        .set_name(format!("@{}", path.display()))
         .exec()
         .map_err(|error| anyhow!("Failed to execute zoi.lua: {error}"))?;
     state

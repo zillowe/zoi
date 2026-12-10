@@ -17,9 +17,27 @@ use crate::pkg::{install, local, resolve};
 /// cannot be resolved.
 pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
     let is_repo = repo.is_some();
-    let _temp_dir = if let Some(repo_url) = repo {
-        let full_url = if repo_url.starts_with("http") || repo_url.contains('@')
-        {
+    let temp_dir = if let Some(repo_url) = repo {
+        // A repository on this machine (an existing path, or a `file://`
+        // URL) is cloned from where it is: never sent to a hosting
+        // provider as if it were a `user/repo` name.
+        let local_path = repo_url
+            .strip_prefix("file://")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::path::Path::new(&repo_url)
+                    .exists()
+                    .then(|| std::path::PathBuf::from(&repo_url))
+            });
+        let full_url = if let Some(path) = local_path {
+            if !path.exists() {
+                return Err(anyhow!(
+                    "Repository '{}' does not exist.",
+                    path.display()
+                ));
+            }
+            path.canonicalize()?.to_string_lossy().into_owned()
+        } else if repo_url.starts_with("http") || repo_url.contains('@') {
             repo_url
         } else if let Some((provider, path)) = repo_url.split_once(':') {
             match provider {
@@ -363,6 +381,9 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
         };
         let status = child.wait()?;
         if !status.success() {
+            // `process::exit` runs no destructors: the clone of `--repo` is
+            // removed first.
+            drop(temp_dir);
             std::process::exit(status.code().unwrap_or(1));
         }
     } else {

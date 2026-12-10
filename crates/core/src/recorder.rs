@@ -194,6 +194,107 @@ pub fn record_package(
     source_request: &str,
     git_sha: Option<&str>
 ) -> Result<()> {
+    record_package_as(
+        pkg,
+        reason,
+        installed_dependencies,
+        registry_handle,
+        repo_type,
+        chosen_options,
+        chosen_optionals,
+        sub_package,
+        source_request,
+        git_sha,
+        None
+    )
+}
+
+/// How a package's source is recorded in a lockfile.
+///
+/// A package resolved from a registry is recorded by its registry source
+/// (`#handle@repo/name[:sub]@version`), never by the path of the recipe in
+/// the local copy of the registry: that path is under the user's home
+/// directory and means nothing on another machine. A local recipe (registry
+/// handle `local`) inside the current directory (the project) is recorded
+/// relative to it.
+fn lock_source(
+    pkg: &types::Package,
+    registry_handle: &str,
+    sub_package: Option<&str>,
+    source_request: &str,
+    git_sha: Option<&str>,
+    definition_hash: Option<&String>
+) -> Option<types::LockPackageSourceV2> {
+    if source_request.is_empty() {
+        return None;
+    }
+    let source_path = Path::new(source_request);
+    let relative = |path: &Path| {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        path.strip_prefix(&cwd)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (kind, request, path) = if source_request.starts_with("http://")
+        || source_request.starts_with("https://")
+    {
+        ("url", source_request.to_string(), None)
+    } else if source_request.starts_with("#git") {
+        ("git", source_request.to_string(), None)
+    } else if registry_handle != "local" && !registry_handle.is_empty() {
+        let version = pkg.version.as_deref().unwrap_or_default();
+        let base = format!(
+            "#{}@{}/{}",
+            registry_handle.trim(),
+            pkg.repo.trim(),
+            pkg.name.trim()
+        );
+        let request = match sub_package {
+            Some(sub) => format!("{base}:{}@{version}", sub.trim()),
+            None => format!("{base}@{version}")
+        };
+        ("registry", request, None)
+    } else if source_path.is_file() {
+        let path = relative(source_path);
+        ("local", path.clone(), Some(path))
+    } else {
+        ("registry", source_request.to_string(), None)
+    };
+    Some(types::LockPackageSourceV2 {
+        kind: kind.to_string(),
+        url: (kind == "url").then(|| request.clone()),
+        request,
+        revision: git_sha.map(ToString::to_string),
+        path,
+        definition_hash: definition_hash.cloned()
+    })
+}
+
+/// Records a package installation or update in the lockfile, as
+/// [`record_package`] does; `built` says whether this install built it from
+/// source (`Some(true)`) or installed a pre-built archive (`Some(false)`),
+/// which is recorded as its `install_method`. With `None` the method
+/// recorded before is kept, or guessed from the package's types.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The lockfile cannot be read or written.
+/// - The lockfile mutex is poisoned.
+pub fn record_package_as(
+    pkg: &types::Package,
+    reason: &types::InstallReason,
+    installed_dependencies: &[String],
+    registry_handle: &str,
+    repo_type: &str,
+    chosen_options: &[String],
+    chosen_optionals: &[String],
+    sub_package: Option<&str>,
+    source_request: &str,
+    git_sha: Option<&str>,
+    built: Option<bool>
+) -> Result<()> {
     let _lock = RECORD_MUTEX
         .lock()
         .map_err(|e| anyhow!("Mutex poisoned: {e}"))?;
@@ -225,38 +326,32 @@ pub fn record_package(
         })
         .transpose()?
         .map(|hash| format!("sha512-{hash}"));
-    let source_kind = if source_request.is_empty() {
-        "unknown"
-    } else if source_request.starts_with("http://")
-        || source_request.starts_with("https://")
-    {
-        "url"
-    } else if source_request.starts_with("#git") {
-        "git"
-    } else if source_path.is_file()
-        && !source_path.components().any(|component| {
-            component.as_os_str() == ".zoi" && source_path.ends_with("db")
+    let source = lock_source(
+        pkg,
+        registry_handle,
+        sub_package,
+        source_request,
+        git_sha,
+        definition_hash.as_ref()
+    );
+    let previous_method = lockfile
+        .installed_packages
+        .get(&package_key)
+        .map(|detail| detail.install_method.clone())
+        .filter(|method| !method.is_empty());
+    let install_method = match built {
+        Some(true) => "source".to_string(),
+        Some(false) => "pre-compiled".to_string(),
+        None => previous_method.unwrap_or_else(|| {
+            if pkg.types.contains(&"source".to_string())
+                && !pkg.types.contains(&"pre-compiled".to_string())
+            {
+                "source".to_string()
+            } else {
+                "pre-compiled".to_string()
+            }
         })
-    {
-        "local"
-    } else {
-        "registry"
     };
-    let source =
-        (!source_request.is_empty()).then(|| types::LockPackageSourceV2 {
-            kind: source_kind.to_string(),
-            request: source_request.to_string(),
-            url: (source_kind == "url").then(|| source_request.to_string()),
-            revision: git_sha.map(ToString::to_string),
-            path: source_path.is_file().then(|| {
-                source_path
-                    .strip_prefix(std::env::current_dir().unwrap_or_default())
-                    .unwrap_or(source_path)
-                    .to_string_lossy()
-                    .into_owned()
-            }),
-            definition_hash: definition_hash.clone()
-        });
 
     let detail = types::LockPackageDetailV2 {
         name: pkg.name.clone(),
@@ -273,13 +368,7 @@ pub fn record_package(
         },
         description: pkg.description.clone(),
         package_type_install: format!("{:?}", pkg.package_type).to_lowercase(),
-        install_method: if pkg.types.contains(&"source".to_string())
-            && !pkg.types.contains(&"pre-compiled".to_string())
-        {
-            "source".to_string()
-        } else {
-            "pre-compiled".to_string()
-        },
+        install_method,
         installed_sub_packages: sub_package
             .map(|s| vec![s.to_string()])
             .unwrap_or_default(),

@@ -97,8 +97,9 @@ pub fn install_app_from_archive(
         "Extracting app to '{}'...",
         destination_dir.display().to_string().cyan()
     );
-    // The template is staged, filled in, then copied, so files already in
-    // the destination are never rewritten.
+    // The template is staged and filled in, then copied only when none of
+    // its files is already in the destination: an existing file is never
+    // replaced.
     let staging = Builder::new().prefix("zoi-create-stage-").tempdir()?;
     extract_app_template(archive_path, staging.path())?;
     if count_files(staging.path()) == 0 {
@@ -109,9 +110,46 @@ pub fn install_app_from_archive(
         ));
     }
     substitute_app_name(staging.path(), app_name)?;
+    let conflicts = existing_files(staging.path(), destination_dir)?;
+    if !conflicts.is_empty() {
+        return Err(anyhow!(
+            "Not creating the app: these files already exist in '{}' and \
+             would be replaced:\n  {}\nMove them away, or create the app in \
+             another directory.",
+            destination_dir.display(),
+            conflicts
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n  ")
+        ));
+    }
     fs::create_dir_all(destination_dir)?;
     utils::copy_dir_all(staging.path(), destination_dir)?;
     Ok(())
+}
+
+/// The files (and symlinks) below `staging` that already exist at the
+/// same relative path below `destination_dir`, relative and sorted.
+fn existing_files(
+    staging: &Path,
+    destination_dir: &Path
+) -> Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    for entry in walkdir::WalkDir::new(staging) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(staging) else {
+            continue;
+        };
+        if fs::symlink_metadata(destination_dir.join(relative)).is_ok() {
+            found.push(relative.to_path_buf());
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// Extracts the files an app template maps to `${createpkgdir}` into
@@ -213,7 +251,7 @@ pub fn run(
 ) -> Result<()> {
     let (pkg, _, _, pkg_lua_path, _, _, _) =
         resolver::resolve::resolve_package_and_version(
-            source, None, false, false
+            source, None, false, yes
         )?;
 
     if pkg.package_type != types::PackageType::App {
@@ -244,7 +282,9 @@ pub fn run(
                     "{}",
                     format!(
                         "Warning: Directory '{dest_name}' already exists and \
-                         is not empty."
+                         is not empty. The app's files are added to it; if \
+                         one of them already exists, nothing is created \
+                         (existing files are never replaced)."
                     )
                     .yellow()
                 );
@@ -341,6 +381,28 @@ mod tests {
         assert_eq!(
             fs::read(dir.path().join("logo.bin")).expect("read"),
             vec![0xff, 0xfe, 0x00]
+        );
+    }
+
+    /// Files a template would replace are found, so nothing is copied.
+    #[test]
+    fn existing_files_are_found_before_copying() {
+        let staging = tempfile::tempdir().expect("staging");
+        let dest = tempfile::tempdir().expect("dest");
+        fs::create_dir_all(staging.path().join("src")).expect("mkdir");
+        fs::write(staging.path().join("Cargo.toml"), "new").expect("write");
+        fs::write(staging.path().join("src/main.rs"), "new").expect("write");
+        fs::write(dest.path().join("Cargo.toml"), "KEEP").expect("write");
+        fs::write(dest.path().join("notes.txt"), "mine").expect("write");
+
+        assert_eq!(
+            existing_files(staging.path(), dest.path()).expect("walk"),
+            [std::path::PathBuf::from("Cargo.toml")]
+        );
+        fs::remove_file(dest.path().join("Cargo.toml")).expect("rm");
+        assert_eq!(
+            existing_files(staging.path(), dest.path()).expect("walk"),
+            Vec::<std::path::PathBuf>::new()
         );
     }
 

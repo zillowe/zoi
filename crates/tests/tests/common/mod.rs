@@ -14,6 +14,10 @@ fn test_context_mutex() -> &'static Mutex<()> {
 
 pub(crate) struct TestContextGuard {
     _lock: MutexGuard<'static, ()>,
+    /// The throwaway home directory every test runs with, so nothing a
+    /// test does reaches the real user's Zoi data (its database, store,
+    /// configuration or lockfile).
+    _home: Option<tempfile::TempDir>,
     previous_env: Vec<(String, Option<OsString>)>,
     captured_keys: HashSet<String>,
     previous_cwd: Option<PathBuf>,
@@ -33,8 +37,14 @@ impl TestContextGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous_sysroot = sysroot::get_sysroot();
 
+        let home = tempfile::Builder::new()
+            .prefix("zoi-test-home-")
+            .tempdir()
+            .expect("test home should be created");
+        let home_path = home.path().to_path_buf();
         let mut guard = Self {
             _lock: lock,
+            _home: Some(home),
             previous_env: Vec::new(),
             captured_keys: HashSet::new(),
             previous_cwd: None,
@@ -44,6 +54,20 @@ impl TestContextGuard {
         };
 
         guard.set_env_var("ZOI_TEST", "1");
+        // Every user directory Zoi uses derives from these: a test that
+        // forgets to isolate itself still never writes to the real home.
+        guard.set_env_var("HOME", &home_path);
+        for key in [
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+            "ZOI_DB_DIR",
+            "SUDO_USER",
+            "DOAS_USER"
+        ] {
+            guard.remove_env_var(key);
+        }
         guard
     }
 

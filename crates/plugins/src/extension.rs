@@ -29,7 +29,15 @@ struct ExtensionState {
     project_file_hash: Option<String>,
     /// Metadata about the installed extension itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    installed_extension: Option<types::ExtensionInfo>
+    installed_extension: Option<types::ExtensionInfo>,
+    /// The user configuration's `repos` list before the extension added
+    /// repositories (often empty: the registry's defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_user_repos: Option<Vec<String>>,
+    /// The repositories active before the extension added any: what an
+    /// empty user list was filled with when the first one was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_active_repos: Option<Vec<String>>
 }
 
 /// Returns the path to the extension state file for a given manifest.
@@ -146,6 +154,35 @@ fn get_repo_name_from_url(url: &str) -> &str {
         .trim_end_matches(".git")
 }
 
+/// Takes the repository `added` out of the user's `repos` list again.
+///
+/// When the list was empty before (the registry's defaults) and what is
+/// left is exactly what was active then (what the list was filled with
+/// when the repository was added), it goes back to empty, so the registry
+/// decides again; a list the user changed since is only rid of `added`.
+fn restore_user_repos(
+    added: &str,
+    previous: &[String],
+    previous_active: Option<&[String]>
+) -> Result<()> {
+    let added = added.to_lowercase();
+    let mut repos = config::read_user_repos()?;
+    repos.retain(|repo| *repo != added || previous.contains(repo));
+    if previous.is_empty() {
+        let mut left: Vec<&String> = repos.iter().collect();
+        left.sort();
+        left.dedup();
+        let mut active: Vec<&String> =
+            previous_active.unwrap_or_default().iter().collect();
+        active.sort();
+        active.dedup();
+        if left == active {
+            repos.clear();
+        }
+    }
+    config::write_user_repos(repos)
+}
+
 /// Reverts a specific change made by an extension.
 fn revert_extension_change(
     change: &types::ExtensionChange,
@@ -165,7 +202,17 @@ fn revert_extension_change(
             config::remove_added_registry(add)?;
         }
         types::ExtensionChange::RepoAdd { add } => {
-            config::remove_repo(add)?;
+            match saved_state.and_then(|state| {
+                state
+                    .previous_user_repos
+                    .as_ref()
+                    .map(|user| (user, state.previous_active_repos.as_deref()))
+            }) {
+                Some((previous, active)) => {
+                    restore_user_repos(add, previous, active)?;
+                }
+                None => config::remove_repo(add)?
+            }
         }
         types::ExtensionChange::Project { add } => {
             let project_file_path = get_project_file_path(saved_state);
@@ -294,6 +341,18 @@ pub fn add(
         .changes
         .iter()
         .any(|change| matches!(change, types::ExtensionChange::Project { .. }));
+    let has_repo_add = extension_info
+        .changes
+        .iter()
+        .any(|change| matches!(change, types::ExtensionChange::RepoAdd { .. }));
+    let (previous_user_repos, previous_active_repos) = if has_repo_add {
+        (
+            Some(config::read_user_repos()?),
+            Some(config::read_config()?.repos)
+        )
+    } else {
+        (None, None)
+    };
     let previous_default_registry = if has_registry_repo_change {
         config::read_user_config()?.default_registry.clone()
     } else {
@@ -319,7 +378,9 @@ pub fn add(
         previous_default_registry,
         project_file_path,
         project_file_hash,
-        installed_extension: Some(extension_info.clone())
+        installed_extension: Some(extension_info.clone()),
+        previous_user_repos,
+        previous_active_repos
     };
 
     let manifest = types::InstallManifest {
@@ -464,7 +525,7 @@ pub fn add(
         }
     }
 
-    println!("Successfully added extension '{ext_name}'.");
+    println!("Successfully added extension '{}'.", pkg.name);
 
     Ok(())
 }

@@ -160,3 +160,21 @@ fn version_spec_request_does_not_match_other_versions() {
         "exact version spec must not match a different installed version"
     );
 }
+
+/// A dependent link to a package that was never installed (an install that
+/// failed part-way) does not count, so its dependency can be uninstalled.
+#[test]
+fn dependents_that_are_not_installed_do_not_count() {
+    let (_ctx, tmp) = test_context();
+    common::TestContextGuard::set_sysroot(tmp.path().to_path_buf());
+    let manifest = sample_manifest("krb5", "core", "zoidberg");
+    local::write_manifest(&manifest).expect("unwrap failed");
+
+    assert!(local::dependent_is_installed("#zoidberg@core/krb5@1.0.0"));
+    assert!(!local::dependent_is_installed("#zoidberg@core/never@1.0.0"));
+    assert!(!local::dependent_is_installed(
+        "#zoidberg@core/krb5:docs@1.0.0"
+    ));
+    // An ID of another shape is kept, to be safe.
+    assert!(local::dependent_is_installed("install"));
+}

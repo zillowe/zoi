@@ -293,25 +293,29 @@ pub fn locked_packages(lockfile: &types::ZoiLockV2) -> Vec<FrozenLockPackage> {
                 detail.registry, detail.repo, detail.name, detail.version
             )
         };
-        let source = detail
-            .source
-            .as_ref()
-            .filter(|source| {
-                !source.request.is_empty()
-                    && (source.kind != "local"
-                        || source.path.as_deref().is_none_or(str::is_empty))
-            })
-            .map_or_else(
-                || {
-                    detail
-                        .source
-                        .as_ref()
-                        .filter(|source| source.kind == "local")
-                        .and_then(|source| source.path.clone())
-                        .unwrap_or(legacy_source)
-                },
-                |source| source.request.clone()
-            );
+        let from_registry =
+            !detail.registry.is_empty() && detail.registry != "local";
+        let source = match detail.source.as_ref() {
+            // Older lockfiles recorded a registry package by the path of its
+            // recipe in the local copy of the registry (`kind: local`, an
+            // absolute path under the home directory); it is installed from
+            // its registry like any other.
+            Some(source) if source.kind == "local" && from_registry => {
+                legacy_source
+            }
+            Some(source) if source.kind == "local" => source
+                .path
+                .clone()
+                .filter(|path| !path.is_empty())
+                .or_else(|| {
+                    (!source.request.is_empty()).then(|| source.request.clone())
+                })
+                .unwrap_or(legacy_source),
+            Some(source) if !source.request.is_empty() => {
+                source.request.clone()
+            }
+            _ => legacy_source
+        };
         let git_sha = detail.git_sha.clone().or_else(|| {
             detail
                 .source

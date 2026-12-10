@@ -83,7 +83,7 @@ pub fn setup(
             })?
     };
 
-    let env_vars = match &env_to_setup.env {
+    let mut env_vars = match &env_to_setup.env {
         config::PlatformOrEnvMap::EnvMap(m) => m.clone(),
         config::PlatformOrEnvMap::Platform(p) => p
             .get(&platform)
@@ -91,6 +91,7 @@ pub fn setup(
             .cloned()
             .unwrap_or_default()
     };
+    add_project_path(&std::env::current_dir()?, config, &mut env_vars);
 
     for cmd_str in &run_cmds {
         executor::run_shell_command(cmd_str, &env_vars)?;
@@ -99,13 +100,49 @@ pub fn setup(
     Ok(())
 }
 
-/// Checks if all required packages defined in the configuration are present on
-/// the system.
+/// The project's `bin` directory (`.zoi/pkgs/bin` under `root`) when the
+/// project keeps its packages local and the directory exists: what the
+/// shell hook puts on `PATH`.
+pub fn project_bin_dir(
+    root: &Path,
+    config: &config::ProjectConfig
+) -> Option<PathBuf> {
+    let bin_dir = root.join(".zoi").join("pkgs").join("bin");
+    (config.config.local && bin_dir.is_dir()).then_some(bin_dir)
+}
+
+/// Puts the project's `bin` directory (see [`project_bin_dir`]) first on
+/// the `PATH` in `env_vars`, so the commands Zoi runs for the project (its
+/// tasks and environment steps) find the project's packages as `zoi dev`
+/// and the shell hook do. A `PATH` the task's own `env` sets is kept as it
+/// is.
+pub fn add_project_path<S: std::hash::BuildHasher>(
+    root: &Path,
+    config: &config::ProjectConfig,
+    env_vars: &mut HashMap<String, String, S>
+) {
+    if env_vars.contains_key("PATH") {
+        return;
+    }
+    let Some(bin_dir) = project_bin_dir(root, config) else {
+        return;
+    };
+    let mut entries = vec![bin_dir];
+    if let Some(path) = std::env::var_os("PATH") {
+        entries.extend(std::env::split_paths(&path));
+    }
+    if let Ok(path) = std::env::join_paths(entries) {
+        env_vars
+            .insert("PATH".to_string(), path.to_string_lossy().into_owned());
+    }
+}
+
+/// Runs the project's `checks()` commands and reports which fail.
 fn check_packages(config: &config::ProjectConfig) -> Result<()> {
     if config.packages.is_empty() {
         return Ok(());
     }
-    println!("\nChecking required packages...");
+    println!("\nRunning checks...");
     let mut all_ok = true;
     for package in &config.packages {
         print!("- Checking for '{}': ", package.name.cyan());
@@ -124,7 +161,7 @@ fn check_packages(config: &config::ProjectConfig) -> Result<()> {
         }
     }
     if !all_ok {
-        return Err(anyhow!("One or more required packages are missing."));
+        return Err(anyhow!("One or more checks failed."));
     }
     Ok(())
 }
@@ -215,10 +252,9 @@ pub fn hook_target(
     // left out rather than breaking the generated script.
     vars.retain(|name, _| name != "PATH" && is_valid_var_name(name));
 
-    let bin_dir = root.join(".zoi").join("pkgs").join("bin");
     Ok(HookTarget {
         root: root.to_path_buf(),
-        bin_dir: (config.config.local && bin_dir.is_dir()).then_some(bin_dir),
+        bin_dir: project_bin_dir(root, config),
         vars
     })
 }
