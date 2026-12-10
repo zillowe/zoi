@@ -495,8 +495,22 @@ pub fn add_advisory(
 fn read_advisory(path: &Path) -> Result<(types::Advisory, serde_yaml::Value)> {
     let content = fs::read_to_string(path)?;
     let value: serde_yaml::Value = serde_yaml::from_str(&content)?;
-    // Parsed from the text, so errors name the field and line.
-    let advisory: types::Advisory = serde_yaml::from_str(&content)?;
+    let is_temp = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().ends_with("-TEMP.sec.yaml"));
+    let advisory: types::Advisory = match &value {
+        // A new advisory has no ID yet: it is given one by
+        // `generate_metadata`.
+        serde_yaml::Value::Mapping(map)
+            if is_temp && !map.contains_key("id") =>
+        {
+            let mut with_id = map.clone();
+            with_id.insert("id".into(), String::new().into());
+            serde_yaml::from_value(serde_yaml::Value::Mapping(with_id))?
+        }
+        // Parsed from the text, so errors name the field and line.
+        _ => serde_yaml::from_str(&content)?
+    };
     validate_advisory(&advisory)?;
     Ok((advisory, value))
 }

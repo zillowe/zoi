@@ -20,7 +20,7 @@ fn test_registry_init() -> Result<()> {
     assert!(path.join("main").is_dir());
 
     let repo_yaml = fs::read_to_string(path.join("repo.yaml"))?;
-    assert!(repo_yaml.contains("My-Registry"));
+    assert!(repo_yaml.contains("name: \"my-registry\""));
     assert!(repo_yaml.contains(
         "zillowe.qzz.io/docs/zds/zoi/repositories#the-repoyaml-file"
     ));
