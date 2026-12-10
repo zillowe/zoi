@@ -4,6 +4,12 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.34.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.34.1) - 2026-12-10
+
+### 🩹 Bug Fixes
+
+- [`a6114337`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a6114337cf7e9fe8bd8dcf5ed1e6d90cd17382b9) *(system)* Find kernels named after their package, and fail installs that find none
+
 ## [Prod. Release 1.34.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.34.0) - 2026-12-09
 
 ### ✨ Features
