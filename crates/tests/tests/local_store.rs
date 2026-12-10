@@ -312,3 +312,58 @@ fn an_older_whole_package_build_is_not_installed() {
     local::write_manifest(&sample_manifest("whole", "2.0.0")).expect("write");
     assert_eq!(installed_labels("whole"), ["@2.0.0-1"]);
 }
+
+/// The installed-packages index answers as reading the store does, even
+/// when the store changes behind its back: edited in place (same size,
+/// long after being indexed) or removed by hand.
+#[test]
+fn the_installed_index_follows_the_store() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+    let scope = types::Scope::User;
+    let installed = |name: &str| {
+        local::is_package_installed(name, Some("core"), None, scope)
+            .expect("lookup")
+            .map(|m| m.version)
+    };
+
+    local::write_manifest(&sample_manifest("alpha", "1.0.0")).expect("write");
+    local::write_manifest(&sample_manifest("beta", "2.0.0")).expect("write");
+    assert_eq!(installed("alpha").as_deref(), Some("1.0.0"));
+
+    // Past the window in which recent changes are always read again, so
+    // the next lookups are answered from the index.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    assert_eq!(installed("alpha").as_deref(), Some("1.0.0"));
+    assert_eq!(installed("alpha").as_deref(), Some("1.0.0"));
+
+    let version_dir = local::get_package_version_dir(
+        scope, "local", "core", "alpha", "1.0.0-1"
+    )
+    .expect("version dir");
+    let path = version_dir.join("manifest.json");
+    let edited = fs::read_to_string(&path)
+        .expect("read")
+        .replace("\"1.0.0\"", "\"1.0.9\"");
+    fs::write(&path, edited).expect("write");
+    assert_eq!(installed("alpha").as_deref(), Some("1.0.9"));
+
+    fs::remove_dir_all(version_dir.parent().expect("package dir"))
+        .expect("remove");
+    assert_eq!(installed("alpha"), None);
+
+    let request = resolve::PackageRequest {
+        handle: None,
+        repo: None,
+        name: "BETA".to_string(),
+        sub_package: None,
+        version_spec: None
+    };
+    let found = local::find_installed_manifests_matching(&request, scope)
+        .expect("find");
+    assert_eq!(found.len(), 1);
+    let listed = local::get_installed_packages_with_type().expect("list");
+    let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["beta"]);
+}

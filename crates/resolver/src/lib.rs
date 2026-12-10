@@ -4,6 +4,7 @@
 //! installation sources, searching local and remote registries, and managing
 //! installed package manifests.
 
+pub mod installed_index;
 pub mod local;
 pub mod mini_resolve;
 pub mod moved;

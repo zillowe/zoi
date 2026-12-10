@@ -2173,6 +2173,9 @@ fn remove_active_version(
     if legacy_path != manifest_path && legacy_path.exists() {
         fs::remove_file(legacy_path)?;
     }
+    if let Some(package_dir) = version_dir.parent() {
+        local::forget_installed(package_dir);
+    }
 
     // Another sub-package of the same build keeps the version directory,
     // with the package definition they share.

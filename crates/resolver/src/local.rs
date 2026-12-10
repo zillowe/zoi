@@ -268,7 +268,7 @@ fn manifest_file_sub(path: &Path) -> Option<String> {
 }
 
 /// The version directories of a package directory, newest build first.
-fn version_dirs_newest_first(package_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn version_dirs_newest_first(package_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(package_dir) else {
         return Vec::new();
     };
@@ -352,26 +352,29 @@ pub fn get_installed_packages() -> Result<Vec<InstallManifest>> {
     let installed: Vec<InstallManifest> = scopes
         .into_par_iter()
         .map(|scope| {
-            let mut manifests = Vec::new();
+            let mut dirs = Vec::new();
             if let Ok(store_root) = get_store_base_dir(scope)
                 && store_root.exists()
                 && let Ok(entries) = fs::read_dir(store_root)
             {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if !path.is_dir() {
-                        continue;
-                    }
-                    for manifest_path in installed_manifest_paths(&path) {
-                        if let Ok(manifest) =
-                            read_store_manifest(&manifest_path)
-                        {
-                            manifests.push(manifest);
-                        }
+                    if path.is_dir() {
+                        dirs.push(path);
                     }
                 }
             }
-            manifests
+            // Manifests are read in parallel: with their file lists they
+            // are most of the work.
+            dirs.into_par_iter()
+                .flat_map_iter(|dir| {
+                    installed_manifest_paths(&dir).into_iter().filter_map(
+                        |manifest_path| {
+                            read_store_manifest(&manifest_path).ok()
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
         })
         .flatten()
         .collect();
@@ -402,6 +405,40 @@ pub struct InstalledPackage {
 ///
 /// Returns an error if installed packages cannot be retrieved.
 pub fn get_installed_packages_with_type() -> Result<Vec<InstalledPackage>> {
+    // From the installed-packages index when it can be used: these fields
+    // need no manifest read at all.
+    let mut indexed = Some(Vec::new());
+    for scope in [Scope::User, Scope::System, Scope::Project] {
+        let Ok(store_root) = get_store_base_dir(scope) else {
+            continue;
+        };
+        if !store_root.exists() {
+            continue;
+        }
+        if let (Some(all), Some(found)) = (
+            indexed.as_mut(),
+            crate::installed_index::lookup(&store_root, &|_| true)
+        ) {
+            all.extend(found);
+        } else {
+            indexed = None;
+            break;
+        }
+    }
+    if let Some(indexed) = indexed {
+        let mut packages: Vec<InstalledPackage> = indexed
+            .into_iter()
+            .map(|p| InstalledPackage {
+                name: p.name,
+                sub_package: p.sub_package,
+                version: p.version,
+                repo: p.repo,
+                package_type: p.package_type
+            })
+            .collect();
+        packages.sort_by(|a, b| a.name.cmp(&b.name));
+        return Ok(packages);
+    }
     let manifests = get_installed_packages()?;
     Ok(manifests
         .into_iter()
@@ -413,6 +450,14 @@ pub fn get_installed_packages_with_type() -> Result<Vec<InstalledPackage>> {
             package_type: m.package_type
         })
         .collect())
+}
+
+/// Whether a store directory named `dir_name` holds package `name`: store
+/// directories are named `<32-character id>-<name>`.
+fn is_package_dir_of(dir_name: &str, name: &str) -> bool {
+    dir_name
+        .split_once('-')
+        .is_some_and(|(id, rest)| id.len() == 32 && rest == name)
 }
 
 /// Checks if a package is installed in a given scope and returns its manifest
@@ -436,33 +481,60 @@ pub fn is_package_installed(
         return Ok(None);
     }
 
+    let matches =
+        |manifest_name: &str, sub: Option<&str>, manifest_repo: &str| {
+            manifest_name == package_name
+                && sub == sub_package_name
+                && repo.is_none_or(|r| manifest_repo.eq_ignore_ascii_case(r))
+        };
+    // Only the package's own directories (`<id>-<name>`) are looked at; the
+    // index answers which of their manifests match without reading the
+    // others, and the matching one is read from the store.
+    if let Some(indexed) = crate::installed_index::lookup(&store_root, &|dir| {
+        is_package_dir_of(dir, package_name)
+    }) {
+        for candidate in indexed {
+            if !matches(
+                &candidate.name,
+                candidate.sub_package.as_deref(),
+                &candidate.repo
+            ) {
+                continue;
+            }
+            if let Ok(manifest) = read_store_manifest(&candidate.manifest_path)
+                && matches(
+                    &manifest.name,
+                    manifest.sub_package.as_deref(),
+                    &manifest.repo
+                )
+            {
+                return Ok(Some(manifest));
+            }
+        }
+        return Ok(None);
+    }
+
     for entry in fs::read_dir(store_root)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_dir() {
+        if !path.is_dir()
+            || !is_package_dir_of(
+                &entry.file_name().to_string_lossy(),
+                package_name
+            )
+        {
             continue;
         }
-
-        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-            let parts: Vec<&str> = file_name.splitn(2, '-').collect();
-            if parts.len() == 2
-                && parts.get(1) == Some(&package_name)
-                && parts.first().is_some_and(|p| p.len() == 32)
-            {
-                for manifest_path in installed_manifest_paths(&path) {
-                    let Ok(manifest) = read_store_manifest(&manifest_path)
-                    else {
-                        continue;
-                    };
-                    if manifest.name == package_name
-                        && manifest.sub_package.as_deref() == sub_package_name
-                        && repo.is_none_or(|r| {
-                            manifest.repo.eq_ignore_ascii_case(r)
-                        })
-                    {
-                        return Ok(Some(manifest));
-                    }
-                }
+        for manifest_path in installed_manifest_paths(&path) {
+            let Ok(manifest) = read_store_manifest(&manifest_path) else {
+                continue;
+            };
+            if matches(
+                &manifest.name,
+                manifest.sub_package.as_deref(),
+                &manifest.repo
+            ) {
+                return Ok(Some(manifest));
             }
         }
     }
@@ -484,31 +556,41 @@ pub fn get_installed_manifests_in_scope(
         return Ok(Vec::new());
     }
 
-    let mut manifests = Vec::new();
+    let mut dirs = Vec::new();
     for entry in fs::read_dir(store_root)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
-        for manifest_path in installed_manifest_paths(&path) {
-            // One corrupt or half-written manifest must not make every
-            // lookup in this scope (install, uninstall, list, rollback) fail.
-            match read_store_manifest(&manifest_path) {
-                Ok(manifest) => manifests.push(manifest),
-                Err(e) => {
-                    eprintln!(
-                        "{} skipping unreadable install manifest {}: {e}",
-                        "Warning:".yellow(),
-                        manifest_path.display()
-                    );
-                }
-            }
+        if path.is_dir() {
+            dirs.push(path);
         }
     }
 
-    Ok(manifests)
+    // Manifests are read in parallel: with their file lists they are most
+    // of the work.
+    Ok(dirs
+        .into_par_iter()
+        .flat_map_iter(|dir| {
+            installed_manifest_paths(&dir).into_iter().filter_map(
+                |manifest_path| {
+                    // One corrupt or half-written manifest must not make
+                    // every lookup in this scope (install, uninstall, list,
+                    // rollback) fail.
+                    match read_store_manifest(&manifest_path) {
+                        Ok(manifest) => Some(manifest),
+                        Err(e) => {
+                            eprintln!(
+                                "{} skipping unreadable install manifest {}: \
+                                 {e}",
+                                "Warning:".yellow(),
+                                manifest_path.display()
+                            );
+                            None
+                        }
+                    }
+                }
+            )
+        })
+        .collect())
 }
 
 /// Finds installed manifests matching a package request in a specific scope.
@@ -524,24 +606,52 @@ pub fn find_installed_manifests_matching(
     request: &PackageRequest,
     scope: Scope
 ) -> Result<Vec<InstallManifest>> {
+    let matches = |manifest: &InstallManifest| {
+        manifest.name.eq_ignore_ascii_case(&request.name)
+            && manifest.sub_package == request.sub_package
+            && request.handle.as_ref().is_none_or(|handle| {
+                manifest.registry_handle.eq_ignore_ascii_case(handle)
+            })
+            && request
+                .repo
+                .as_ref()
+                .is_none_or(|repo| manifest.repo.eq_ignore_ascii_case(repo))
+            && request.version_spec.as_ref().is_none_or(|version| {
+                manifest.version == *version
+                    || manifest.store_version() == *version
+            })
+    };
+    // The index tells which manifests carry the name, so only those are
+    // read (from the store, the source of truth) instead of every one.
+    let store_root = get_store_base_dir(scope)?;
+    if !store_root.exists() {
+        return Ok(Vec::new());
+    }
+    if let Some(indexed) =
+        crate::installed_index::lookup(&store_root, &|_| true)
+    {
+        let mut found = Vec::new();
+        for candidate in indexed {
+            if !candidate.name.eq_ignore_ascii_case(&request.name) {
+                continue;
+            }
+            match read_store_manifest(&candidate.manifest_path) {
+                Ok(manifest) if matches(&manifest) => found.push(manifest),
+                Ok(_) => {}
+                Err(e) => eprintln!(
+                    "{} skipping unreadable install manifest {}: {e}",
+                    "Warning:".yellow(),
+                    candidate.manifest_path.display()
+                )
+            }
+        }
+        return Ok(found);
+    }
+
     let manifests = get_installed_manifests_in_scope(scope)?;
     Ok(manifests
         .into_iter()
-        .filter(|manifest| {
-            manifest.name.eq_ignore_ascii_case(&request.name)
-                && manifest.sub_package == request.sub_package
-                && request.handle.as_ref().is_none_or(|handle| {
-                    manifest.registry_handle.eq_ignore_ascii_case(handle)
-                })
-                && request
-                    .repo
-                    .as_ref()
-                    .is_none_or(|repo| manifest.repo.eq_ignore_ascii_case(repo))
-                && request.version_spec.as_ref().is_none_or(|version| {
-                    manifest.version == *version
-                        || manifest.store_version() == *version
-                })
-        })
+        .filter(|manifest| matches(manifest))
         .collect())
 }
 
@@ -953,7 +1063,22 @@ pub fn write_manifest(manifest: &InstallManifest) -> Result<()> {
     )?;
     zoi_core::utils::link_latest(&package_dir, &manifest.store_version())?;
 
+    // The installed-packages index is updated in the same step, so the
+    // next lookup need not read the directory again.
+    crate::installed_index::refresh(
+        &get_store_base_dir(manifest.scope)?,
+        &package_dir
+    );
+
     Ok(())
+}
+
+/// Tells the installed-packages index that the manifests in `package_dir`
+/// changed (a sub-package or the package was uninstalled), so the next
+/// lookup reads the directory again. The index would notice anyway; this
+/// spares it the check.
+pub fn forget_installed(package_dir: &Path) {
+    crate::installed_index::forget(package_dir);
 }
 
 /// Returns the path where the package source file should be stored.
