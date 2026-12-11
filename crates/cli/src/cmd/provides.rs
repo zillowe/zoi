@@ -91,7 +91,10 @@ pub fn run(term: &str) -> Result<()> {
 
     let all_results: Vec<(crate::pkg::types::Package, String)> = registries
         .into_par_iter()
-        .filter_map(|handle| db::find_provides(&handle, term).ok())
+        .filter_map(|handle| {
+            crate::pkg::sync::index::prepare_file_search(&handle);
+            db::find_provides(&handle, term).ok()
+        })
         .flatten()
         .collect();
     let all_results = dedup_matches(all_results);

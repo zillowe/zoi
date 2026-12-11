@@ -1,0 +1,975 @@
+//! The published registry index: what a sync needs about every package,
+//! evaluated and looked up once by the registry instead of by every client.
+//!
+//! Without it, a sync evaluates every recipe in Lua and fetches the
+//! `.files`, `.size` and `.hash` of every archive (three requests per
+//! package and sub-package). A registry that publishes an index for the
+//! client's platform spares both: `index/<platform>.jsonl` sits in the
+//! registry's tree, so it arrives with the Git clone or `.zrepo` snapshot
+//! and is covered by the same signature check as the recipes themselves.
+//!
+//! The file lists, which most syncs never need, are a separate file the
+//! index names with its SHA-512: in the tree, or at a URL next to the
+//! archives. They are fetched the first time a command needs them
+//! ([`ensure_file_lists`]: `zoi provides`, `zoi search --files`, `zoi man`).
+//!
+//! Every part is optional. An entry is used only for the recipe it was made
+//! from (its digest must match), a package only when the recipe reads
+//! nothing about the host and the index was made by a Zoi at least as new
+//! as this one, and an archive only when it was looked up. Everything else
+//! is evaluated and fetched as without an index. See `docs/specs.mdx` for
+//! the format.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, anyhow};
+use colored::Colorize;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+use zoi_core::{config, offline, types, utils as core_utils};
+use zoi_db as db;
+
+use crate::IndexContext;
+
+/// The index format this Zoi reads and writes.
+pub const INDEX_FORMAT: u32 = 1;
+
+/// The directory of the registry tree the index lives in.
+pub const INDEX_DIR: &str = "index";
+
+/// The `registry_meta` key holding where the file lists named by the
+/// synced index are, as a [`FileListsLocation`] in JSON.
+pub const FILELISTS_META_KEY: &str = "index_filelists";
+
+/// The `registry_meta` key holding the SHA-512 of the file lists last
+/// loaded into the database.
+pub const FILELISTS_LOADED_META_KEY: &str = "index_filelists_loaded";
+
+/// The largest file-lists file downloaded, compressed.
+const MAX_FILELISTS_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The largest file-lists file read, decompressed.
+const MAX_FILELISTS_JSON_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The zstd level the file lists are compressed with: fixed, so unchanged
+/// lists give the same file (and digest) again.
+const FILELISTS_ZSTD_LEVEL: i32 = 15;
+
+/// How many archive lookups `generate` runs at a time.
+const LOOKUP_JOBS: usize = 16;
+
+/// The index file for `platform`, relative to the registry root.
+#[must_use]
+pub fn index_rel_path(platform: &str) -> String {
+    format!("{INDEX_DIR}/{platform}.jsonl")
+}
+
+/// The first line of an index file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexHeader {
+    /// Format version, [`INDEX_FORMAT`].
+    pub format: u32,
+    /// The platform the packages were evaluated and looked up for.
+    pub platform: String,
+    /// The Zoi that made the index (`zoi <version>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<String>,
+    /// The file lists of the archives, when published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filelists: Option<FileListsRef>
+}
+
+/// Where the file lists are and what they hash to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListsRef {
+    /// Their URL, when they are published outside the registry tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Their path in the registry tree, when they are published in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// SHA-512 of the file (hex).
+    pub sha512: String,
+    /// Size of the file in bytes.
+    pub size: u64
+}
+
+/// One package in an index file (every line after the header).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexEntry {
+    /// The recipe's path, relative to the registry root.
+    pub path: String,
+    /// The recipe's digest (`sha512-<hex>`): the entry is for this recipe
+    /// only.
+    pub recipe: String,
+    /// What the recipe reads about the host while its metadata is
+    /// evaluated: empty when nothing, absent when unknown. Only a package
+    /// whose list is empty is taken from the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_keys: Option<Vec<String>>,
+    /// The evaluated package.
+    pub package: types::Package,
+    /// The published archives, by sub-package (`""` for the package's own
+    /// archive): `null` when none is published, absent when unknown.
+    #[serde(default)]
+    pub archives: BTreeMap<String, Option<ArchiveInfo>>
+}
+
+/// One published archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveInfo {
+    /// The archive's file name.
+    pub name: String,
+    /// Its digest, as its `.hash` publishes it (hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// Download and installed size, from its `.size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(u64, u64)>
+}
+
+/// The file lists of the archives one recipe publishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListEntry {
+    /// The recipe's path, relative to the registry root.
+    pub path: String,
+    /// Package name.
+    pub name: String,
+    /// Package repository.
+    pub repo: String,
+    /// The full version the lists are for (`[epoch_]version-revision`).
+    pub version: String,
+    /// The sub-package the package itself installs, whose list it shares
+    /// (split packages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_sub: Option<String>,
+    /// File lists by sub-package (`""` for the package's own archive).
+    pub files: BTreeMap<String, Vec<String>>
+}
+
+/// The file-lists file, zstd-compressed JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLists {
+    /// Format version, [`INDEX_FORMAT`].
+    pub format: u32,
+    /// The platform of the archives.
+    pub platform: String,
+    /// The lists, by recipe.
+    pub packages: Vec<FileListEntry>
+}
+
+/// A parsed index file.
+#[derive(Debug, Clone)]
+pub struct PublishedIndex {
+    /// The header.
+    pub header: IndexHeader,
+    /// The entries, by recipe path.
+    pub entries: HashMap<String, IndexEntry>,
+    /// Whether the packages in it can stand in for local evaluation: the
+    /// index was made by a Zoi at least as new as this one, which knows
+    /// every recipe field this one does.
+    pub packages_usable: bool
+}
+
+impl PublishedIndex {
+    /// The entry for the recipe at `rel` whose content has `digest`.
+    #[must_use]
+    pub fn entry(&self, rel: &str, digest: &str) -> Option<&IndexEntry> {
+        self.entries.get(rel).filter(|e| e.recipe == digest)
+    }
+}
+
+/// The version of this Zoi.
+fn own_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Whether an index made by `generator` (`zoi <version>`) has packages this
+/// Zoi can use as they are.
+fn generator_is_current(generator: Option<&str>) -> bool {
+    generator
+        .and_then(|g| g.strip_prefix("zoi "))
+        .is_some_and(|v| {
+            zoi_core::version::vercmp(v.trim(), own_version()).is_ge()
+        })
+}
+
+/// Parses an index file. Lines that do not parse are left out (their
+/// recipes are evaluated locally).
+///
+/// # Errors
+///
+/// Returns an error if the header is missing or not for `platform` and this
+/// format.
+pub fn parse_index(text: &str, platform: &str) -> Result<PublishedIndex> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header: IndexHeader = serde_json::from_str(
+        lines.next().ok_or_else(|| anyhow!("the index is empty"))?
+    )?;
+    if header.format != INDEX_FORMAT {
+        return Err(anyhow!(
+            "index format {} is not supported (this Zoi reads {INDEX_FORMAT})",
+            header.format
+        ));
+    }
+    if header.platform != platform {
+        return Err(anyhow!(
+            "the index is for {}, not {platform}",
+            header.platform
+        ));
+    }
+    let entries = lines
+        .filter_map(|line| serde_json::from_str::<IndexEntry>(line).ok())
+        .map(|e| (e.path.clone(), e))
+        .collect();
+    let packages_usable = generator_is_current(header.generator.as_deref());
+    Ok(PublishedIndex {
+        header,
+        entries,
+        packages_usable
+    })
+}
+
+/// Reads the index the registry at `registry_root` publishes for
+/// `platform`; `None` when it publishes none or it cannot be used.
+#[must_use]
+pub fn read_index(
+    registry_root: &Path,
+    platform: &str,
+    verbose: bool
+) -> Option<PublishedIndex> {
+    let path = registry_root.join(index_rel_path(platform));
+    let text = fs::read_to_string(&path).ok()?;
+    match parse_index(&text, platform) {
+        Ok(index) => Some(index),
+        Err(e) => {
+            if verbose {
+                println!(
+                    "{} Not using the registry index {}: {e}",
+                    "Warning:".yellow(),
+                    path.display()
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Writes an index file: the header, then one entry per line, by path.
+fn render_index(
+    header: &IndexHeader,
+    entries: &[IndexEntry]
+) -> Result<String> {
+    let mut out = serde_json::to_string(header)?;
+    out.push('\n');
+    for entry in entries {
+        out.push_str(&serde_json::to_string(entry)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Where file lists are, as recorded for [`ensure_file_lists`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListsLocation {
+    /// A URL or an absolute local path.
+    pub location: String,
+    /// SHA-512 of the file (hex).
+    pub sha512: String,
+    /// Size of the file in bytes.
+    pub size: u64
+}
+
+/// Where the file lists `filelists` names are, for the registry tree at
+/// `registry_root`. `None` for a path that leaves the tree.
+#[must_use]
+pub fn locate_file_lists(
+    registry_root: &Path,
+    filelists: &FileListsRef
+) -> Option<FileListsLocation> {
+    let location = if let Some(url) = &filelists.url {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return None;
+        }
+        url.clone()
+    } else {
+        let rel = Path::new(filelists.path.as_deref()?);
+        let inside = rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !inside {
+            return None;
+        }
+        // The tree may be a link to a local registry: the lists are read
+        // where it points, as the recipes are.
+        let root =
+            fs::canonicalize(registry_root).unwrap_or(registry_root.into());
+        root.join(rel).to_string_lossy().into_owned()
+    };
+    Some(FileListsLocation {
+        location,
+        sha512: filelists.sha512.to_ascii_lowercase(),
+        size: filelists.size
+    })
+}
+
+/// Reads file lists from `location`, checking their size and digest.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be fetched or read, or do not match.
+fn read_file_lists(location: &FileListsLocation) -> Result<FileLists> {
+    let limit = location.size.min(MAX_FILELISTS_BYTES);
+    let bytes = if location.location.starts_with("http://")
+        || location.location.starts_with("https://")
+    {
+        if offline::is_offline() {
+            return Err(anyhow!("Zoi is offline"));
+        }
+        let client = core_utils::get_http_client()?;
+        let response = client.get(&location.location).send()?;
+        if !response.status().is_success() {
+            return Err(anyhow!(
+                "{} answered {}",
+                location.location,
+                response.status()
+            ));
+        }
+        let mut bytes = Vec::new();
+        response.take(limit + 1).read_to_end(&mut bytes)?;
+        bytes
+    } else {
+        let mut bytes = Vec::new();
+        fs::File::open(&location.location)?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        bytes
+    };
+    let digest = format!("sha512-{}", location.sha512);
+    if u64::try_from(bytes.len()).ok() != Some(location.size)
+        || !zoi_core::hash::bytes_match_digest(&bytes, &digest)
+    {
+        return Err(anyhow!(
+            "{} does not match the digest the registry index gives",
+            location.location
+        ));
+    }
+    decode_file_lists(&bytes)
+}
+
+/// Decompresses and parses a file-lists file.
+///
+/// # Errors
+///
+/// Returns an error if it is not valid.
+fn decode_file_lists(bytes: &[u8]) -> Result<FileLists> {
+    let mut json = Vec::new();
+    zstd::stream::read::Decoder::new(bytes)?
+        .take(MAX_FILELISTS_JSON_BYTES)
+        .read_to_end(&mut json)?;
+    let lists: FileLists = serde_json::from_slice(&json)?;
+    if lists.format != INDEX_FORMAT {
+        return Err(anyhow!(
+            "file lists format {} is not supported",
+            lists.format
+        ));
+    }
+    Ok(lists)
+}
+
+/// Records, after a sync of `registry_root` into `conn`, where the file
+/// lists of its index are (or that there are none). `rewritten` tells
+/// whether the sync replaced any package, whose files the lists must then
+/// fill in again.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be written.
+pub fn record_file_lists(
+    conn: &db::Connection,
+    registry_root: &Path,
+    index: Option<&PublishedIndex>,
+    rewritten: bool
+) -> Result<()> {
+    let location = index
+        .and_then(|i| i.header.filelists.as_ref())
+        .and_then(|f| locate_file_lists(registry_root, f));
+    let value = match &location {
+        Some(l) => serde_json::to_string(l)?,
+        None => String::new()
+    };
+    db::set_meta(conn, FILELISTS_META_KEY, &value)?;
+    if rewritten {
+        db::set_meta(conn, FILELISTS_LOADED_META_KEY, "")?;
+    }
+    Ok(())
+}
+
+/// Loads the file lists the last sync of registry `handle` found in its
+/// index into its database, when they are not loaded yet. Returns whether
+/// it loaded them. A registry without published file lists is left alone:
+/// its lists came with the sync.
+///
+/// Commands that search file lists call this first; a failure leaves them
+/// with what the database has.
+///
+/// # Errors
+///
+/// Returns an error if the lists cannot be fetched, do not match their
+/// digest, or cannot be written.
+pub fn ensure_file_lists(handle: &str) -> Result<bool> {
+    let conn = db::open_connection(handle)?;
+    let Some(location) = db::get_meta(&conn, FILELISTS_META_KEY)?
+        .filter(|v| !v.is_empty())
+        .and_then(|v| serde_json::from_str::<FileListsLocation>(&v).ok())
+    else {
+        return Ok(false);
+    };
+    let loaded = db::get_meta(&conn, FILELISTS_LOADED_META_KEY)?;
+    if loaded.as_deref() == Some(location.sha512.as_str()) {
+        return Ok(false);
+    }
+    eprintln!(
+        "{} Fetching the file lists of registry '{handle}'...",
+        "::".bold().blue()
+    );
+    let lists = read_file_lists(&location)?;
+    load_file_lists(conn, handle, &lists)?;
+    let conn = db::open_connection(handle)?;
+    db::set_meta(&conn, FILELISTS_LOADED_META_KEY, &location.sha512)?;
+    db::close_cached_connections();
+    Ok(true)
+}
+
+/// [`ensure_file_lists`] for a command about to search the file lists of
+/// registry `handle`: a failure is reported, and the search goes on with
+/// what the database has.
+pub fn prepare_file_search(handle: &str) {
+    if let Err(e) = ensure_file_lists(handle) {
+        eprintln!(
+            "{} Could not load the file lists of registry '{handle}': {e}",
+            "Warning:".yellow()
+        );
+    }
+}
+
+/// Writes `lists` into the database of registry `handle`: each list
+/// replaces the files of the package row it is for, when that row is for
+/// the same version.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be written.
+fn load_file_lists(
+    mut conn: db::Connection,
+    handle: &str,
+    lists: &FileLists
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    for entry in &lists.packages {
+        let mut targets: Vec<(Option<&str>, &Vec<String>)> = entry
+            .files
+            .iter()
+            .map(|(sub, files)| {
+                (Some(sub.as_str()).filter(|s| !s.is_empty()), files)
+            })
+            .collect();
+        if let Some(main) = &entry.main_sub
+            && let Some(files) = entry.files.get(main)
+        {
+            targets.push((None, files));
+        }
+        for (sub, files) in targets {
+            let Ok(id) =
+                db::get_package_id(&tx, &entry.name, sub, &entry.repo, handle)
+            else {
+                continue;
+            };
+            if db::get_package_full_version(&tx, id)?.as_deref()
+                != Some(entry.version.as_str())
+            {
+                continue;
+            }
+            db::clear_package_files(&tx, id)?;
+            db::index_package_files(&tx, id, files)?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// What [`generate`] does.
+#[derive(Debug, Clone, Default)]
+pub struct IndexOptions {
+    /// The platforms to make an index for.
+    pub platforms: Vec<String>,
+    /// Where the file lists will be published, with `{file}` for their file
+    /// name (and optionally `{platform}`, `{digest}`: the first 16 hex
+    /// digits of their SHA-512). Without it they go in the tree, next to
+    /// the index.
+    pub filelists_url: Option<String>,
+    /// Where to write the file lists when they are published at
+    /// `filelists_url`.
+    pub filelists_out: Option<PathBuf>,
+    /// Recipes (paths relative to the registry root) whose archives are
+    /// looked up again even when the index has them, as after a rebuild.
+    pub refresh: Vec<String>,
+    /// Look every archive up again.
+    pub refresh_all: bool
+}
+
+/// What [`generate`] did for one platform.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlatformReport {
+    /// The platform.
+    pub platform: String,
+    /// Recipes in the index.
+    pub packages: usize,
+    /// Recipes carried over from the previous index unchanged.
+    pub reused: usize,
+    /// Recipes evaluated and looked up again.
+    pub looked_up: usize,
+    /// Recipes whose metadata depends on the host.
+    pub host_dependent: usize,
+    /// The file-lists file written, when there is one.
+    pub filelists: Option<PathBuf>
+}
+
+/// Makes (or brings up to date) the index of the registry at
+/// `registry_root` for each platform of `opts`: `index/<platform>.jsonl`
+/// and its file lists.
+///
+/// Like the client cache it replaces, it is incremental: a recipe whose
+/// digest is unchanged, and whose archives were all found last time, is
+/// carried over without being evaluated or looked up again. Archives not
+/// published yet are looked up on every run until they are.
+///
+/// # Errors
+///
+/// Returns an error if the registry cannot be read or the index cannot be
+/// written.
+pub fn generate(
+    registry_root: &Path,
+    opts: &IndexOptions
+) -> Result<Vec<PlatformReport>> {
+    let repo_config = config::read_repo_config(registry_root)?;
+    let mut recipes: Vec<PathBuf> = WalkDir::new(registry_root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| e.file_name() != ".git")
+        .filter_map(std::result::Result::ok)
+        .filter(|e| {
+            e.file_type().is_file()
+                && e.file_name().to_string_lossy().ends_with(".pkg.lua")
+        })
+        .map(walkdir::DirEntry::into_path)
+        .collect();
+    recipes.sort();
+    let refresh: HashSet<&str> =
+        opts.refresh.iter().map(String::as_str).collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(LOOKUP_JOBS)
+        .build()?;
+    let client = core_utils::get_http_client().ok();
+
+    let mut reports = Vec::new();
+    for platform in &opts.platforms {
+        let ctx = IndexContext {
+            registry_path: registry_root,
+            client,
+            repo_config: Some(&repo_config),
+            platform,
+            published: None
+        };
+        let previous = read_index(registry_root, platform, true);
+        let previous_lists = previous
+            .as_ref()
+            .and_then(|p| p.header.filelists.as_ref())
+            .and_then(|f| locate_file_lists(registry_root, f))
+            .and_then(|l| read_file_lists(&l).ok())
+            .map(|lists| {
+                lists
+                    .packages
+                    .into_iter()
+                    .map(|e| (e.path.clone(), e))
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+
+        let results: Vec<(IndexEntry, Option<FileListEntry>, bool)> = pool
+            .install(|| {
+                recipes
+                    .par_iter()
+                    .filter_map(|path| {
+                        let rel = path
+                            .strip_prefix(registry_root)
+                            .unwrap_or(path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let force =
+                            opts.refresh_all || refresh.contains(rel.as_str());
+                        let before = previous
+                            .as_ref()
+                            .and_then(|p| p.entries.get(&rel))
+                            .map(|e| (e, previous_lists.get(&rel)));
+                        index_entry(&ctx, path, rel, before, force)
+                    })
+                    .collect()
+            });
+
+        let mut report = PlatformReport {
+            platform: platform.clone(),
+            packages: results.len(),
+            ..PlatformReport::default()
+        };
+        let mut entries = Vec::new();
+        let mut lists = Vec::new();
+        for (entry, list, reused) in results {
+            if reused {
+                report.reused += 1;
+            } else {
+                report.looked_up += 1;
+            }
+            if entry.host_keys.as_ref().is_none_or(|k| !k.is_empty()) {
+                report.host_dependent += 1;
+            }
+            entries.push(entry);
+            lists.extend(list);
+        }
+
+        let index_dir = registry_root.join(INDEX_DIR);
+        fs::create_dir_all(&index_dir)?;
+        let filelists = if lists.is_empty() {
+            None
+        } else {
+            let (reference, written) =
+                write_file_lists(registry_root, platform, lists, opts)?;
+            report.filelists = Some(written);
+            Some(reference)
+        };
+        let header = IndexHeader {
+            format: INDEX_FORMAT,
+            platform: platform.clone(),
+            generator: Some(format!("zoi {}", own_version())),
+            filelists
+        };
+        write_atomically(
+            &registry_root.join(index_rel_path(platform)),
+            render_index(&header, &entries)?.as_bytes()
+        )?;
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+/// Writes `data` to `path` through a temporary file renamed into place.
+fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Writes the file lists of `platform`: in the tree, or to
+/// `opts.filelists_out` named after their digest when they are published at
+/// `opts.filelists_url`. Returns their reference and the file written.
+fn write_file_lists(
+    registry_root: &Path,
+    platform: &str,
+    packages: Vec<FileListEntry>,
+    opts: &IndexOptions
+) -> Result<(FileListsRef, PathBuf)> {
+    let lists = FileLists {
+        format: INDEX_FORMAT,
+        platform: platform.to_string(),
+        packages
+    };
+    let json = serde_json::to_vec(&lists)?;
+    let bytes =
+        zstd::stream::encode_all(json.as_slice(), FILELISTS_ZSTD_LEVEL)?;
+    let digest = zoi_core::hash::bytes_digest(&bytes);
+    let sha512 = digest.trim_start_matches("sha512-").to_string();
+    let size = u64::try_from(bytes.len())?;
+    if let Some(template) = &opts.filelists_url {
+        let short = sha512.get(..16).unwrap_or(&sha512);
+        let name = format!("{platform}-{short}.files.json.zst");
+        let out_dir = opts
+            .filelists_out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."));
+        fs::create_dir_all(&out_dir)?;
+        let written = out_dir.join(&name);
+        write_atomically(&written, &bytes)?;
+        let url = template
+            .replace("{file}", &name)
+            .replace("{platform}", platform)
+            .replace("{digest}", short);
+        // Lists published elsewhere do not stay in the tree.
+        let _ =
+            fs::remove_file(registry_root.join(in_tree_file_lists(platform)));
+        return Ok((
+            FileListsRef {
+                url: Some(url),
+                path: None,
+                sha512,
+                size
+            },
+            written
+        ));
+    }
+    let rel = in_tree_file_lists(platform);
+    let written = registry_root.join(&rel);
+    write_atomically(&written, &bytes)?;
+    Ok((
+        FileListsRef {
+            url: None,
+            path: Some(rel),
+            sha512,
+            size
+        },
+        written
+    ))
+}
+
+/// The file lists of `platform` in the tree, relative to its root.
+fn in_tree_file_lists(platform: &str) -> String {
+    format!("{INDEX_DIR}/{platform}.files.json.zst")
+}
+
+/// The full version of `pkg` (`[epoch_]version-revision`).
+pub(crate) fn full_version(pkg: &types::Package) -> String {
+    zoi_core::version::file_version(
+        pkg.epoch,
+        pkg.version.as_deref().unwrap_or("latest"),
+        &pkg.revision
+    )
+}
+
+/// The archives `pkg` publishes, by [`IndexEntry::archives`] key: one per
+/// sub-package for a split package, else its own.
+pub(crate) fn archive_keys(pkg: &types::Package) -> Vec<String> {
+    match &pkg.sub_packages {
+        Some(subs) if !subs.is_empty() => subs.clone(),
+        _ => vec![String::new()]
+    }
+}
+
+/// Whether `pkg` is built for `platform` at all.
+fn builds_for(pkg: &types::Package, platform: &str) -> bool {
+    pkg.platforms.as_ref().is_none_or(|platforms| {
+        platforms.is_empty()
+            || core_utils::is_platform_compatible(platform, platforms)
+    })
+}
+
+/// The index entry (and file lists) of the recipe at `path`, carried over
+/// from `before` when the recipe is unchanged and its archives were all
+/// found, else evaluated and looked up. The flag is `true` when carried
+/// over. `None` when the recipe cannot be read or evaluated.
+fn index_entry(
+    ctx: &IndexContext,
+    path: &Path,
+    rel: String,
+    before: Option<(&IndexEntry, Option<&FileListEntry>)>,
+    force: bool
+) -> Option<(IndexEntry, Option<FileListEntry>, bool)> {
+    let content = fs::read(path).ok()?;
+    let recipe = zoi_core::hash::bytes_digest(&content);
+
+    if !force
+        && let Some((entry, lists)) = before
+        && entry.recipe == recipe
+    {
+        let built = builds_for(&entry.package, ctx.platform);
+        let all_found = archive_keys(&entry.package)
+            .iter()
+            .all(|key| matches!(entry.archives.get(key), Some(Some(_))));
+        let has_lists =
+            lists.is_some_and(|l| l.version == full_version(&entry.package));
+        if !built || (all_found && has_lists) {
+            return Some((entry.clone(), lists.cloned(), true));
+        }
+    }
+
+    // Evaluated with its reads of the host traced: a recipe that read
+    // nothing but its platform is the same everywhere.
+    let (pkg, trace) =
+        crate::parse_recipe_traced(ctx.registry_path, path, ctx.platform)?;
+    let host_keys = Some(trace.host_keys());
+    let mut archives = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    let built = builds_for(&pkg, ctx.platform);
+    for key in archive_keys(&pkg) {
+        if !built {
+            archives.insert(key, None);
+            continue;
+        }
+        let sub = Some(key.as_str()).filter(|k| !k.is_empty());
+        let info = crate::lookup_archive(ctx, &pkg, sub);
+        if !info.found() {
+            // Not published, or unknown (a lookup failed): unknown entries
+            // are left out, so clients look them up themselves.
+            if info.complete {
+                archives.insert(key, None);
+            }
+            continue;
+        }
+        if let Some(list) = info.files {
+            files.insert(key.clone(), list);
+        }
+        archives.insert(
+            key,
+            Some(ArchiveInfo {
+                name: info.name,
+                hash: info.hash,
+                size: info.sizes
+            })
+        );
+    }
+    let lists = (!files.is_empty()).then(|| FileListEntry {
+        path: rel.clone(),
+        name: pkg.name.clone(),
+        repo: pkg.repo.clone(),
+        version: full_version(&pkg),
+        main_sub: pkg.sub_packages.as_ref().filter(|s| !s.is_empty()).map(
+            |_| {
+                pkg.main_subs
+                    .as_ref()
+                    .and_then(|subs| subs.first().cloned())
+                    .unwrap_or_else(|| "main".to_string())
+            }
+        ),
+        files
+    });
+    Some((
+        IndexEntry {
+            path: rel,
+            recipe,
+            host_keys,
+            package: pkg,
+            archives
+        },
+        lists,
+        false
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests for the index format.
+
+    use super::*;
+
+    /// An index entry for a package `name` 1.0-1 with the given archives.
+    fn entry(
+        name: &str,
+        archives: BTreeMap<String, Option<ArchiveInfo>>
+    ) -> IndexEntry {
+        IndexEntry {
+            path: format!("main/{name}/{name}.pkg.lua"),
+            recipe: "sha512-00".into(),
+            host_keys: Some(Vec::new()),
+            package: types::Package {
+                name: name.into(),
+                repo: "main".into(),
+                version: Some("1.0".into()),
+                revision: "1".into(),
+                ..Default::default()
+            },
+            archives
+        }
+    }
+
+    #[test]
+    fn an_index_round_trips_one_entry_per_line() {
+        let header = IndexHeader {
+            format: INDEX_FORMAT,
+            platform: "linux-amd64".into(),
+            generator: Some(format!("zoi {}", own_version())),
+            filelists: None
+        };
+        let mut archives = BTreeMap::new();
+        archives.insert(
+            String::new(),
+            Some(ArchiveInfo {
+                name: "a-1.0-1-linux-amd64.zpa".into(),
+                hash: Some("ab".repeat(64)),
+                size: Some((10, 20))
+            })
+        );
+        let text = render_index(
+            &header,
+            &[entry("a", archives), entry("b", BTreeMap::new())]
+        )
+        .expect("render");
+        assert_eq!(text.lines().count(), 3);
+
+        let index = parse_index(&text, "linux-amd64").expect("parse");
+        assert!(index.packages_usable);
+        assert_eq!(index.entries.len(), 2);
+        assert!(index.entry("main/a/a.pkg.lua", "sha512-00").is_some());
+        assert!(index.entry("main/a/a.pkg.lua", "sha512-01").is_none());
+        assert!(parse_index(&text, "linux-arm64").is_err());
+    }
+
+    #[test]
+    fn an_older_generator_only_lends_its_archives() {
+        assert!(!generator_is_current(Some("zoi 0.1.0")));
+        assert!(!generator_is_current(None));
+        assert!(generator_is_current(Some(&format!(
+            "zoi {}",
+            own_version()
+        ))));
+        assert!(generator_is_current(Some("zoi 999.0.0")));
+    }
+
+    #[test]
+    fn file_lists_outside_the_tree_are_refused() {
+        let root = Path::new("/srv/registry");
+        let reference = |path: &str| FileListsRef {
+            url: None,
+            path: Some(path.into()),
+            sha512: "00".into(),
+            size: 1
+        };
+        assert!(locate_file_lists(root, &reference("../x")).is_none());
+        assert!(locate_file_lists(root, &reference("/etc/x")).is_none());
+        assert!(
+            locate_file_lists(root, &reference("index/a.files.json.zst"))
+                .is_some()
+        );
+        let file_url = FileListsRef {
+            url: Some("file:///etc/passwd".into()),
+            path: None,
+            sha512: "00".into(),
+            size: 1
+        };
+        assert!(locate_file_lists(root, &file_url).is_none());
+    }
+
+    #[test]
+    fn file_lists_round_trip_through_zstd() {
+        let lists = FileLists {
+            format: INDEX_FORMAT,
+            platform: "linux-amd64".into(),
+            packages: vec![FileListEntry {
+                path: "main/a/a.pkg.lua".into(),
+                name: "a".into(),
+                repo: "main".into(),
+                version: "1.0-1".into(),
+                main_sub: None,
+                files: BTreeMap::from([(
+                    String::new(),
+                    vec!["usr/bin/a".to_string()]
+                )])
+            }]
+        };
+        let json = serde_json::to_vec(&lists).expect("json");
+        let bytes = zstd::stream::encode_all(json.as_slice(), 3).expect("zstd");
+        assert_eq!(decode_file_lists(&bytes).expect("decode"), lists);
+    }
+}

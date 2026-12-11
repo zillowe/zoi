@@ -125,6 +125,7 @@ fn resolve_package(term: &str) -> Option<(types::Package, Option<String>)> {
     registry_handles(&config)
         .into_iter()
         .find_map(|handle| {
+            crate::pkg::sync::index::prepare_file_search(&handle);
             db::find_provides(&handle, term)
                 .ok()?
                 .into_iter()
@@ -345,6 +346,7 @@ pub fn resolve_package_for_man(
 
     let config = crate::pkg::config::read_config()?;
     for handle in registry_handles(&config) {
+        crate::pkg::sync::index::prepare_file_search(&handle);
         if let Ok(results) = db::find_provides(&handle, term)
             && let Some(result) = results.first()
         {

@@ -25,6 +25,7 @@ use zoi_db as db;
 use zoi_install::util as install_util;
 use zoi_lua::parser as lua_parser;
 
+pub mod index;
 pub mod zrepo;
 
 /// Whether registries are cloned with their full Git history; see
@@ -129,6 +130,15 @@ fn refresh_registry_db(
         .as_ref()
         .and_then(|rc| rc.advisory_prefix.clone());
     let platform = core_utils::get_platform().unwrap_or_default();
+    // The index the registry publishes for this platform, if any: it came
+    // with the (verified) tree, so it is trusted like the recipes.
+    let published = index::read_index(registry_path, &platform, verbose);
+    if verbose && let Some(published) = &published {
+        println!(
+            "Using the registry's index for {platform} ({} packages).",
+            published.entries.len()
+        );
+    }
 
     let has_size_tpl = repo_config
         .as_ref()
@@ -178,7 +188,8 @@ fn refresh_registry_db(
         registry_path,
         client,
         repo_config: repo_config.as_ref(),
-        platform: &platform
+        platform: &platform,
+        published: published.as_ref()
     };
 
     let indexed: Vec<(db::IndexCacheEntry, bool)> = pkg_files
@@ -228,12 +239,14 @@ fn refresh_registry_db(
     // and packages whose recipe is gone are removed. Unchanged packages keep
     // their rows, file lists and search entries as they are.
     let mut stale = db::list_indexed_packages(&tx).unwrap_or_default();
+    let mut rewritten = false;
     for (pkg, entry, reused) in &parsed_results {
         let key = (pkg.name.clone(), pkg.repo.clone());
         let present = stale.remove(&key);
         if *reused && present {
             continue;
         }
+        rewritten = true;
         if present {
             db::delete_indexed_package(&tx, &pkg.name, &pkg.repo)?;
         }
@@ -334,6 +347,15 @@ fn refresh_registry_db(
         db::delete_indexed_package(&tx, name, repo)?;
     }
 
+    // The file lists of packages the index described are loaded when a
+    // command needs them (`index::ensure_file_lists`).
+    let _ = index::record_file_lists(
+        &tx,
+        registry_path,
+        published.as_ref(),
+        rewritten
+    );
+
     db::clear_advisories(&tx)?;
     for (advisory, repo) in parsed_advisories {
         let _ = db::update_advisory(&tx, &advisory, &repo, registry_handle);
@@ -361,7 +383,9 @@ struct IndexContext<'a> {
     /// The registry's `repo.yaml`.
     repo_config: Option<&'a types::RepoConfig>,
     /// The platform archives are looked up for.
-    platform: &'a str
+    platform: &'a str,
+    /// The index the registry publishes for the platform, if any.
+    published: Option<&'a index::PublishedIndex>
 }
 
 /// Indexes one recipe: reuses the cached result when the recipe and
@@ -381,8 +405,22 @@ fn index_recipe(
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
+    // The registry's index entry for exactly this recipe, if it has one.
+    let published = ctx.published.and_then(|index| {
+        index
+            .entry(&rel, &zoi_core::hash::bytes_digest(&content))
+            .map(|entry| (index, entry))
+    });
     let mut fingerprint_input = content;
     fingerprint_input.extend_from_slice(ctx.platform.as_bytes());
+    // A changed index entry (an archive published since) is used at once.
+    if let Some((index, entry)) = published {
+        fingerprint_input.push(u8::from(index.packages_usable));
+        fingerprint_input
+            .extend(serde_json::to_vec(&entry.host_keys).unwrap_or_default());
+        fingerprint_input
+            .extend(serde_json::to_vec(&entry.archives).unwrap_or_default());
+    }
     let fingerprint = zoi_core::hash::bytes_digest(&fingerprint_input);
 
     let cached = cache.get(&rel).filter(|e| e.fingerprint == fingerprint);
@@ -393,36 +431,52 @@ fn index_recipe(
         return Some((entry.clone(), true));
     }
 
-    let pkg = match cached.and_then(|e| {
-        serde_json::from_str::<types::Package>(&e.package_json).ok()
+    // The index's package stands in for evaluating the recipe when the
+    // recipe reads nothing about the host and the index's Zoi knows every
+    // field this one does.
+    let from_index = published
+        .filter(|(index, entry)| {
+            index.packages_usable
+                && entry.host_keys.as_ref().is_some_and(Vec::is_empty)
+        })
+        .map(|(_, entry)| entry.package.clone());
+    let pkg = match from_index.or_else(|| {
+        cached.and_then(|e| {
+            serde_json::from_str::<types::Package>(&e.package_json).ok()
+        })
     }) {
         Some(pkg) => pkg,
         None => parse_recipe(ctx.registry_path, path)?
     };
+    // Its archives stand in for looking them up when they are for the
+    // same build.
+    let published_archives = published
+        .map(|(_, entry)| entry)
+        .filter(|entry| {
+            entry.package.name == pkg.name
+                && index::full_version(&entry.package)
+                    == index::full_version(&pkg)
+                && index::archive_keys(&entry.package)
+                    == index::archive_keys(&pkg)
+        })
+        .map(|entry| &entry.archives);
 
     // A split package publishes one archive per sub-package (and no plain
     // one), so their file lists and sizes are looked up instead.
     let split_subs = pkg.sub_packages.clone().unwrap_or_default();
     let mut complete = true;
     let mut lookup = |sub: Option<&str>| {
-        let files = fetch_archive_info(ctx, &pkg, sub, |p| p.files.as_ref());
-        let sizes = fetch_archive_info(ctx, &pkg, sub, |p| p.size.as_ref());
-        let hash = fetch_archive_info(ctx, &pkg, sub, |p| p.hash.as_ref());
-        complete &= files.is_ok() && sizes.is_ok() && hash.is_ok();
-        let files = files.ok().flatten().map(|text| {
-            text.lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-        });
-        let sizes =
-            sizes.ok().flatten().and_then(|text| parse_size_file(&text));
-        let archive_name = archive_file_name(ctx, &pkg, sub);
-        let hash = hash
-            .ok()
-            .flatten()
-            .and_then(|text| parse_hash_file(&text, archive_name.as_deref()));
-        (files, sizes, hash)
+        if let Some(info) = published_archives
+            .and_then(|archives| archives.get(sub.unwrap_or("")))
+        {
+            // From the index; the file list comes with its file lists.
+            return info.as_ref().map_or((None, None, None), |info| {
+                (None, info.size, info.hash.clone())
+            });
+        }
+        let found = lookup_archive(ctx, &pkg, sub);
+        complete &= found.complete;
+        (found.files, found.sizes, found.hash)
     };
     let (files, sizes, hash) = if split_subs.is_empty() {
         lookup(None)
@@ -466,6 +520,32 @@ fn parse_recipe(registry_path: &Path, path: &Path) -> Option<types::Package> {
         true
     )
     .ok()?;
+    fill_repo(registry_path, path, &mut pkg);
+    Some(pkg)
+}
+
+/// Parses a recipe for `platform`, like [`parse_recipe`], with what it
+/// read from the host while it was evaluated.
+fn parse_recipe_traced(
+    registry_path: &Path,
+    path: &Path,
+    platform: &str
+) -> Option<(types::Package, zoi_lua::trace::EvalTrace)> {
+    let (mut pkg, trace) = lua_parser::parse_lua_package_traced(
+        &path.to_string_lossy(),
+        platform,
+        None,
+        None,
+        true
+    )
+    .ok()?;
+    fill_repo(registry_path, path, &mut pkg);
+    Some((pkg, trace))
+}
+
+/// Fills in `pkg`'s repository from the recipe's path under the registry
+/// when the recipe does not name one.
+fn fill_repo(registry_path: &Path, path: &Path, pkg: &mut types::Package) {
     if pkg.repo.is_empty()
         && let Ok(rel_path) = path.strip_prefix(registry_path)
         && let Some(parent) = rel_path.parent()
@@ -480,7 +560,72 @@ fn parse_recipe(registry_path: &Path, path: &Path) -> Option<types::Package> {
         }
         pkg.repo = repo_path;
     }
-    Some(pkg)
+}
+
+/// What looking up one published archive found.
+struct ArchiveLookup {
+    /// The archive's file name: as its `.hash` names it, else as the
+    /// registry's URL template does.
+    name: String,
+    /// Its file list (`.files`).
+    files: Option<Vec<String>>,
+    /// Its download and installed size (`.size`).
+    sizes: Option<(u64, u64)>,
+    /// Its digest (`.hash`).
+    hash: Option<String>,
+    /// Whether every lookup got an answer (found, or HTTP 404).
+    complete: bool
+}
+
+impl ArchiveLookup {
+    /// Whether anything about the archive was found: it is published.
+    fn found(&self) -> bool {
+        self.files.is_some() || self.sizes.is_some() || self.hash.is_some()
+    }
+}
+
+/// Fetches the `.files`, `.size` and `.hash` published next to the
+/// package's archive (sub-package `sub`'s, when given).
+fn lookup_archive(
+    ctx: &IndexContext,
+    pkg: &types::Package,
+    sub: Option<&str>
+) -> ArchiveLookup {
+    let files = fetch_archive_info(ctx, pkg, sub, |p| p.files.as_ref());
+    let sizes = fetch_archive_info(ctx, pkg, sub, |p| p.size.as_ref());
+    let hash = fetch_archive_info(ctx, pkg, sub, |p| p.hash.as_ref());
+    let complete = files.is_ok() && sizes.is_ok() && hash.is_ok();
+    let files = files.ok().flatten().map(|text| {
+        text.lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+    });
+    let sizes = sizes.ok().flatten().and_then(|text| parse_size_file(&text));
+    let expected = archive_file_name(ctx, pkg, sub);
+    let hash_text = hash.ok().flatten();
+    let hash = hash_text
+        .as_deref()
+        .and_then(|text| parse_hash_file(text, expected.as_deref()));
+    // `sha512sum` output names the file it hashed: the archive actually
+    // published (an older build is named after the plain version).
+    let named = hash_text.as_deref().and_then(|text| {
+        text.split_whitespace()
+            .nth(1)
+            .map(|n| n.trim_start_matches('*').to_string())
+            .filter(|n| {
+                Path::new(n)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zpa"))
+            })
+    });
+    ArchiveLookup {
+        name: named.or(expected).unwrap_or_default(),
+        files,
+        sizes,
+        hash,
+        complete
+    }
 }
 
 /// The `repo.yaml` URL template `pick` selects from the main archive link.

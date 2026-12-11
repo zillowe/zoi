@@ -10,7 +10,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+/// The `SQLite` connection the functions here take, for callers that hold
+/// one (a sync's transaction, a loader writing several rows).
+pub use rusqlite::Connection;
+use rusqlite::{OpenFlags, OptionalExtension, params};
 use zoi_core::types;
 use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
 
@@ -928,6 +931,32 @@ pub fn set_package_sizes(
         params![archive_size as i64, installed_size as i64, package_id]
     )?;
     Ok(())
+}
+
+/// The full version (`[epoch_]version-revision`) of the package row `id`,
+/// or `None` when there is no such row or it has no version.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn get_package_full_version(
+    conn: &Connection,
+    id: i64
+) -> Result<Option<String>> {
+    let row: Option<(Option<String>, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT version, epoch, revision FROM packages WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        )
+        .optional()?;
+    Ok(row.and_then(|(version, epoch, revision)| {
+        Some(zoi_core::version::file_version(
+            u32::try_from(epoch.unwrap_or(0)).unwrap_or(0),
+            &version?,
+            revision.as_deref().unwrap_or("")
+        ))
+    }))
 }
 
 /// Updates the archive hash for a package.

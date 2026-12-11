@@ -628,8 +628,16 @@ instead of writing.
 *init* [_PATH_]::
   Initialize a new registry layout (default: current directory).
 
-*generate-metadata*, *gen-meta*::
-  Generate `packages.json` and `advisories.json` for a registry.
+*generate-metadata*, *gen-meta* [*--index*=_PLATFORM_]... [*--filelists-url*=_URL_ *--filelists-out*=_DIR_] [*--refresh*=_RECIPE_]... [*--refresh-all*]::
+  Generate `packages.json` and `advisories.json` for a registry. With
+  *--index*, also write `index/<platform>.jsonl` for each platform: every
+  package evaluated, with its archives' hash and sizes, so a sync needs
+  neither to evaluate recipes nor to fetch each archive's `.hash`, `.size`
+  and `.files`. The archives' file lists go to
+  `index/<platform>.files.json.zst`, or with *--filelists-url* (where
+  `{file}` is their name) to *--filelists-out*, to be uploaded there. Only
+  changed recipes and archives not published yet are looked up again;
+  *--refresh* looks up a recipe's archives again after a rebuild.
 
 *check*, *lint*, *audit*::
   Validate registry integrity and package definitions.

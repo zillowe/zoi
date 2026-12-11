@@ -464,6 +464,7 @@ fn run_file_search(
 
     let mut results = Vec::new();
     for handle in registries {
+        crate::pkg::sync::index::prepare_file_search(&handle);
         if let Ok(res) = crate::pkg::db::search_files(&handle, term) {
             results.extend(res);
         }

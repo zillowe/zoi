@@ -24,9 +24,33 @@ pub enum RegistryCommands {
         #[arg(default_value = ".")]
         path: std::path::PathBuf
     },
-    /// Generate metadata files (packages.json and advisories.json)
+    /// Generate metadata files (packages.json and advisories.json), and
+    /// with --index the per-platform index clients sync from
     #[command(alias = "gen-meta")]
-    GenerateMetadata,
+    GenerateMetadata {
+        /// Also write index/<PLATFORM>.jsonl, the evaluated packages and
+        /// their published archives, for this platform (repeatable). Looks
+        /// up the .hash, .size and .files of archives not in the previous
+        /// index
+        #[arg(long = "index", value_name = "PLATFORM")]
+        index: Vec<String>,
+        /// Publish the file lists at this URL instead of in the tree:
+        /// `{file}` is their file name (`{platform}`, `{digest}` also work).
+        /// They are written to --filelists-out, to be uploaded there
+        #[arg(long, value_name = "URL", requires = "index")]
+        filelists_url: Option<String>,
+        /// Where to write file lists published at --filelists-url
+        #[arg(long, value_name = "DIR", requires = "filelists_url")]
+        filelists_out: Option<std::path::PathBuf>,
+        /// Look up the archives of this recipe again, even when the index
+        /// has them (after a rebuild; path relative to the registry,
+        /// repeatable)
+        #[arg(long, value_name = "RECIPE", requires = "index")]
+        refresh: Vec<String>,
+        /// Look up every archive again
+        #[arg(long, requires = "index")]
+        refresh_all: bool
+    },
     /// Check registry integrity and validate packages
     #[command(aliases = ["lint", "audit"])]
     Check,
@@ -76,8 +100,27 @@ pub fn run(args: RegistryCommand) -> Result<()> {
     let registry_root = std::path::Path::new(".");
     match args.command {
         RegistryCommands::Init { path } => crate::pkg::registry::init(&path),
-        RegistryCommands::GenerateMetadata => {
-            crate::pkg::registry::generate_metadata(registry_root)
+        RegistryCommands::GenerateMetadata {
+            index,
+            filelists_url,
+            filelists_out,
+            refresh,
+            refresh_all
+        } => {
+            crate::pkg::registry::generate_metadata(registry_root)?;
+            if index.is_empty() {
+                return Ok(());
+            }
+            generate_index(
+                registry_root,
+                &crate::pkg::sync::index::IndexOptions {
+                    platforms: index,
+                    filelists_url,
+                    filelists_out,
+                    refresh,
+                    refresh_all
+                }
+            )
         }
         RegistryCommands::Check => crate::pkg::registry::check(registry_root),
         RegistryCommands::AddPackage { name, repo } => {
@@ -98,6 +141,33 @@ pub fn run(args: RegistryCommand) -> Result<()> {
             build_zrepo(&path, output.as_deref(), sign.as_deref())
         }
     }
+}
+
+/// Writes the registry's per-platform index and reports what it did.
+///
+/// # Errors
+///
+/// Returns an error if the index cannot be written.
+fn generate_index(
+    registry_root: &std::path::Path,
+    opts: &crate::pkg::sync::index::IndexOptions
+) -> Result<()> {
+    println!("{} Generating the registry index...", "::".bold().blue());
+    for report in crate::pkg::sync::index::generate(registry_root, opts)? {
+        println!(
+            "   {}: {} packages ({} unchanged, {} looked up, {} evaluated on \
+             each host)",
+            report.platform.cyan(),
+            report.packages,
+            report.reused,
+            report.looked_up,
+            report.host_dependent
+        );
+        if let Some(lists) = &report.filelists {
+            println!("   file lists: {}", lists.display());
+        }
+    }
+    Ok(())
 }
 
 /// Builds a `.zrepo` snapshot of a registry directory.

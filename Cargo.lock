@@ -4961,6 +4961,7 @@ dependencies = [
  "indicatif",
  "rayon",
  "reqwest",
+ "serde",
  "serde_json",
  "tar",
  "tempfile",
@@ -4972,6 +4973,7 @@ dependencies = [
  "zoi-install",
  "zoi-lua",
  "zoi-project",
+ "zstd",
  "zync-rs",
 ]
 
