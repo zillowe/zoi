@@ -267,7 +267,8 @@ fn pins_match_the_package_name_in_any_case() {
 
     pin::write_pinned_packages(&[pin::PinnedPackage {
         source: "Tool".to_string(),
-        version: "1.0.0".to_string()
+        version: "1.0.0".to_string(),
+        kind: pin::LockKind::Keep
     }])
     .expect("pin");
     assert!(pin::is_pinned("tool").expect("pins"));

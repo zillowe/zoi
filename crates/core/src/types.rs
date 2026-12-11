@@ -657,7 +657,11 @@ pub struct Package {
     /// sub-package that ships it. When absent, ELF files are fully stripped
     /// and no debug sub-package is produced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub debug: Option<DebugConfig>
+    pub debug: Option<DebugConfig>,
+    /// Upstream files the build needs, fetched, verified and placed in the
+    /// build directory before `prepare()` (see [`crate::source`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::source::Source>
 }
 
 /// Name of the sub-package that carries split-off debug information.
@@ -1093,6 +1097,61 @@ impl DependencyGroup {
         }
     }
 
+    /// Returns the recommended (weak) dependencies.
+    pub fn recommends(&self) -> &[String] {
+        match self {
+            DependencyGroup::Simple(_) => &[],
+            DependencyGroup::Complex(group) => group.recommends.as_slice()
+        }
+    }
+
+    /// Returns the packages this group's package supplements.
+    pub fn supplements(&self) -> &[String] {
+        match self {
+            DependencyGroup::Simple(_) => &[],
+            DependencyGroup::Complex(group) => group.supplements.as_slice()
+        }
+    }
+
+    /// The recommended dependencies for `sub_package`: the group's own,
+    /// then the sub-package's.
+    pub fn resolve_recommends(&self, sub_package: Option<&str>) -> Vec<String> {
+        let mut result = self.recommends().to_vec();
+        if let DependencyGroup::Complex(group) = self
+            && let Some(sub) = sub_package
+            && let Some(sub_group) =
+                group.sub_packages.as_ref().and_then(|m| m.get(sub))
+        {
+            for dep in sub_group.recommends() {
+                if !result.contains(dep) {
+                    result.push(dep.clone());
+                }
+            }
+        }
+        result
+    }
+
+    /// What `sub_package` supplements: the group's own entries, then the
+    /// sub-package's.
+    pub fn resolve_supplements(
+        &self,
+        sub_package: Option<&str>
+    ) -> Vec<String> {
+        let mut result = self.supplements().to_vec();
+        if let DependencyGroup::Complex(group) = self
+            && let Some(sub) = sub_package
+            && let Some(sub_group) =
+                group.sub_packages.as_ref().and_then(|m| m.get(sub))
+        {
+            for dep in sub_group.supplements() {
+                if !result.contains(dep) {
+                    result.push(dep.clone());
+                }
+            }
+        }
+        result
+    }
+
     /// Returns a cloned list of required dependencies.
     pub fn get_required_simple(&self) -> Vec<String> {
         match self {
@@ -1179,6 +1238,16 @@ pub struct ComplexDependencyGroup {
     /// Optional individual dependencies.
     #[serde(default)]
     pub optional: Vec<String>,
+    /// Weak dependencies: installed with the package by default (not with
+    /// `--no-recommends`), and left out, without failing, when they cannot
+    /// be installed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommends: Vec<String>,
+    /// Reverse weak dependencies: this package is installed (as if
+    /// recommended) whenever a transaction includes a package one of these
+    /// entries names, such as a language pack for a desktop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplements: Vec<String>,
     /// Sub-package specific dependencies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_packages: Option<HashMap<String, DependencyGroup>>

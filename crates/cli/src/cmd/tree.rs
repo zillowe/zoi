@@ -53,7 +53,7 @@ pub fn run(package_names: &[String]) -> Result<()> {
                     continue;
                 };
                 if source.contains(&node.pkg.name) {
-                    print_node(&graph, pkg_id, "", true, &mut visited)?;
+                    print_node(&graph, pkg_id, "", true, false, &mut visited)?;
                 }
             }
         }
@@ -62,12 +62,14 @@ pub fn run(package_names: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Recursively prints a node in the dependency tree.
+/// Recursively prints a node in the dependency tree; `recommended` marks
+/// a dependency that is only recommended (or a supplement).
 fn print_node(
     graph: &resolver::DependencyGraph,
     pkg_id: &str,
     prefix: &str,
     is_last: bool,
+    recommended: bool,
     visited: &mut HashSet<String>
 ) -> Result<()> {
     let node = graph
@@ -91,8 +93,14 @@ fn print_node(
         "".normal()
     };
 
+    let weak_mark = if recommended {
+        " (recommended)".dimmed()
+    } else {
+        "".normal()
+    };
     println!(
-        "{prefix}{connector}{pkg_display}{repeated_mark} {version_display}"
+        "{prefix}{connector}{pkg_display}{repeated_mark} \
+         {version_display}{weak_mark}"
     );
 
     if is_repeated {
@@ -108,11 +116,15 @@ fn print_node(
         for (i, child_id) in sorted_children.iter().enumerate() {
             let new_prefix =
                 format!("{}{}", prefix, if is_last { "    " } else { "│   " });
+            let weak = graph
+                .recommended
+                .contains(&(pkg_id.to_string(), (*child_id).clone()));
             print_node(
                 graph,
                 child_id,
                 &new_prefix,
                 i == child_count - 1,
+                weak,
                 visited
             )?;
         }
@@ -208,7 +220,13 @@ fn reverse_index()
             if let Some(version) = entry.version {
                 versions.insert(id.clone(), version);
             }
-            for dep_str in &entry.runtime {
+            // A boolean dependency counts for each package it may need.
+            let terms: Vec<String> = entry
+                .runtime
+                .iter()
+                .flat_map(|d| crate::pkg::dependencies::dependency_terms(d))
+                .collect();
+            for dep_str in &terms {
                 let Ok(dep) =
                     crate::pkg::dependencies::parse_dependency_string(dep_str)
                 else {

@@ -155,7 +155,8 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             nodes: missing_nodes.clone(),
             adj: graph.adj.clone(),
             host_provided: graph.host_provided.clone(),
-            private: graph.private.clone()
+            private: graph.private.clone(),
+            recommended: graph.recommended.clone()
         };
         install::preflight::check_graph(
             &to_install,

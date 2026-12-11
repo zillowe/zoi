@@ -91,6 +91,7 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `sandbox`        | `table`                        | Configuration for Linux-native Bubblewrap isolation. See the [Sandboxing Apps](/docs/zds/zoi/guides/sandboxing) guide.                                                                                                                                                                                                                                                                               |
 | `completions`    | `list`                         | Optional: the shell completion files the package stages with `zshell`, as `{ shell = "bash", filename = "my-tool" }` tables. Zoi records the files `zshell` stages by itself, so uninstalling or rolling back removes and restores their links either way.                                                                                                                                          |
 | `debug`          | `table`                        | How ELF files are stripped at build time, and whether the removed debug information ships as a `<name>:debug` sub-package. See [Stripping and Debug Sub-packages](#stripping-and-debug-sub-packages).                                                                                                                                                                                                |
+| `sources`        | `list`                         | Upstream files the build needs (tarballs, patches), each pinned with `sha512`/`sha256` and optionally signed. Zoi downloads, verifies and unpacks them into `BUILD_DIR` before `prepare()`. See [Declarative Sources](#declarative-sources).
 
 ### Host-provided Dependencies
 
@@ -161,6 +162,74 @@ On ZoiOS, and on hosts that provide the library, the directory stays empty and t
 
 `zoi package build` also records, in each archive, the symbol versions its programs and libraries need from libraries they do not ship (such as `GLIBC_2.38` from `libc.so.6`). On a system other than ZoiOS, once every archive is downloaded and before anything is installed, Zoi checks each needed library where the programs would load it from (the private library directory first, then the host's library directories): that copy must define every version recorded. Otherwise it stops and lists the packages, libraries and missing versions, with the command to update the host's package where a `compat` table names it. This also catches a host library that kept its file name but changed its versions. A library Zoi cannot find, or that defines no versions, is not judged. Archives built before this was recorded install as before.
 
+### Declarative Sources
+
+Instead of downloading with `curl` in `prepare()`, checking `sha512sum -c` and calling `verifySignature()`, a recipe can list its sources in `metadata`, as a PKGBUILD's `source=()`, `sha512sums=()` and `validpgpkeys=()` or a spec file's `Source0` with `%gpgverify`. Zoi then fetches them itself, so the recipe needs no `curl` or `gpg` build dependency:
+
+```lua
+local version = ZOI.VERSION or "2.4.0"
+
+metadata({
+  name = "acl",
+  -- ...
+  sources = {
+    {
+      -- Mirrors, tried in order.
+      url = {
+        "https://download.savannah.nongnu.org/releases/acl/acl-" .. version .. ".tar.xz",
+        "https://download-mirror.savannah.gnu.org/releases/acl/acl-" .. version .. ".tar.xz",
+      },
+      sha512 = "d81737abe566...",
+      -- `.sig` appended to each URL; signed by this key (keys/pgp/<FPR>.asc).
+      sig = ".sig",
+      keys = { "259B3792B3D6D319212CC4DCD5BF9FEB0313653A" },
+    },
+    -- A file beside the recipe, copied into BUILD_DIR.
+    { path = "patches/0001-fix.patch" },
+  },
+})
+
+-- acl-2.4.0/ is already unpacked in BUILD_DIR here.
+function build()
+  cmd([[cd "acl-$VER" && ./configure --prefix=/usr && make]], { check = true, env = { VER = version } })
+end
+```
+
+Plain Lua builds the URLs (`version` comes from `ZOI.VERSION`, so `--version-override` and `nvchecker` updates work): there are no `{version}` templates.
+
+Each entry takes:
+
+| Field              | Type                  | Description                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------ | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`              | `string` \| `list`    | Where to download it: one URL or mirrors tried in order. `https` (plain `http` works, and `zoi package doctor` warns). Set `url` or `path`.                                                                                                                                                                                                                         |
+| `path`             | `string`              | A file or directory beside the recipe, relative to its directory (`${pkgluadir}`). Absolute paths, `..` and symlinks leading out of the recipe's directory are refused.                                                                                                                                                                                            |
+| `name`             | `string`              | The file name it is saved as (also `filename`). Defaults to the last component of the first URL, or of `path`.                                                                                                                                                                                                                                                    |
+| `sha512`, `sha256` | `string`              | The expected digest, as hex. **Required for `url` sources** (there is no `SKIP`); optional for `path` files, which ship with the recipe; not allowed for directories. With both, both are checked. A mismatch fails the build, naming the expected and actual digest.                                                                                                  |
+| `sig`              | `string` \| `list`    | A detached signature (`.sig`, `.asc`, `.sign`): a URL, a path beside the recipe, or a suffix such as `".sig"` appended to every `url` (or to `path`). With several, the first that verifies counts.                                                                                                                                                               |
+| `keys`             | `list`                | The keys a good signature may come from (one is enough): a full fingerprint, looked up beside the recipe as `keys/pgp/<FINGERPRINT>.asc` (or `keys/<FINGERPRINT>.asc`, which must hold that key), then in Zoi's keyring and built-in keys; a key file beside the recipe (`keys/upstream.asc`); an inline armored key; a URL (trusted on first use, so `doctor` warns); or a keyring key name. Required with `sig`. |
+| `sig_decompressed` | `boolean`             | The signature covers the decompressed file (kernel.org signs `linux-x.tar`, not `linux-x.tar.xz`). `.gz`, `.xz`, `.bz2` and `.zst` are decompressed while verifying, never written out.                                                                                                                                                                           |
+| `extract`          | `boolean` \| `string` | Tarballs (`.tar`, `.tar.gz`/`.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`) and `.zip` files are unpacked into `BUILD_DIR` by default, as `tar -xf` would. `false` keeps the file as it is; a string unpacks into that subdirectory of `BUILD_DIR`.                                                                                                                     |
+| `keep`             | `boolean`             | Also keep an unpacked archive's file in `BUILD_DIR` (it is not kept by default, so source bundles do not carry it twice).                                                                                                                                                                                                                                       |
+| `platforms`        | `list`                | Only fetch it when building for these platforms (as `metadata.platforms`), e.g. a per-architecture pre-compiled binary.                                                                                                                                                                                                                                         |
+| `types`            | `list`                | Only fetch it for these build types (`source`, `pre-compiled`).                                                                                                                                                                                                                                                                                                   |
+
+Unknown fields are an error, so a misspelt `sig` or `sha512` never silently skips a check.
+
+What happens on `zoi package build` (and `zoi package bundle`):
+
+1. Before `prepare()`, each source that applies to the platform and build type is fetched and its progress shown (`downloading`, `cached`, `verified`, `good signature`). URL sources go to the source cache, `~/.cache/zoi/archives/sources/<algo>-<hex>`, keyed by digest, so rebuilds (and other recipes with the same tarball) do not download them again, and an interrupted download resumes. With `--offline`, sources must be in that cache.
+2. Every digest is checked; a mismatch is a hard error and nothing is cached.
+3. A signature is verified with Sequoia under its standard policy, which Zoi never relaxes. A key bound only with SHA-1 self-signatures, which Sequoia rejects, makes every signature fail with a message saying so: drop `sig` and `keys` and rely on the pinned digest, verifying the release once by other means. `zoi package doctor` reports such keys before you build.
+4. Archives are unpacked into `BUILD_DIR` (or copied there), then `prepare()` runs: it is left for patching and other setup, and can be omitted.
+
+The `SOURCES` table maps each source's name to where it went: the file in `BUILD_DIR`, or the directory an archive was unpacked into (`SOURCES["fix.patch"]`, `SOURCES["acl-2.4.0.tar.xz"]`).
+
+The source bundle (`.zsa`) holds the unpacked (and prepared) sources, so building from a bundle downloads nothing. `path` sources are bundled with the recipe's directory anyway.
+
+`zoi package doctor`, `zoi helper validate` and `zoi package lint --recipe` check `sources` without downloading anything: a `url` or `path` on each, a well-formed digest on every URL source, supported URL schemes, paths inside the recipe's directory, `sig` and `keys` together, keys that resolve and that Sequoia's policy accepts, unique names and a valid `extract`.
+
+Recipes that fetch in `prepare()` keep working unchanged; both styles can be mixed.
+
 ### Licensing
 
 The `license` field in Zoi metadata is used for both documentation and policy enforcement. It supports the following formats:
@@ -204,13 +273,21 @@ dependencies({
   },
   -- Dependencies needed to run the package
   runtime = {
-    required = { "native:openssl" },
-    optional = { "zoi:my-plugin:Provides extra features" }
+    required = {
+      "native:openssl",
+      -- a boolean dependency: either one, an installed one first
+      "(zoi:@core/pipewire or zoi:@core/pulseaudio):audio server",
+    },
+    optional = { "zoi:my-plugin:Provides extra features" },
+    -- installed by default, skipped with --no-recommends or when unavailable
+    recommends = { "zoi:@core/my-app-docs" },
   }
 })
 ```
 
 Local package definitions may be declared relative to the current `.pkg.lua`, for example `"zoi:./helper.pkg.lua"` or `"zoi:../shared/utility"`. Directory sources must resolve to a conventional `<directory>/<directory-name>.pkg.lua` file or contain exactly one `.pkg.lua` definition.
+
+Runtime dependencies may also be boolean expressions in parentheses (`or`, `and`, `with`, `if ... else`, `unless ... else`), and a group may list weak dependencies in `recommends` and the packages it is pulled in for in `supplements`. See [Boolean Dependencies](/docs/zds/zoi/dependencies#boolean-dependencies) and [Weak Dependencies](/docs/zds/zoi/dependencies#weak-dependencies-recommends-and-supplements). `zoi package doctor` checks both.
 
 ---
 
@@ -227,9 +304,9 @@ These functions define the imperative steps for building your package. Zoi calls
 
 ### `prepare()`
 
-This function runs first. Its main job is to fetch all necessary source code, binaries, or other assets and place them inside the temporary `BUILD_DIR`.
+This function runs first. Its main job is to fetch all necessary source code, binaries, or other assets and place them inside the temporary `BUILD_DIR`. Sources declared in `metadata.sources` are already there, verified and unpacked, when it runs (see [Declarative Sources](#declarative-sources)), so with them `prepare()` only patches or sets up, or is left out.
 
-- **Common tasks:** Cloning git repos, downloading release archives, extracting files.
+- **Common tasks:** Applying patches, cloning git repos, downloading what `sources` cannot describe.
 
 ### `build()`
 
@@ -275,6 +352,7 @@ When Zoi executes your script, it provides a rich environment of global variable
 | `STAGING_DIR` | `string` | The absolute path to the staging directory. Only set in `package()` and `test()`; `zcp` operations stage into it.                                                                                                                                    |
 | `BUILD_TYPE`  | `string` | The build type specified by the user (e.g. `"source"`, `"pre-compiled"`).                                                                                                                                                                            |
 | `SUBPKG`      | `string` | For split packages, the name of the sub-package currently being packaged: set in `package()`, `test()` and `uninstall()`, `nil` in `prepare()` and `build()` and for non-split packages.                                                             |
+| `SOURCES`     | `table`  | The declared `sources`, by name: where each was placed in `BUILD_DIR` (the file, or the directory an archive was unpacked into). Set in `prepare()`, `build()`, `package()` and `test()`. |
 
 ### Helper Functions
 

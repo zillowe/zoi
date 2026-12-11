@@ -54,7 +54,8 @@ const MAIN_HELP_TEMPLATE: &str = "\
                                   dependencies that are no longer needed
   \x1b[32mmark, m\x1b[0m             Modify the installation reason of a \
                                   package
-  \x1b[32mpin\x1b[0m                 Pin a package to a specific version
+  \x1b[32mpin\x1b[0m                 Lock a package's version, hold it to a \
+                                  range, or forbid it
   \x1b[32munpin\x1b[0m               Unpin a package, allowing it to be updated
 
 \x1b[1;33mQuery & Inspection:\x1b[0m
@@ -183,6 +184,24 @@ pub struct Cli {
         global = true
     )]
     pub offline: bool,
+
+    /// Leave out recommended packages and supplements.
+    #[arg(
+        long = "no-recommends",
+        help = "Leave out recommended packages and supplements",
+        global = true
+    )]
+    pub no_recommends: bool,
+
+    /// Pick a dependency in the options groups that list it.
+    #[arg(
+        long = "choose",
+        value_name = "PACKAGE",
+        help = "Pick this dependency in any options group that lists it (by \
+                name, source or dependency string); repeatable",
+        global = true
+    )]
+    pub choose: Vec<String>,
 
     /// Additional directory to search for .zpa archives.
     #[arg(
@@ -426,13 +445,29 @@ enum Commands {
         purl: bool
     },
 
-    /// Pin a package to a specific version
+    /// Lock a package: keep its version, hold it to a range, or forbid it
+    #[command(long_about = "Locks a package for every operation that \
+                            resolves packages (install, update, \
+                            dependencies): `zoi pin foo` keeps the installed \
+                            version, `zoi pin foo 1.2` keeps 1.2, `zoi pin \
+                            'foo@<2'` or `zoi pin foo --max 1.9` allows only \
+                            that range, and `zoi pin --forbid foo` never \
+                            installs it. A plan that needs anything else \
+                            fails and names the lock. `zoi pin list` (or \
+                            `zoi pin`) shows the locks; `zoi unpin foo` \
+                            removes one.")]
     Pin {
-        /// The package identifier.
+        /// The package (`foo`, `foo@<2`), or `list` to show the locks.
         #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package: String,
-        /// The version to pin the package to
-        version: String
+        package: Option<String>,
+        /// The version to keep (default: the installed one)
+        version: Option<String>,
+        /// Allow no version past this one
+        #[arg(long, value_name = "VERSION", conflicts_with_all = ["version", "forbid"])]
+        max: Option<String>,
+        /// Never install the package
+        #[arg(long, conflicts_with_all = ["version", "max"])]
+        forbid: bool
     },
 
     /// Find which package provides a specific command or file
@@ -1198,6 +1233,12 @@ pub fn run() -> anyhow::Result<()> {
 
     let is_offline = cli.offline || config.offline_mode;
     crate::pkg::offline::set_offline(is_offline);
+    crate::pkg::install::pubgrub::set_solver_options(
+        crate::pkg::install::pubgrub::SolverOptions {
+            no_recommends: cli.no_recommends,
+            choose: cli.choose.clone()
+        }
+    );
 
     // - Always installs the local panic hook so crashes land in
     //   `$XDG_STATE_HOME/zoi/crash/*.zoicrash`.
@@ -1426,9 +1467,28 @@ pub fn run() -> anyhow::Result<()> {
                 raw,
                 purl
             } => cmd::show::run(&package_name, raw, purl),
-            Commands::Pin { package, version } => {
-                cmd::pin::run(&package, &version, cli.yes)
-            }
+            Commands::Pin {
+                package,
+                version,
+                max,
+                forbid
+            } => match package.as_deref() {
+                Some("list") | None
+                    if version.is_none() && max.is_none() && !forbid =>
+                {
+                    cmd::pin::list()
+                }
+                Some(package) => cmd::pin::run_lock(
+                    package,
+                    &cmd::pin::LockRequest {
+                        version: version.as_deref(),
+                        max: max.as_deref(),
+                        forbid
+                    },
+                    cli.yes
+                ),
+                None => Err(anyhow::anyhow!("Name a package to pin."))
+            },
             Commands::Provides { term } => cmd::provides::run(&term),
             Commands::Tree { packages, reverse } => {
                 if reverse {

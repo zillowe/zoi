@@ -6,10 +6,11 @@ use std::path::Path;
 use colored::Colorize;
 use pubgrub::{Dependencies, DependencyProvider, Ranges};
 use rusqlite::params;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use thiserror::Error;
 use zoi_core::types;
 use zoi_db as db;
+use zoi_deps::DepExpr;
 use zoi_resolver::resolve;
 
 /// Parses a package key from the `pkgs_v2` section of a `zoi.lua` file.
@@ -130,8 +131,51 @@ fn normalize_local_dependency(
     Ok(normalized)
 }
 
+/// The name of the solver packages that stand for a choice between the
+/// alternatives of an `or` dependency (see [`PkgName::is_virtual`]).
+pub const ANY_OF: &str = "$any";
+
+impl PkgName {
+    /// Whether this is the solver's root (the request itself).
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        self.name == "$root"
+    }
+
+    /// Whether this stands for an `or` dependency rather than a package:
+    /// its versions are its alternatives, numbered from 1, and each version
+    /// depends on what that alternative needs.
+    #[must_use]
+    pub fn is_virtual(&self) -> bool {
+        self.name == ANY_OF
+    }
+
+    /// The names a condition (`if`/`unless`) or a supplement entry can
+    /// match this package by: `name`, and `name:sub` for a sub-package,
+    /// lowercase.
+    fn presence_keys(&self) -> Vec<String> {
+        let name = self.name.to_ascii_lowercase();
+        match &self.sub_package {
+            Some(sub) => {
+                vec![format!("{name}:{}", sub.to_ascii_lowercase()), name]
+            }
+            None => vec![name]
+        }
+    }
+}
+
 impl Display for PkgName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_root() {
+            return write!(f, "the request");
+        }
+        if self.is_virtual() {
+            return write!(
+                f,
+                "one of {}",
+                self.sub_package.as_deref().unwrap_or_default()
+            );
+        }
         if let Some(source) = &self.explicit_source {
             return write!(f, "{source}");
         }
@@ -300,7 +344,196 @@ pub enum ZoiSolverError {
     Anyhow(#[from] anyhow::Error),
     /// Other miscellaneous errors.
     #[error("Other error: {0}")]
-    Other(String)
+    Other(String),
+    /// The solve ran past its time limit (see
+    /// [`ZoiDependencyProvider::deadline`]).
+    #[error("the solver ran out of time")]
+    Cancelled
+}
+
+/// Choices the command line makes for every resolution in this run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SolverOptions {
+    /// Leave out recommended packages and supplements
+    /// (`--no-recommends`).
+    pub no_recommends: bool,
+    /// Dependencies to pick in `options` groups (`--choose`): a group
+    /// takes those of its entries that one of these names, as written
+    /// (`zoi:@core/foo`), as a source (`@core/foo`) or by package name
+    /// (`foo`).
+    pub choose: Vec<String>
+}
+
+/// The options set by [`set_solver_options`].
+static SOLVER_OPTIONS: std::sync::Mutex<Option<SolverOptions>> =
+    std::sync::Mutex::new(None);
+
+/// Sets the options every resolution in this process uses.
+pub fn set_solver_options(options: SolverOptions) {
+    *SOLVER_OPTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(options);
+}
+
+/// The options set by [`set_solver_options`]; `ZOI_NO_RECOMMENDS=1` also
+/// turns recommendations off.
+#[must_use]
+pub fn solver_options() -> SolverOptions {
+    let mut options = SOLVER_OPTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_default();
+    if std::env::var("ZOI_NO_RECOMMENDS").is_ok_and(|v| v == "1") {
+        options.no_recommends = true;
+    }
+    options
+}
+
+/// What a dependency expression asks of the solver, for one package.
+#[derive(Debug, Clone, Default)]
+pub struct Lowered {
+    /// Solver packages (real or [`PkgName::is_virtual`]) and their ranges.
+    pub deps: FxHashMap<PkgName, Ranges<SemVersion>>,
+    /// Other managers' dependency strings (`native:openssl`).
+    pub external: Vec<String>
+}
+
+impl Lowered {
+    /// Adds `other`'s requirements; ranges on the same package intersect.
+    fn merge(&mut self, other: Lowered) {
+        for (name, range) in other.deps {
+            match self.deps.get_mut(&name) {
+                Some(existing) => *existing = existing.intersection(&range),
+                None => {
+                    self.deps.insert(name, range);
+                }
+            }
+        }
+        for dep in other.external {
+            if !self.external.contains(&dep) {
+                self.external.push(dep);
+            }
+        }
+    }
+}
+
+/// The keys of every installed package, for preferring installed
+/// alternatives and evaluating conditions (see
+/// [`PkgName::presence_keys`]).
+fn installed_keys() -> FxHashSet<String> {
+    let mut keys = FxHashSet::default();
+    if let Ok(installed) =
+        zoi_resolver::local::get_installed_packages_with_type()
+    {
+        for pkg in installed {
+            let name = pkg.name.to_ascii_lowercase();
+            if let Some(sub) = &pkg.sub_package {
+                keys.insert(format!("{name}:{}", sub.to_ascii_lowercase()));
+            }
+            keys.insert(name);
+        }
+    }
+    keys
+}
+
+/// The keys a dependency term matches (see [`PkgName::presence_keys`]):
+/// `name:sub` when it names a sub-package, else `name`. `None` for another
+/// manager's package or a term that cannot be read.
+fn term_key(term: &str) -> Option<String> {
+    let dep = zoi_deps::parse_dependency_string(term).ok()?;
+    if dep.manager != "zoi" {
+        return None;
+    }
+    let req = resolve::parse_source_string(dep.package).ok()?;
+    let name = req.name.to_ascii_lowercase();
+    Some(match req.sub_package.filter(|s| !s.is_empty()) {
+        Some(sub) => format!("{name}:{}", sub.to_ascii_lowercase()),
+        None => name
+    })
+}
+
+/// Whether the condition `expr` holds when the packages with the keys
+/// `present` are installed or being installed. A term holds when its
+/// package (and sub-package, if it names one) is present; versions in
+/// conditions are not compared.
+#[must_use]
+pub fn condition_holds<S: std::hash::BuildHasher>(
+    expr: &DepExpr,
+    present: &std::collections::HashSet<String, S>
+) -> bool {
+    match expr {
+        DepExpr::Term(term) => {
+            term_key(term).is_some_and(|k| present.contains(&k))
+        }
+        DepExpr::Or(items) => items.iter().any(|i| condition_holds(i, present)),
+        DepExpr::And(items) | DepExpr::With(items) => {
+            items.iter().all(|i| condition_holds(i, present))
+        }
+        DepExpr::If {
+            then,
+            condition,
+            otherwise
+        } => {
+            if condition_holds(condition, present) {
+                condition_holds(then, present)
+            } else {
+                otherwise
+                    .as_ref()
+                    .is_some_and(|o| condition_holds(o, present))
+            }
+        }
+        DepExpr::Unless {
+            then,
+            condition,
+            otherwise
+        } => {
+            if condition_holds(condition, present) {
+                otherwise
+                    .as_ref()
+                    .is_some_and(|o| condition_holds(o, present))
+            } else {
+                condition_holds(then, present)
+            }
+        }
+    }
+}
+
+/// Whether the `--choose` value `choice` names the options-group entry
+/// `dep`: as written (`zoi:@core/foo:desc`), as its package
+/// (`@core/foo`, `@core/foo:sub`) or by the package's name (`foo`,
+/// `foo:sub`).
+#[must_use]
+pub fn choice_names(choice: &str, dep: &str) -> bool {
+    if choice == dep {
+        return true;
+    }
+    let Ok(parsed) = zoi_deps::parse_dependency_string(dep) else {
+        return false;
+    };
+    if choice == parsed.package {
+        return true;
+    }
+    if parsed.manager != "zoi" {
+        return choice == format!("{}:{}", parsed.manager, parsed.package);
+    }
+    term_key(dep).is_some_and(|key| key.eq_ignore_ascii_case(choice))
+}
+
+/// Reads a dependency entry as an expression: a boolean dependency's, or
+/// a plain string as a single term.
+///
+/// # Errors
+///
+/// Returns an error if a boolean dependency is malformed.
+fn entry_expr(entry: &str) -> Result<DepExpr, ZoiSolverError> {
+    if zoi_deps::is_rich_dependency(entry) {
+        zoi_deps::parse_rich_dependency(entry)
+            .map(|rich| rich.expr)
+            .map_err(|e| ZoiSolverError::Dependency(e.to_string()))
+    } else {
+        Ok(DepExpr::Term(entry.to_string()))
+    }
 }
 
 /// Adapts Zoi's package and registry model to the `PubGrub` SAT solver.
@@ -364,7 +597,85 @@ pub struct ZoiDependencyProvider {
         RefCell<FxHashMap<String, (PkgName, Ranges<SemVersion>)>>,
     /// Each package's available versions (see [`Self::get_versions`]),
     /// kept for the solve: the solver asks every time it picks a version.
-    versions: RefCell<FxHashMap<PkgName, Vec<SemVersion>>>
+    versions: RefCell<FxHashMap<PkgName, Vec<SemVersion>>>,
+    /// The command line's choices (`--no-recommends`, `--choose`).
+    pub options: SolverOptions,
+    /// The locks (`zoi pin`) the solve respects.
+    pub locks: Vec<zoi_core::pin::PinnedPackage>,
+    /// The packages a lock took versions away from, with the lock: named
+    /// when the solve fails.
+    pub lock_hits: RefCell<FxHashMap<PkgName, zoi_core::pin::PinnedPackage>>,
+    /// The alternatives of each `or` dependency (see
+    /// [`PkgName::is_virtual`]): what each needs, or `None` when it cannot
+    /// be resolved (a package that does not exist).
+    pub virtuals: RefCell<FxHashMap<PkgName, Vec<Option<Lowered>>>>,
+    /// Dependencies that are only recommended (parent, dependency): the
+    /// solve leaves them out instead of failing over them.
+    pub weak_edges: RefCell<FxHashSet<(PkgName, PkgName)>>,
+    /// Recommended dependencies left out after they made the solve fail.
+    pub dropped_weak: FxHashSet<(PkgName, PkgName)>,
+    /// Packages present besides the installed ones and the request, for
+    /// conditions: what earlier solves of this request picked.
+    pub extra_present: FxHashSet<String>,
+    /// Each condition evaluated during the solve, with its result.
+    pub conditions: RefCell<Vec<(DepExpr, bool)>>,
+    /// The installed packages' keys, read when first needed.
+    installed: std::cell::OnceCell<FxHashSet<String>>,
+    /// The packages added because they supplement a package in the
+    /// solution, with that package when it is known.
+    pub supplement_parents: FxHashMap<PkgName, Option<PkgName>>,
+    /// Each `options` group asked about, by package and group name, with
+    /// its entries: the choices failing solves may suggest instead.
+    pub option_groups:
+        RefCell<FxHashMap<(String, String), (bool, Vec<String>)>>,
+    /// Do not print warnings (the solves that look for suggested fixes).
+    pub silent: bool,
+    /// Give up past this instant (see [`ZoiSolverError::Cancelled`]).
+    pub deadline: Option<std::time::Instant>,
+    /// While positive, failures to resolve a dependency are expected (an
+    /// `or` alternative or a recommendation) and not printed.
+    quiet_depth: std::cell::Cell<u32>,
+    /// The packages of the synced registries that supplement others, with
+    /// what they supplement, read when first needed.
+    supplements: std::cell::OnceCell<Vec<(String, Vec<DepExpr>)>>
+}
+
+/// The packages of every synced registry that supplement others: each as
+/// a source (`#handle@repo/name[:sub]`) with the expressions it
+/// supplements.
+pub fn registry_supplements() -> Vec<(String, Vec<DepExpr>)> {
+    let Ok(config) = zoi_core::config::read_config() else {
+        return Vec::new();
+    };
+    let handles = config
+        .default_registry
+        .iter()
+        .chain(&config.added_registries)
+        .map(|registry| registry.handle.clone())
+        .filter(|handle| !handle.is_empty());
+    let mut out = Vec::new();
+    for handle in handles {
+        let Ok(entries) = db::list_supplements(&handle) else {
+            continue;
+        };
+        for entry in entries {
+            let source = match &entry.sub_package {
+                Some(sub) => {
+                    format!("#{handle}@{}/{}:{sub}", entry.repo, entry.name)
+                }
+                None => format!("#{handle}@{}/{}", entry.repo, entry.name)
+            };
+            let exprs: Vec<DepExpr> = entry
+                .supplements
+                .iter()
+                .filter_map(|s| entry_expr(s).ok())
+                .collect();
+            if !exprs.is_empty() {
+                out.push((source, exprs));
+            }
+        }
+    }
+    out
 }
 
 /// Whether `req` names a channel (`stable`, `lts`, `latest`): those are
@@ -587,8 +898,388 @@ impl ZoiDependencyProvider {
             chosen_cache: RefCell::new(FxHashMap::default()),
             option_choices: RefCell::new(FxHashMap::default()),
             dependency_targets: RefCell::new(FxHashMap::default()),
-            versions: RefCell::new(FxHashMap::default())
+            versions: RefCell::new(FxHashMap::default()),
+            options: solver_options(),
+            locks: zoi_core::pin::get_pinned_packages().unwrap_or_default(),
+            lock_hits: RefCell::new(FxHashMap::default()),
+            virtuals: RefCell::new(FxHashMap::default()),
+            weak_edges: RefCell::new(FxHashSet::default()),
+            dropped_weak: FxHashSet::default(),
+            extra_present: FxHashSet::default(),
+            conditions: RefCell::new(Vec::new()),
+            installed: std::cell::OnceCell::new(),
+            supplement_parents: FxHashMap::default(),
+            option_groups: RefCell::new(FxHashMap::default()),
+            silent: false,
+            deadline: None,
+            quiet_depth: std::cell::Cell::new(0),
+            supplements: std::cell::OnceCell::new()
         })
+    }
+
+    /// After a solve that picked `solution`: whether a condition evaluated
+    /// during it would now come out differently, because a package the
+    /// solve picked makes it hold (or no longer hold). The picked packages
+    /// are added to [`Self::extra_present`] either way, so the next solve
+    /// sees them.
+    pub fn update_conditions(&mut self, solution: &[PkgName]) -> bool {
+        for name in solution {
+            self.extra_present.extend(name.presence_keys());
+        }
+        if self.conditions.borrow().is_empty() {
+            return false;
+        }
+        let present = self.present();
+        self.conditions.borrow().iter().any(|(condition, was)| {
+            condition_holds(condition, &present) != *was
+        })
+    }
+
+    /// Adds, as recommended requests, the packages that supplement one in
+    /// `solution` and are not in it yet; returns whether any was added.
+    /// Nothing is added with `--no-recommends`, and a supplement that once
+    /// made the solve fail is not added again.
+    pub fn add_supplements(&mut self, solution: &[PkgName]) -> bool {
+        if self.options.no_recommends {
+            return false;
+        }
+        let candidates = self.supplements.get_or_init(registry_supplements);
+        if candidates.is_empty() {
+            return false;
+        }
+        let mut keys: FxHashMap<String, &PkgName> = FxHashMap::default();
+        for name in solution.iter().filter(|n| !n.is_virtual()) {
+            for key in name.presence_keys() {
+                keys.entry(key).or_insert(name);
+            }
+        }
+        let present: FxHashSet<String> = keys.keys().cloned().collect();
+        let mut added = Vec::new();
+        for (source, exprs) in candidates {
+            let Some(trigger) =
+                exprs.iter().find(|e| condition_holds(e, &present))
+            else {
+                continue;
+            };
+            let root = PkgName {
+                name: "$root".to_string(),
+                sub_package: None,
+                repo: String::new(),
+                registry: String::new(),
+                explicit_source: None
+            };
+            let Ok((name, _)) =
+                self.quietly(|| self.dependency_target(source, &root))
+            else {
+                continue;
+            };
+            if solution.contains(&name)
+                || self.root_deps.contains_key(&name)
+                || self.dropped_weak.contains(&(root, name.clone()))
+            {
+                continue;
+            }
+            // The package the trigger names, as the supplement's parent.
+            let parent = trigger
+                .terms()
+                .iter()
+                .filter_map(|t| term_key(t))
+                .find_map(|k| keys.get(&k).map(|p| (*p).clone()));
+            added.push((name, parent));
+        }
+        let any = !added.is_empty();
+        for (name, parent) in added {
+            self.supplement_parents.insert(name.clone(), parent);
+            self.root_deps.insert(name, Ranges::full());
+        }
+        any
+    }
+
+    /// Whether `name` is a recommended (weak) dependency of `parent` in
+    /// the last solve, or a supplement `$root` requests.
+    #[must_use]
+    pub fn is_weak(&self, parent: &PkgName, name: &PkgName) -> bool {
+        (parent.is_root() && self.supplement_parents.contains_key(name))
+            || self
+                .weak_edges
+                .borrow()
+                .contains(&(parent.clone(), name.clone()))
+    }
+
+    /// Forgets what the last solve worked out from the current inputs
+    /// (dependencies, `or` alternatives, conditions), before solving again
+    /// with changed ones: a recommendation dropped, a condition that now
+    /// holds, a supplement added. What does not depend on them (versions,
+    /// dependency targets, option choices) is kept.
+    pub fn reset_solve(&self) {
+        self.deps_cache.borrow_mut().clear();
+        self.chosen_cache.borrow_mut().clear();
+        self.virtuals.borrow_mut().clear();
+        self.weak_edges.borrow_mut().clear();
+        self.conditions.borrow_mut().clear();
+    }
+
+    /// Prints a warning, unless this solve is silent or the failure is
+    /// expected (see [`Self::quiet_depth`]).
+    fn warn(&self, message: &str) {
+        if !self.silent && self.quiet_depth.get() == 0 {
+            eprintln!("{} {message}", "::".bold().red());
+        }
+    }
+
+    /// Runs `f` with dependency failures not printed (see
+    /// [`Self::quiet_depth`]).
+    fn quietly<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.quiet_depth.set(self.quiet_depth.get() + 1);
+        let result = f();
+        self.quiet_depth
+            .set(self.quiet_depth.get().saturating_sub(1));
+        result
+    }
+
+    /// The lock on `package`, if one applies to it.
+    #[must_use]
+    pub fn lock_for(
+        &self,
+        package: &PkgName
+    ) -> Option<&zoi_core::pin::PinnedPackage> {
+        if package.is_root() || package.is_virtual() {
+            return None;
+        }
+        self.locks.iter().find(|lock| lock.is_for(&package.name))
+    }
+
+    /// The keys of the installed packages (read once).
+    fn installed(&self) -> &FxHashSet<String> {
+        self.installed.get_or_init(installed_keys)
+    }
+
+    /// The keys of the packages a condition sees as present: the installed
+    /// ones, the requested ones, and what earlier solves picked.
+    fn present(&self) -> FxHashSet<String> {
+        let mut present = self.installed().clone();
+        for name in self.root_deps.keys() {
+            present.extend(name.presence_keys());
+        }
+        present.extend(self.extra_present.iter().cloned());
+        present
+    }
+
+    /// Evaluates the condition of an `if`/`unless` dependency, and records
+    /// it so a later solve can tell whether it changed.
+    fn holds(&self, condition: &DepExpr) -> bool {
+        let result = condition_holds(condition, &self.present());
+        self.conditions
+            .borrow_mut()
+            .push((condition.clone(), result));
+        result
+    }
+
+    /// The solver package an `or` dependency of `package` stands for. Its
+    /// key is the expression, with the declaring recipe when a term is a
+    /// relative path (which resolves against it).
+    fn virtual_name(expr: &DepExpr, package: &PkgName) -> PkgName {
+        let text = expr.to_string();
+        let relative = expr
+            .terms()
+            .iter()
+            .any(|t| t.contains("./") || t.contains("../"));
+        let key = match (&package.explicit_source, relative) {
+            (Some(parent), true) => format!("{text} [{parent}]"),
+            _ => text
+        };
+        PkgName {
+            name: ANY_OF.to_string(),
+            sub_package: Some(key),
+            repo: String::new(),
+            registry: String::new(),
+            explicit_source: None
+        }
+    }
+
+    /// The Zoi source a dependency string names, with a relative path made
+    /// absolute against `package`'s recipe; `None` for another manager's
+    /// package.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the string cannot be parsed or a relative path
+    /// cannot be resolved.
+    fn zoi_source(
+        dep_str: &str,
+        package: &PkgName
+    ) -> Result<Option<String>, ZoiSolverError> {
+        let dep_req =
+            zoi_deps::parse_dependency_string(dep_str).map_err(|e| {
+                ZoiSolverError::Dependency(format!(
+                    "parse fail for '{dep_str}': {e}"
+                ))
+            })?;
+        if dep_req.manager != "zoi" {
+            return Ok(None);
+        }
+        let mut dep_source = dep_req.package.to_string();
+        if let Some(version) = &dep_req.version_str {
+            dep_source.push('@');
+            dep_source.push_str(version);
+        }
+        normalize_local_dependency(
+            &dep_source,
+            package.explicit_source.as_deref()
+        )
+        .map(Some)
+        .map_err(|error| {
+            ZoiSolverError::Dependency(format!(
+                "normalize local dependency fail for '{}': {}",
+                dep_req.package, error
+            ))
+        })
+    }
+
+    /// What the dependency expression `expr` of `package` asks of the
+    /// solver: each Zoi term becomes a requirement, another manager's term
+    /// an external dependency, an `or` a choice between its alternatives
+    /// (see [`PkgName::is_virtual`]), and an `if`/`unless` the branch its
+    /// condition selects.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a term cannot be parsed or resolved.
+    pub fn lower(
+        &self,
+        expr: &DepExpr,
+        package: &PkgName
+    ) -> Result<Lowered, ZoiSolverError> {
+        let mut lowered = Lowered::default();
+        match expr {
+            DepExpr::Term(term) => match Self::zoi_source(term, package)? {
+                Some(source) => {
+                    let (name, range) =
+                        self.dependency_target(&source, package)?;
+                    lowered.deps.insert(name, range);
+                }
+                None => lowered.external.push(term.clone())
+            },
+            DepExpr::And(items) | DepExpr::With(items) => {
+                for item in items {
+                    lowered.merge(self.lower(item, package)?);
+                }
+            }
+            DepExpr::Or(items) => {
+                let name = Self::virtual_name(expr, package);
+                if !self.virtuals.borrow().contains_key(&name) {
+                    let alternatives = self.quietly(|| {
+                        items
+                            .iter()
+                            .map(|item| self.lower(item, package).ok())
+                            .collect::<Vec<_>>()
+                    });
+                    self.virtuals
+                        .borrow_mut()
+                        .insert(name.clone(), alternatives);
+                }
+                lowered.deps.insert(name, Ranges::full());
+            }
+            DepExpr::If {
+                then,
+                condition,
+                otherwise
+            } => {
+                if self.holds(condition) {
+                    lowered = self.lower(then, package)?;
+                } else if let Some(otherwise) = otherwise {
+                    lowered = self.lower(otherwise, package)?;
+                }
+            }
+            DepExpr::Unless {
+                then,
+                condition,
+                otherwise
+            } => {
+                if !self.holds(condition) {
+                    lowered = self.lower(then, package)?;
+                } else if let Some(otherwise) = otherwise {
+                    lowered = self.lower(otherwise, package)?;
+                }
+            }
+        }
+        Ok(lowered)
+    }
+
+    /// Whether the solver could pick a version of `name` in `range` (for a
+    /// virtual package, whether any alternative resolved).
+    fn available(&self, name: &PkgName, range: &Ranges<SemVersion>) -> bool {
+        self.get_versions(name)
+            .is_ok_and(|versions| versions.iter().any(|v| range.contains(v)))
+    }
+
+    /// The recommended dependencies of `package` (its sub-packages', for a
+    /// split package requested whole, as for [`Self::resolve_for_package`]).
+    fn recommends_for(
+        &self,
+        deps: &types::Dependencies,
+        package: &PkgName,
+        version: &str
+    ) -> Vec<String> {
+        let Some(runtime) = &deps.runtime else {
+            return Vec::new();
+        };
+        let subs = match &package.sub_package {
+            Some(sub) => vec![Some(sub.clone())],
+            None => match runtime {
+                types::DependencyGroup::Complex(c)
+                    if c.sub_packages
+                        .as_ref()
+                        .is_some_and(|m| !m.is_empty()) =>
+                {
+                    self.default_subs(package, version)
+                        .into_iter()
+                        .map(Some)
+                        .collect()
+                }
+                _ => vec![None]
+            }
+        };
+        let mut out: Vec<String> = Vec::new();
+        for sub in subs {
+            for dep in runtime.resolve_recommends(sub.as_deref()) {
+                if !out.contains(&dep) {
+                    out.push(dep);
+                }
+            }
+        }
+        out
+    }
+
+    /// Adds `package`'s recommended dependencies `recommends` to `deps` as
+    /// weak edges: those already required, left out earlier, or that
+    /// cannot be resolved or have no version available are skipped, and
+    /// another manager's packages are never recommended.
+    fn add_recommends(
+        &self,
+        recommends: &[String],
+        package: &PkgName,
+        deps: &mut FxHashMap<PkgName, Ranges<SemVersion>>
+    ) {
+        for entry in recommends {
+            let lowered = self.quietly(|| {
+                entry_expr(entry).and_then(|expr| self.lower(&expr, package))
+            });
+            let Ok(lowered) = lowered else {
+                continue;
+            };
+            for (name, range) in lowered.deps {
+                let edge = (package.clone(), name.clone());
+                if deps.contains_key(&name)
+                    || self.dropped_weak.contains(&edge)
+                    || !self.quietly(|| self.available(&name, &range))
+                {
+                    continue;
+                }
+                self.weak_edges.borrow_mut().insert(edge);
+                deps.insert(name, range);
+            }
+        }
     }
 
     /// Settles each runtime `options` group of `deps` that nothing in
@@ -633,8 +1324,29 @@ impl ZoiDependencyProvider {
                 continue;
             }
             let key = (package.name.clone(), group.name.clone());
+            self.option_groups
+                .borrow_mut()
+                .insert(key.clone(), (group.all, group.depends.clone()));
             if let Some(picked) = self.option_choices.borrow().get(&key) {
                 chosen.extend(picked.iter().cloned());
+                continue;
+            }
+            let named: Vec<String> = group
+                .depends
+                .iter()
+                .filter(|dep| {
+                    self.options.choose.iter().any(|c| choice_names(c, dep))
+                })
+                .cloned()
+                .collect();
+            if !named.is_empty() {
+                let picked = if group.all {
+                    named
+                } else {
+                    named.into_iter().take(1).collect()
+                };
+                chosen.extend(picked.iter().cloned());
+                self.option_choices.borrow_mut().insert(key, picked);
                 continue;
             }
             let picked = self.ask_option_group(package, group)?;
@@ -798,12 +1510,9 @@ impl ZoiDependencyProvider {
         let req = match resolve::parse_source_string(&dep_source) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!(
-                    "{} Dependency parse failed for '{}': {}",
-                    "::".bold().red(),
-                    dep_source,
-                    e
-                );
+                self.warn(&format!(
+                    "Dependency parse failed for '{dep_source}': {e}"
+                ));
                 return Err(ZoiSolverError::Dependency(format!(
                     "parse source fail for '{dep_source}': {e}"
                 )));
@@ -818,12 +1527,9 @@ impl ZoiDependencyProvider {
         ) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!(
-                    "{} Dependency resolution failed for '{}': {}",
-                    "::".bold().red(),
-                    dep_source,
-                    e
-                );
+                self.warn(&format!(
+                    "Dependency resolution failed for '{dep_source}': {e}"
+                ));
                 return Err(ZoiSolverError::Dependency(format!(
                     "resolve fail for '{dep_source}': {e}"
                 )));
@@ -866,12 +1572,9 @@ impl ZoiDependencyProvider {
                 })?,
                 Ok(None) => Ranges::full(),
                 Err(e) => {
-                    eprintln!(
-                        "{} Version resolution failed for '{}': {}",
-                        "::".bold().red(),
-                        dep_source,
-                        e
-                    );
+                    self.warn(&format!(
+                        "Version resolution failed for '{dep_source}': {e}"
+                    ));
                     return Err(ZoiSolverError::Dependency(format!(
                         "version resolve fail for '{dep_source}': {e}"
                     )));
@@ -929,6 +1632,23 @@ impl ZoiDependencyProvider {
         &self,
         package: &PkgName
     ) -> Result<Vec<SemVersion>, ZoiSolverError> {
+        if package.is_virtual() {
+            // Alternative `i` (from 1) is version `i`; those that could not
+            // be resolved are left out.
+            return Ok(self
+                .virtuals
+                .borrow()
+                .get(package)
+                .map(|alternatives| {
+                    alternatives
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, alt)| alt.is_some())
+                        .map(|(i, _)| SemVersion::new(0, &(i + 1).to_string()))
+                        .collect()
+                })
+                .unwrap_or_default());
+        }
         if let Some(hit) = self.versions.borrow().get(package) {
             return Ok(hit.clone());
         }
@@ -1052,7 +1772,63 @@ impl ZoiDependencyProvider {
             all_versions.retain(|v| range.contains(v));
         }
 
+        if let Some(lock) = self.lock_for(package) {
+            // The version a `Keep` lock holds stays available even when the
+            // registry has moved on: it is the one installed.
+            if lock.kind == zoi_core::pin::LockKind::Keep
+                && package.explicit_source.is_none()
+                && let Ok(kept) = SemVersion::parse(
+                    zoi_core::version::split_revision(&lock.version).0
+                )
+                && !all_versions.contains(&kept)
+            {
+                all_versions.push(kept);
+                all_versions.sort();
+            }
+            let before = all_versions.len();
+            all_versions.retain(|v| {
+                lock.allows(&v.to_string(), |version, req| {
+                    version_in_range(version, Some(req))
+                })
+            });
+            if all_versions.len() != before {
+                self.lock_hits
+                    .borrow_mut()
+                    .insert(package.clone(), lock.clone());
+            }
+        }
+
         Ok(all_versions)
+    }
+
+    /// The alternative of the `or` dependency `package` that version
+    /// `version` stands for.
+    #[must_use]
+    pub fn alternative(
+        &self,
+        package: &PkgName,
+        version: &SemVersion
+    ) -> Option<Lowered> {
+        let index = version.version.parse::<usize>().ok()?.checked_sub(1)?;
+        self.virtuals
+            .borrow()
+            .get(package)?
+            .get(index)
+            .cloned()
+            .flatten()
+    }
+
+    /// Whether every package alternative `alt` needs is installed (and it
+    /// needs one): such alternatives are preferred.
+    fn alternative_installed(&self, alt: &Lowered) -> bool {
+        let real: Vec<&PkgName> =
+            alt.deps.keys().filter(|n| !n.is_virtual()).collect();
+        !real.is_empty()
+            && real.iter().all(|name| {
+                name.presence_keys()
+                    .first()
+                    .is_some_and(|key| self.installed().contains(key))
+            })
     }
 }
 
@@ -1077,6 +1853,15 @@ impl DependencyProvider for ZoiDependencyProvider {
                 pubgrub::DependencyConstraints::from_iter(
                     self.root_deps.clone()
                 )
+            ));
+        }
+        if package.is_virtual() {
+            let deps = self
+                .alternative(package, version)
+                .map(|alt| alt.deps)
+                .unwrap_or_default();
+            return Ok(Dependencies::Available(
+                pubgrub::DependencyConstraints::from_iter(deps)
             ));
         }
 
@@ -1113,6 +1898,7 @@ impl DependencyProvider for ZoiDependencyProvider {
         }
 
         let mut package_deps: Option<types::DependenciesV2> = None;
+        let mut recommends: Vec<String> = Vec::new();
 
         if let Some(spec) = project_spec
             && spec.version.as_ref().is_none_or(|v| {
@@ -1138,6 +1924,10 @@ impl DependencyProvider for ZoiDependencyProvider {
                 &chosen_opts,
                 &chosen_opts_opt
             ));
+            if !self.options.no_recommends {
+                recommends =
+                    self.recommends_for(v1_deps, package, &version_str);
+            }
         }
 
         if package_deps.is_none() {
@@ -1185,11 +1975,9 @@ impl DependencyProvider for ZoiDependencyProvider {
                 match pkg_res {
                     Ok((pkg, _, _, _, _, _, _)) => pkg.dependencies,
                     Err(e) => {
-                        eprintln!(
-                            "{} Failed to resolve source for deps: {}",
-                            "::".bold().red(),
-                            e
-                        );
+                        self.warn(&format!(
+                            "Failed to resolve source for deps: {e}"
+                        ));
                         None
                     }
                 }
@@ -1209,6 +1997,9 @@ impl DependencyProvider for ZoiDependencyProvider {
                     &chosen_opts,
                     &chosen_opts_opt
                 ));
+                if !self.options.no_recommends {
+                    recommends = self.recommends_for(&d, package, &version_str);
+                }
             }
         }
 
@@ -1223,40 +2014,38 @@ impl DependencyProvider for ZoiDependencyProvider {
             // closure, and failed on its cycles (gcc builds with gcc,
             // Python's build tools run on Python) as soon as build
             // dependencies were Zoi packages.
-            let groups = [&dependencies.runtime];
-
-            for group_pkgs in groups {
-                for dep_str in group_pkgs {
-                    let dep_req = zoi_deps::parse_dependency_string(dep_str)
-                        .map_err(|e| {
-                            ZoiSolverError::Dependency(format!(
-                                "parse fail for '{dep_str}': {e}"
-                            ))
-                        })?;
-
-                    if dep_req.manager == "zoi" {
-                        let mut dep_source = dep_req.package.to_string();
-                        if let Some(version) = &dep_req.version_str {
-                            dep_source.push('@');
-                            dep_source.push_str(version);
-                        }
-                        let dep_source = normalize_local_dependency(
-                            &dep_source,
-                            package.explicit_source.as_deref()
-                        )
-                        .map_err(|error| {
-                            ZoiSolverError::Dependency(format!(
-                                "normalize local dependency fail for '{}': {}",
-                                dep_req.package, error
-                            ))
-                        })?;
-                        let (dep_name, range) =
-                            self.dependency_target(&dep_source, package)?;
-                        deps.insert(dep_name, range);
+            // Boolean dependencies, lowered together after the plain ones
+            // so a plain requirement on the same package keeps its range
+            // (ranges from both intersect).
+            let mut rich = Lowered::default();
+            for dep_str in &dependencies.runtime {
+                if zoi_deps::is_rich_dependency(dep_str) {
+                    let expr = entry_expr(dep_str)?;
+                    rich.merge(self.lower(&expr, package)?);
+                    continue;
+                }
+                if let Some(dep_source) = Self::zoi_source(dep_str, package)? {
+                    let (dep_name, range) =
+                        self.dependency_target(&dep_source, package)?;
+                    deps.insert(dep_name, range);
+                }
+            }
+            for (name, range) in rich.deps {
+                match deps.get_mut(&name) {
+                    Some(existing) => *existing = existing.intersection(&range),
+                    None => {
+                        deps.insert(name, range);
                     }
                 }
             }
-            all_req.clone_from(&dependencies.runtime);
+            // Other managers' packages that boolean dependencies need.
+            let rich_external = rich.external;
+            all_req = dependencies
+                .runtime
+                .iter()
+                .filter(|dep| !zoi_deps::is_rich_dependency(dep))
+                .cloned()
+                .collect();
             for requirement in &mut all_req {
                 if let Ok(parsed) =
                     zoi_deps::parse_dependency_string(requirement)
@@ -1274,7 +2063,13 @@ impl DependencyProvider for ZoiDependencyProvider {
                     .map_err(ZoiSolverError::Dependency)?;
                 }
             }
+            for dep in rich_external {
+                if !all_req.contains(&dep) {
+                    all_req.push(dep);
+                }
+            }
         }
+        self.add_recommends(&recommends, package, &mut deps);
 
         self.deps_cache
             .borrow_mut()
@@ -1296,9 +2091,30 @@ impl DependencyProvider for ZoiDependencyProvider {
             return Ok(Some(SemVersion::new(0, "0.0.0")));
         }
         let all_versions = self.get_versions(package)?;
+        if package.is_virtual() {
+            // An installed alternative first, else the first one written.
+            let allowed: Vec<SemVersion> = all_versions
+                .into_iter()
+                .filter(|v| versions.contains(v))
+                .collect();
+            let installed = allowed.iter().find(|v| {
+                self.alternative(package, v)
+                    .is_some_and(|alt| self.alternative_installed(&alt))
+            });
+            return Ok(installed.or(allowed.first()).cloned());
+        }
         let best_version =
             all_versions.into_iter().rfind(|v| versions.contains(v));
         Ok(best_version)
+    }
+
+    fn should_cancel(&self) -> Result<(), Self::Err> {
+        match self.deadline {
+            Some(deadline) if std::time::Instant::now() > deadline => {
+                Err(ZoiSolverError::Cancelled)
+            }
+            _ => Ok(())
+        }
     }
 
     /// Decides pinned packages first (they leave no choice, and constrain

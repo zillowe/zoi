@@ -7,27 +7,33 @@ use crate::pkg::{config, pin, resolve};
 
 /// Run the unpin command.
 ///
-/// Removes both halves of a pin created by `zoi pin`: the upgrade guard in
-/// `pinned.json` and the preferred-version entries in the `versions:` map of
-/// `config.yaml`.
+/// Removes the lock `zoi pin` put on a package, whatever its kind, and for
+/// a lock that kept a version, the preferred-version entries it wrote in
+/// the `versions:` map of `config.yaml`. A package that no registry knows
+/// any more (a forbidden one, say) is unpinned by name.
 ///
 /// # Errors
 ///
-/// Returns an error if the package cannot be resolved or if updating the pin
+/// Returns an error if the package name cannot be read or updating the pin
 /// configuration fails.
 pub fn run(source: &str, yes: bool) -> Result<()> {
-    let (pkg, _, _, _, _registry_handle, _, _) =
-        resolve::resolve_package_and_version(source, None, false, yes)?;
+    let resolved =
+        resolve::resolve_package_and_version(source, None, true, yes)
+            .ok()
+            .map(|(pkg, ..)| pkg);
+    let name = match &resolved {
+        Some(pkg) => pkg.name.clone(),
+        None => resolve::parse_source_string(source)?.name
+    };
     let mut pinned_packages = pin::get_pinned_packages()?;
 
-    let initial_len = pinned_packages.len();
-    pinned_packages.retain(|p| p.source != pkg.name);
-
-    if pinned_packages.len() == initial_len {
-        println!("Package '{}' was not pinned.", pkg.name);
+    let Some(removed) =
+        pinned_packages.iter().find(|p| p.is_for(&name)).cloned()
+    else {
+        println!("Package '{name}' was not pinned.");
         return Ok(());
-    }
-
+    };
+    pinned_packages.retain(|p| !p.is_for(&name));
     pin::write_pinned_packages(&pinned_packages)?;
 
     // Drop the shim preference for this package's binaries, mirroring the keys
@@ -37,23 +43,27 @@ pub fn run(source: &str, yes: bool) -> Result<()> {
     // Only the exact keys this package owns are removed, so unpinning one
     // package never clobbers another package's preference for a shared binary
     // name.
-    let mut config = config::read_user_config()?;
-    let owned: Vec<String> = match &pkg.bins {
-        Some(bins) if !bins.is_empty() => bins.clone(),
-        // `zoi pin` falls back to the package name when it declares no bins,
-        // so that is the only key that could have been written for it.
-        _ => vec![pkg.name.clone()]
-    };
-    let mut changed = false;
-    for key in owned {
-        if config.versions.remove(&key).is_some() {
-            changed = true;
+    if removed.kind == pin::LockKind::Keep {
+        let mut config = config::read_user_config()?;
+        let owned: Vec<String> =
+            match resolved.as_ref().and_then(|pkg| pkg.bins.as_ref()) {
+                Some(bins) if !bins.is_empty() => bins.clone(),
+                // `zoi pin` falls back to the package name when it declares
+                // no bins, so that is the only key that could have been
+                // written for it.
+                _ => vec![name.clone()]
+            };
+        let mut changed = false;
+        for key in owned {
+            if config.versions.remove(&key).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            config::write_user_config(&config)?;
         }
     }
-    if changed {
-        config::write_user_config(&config)?;
-    }
 
-    println!("Unpinned {}", pkg.name.green());
+    println!("Unpinned {}", name.green());
     Ok(())
 }

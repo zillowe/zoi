@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use anyhow::{Result, anyhow};
+use colored::Colorize;
 use pubgrub::{DependencyProvider, Ranges, resolve as pubgrub_resolve};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use zoi_core::types::{self, InstallReason, Package};
 use zoi_deps as dependencies;
@@ -114,7 +115,10 @@ pub struct DependencyGraph {
     pub host_provided: Vec<crate::compat::HostProvided>,
     /// The packages marked for a private install when the graph was
     /// resolved (see [`crate::compat::mark_private`]).
-    pub private: Vec<String>
+    pub private: Vec<String>,
+    /// The edges (dependent, dependency) that are only recommendations or
+    /// supplements, not requirements.
+    pub recommended: HashSet<(String, String)>
 }
 
 impl DependencyGraph {
@@ -646,34 +650,25 @@ pub fn resolve_dependency_graph(
     let project_config =
         project_config.or_else(|| zoi_project::config::load().ok());
 
-    let provider = ZoiDependencyProvider::new(
+    let request = SolveRequest {
+        root_sources: root_sources_of(&root_deps, initial_sources),
         root_deps,
-        initial_sources.to_vec(),
-        scope_override,
+        initial_sources: initial_sources.to_vec(),
+        scope: scope_override,
         quiet,
         yes,
         all_optional,
         project_config,
-        build_type.map(std::string::ToString::to_string)
-    )?;
-    let root_pkg = PkgName {
-        name: "$root".to_string(),
-        sub_package: None,
-        repo: String::new(),
-        registry: String::new(),
-        explicit_source: None
+        build_type: build_type.map(std::string::ToString::to_string)
     };
-    let root_version = SemVersion::new(0, "0.0.0");
 
     let mut final_nodes = HashMap::new();
     let mut final_adj: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut recommended: HashSet<(String, String)> = HashSet::new();
 
-    match pubgrub_resolve::<ZoiDependencyProvider>(
-        &provider,
-        root_pkg,
-        root_version
-    ) {
-        Ok(solution) => {
+    let provider = request.provider(&Relaxation::default(), None)?;
+    match solve(provider) {
+        Ok((provider, solution)) => {
             // The node ID of each solved package. It is built from the
             // resolved recipe (its real name and version), which for an
             // archive or a local recipe is not the name the request was
@@ -681,7 +676,7 @@ pub fn resolve_dependency_graph(
             // rebuilt from the solver's names.
             let mut node_ids: HashMap<PkgName, String> = HashMap::new();
             for (name, version) in solution.iter() {
-                if name.name == "$root" {
+                if name.is_root() || name.is_virtual() {
                     continue;
                 }
 
@@ -760,8 +755,15 @@ pub fn resolve_dependency_graph(
                 final_nodes.insert(pkg_id, node);
             }
 
+            // Other managers' packages that the chosen alternatives of `or`
+            // dependencies need, by the node that depends on them.
+            let mut chosen_external: HashMap<String, Vec<String>> =
+                HashMap::new();
             for (name, version) in solution.iter() {
-                let from_id = if name.name == "$root" {
+                if name.is_virtual() {
+                    continue;
+                }
+                let from_id = if name.is_root() {
                     "$root".to_string()
                 } else {
                     solved_node_id(&node_ids, name, version)
@@ -771,16 +773,60 @@ pub fn resolve_dependency_graph(
                     provider.get_dependencies(name, version)
                 {
                     for (dep_name, _) in deps {
-                        if let Some(dep_version) = solution.get(&dep_name) {
+                        let weak = provider.is_weak(name, &dep_name);
+                        // A supplement hangs off the package it
+                        // supplements, not the request.
+                        let parent_id = if name.is_root() {
+                            provider
+                                .supplement_parents
+                                .get(&dep_name)
+                                .cloned()
+                                .flatten()
+                                .and_then(|p| {
+                                    solution.get(&p).map(|v| {
+                                        solved_node_id(&node_ids, &p, v)
+                                    })
+                                })
+                                .unwrap_or_else(|| from_id.clone())
+                        } else {
+                            from_id.clone()
+                        };
+                        let mut externals = Vec::new();
+                        for (target, target_version) in solved_targets(
+                            &provider,
+                            &solution,
+                            &dep_name,
+                            &mut externals
+                        ) {
                             let to_id = solved_node_id(
                                 &node_ids,
-                                &dep_name,
-                                dep_version
+                                &target,
+                                &target_version
                             );
+                            if weak {
+                                recommended
+                                    .insert((parent_id.clone(), to_id.clone()));
+                            }
                             final_adj
-                                .entry(from_id.clone())
+                                .entry(parent_id.clone())
                                 .or_default()
                                 .insert(to_id);
+                        }
+                        if !externals.is_empty() {
+                            chosen_external
+                                .entry(from_id.clone())
+                                .or_default()
+                                .extend(externals);
+                        }
+                    }
+                }
+            }
+            for (node_id, externals) in chosen_external {
+                if let Some(node) = final_nodes.get_mut(&node_id) {
+                    for dep in externals {
+                        if !node.dependencies.contains(&dep) {
+                            non_zoi_deps.push(dep.clone());
+                            node.dependencies.push(dep);
                         }
                     }
                 }
@@ -870,23 +916,22 @@ pub fn resolve_dependency_graph(
                 node.dependencies = resolved_deps;
             }
         }
-        Err(e) => {
-            let error_msg = format!("{e:?}");
-            if error_msg.contains("DependencyProviderError") {
-                return Err(anyhow!(
-                    "Dependency resolution failed: {error_msg}"
-                ));
-            }
-            // "Retrieving dependencies of X failed" alone does not say which
-            // dependency, or why: the cause is in the source chain.
-            let mut message = e.to_string();
-            let mut source = std::error::Error::source(&e);
-            while let Some(cause) = source {
-                let _ = std::fmt::Write::write_fmt(
-                    &mut message,
-                    format_args!(": {cause}")
-                );
-                source = cause.source();
+        Err(SolveFailure::Error(e)) => return Err(e),
+        Err(SolveFailure::NoSolution(failure)) => {
+            let (provider, tree) = *failure;
+            let mut message = explain_failure(&provider, &tree);
+            let fixes = suggest_fixes(&request, &provider, &tree);
+            if !fixes.is_empty() {
+                message.push_str("\n\nPossible solutions:");
+                for (i, (what, command)) in fixes.iter().enumerate() {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut message,
+                        format_args!(
+                            "\n  {}. {what}:\n       {command}",
+                            i + 1
+                        )
+                    );
+                }
             }
             return Err(anyhow!("Dependency resolution failed: {message}"));
         }
@@ -895,6 +940,7 @@ pub fn resolve_dependency_graph(
     let mut graph = DependencyGraph {
         nodes: final_nodes,
         adj: final_adj,
+        recommended,
         ..DependencyGraph::default()
     };
     // Every install installs what this host needs: on a system other than
@@ -905,4 +951,601 @@ pub fn resolve_dependency_graph(
     graph.host_provided = crate::compat::prune_host_provided(&mut graph);
     graph.private = crate::compat::mark_private(&mut graph);
     Ok((graph, non_zoi_deps))
+}
+
+/// How many times one resolution may solve again: after leaving out a
+/// recommendation that made it fail, or because a condition or a
+/// supplement changed with what the previous solve picked.
+const MAX_SOLVE_ROUNDS: usize = 32;
+
+/// The most alternative solves tried to find suggested fixes for a
+/// failure, and the time they may take together.
+const MAX_FIX_ATTEMPTS: usize = 8;
+
+/// See [`MAX_FIX_ATTEMPTS`].
+const FIX_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a resolution starts from: the requested packages and how to solve
+/// for them. Kept so the failure can be solved again with a constraint
+/// relaxed (see [`suggest_fixes`]).
+struct SolveRequest {
+    /// The requested packages and their version ranges.
+    root_deps: FxHashMap<PkgName, Ranges<SemVersion>>,
+    /// Each requested package with the source it was requested by.
+    root_sources: Vec<(PkgName, String)>,
+    /// The sources as given.
+    initial_sources: Vec<String>,
+    /// The scope installed into.
+    scope: Option<types::Scope>,
+    /// Whether to print less.
+    quiet: bool,
+    /// Whether to accept defaults without asking.
+    yes: bool,
+    /// Whether every optional dependency is included.
+    all_optional: bool,
+    /// The project's `zoi.lua`, if any.
+    project_config: Option<zoi_project::config::ProjectConfig>,
+    /// The build type whose build dependencies are meant.
+    build_type: Option<String>
+}
+
+impl SolveRequest {
+    /// A provider for this request with `relax` applied. A `deadline`
+    /// marks a solve looking for fixes: it is silent and asks nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the provider cannot be created.
+    fn provider(
+        &self,
+        relax: &Relaxation,
+        deadline: Option<std::time::Instant>
+    ) -> Result<ZoiDependencyProvider> {
+        let mut root_deps = self.root_deps.clone();
+        if let Some(name) = &relax.any_version
+            && let Some(range) = root_deps.get_mut(name)
+        {
+            *range = Ranges::full();
+        }
+        if let Some(dropped) = &relax.drop_root {
+            root_deps.retain(|name, _| {
+                !(name.name == dropped.name
+                    && name.repo == dropped.repo
+                    && name.registry == dropped.registry
+                    && name.explicit_source == dropped.explicit_source)
+            });
+        }
+        let silent = deadline.is_some();
+        let mut provider = ZoiDependencyProvider::new(
+            root_deps,
+            self.initial_sources.clone(),
+            self.scope,
+            self.quiet || silent,
+            self.yes || silent,
+            self.all_optional && !relax.no_all_optional,
+            self.project_config.clone(),
+            self.build_type.clone()
+        )?;
+        provider.silent = silent;
+        provider.deadline = deadline;
+        if let Some(name) = &relax.unlock {
+            provider.locks.retain(|lock| !lock.is_for(name));
+        }
+        provider
+            .option_choices
+            .borrow_mut()
+            .clone_from(&relax.choices);
+        if let Some((key, choice)) = &relax.choose {
+            provider
+                .option_choices
+                .borrow_mut()
+                .insert(key.clone(), vec![choice.clone()]);
+        }
+        Ok(provider)
+    }
+}
+
+/// One constraint of a failed resolution relaxed, to see whether that
+/// makes it solvable (see [`suggest_fixes`]).
+#[derive(Debug, Clone, Default)]
+struct Relaxation {
+    /// Drop the lock on this package.
+    unlock: Option<String>,
+    /// Allow any version of this requested package.
+    any_version: Option<PkgName>,
+    /// Leave out this requested package.
+    drop_root: Option<PkgName>,
+    /// Do not include every optional dependency.
+    no_all_optional: bool,
+    /// The `options` group choices the failed solve made, kept so the
+    /// solve asks nothing.
+    choices: FxHashMap<(String, String), Vec<String>>,
+    /// Pick this entry in this `options` group instead.
+    choose: Option<((String, String), String)>
+}
+
+/// Why a solve failed.
+enum SolveFailure {
+    /// The requests conflict: the provider that found it, and the
+    /// solver's derivation of the conflict.
+    NoSolution(
+        Box<(
+            ZoiDependencyProvider,
+            pubgrub::NoSolutionError<ZoiDependencyProvider>
+        )>
+    ),
+    /// Something else went wrong (a dependency could not be read).
+    Error(anyhow::Error)
+}
+
+/// The solved packages, by solver package.
+type Solution = pubgrub::SelectedDependencies<PkgName, SemVersion>;
+
+/// Pairs each requested package with the source that asked for it (a
+/// split package's other `main_subs` with its own request).
+fn root_sources_of(
+    root_deps: &FxHashMap<PkgName, Ranges<SemVersion>>,
+    initial_sources: &[String]
+) -> Vec<(PkgName, String)> {
+    let mut out: Vec<(PkgName, String)> = Vec::new();
+    for name in root_deps.keys() {
+        let source = initial_sources.iter().find(|source| {
+            name.explicit_source.as_deref() == Some(source.as_str())
+                || resolve::parse_source_string(source)
+                    .is_ok_and(|req| req.name == name.name)
+        });
+        if let Some(source) = source
+            && !out.iter().any(|(_, s)| s == source)
+        {
+            out.push((name.clone(), source.clone()));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+/// The solver's root package.
+fn root_package() -> PkgName {
+    PkgName {
+        name: "$root".to_string(),
+        sub_package: None,
+        repo: String::new(),
+        registry: String::new(),
+        explicit_source: None
+    }
+}
+
+/// Reads a solver error other than a conflict, with its causes: "Retrieving
+/// dependencies of X failed" alone does not say which dependency, or why.
+fn solver_error(
+    e: &pubgrub::PubGrubError<ZoiDependencyProvider>
+) -> anyhow::Error {
+    let error_msg = format!("{e:?}");
+    if error_msg.contains("DependencyProviderError") {
+        return anyhow!("Dependency resolution failed: {error_msg}");
+    }
+    let mut message = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        let _ =
+            std::fmt::Write::write_fmt(&mut message, format_args!(": {cause}"));
+        source = cause.source();
+    }
+    anyhow!("Dependency resolution failed: {message}")
+}
+
+/// The recommended (weak) edges a conflict's derivation goes through.
+fn weak_edges_in(
+    provider: &ZoiDependencyProvider,
+    tree: &pubgrub::NoSolutionError<ZoiDependencyProvider>,
+    out: &mut Vec<(PkgName, PkgName)>
+) {
+    match tree {
+        pubgrub::DerivationTree::External(
+            pubgrub::External::FromDependencyOf(parent, _, dep, _)
+        ) => {
+            let edge = (parent.clone(), dep.clone());
+            if provider.is_weak(parent, dep) && !out.contains(&edge) {
+                out.push(edge);
+            }
+        }
+        pubgrub::DerivationTree::External(_) => {}
+        pubgrub::DerivationTree::Derived(derived) => {
+            weak_edges_in(provider, &derived.cause1, out);
+            weak_edges_in(provider, &derived.cause2, out);
+        }
+    }
+}
+
+/// Solves `provider`'s request. A conflict that goes through a
+/// recommendation leaves it out and solves again; a solution that makes a
+/// condition (`if`/`unless`) come out differently, or that a registry
+/// package supplements, is solved again with that taken into account.
+///
+/// # Errors
+///
+/// Returns the conflict, or the error that stopped the solver.
+fn solve(
+    mut provider: ZoiDependencyProvider
+) -> Result<(ZoiDependencyProvider, Solution), SolveFailure> {
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let result = pubgrub_resolve::<ZoiDependencyProvider>(
+            &provider,
+            root_package(),
+            SemVersion::new(0, "0.0.0")
+        );
+        match result {
+            Ok(solution) => {
+                if rounds < MAX_SOLVE_ROUNDS {
+                    let names: Vec<PkgName> = solution
+                        .iter()
+                        .map(|(name, _)| name)
+                        .filter(|n| !n.is_root())
+                        .cloned()
+                        .collect();
+                    let changed = provider.update_conditions(&names);
+                    let added = provider.add_supplements(&names);
+                    if changed || added {
+                        provider.reset_solve();
+                        continue;
+                    }
+                }
+                return Ok((provider, solution));
+            }
+            Err(pubgrub::PubGrubError::NoSolution(tree)) => {
+                let mut weak = Vec::new();
+                weak_edges_in(&provider, &tree, &mut weak);
+                if weak.is_empty() || rounds >= MAX_SOLVE_ROUNDS {
+                    return Err(SolveFailure::NoSolution(Box::new((
+                        provider, tree
+                    ))));
+                }
+                for (parent, dep) in weak {
+                    if parent.is_root() {
+                        provider.root_deps.remove(&dep);
+                        provider.supplement_parents.remove(&dep);
+                    }
+                    if !provider.silent {
+                        eprintln!(
+                            "{} Leaving out {dep}, recommended by {parent}: \
+                             it cannot be installed with the rest.",
+                            "::".yellow()
+                        );
+                    }
+                    provider.dropped_weak.insert((parent, dep));
+                }
+                provider.reset_solve();
+            }
+            Err(e) => return Err(SolveFailure::Error(solver_error(&e)))
+        }
+    }
+}
+
+/// The packages the solved dependency `dep` stands for, with their
+/// versions: itself, or for an `or` dependency what its chosen alternative
+/// needs (whose other managers' packages are added to `externals`).
+fn solved_targets(
+    provider: &ZoiDependencyProvider,
+    solution: &Solution,
+    dep: &PkgName,
+    externals: &mut Vec<String>
+) -> Vec<(PkgName, SemVersion)> {
+    let Some(version) = solution.get(dep) else {
+        return Vec::new();
+    };
+    if !dep.is_virtual() {
+        return vec![(dep.clone(), version.clone())];
+    }
+    let Some(alternative) = provider.alternative(dep, version) else {
+        return Vec::new();
+    };
+    externals.extend(alternative.external.iter().cloned());
+    let mut out = Vec::new();
+    for name in alternative.deps.keys() {
+        out.extend(solved_targets(provider, solution, name, externals));
+    }
+    out
+}
+
+/// The solver's explanation of a conflict, with the locks (`zoi pin`)
+/// that took versions away from packages in it.
+fn explain_failure(
+    provider: &ZoiDependencyProvider,
+    tree: &pubgrub::NoSolutionError<ZoiDependencyProvider>
+) -> String {
+    use pubgrub::Reporter;
+    let mut message = pubgrub::DefaultStringReporter::report(tree);
+    let hits = provider.lock_hits.borrow();
+    let mut notes: Vec<String> = tree
+        .packages()
+        .into_iter()
+        .filter_map(|name| hits.get(name))
+        .map(|lock| {
+            format!(
+                "{} is {} by `zoi pin` (`{}` removes the lock).",
+                lock.source,
+                lock.describe(),
+                lock.unpin_command()
+            )
+        })
+        .collect();
+    notes.sort();
+    notes.dedup();
+    for note in notes {
+        message.push('\n');
+        message.push_str(&note);
+    }
+    message
+}
+
+/// `word` quoted for a POSIX shell when it needs it.
+fn shell_quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '@' | '/' | '.' | '_' | '-' | ':' | '+' | '=' | ',' | '#'
+                )
+        });
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The command the user ran, as words, when it can be told: this process's
+/// arguments, if it is Zoi and every requested source is one of them.
+/// Otherwise `zoi install` with the sources.
+fn original_command(request: &SolveRequest) -> Vec<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let is_zoi = args.first().is_some_and(|arg0| {
+        std::path::Path::new(arg0)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("zoi"))
+    });
+    if is_zoi
+        && request
+            .initial_sources
+            .iter()
+            .all(|source| args.iter().skip(1).any(|a| a == source))
+    {
+        let mut words = vec!["zoi".to_string()];
+        words.extend(args.into_iter().skip(1));
+        return words;
+    }
+    let mut words = vec!["zoi".to_string(), "install".to_string()];
+    words.extend(request.initial_sources.iter().cloned());
+    if request.all_optional {
+        words.push("--all-optional".to_string());
+    }
+    words
+}
+
+/// `words` as a shell command line.
+fn command_line(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `source` without the version it asks for (`foo@>=2` -> `foo`).
+fn source_without_version(source: &str) -> String {
+    match resolve::parse_source_string(source)
+        .ok()
+        .and_then(|req| req.version_spec)
+    {
+        Some(spec) => source
+            .strip_suffix(&format!("@{spec}"))
+            .unwrap_or(source)
+            .to_string(),
+        None => source.to_string()
+    }
+}
+
+/// A fix to try, with how to describe it.
+struct Candidate {
+    /// The constraint relaxed.
+    relax: Relaxation,
+    /// What it does, for people.
+    what: String
+}
+
+/// The constraints of a failed resolution worth relaxing: the locks,
+/// requested versions and requested packages the conflict involves, all
+/// optional dependencies, and each other entry of the single-choice
+/// `options` groups asked about.
+fn fix_candidates(
+    request: &SolveRequest,
+    failed: &ZoiDependencyProvider,
+    involved: &FxHashSet<PkgName>
+) -> Vec<Candidate> {
+    let choices = failed.option_choices.borrow().clone();
+    let base = Relaxation {
+        choices: choices.clone(),
+        ..Relaxation::default()
+    };
+    let mut out = Vec::new();
+
+    let mut locks: Vec<(PkgName, zoi_core::pin::PinnedPackage)> = failed
+        .lock_hits
+        .borrow()
+        .iter()
+        .filter(|(name, _)| involved.contains(*name))
+        .map(|(name, lock)| (name.clone(), lock.clone()))
+        .collect();
+    locks.sort_by(|a, b| a.1.source.cmp(&b.1.source));
+    locks.dedup_by(|a, b| a.1.source == b.1.source);
+    for (_, lock) in locks {
+        out.push(Candidate {
+            what: format!(
+                "remove the lock on {} ({})",
+                lock.source,
+                lock.describe()
+            ),
+            relax: Relaxation {
+                unlock: Some(lock.source.clone()),
+                ..base.clone()
+            }
+        });
+    }
+
+    for (name, _) in &request.root_sources {
+        let restricted = request
+            .root_deps
+            .get(name)
+            .is_some_and(|range| *range != Ranges::full());
+        if restricted && involved.contains(name) {
+            out.push(Candidate {
+                what: format!("install another version of {}", name.name),
+                relax: Relaxation {
+                    any_version: Some(name.clone()),
+                    ..base.clone()
+                }
+            });
+        }
+    }
+
+    if request.all_optional {
+        out.push(Candidate {
+            what: "leave out the optional dependencies".to_string(),
+            relax: Relaxation {
+                no_all_optional: true,
+                ..base.clone()
+            }
+        });
+    }
+
+    let mut groups: Vec<((String, String), (bool, Vec<String>))> = failed
+        .option_groups
+        .borrow()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    for (key, (all, entries)) in groups {
+        if all {
+            continue;
+        }
+        let picked = choices.get(&key).cloned().unwrap_or_default();
+        for entry in entries.iter().filter(|e| !picked.contains(e)) {
+            out.push(Candidate {
+                what: format!(
+                    "choose {} for {}'s '{}' option",
+                    choice_label(entry),
+                    key.0,
+                    key.1
+                ),
+                relax: Relaxation {
+                    choose: Some((key.clone(), entry.clone())),
+                    ..base.clone()
+                }
+            });
+        }
+    }
+
+    if request.root_sources.len() > 1 {
+        for (name, source) in &request.root_sources {
+            if involved.contains(name) {
+                out.push(Candidate {
+                    what: format!("skip {source}"),
+                    relax: Relaxation {
+                        drop_root: Some(name.clone()),
+                        ..base.clone()
+                    }
+                });
+            }
+        }
+    }
+    out
+}
+
+/// How `--choose` names an `options` entry: its package as written
+/// (`@core/foo`), or the entry itself for another manager.
+fn choice_label(entry: &str) -> String {
+    match dependencies::parse_dependency_string(entry) {
+        Ok(dep) if dep.manager == "zoi" => dep.package.to_string(),
+        Ok(dep) => format!("{}:{}", dep.manager, dep.package),
+        Err(_) => entry.to_string()
+    }
+}
+
+/// The command that applies `relax` to the request, given the solution it
+/// led to.
+fn fix_command(
+    request: &SolveRequest,
+    relax: &Relaxation,
+    solution: &Solution
+) -> String {
+    let mut words = original_command(request);
+    if let Some(name) = &relax.any_version
+        && let Some((_, source)) =
+            request.root_sources.iter().find(|(n, _)| n == name)
+        && let Some(version) = solution.get(name)
+    {
+        let replacement =
+            format!("{}@{version}", source_without_version(source));
+        for word in &mut words {
+            if word == source {
+                word.clone_from(&replacement);
+            }
+        }
+    }
+    if let Some(name) = &relax.drop_root
+        && let Some((_, source)) =
+            request.root_sources.iter().find(|(n, _)| n == name)
+    {
+        words.retain(|w| w != source);
+    }
+    if relax.no_all_optional {
+        words.retain(|w| w != "--all-optional");
+    }
+    if let Some((_, entry)) = &relax.choose {
+        words.push("--choose".to_string());
+        words.push(choice_label(entry));
+    }
+    let line = command_line(&words);
+    match &relax.unlock {
+        Some(name) => format!("zoi unpin {} && {line}", shell_quote(name)),
+        None => line
+    }
+}
+
+/// Fixes for a failed resolution, like zypper's and libsolv's solutions:
+/// each constraint the conflict involves is relaxed in turn (see
+/// [`fix_candidates`]), and those that make the request solvable are
+/// returned, each with what it does and the command that applies it. At
+/// most [`MAX_FIX_ATTEMPTS`] solves are tried, within [`FIX_TIME_LIMIT`].
+fn suggest_fixes(
+    request: &SolveRequest,
+    failed: &ZoiDependencyProvider,
+    tree: &pubgrub::NoSolutionError<ZoiDependencyProvider>
+) -> Vec<(String, String)> {
+    let involved: FxHashSet<PkgName> =
+        tree.packages().into_iter().cloned().collect();
+    let deadline = std::time::Instant::now() + FIX_TIME_LIMIT;
+    let mut fixes = Vec::new();
+    for candidate in fix_candidates(request, failed, &involved)
+        .into_iter()
+        .take(MAX_FIX_ATTEMPTS)
+    {
+        if std::time::Instant::now() > deadline {
+            break;
+        }
+        let Ok(provider) = request.provider(&candidate.relax, Some(deadline))
+        else {
+            continue;
+        };
+        if let Ok((_, solution)) = solve(provider) {
+            let command = fix_command(request, &candidate.relax, &solution);
+            fixes.push((candidate.what, command));
+        }
+    }
+    fixes
 }

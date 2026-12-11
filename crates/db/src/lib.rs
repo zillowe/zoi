@@ -2401,6 +2401,57 @@ pub fn list_runtime_dependencies(
     Ok(rows.filter_map(std::result::Result::ok).collect())
 }
 
+/// A registry index entry that supplements other packages (see
+/// `ComplexDependencyGroup::supplements`).
+#[derive(Debug, Clone)]
+pub struct SupplementEntry {
+    /// Repository path (`core`, `extra`, ...).
+    pub repo: String,
+    /// Package name.
+    pub name: String,
+    /// Sub-package, if the entry is one.
+    pub sub_package: Option<String>,
+    /// The entries naming what it supplements.
+    pub supplements: Vec<String>
+}
+
+/// Lists the packages in a registry's index that supplement others. Only
+/// rows whose dependencies mention `supplements` are read, so a registry
+/// without any costs one scan of the dependency column.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn list_supplements(registry_handle: &str) -> Result<Vec<SupplementEntry>> {
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT repo, name, sub_package, dependencies FROM packages WHERE \
+         dependencies LIKE '%\"supplements\"%'"
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let sub_package: Option<String> = row.get(2)?;
+        let deps_raw: Option<String> = row.get(3)?;
+        let supplements = deps_raw
+            .and_then(|raw| {
+                serde_json::from_str::<types::Dependencies>(&raw).ok()
+            })
+            .and_then(|deps| deps.runtime)
+            .map(|runtime| runtime.resolve_supplements(sub_package.as_deref()))
+            .unwrap_or_default();
+        Ok(SupplementEntry {
+            repo: row.get(0)?,
+            name: row.get(1)?,
+            sub_package,
+            supplements
+        })
+    })?;
+    Ok(rows
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| !entry.supplements.is_empty())
+        .collect())
+}
+
 /// Finds all installed packages that depend on a specific package.
 ///
 /// # Errors
@@ -2449,7 +2500,9 @@ pub fn get_dependents(
                 ]
                 .concat();
 
-                for dep_str in all_deps {
+                for dep_str in
+                    all_deps.iter().flat_map(|d| zoi_deps::dependency_terms(d))
+                {
                     if let Ok(dep) = zoi_deps::parse_dependency_string(&dep_str)
                         && dep.manager == "zoi"
                         && let Ok(req) =

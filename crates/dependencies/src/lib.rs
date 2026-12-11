@@ -28,6 +28,153 @@ pub fn parse_dependency_string(dep_str: &str) -> Result<Dependency<'_>> {
     })
 }
 
+pub use zoi_core::dependency::{DepExpr, RichDependency, is_rich_dependency};
+
+/// Parses a boolean dependency (`(a or b)`, `(a if b else c)`, see
+/// [`DepExpr`]) and checks that each of its terms is a dependency string
+/// [`parse_dependency_string`] reads.
+///
+/// # Errors
+///
+/// Returns an error if the expression or one of its terms is malformed.
+pub fn parse_rich_dependency(dep_str: &str) -> Result<RichDependency> {
+    let rich = zoi_core::dependency::parse_rich_dependency(dep_str)?;
+    for term in rich.expr.terms() {
+        parse_dependency_string(term).map_err(|e| {
+            anyhow!("invalid term '{term}' in '{dep_str}': {e}")
+        })?;
+    }
+    Ok(rich)
+}
+
+/// The packages a dependency entry may need, for listing and reverse
+/// lookups: the entry itself when it is a plain dependency string, every
+/// term that can be needed (not those in conditions) when it is a boolean
+/// one, and nothing when it cannot be parsed.
+#[must_use]
+pub fn dependency_terms(dep_str: &str) -> Vec<String> {
+    /// Collects the terms of `expr` that can be needed.
+    fn needed(expr: &DepExpr, out: &mut Vec<String>) {
+        match expr {
+            DepExpr::Term(term) => out.push(term.clone()),
+            DepExpr::Or(items) | DepExpr::And(items) | DepExpr::With(items) => {
+                for item in items {
+                    needed(item, out);
+                }
+            }
+            DepExpr::If {
+                then, otherwise, ..
+            }
+            | DepExpr::Unless {
+                then, otherwise, ..
+            } => {
+                needed(then, out);
+                if let Some(otherwise) = otherwise {
+                    needed(otherwise, out);
+                }
+            }
+        }
+    }
+    if !is_rich_dependency(dep_str) {
+        return vec![dep_str.to_string()];
+    }
+    let Ok(rich) = parse_rich_dependency(dep_str) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    needed(&rich.expr, &mut out);
+    out
+}
+
+/// Checks a dependency entry as `zoi package doctor` does: a plain string
+/// must parse, and a boolean one must be well-formed. Returns warnings
+/// about entries that parse but are likely mistakes: `with` joining
+/// different packages (Zoi has no capabilities, so it means `and`), a
+/// condition naming another manager's package (only Zoi packages are known
+/// to be installed, so it never holds), and a term with a description
+/// (put it after the closing parenthesis).
+///
+/// # Errors
+///
+/// Returns an error if the entry cannot be parsed.
+pub fn check_dependency(dep_str: &str) -> Result<Vec<String>> {
+    /// The Zoi package a term names, without its version, if it is one.
+    fn zoi_name(term: &str) -> Option<String> {
+        let dep = parse_dependency_string(term).ok()?;
+        (dep.manager == "zoi").then(|| dep.package.to_string())
+    }
+    /// Collects the warnings for `expr`.
+    fn walk(expr: &DepExpr, dep_str: &str, warnings: &mut Vec<String>) {
+        match expr {
+            DepExpr::Term(term) => {
+                if parse_dependency_string(term)
+                    .is_ok_and(|d| d.description.is_some())
+                {
+                    warnings.push(format!(
+                        "'{term}' in '{dep_str}' has a description; put it \
+                         after the closing parenthesis"
+                    ));
+                }
+            }
+            DepExpr::Or(items) | DepExpr::And(items) => {
+                for item in items {
+                    walk(item, dep_str, warnings);
+                }
+            }
+            DepExpr::With(items) => {
+                let mut names: Vec<Option<String>> = items
+                    .iter()
+                    .map(|item| match item {
+                        DepExpr::Term(term) => zoi_name(term),
+                        _ => None
+                    })
+                    .collect();
+                names.dedup();
+                if names.len() > 1 {
+                    warnings.push(format!(
+                        "'with' in '{dep_str}' joins different packages; Zoi \
+                         treats that as 'and'"
+                    ));
+                }
+                for item in items {
+                    walk(item, dep_str, warnings);
+                }
+            }
+            DepExpr::If {
+                then,
+                condition,
+                otherwise
+            }
+            | DepExpr::Unless {
+                then,
+                condition,
+                otherwise
+            } => {
+                for term in condition.terms() {
+                    if zoi_name(term).is_none() {
+                        warnings.push(format!(
+                            "condition '{term}' in '{dep_str}' is not a Zoi \
+                             package, so Zoi never sees it installed"
+                        ));
+                    }
+                }
+                walk(then, dep_str, warnings);
+                if let Some(otherwise) = otherwise {
+                    walk(otherwise, dep_str, warnings);
+                }
+            }
+        }
+    }
+    if !is_rich_dependency(dep_str) {
+        parse_dependency_string(dep_str)?;
+        return Ok(Vec::new());
+    }
+    let rich = parse_rich_dependency(dep_str)?;
+    let mut warnings = Vec::new();
+    walk(&rich.expr, dep_str, &mut warnings);
+    Ok(warnings)
+}
+
 /// A callback function type for uninstalling a Zoi package by its name.
 type ZoiUninstaller = dyn Fn(&str) -> Result<()>;
 

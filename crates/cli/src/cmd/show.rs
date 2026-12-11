@@ -76,6 +76,16 @@ fn print_dependency_group(group: &types::DependencyGroup, indent: usize) {
         }
     }
 
+    for dep in group.recommends() {
+        println!("{prefix}- {dep} (recommended)");
+        count += 1;
+    }
+
+    for dep in group.supplements() {
+        println!("{prefix}- {} {dep}", "supplements".italic());
+        count += 1;
+    }
+
     if let types::DependencyGroup::Complex(complex) = group
         && let Some(subs) = &complex.sub_packages
     {

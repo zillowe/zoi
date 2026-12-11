@@ -127,9 +127,106 @@ dependencies({
 ```
 
 - `required`: A list of dependencies that are always installed.
-- `options`: A list of groups where the user is prompted to choose one or more dependencies.
+- `options`: A list of groups where the user is prompted to choose one or more dependencies. `--choose <package>` answers a group without a prompt (see [Choosing options](#choosing-options)).
 - `optional`: A list of dependencies that the user is prompted to install.
-- `sub_packages`: A table where keys are sub-package names and values are dependency groups (`required`, `options`, `optional`). These dependencies are only installed for the specified sub-package.
+- `recommends`: Weak dependencies, installed by default (see [Weak dependencies](#weak-dependencies-recommends-and-supplements)).
+- `supplements`: Packages this one is pulled in for (see [Weak dependencies](#weak-dependencies-recommends-and-supplements)).
+- `sub_packages`: A table where keys are sub-package names and values are dependency groups (`required`, `options`, `optional`, `recommends`, `supplements`). These dependencies are only installed for the specified sub-package.
+
+### Boolean Dependencies
+
+A runtime dependency entry written in parentheses is a boolean expression over ordinary dependency strings, like RPM's rich dependencies:
+
+```lua
+dependencies({
+  runtime = {
+    -- either library; an installed one is preferred, else the first that can be installed
+    "(zoi:@core/openssl or zoi:@core/libressl):TLS backend",
+    -- the system's library, or Zoi's when there is none
+    "(native:libfoo or zoi:@core/libfoo)",
+    -- the GTK frontend when GTK is installed or being installed, else the terminal one
+    "(zoi:@core/foo-gtk if zoi:@core/gtk4 else zoi:@core/foo-tui)",
+    -- the bundled fonts, unless the system fonts are there
+    "(zoi:@core/foo-fonts unless zoi:@core/fonts)",
+    -- one package satisfying both ranges: 2.x of bar
+    "(zoi:@core/bar@>=2 with zoi:@core/bar@<3)",
+    -- nesting needs parentheses
+    "((zoi:@core/a and zoi:@core/b) or zoi:@core/c)",
+  }
+})
+```
+
+| Operator             | Meaning                                                                                                                                                          |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a or b [or c ...]`  | One of them. The solver takes an alternative that is already installed, else the first one written that works with the rest of the transaction; when one conflicts it moves on to the next. |
+| `a and b`            | All of them.                                                                                                                                                     |
+| `a with b`           | All of them, together. Zoi has no capabilities, so on different packages this is `and` (`zoi package doctor` warns); on one package the version ranges intersect. |
+| `a if c [else b]`    | `a` when `c` holds, else `b` (or nothing).                                                                                                                        |
+| `a unless c [else b]`| `a` when `c` does not hold, else `b` (or nothing).                                                                                                               |
+
+- Terms are ordinary dependency strings (`manager:package[@version]`), without descriptions; a description goes after the closing parenthesis.
+- Keywords are separate words. Different operators cannot be mixed without parentheses (`(a or b and c)` is an error), as in RPM.
+- A condition (`c`) holds when the Zoi packages it names are installed or part of the transaction (another solve is made when the transaction itself makes a condition hold). Conditions compare package and sub-package names only, not versions, and another manager's package never holds.
+- Another manager's package in a chosen alternative is installed by that manager, like any other external dependency.
+- Boolean dependencies are understood in runtime dependencies (`required`, `optional`, `options`). In build and test dependencies they are an error.
+- Clients before boolean dependencies cannot read recipes that use them.
+
+### Weak Dependencies: `recommends` and `supplements`
+
+```lua
+dependencies({
+  runtime = {
+    required = { "zoi:@core/glib2" },
+    -- installed with the package by default
+    recommends = { "zoi:@core/foo-docs", "(zoi:@core/pipewire or zoi:@core/pulseaudio)" },
+  }
+})
+
+-- in the language pack's recipe:
+dependencies({
+  runtime = {
+    -- installed whenever a transaction includes the desktop
+    supplements = { "zoi:@core/desktop" },
+  }
+})
+```
+
+- `recommends` entries are installed with the package, unless `--no-recommends` is given (or `ZOI_NO_RECOMMENDS=1` is set). A recommendation that does not exist, has no matching version, or conflicts with the rest of the transaction is left out instead of failing it (Zoi says so). Only Zoi packages can be recommended.
+- `supplements` is the reverse: the package is added, as if recommended, to every transaction that includes a package one of its entries names (an entry may be a boolean expression, read as a condition). It is found through the synced registry index, so it works for registry packages. A supplement is recorded as a dependency of the package it supplements, and `--no-recommends` leaves it out too.
+- `zoi tree` marks recommended dependencies, and `zoi show` lists both fields.
+
+### Choosing options
+
+`--choose <package>` (repeatable, on any command that resolves packages) picks the entries of `options` groups it names, by the dependency string as written, its package (`@core/libressl`) or the package name (`libressl`), without a prompt. A group nothing names is asked about as before.
+
+### Locks: `zoi pin`
+
+Every resolution (install, update, dependencies of other packages) respects the locks `zoi pin` records:
+
+| Command                                          | Lock                                         |
+| ------------------------------------------------ | -------------------------------------------- |
+| `zoi pin foo`                                    | keep the installed version                   |
+| `zoi pin foo 1.2` or `zoi pin foo@1.2`           | keep version 1.2                             |
+| `zoi pin 'foo@<2'` or `zoi pin foo --max 1.9`    | only versions in that range                  |
+| `zoi pin --forbid foo`                           | never install foo                            |
+| `zoi pin list` (or `zoi pin`)                    | show the locks and their kinds               |
+| `zoi unpin foo`                                  | remove the lock                              |
+
+A plan that needs another version (or a forbidden package) fails, and the error names the lock. Locks are kept by package name in `pinned.json` in Zoi's state directory; entries written by older versions are "keep" locks. A new lock on a package replaces its old one.
+
+### When resolution fails
+
+A failed resolution explains the conflict, then tries again with one constraint relaxed at a time: a lock removed, another version of a requested package, the optional dependencies left out, another entry of an `options` group, a requested package skipped. The ones that work are listed with the command that applies each, for example:
+
+```text
+Possible solutions:
+  1. remove the lock on openssl (held to <3):
+       zoi unpin openssl && zoi install curl
+  2. skip bar:
+       zoi install foo
+```
+
+At most 8 alternatives are tried, within 10 seconds. `or` alternatives need no suggestion: the solver already tries each of them.
 
 ### Dynamic Versions with Lua
 

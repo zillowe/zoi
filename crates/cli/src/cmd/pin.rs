@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 
-use crate::pkg::{config, db, local, pin, resolve, types};
+use crate::pkg::{config, db, install, local, pin, resolve, types};
 
 /// The versions of a package a pin may name.
 struct KnownVersions {
@@ -101,16 +101,193 @@ fn known_versions(
     }
 }
 
+/// What `zoi pin` was asked for, besides the package.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LockRequest<'a> {
+    /// The version to keep (`zoi pin foo 1.2`).
+    pub version: Option<&'a str>,
+    /// The newest version allowed (`--max`).
+    pub max: Option<&'a str>,
+    /// Never install the package (`--forbid`).
+    pub forbid: bool
+}
+
+/// The version of `name` installed in any scope, if it is installed.
+fn installed_version(name: &str) -> Option<String> {
+    local::get_installed_packages_with_type()
+        .ok()?
+        .into_iter()
+        .find(|pkg| pkg.name.eq_ignore_ascii_case(name))
+        .map(|pkg| pkg.version)
+}
+
+/// Locks a package (see [`LockRequest`]): `zoi pin foo [version]` keeps a
+/// version (the installed one by default), `zoi pin foo@<range>` or
+/// `--max <version>` allows only a range, and `--forbid` allows nothing.
+/// A version written after `@` that is a plain version keeps that version.
+/// An existing lock on the package is replaced.
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be resolved, a version or range
+/// is not valid, no version is given for a package that is not installed,
+/// or the locks cannot be written.
+pub fn run_lock(source: &str, request: &LockRequest, yes: bool) -> Result<()> {
+    let spec = resolve::parse_source_string(source)
+        .ok()
+        .and_then(|req| req.version_spec);
+    let base = spec
+        .as_deref()
+        .and_then(|spec| source.strip_suffix(&format!("@{spec}")))
+        .unwrap_or(source);
+
+    if request.forbid {
+        if spec.is_some() {
+            return Err(anyhow!(
+                "--forbid locks out every version: name the package without \
+                 one."
+            ));
+        }
+        let name = resolve::resolve_package_and_version(base, None, true, yes)
+            .map(|(pkg, ..)| pkg.name)
+            .or_else(|_| resolve::parse_source_string(base).map(|r| r.name))?;
+        if installed_version(&name).is_some() {
+            eprintln!(
+                "{} {name} is installed: it stays, but nothing may install, \
+                 update or depend on it. Remove it with: zoi uninstall {name}",
+                "Note:".yellow()
+            );
+        }
+        return save_lock(pin::PinnedPackage {
+            source: name.clone(),
+            version: String::new(),
+            kind: pin::LockKind::Forbid
+        })
+        .map(|()| println!("Forbade {}", name.green()));
+    }
+
+    let range = match (request.max, spec.as_deref()) {
+        (Some(_), Some(_)) => {
+            return Err(anyhow!(
+                "Give either a version range after '@' or --max, not both."
+            ));
+        }
+        (Some(max), None) => Some(format!("<={max}")),
+        (None, Some(spec))
+            if install::pubgrub::SemVersion::parse(spec).is_err() =>
+        {
+            Some(spec.to_string())
+        }
+        _ => None
+    };
+    if let Some(range) = range {
+        install::pubgrub::requirement_range(&range)
+            .map_err(|e| anyhow!("'{range}' is not a version range: {e}"))?;
+        let (pkg, _, _, _, registry_handle, _, _) =
+            resolve::resolve_package_and_version(base, None, false, yes)?;
+        let known = known_versions(&pkg, registry_handle.as_deref());
+        if !known.registry.is_empty()
+            && !known
+                .all()
+                .iter()
+                .any(|v| install::pubgrub::version_in_range(v, Some(&range)))
+        {
+            eprintln!(
+                "{} No known version of {} is in {range} (known: {}): nothing \
+                 will be able to install it.",
+                "Warning:".yellow(),
+                pkg.name,
+                known.all().join(", ")
+            );
+        }
+        save_lock(pin::PinnedPackage {
+            source: pkg.name.clone(),
+            version: range.clone(),
+            kind: pin::LockKind::Range
+        })?;
+        println!("Held {} to {}", pkg.name.green(), range.yellow());
+        return Ok(());
+    }
+
+    let version = match (request.version, spec.as_deref()) {
+        (Some(v), _) | (None, Some(v)) => v.to_string(),
+        (None, None) => {
+            let name =
+                resolve::resolve_package_and_version(base, None, true, yes)
+                    .map(|(pkg, ..)| pkg.name)
+                    .or_else(|_| {
+                        resolve::parse_source_string(base).map(|r| r.name)
+                    })?;
+            let installed = installed_version(&name).ok_or_else(|| {
+                anyhow!(
+                    "{name} is not installed, so there is no version to keep: \
+                     name one (zoi pin {name} <version>)."
+                )
+            })?;
+            let (_, rest) = zoi_core::version::split_epoch(&installed);
+            zoi_core::version::split_revision(rest).0.to_string()
+        }
+    };
+    run_keep(base, &version, yes, true)
+}
+
+/// Lists the locks with their kinds.
+///
+/// # Errors
+///
+/// Returns an error if the locks cannot be read.
+pub fn list() -> Result<()> {
+    let locks = pin::get_pinned_packages()?;
+    if locks.is_empty() {
+        println!("No packages are pinned.");
+        return Ok(());
+    }
+    let width = locks.iter().map(|l| l.source.len()).max().unwrap_or(0);
+    for lock in locks {
+        let what = match lock.kind {
+            pin::LockKind::Keep => format!("keep {}", lock.version),
+            pin::LockKind::Range => format!("range {}", lock.version),
+            pin::LockKind::Forbid => "forbid".to_string()
+        };
+        println!("{:width$}  {}", lock.source.green(), what.yellow());
+    }
+    Ok(())
+}
+
+/// Saves `lock`, replacing the package's previous lock.
+///
+/// # Errors
+///
+/// Returns an error if the locks cannot be read or written.
+fn save_lock(lock: pin::PinnedPackage) -> Result<()> {
+    let mut locks = pin::get_pinned_packages()?;
+    locks.retain(|l| !l.is_for(&lock.source));
+    locks.push(lock);
+    pin::write_pinned_packages(&locks)?;
+    Ok(())
+}
+
 /// Pins a package to a specific version.
 ///
-/// This prevents the package from being updated to a newer version during
-/// general upgrades, and records the version as the preferred global version
-/// for the binaries the package provides.
+/// This keeps the package at that version for every operation that
+/// resolves packages, and records the version as the preferred global
+/// version for the binaries the package provides.
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be resolved, or if the pinned
+/// packages file or the user config cannot be read or written.
+pub fn run(source: &str, version: &str, yes: bool) -> Result<()> {
+    run_keep(source, version, yes, false)
+}
+
+/// Pins a package to a specific version (see [`run`]); `replace` allows
+/// replacing an existing lock.
 ///
 /// Pinning touches two different stores, because they answer different
 /// questions:
-/// - `pinned.json` answers "may this package be upgraded?", which is what keeps
-///   a general `zoi update` from moving it off the pinned version.
+/// - `pinned.json` answers "which versions may be installed?", which every
+///   resolution respects (and keeps a general `zoi update` from moving it).
 /// - The `versions:` map in `config.yaml` answers "which version should the
 ///   shim launch?", and is the last fallback in shim resolution after the env
 ///   var, plugin hook, `zoi.lua` and `.tool-versions` are consulted.
@@ -121,20 +298,27 @@ fn known_versions(
 ///
 /// # Errors
 ///
-/// Returns an error if the package cannot be resolved, or if the pinned
-/// packages file or the user config cannot be read or written.
-pub fn run(source: &str, version: &str, yes: bool) -> Result<()> {
+/// Returns an error if the package cannot be resolved, it is already pinned
+/// and `replace` is false, the version is unknown, or the stores cannot be
+/// read or written.
+fn run_keep(
+    source: &str,
+    version: &str,
+    yes: bool,
+    replace: bool
+) -> Result<()> {
     let (pkg, _, _, _, registry_handle, _, _) =
         resolve::resolve_package_and_version(source, None, false, yes)?;
     let mut pinned_packages = pin::get_pinned_packages()?;
 
-    if pinned_packages.iter().any(|p| p.source == pkg.name) {
+    if !replace && pinned_packages.iter().any(|p| p.is_for(&pkg.name)) {
         return Err(anyhow!(
             "Package '{}' is already pinned. Unpin it first to change the \
              version.",
             pkg.name
         ));
     }
+    pinned_packages.retain(|p| !p.is_for(&pkg.name));
 
     let known = known_versions(&pkg, registry_handle.as_deref());
     if known.registry.is_empty() {
@@ -155,7 +339,8 @@ pub fn run(source: &str, version: &str, yes: bool) -> Result<()> {
 
     let new_pin = pin::PinnedPackage {
         source: pkg.name.clone(),
-        version: version.to_string()
+        version: version.to_string(),
+        kind: pin::LockKind::Keep
     };
     pinned_packages.push(new_pin);
     pin::write_pinned_packages(&pinned_packages)?;
