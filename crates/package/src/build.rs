@@ -848,6 +848,13 @@ fn build_for_platform(
 
     let lua_code = fs::read_to_string(package_file)?;
 
+    // What each sub-package provides and needs, detected from its staged
+    // files (unless the recipe sets `auto_deps = false`).
+    let detect_deps = pkg_for_meta.auto_deps != Some(false);
+    let dep_filters = super::autodeps::filters(&pkg_for_meta)?;
+    let mut dep_scans: BTreeMap<String, super::autodeps::Scan> =
+        BTreeMap::new();
+
     // prepare() and build() run once for the whole package, in the shared
     // build directory, without a sub-package (`args.sub` and `SUBPKG` are
     // nil) or a staging directory; package() (and test()) then run once
@@ -1075,6 +1082,17 @@ fn build_for_platform(
                 }
             }
 
+            if detect_deps {
+                let found = super::autodeps::scan(
+                    v_staging.path(),
+                    platform.starts_with("linux")
+                )?;
+                dep_scans
+                    .entry(sub_package.clone())
+                    .or_default()
+                    .merge(found);
+            }
+
             let mut scope_mapping = ScopeMapping::default();
             super::pool::pool_files_with_owners(
                 v_staging.path(),
@@ -1086,6 +1104,22 @@ fn build_for_platform(
             )?;
 
             sub_mapping.scopes.insert(*scope, scope_mapping);
+        }
+        if let Some(found) = dep_scans.get(sub_package) {
+            let detected = super::autodeps::finalize(
+                found,
+                &dep_filters.0,
+                &dep_filters.1
+            );
+            if !quiet {
+                println!(
+                    "  {} Detected {} provide(s) and {} requirement(s)",
+                    "::".bold().blue(),
+                    detected.provides.len(),
+                    detected.requires.len()
+                );
+            }
+            sub_mapping.detected_deps = Some(detected);
         }
         mappings.insert(sub_package.clone(), sub_mapping);
     }
@@ -1452,6 +1486,25 @@ fn package_single_zpa(
 
     let mut sorted_files: Vec<_> = files_list.into_iter().collect();
     sorted_files.sort();
+
+    // What the build detected it provides and needs, for the registry's
+    // index (`zoi registry gen-meta`) and syncs without one. Every mapping
+    // of one archive is the same sub-package.
+    let deps_path = PathBuf::from(format!("{}.deps", output_path.display()));
+    match pooled_manifest
+        .mappings
+        .values()
+        .find_map(|m| m.detected_deps.as_ref())
+    {
+        Some(detected) => {
+            fs::write(&deps_path, serde_json::to_string(detected)?)?;
+        }
+        None => {
+            if deps_path.exists() {
+                fs::remove_file(&deps_path)?;
+            }
+        }
+    }
 
     let files_manifest_path =
         PathBuf::from(format!("{}.files", output_path.display()));

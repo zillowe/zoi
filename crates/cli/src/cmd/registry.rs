@@ -30,8 +30,8 @@ pub enum RegistryCommands {
     GenerateMetadata {
         /// Also write index/<PLATFORM>.jsonl, the evaluated packages and
         /// their published archives, for this platform (repeatable). Looks
-        /// up the .hash, .size and .files of archives not in the previous
-        /// index
+        /// up the .hash, .size, .files and .deps of archives not in the
+        /// previous index
         #[arg(long = "index", value_name = "PLATFORM")]
         index: Vec<String>,
         /// Publish the file lists at this URL instead of in the tree:

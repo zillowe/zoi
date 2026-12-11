@@ -40,6 +40,7 @@ fn manifest(name: &str, version: &str) -> types::InstallManifest {
         conflicts: None,
         replaces: None,
         provides: None,
+        detected_deps: None,
         backup: None,
         installed_dependencies: vec![],
         dependencies_v2: None,

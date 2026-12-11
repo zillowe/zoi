@@ -74,6 +74,9 @@ fn dedup_matches(
 ///
 /// Returns an error if the provides search fails.
 pub fn run(term: &str) -> Result<()> {
+    if zoi_core::autodeps::is_capability(term) {
+        return run_capability(term.trim());
+    }
     println!(
         "{} Searching for packages providing '{}'...",
         "::".bold().blue(),
@@ -138,5 +141,122 @@ pub fn run(term: &str) -> Result<()> {
 
     println!("{table}");
 
+    Ok(())
+}
+
+/// The capability `term` names as the registries record it:
+/// `so:libc.so.6(GLIBC_2.34)` as written, `pkgconfig:zlib >= 1.2` by its
+/// name, with the constraint returned apart.
+fn capability_lookup(term: &str) -> (String, Option<(String, String)>) {
+    match zoi_core::autodeps::Capability::parse(term) {
+        Some(cap) => {
+            let key = match &cap.symbol_version {
+                Some(version) => format!("{}({version})", cap.key()),
+                None => cap.key()
+            };
+            (key, cap.constraint)
+        }
+        None => (term.to_string(), None)
+    }
+}
+
+/// `zoi provides so:libssl.so.3` (or `pkgconfig:zlib`): the packages of
+/// the synced registries, and the installed packages, whose builds
+/// provide the shared library or pkg-config package.
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be read.
+fn run_capability(term: &str) -> Result<()> {
+    println!(
+        "{} Searching for packages providing '{}'...",
+        "::".bold().blue(),
+        term.cyan().bold()
+    );
+    let (key, constraint) = capability_lookup(term);
+    let config = config::read_config()?;
+    let handles: Vec<String> = config
+        .default_registry
+        .iter()
+        .chain(&config.added_registries)
+        .map(|r| r.handle.clone())
+        .filter(|h| !h.is_empty())
+        .collect();
+
+    let mut table = Table::new();
+    table
+        .load_style(UTF8_FULL)
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header(vec![
+            Cell::new("Package").add_attribute(Attribute::Bold),
+            Cell::new("Version").add_attribute(Attribute::Bold),
+            Cell::new("Provides").add_attribute(Attribute::Bold),
+            Cell::new("Registry").add_attribute(Attribute::Bold),
+        ]);
+    let mut rows = 0;
+    for handle in &handles {
+        for row in
+            db::find_capability_providers(handle, &key).unwrap_or_default()
+        {
+            if let Some((op, wanted)) = &constraint
+                && !row.capability_version.as_deref().is_some_and(|have| {
+                    zoi_core::autodeps::compare_holds(have, op, wanted)
+                })
+            {
+                continue;
+            }
+            let name = match &row.sub_package {
+                Some(sub) => format!("@{}/{}:{sub}", row.repo, row.name),
+                None => format!("@{}/{}", row.repo, row.name)
+            };
+            let provides = match &row.capability_version {
+                Some(version) => format!("{key} = {version}"),
+                None => key.clone()
+            };
+            table.add_row(vec![
+                Cell::new(name).fg(comfy_table::Color::Cyan),
+                Cell::new(row.version.unwrap_or_default())
+                    .fg(comfy_table::Color::Yellow),
+                Cell::new(provides).fg(comfy_table::Color::Green),
+                Cell::new(handle).fg(comfy_table::Color::DarkGrey),
+            ]);
+            rows += 1;
+        }
+    }
+    for manifest in
+        crate::pkg::local::get_installed_packages().unwrap_or_default()
+    {
+        let provided = manifest
+            .detected_deps
+            .iter()
+            .flat_map(|d| d.provides.iter())
+            .chain(manifest.provides.iter().flatten())
+            .any(|p| capability_lookup(p).0 == key);
+        if !provided {
+            continue;
+        }
+        let name = match &manifest.sub_package {
+            Some(sub) => format!("@{}/{}:{sub}", manifest.repo, manifest.name),
+            None => format!("@{}/{}", manifest.repo, manifest.name)
+        };
+        table.add_row(vec![
+            Cell::new(name).fg(comfy_table::Color::Cyan),
+            Cell::new(manifest.store_version()).fg(comfy_table::Color::Yellow),
+            Cell::new(&key).fg(comfy_table::Color::Green),
+            Cell::new("installed").fg(comfy_table::Color::DarkGrey),
+        ]);
+        rows += 1;
+    }
+
+    if rows == 0 {
+        println!("\n{} No package provides {term}.", "::".bold().yellow());
+        println!(
+            "   {} Only builds that recorded what they provide are found; run \
+             'zoi sync' to refresh the registries.",
+            "Hint:".cyan()
+        );
+        return Ok(());
+    }
+    println!("{table}");
     Ok(())
 }

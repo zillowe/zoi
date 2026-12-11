@@ -195,6 +195,37 @@ fn library_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// [`library_dirs`], read once per run.
+fn cached_library_dirs() -> &'static [PathBuf] {
+    static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(library_dirs)
+}
+
+/// Whether the host's dynamic linker would find the library `name`
+/// (`libssl.so.3`) in its library directories.
+#[must_use]
+pub fn host_has_library(name: &str) -> bool {
+    !name.contains('/')
+        && cached_library_dirs()
+            .iter()
+            .any(|dir| dir.join(name).exists())
+}
+
+/// Whether the host has the pkg-config file of `name` (`zlib.pc`) in the
+/// usual pkg-config directories.
+#[must_use]
+pub fn host_has_pkgconfig(name: &str) -> bool {
+    if name.contains('/') {
+        return false;
+    }
+    let file = format!("{name}.pc");
+    cached_library_dirs()
+        .iter()
+        .map(|dir| dir.join("pkgconfig"))
+        .chain([PathBuf::from("/usr/share/pkgconfig")])
+        .any(|dir| dir.join(&file).exists())
+}
+
 /// Adds the directories `conf` lists, following its `include` lines.
 fn read_ld_so_conf(
     conf: &Path,

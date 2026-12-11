@@ -334,7 +334,26 @@ rather than risk clobbering an existing project.
   Find which installed package owns a file.
 
 *provides* _TERM_::
-  Find which package provides a specific command or file.
+  Find which package provides a specific command or file. A _TERM_ such as
+  `so:libssl.so.3` or `pkgconfig:zlib` lists the packages whose builds
+  provide that shared library or pkg-config package.
+
+*debuginfo*, *debuginfod* [*--find*] _BUILD-ID_|_FILE_::
+  Fetch the split debug info of a program or library by its GNU build-id
+  (given in hex, or read from _FILE_, a path or a command on *PATH*). The
+  synced registries' file lists say which package ships
+  `usr/lib/debug/.build-id/`__xx__/__yyyy__`.debug`, usually its *debug*
+  sub-package; only that file is taken out of the archive (verified like
+  an install) into ~/.cache/zoi/debuginfo, laid out for gdb's
+  *debug-file-directory*. A debug file already installed or fetched is not
+  fetched again. *--find* only shows the package.
+*debuginfo dir*:: Print the cache directory.
+*debuginfo serve* [*--bind*=_ADDR_] [*-p*, *--port*=_PORT_]:: Answer the
+debuginfod HTTP API (default http://127.0.0.1:8002), fetching debug info
+on request: *DEBUGINFOD_URLS=http://127.0.0.1:8002* makes gdb and elfutils
+use it. */buildid/*__ID__*/debuginfo* is the debug file,
+*/buildid/*__ID__*/executable* the installed file with that build-id (from
+the package that ships its debug info); sources are not served.
 
 *tree* [*-r*|*--reverse*] _PACKAGES_...::
   Visualize the dependency tree of one or more packages. With *--reverse*
@@ -750,9 +769,22 @@ List each package's services, their state and the service manager.
   Apply a system configuration (default: /etc/zoi/system.lua). These
   subcommands act on the running system through *zoid* and reject the
   global *--root* option.
-*list*:: List system generations. *status*:: Show the active generation.
-*rollback* _ID_:: Roll back to generation _ID_. *pin* _ID_:: Protect a
-generation from pruning. *unpin* _ID_:: Allow pruning again.
+*list*:: List system generations, with the snapshot taken before each.
+*status*:: Show the active generation.
+*rollback* _ID_ [*--snapshot*]:: Roll back to generation _ID_. With
+*--snapshot*, restore the btrfs snapshot that holds it instead (the one
+taken before the next generation): it becomes the root at the next boot.
+*pin* _ID_:: Protect a generation from pruning. *unpin* _ID_:: Allow pruning
+again.
+*snapshot list*:: List the btrfs snapshots of / (on a btrfs root with a
+/.snapshots subvolume): number, date, kind (*pre*, *manual*,
+*pre-rollback*), generation, kernel and what they were taken for.
+*snapshot create* [*-d*, *--description*=_TEXT_]:: Take a snapshot now.
+*snapshot rollback* _N_:: Make snapshot _N_ the root at the next boot: the
+current root subvolume is snapshotted (so this can be undone), moved aside
+and replaced by a writable copy of _N_. Reboot afterwards.
+*snapshot delete* _N_:: Delete a snapshot. *snapshot pin* _N_, *snapshot
+unpin* _N_:: Keep a snapshot from being pruned, or not.
 *secret hash* _PASSWORD_ [*-a*, *--algorithm*=*yescrypt*|*argon2*]::
 One-way password hash for system.lua. The default, *yescrypt*, is what PAM
 (through libxcrypt) checks at login; *argon2* hashes cannot be used for
@@ -787,7 +819,8 @@ a sysroot chroot with automatic mounts.
   `*.hook.yaml`, `*.sec.yaml` or `advisories.json` file. Hidden
   subcommands (*elevate-install-node*, *elevate-uninstall*,
   *activate-services*, *post-transaction*, *finish-upgrade*,
-  *pre-upgrade-hooks*) are what Zoi runs as root through *sudo* or
+  *pre-upgrade-hooks*, *snapshot-pre*, *snapshot-record*) are what Zoi runs
+  as root through *sudo* or
   *doas*; they are not meant to be run directly.
 
 External subcommands (plugins)::
@@ -807,7 +840,10 @@ a setting. See the online configuration reference for every key.
   Per-user preferences. The most commonly adjusted keys include the
   default registry, *jobs*, *max_delta_steps* (sequential delta-upgrade
   limit, default 3), *offline_mode*, *cache_mirrors*, *pkg_dirs*, and
-  *system_generations_limit*.
+  *system_generations_limit* (also how many btrfs snapshots are kept).
+  *snapshots* (*upgrades* by default, *auto*, *apply-only* or *off*) is read
+  from the system file only: when ZoiOS snapshots / before a change (see
+  *system snapshot*).
 
 *Project* (./.zoi/pkgs/config.yaml)::
   Per-project overrides for the current directory.
@@ -816,6 +852,9 @@ a setting. See the online configuration reference for every key.
 
 */etc/zoi/config.yaml*::
   System-wide configuration file.
+
+*/.snapshots/*__N__*/snapshot*, */.snapshots/*__N__*/info.json*::
+  On a ZoiOS btrfs root: read-only snapshot _N_ of / and its record.
 
 *~/.config/zoi/config.yaml*::
   User configuration file.

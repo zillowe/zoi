@@ -14,6 +14,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **ZoiOS Management (Exclusive):** Manage an entire operating system state declaratively via `/etc/zoi/system.lua`.
   - **Transaction-Linked Generations:** Every system change creates a versioned "Generation" record linked to the Zoi package transactions that made it, with a copy of the configuration. `zoi system rollback` undoes the later generations' transactions and applies the earlier configuration again (users, settings, services, boot entries).
+  - **Btrfs Snapshots:** On a btrfs root, `/` is snapshotted before system changes (snapper-style), each snapshot is bootable from the boot menu, and `zoi system snapshot rollback` makes one the root at the next boot.
   - **Direct FHS Installation:** ZoiOS installs packages directly into the system root (`/usr/bin`, `/usr/lib`, etc.), ensuring 100% compatibility with standard Linux software while maintaining a versioned store for safety.
   - **Universal Distro Builder:** Bootstrap an entire ZoiOS distribution onto a manually partitioned and formatted disk or directory with a single command (`zoi system distro build`).
   - **Guided Installer:** `zoios-installer` installs a ZoiOS distribution (Parlex Linux by default) from its live system: disk layout and encryption, bootloader, accounts, network and packages, from a menu or a saved configuration. See [ZoiOS](/docs/zds/zoi/zoios#installing-with-zoios-installer).
@@ -163,6 +164,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi owner`: Find which package owns a specific file on the system.
   - `zoi pin`: Lock a package to a version or range, or forbid it, for every install and update.
   - `zoi provides`: Find which package provides a specific command or file.
+  - `zoi debuginfo`: Fetch a program's split debug info by its build-id, or serve it to debuggers over the debuginfod protocol.
   - `zoi rollback`: Revert a package to its previously installed version.
   - `zoi transaction undo`: Revert every operation recorded in a transaction (defaults to the most recent).
   - `zoi search`: Searches for packages by name or description.
@@ -765,6 +767,29 @@ Find which package provides a specific command or file. This command searches th
 
 ---
 
+### `zoi debuginfo [--find] <BUILD-ID|FILE>`
+
+Fetch the debug info of a program or library, split off at build time into its package's `:debug` sub-package (see [Stripping and Debug Sub-packages](/docs/zds/zoi/creating-packages#stripping-and-debug-sub-packages)). The registries' file lists say which package ships `/usr/lib/debug/.build-id/xx/yyyy.debug` for a build-id; only that file is taken out of the archive, which is downloaded and verified (checksum and signature) as for an install, and the file is checked against the archive's signed manifest. It goes to `~/.cache/zoi/debuginfo/.build-id/xx/yyyy.debug`, laid out as a gdb `debug-file-directory`. Debug info already installed (`/usr/lib/debug`) or fetched is not fetched again.
+
+**Arguments:**
+
+- `<BUILD-ID|FILE>`: A build-id in hex, or an ELF file (a path, or a command on `PATH`) to read it from.
+- `--find`: Only show which package ships it.
+
+**Subcommands:**
+
+- `dir`: Print the cache directory, for `gdb -iex 'set debug-file-directory /usr/lib/debug:<dir>'`.
+- `serve [--bind <addr>] [-p, --port <port>]`: Answer the [debuginfod](https://sourceware.org/elfutils/Debuginfod.html) HTTP API on `http://127.0.0.1:8002`. `GET /buildid/<id>/debuginfo` fetches on request as above; `/buildid/<id>/executable` serves the installed file with that build-id, from the package whose debug info it is; sources are not served (404).
+
+```sh
+zoi debuginfo $(command -v gcc)                 # by file
+zoi debuginfo --find 2f1e9c0b6d7a...            # who ships it
+zoi debuginfo serve &
+DEBUGINFOD_URLS=http://127.0.0.1:8002 gdb ./core-dumping-program
+```
+
+---
+
 ### `zoi rollback <PACKAGE>`
 
 Rollback a package to the previously installed version.
@@ -918,9 +943,10 @@ Manage the underlying ZoiOS system. Everything but `secret` and `distro` works o
 **Subcommands:**
 
 - `apply [file]`: Apply a declarative system configuration (default: `/etc/zoi/system.lua`).
-- `list`: List system generations.
+- `list`: List system generations, with the snapshot taken before each.
 - `status`: Show the system status and the active generation.
-- `rollback <id>`: Roll back to a previous generation.
+- `rollback <id> [--snapshot]`: Roll back to a previous generation; with `--snapshot`, restore the btrfs snapshot holding it at the next boot.
+- `snapshot list|create|rollback <n>|delete <n>|pin <n>|unpin <n>`: Manage the btrfs snapshots of `/` taken before system changes (see [Snapshots](/docs/zds/zoi/zoios#snapshots)).
 - `pin <id>` / `unpin <id>`: Protect a generation from pruning, or allow it again.
 - `secret hash <password> [-a, --algorithm <yescrypt|argon2>]`: Hash a password for `system.lua` (default `yescrypt`, which logins can check).
 - `secret encrypt <value>` / `secret decrypt <secret>`: Encrypt a string for this machine, or decrypt one.

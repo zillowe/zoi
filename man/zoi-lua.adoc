@@ -154,6 +154,14 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
   of stage names such as `{"prepare", "build"}`, or a table of booleans like
   `{build = true}` to silence command output during lifecycle functions).
 +
+Detected dependencies: *zoi package build* records the shared libraries
+(`so:libfoo.so.1`, with symbol versions) and pkg-config packages
+(`pkgconfig:foo`) each sub-package provides and needs, and installs
+resolve the needs through the packages that provide them. *auto_deps*
+(`false` turns this off), *provides_exclude* and *requires_exclude* (lists
+of globs, or regular expressions starting with `^` or ending with `$`,
+matching entries to leave out) control it.
++
 Further optional keys: *readme* (URL or path),
 *backup* (config paths preserved across upgrades), *installed_size* and
 *archive_size* (bytes), *ci* (a table with *tags*, mapping OS to CI runner

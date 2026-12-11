@@ -66,6 +66,39 @@ fn has_dynamic_section(elf: &Elf<'_>) -> bool {
     elf.section_headers.iter().any(|s| s.sh_type == SHT_DYNAMIC)
 }
 
+/// The libraries `data` (an ELF file) loads (`DT_NEEDED`), by the name it
+/// asks for (`libc.so.6`), in order. Empty for files that are not ELF,
+/// load nothing, or have no dynamic section with contents.
+#[must_use]
+pub fn needed_libraries(data: &[u8]) -> Vec<String> {
+    let Some(elf) = parse(data) else {
+        return Vec::new();
+    };
+    if !has_dynamic_section(&elf) {
+        return Vec::new();
+    }
+    let Some(dynamic) = &elf.dynamic else {
+        return Vec::new();
+    };
+    let strings = DynStr::of(&elf, data);
+    let mut needed: Vec<String> = Vec::new();
+    for entry in &dynamic.dyns {
+        if entry.d_tag != goblin::elf::dynamic::DT_NEEDED {
+            continue;
+        }
+        let Ok(offset) = usize::try_from(entry.d_val) else {
+            continue;
+        };
+        if let Some(name) = strings.get(offset)
+            && !name.is_empty()
+            && !needed.iter().any(|n| n == name)
+        {
+            needed.push(name.to_string());
+        }
+    }
+    needed
+}
+
 /// The symbol versions `data` (an ELF file) needs, by library file name
 /// (`libc.so.6` -> `{GLIBC_2.34, GLIBC_2.38}`). Empty for files without
 /// version requirements or that are not ELF.

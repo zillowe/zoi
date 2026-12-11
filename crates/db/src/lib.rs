@@ -345,7 +345,7 @@ fn setup_schema(conn: &Connection) -> Result<()> {
 
 /// The version of Zoi's schema a database was last migrated to. Bump it
 /// whenever [`migrate`] changes, so existing databases run it again.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// The schema version recorded in the database (`PRAGMA user_version`; 0
 /// for a new database or one only older Zoi versions have used).
@@ -619,6 +619,45 @@ fn migrate(conn: &Connection) -> Result<()> {
         []
     )?;
 
+    // What each package provides as detected from its archive (`so:` and
+    // `pkgconfig:` capabilities) and its recipe's `provides`, for the
+    // solver's "what provides" lookups and `zoi provides so:...`.
+    let has_detected_deps: bool = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('packages') WHERE \
+             name='detected_deps'",
+            [],
+            |row| row.get(0)
+        )
+        .unwrap_or(0)
+        > 0;
+    if !has_detected_deps {
+        let _ = conn
+            .execute("ALTER TABLE packages ADD COLUMN detected_deps TEXT", []);
+        // Rows written before need their capabilities: the next sync
+        // indexes every recipe again.
+        conn.execute("DELETE FROM index_cache", [])?;
+    }
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS package_capabilities (
+            package_id INTEGER NOT NULL,
+            capability TEXT NOT NULL,
+            version TEXT,
+            FOREIGN KEY(package_id) REFERENCES packages(id) ON DELETE CASCADE
+        )",
+        []
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_package_capabilities ON \
+         package_capabilities(capability)",
+        []
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_package_capabilities_package ON \
+         package_capabilities(package_id)",
+        []
+    )?;
+
     // Arbitrary key/value state describing how the current index was
     // produced. Sync uses this to record the hash of the `.zrepo` snapshot a
     // registry was indexed from, so an unchanged snapshot does not trigger a
@@ -789,6 +828,10 @@ pub fn update_package(
     } else {
         String::new()
     };
+    let detected_json: Option<String> = pkg
+        .detected_deps
+        .as_ref()
+        .and_then(|d| serde_json::to_string(d).ok());
 
     // NULL-safe upsert in application logic. SQLite UNIQUE constraints treat
     // NULL as distinct, so ON CONFLICT(name, sub_package, repo, scope,
@@ -810,8 +853,8 @@ pub fn update_package(
         conn.execute(
             "UPDATE packages SET version = ?1, epoch = ?2, description = ?3, \
              package_type = ?4, tags = ?5, bins = ?6, license = ?7, reason = \
-             COALESCE(?8, reason), dependencies = ?9, revision = ?10 WHERE id \
-             = ?11",
+             COALESCE(?8, reason), dependencies = ?9, revision = ?10, \
+             detected_deps = ?11 WHERE id = ?12",
             params![
                 pkg.version,
                 pkg.epoch,
@@ -823,18 +866,20 @@ pub fn update_package(
                 reason_str,
                 deps_json,
                 pkg.revision,
+                detected_json,
                 row_id,
             ]
         )?;
+        set_capabilities(conn, row_id, pkg)?;
         return Ok(row_id);
     }
 
     conn.execute(
         "INSERT INTO packages (name, sub_package, repo, version, epoch, \
          description, package_type, tags, bins, license, registry, scope, \
-         reason, dependencies, revision)
+         reason, dependencies, revision, detected_deps)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
-         ?15)",
+         ?15, ?16)",
         params![
             pkg.name,
             sub_package,
@@ -851,10 +896,204 @@ pub fn update_package(
             reason_str,
             deps_json,
             pkg.revision,
+            detected_json,
         ]
     )?;
 
-    Ok(conn.last_insert_rowid())
+    let row_id = conn.last_insert_rowid();
+    set_capabilities(conn, row_id, pkg)?;
+    Ok(row_id)
+}
+
+/// Replaces the capabilities recorded for the package row `row_id`: what
+/// its archive was detected to provide, and the `so:` and `pkgconfig:`
+/// entries of its recipe's `provides`.
+///
+/// # Errors
+///
+/// Returns an error if the database execution fails.
+fn set_capabilities(
+    conn: &Connection,
+    row_id: i64,
+    pkg: &types::Package
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM package_capabilities WHERE package_id = ?1",
+        params![row_id]
+    )?;
+    let detected = pkg.detected_deps.iter().flat_map(|d| d.provides.iter());
+    let declared = pkg
+        .provides
+        .iter()
+        .flatten()
+        .filter(|p| zoi_core::autodeps::is_capability(p));
+    let mut seen = std::collections::HashSet::new();
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO package_capabilities (package_id, capability, version) \
+         VALUES (?1, ?2, ?3)"
+    )?;
+    for provide in detected.chain(declared) {
+        let Some(cap) = zoi_core::autodeps::Capability::parse(provide) else {
+            continue;
+        };
+        // `so:libfoo.so.1(V1)` is looked up as written; `pkgconfig:foo =
+        // 1.2` by its name, with its version beside it.
+        let key = match &cap.symbol_version {
+            Some(version) => format!("{}({version})", cap.key()),
+            None => cap.key()
+        };
+        let version = cap.constraint.map(|(_, version)| version);
+        if seen.insert(key.clone()) {
+            stmt.execute(params![row_id, key, version])?;
+        }
+    }
+    Ok(())
+}
+
+/// A package row that provides a capability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityProvider {
+    /// Repository path (`core`, `extra`, ...).
+    pub repo: String,
+    /// Package name.
+    pub name: String,
+    /// Sub-package, if the row is one.
+    pub sub_package: Option<String>,
+    /// The package's version.
+    pub version: Option<String>,
+    /// The version the capability is provided in (`pkgconfig:`), if any.
+    pub capability_version: Option<String>
+}
+
+/// The package rows of registry `registry_handle` that provide
+/// `capability` (`so:libssl.so.3`, `so:libc.so.6(GLIBC_2.34)`,
+/// `pkgconfig:zlib`), sorted by repository, name and sub-package.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn find_capability_providers(
+    registry_handle: &str,
+    capability: &str
+) -> Result<Vec<CapabilityProvider>> {
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.repo, p.name, p.sub_package, p.version, c.version FROM \
+         package_capabilities c JOIN packages p ON p.id = c.package_id WHERE \
+         c.capability = ?1 ORDER BY p.repo, p.name, p.sub_package"
+    )?;
+    let rows = stmt.query_map(params![capability], |row| {
+        Ok(CapabilityProvider {
+            repo: row.get(0)?,
+            name: row.get(1)?,
+            sub_package: row.get(2)?,
+            version: row.get(3)?,
+            capability_version: row.get(4)?
+        })
+    })?;
+    Ok(rows.filter_map(std::result::Result::ok).collect())
+}
+
+/// The package rows of registry `registry_handle` whose file lists hold a
+/// library file named `file_name` (`libc.so.6`) in a `lib` directory: the
+/// providers of `so:<file_name>` among packages built before their
+/// capabilities were recorded. Their symbol versions are unknown.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn find_library_file_providers(
+    registry_handle: &str,
+    file_name: &str
+) -> Result<Vec<CapabilityProvider>> {
+    find_file_providers(registry_handle, "%/lib%/", file_name, "")
+}
+
+/// The package rows of registry `registry_handle` whose file lists hold the
+/// pkg-config file of `name` (`pkgconfig/zlib.pc`), like
+/// [`find_library_file_providers`]. Their versions are unknown.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn find_pkgconfig_file_providers(
+    registry_handle: &str,
+    name: &str
+) -> Result<Vec<CapabilityProvider>> {
+    find_file_providers(registry_handle, "%/pkgconfig/", name, ".pc")
+}
+
+/// The package rows whose file lists hold a path matching `prefix` (a
+/// `LIKE` pattern) followed by `name` and `suffix`, both matched literally.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+fn find_file_providers(
+    registry_handle: &str,
+    prefix: &str,
+    name: &str,
+    suffix: &str
+) -> Result<Vec<CapabilityProvider>> {
+    if name.is_empty() || name.contains('/') {
+        return Ok(Vec::new());
+    }
+    // `_` and `%` in the name (`libgcc_s.so.1`) are matched literally.
+    let escape = |text: &str| {
+        text.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    };
+    let pattern = format!("{prefix}{}{}", escape(name), escape(suffix));
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT p.repo, p.name, p.sub_package, p.version FROM \
+         package_files f JOIN packages p ON p.id = f.package_id WHERE f.path \
+         LIKE ?1 ESCAPE '\\' ORDER BY p.repo, p.name, p.sub_package"
+    )?;
+    let rows = stmt.query_map(params![pattern], |row| {
+        Ok(CapabilityProvider {
+            repo: row.get(0)?,
+            name: row.get(1)?,
+            sub_package: row.get(2)?,
+            version: row.get(3)?,
+            capability_version: None
+        })
+    })?;
+    Ok(rows.filter_map(std::result::Result::ok).collect())
+}
+
+/// What the archive of `repo/name` (sub-package `sub_package`) in registry
+/// `registry_handle` was detected to provide and need, for `version` when
+/// given. `None` when the registry knows nothing about it.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn get_detected_deps(
+    registry_handle: &str,
+    repo: &str,
+    name: &str,
+    sub_package: Option<&str>,
+    version: Option<&str>
+) -> Result<Option<zoi_core::autodeps::DetectedDeps>> {
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT detected_deps FROM packages WHERE name = ?1 AND repo = ?2 AND \
+         sub_package IS ?3 AND (?4 IS NULL OR version = ?4) LIMIT 1"
+    )?;
+    let raw: Option<Option<String>> = stmt
+        .query_row(params![name, repo, sub_package, version], |row| row.get(0))
+        .optional()?;
+    Ok(raw
+        .flatten()
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| serde_json::from_str(&raw).ok()))
 }
 
 /// Retrieves the internal database ID for a package, ignoring its scope.
@@ -1734,6 +1973,63 @@ fn escape_like(text: &str) -> String {
         escaped.push(c);
     }
     escaped
+}
+
+/// A package file found by [`find_files_ending_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMatch {
+    /// Package name.
+    pub name: String,
+    /// Package repository.
+    pub repo: String,
+    /// The sub-package whose archive has the file, if any.
+    pub sub_package: Option<String>,
+    /// Package version.
+    pub version: Option<String>,
+    /// Package revision.
+    pub revision: String,
+    /// Package epoch.
+    pub epoch: u32,
+    /// The file, as recorded (`${usrroot}/usr/lib/debug/...`).
+    pub path: String
+}
+
+/// The packages of registry `registry_handle` whose file lists have a file
+/// whose path ends with `suffix` (such as
+/// `/.build-id/ab/cdef.debug`).
+///
+/// # Errors
+///
+/// Returns an error if the database connection or query fails.
+pub fn find_files_ending_with(
+    registry_handle: &str,
+    suffix: &str
+) -> Result<Vec<FileMatch>> {
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare(
+        "SELECT p.name, p.repo, p.sub_package, p.version, p.revision, \
+         p.epoch, pf.path FROM packages p JOIN package_files pf ON p.id = \
+         pf.package_id WHERE pf.path LIKE ?1 ESCAPE '\\'"
+    )?;
+    let pattern = format!("%{}", escape_like(suffix));
+    let rows = stmt.query_map(params![pattern], |row| {
+        Ok(FileMatch {
+            name: row.get(0)?,
+            repo: row.get(1)?,
+            sub_package: row.get(2)?,
+            version: row.get(3)?,
+            revision: row
+                .get::<_, Option<String>>(4)?
+                .unwrap_or_else(|| "1".to_string()),
+            epoch: row.get::<_, Option<u32>>(5)?.unwrap_or(0),
+            path: row.get(6)?
+        })
+    })?;
+    let mut matches = Vec::new();
+    for row in rows {
+        matches.push(row?);
+    }
+    Ok(matches)
 }
 
 /// A recorded file path as people read it: a system file

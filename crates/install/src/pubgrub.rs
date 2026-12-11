@@ -637,22 +637,100 @@ pub struct ZoiDependencyProvider {
     quiet_depth: std::cell::Cell<u32>,
     /// The packages of the synced registries that supplement others, with
     /// what they supplement, read when first needed.
-    supplements: std::cell::OnceCell<Vec<(String, Vec<DepExpr>)>>
+    supplements: std::cell::OnceCell<Vec<(String, Vec<DepExpr>)>>,
+    /// Dependencies added for a detected requirement (parent, dependency),
+    /// with the capability (`so:libssl.so.3`) they provide: shown apart
+    /// from declared dependencies.
+    pub auto_edges: RefCell<FxHashMap<(PkgName, PkgName), String>>,
+    /// The packages of the synced registries that provide each capability,
+    /// as looked up during the solve.
+    capability_providers:
+        RefCell<FxHashMap<String, Vec<(String, db::CapabilityProvider)>>>,
+    /// The capabilities installed packages provide, read when first
+    /// needed.
+    installed_capabilities: std::cell::OnceCell<FxHashSet<String>>,
+    /// Whether a detected requirement no known package provides is an
+    /// error rather than a warning (see [`strict_auto_deps`]).
+    pub strict_auto_deps: bool,
+    /// The detected requirements already warned about, so a solve that
+    /// runs again does not repeat them.
+    warned_requirements: RefCell<FxHashSet<String>>
+}
+
+/// Whether a detected requirement that no known package provides fails
+/// the solve: `strict_auto_deps: true` in the configuration, or
+/// `ZOI_STRICT_AUTO_DEPS=1`. Off by default, so packages keep installing
+/// with their declared dependencies while a registry's providers have not
+/// been rebuilt to record what they provide.
+#[must_use]
+pub fn strict_auto_deps() -> bool {
+    std::env::var("ZOI_STRICT_AUTO_DEPS").is_ok_and(|v| v == "1")
+        || zoi_core::config::read_config().is_ok_and(|c| c.strict_auto_deps)
+}
+
+/// The prefix of the keys [`ZoiDependencyProvider::providers_of`] caches
+/// the packages shipping a library file under (see
+/// [`db::find_library_file_providers`]).
+const LIBRARY_FILE: &str = "file:";
+
+/// Like [`LIBRARY_FILE`], for the packages shipping a pkg-config file (see
+/// [`db::find_pkgconfig_file_providers`]).
+const PKGCONFIG_FILE: &str = "pcfile:";
+
+/// The handles of the configured registries, the default one first.
+fn registry_handles() -> Vec<String> {
+    let Ok(config) = zoi_core::config::read_config() else {
+        return Vec::new();
+    };
+    config
+        .default_registry
+        .iter()
+        .chain(&config.added_registries)
+        .map(|registry| registry.handle.clone())
+        .filter(|handle| !handle.is_empty())
+        .collect()
+}
+
+/// The capabilities the installed packages provide: what their archives
+/// were detected to provide, and the `so:`/`pkgconfig:` entries of their
+/// `provides`, as capability keys (`so:libc.so.6`,
+/// `so:libc.so.6(GLIBC_2.34)`, `pkgconfig:zlib`).
+fn installed_capabilities() -> FxHashSet<String> {
+    let mut caps = FxHashSet::default();
+    let Ok(installed) = zoi_resolver::local::get_installed_packages() else {
+        return caps;
+    };
+    for manifest in installed {
+        let detected = manifest
+            .detected_deps
+            .iter()
+            .flat_map(|d| d.provides.iter());
+        let declared = manifest.provides.iter().flatten();
+        for provide in detected.chain(declared) {
+            if let Some(cap) = zoi_core::autodeps::Capability::parse(provide) {
+                caps.insert(match &cap.symbol_version {
+                    Some(version) => format!("{}({version})", cap.key()),
+                    None => cap.key()
+                });
+            }
+        }
+    }
+    caps
+}
+
+/// A staged path (`pkgstore/bin/foo`) as people know it (`bin/foo`).
+fn display_needed_by(path: &str) -> &str {
+    ["pkgstore/", "usrroot/", "usrhome/"]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+        .unwrap_or(path)
 }
 
 /// The packages of every synced registry that supplement others: each as
 /// a source (`#handle@repo/name[:sub]`) with the expressions it
 /// supplements.
 pub fn registry_supplements() -> Vec<(String, Vec<DepExpr>)> {
-    let Ok(config) = zoi_core::config::read_config() else {
-        return Vec::new();
-    };
-    let handles = config
-        .default_registry
-        .iter()
-        .chain(&config.added_registries)
-        .map(|registry| registry.handle.clone())
-        .filter(|handle| !handle.is_empty());
+    let handles = registry_handles();
     let mut out = Vec::new();
     for handle in handles {
         let Ok(entries) = db::list_supplements(&handle) else {
@@ -913,7 +991,12 @@ impl ZoiDependencyProvider {
             silent: false,
             deadline: None,
             quiet_depth: std::cell::Cell::new(0),
-            supplements: std::cell::OnceCell::new()
+            supplements: std::cell::OnceCell::new(),
+            auto_edges: RefCell::new(FxHashMap::default()),
+            capability_providers: RefCell::new(FxHashMap::default()),
+            installed_capabilities: std::cell::OnceCell::new(),
+            strict_auto_deps: strict_auto_deps(),
+            warned_requirements: RefCell::new(FxHashSet::default())
         })
     }
 
@@ -1017,6 +1100,7 @@ impl ZoiDependencyProvider {
         self.virtuals.borrow_mut().clear();
         self.weak_edges.borrow_mut().clear();
         self.conditions.borrow_mut().clear();
+        self.auto_edges.borrow_mut().clear();
     }
 
     /// Prints a warning, unless this solve is silent or the failure is
@@ -1832,6 +1916,392 @@ impl ZoiDependencyProvider {
     }
 }
 
+impl ZoiDependencyProvider {
+    /// What the archive of `package` at `version` was detected to provide
+    /// and need (see [`zoi_core::autodeps`]), from its registry's index.
+    /// `None` for packages from a recipe file or URL, and for archives
+    /// built without detection.
+    #[must_use]
+    pub fn detected_deps_for(
+        &self,
+        package: &PkgName,
+        version: &str
+    ) -> Option<zoi_core::autodeps::DetectedDeps> {
+        if package.is_root()
+            || package.is_virtual()
+            || package.explicit_source.is_some()
+        {
+            return None;
+        }
+        db::get_detected_deps(
+            &package.registry,
+            &package.repo,
+            &package.name,
+            package.sub_package.as_deref(),
+            Some(version)
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// The capability a dependency of `parent` on `dependency` was added
+    /// for, when it was added for a detected requirement rather than
+    /// declared.
+    #[must_use]
+    pub fn auto_capability(
+        &self,
+        parent: &PkgName,
+        dependency: &PkgName
+    ) -> Option<String> {
+        self.auto_edges
+            .borrow()
+            .get(&(parent.clone(), dependency.clone()))
+            .cloned()
+    }
+
+    /// The packages of the synced registries (handle, row) that provide
+    /// `capability` (looked up once per solve).
+    fn providers_of(
+        &self,
+        capability: &str
+    ) -> Vec<(String, db::CapabilityProvider)> {
+        if let Some(hit) = self.capability_providers.borrow().get(capability) {
+            return hit.clone();
+        }
+        let mut found = Vec::new();
+        for handle in registry_handles() {
+            let rows = if let Some(file) = capability.strip_prefix(LIBRARY_FILE)
+            {
+                db::find_library_file_providers(&handle, file)
+            } else if let Some(name) = capability.strip_prefix(PKGCONFIG_FILE) {
+                db::find_pkgconfig_file_providers(&handle, name)
+            } else {
+                db::find_capability_providers(&handle, capability)
+            };
+            if let Ok(rows) = rows {
+                found.extend(rows.into_iter().map(|row| (handle.clone(), row)));
+            }
+        }
+        self.capability_providers
+            .borrow_mut()
+            .insert(capability.to_string(), found.clone());
+        found
+    }
+
+    /// The packages that meet `req`: they provide its key and every
+    /// symbol version it needs, in a version its constraints allow. A
+    /// package's row without a sub-package is left out when a sub-package
+    /// row of it qualifies too (it installs that sub-package).
+    fn requirement_providers(
+        &self,
+        req: &zoi_core::autodeps::Requirement
+    ) -> Vec<(String, db::CapabilityProvider)> {
+        let identity = |(handle, row): &(String, db::CapabilityProvider)| {
+            (
+                handle.clone(),
+                row.repo.clone(),
+                row.name.clone(),
+                row.sub_package.clone()
+            )
+        };
+        let mut providers: Vec<(String, db::CapabilityProvider)> = self
+            .providers_of(&req.key)
+            .into_iter()
+            .filter(|(_, row)| {
+                req.version_satisfied(row.capability_version.as_deref())
+            })
+            .collect();
+        // Packages built before builds recorded what they provide are found
+        // by the library file they ship; their symbol versions are unknown.
+        let mut by_file = false;
+        if providers.is_empty() {
+            if let Some(name) =
+                req.key.strip_prefix(zoi_core::autodeps::SO_PREFIX)
+            {
+                providers = self.providers_of(&format!("{LIBRARY_FILE}{name}"));
+                by_file = true;
+            } else if let Some(name) =
+                req.key.strip_prefix(zoi_core::autodeps::PKGCONFIG_PREFIX)
+                && req.constraints.is_empty()
+            {
+                providers =
+                    self.providers_of(&format!("{PKGCONFIG_FILE}{name}"));
+                by_file = true;
+            }
+        }
+        let unknown = std::collections::BTreeSet::new();
+        let versions = if by_file {
+            &unknown
+        } else {
+            &req.symbol_versions
+        };
+        for version in versions {
+            let with: FxHashSet<_> = self
+                .providers_of(&format!("{}({version})", req.key))
+                .iter()
+                .map(identity)
+                .collect();
+            providers.retain(|p| with.contains(&identity(p)));
+        }
+        let with_sub: FxHashSet<(String, String, String)> = providers
+            .iter()
+            .filter(|(_, row)| row.sub_package.is_some())
+            .map(|(handle, row)| {
+                (handle.clone(), row.repo.clone(), row.name.clone())
+            })
+            .collect();
+        providers.retain(|(handle, row)| {
+            row.sub_package.is_some()
+                || !with_sub.contains(&(
+                    handle.clone(),
+                    row.repo.clone(),
+                    row.name.clone()
+                ))
+        });
+        providers
+    }
+
+    /// Whether the host (a system other than `ZoiOS`, outside a sysroot)
+    /// meets `req` itself: it has the library, defining every symbol
+    /// version needed, or the pkg-config file.
+    fn host_meets(req: &zoi_core::autodeps::Requirement) -> bool {
+        if zoi_core::utils::is_zoios()
+            || zoi_core::sysroot::get_sysroot().is_some()
+        {
+            return false;
+        }
+        let Some(cap) = zoi_core::autodeps::Capability::parse(&req.key) else {
+            return false;
+        };
+        match cap.kind {
+            zoi_core::autodeps::Kind::So => {
+                crate::compat::host_has_library(&cap.name)
+                    && (req.symbol_versions.is_empty()
+                        || crate::compat::missing_library_versions(
+                            &std::collections::BTreeMap::from([(
+                                cap.name.clone(),
+                                req.symbol_versions
+                                    .iter()
+                                    .cloned()
+                                    .collect::<std::collections::BTreeSet<_>>()
+                            )]),
+                            &[]
+                        )
+                        .is_empty())
+            }
+            zoi_core::autodeps::Kind::PkgConfig => {
+                crate::compat::host_has_pkgconfig(&cap.name)
+            }
+        }
+    }
+
+    /// Warns, once per package and requirement, that no known package
+    /// provides `req`, which `package` (its files `by`) needs.
+    fn warn_unknown_provider(
+        &self,
+        package: &PkgName,
+        req: &zoi_core::autodeps::Requirement,
+        by: &[&str]
+    ) {
+        let key = format!("{package} {}", req.key);
+        if !self.warned_requirements.borrow_mut().insert(key)
+            || self.silent
+            || self.quiet_depth.get() > 0
+        {
+            return;
+        }
+        let who = match by.first() {
+            Some(file) => format!("{package} ({file})"),
+            None => package.to_string()
+        };
+        eprintln!(
+            "{} {who} needs {}, which no known package provides; continuing \
+             because its declared dependencies are used",
+            "Warning:".yellow().bold(),
+            req.describe()
+        );
+    }
+
+    /// Whether the installed packages provide every capability `req`
+    /// needs.
+    fn installed_meet(&self, req: &zoi_core::autodeps::Requirement) -> bool {
+        let caps = self
+            .installed_capabilities
+            .get_or_init(installed_capabilities);
+        req.capabilities().iter().all(|cap| caps.contains(cap))
+    }
+
+    /// Adds to `deps` a dependency for each requirement `package`'s archive
+    /// was detected to have (see [`zoi_core::autodeps`]), on a package that
+    /// provides it. On a system other than `ZoiOS`, what the host's own
+    /// libraries meet needs nothing. Among several providers, one from the
+    /// same package (another sub-package of its build) is taken, else an
+    /// installed one, else the solver chooses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the library and the files that need it when
+    /// nothing provides a requirement.
+    fn add_detected_requirements(
+        &self,
+        package: &PkgName,
+        version: &str,
+        deps: &mut FxHashMap<PkgName, Ranges<SemVersion>>
+    ) -> Result<(), ZoiSolverError> {
+        let Some(detected) = self.detected_deps_for(package, version) else {
+            return Ok(());
+        };
+        for req in detected.requirements() {
+            if Self::host_meets(&req) {
+                continue;
+            }
+            let providers = self.requirement_providers(&req);
+            let is_self = |(handle, row): &(String, db::CapabilityProvider)| {
+                handle == &package.registry
+                    && row.repo == package.repo
+                    && row.name == package.name
+                    && (row.sub_package == package.sub_package
+                        || row.sub_package.is_none())
+            };
+            if providers.iter().any(is_self) {
+                continue;
+            }
+            let same_package: Vec<&(String, db::CapabilityProvider)> =
+                providers
+                    .iter()
+                    .filter(|(handle, row)| {
+                        handle == &package.registry
+                            && row.repo == package.repo
+                            && row.name == package.name
+                    })
+                    .collect();
+            let installed: Vec<&(String, db::CapabilityProvider)> = providers
+                .iter()
+                .filter(|(_, row)| {
+                    let name = row.name.to_ascii_lowercase();
+                    let key = match &row.sub_package {
+                        Some(sub) => {
+                            format!("{name}:{}", sub.to_ascii_lowercase())
+                        }
+                        None => name
+                    };
+                    self.installed().contains(&key)
+                })
+                .collect();
+            let chosen: Vec<&(String, db::CapabilityProvider)> =
+                if !same_package.is_empty() {
+                    same_package
+                } else if !installed.is_empty() {
+                    installed
+                } else {
+                    providers.iter().collect()
+                };
+            if chosen.is_empty() {
+                if self.installed_meet(&req) {
+                    continue;
+                }
+                let by: Vec<&str> = req
+                    .needed_by
+                    .iter()
+                    .map(|p| display_needed_by(p))
+                    .collect();
+                // No package records the capability at all: its provider
+                // may not have been rebuilt to record it yet. Unless strict,
+                // the package installs with its declared dependencies. A
+                // known provider lacking a needed symbol version or version
+                // is a real incompatibility, always an error.
+                let known = !self.providers_of(&req.key).is_empty();
+                if !known && !self.strict_auto_deps {
+                    self.warn_unknown_provider(package, &req, &by);
+                    continue;
+                }
+                let needed = if req.symbol_versions.is_empty() {
+                    req.describe()
+                } else {
+                    format!(
+                        "{} with symbol version{} {}",
+                        req.describe(),
+                        if req.symbol_versions.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        },
+                        req.symbol_versions
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                return Err(ZoiSolverError::Dependency(format!(
+                    "{package} needs {needed}{}, but no package in the synced \
+                     registries provides it{}",
+                    if by.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (for {})", by.join(", "))
+                    },
+                    if zoi_core::utils::is_zoios() {
+                        ""
+                    } else {
+                        " and this system does not have it"
+                    }
+                )));
+            }
+            let mut alternatives: Vec<(PkgName, Ranges<SemVersion>)> =
+                Vec::new();
+            for (handle, row) in chosen {
+                let source = match &row.sub_package {
+                    Some(sub) => {
+                        format!("#{handle}@{}/{}:{sub}", row.repo, row.name)
+                    }
+                    None => format!("#{handle}@{}/{}", row.repo, row.name)
+                };
+                if let Ok(target) =
+                    self.quietly(|| self.dependency_target(&source, package))
+                {
+                    alternatives.push(target);
+                }
+            }
+            let (name, range) = if alternatives.len() <= 1 {
+                alternatives.pop().ok_or_else(|| {
+                    ZoiSolverError::Dependency(format!(
+                        "{package} needs {}, but the packages providing it \
+                         cannot be resolved",
+                        req.describe()
+                    ))
+                })?
+            } else {
+                let name = PkgName {
+                    name: ANY_OF.to_string(),
+                    sub_package: Some(format!("{} providers", req.key)),
+                    repo: String::new(),
+                    registry: String::new(),
+                    explicit_source: None
+                };
+                let lowered = alternatives
+                    .into_iter()
+                    .map(|(dep, range)| {
+                        let mut alt = Lowered::default();
+                        alt.deps.insert(dep, range);
+                        Some(alt)
+                    })
+                    .collect();
+                self.virtuals.borrow_mut().insert(name.clone(), lowered);
+                (name, Ranges::full())
+            };
+            if name == *package || deps.contains_key(&name) {
+                continue;
+            }
+            self.auto_edges
+                .borrow_mut()
+                .insert((package.clone(), name.clone()), req.key.clone());
+            deps.insert(name, range);
+        }
+        Ok(())
+    }
+}
+
 impl DependencyProvider for ZoiDependencyProvider {
     type P = PkgName;
     type V = SemVersion;
@@ -2070,6 +2540,7 @@ impl DependencyProvider for ZoiDependencyProvider {
             }
         }
         self.add_recommends(&recommends, package, &mut deps);
+        self.add_detected_requirements(package, &version_str, &mut deps)?;
 
         self.deps_cache
             .borrow_mut()

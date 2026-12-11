@@ -570,6 +570,14 @@ fn read_config_uncached() -> Result<Config> {
         merged_cfg.offline_mode = system_cfg.offline_mode;
     }
 
+    if project_val.get("strict_auto_deps").is_some() {
+        merged_cfg.strict_auto_deps = project_cfg.strict_auto_deps;
+    } else if user_val.get("strict_auto_deps").is_some() {
+        merged_cfg.strict_auto_deps = user_cfg.strict_auto_deps;
+    } else {
+        merged_cfg.strict_auto_deps = system_cfg.strict_auto_deps;
+    }
+
     if project_val
         .get("policy")
         .and_then(|p| p.get("advisory_enforcement_unoverridable"))
@@ -777,6 +785,12 @@ fn read_config_uncached() -> Result<Config> {
         merged_cfg.kernel_retention = user_cfg.kernel_retention;
     } else if system_val.get("kernel_retention").is_some() {
         merged_cfg.kernel_retention = system_cfg.kernel_retention;
+    }
+
+    // Snapshots are of the whole system: only the system configuration
+    // (`/etc/zoi/config.yaml`) decides when they are taken.
+    if system_val.get("snapshots").is_some() {
+        merged_cfg.snapshots = system_cfg.snapshots;
     }
 
     if project_val.get("max_delta_steps").is_some()

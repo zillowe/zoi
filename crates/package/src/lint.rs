@@ -130,6 +130,26 @@ pub const CHECKS: &[Check] = &[
                       key)"
     },
     Check {
+        keyword: "deps-unresolved",
+        level: Level::Warning,
+        description: "a library or pkg-config package the build needs is \
+                      provided by no package in the synced registries \
+                      (checked against them)"
+    },
+    Check {
+        keyword: "deps-undeclared",
+        level: Level::Info,
+        description: "a dependency detected in the build is not declared; it \
+                      is added automatically (checked with --recipe)"
+    },
+    Check {
+        keyword: "deps-unused",
+        level: Level::Info,
+        description: "a declared dependency provides libraries or pkg-config \
+                      packages, none of which the build uses (checked with \
+                      --recipe)"
+    },
+    Check {
         keyword: "elf-no-now",
         level: Level::Info,
         description: "an ELF file binds symbols lazily (no -z now)"
@@ -493,4 +513,159 @@ pub fn lint_recipe_sources<S: BuildHasher>(
         })
         .filter(|finding| !ignore.contains(finding.check))
         .collect())
+}
+
+/// A runtime dependency the recipe declares, for [`dependency_findings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredDep {
+    /// As written in the recipe.
+    pub label: String,
+    /// The package's name.
+    pub name: String,
+    /// The sub-package it names, if any.
+    pub sub_package: Option<String>,
+    /// The capabilities its archive provides (`so:libz.so.1`, ...), when
+    /// known.
+    pub provides: Option<Vec<String>>
+}
+
+/// A package that provides a detected requirement, for
+/// [`dependency_findings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provider {
+    /// `@repo/name[:sub]`.
+    pub label: String,
+    /// The package's name.
+    pub name: String,
+    /// Its sub-package, if any.
+    pub sub_package: Option<String>
+}
+
+/// Compares what each sub-package of `manifest` was detected to need with
+/// the packages that provide it (`providers`) and, when `declared` (the
+/// recipe's runtime dependencies by sub-package) is given, with what the
+/// recipe declares: `deps-unresolved`, `deps-undeclared` and `deps-unused`
+/// findings, leaving out the checks in `ignore`.
+#[must_use]
+pub fn dependency_findings<S: BuildHasher>(
+    manifest: &PooledZpaManifest,
+    declared: Option<&BTreeMap<String, Vec<DeclaredDep>>>,
+    providers: impl Fn(&zoi_core::autodeps::Requirement) -> Vec<Provider>,
+    ignore: &HashSet<String, S>
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    // A split archive maps its sub-package under the unnamed key too.
+    let named = manifest.mappings.keys().any(|k| !k.is_empty());
+    for (sub, mapping) in &manifest.mappings {
+        if named && sub.is_empty() {
+            continue;
+        }
+        let Some(detected) = &mapping.detected_deps else {
+            continue;
+        };
+        let mut add = |check: &'static str, message: String| {
+            if !ignore.contains(check) {
+                findings.push(Finding {
+                    check,
+                    level: level_of(check),
+                    sub_package: sub.clone(),
+                    path: None,
+                    message
+                });
+            }
+        };
+        let declared_here = declared.map(|d| {
+            d.get(sub)
+                .or_else(|| d.get(""))
+                .map_or(&[][..], Vec::as_slice)
+        });
+        let requirements = detected.requirements();
+        for req in &requirements {
+            let by = if req.needed_by.is_empty() {
+                String::new()
+            } else {
+                format!(" (for {})", req.needed_by.join(", "))
+            };
+            let found = providers(req);
+            if found.is_empty() {
+                add(
+                    "deps-unresolved",
+                    format!(
+                        "needs {}{by}, which no package in the synced \
+                         registries provides",
+                        req.describe()
+                    )
+                );
+                continue;
+            }
+            let Some(deps) = declared_here else {
+                continue;
+            };
+            let covered = found.iter().any(|p| {
+                deps.iter().any(|d| {
+                    d.name == p.name
+                        && d.sub_package
+                            .as_ref()
+                            .is_none_or(|s| Some(s) == p.sub_package.as_ref())
+                })
+            });
+            if !covered {
+                let labels: Vec<&str> =
+                    found.iter().map(|p| p.label.as_str()).collect();
+                add(
+                    "deps-undeclared",
+                    format!(
+                        "needs {}{by}, provided by {}: added automatically",
+                        req.describe(),
+                        labels.join(" or ")
+                    )
+                );
+            }
+        }
+        let Some(deps) = declared_here else {
+            continue;
+        };
+        let needed: HashSet<&str> =
+            requirements.iter().map(|r| r.key.as_str()).collect();
+        for dep in deps {
+            let Some(known) = &dep.provides else {
+                continue;
+            };
+            let keys: Vec<String> = known
+                .iter()
+                .filter_map(|p| zoi_core::autodeps::Capability::parse(p))
+                .filter(|c| c.symbol_version.is_none())
+                .map(|c| c.key())
+                .collect();
+            if keys.is_empty()
+                || keys.iter().any(|k| needed.contains(k.as_str()))
+            {
+                continue;
+            }
+            let shown: Vec<&str> =
+                keys.iter().take(3).map(String::as_str).collect();
+            add(
+                "deps-unused",
+                format!(
+                    "declares {}, which provides {}{}, but nothing here uses \
+                     it: it may be unneeded (or needed only at run time \
+                     through dlopen)",
+                    dep.label,
+                    shown.join(", "),
+                    if keys.len() > shown.len() {
+                        ", ..."
+                    } else {
+                        ""
+                    }
+                )
+            );
+        }
+    }
+    findings.sort_by(|a, b| {
+        a.level
+            .cmp(&b.level)
+            .then_with(|| a.sub_package.cmp(&b.sub_package))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    findings
 }

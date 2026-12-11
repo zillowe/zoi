@@ -118,7 +118,11 @@ pub struct DependencyGraph {
     pub private: Vec<String>,
     /// The edges (dependent, dependency) that are only recommendations or
     /// supplements, not requirements.
-    pub recommended: HashSet<(String, String)>
+    pub recommended: HashSet<(String, String)>,
+    /// The edges (dependent, dependency) added for a requirement detected
+    /// in the dependent's archive rather than declared, with the
+    /// capability (`so:libssl.so.3`) the dependency provides.
+    pub auto: HashMap<(String, String), String>
 }
 
 impl DependencyGraph {
@@ -665,6 +669,7 @@ pub fn resolve_dependency_graph(
     let mut final_nodes = HashMap::new();
     let mut final_adj: HashMap<String, HashSet<String>> = HashMap::new();
     let mut recommended: HashSet<(String, String)> = HashSet::new();
+    let mut auto: HashMap<(String, String), String> = HashMap::new();
 
     let provider = request.provider(&Relaxation::default(), None)?;
     match solve(provider) {
@@ -710,6 +715,21 @@ pub fn resolve_dependency_graph(
                 }
                 // A sub-package can declare its own binaries and provides.
                 pkg.apply_sub_package(name.sub_package.as_deref());
+                // What its archive provides and needs, recorded in its
+                // manifest for later solves and ABI checks.
+                if pkg.detected_deps.is_none() {
+                    pkg.detected_deps =
+                        provider.detected_deps_for(name, &version.to_string());
+                }
+                // A local archive says itself.
+                if pkg.detected_deps.is_none()
+                    && let Some(source) = &name.explicit_source
+                {
+                    pkg.detected_deps = crate::installer::archive_detected_deps(
+                        std::path::Path::new(source),
+                        name.sub_package.as_deref()
+                    );
+                }
 
                 let pkg_id = if let Some(sub) = &name.sub_package {
                     format!("{}@{}:{}", pkg.name, version_str, sub)
@@ -774,6 +794,8 @@ pub fn resolve_dependency_graph(
                 {
                     for (dep_name, _) in deps {
                         let weak = provider.is_weak(name, &dep_name);
+                        let capability =
+                            provider.auto_capability(name, &dep_name);
                         // A supplement hangs off the package it
                         // supplements, not the request.
                         let parent_id = if name.is_root() {
@@ -806,6 +828,12 @@ pub fn resolve_dependency_graph(
                             if weak {
                                 recommended
                                     .insert((parent_id.clone(), to_id.clone()));
+                            }
+                            if let Some(capability) = &capability {
+                                auto.insert(
+                                    (parent_id.clone(), to_id.clone()),
+                                    capability.clone()
+                                );
                             }
                             final_adj
                                 .entry(parent_id.clone())
@@ -941,6 +969,7 @@ pub fn resolve_dependency_graph(
         nodes: final_nodes,
         adj: final_adj,
         recommended,
+        auto,
         ..DependencyGraph::default()
     };
     // Every install installs what this host needs: on a system other than

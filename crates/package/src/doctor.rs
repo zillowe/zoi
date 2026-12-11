@@ -151,6 +151,20 @@ pub fn run(
 
     validate_sub_package_keys(&package, &mut report);
 
+    if let Err(e) = super::autodeps::filters(&package) {
+        report.errors.push(format!("{e}."));
+    }
+    if package.auto_deps == Some(false)
+        && (!package.provides_exclude.is_empty()
+            || !package.requires_exclude.is_empty())
+    {
+        report.warnings.push(
+            "provides_exclude and requires_exclude do nothing with auto_deps \
+             = false."
+                .to_string()
+        );
+    }
+
     if let Some(deps) = &package.dependencies {
         if let Some(runtime) = &deps.runtime {
             validate_dependency_group(

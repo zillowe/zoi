@@ -476,6 +476,11 @@ enum Commands {
         term: String
     },
 
+    /// Fetch the split debug info of a program by its build-id, or serve
+    /// it to debuggers (debuginfod)
+    #[command(alias = "debuginfod")]
+    Debuginfo(cmd::debuginfo::DebuginfoCommand),
+
     /// Visualize the dependency tree of a package
     Tree {
         /// The package identifier(s).
@@ -1133,6 +1138,7 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Show { .. } => "show",
         Commands::Pin { .. } => "pin",
         Commands::Provides { .. } => "provides",
+        Commands::Debuginfo(_) => "debuginfo",
         Commands::Tree { .. } => "tree",
         Commands::Unpin { .. } => "unpin",
         Commands::Mark { .. } => "mark",
@@ -1490,6 +1496,7 @@ pub fn run() -> anyhow::Result<()> {
                 None => Err(anyhow::anyhow!("Name a package to pin."))
             },
             Commands::Provides { term } => cmd::provides::run(&term),
+            Commands::Debuginfo(args) => cmd::debuginfo::run(args),
             Commands::Tree { packages, reverse } => {
                 if reverse {
                     cmd::tree::run_reverse(&packages)

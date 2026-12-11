@@ -1110,6 +1110,27 @@ fn validate_signature_requirements(
     Ok(())
 }
 
+/// What the `.zpa` at `archive` was detected to provide and need, for
+/// sub-package `sub` (its own mapping, else the unnamed or `main` one).
+/// `None` for other archives, unreadable ones and builds without
+/// detection.
+#[must_use]
+pub fn archive_detected_deps(
+    archive: &Path,
+    sub: Option<&str>
+) -> Option<zoi_core::autodeps::DetectedDeps> {
+    if !archive
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zpa"))
+    {
+        return None;
+    }
+    let manifest = zoi_package::delta::read_manifest(archive).ok()?;
+    [sub.unwrap_or(""), "", "main"]
+        .iter()
+        .find_map(|key| manifest.mappings.get(*key)?.detected_deps.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{persist_rebuilt_archive, validate_signature_requirements};
@@ -1933,6 +1954,20 @@ pub fn install_prepared_node(
             file_digests
         )?;
         install_manifest.signature_verified = prepared.signature_verified;
+        // An archive from no registry (a local `.zpa`, or one built here)
+        // says itself what it provides and needs, so installed packages it
+        // provides for are found and ABI-checked like registry ones.
+        if install_manifest.detected_deps.is_none()
+            && (prepared.is_build
+                || Path::new(&node.source)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zpa")))
+        {
+            install_manifest.detected_deps = archive_detected_deps(
+                archive_path,
+                sub_package_to_install.as_deref()
+            );
+        }
 
         if record {
             local::write_manifest(&install_manifest)?;

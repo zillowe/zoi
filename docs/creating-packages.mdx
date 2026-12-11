@@ -92,6 +92,9 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `completions`    | `list`                         | Optional: the shell completion files the package stages with `zshell`, as `{ shell = "bash", filename = "my-tool" }` tables. Zoi records the files `zshell` stages by itself, so uninstalling or rolling back removes and restores their links either way.                                                                                                                                          |
 | `debug`          | `table`                        | How ELF files are stripped at build time, and whether the removed debug information ships as a `<name>:debug` sub-package. See [Stripping and Debug Sub-packages](#stripping-and-debug-sub-packages).                                                                                                                                                                                                |
 | `sources`        | `list`                         | Upstream files the build needs (tarballs, patches), each pinned with `sha512`/`sha256` and optionally signed. Zoi downloads, verifies and unpacks them into `BUILD_DIR` before `prepare()`. See [Declarative Sources](#declarative-sources).
+| `auto_deps`      | `boolean`                      | `false` turns off detecting the shared libraries and pkg-config packages the build provides and needs. See [Automatic Dependencies](#automatic-dependencies).
+| `provides_exclude` | `list`                       | Patterns of detected provides to leave out (globs, or regular expressions starting with `^` or ending with `$`). See [Automatic Dependencies](#automatic-dependencies).
+| `requires_exclude` | `list`                       | Patterns of detected requirements to leave out. See [Automatic Dependencies](#automatic-dependencies).
 
 ### Host-provided Dependencies
 
@@ -288,6 +291,40 @@ dependencies({
 Local package definitions may be declared relative to the current `.pkg.lua`, for example `"zoi:./helper.pkg.lua"` or `"zoi:../shared/utility"`. Directory sources must resolve to a conventional `<directory>/<directory-name>.pkg.lua` file or contain exactly one `.pkg.lua` definition.
 
 Runtime dependencies may also be boolean expressions in parentheses (`or`, `and`, `with`, `if ... else`, `unless ... else`), and a group may list weak dependencies in `recommends` and the packages it is pulled in for in `supplements`. See [Boolean Dependencies](/docs/zds/zoi/dependencies#boolean-dependencies) and [Weak Dependencies](/docs/zds/zoi/dependencies#weak-dependencies-recommends-and-supplements). `zoi package doctor` checks both.
+
+### Automatic Dependencies
+
+Like rpm's `elfdeps` and `pkgconfigdeps`, `zoi package build` looks at what each sub-package staged and records, in its archive, what it provides and what it needs:
+
+| Detected from | Provides | Requires |
+| --- | --- | --- |
+| A shared library with a `DT_SONAME` | `so:libssl.so.3`, and `so:libssl.so.3(OPENSSL_3.0.0)` for each symbol version it defines | |
+| A program or library loading a library (`DT_NEEDED`) | | `so:libc.so.6`, and `so:libc.so.6(GLIBC_2.34)` for each symbol version it uses from it |
+| A pkg-config file (`<name>.pc` in a `pkgconfig` directory) | `pkgconfig:<name> = <Version>` | `pkgconfig:<name> [op version]` for each `Requires:` entry (not `Requires.private:`) |
+
+A library the sub-package ships itself (by shared object name or file name) is not required. A library another sub-package of the same build ships is: the solver resolves it to that sub-package. Split debug information provides and needs nothing. ELF files are only read for Linux targets.
+
+When installing, every requirement is resolved through the packages that provide it, from the synced registries' index: a single provider is installed as a dependency; among several, one of the same package (another sub-package), an installed one, or else the solver's choice. On a system other than ZoiOS, a library the host already has (with every symbol version needed) needs no package, so host-provided dependencies stay out as before. A package built before builds recorded what they provide is still found by the library or `.pc` file in its file list (without checking symbol versions). Archives installed from a file (`zoi install ./foo.zpa`) or built locally record what their own manifest says, so they count as installed providers too. `zoi tree` marks these dependencies `(auto: so:...)`, `zoi show` lists what a build provides and requires, and `zoi provides so:libssl.so.3` (or `pkgconfig:zlib`) lists the packages that provide one.
+
+When no known package provides a requirement (no package records it, no file list has it, nothing installed or on the host has it), Zoi warns, naming the file that needs it, and continues with the package's declared dependencies. This keeps packages installing while a registry is rebuilt and its library packages do not record what they provide yet: declare the dependencies a package needs as before, and they keep working until the whole registry is rebuilt. Set `strict_auto_deps: true` in the configuration (or `ZOI_STRICT_AUTO_DEPS=1`) to make it an error instead. A provider that is known but lacks a symbol version (or a pkg-config version) the package needs is always an error: the program would not run with it.
+
+Declared dependencies still matter for what detection cannot see: programs run as commands, libraries loaded with `dlopen`, data files. `zoi package lint --recipe <pkg.lua> <archive>` compares both: a detected requirement no declared dependency covers is `deps-undeclared` (info: it is added automatically), a declared dependency whose libraries nothing uses is `deps-unused` (info), and a requirement nothing in the synced registries provides is `deps-unresolved` (warning).
+
+Detected dependencies are on by default. Leave entries out with patterns, matched against the whole entry (`so:libGL.so.1(LIBGL_1)`), its name with prefix (`so:libGL.so.1`) or its name alone (`libGL.so.1`); excluding a library excludes its symbol versions too:
+
+```lua
+metadata({
+  -- ...
+  -- a plugin loaded by the host application, which provides libhost
+  requires_exclude = { "libhost.so.*" },
+  -- private helper libraries nothing else should link
+  provides_exclude = { "^so:libfoo-private" },
+  -- or turn detection off entirely
+  -- auto_deps = false,
+})
+```
+
+When a new build no longer provides a library (or a symbol version) that installed packages were linked against, `zoi install` and `zoi update` name those packages before changing anything and suggest rebuilding them or holding the library back with `zoi pin`.
 
 ---
 
@@ -637,7 +674,7 @@ The debug sub-package:
 
 - **Archive:** `<pkgname>-<full_version>-<platform>.debug.zpa`, next to the regular archives. A split package gets one `:debug` for all of its sub-packages.
 - **Layout:** debug files are installed under `/usr/lib/debug/.build-id/xx/yyyy.debug` (or `${pkgstore}/lib/debug/...` for files in the package store), where gdb and debuginfod look them up by the binary's build-id. Binaries without a build-id get `/usr/lib/debug/<path>.debug` and a `.gnu_debuglink` section pointing at it.
-- **Installation:** it is never installed by default, and never part of `main_subs`. Install it explicitly, for example `zoi install @core/gcc:debug`.
+- **Installation:** it is never installed by default, and never part of `main_subs`. Install it explicitly, for example `zoi install @core/gcc:debug`, or let `zoi debuginfo <build-id|file>` (or `zoi debuginfo serve`, for debuginfod clients such as gdb) fetch only the one debug file a debugger asks for.
 - **Naming:** the name `debug` is reserved: a package with `sub_package = true` cannot also declare a `debug` entry in `sub_packages`.
 
 ---

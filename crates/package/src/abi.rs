@@ -124,6 +124,43 @@ pub fn libraries(path: &Path) -> Result<BTreeMap<String, Library>> {
     Ok(libraries)
 }
 
+/// The shared libraries a build provides, by shared object name, from its
+/// detected `so:` provides (see [`zoi_core::autodeps`]): with their symbol
+/// versions, without exported symbols (those are not recorded). Comparing
+/// two of these with [`compare`] finds the removed libraries and symbol
+/// versions without the archives.
+#[must_use]
+pub fn libraries_from_provides(
+    provides: &[String]
+) -> BTreeMap<String, Library> {
+    use zoi_core::autodeps::{Capability, Kind};
+    let mut libraries: BTreeMap<String, Library> = BTreeMap::new();
+    for cap in provides.iter().filter_map(|p| Capability::parse(p)) {
+        if cap.kind != Kind::So {
+            continue;
+        }
+        let library = libraries.entry(cap.name).or_default();
+        if let Some(version) = cap.symbol_version {
+            library.versions.insert(version);
+        }
+    }
+    libraries
+}
+
+/// The capabilities programs built against `old` may need that `brk`
+/// takes away (`so:libfoo.so.1`, `so:libfoo.so.1(FOO_1)`).
+#[must_use]
+pub fn removed_capabilities(brk: &AbiBreak) -> Vec<String> {
+    match brk {
+        AbiBreak::Removed { soname, .. } => vec![format!("so:{soname}")],
+        AbiBreak::VersionsRemoved { soname, versions } => versions
+            .iter()
+            .map(|version| format!("so:{soname}({version})"))
+            .collect(),
+        AbiBreak::SymbolsRemoved { .. } => Vec::new()
+    }
+}
+
 /// The part of a shared object name before `.so`: `libllhttp` for
 /// `libllhttp.so.9.3`.
 fn stem(soname: &str) -> &str {

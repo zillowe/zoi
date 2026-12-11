@@ -374,6 +374,7 @@ fn record_installed(name: &str, version: &str) {
         conflicts: None,
         replaces: None,
         provides: None,
+        detected_deps: None,
         backup: None,
         installed_dependencies: Vec::new(),
         dependencies_v2: None,

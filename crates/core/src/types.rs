@@ -163,7 +163,12 @@ pub struct SubPackageMapping {
     /// `GLIBC_2.38`, ...). Checked against the host's libraries before
     /// installing on a system other than `ZoiOS`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub needs_versions: BTreeMap<String, BTreeSet<String>>
+    pub needs_versions: BTreeMap<String, BTreeSet<String>>,
+    /// The shared libraries and pkg-config packages this sub-package
+    /// provides and needs, detected when it was built (see
+    /// [`crate::autodeps`]). Absent for archives built without detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_deps: Option<crate::autodeps::DetectedDeps>
 }
 
 /// Mappings of files, symlinks, and directories within a specific scope.
@@ -384,6 +389,7 @@ impl InstallManifest {
             conflicts: self.conflicts,
             replaces: self.replaces,
             provides: self.provides,
+            detected_deps: self.detected_deps,
             backup: self.backup,
             service: self.service,
             installed_size: self.installed_size,
@@ -551,6 +557,30 @@ pub struct Package {
     /// the configuration files it installs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_backup: Option<HashMap<String, Vec<String>>>,
+    /// Whether `zoi package build` detects the shared libraries and
+    /// pkg-config packages the package provides and needs (see
+    /// [`crate::autodeps`]). Unset means yes; `false` turns it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_deps: Option<bool>,
+    /// Patterns of detected provides to leave out (globs, or regular
+    /// expressions starting with `^` or ending with `$`), like rpm's
+    /// `%__provides_exclude`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provides_exclude: Vec<String>,
+    /// Patterns of detected requirements to leave out, like rpm's
+    /// `%__requires_exclude`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_exclude: Vec<String>,
+    /// What the published archive provides and needs, as its build
+    /// detected it: filled in from the registry's index or the archive,
+    /// never by a recipe (the parser clears it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_deps: Option<crate::autodeps::DetectedDeps>,
+    /// `detected_deps` of each sub-package's archive, by sub-package name;
+    /// [`Package::apply_sub_package`] narrows `detected_deps` to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_detected_deps:
+        Option<BTreeMap<String, crate::autodeps::DetectedDeps>>,
     /// Custom metadata tags for the package.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -964,6 +994,11 @@ impl Package {
         if let Some(backup) = self.sub_backup.as_ref().and_then(|m| m.get(&sub))
         {
             self.backup = Some(backup.clone());
+        }
+        // Each sub-package has its own archive, so its own detected
+        // dependencies, or none known.
+        if let Some(subs) = &self.sub_detected_deps {
+            self.detected_deps = subs.get(&sub).cloned();
         }
     }
 
@@ -1570,6 +1605,10 @@ pub struct InstallManifest {
     /// List of virtual packages this package provides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provides: Option<Vec<String>>,
+    /// The shared libraries and pkg-config packages the installed build
+    /// provides and needs, as detected when it was built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_deps: Option<crate::autodeps::DetectedDeps>,
     /// List of files to backup during upgrades.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<Vec<String>>,
@@ -1817,6 +1856,11 @@ pub struct Config {
     /// Whether Zoi should operate in offline mode.
     #[serde(default)]
     pub offline_mode: bool,
+    /// Whether a detected (automatic) requirement that no known package
+    /// provides fails the install instead of only warning (see
+    /// `zoi_core::autodeps`). `ZOI_STRICT_AUTO_DEPS=1` turns it on too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_auto_deps: bool,
     /// The list of directories where packages are stored.
     #[serde(default)]
     pub pkg_dirs: Vec<String>,
@@ -1841,7 +1885,37 @@ pub struct Config {
     /// recoverable: the boot menu still offers the kernel you were running on
     /// before. Set to `0` to keep only the installed kernel.
     #[serde(default = "default_kernel_retention")]
-    pub kernel_retention: u32
+    pub kernel_retention: u32,
+    /// When `ZoiOS` takes a btrfs snapshot of `/` before changing the
+    /// system (see [`SnapshotPolicy`]). Snapshots are kept as long as
+    /// generations are (`system_generations_limit`).
+    #[serde(default)]
+    pub snapshots: SnapshotPolicy
+}
+
+/// When `ZoiOS` snapshots its root subvolume before a change, on a btrfs
+/// root with a `/.snapshots` subvolume (as Parlex installs have). Nothing
+/// is snapshotted on other filesystems.
+#[derive(
+    Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SnapshotPolicy {
+    /// Before `zoi system apply` and rollbacks, and before every
+    /// system-scope install, update and uninstall.
+    #[serde(alias = "all")]
+    Auto,
+    /// Before `zoi system apply` and rollbacks, and before system-scope
+    /// updates (the default).
+    #[default]
+    #[serde(alias = "apply-and-upgrades")]
+    Upgrades,
+    /// Only before `zoi system apply` and rollbacks.
+    #[serde(alias = "apply")]
+    ApplyOnly,
+    /// Never automatically (`zoi system snapshot create` still works).
+    #[serde(alias = "none", alias = "false")]
+    Off
 }
 
 /// Default system generations limit.
@@ -1887,12 +1961,14 @@ impl Default for Config {
             protect_db: false,
             max_resolution_depth: None,
             offline_mode: false,
+            strict_auto_deps: false,
             pkg_dirs: Vec::new(),
             cache_mirrors: Vec::new(),
             versions: HashMap::new(),
             system_generations_limit: 4,
             max_delta_steps: default_max_delta_steps(),
-            kernel_retention: default_kernel_retention()
+            kernel_retention: default_kernel_retention(),
+            snapshots: SnapshotPolicy::default()
         }
     }
 }
@@ -2387,7 +2463,11 @@ pub struct PkgLink {
     /// Optional URL for size information.
     pub size: Option<String>,
     /// Optional URL for file list.
-    pub files: Option<String>
+    pub files: Option<String>,
+    /// Optional URL for the dependencies the build detected (`.deps`).
+    /// When absent, the `files` URL with `.files` replaced by `.deps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<String>
 }
 
 /// A link to a delta patch in a repository configuration.

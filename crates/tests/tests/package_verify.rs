@@ -114,6 +114,7 @@ fn test_verify_installed_detects_modification() {
         conflicts: None,
         replaces: None,
         provides: None,
+        detected_deps: None,
         backup: None,
         installed_dependencies: Vec::new(),
         dependencies_v2: None,

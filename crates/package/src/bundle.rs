@@ -19,7 +19,8 @@ use walkdir::WalkDir;
 use zstd::stream::write::Encoder as ZstdEncoder;
 
 /// Suffixes of the sidecar files Zoi writes next to its archives.
-const SIDECAR_SUFFIXES: &[&str] = &[".files", ".hash", ".size", ".sig"];
+const SIDECAR_SUFFIXES: &[&str] =
+    &[".files", ".deps", ".hash", ".size", ".sig"];
 
 /// Extensions of the archives `zoi package build`, `bundle` and `delta`
 /// write.

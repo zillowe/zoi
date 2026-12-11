@@ -53,7 +53,7 @@ pub fn run(package_names: &[String]) -> Result<()> {
                     continue;
                 };
                 if source.contains(&node.pkg.name) {
-                    print_node(&graph, pkg_id, "", true, false, &mut visited)?;
+                    print_node(&graph, pkg_id, "", true, None, &mut visited)?;
                 }
             }
         }
@@ -62,14 +62,24 @@ pub fn run(package_names: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Recursively prints a node in the dependency tree; `recommended` marks
-/// a dependency that is only recommended (or a supplement).
+/// How a dependency came into the tree, when not by being declared.
+#[derive(Debug, Clone, Copy)]
+enum EdgeKind<'a> {
+    /// Only recommended (or a supplement).
+    Recommended,
+    /// Added for a requirement detected in the dependent's build: the
+    /// capability it provides.
+    Auto(&'a str)
+}
+
+/// Recursively prints a node in the dependency tree; `edge` marks a
+/// dependency that is not declared as required.
 fn print_node(
     graph: &resolver::DependencyGraph,
     pkg_id: &str,
     prefix: &str,
     is_last: bool,
-    recommended: bool,
+    edge: Option<EdgeKind<'_>>,
     visited: &mut HashSet<String>
 ) -> Result<()> {
     let node = graph
@@ -93,10 +103,12 @@ fn print_node(
         "".normal()
     };
 
-    let weak_mark = if recommended {
-        " (recommended)".dimmed()
-    } else {
-        "".normal()
+    let weak_mark = match edge {
+        Some(EdgeKind::Recommended) => " (recommended)".dimmed(),
+        Some(EdgeKind::Auto(capability)) => {
+            format!(" (auto: {capability})").dimmed()
+        }
+        None => "".normal()
     };
     println!(
         "{prefix}{connector}{pkg_display}{repeated_mark} \
@@ -116,15 +128,18 @@ fn print_node(
         for (i, child_id) in sorted_children.iter().enumerate() {
             let new_prefix =
                 format!("{}{}", prefix, if is_last { "    " } else { "│   " });
-            let weak = graph
-                .recommended
-                .contains(&(pkg_id.to_string(), (*child_id).clone()));
+            let key = (pkg_id.to_string(), (*child_id).clone());
+            let edge = if graph.recommended.contains(&key) {
+                Some(EdgeKind::Recommended)
+            } else {
+                graph.auto.get(&key).map(|c| EdgeKind::Auto(c.as_str()))
+            };
             print_node(
                 graph,
                 child_id,
                 &new_prefix,
                 i == child_count - 1,
-                weak,
+                edge,
                 visited
             )?;
         }

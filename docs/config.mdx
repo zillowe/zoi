@@ -200,6 +200,14 @@ If `true`, Zoi will not attempt to connect to the network. It will rely entirely
 - **Default:** `false`
 - **Example:** `offline_mode: true`
 
+### `strict_auto_deps`
+
+Whether a [detected dependency](/docs/zds/zoi/creating-packages#automatic-dependencies) (a shared library or pkg-config package a build needs) that no known package provides stops the install. By default Zoi warns and continues with the package's declared dependencies, so packages keep installing while a registry is being rebuilt. A provider that lacks a symbol version the package needs is always an error. `ZOI_STRICT_AUTO_DEPS=1` turns it on too.
+
+- **Type:** `boolean`
+- **Default:** `false`
+- **Example:** `strict_auto_deps: true`
+
 ### `versions`
 
 A map of binary names to their preferred global versions. This is used by Zoi's intelligent shims to resolve which version of a tool to execute when multiple versions are installed and no project-specific version is defined.
@@ -223,7 +231,19 @@ Defines the maximum number of ZoiOS system generations to keep in the store and 
 - **Default:** `4`
 - **Value of 0:** Infinite generations (no pruning).
 - **Note:** The current active generation is never pruned.
+- **Note:** On a btrfs ZoiOS root, it is also how many [snapshots](/docs/zds/zoi/zoios#snapshots) of `/` are kept (pinned ones and the one the system runs from are never pruned).
 - **Example:** `system_generations_limit: 10`
+
+### `snapshots`
+
+When ZoiOS takes a btrfs snapshot of `/` before changing the system. Only used when `/` is a btrfs subvolume with a snapshots subvolume mounted at `/.snapshots` (as `zoios-installer` sets up btrfs); elsewhere nothing is snapshotted. Read from the system configuration (`/etc/zoi/config.yaml`) only. See [Snapshots](/docs/zds/zoi/zoios#snapshots).
+
+- **Type:** `string`: `upgrades`, `auto`, `apply-only` or `off`
+- **Default:** `upgrades`: before `zoi system apply`, `zoi system rollback` and system-scope updates
+- **`auto`:** also before system-scope installs and uninstalls
+- **`apply-only`:** only before `zoi system apply` and `zoi system rollback`
+- **`off`:** never automatically (`zoi system snapshot create` still works)
+- **Example:** `snapshots: auto`
 
 ### `kernel_retention`
 
@@ -406,4 +426,5 @@ policy:
 ## Environment Variables
 
 - `ZOI_DB_DIR`: The directory holding the synced registries (`<dir>/<handle>/`) and their indexes (`<dir>/<handle>.db`), instead of the scope's database directory (`$XDG_DATA_HOME/zoi/pkgs/db`, or `/var/lib/zoi/pkgs/db` as root or on a sysroot). Package resolution reads it and `zoi sync` writes it, unless `--scope` is given.
+- `ZOI_STRICT_AUTO_DEPS`: `1` makes a detected dependency no known package provides an error, as `strict_auto_deps: true` does.
 - `ZOI_LOCK_TIMEOUT`: How many seconds a command that changes the store waits for another Zoi process to release the store lock before it gives up (default `120`; `0` fails at once). The lock is held by a live process for as long as it runs and is released when it exits, so it never needs to be removed by hand.

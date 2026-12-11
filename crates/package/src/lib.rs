@@ -6,6 +6,8 @@
 
 /// Shared-library compatibility between two builds of a package.
 pub mod abi;
+/// Shared libraries and pkg-config packages a build provides and needs.
+pub mod autodeps;
 /// Package build orchestration.
 pub mod build;
 /// Source bundling into `.zsa` archives.

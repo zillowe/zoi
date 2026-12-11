@@ -111,6 +111,7 @@ pub fn create_manifest(
         conflicts,
         replaces,
         provides,
+        detected_deps: pkg.detected_deps.clone(),
         backup,
         installed_dependencies,
         dependencies_v2,

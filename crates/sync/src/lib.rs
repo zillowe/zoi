@@ -7,7 +7,7 @@
 //! `.zrepo` snapshot. See the [`zrepo`] module for the snapshot transport and
 //! its incremental `.zdelta` updates.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -158,11 +158,18 @@ fn refresh_registry_db(
         .and_then(|p| p.hash.as_ref())
         .is_some();
 
-    let client = if has_size_tpl || has_files_tpl || has_hash_tpl {
-        core_utils::get_http_client().ok()
-    } else {
-        None
-    };
+    let has_deps_tpl = repo_config
+        .as_ref()
+        .and_then(|rc| rc.pkg.iter().find(|p| p.link_type == "main"))
+        .and_then(|p| p.deps.as_ref())
+        .is_some();
+
+    let client =
+        if has_size_tpl || has_files_tpl || has_hash_tpl || has_deps_tpl {
+            core_utils::get_http_client().ok()
+        } else {
+            None
+        };
 
     if let Some(p) = pb {
         p.set_length(pkg_files.len() as u64);
@@ -440,7 +447,7 @@ fn index_recipe(
                 && entry.host_keys.as_ref().is_some_and(Vec::is_empty)
         })
         .map(|(_, entry)| entry.package.clone());
-    let pkg = match from_index.or_else(|| {
+    let mut pkg = match from_index.or_else(|| {
         cached.and_then(|e| {
             serde_json::from_str::<types::Package>(&e.package_json).ok()
         })
@@ -470,23 +477,27 @@ fn index_recipe(
             .and_then(|archives| archives.get(sub.unwrap_or("")))
         {
             // From the index; the file list comes with its file lists.
-            return info.as_ref().map_or((None, None, None), |info| {
-                (None, info.size, info.hash.clone())
+            return info.as_ref().map_or((None, None, None, None), |info| {
+                (None, info.size, info.hash.clone(), info.deps.clone())
             });
         }
         let found = lookup_archive(ctx, &pkg, sub);
         complete &= found.complete;
-        (found.files, found.sizes, found.hash)
+        (found.files, found.sizes, found.hash, found.deps)
     };
-    let (files, sizes, hash) = if split_subs.is_empty() {
+    let (files, sizes, hash, plain_deps) = if split_subs.is_empty() {
         lookup(None)
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
+    let mut sub_deps = BTreeMap::new();
     let subs = split_subs
         .iter()
         .map(|sub| {
-            let (files, sizes, hash) = lookup(Some(sub));
+            let (files, sizes, hash, deps) = lookup(Some(sub));
+            if let Some(deps) = deps {
+                sub_deps.insert(sub.clone(), deps);
+            }
             db::SubArchiveInfo {
                 sub: sub.clone(),
                 files,
@@ -495,6 +506,10 @@ fn index_recipe(
             }
         })
         .collect();
+    // What the published archives detected they provide and need, which
+    // the solver resolves (`so:` and `pkgconfig:` requirements).
+    pkg.detected_deps = plain_deps;
+    pkg.sub_detected_deps = (!sub_deps.is_empty()).then_some(sub_deps);
 
     let entry = db::IndexCacheEntry {
         path: rel,
@@ -573,6 +588,8 @@ struct ArchiveLookup {
     sizes: Option<(u64, u64)>,
     /// Its digest (`.hash`).
     hash: Option<String>,
+    /// What its build detected it provides and needs (`.deps`).
+    deps: Option<zoi_core::autodeps::DetectedDeps>,
     /// Whether every lookup got an answer (found, or HTTP 404).
     complete: bool
 }
@@ -594,7 +611,16 @@ fn lookup_archive(
     let files = fetch_archive_info(ctx, pkg, sub, |p| p.files.as_ref());
     let sizes = fetch_archive_info(ctx, pkg, sub, |p| p.size.as_ref());
     let hash = fetch_archive_info(ctx, pkg, sub, |p| p.hash.as_ref());
-    let complete = files.is_ok() && sizes.is_ok() && hash.is_ok();
+    let deps = match deps_template(ctx) {
+        Some(template) => fetch_from_template(ctx, pkg, sub, &template),
+        None => Ok(None)
+    };
+    let complete =
+        files.is_ok() && sizes.is_ok() && hash.is_ok() && deps.is_ok();
+    let deps = deps
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).ok());
     let files = files.ok().flatten().map(|text| {
         text.lines()
             .map(|l| l.trim().to_string())
@@ -624,8 +650,25 @@ fn lookup_archive(
         files,
         sizes,
         hash,
+        deps,
         complete
     }
+}
+
+/// The URL template of the archives' `.deps`: the registry's `deps`, else
+/// its `files` with `.files` replaced by `.deps`.
+fn deps_template(ctx: &IndexContext) -> Option<String> {
+    let link = ctx
+        .repo_config?
+        .pkg
+        .iter()
+        .find(|p| p.link_type == "main")?;
+    link.deps.clone().or_else(|| {
+        link.files
+            .as_ref()?
+            .strip_suffix(".files")
+            .map(|base| format!("{base}.deps"))
+    })
 }
 
 /// The `repo.yaml` URL template `pick` selects from the main archive link.
@@ -653,6 +696,17 @@ fn fetch_archive_info<'a>(
     let Some(template) = archive_template(ctx, pick) else {
         return Ok(None);
     };
+    fetch_from_template(ctx, pkg, sub, template)
+}
+
+/// Fetches the text file at the `repo.yaml` URL `template` for the
+/// package's archive (see [`fetch_archive_info`]).
+fn fetch_from_template(
+    ctx: &IndexContext,
+    pkg: &types::Package,
+    sub: Option<&str>,
+    template: &str
+) -> std::result::Result<Option<String>, ()> {
     let Some(client) = ctx.client else {
         return Ok(None);
     };

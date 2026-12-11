@@ -3,6 +3,8 @@
 //! This crate contains the logic for installing packages, managing lockfiles,
 //! and resolving dependencies.
 
+/// Installed packages a plan would break by dropping their libraries.
+pub mod abi_check;
 /// Shared rules for the trust-relevant entries of package archives.
 pub mod archive_trust;
 /// Dependencies a host system provides itself.

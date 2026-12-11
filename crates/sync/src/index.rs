@@ -129,7 +129,13 @@ pub struct ArchiveInfo {
     pub hash: Option<String>,
     /// Download and installed size, from its `.size`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size: Option<(u64, u64)>
+    pub size: Option<(u64, u64)>,
+    /// What its build detected it provides and needs, from its `.deps`
+    /// (shared libraries, pkg-config packages; see
+    /// [`zoi_core::autodeps`]). Absent for archives built without
+    /// detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<zoi_core::autodeps::DetectedDeps>
 }
 
 /// The file lists of the archives one recipe publishes.
@@ -826,7 +832,8 @@ fn index_entry(
             Some(ArchiveInfo {
                 name: info.name,
                 hash: info.hash,
-                size: info.sizes
+                size: info.sizes,
+                deps: info.deps
             })
         );
     }
@@ -898,7 +905,8 @@ mod tests {
             Some(ArchiveInfo {
                 name: "a-1.0-1-linux-amd64.zpa".into(),
                 hash: Some("ab".repeat(64)),
-                size: Some((10, 20))
+                size: Some((10, 20)),
+                deps: None
             })
         );
         let text = render_index(

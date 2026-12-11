@@ -827,7 +827,8 @@ mod tests {
             pgp: None,
             hash: Some(format!("{base}/{{name}}-{{full_version}}.zpa.hash")),
             size: None,
-            files: None
+            files: None,
+            deps: None
         };
         let pkg = types::Package {
             name: "tool".to_string(),

@@ -173,8 +173,93 @@ pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
         }
     };
 
+    // What the published archive (else the installed build) was detected
+    // to provide and need.
+    let sub = pkg
+        .effective_sub_package(request.sub_package.as_deref())
+        .map(str::to_string);
+    let detected = registry_handle
+        .as_deref()
+        .and_then(|handle| {
+            crate::pkg::db::get_detected_deps(
+                handle,
+                &pkg.repo,
+                &pkg.name,
+                sub.as_deref(),
+                pkg.version.as_deref()
+            )
+            .ok()
+            .flatten()
+        })
+        .or_else(|| {
+            installed_manifest
+                .as_ref()
+                .and_then(|m| m.detected_deps.clone())
+        });
+
     print_beautiful(&pkg, installed_manifest.as_ref());
+    if let Some(detected) = &detected {
+        print_detected(detected);
+    }
     Ok(())
+}
+
+/// Prints what a build was detected to provide and need: these are
+/// dependencies Zoi adds itself, apart from the declared ones.
+fn print_detected(detected: &zoi_core::autodeps::DetectedDeps) {
+    if detected.is_empty() {
+        return;
+    }
+    println!("\n{}:", "Detected from the build (automatic)".bold());
+    let provided: Vec<&String> = detected
+        .provides
+        .iter()
+        .filter(|p| !p.contains('('))
+        .collect();
+    if !provided.is_empty() {
+        println!("  Provides:");
+        for provide in provided {
+            let versions = detected
+                .provides
+                .iter()
+                .filter(|p| p.starts_with(&format!("{provide}(")))
+                .count();
+            if versions == 0 {
+                println!("    - {}", provide.green());
+            } else {
+                println!(
+                    "    - {} ({versions} symbol version{})",
+                    provide.green(),
+                    if versions == 1 { "" } else { "s" }
+                );
+            }
+        }
+    }
+    let requirements = detected.requirements();
+    if !requirements.is_empty() {
+        println!("  Requires:");
+        for req in requirements {
+            let mut line = format!("    - {}", req.key.cyan());
+            if let Some(newest) = req
+                .symbol_versions
+                .iter()
+                .max_by(|a, b| zoi_core::version::vercmp(a, b))
+            {
+                let _ = write!(line, " ({newest})");
+            }
+            for (op, version) in &req.constraints {
+                let _ = write!(line, " {op} {version}");
+            }
+            if !req.needed_by.is_empty() {
+                let _ = write!(
+                    line,
+                    " {}",
+                    format!("for {}", req.needed_by.join(", ")).dimmed()
+                );
+            }
+            println!("{line}");
+        }
+    }
 }
 
 /// Finds the installed manifest for a package request.

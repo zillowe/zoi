@@ -30,7 +30,8 @@ fn sub(files: Vec<MappedFile>) -> SubPackageMapping {
                 dirs: vec![]
             }
         )]),
-        needs_versions: BTreeMap::new()
+        needs_versions: BTreeMap::new(),
+        detected_deps: None
     }
 }
 

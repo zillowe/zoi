@@ -396,6 +396,9 @@ fn evaluate_lua_package(
     package.compat_fn = lua.globals().get::<mlua::Function>("compat").is_ok();
     // Only install planning marks a package for a private install.
     package.install_private = false;
+    // Detected dependencies come from built archives, never from a recipe.
+    package.detected_deps = None;
+    package.sub_detected_deps = None;
 
     package.dependencies = if final_pkg_deps.is_empty() {
         None

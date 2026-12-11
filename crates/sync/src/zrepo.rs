@@ -131,7 +131,7 @@ fn is_excluded_from_snapshot(relative: &Path) -> bool {
 /// one of its sidecars.
 fn is_package_build_output(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
-    let base = [".files", ".hash", ".size", ".sig"]
+    let base = [".files", ".deps", ".hash", ".size", ".sig"]
         .iter()
         .find_map(|suffix| lower.strip_suffix(suffix))
         .unwrap_or(&lower);

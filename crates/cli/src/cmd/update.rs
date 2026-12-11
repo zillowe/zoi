@@ -918,6 +918,10 @@ pub fn run_scoped(
     // the last one (and each pre-transaction hook once).
     let batch = (expanded_package_names.len() > 1 && !dry_run && !plan_json)
         .then(crate::cmd::post_transaction::Batch::open);
+    // One snapshot of `/` for all of them, before the first one changes.
+    let _snapshot = batch
+        .is_some()
+        .then(crate::cmd::snapshot::PreSnapshot::session);
 
     for (i, package_name) in expanded_package_names.iter().enumerate() {
         if i > 0 {
@@ -1161,6 +1165,29 @@ fn run_update_single_logic(
             None
         )?;
     drop_installed_dependencies(&mut graph, &targets, old_manifest.scope)?;
+
+    // A new build that drops a library installed packages need breaks
+    // them; name them before anything changes.
+    let breaks = install::abi_check::planned_breaks(&graph);
+    if !breaks.is_empty() {
+        eprintln!(
+            "{} Updating {package_name} breaks installed packages:\n{}",
+            "Warning:".yellow().bold(),
+            install::abi_check::describe(&breaks).trim_end()
+        );
+        if !dry_run && !yes && !plan_json {
+            let proceed = dialoguer::Confirm::new()
+                .with_prompt("Update anyway?")
+                .default(false)
+                .interact()
+                .unwrap_or(false);
+            if !proceed {
+                return Err(anyhow!(
+                    "Update aborted: it would break installed packages."
+                ));
+            }
+        }
+    }
 
     if !plan_json {
         println!("{} Checking available disk space...", "::".bold().blue());
@@ -1469,6 +1496,18 @@ fn perform_transaction(
     new_pkg_ref: &types::Package,
     plan_json: bool
 ) -> Result<()> {
+    // A snapshot of `/` before system packages change, when the `snapshots`
+    // setting asks for one (held until the update ends).
+    let _snapshot = (scope == types::Scope::System).then(|| {
+        let mut names: Vec<&str> =
+            targets.iter().map(|m| m.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        crate::cmd::snapshot::PreSnapshot::take(
+            zoi_system::snapshot::Trigger::Update,
+            &format!("zoi update {}", names.join(" "))
+        )
+    });
     let transaction = Mutex::new(transaction::begin()?);
     let transaction_id = transaction
         .lock()
@@ -1963,6 +2002,19 @@ fn run_update_all_logic(
             None => groups.push(vec![candidate])
         }
     }
+
+    // A snapshot of `/` before system packages change, when the `snapshots`
+    // setting asks for one (held until the upgrade ends).
+    let _snapshot = groups
+        .iter()
+        .flatten()
+        .any(|c| c.old_manifest.scope == types::Scope::System)
+        .then(|| {
+            crate::cmd::snapshot::PreSnapshot::take(
+                zoi_system::snapshot::Trigger::Update,
+                "zoi update --all"
+            )
+        });
 
     // Hooks that must see the old versions before they are replaced, once
     // for the whole upgrade (the same scope the PostTransaction run uses).

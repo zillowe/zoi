@@ -921,6 +921,16 @@ impl<'a> Orchestrator<'a> {
                 }
             }
         }
+        // New builds that drop a library installed packages were linked
+        // against would leave those unable to start: say so now.
+        let breaks = zoi_install::abi_check::planned_breaks(&graph);
+        if !breaks.is_empty() {
+            eprintln!(
+                "{} These changes break installed packages:\n{}",
+                "Warning:".yellow().bold(),
+                zoi_install::abi_check::describe(&breaks).trim_end()
+            );
+        }
         // The ZoiOS-only libraries left that may be installed privately,
         // for the programs that need them.
         let private: Vec<String> = graph
@@ -1449,6 +1459,27 @@ impl<'a> Orchestrator<'a> {
         // Ordering is checked before anything starts: a cycle fails here
         // rather than in the middle of the install.
         graph.toposort()?;
+        // A snapshot of `/` before system packages change, when the
+        // `snapshots` setting asks for one (held until the command ends).
+        let _snapshot = graph
+            .nodes
+            .values()
+            .any(|n| n.pkg.scope == types::Scope::System)
+            .then(|| {
+                let mut names: Vec<&str> = graph
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        matches!(n.reason, types::InstallReason::Direct)
+                    })
+                    .map(|n| n.pkg.name.as_str())
+                    .collect();
+                names.sort_unstable();
+                crate::cmd::snapshot::PreSnapshot::take(
+                    zoi_system::snapshot::Trigger::Install,
+                    &format!("zoi install {}", names.join(" "))
+                )
+            });
         let transaction = Mutex::new(transaction::begin()?);
         let transaction_id = transaction
             .lock()
