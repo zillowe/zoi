@@ -56,7 +56,38 @@ pub enum HelperCommands {
 
     /// Internal: Run a system package's post-upgrade hooks as root
     #[command(hide = true)]
-    PostUpgradeHooks(InputJsonCommand)
+    PostUpgradeHooks(InputJsonCommand),
+
+    /// Internal: Snapshot / before a system-scope change, as root
+    #[command(hide = true)]
+    SnapshotPre(SnapshotPreCommand),
+
+    /// Internal: Record a change's transactions on its snapshot, as root
+    #[command(hide = true)]
+    SnapshotRecord(SnapshotRecordCommand)
+}
+
+/// Arguments for the escalated pre-change snapshot.
+#[derive(Parser, Debug)]
+pub struct SnapshotPreCommand {
+    /// What is about to happen: install, update, uninstall, apply or
+    /// rollback
+    #[arg(long)]
+    pub trigger: String,
+    /// The description recorded with the snapshot
+    #[arg(long)]
+    pub description: String
+}
+
+/// Arguments for recording transactions on a snapshot.
+#[derive(Parser, Debug)]
+pub struct SnapshotRecordCommand {
+    /// The snapshot's number
+    #[arg(long)]
+    pub number: u32,
+    /// A transaction made after the snapshot (repeatable)
+    #[arg(long = "transaction")]
+    pub transactions: Vec<String>
 }
 
 /// Arguments for internal helpers that read one JSON input file.
@@ -208,6 +239,12 @@ pub fn run(args: HelperCommand) -> Result<()> {
                 crate::pkg::hooks::HookType::PostUpgrade,
                 crate::pkg::types::Scope::System
             )
+        }
+        HelperCommands::SnapshotPre(cmd) => {
+            crate::cmd::snapshot::helper_pre(&cmd.trigger, &cmd.description)
+        }
+        HelperCommands::SnapshotRecord(cmd) => {
+            crate::cmd::snapshot::helper_record(cmd.number, &cmd.transactions)
         }
     }
 }

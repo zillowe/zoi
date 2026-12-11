@@ -96,7 +96,17 @@ fn root_is_refused_for_daemon_backed_system_commands() {
         },
         SystemSubcommands::List,
         SystemSubcommands::Status,
-        SystemSubcommands::Rollback { id: 1 },
+        SystemSubcommands::Rollback {
+            id: 1,
+            snapshot: false
+        },
+        SystemSubcommands::Rollback {
+            id: 1,
+            snapshot: true
+        },
+        SystemSubcommands::Snapshot {
+            command: zoi::cmd::system::SnapshotSubcommands::List
+        },
         SystemSubcommands::Pin { id: 1 },
         SystemSubcommands::Unpin { id: 1 }
     ] {

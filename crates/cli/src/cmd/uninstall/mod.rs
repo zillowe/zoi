@@ -356,6 +356,24 @@ pub fn run(
         return Ok(());
     }
 
+    // A snapshot of `/` before system packages go, when the `snapshots`
+    // setting asks for one (held until the removal ends).
+    let _snapshot = manifests_to_uninstall
+        .iter()
+        .any(|m| m.scope == types::Scope::System)
+        .then(|| {
+            let mut names: Vec<&str> = manifests_to_uninstall
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            crate::cmd::snapshot::PreSnapshot::take(
+                zoi_system::snapshot::Trigger::Uninstall,
+                &format!("zoi uninstall {}", names.join(" "))
+            )
+        });
+
     let mut transaction = transaction::begin()?;
 
     // Hooks that must see the packages before they go (removing a cache the

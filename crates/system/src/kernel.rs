@@ -1372,6 +1372,19 @@ pub fn regenerate_all_in(
                         .errors
                         .push(format!("Failed to write boot entries: {e}"))
                 }
+                // The snapshots' entries boot kernels by version: one that
+                // was just removed takes its entries with it.
+                if root == Path::new("/") {
+                    let runner = crate::snapshot::SystemRunner;
+                    if let Ok(snapshots) =
+                        crate::snapshot::SnapshotManager::detect(&runner)
+                        && let Err(e) = snapshots.sync_boot_entries()
+                    {
+                        report.warnings.push(format!(
+                            "Failed to write the snapshots' boot entries: {e}"
+                        ));
+                    }
+                }
             }
             Err(e) => report
                 .warnings

@@ -27,7 +27,8 @@ It provides two interfaces:
 
 * A *Unix socket* at `/run/zoid/zoid.sock`, used by *zoi system* for the
   declarative `system.lua` operations: applying a system configuration,
-  listing and rolling back system generations, and pinning generations.
+  listing and rolling back system generations, pinning generations, and
+  managing the btrfs snapshots of `/`.
 
 * A *PackageKit* D-Bus service on the system bus
   (`org.freedesktop.PackageKit` at `/org/freedesktop/PackageKit`). This is the
@@ -160,6 +161,44 @@ rolled back (so they are never undone twice), and the target generation's
 saved configuration is applied again (users, groups, settings, services and
 boot entries).
 
+== Snapshots
+
+On a btrfs root with a snapshots subvolume mounted at `/.snapshots` (as a
+Parlex install lays it out: `@` at `/`, `@snapshots` at `/.snapshots`),
+*zoid* takes a read-only snapshot of `/` into `/.snapshots/<n>/snapshot`
+before *zoi system apply* and *zoi system rollback* change anything, and
+records it in the new generation. System-scope *zoi install*, *zoi update*
+and *zoi uninstall* take one too, once per command (as root, or through
+*zoi helper snapshot-pre* when Zoi escalates with *sudo*/*doas*), as the
+`snapshots` key of `/etc/zoi/config.yaml` says: *upgrades* (the default:
+apply, rollbacks and updates), *auto* (every system change), *apply-only*,
+or *off*. Each snapshot records what it was taken before, the generation and
+transactions that followed, and the newest kernel installed. The oldest
+unpinned snapshots beyond `system_generations_limit` are deleted, never the
+one the system runs from. Nothing is snapshotted on another filesystem,
+without `/.snapshots`, or in another root.
+
+Every kept snapshot gets a boot entry, listed after the kernels (a
+*systemd-boot* entry `zoios-snapshot-<n>.conf` with a later `sort-key`, a
+GRUB submenu, a Limine directory): it boots the kernel the snapshot was taken
+with, as long as that kernel is still in `/boot`, with
+`rootflags=subvol=@snapshots/<n>/snapshot` and `ro`, so a system that no
+longer boots can be started from a snapshot.
+
+*zoi system snapshot rollback* _N_ (or *zoi system rollback* _ID_
+*--snapshot*, for the snapshot taken before the generation after _ID_) makes a
+snapshot the root at the next boot: `/` is snapshotted first (a
+*pre-rollback* snapshot, to undo the rollback), the top-level subvolume is
+mounted at `/run/zoi/btrfs-top`, the root subvolume (`@`) is renamed to
+`@.zoi-old-<m>`, a writable snapshot of _N_ is created as `@`, and, when the
+filesystem's default subvolume is not the top-level one, it becomes the
+default. The old root is deleted by a later snapshot operation once the
+system no longer runs from it. Booted into a snapshot, the root replaced is
+the one `rootflags=subvol=` names in the configured kernel parameters (else
+`@`). The package database, generations and configuration are part of `/`,
+so they roll back with it; `/home`, `/var/log`, `/var/cache` and `/boot`
+(a separate partition) do not.
+
 Users and groups are written directly to `/etc/passwd`, `/etc/shadow`,
 `/etc/group` and `/etc/gshadow`. The reconciliation is idempotent: re-applying an
 unchanged `system.lua` performs no writes, so the command is safe to run on a
@@ -193,6 +232,14 @@ from orphaning the files in a home directory.
 
 `/var/lib/zoi/kernels/`::
   Retained previous kernels, used as boot fallbacks.
+
+`/.snapshots/<n>/snapshot`, `/.snapshots/<n>/info.json`::
+  A btrfs snapshot of `/` and its record (kind, description, generation,
+  transactions, kernel, pinned).
+
+`/.snapshots/zoi-pending-delete.json`::
+  Root subvolumes a rollback moved aside, deleted once the system has
+  booted from the new one.
 
 `/usr/lib/systemd/system/zoid.service`::
   The systemd unit.

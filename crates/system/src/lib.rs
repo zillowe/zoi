@@ -37,3 +37,4 @@ pub mod service;
 /// Hostname, time zone, locales, keyboard, clock sync, networking and
 /// fstab from `system.lua`.
 pub mod settings;
+pub mod snapshot;

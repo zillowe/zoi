@@ -365,10 +365,110 @@ fn handle_client(
         Request::ApplySystemConfig(config) => {
             apply_system_config(&config, gen_manager)
         }
+        Request::RollbackGenerationSnapshot(id) => {
+            match gen_manager.snapshot_of(id) {
+                Ok(number) => rollback_snapshot(number, Some(id)),
+                Err(e) => Response::Error(e.to_string())
+            }
+        }
+        Request::RollbackSnapshot(number) => rollback_snapshot(number, None),
+        Request::ListSnapshots => {
+            with_snapshots(|manager| Ok(Response::Snapshots(manager.list()?)))
+        }
+        Request::CreateSnapshot(description) => with_snapshots(|manager| {
+            let _lock = acquire_store_lock()?;
+            let description = if description.trim().is_empty() {
+                "manual snapshot".to_string()
+            } else {
+                description
+            };
+            let info = manager.create(
+                zoi_system::snapshot::SnapshotKind::Manual,
+                &description
+            )?;
+            let notes =
+                manager.housekeeping(zoi_system::snapshot::retention_limit());
+            Ok(Response::Success(with_notes(
+                format!("Snapshot {} of / taken.", info.number),
+                &notes
+            )))
+        }),
+        Request::DeleteSnapshot(number) => with_snapshots(|manager| {
+            let _lock = acquire_store_lock()?;
+            manager.delete(number)?;
+            let notes = manager.sync_boot_entries().unwrap_or_else(|e| {
+                vec![format!("could not rewrite the boot entries: {e:#}")]
+            });
+            Ok(Response::Success(with_notes(
+                format!("Snapshot {number} deleted."),
+                &notes
+            )))
+        }),
+        Request::PinSnapshot(number, pinned) => with_snapshots(|manager| {
+            manager.set_pinned(number, pinned)?;
+            Ok(Response::Success(format!(
+                "Snapshot {number} {}.",
+                if pinned { "pinned" } else { "unpinned" }
+            )))
+        })
     };
 
     zoi_system::protocol::send_message(&mut stream, &response)?;
     Ok(should_exit)
+}
+
+/// `message` followed by `notes`, one per indented line.
+fn with_notes(mut message: String, notes: &[String]) -> String {
+    for note in notes {
+        let _ = write!(message, "\n  {note}");
+    }
+    message
+}
+
+/// Runs `action` with the running system's snapshot manager, turning an
+/// error (or snapshots being unavailable) into [`Response::Error`].
+fn with_snapshots(
+    action: impl FnOnce(
+        &zoi_system::snapshot::SnapshotManager<'_>
+    ) -> Result<Response>
+) -> Response {
+    let runner = zoi_system::snapshot::SystemRunner;
+    match zoi_system::snapshot::SnapshotManager::detect(&runner) {
+        Ok(manager) => action(&manager)
+            .unwrap_or_else(|e| Response::Error(format!("{e:#}"))),
+        Err(reason) => Response::Error(format!("No snapshots: {reason}."))
+    }
+}
+
+/// Makes snapshot `number` the root at the next boot (for `generation`,
+/// when the rollback was asked by generation), and rewrites the snapshot
+/// boot entries so the snapshot of the replaced root is bootable too.
+fn rollback_snapshot(number: u32, generation: Option<u32>) -> Response {
+    with_snapshots(|manager| {
+        let _lock = acquire_store_lock()?;
+        let cmdline =
+            zoi_system::kernel::configured_boot(Path::new("/")).cmdline;
+        let outcome = manager.rollback(number, &cmdline)?;
+        let mut notes = outcome.notes;
+        notes.extend(manager.sync_boot_entries().unwrap_or_else(|e| {
+            vec![format!("could not rewrite the boot entries: {e:#}")]
+        }));
+        let what = generation.map_or_else(
+            || format!("snapshot {number}"),
+            |id| format!("generation {id} (snapshot {number})")
+        );
+        Ok(Response::Success(with_notes(
+            format!(
+                "Rolled back to {what}: it becomes the root subvolume {} at \
+                 the next boot. Reboot now; until then the system keeps \
+                 running from the old root, and changes made to it are lost. \
+                 The replaced root was saved as snapshot {} (roll back to it \
+                 to undo this).",
+                outcome.root_subvolume, outcome.previous
+            ),
+            &notes
+        )))
+    })
 }
 
 /// Takes the Zoi store lock on behalf of a daemon request.
@@ -480,6 +580,13 @@ fn rollback_generation(
         .filter(|g| g.id > target_id && g.id <= current_id && !g.rolled_back)
         .rev()
         .collect();
+
+    // A snapshot of `/` before the transactions are undone (on btrfs, as
+    // the `snapshots` setting asks), held until the rollback ends.
+    let _snapshot = zoi::cmd::snapshot::PreSnapshot::take(
+        zoi_system::snapshot::Trigger::Rollback,
+        &format!("zoi system rollback {target_id}")
+    );
 
     let mut rolled_back_ids = Vec::new();
     let mut notes = Vec::new();
@@ -649,6 +756,13 @@ fn apply_system_config(
 
     let mut problems: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    // A snapshot of `/` as it is before anything changes (on btrfs, as the
+    // `snapshots` setting asks); the installs and removals below take none
+    // of their own.
+    let snapshot = zoi::cmd::snapshot::PreSnapshot::take(
+        zoi_system::snapshot::Trigger::Apply,
+        "zoi system apply"
+    );
     let before = zoi::cmd::system::transaction_ids();
     // Installs, updates and removals are transactions of their own; the
     // global hooks, alternatives and kernel steps run once for all of
@@ -766,6 +880,19 @@ fn apply_system_config(
     if let Err(e) = gen_manager.activate_generation(id) {
         problems.push(format!("Failed to activate new generation {id}: {e}"));
     }
+    if let Some(number) = snapshot.number() {
+        if let Err(e) = gen_manager.set_snapshot(id, number) {
+            notes.push(format!(
+                "could not record snapshot {number} in generation {id}: {e}"
+            ));
+        } else {
+            notes.push(format!(
+                "Snapshot {number} holds the system as it was before \
+                 generation {id}"
+            ));
+        }
+    }
+    snapshot.finish(Some(id));
 
     // Prune old generations
     if let Ok(zoi_cfg) = zoi_core::config::read_config()

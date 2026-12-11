@@ -158,3 +158,37 @@ fn a_store_outside_a_system_root_belongs_to_the_running_system() {
     };
     assert_eq!(live.system_root(), std::path::PathBuf::from("/"));
 }
+
+/// A generation's state is the snapshot taken just before the next
+/// generation was applied.
+#[test]
+fn the_snapshot_of_a_generation_is_the_one_before_the_next() {
+    let dir = tempdir().expect("temp dir");
+    let manager = GenerationManager {
+        root: dir.path().join("generations")
+    };
+    fs::create_dir_all(&manager.root).expect("create store");
+    let first = manager.create_generation(Vec::new()).expect("first");
+    let second = manager.create_generation(Vec::new()).expect("second");
+    let third = manager.create_generation(Vec::new()).expect("third");
+
+    // Nothing recorded yet.
+    assert!(manager.snapshot_of(first).is_err());
+
+    manager.set_snapshot(second, 7).expect("record");
+    assert_eq!(manager.snapshot_of(first).expect("snapshot"), 7);
+    assert_eq!(
+        manager.read_generation(second).expect("read").snapshot,
+        Some(7)
+    );
+    // The generation after `second` has none: no snapshot holds `second`,
+    // and the one before `third` is not taken for it.
+    assert!(manager.snapshot_of(second).is_err());
+    manager.set_snapshot(third, 9).expect("record");
+    assert_eq!(manager.snapshot_of(second).expect("snapshot"), 9);
+    assert!(
+        manager.snapshot_of(third).is_err(),
+        "nothing after the last"
+    );
+    assert!(manager.snapshot_of(42).is_err(), "no such generation");
+}

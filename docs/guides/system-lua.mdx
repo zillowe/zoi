@@ -268,6 +268,14 @@ Zoi will resolve the packages, install them to the store, create a new **System 
 The apply is idempotent: running it twice with no change in between performs no
 writes, which is what makes it safe to schedule.
 
+On a btrfs root (`/` on the `@` subvolume with `@snapshots` at `/.snapshots`, as
+`zoios-installer` lays it out), the apply first takes a read-only snapshot of
+`/` and records it in the new generation, with a boot entry for it. If the new
+configuration leaves the system broken, boot the snapshot from the boot menu,
+then make it permanent with `zoi system snapshot rollback <n>` (or
+`zoi system rollback <generation> --snapshot`) and reboot. See
+[Snapshots](/docs/zds/zoi/zoios#snapshots).
+
 One part failing (an invalid setting, a service that cannot be enabled, a group
 whose `gid` is taken) does not stop the others. `zoi system apply` prints what
 changed and exits with an error listing every part that was not applied.

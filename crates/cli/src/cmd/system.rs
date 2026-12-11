@@ -41,7 +41,17 @@ pub enum SystemSubcommands {
     /// Rollback to a previous system generation
     Rollback {
         /// Generation ID to roll back to
-        id: u32
+        id: u32,
+        /// Restore the btrfs snapshot of / holding that generation instead
+        /// of undoing transactions (takes effect at the next boot)
+        #[arg(long)]
+        snapshot: bool
+    },
+    /// Manage btrfs snapshots of / (taken before system changes)
+    Snapshot {
+        /// Snapshot subcommands.
+        #[command(subcommand)]
+        command: SnapshotSubcommands
     },
     /// Pin a system generation to prevent it from being pruned
     Pin {
@@ -64,6 +74,42 @@ pub enum SystemSubcommands {
         /// Distro subcommands.
         #[command(subcommand)]
         command: DistroSubcommands
+    }
+}
+
+/// Commands for the btrfs snapshots of `/`.
+#[derive(Subcommand, Debug)]
+pub enum SnapshotSubcommands {
+    /// List the snapshots
+    #[command(alias = "ls")]
+    List,
+    /// Take a snapshot of / now
+    Create {
+        /// What the snapshot is for
+        #[arg(short, long, default_value = "")]
+        description: String
+    },
+    /// Make a snapshot the root at the next boot (the current root is
+    /// kept as a new snapshot)
+    Rollback {
+        /// Snapshot number
+        number: u32
+    },
+    /// Delete a snapshot
+    #[command(alias = "rm")]
+    Delete {
+        /// Snapshot number
+        number: u32
+    },
+    /// Keep a snapshot from being pruned
+    Pin {
+        /// Snapshot number
+        number: u32
+    },
+    /// Let a snapshot be pruned again
+    Unpin {
+        /// Snapshot number
+        number: u32
     }
 }
 
@@ -160,6 +206,7 @@ pub fn is_daemon_command(command: &SystemSubcommands) -> bool {
             | SystemSubcommands::List
             | SystemSubcommands::Status
             | SystemSubcommands::Rollback { .. }
+            | SystemSubcommands::Snapshot { .. }
             | SystemSubcommands::Pin { .. }
             | SystemSubcommands::Unpin { .. }
     )
@@ -767,22 +814,38 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 "OS management daemon commands are only supported on Unix."
             ));
         }
-        SystemSubcommands::Rollback { id } => {
+        SystemSubcommands::Rollback { id, snapshot } => {
             #[cfg(unix)]
             {
                 println!(
-                    "Rolling back to generation {}...",
-                    id.to_string().yellow()
+                    "Rolling back to generation {}{}...",
+                    id.to_string().yellow(),
+                    if snapshot { " from its snapshot" } else { "" }
                 );
-                let response = send_request(Request::RollbackGeneration(id))?;
-                handle_response(response)?;
+                let request = if snapshot {
+                    Request::RollbackGenerationSnapshot(id)
+                } else {
+                    Request::RollbackGeneration(id)
+                };
+                handle_response(send_request(request)?)?;
             }
             #[cfg(not(unix))]
-            let _ = id;
+            let _ = (id, snapshot);
             #[cfg(not(unix))]
             return Err(anyhow!(
                 "OS management daemon commands are only supported on Unix."
             ));
+        }
+        SystemSubcommands::Snapshot { command } => {
+            #[cfg(unix)]
+            run_snapshot_command(command)?;
+            #[cfg(not(unix))]
+            {
+                let _ = command;
+                return Err(anyhow!(
+                    "OS management daemon commands are only supported on Unix."
+                ));
+            }
         }
         SystemSubcommands::Pin { id } => {
             #[cfg(unix)]
@@ -985,10 +1048,10 @@ pub fn format_generations(
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<5} {:<24} {:<20} {:<38} Packages",
-        "ID", "Created At", "State", "Transactions"
+        "{:<5} {:<24} {:<20} {:<8} {:<38} Packages",
+        "ID", "Created At", "State", "Snapshot", "Transactions"
     );
-    let _ = writeln!(out, "{:-<120}", "");
+    let _ = writeln!(out, "{:-<129}", "");
     for generation in gens {
         let mut state = Vec::new();
         if generation.pinned {
@@ -1005,7 +1068,7 @@ pub fn format_generations(
         };
         let _ = writeln!(
             out,
-            "{:<5} {:<24} {:<20} {:<38} {}",
+            "{:<5} {:<24} {:<20} {:<8} {:<38} {}",
             generation.id,
             generation.created_at.strftime("%Y-%m-%d %H:%M:%S UTC"),
             if state.is_empty() {
@@ -1013,6 +1076,9 @@ pub fn format_generations(
             } else {
                 state.join(", ")
             },
+            generation
+                .snapshot
+                .map_or_else(|| "-".to_string(), |n| n.to_string()),
             transactions,
             generation.packages.join(", ")
         );
@@ -1181,6 +1247,56 @@ fn print_build_summary(
     println!("{pkg_list}\n");
 }
 
+/// Runs a `zoi system snapshot` subcommand through `zoid`.
+///
+/// # Errors
+///
+/// Returns an error if the daemon cannot be reached or reports one.
+#[cfg(unix)]
+fn run_snapshot_command(command: SnapshotSubcommands) -> Result<()> {
+    let request = match command {
+        SnapshotSubcommands::List => {
+            let response = send_request(Request::ListSnapshots)?;
+            if let Response::Snapshots(snapshots) = response {
+                let booted = zoi_system::snapshot::BtrfsLayout::detect()
+                    .and_then(|layout| layout.booted_snapshot());
+                if snapshots.is_empty() {
+                    println!("No snapshots.");
+                } else {
+                    print!(
+                        "{}",
+                        crate::cmd::snapshot::format_snapshots(
+                            &snapshots, booted
+                        )
+                    );
+                }
+                return Ok(());
+            }
+            return handle_response(response);
+        }
+        SnapshotSubcommands::Create { description } => {
+            Request::CreateSnapshot(description)
+        }
+        SnapshotSubcommands::Rollback { number } => {
+            println!(
+                "Rolling back to snapshot {}...",
+                number.to_string().yellow()
+            );
+            Request::RollbackSnapshot(number)
+        }
+        SnapshotSubcommands::Delete { number } => {
+            Request::DeleteSnapshot(number)
+        }
+        SnapshotSubcommands::Pin { number } => {
+            Request::PinSnapshot(number, true)
+        }
+        SnapshotSubcommands::Unpin { number } => {
+            Request::PinSnapshot(number, false)
+        }
+    };
+    handle_response(send_request(request)?)
+}
+
 /// Handles the response from the system daemon.
 #[cfg(unix)]
 fn handle_response(response: Response) -> Result<()> {
@@ -1189,7 +1305,7 @@ fn handle_response(response: Response) -> Result<()> {
         Response::Success(msg) => println!("{} {}", "Success:".green(), msg),
         Response::Status(msg) => println!("Daemon status: {}", msg.cyan()),
         Response::Error(err) => return Err(anyhow!("Daemon error: {err}")),
-        Response::Generations(_) => {
+        Response::Generations(_) | Response::Snapshots(_) => {
             return Err(anyhow!("Unexpected response from daemon"));
         }
     }

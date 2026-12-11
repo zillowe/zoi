@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::SystemConfig;
 use crate::generation::Generation;
+use crate::snapshot::SnapshotInfo;
 
 /// Directory the daemon's runtime state lives in.
 ///
@@ -36,6 +37,19 @@ pub enum Request {
     RollbackGeneration(u32),
     /// Pin or unpin a generation so it survives pruning.
     PinGeneration(u32, bool),
+    /// Restore the btrfs snapshot holding a generation, at the next boot
+    /// (`zoi system rollback <id> --snapshot`).
+    RollbackGenerationSnapshot(u32),
+    /// List the btrfs snapshots of `/`.
+    ListSnapshots,
+    /// Take a btrfs snapshot of `/` now, with a description.
+    CreateSnapshot(String),
+    /// Delete a snapshot.
+    DeleteSnapshot(u32),
+    /// Pin or unpin a snapshot so it survives pruning.
+    PinSnapshot(u32, bool),
+    /// Make a snapshot the root at the next boot.
+    RollbackSnapshot(u32),
     /// Report the daemon's current generation.
     GetStatus,
     /// Ask the daemon to exit.
@@ -51,6 +65,8 @@ pub enum Response {
     Success(String),
     /// The recorded generations, oldest first.
     Generations(Vec<Generation>),
+    /// The snapshots of `/`, oldest first.
+    Snapshots(Vec<SnapshotInfo>),
     /// A status line for the caller to display.
     Status(String),
     /// The request failed, with the reason.

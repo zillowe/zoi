@@ -29,7 +29,12 @@ pub struct Generation {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     /// Set once `zoi system rollback` has undone this generation's
     /// transactions, so a later rollback does not undo them again.
-    pub rolled_back: bool
+    pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The btrfs snapshot of `/` taken just before this generation was
+    /// applied (see [`crate::snapshot`]): the system as the previous
+    /// generation left it.
+    pub snapshot: Option<u32>
 }
 
 impl Generation {
@@ -173,7 +178,8 @@ impl GenerationManager {
             transaction_id: transaction_ids.last().cloned(),
             transaction_ids,
             pinned: false,
-            rolled_back: false
+            rolled_back: false,
+            snapshot: None
         };
 
         self.write_record(&generation)?;
@@ -214,6 +220,39 @@ impl GenerationManager {
     ) -> Option<crate::config::SystemConfig> {
         let path = self.root.join(id.to_string()).join(GENERATION_CONFIG);
         serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    }
+
+    /// Records that snapshot `number` was taken just before generation `id`
+    /// was applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record cannot be read or rewritten.
+    pub fn set_snapshot(&self, id: u32, number: u32) -> Result<()> {
+        let mut generation = self.read_generation(id)?;
+        generation.snapshot = Some(number);
+        self.write_record(&generation)
+    }
+
+    /// The snapshot holding the system as generation `id` left it: the one
+    /// taken just before the next generation was applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the generations cannot be read, or the next
+    /// generation has no snapshot (or there is none).
+    pub fn snapshot_of(&self, id: u32) -> Result<u32> {
+        self.read_generation(id)?;
+        self.list_generations()?
+            .into_iter()
+            .find(|g| g.id > id)
+            .and_then(|next| next.snapshot)
+            .ok_or_else(|| {
+                anyhow!(
+                    "No snapshot holds generation {id}: none was taken before \
+                     the generation after it. See 'zoi system snapshot list'."
+                )
+            })
     }
 
     /// Marks generation `id` as rolled back: its transactions are undone.

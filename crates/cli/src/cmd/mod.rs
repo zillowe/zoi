@@ -15,6 +15,8 @@ pub mod clone;
 pub mod complete;
 /// The `create` command.
 pub mod create;
+/// The `debuginfo` command.
+pub mod debuginfo;
 /// The `dev` command.
 pub mod dev;
 /// The `doctor` command.
@@ -81,6 +83,8 @@ pub mod service;
 pub mod shell;
 /// The `show` command.
 pub mod show;
+/// Snapshots of `/` before system changes.
+pub mod snapshot;
 /// The `sync` command.
 pub mod sync;
 /// The `system` command.

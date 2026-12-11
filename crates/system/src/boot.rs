@@ -70,6 +70,24 @@ impl BootEntry {
     }
 }
 
+/// A boot entry starting the system from a btrfs snapshot of its root (see
+/// [`crate::snapshot`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotBootEntry {
+    /// The snapshot's number.
+    pub number: u32,
+    /// The menu title, made of characters every bootloader takes as they
+    /// are.
+    pub label: String,
+    /// The kernel image, as the bootloader sees it (from the root of the
+    /// filesystem it is on).
+    pub kernel: PathBuf,
+    /// The initramfs, as the bootloader sees it.
+    pub initrd: PathBuf,
+    /// The kernel command line, mounting the snapshot as `/`.
+    pub cmdline: String
+}
+
 /// A bootloader `ZoiOS` can write entries into.
 pub trait BootloaderManager {
     /// Short identifier, matching the `type` field in `system.lua`.
@@ -88,7 +106,28 @@ pub trait BootloaderManager {
     ///
     /// Returns an error if the bootloader configuration cannot be rewritten.
     fn remove_entry(&self, version: &str) -> Result<()>;
+
+    /// Replaces the snapshot entries with `entries` (none removes them
+    /// all). They are listed after the kernels, never as the default.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bootloader configuration cannot be written.
+    fn install_snapshot_entries(
+        &self,
+        entries: &[SnapshotBootEntry]
+    ) -> Result<()>;
 }
+
+/// Prefix of the `systemd-boot` entry files of snapshots.
+const SNAPSHOT_ENTRY_PREFIX: &str = "zoios-snapshot-";
+
+/// `sort-key` of the kernel entries: sorted before the snapshot entries
+/// ([`SNAPSHOT_SORT_KEY`]), so a kernel stays the default.
+const KERNEL_SORT_KEY: &str = "zoios";
+
+/// `sort-key` of the snapshot entries.
+const SNAPSHOT_SORT_KEY: &str = "zoios-snapshot";
 
 /// `guest` (an absolute path inside the system) on the host: under `root`.
 fn in_root(root: &Path, guest: &str) -> PathBuf {
@@ -236,7 +275,8 @@ impl BootloaderManager for SystemdBoot {
             // not leave a dangling space, which bootctl rejects.
             let options = entry.cmdline.trim();
             let content = format!(
-                "title {title}\nversion {}\nlinux {}\ninitrd {}\noptions{}\n",
+                "title {title}\nsort-key {KERNEL_SORT_KEY}\nversion {}\nlinux \
+                 {}\ninitrd {}\noptions{}\n",
                 entry.version,
                 path_on_its_filesystem_in(&self.root, &entry.kernel).display(),
                 path_on_its_filesystem_in(&self.root, &entry.initrd).display(),
@@ -266,6 +306,45 @@ impl BootloaderManager for SystemdBoot {
             fs::remove_file(&path).with_context(|| {
                 format!("Failed to remove {}", path.display())
             })?;
+        }
+        Ok(())
+    }
+
+    fn install_snapshot_entries(
+        &self,
+        entries: &[SnapshotBootEntry]
+    ) -> Result<()> {
+        fs::create_dir_all(&self.entries_dir).with_context(|| {
+            format!(
+                "Failed to create {}. Is the ESP mounted?",
+                self.entries_dir.display()
+            )
+        })?;
+        let mut keep = std::collections::HashSet::new();
+        for entry in entries {
+            let name = format!("{SNAPSHOT_ENTRY_PREFIX}{}.conf", entry.number);
+            let options = entry.cmdline.trim();
+            let content = format!(
+                "title {}\nsort-key {SNAPSHOT_SORT_KEY}\nversion \
+                 snapshot-{}\nlinux {}\ninitrd {}\noptions {options}\n",
+                entry.label.replace(' ', "_"),
+                entry.number,
+                entry.kernel.display(),
+                entry.initrd.display()
+            );
+            write_if_changed(&self.entries_dir.join(&name), &content)?;
+            keep.insert(name);
+        }
+        for file in fs::read_dir(&self.entries_dir)?.flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            if name.starts_with(SNAPSHOT_ENTRY_PREFIX)
+                && file.path().extension().is_some_and(|e| e == "conf")
+                && !keep.contains(&name)
+            {
+                fs::remove_file(file.path()).with_context(|| {
+                    format!("Failed to remove {}", file.path().display())
+                })?;
+            }
         }
         Ok(())
     }
@@ -354,6 +433,10 @@ pub fn grub_script() -> String {
         "    name=\"${NAME:-ZoiOS}\"",
         "fi",
         &format!("for entry in $(ls -1 {entries} 2>/dev/null | sort -rV); do"),
+        &format!(
+            "    case \"$entry\" in */{SNAPSHOT_ENTRY_PREFIX}*) continue;; \
+             esac"
+        ),
         "    version=$(sed -n 's/^version //p' \"$entry\" | head -n 1)",
         "    kernel=$(sed -n 's/^linux //p' \"$entry\" | head -n 1)",
         "    initrd=$(sed -n 's/^initrd //p' \"$entry\" | head -n 1)",
@@ -365,6 +448,29 @@ pub fn grub_script() -> String {
         "    [ -z \"$initrd\" ] || echo \"    initrd $initrd\"",
         "    echo \"}\"",
         "done",
+        "# Snapshots of / (zoi system snapshot), newest first, in a submenu.",
+        &format!(
+            "snapshots=$(ls -1 \
+             {SYSTEMD_BOOT_ENTRIES}/{SNAPSHOT_ENTRY_PREFIX}*.conf 2>/dev/null \
+             | sort -rV)"
+        ),
+        "if [ -n \"$snapshots\" ]; then",
+        "    echo \"submenu '$name snapshots' --class zoios {\"",
+        "    for entry in $snapshots; do",
+        "        title=$(sed -n 's/^title //p' \"$entry\" | head -n 1 | tr \
+         '_' ' ')",
+        "        kernel=$(sed -n 's/^linux //p' \"$entry\" | head -n 1)",
+        "        initrd=$(sed -n 's/^initrd //p' \"$entry\" | head -n 1)",
+        "        options=$(sed -n 's/^options //p' \"$entry\" | head -n 1)",
+        "        [ -n \"$kernel\" ] || continue",
+        "        echo \"    menuentry '$title' --class gnu-linux --class \
+         zoios {\"",
+        "        echo \"        linux $kernel $options\"",
+        "        [ -z \"$initrd\" ] || echo \"        initrd $initrd\"",
+        "        echo \"    }\"",
+        "    done",
+        "    echo \"}\"",
+        "fi",
         ""
     ]
     .join("\n")
@@ -590,6 +696,15 @@ impl BootloaderManager for Grub2 {
         // enough. Regenerating keeps an already-written grub.cfg in sync.
         self.regenerate()
     }
+
+    fn install_snapshot_entries(
+        &self,
+        entries: &[SnapshotBootEntry]
+    ) -> Result<()> {
+        // The script lists them in a submenu, after the kernels.
+        self.entries().install_snapshot_entries(entries)?;
+        self.regenerate()
+    }
 }
 
 /// Limine (BIOS and UEFI).
@@ -693,15 +808,17 @@ impl Limine {
                  update.\n"
             );
         };
-        let mut out = String::new();
-        for line in existing.lines() {
-            if line.trim() == ZOI_MARKER {
-                break;
-            }
-            out.push_str(line);
-            out.push('\n');
-        }
-        out
+        split_limine_config(&existing).0
+    }
+
+    /// The snapshot block of the existing config, marker included, or an
+    /// empty string.
+    fn preserved_snapshot_block(&self) -> String {
+        fs::read_to_string(&self.config_path)
+            .ok()
+            .and_then(|existing| split_limine_config(&existing).2)
+            .map(|block| format!("\n{SNAPSHOT_MARKER}\n{block}"))
+            .unwrap_or_default()
     }
 
     /// Writes the config with `entries` after the marker.
@@ -754,6 +871,7 @@ impl Limine {
                 );
             }
         }
+        config.push_str(&self.preserved_snapshot_block());
 
         if let Some(parent) = self.config_path.parent() {
             fs::create_dir_all(parent)?;
@@ -764,6 +882,66 @@ impl Limine {
 
 /// Marker delimiting the block Limine entries live in inside `limine.conf`.
 const ZOI_MARKER: &str = "# --- Zoi entries (managed) ---";
+
+/// Marker of the block the snapshot entries live in, after the kernels.
+const SNAPSHOT_MARKER: &str = "# --- Zoi snapshots (managed) ---";
+
+/// A `limine.conf` split into what comes before Zoi's markers, Zoi's kernel
+/// block and Zoi's snapshot block (the blocks without their marker lines;
+/// `None` when the marker is absent).
+fn split_limine_config(
+    content: &str
+) -> (String, Option<String>, Option<String>) {
+    let mut preamble = String::new();
+    let mut kernels: Option<String> = None;
+    let mut snapshots: Option<String> = None;
+    let mut current = 0u8;
+    for line in content.lines() {
+        match line.trim() {
+            ZOI_MARKER => {
+                current = 1;
+                kernels.get_or_insert_with(String::new);
+                continue;
+            }
+            SNAPSHOT_MARKER => {
+                current = 2;
+                snapshots.get_or_insert_with(String::new);
+                continue;
+            }
+            _ => {}
+        }
+        let part = match current {
+            0 => Some(&mut preamble),
+            1 => kernels.as_mut(),
+            _ => snapshots.as_mut()
+        };
+        if let Some(part) = part {
+            part.push_str(line);
+            part.push('\n');
+        }
+    }
+    (preamble, kernels, snapshots)
+}
+
+/// The Limine snapshot block for `entries`: a collapsed `ZoiOS snapshots`
+/// directory with one sub-entry per snapshot.
+fn limine_snapshot_block(entries: &[SnapshotBootEntry]) -> String {
+    use std::fmt::Write as _;
+
+    let mut block = String::from("\n/ZoiOS snapshots\n");
+    for entry in entries {
+        let _ = write!(
+            block,
+            "//{}\n    protocol: linux\n    path: boot():{}\n    module_path: \
+             boot():{}\n    cmdline: {}\n",
+            entry.label,
+            entry.kernel.display(),
+            entry.initrd.display(),
+            entry.cmdline.trim()
+        );
+    }
+    block
+}
 
 impl BootloaderManager for Limine {
     fn name(&self) -> &'static str {
@@ -791,6 +969,41 @@ impl BootloaderManager for Limine {
         }
 
         self.write_config(&remaining)
+    }
+
+    fn install_snapshot_entries(
+        &self,
+        entries: &[SnapshotBootEntry]
+    ) -> Result<()> {
+        let existing = fs::read_to_string(&self.config_path).ok();
+        let (preamble, kernels, snapshots) =
+            split_limine_config(existing.as_deref().unwrap_or_default());
+        if entries.is_empty() && snapshots.is_none() {
+            return Ok(());
+        }
+        let mut config = if existing.is_some() {
+            preamble
+        } else {
+            self.preserved_preamble()
+        };
+        if !config.ends_with("\n\n") {
+            config.push('\n');
+        }
+        config.push_str(ZOI_MARKER);
+        config.push('\n');
+        config.push_str(&kernels.unwrap_or_default());
+        if !entries.is_empty() {
+            if !config.ends_with("\n\n") {
+                config.push('\n');
+            }
+            config.push_str(SNAPSHOT_MARKER);
+            config.push('\n');
+            config.push_str(&limine_snapshot_block(entries));
+        }
+        if let Some(parent) = self.config_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_if_changed(&self.config_path, &config)
     }
 }
 
@@ -838,7 +1051,7 @@ fn read_limine_entries(config_path: &Path) -> Vec<BootEntry> {
     let Ok(content) = fs::read_to_string(config_path) else {
         return Vec::new();
     };
-    let Some((_, managed)) = content.split_once(ZOI_MARKER) else {
+    let Some(managed) = split_limine_config(&content).1 else {
         return Vec::new();
     };
 
@@ -1385,6 +1598,128 @@ mod tests {
         assert_eq!(mode & 0o777, 0o644);
         // Nothing to disable is fine.
         disable_grub_linux_script(&dir.path().join("missing")).expect("no-op");
+    }
+
+    /// A snapshot entry for snapshot `number`.
+    fn snapshot_entry(number: u32) -> SnapshotBootEntry {
+        SnapshotBootEntry {
+            number,
+            label: format!("Snapshot {number} (2026-01-01 10:00, zoi update)"),
+            kernel: PathBuf::from("/vmlinuz-6.11.1"),
+            initrd: PathBuf::from("/initramfs-6.11.1.img"),
+            cmdline: format!(
+                "rootflags=subvol=@snapshots/{number}/snapshot ro"
+            )
+        }
+    }
+
+    #[test]
+    fn systemd_boot_snapshot_entries_sort_after_kernels() {
+        let dir = temp_dir();
+        let mgr = SystemdBoot::new(dir.path());
+        mgr.install_entries(&[entry("6.11.1")]).expect("kernels");
+        mgr.install_snapshot_entries(&[snapshot_entry(3), snapshot_entry(4)])
+            .expect("snapshots");
+
+        let kernel = fs::read_to_string(dir.path().join("zoios-6.11.1.conf"))
+            .expect("kernel entry");
+        assert!(kernel.contains("\nsort-key zoios\n"), "{kernel}");
+        let snapshot =
+            fs::read_to_string(dir.path().join("zoios-snapshot-3.conf"))
+                .expect("snapshot entry");
+        assert!(
+            snapshot.contains("\nsort-key zoios-snapshot\n"),
+            "{snapshot}"
+        );
+        assert!(snapshot.contains("version snapshot-3\n"), "{snapshot}");
+        assert!(
+            snapshot.contains(
+                "options rootflags=subvol=@snapshots/3/snapshot ro\n"
+            ),
+            "{snapshot}"
+        );
+
+        // Snapshots no longer kept lose their entries; kernels keep theirs.
+        mgr.install_snapshot_entries(&[snapshot_entry(4)])
+            .expect("snapshots");
+        assert!(!dir.path().join("zoios-snapshot-3.conf").exists());
+        assert!(dir.path().join("zoios-snapshot-4.conf").is_file());
+        assert!(dir.path().join("zoios-6.11.1.conf").is_file());
+    }
+
+    #[test]
+    fn limine_keeps_kernel_and_snapshot_blocks_apart() {
+        let dir = temp_dir();
+        let config = dir.path().join("limine.conf");
+        fs::write(&config, "timeout: 3\n\n/Windows\n    protocol: efi\n")
+            .expect("limine.conf");
+        let mgr = Limine::new(&config, None);
+        mgr.install_entries(&[entry("6.11.1")]).expect("kernels");
+        mgr.install_snapshot_entries(&[snapshot_entry(5)])
+            .expect("snapshots");
+
+        let content = fs::read_to_string(&config).expect("config");
+        assert!(content.contains("/Windows"), "{content}");
+        assert!(content.contains("/ZoiOS 6.11.1"), "{content}");
+        assert!(
+            content.contains("\n/ZoiOS snapshots\n//Snapshot 5"),
+            "{content}"
+        );
+        assert!(content.find(ZOI_MARKER) < content.find(SNAPSHOT_MARKER));
+
+        // A kernel update keeps the snapshots; the snapshots are not taken
+        // for kernels.
+        mgr.install_entries(&[entry("6.12.0")]).expect("kernels");
+        let content = fs::read_to_string(&config).expect("config");
+        assert!(content.contains("//Snapshot 5"), "{content}");
+        assert!(content.contains("/ZoiOS 6.12.0"), "{content}");
+        assert!(!content.contains("/ZoiOS 6.11.1"), "{content}");
+        let kernels = read_limine_entries(&config);
+        assert_eq!(kernels.len(), 1, "{kernels:?}");
+
+        // A snapshot update keeps the kernels.
+        mgr.install_snapshot_entries(&[]).expect("no snapshots");
+        let content = fs::read_to_string(&config).expect("config");
+        assert!(!content.contains("Snapshot 5"), "{content}");
+        assert!(content.contains("/ZoiOS 6.12.0"), "{content}");
+        assert!(content.contains("timeout: 3"), "{content}");
+    }
+
+    /// GRUB lists the snapshots in a submenu after the kernels, so a
+    /// kernel stays the default entry.
+    #[test]
+    fn grub_script_lists_snapshots_in_a_submenu_after_the_kernels() {
+        let dir = temp_dir();
+        let entries = dir.path().join("entries");
+        let script = grub_script()
+            .replace(SYSTEMD_BOOT_ENTRIES, &entries.to_string_lossy())
+            .replace("/etc/os-release", "/nonexistent/os-release");
+        let mgr = SystemdBoot::new(&entries);
+        mgr.install_entries(&[entry("6.11.1")]).expect("kernels");
+        mgr.install_snapshot_entries(&[snapshot_entry(2), snapshot_entry(10)])
+            .expect("snapshots");
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .expect("sh runs");
+        let menu = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{menu}");
+        let kernel = menu.find("menuentry 'ZoiOS 6.11.1'").expect("kernel");
+        let submenu = menu.find("submenu 'ZoiOS snapshots'").expect("submenu");
+        let newest = menu
+            .find("menuentry 'Snapshot 10 (2026-01-01 10:00, zoi update)'")
+            .expect("snapshot 10");
+        let older = menu.find("menuentry 'Snapshot 2 ").expect("snapshot 2");
+        assert!(kernel < submenu && submenu < newest && newest < older);
+        assert!(
+            menu.contains(
+                "        linux /vmlinuz-6.11.1 \
+                 rootflags=subvol=@snapshots/10/snapshot ro\n"
+            ),
+            "{menu}"
+        );
+        assert_eq!(menu.matches('{').count(), menu.matches('}').count());
     }
 
     #[test]

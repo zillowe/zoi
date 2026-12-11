@@ -7,7 +7,7 @@ ZoiOS (and its reference implementation, Parlex Linux) features a declarative sy
 
 <Callout type="warn">
   The `zoi system` commands that manage the running machine (`apply`, `list`,
-  `status`, `rollback`, `pin`, `unpin`) are **only available on ZoiOS-based
+  `status`, `rollback`, `snapshot`, `pin`, `unpin`) are **only available on ZoiOS-based
   systems**. `zoi system secret` and `zoi system distro` work anywhere, so a
   ZoiOS system can be built from another Linux distribution.
 </Callout>
@@ -26,6 +26,8 @@ Reads a `system.lua` file (default `/etc/zoi/system.lua`) and applies its state 
 4. Applies users, groups, the `system({...})` settings, `/etc/fstab` and services, and undoes what an earlier apply did that the configuration no longer declares (see [Removing things from system.lua](/docs/zds/zoi/guides/system-lua#removing-things-from-systemlua)).
 5. Runs the kernel pipeline with the configuration's `kernel_params` and `bootloader({...})`.
 6. Records a new **System Generation** with every package transaction it ran (install, updates, removals) and a copy of the configuration.
+
+On a btrfs root it first takes a [snapshot](#snapshots) of `/`, recorded in the new generation, so the whole system can be put back as it was.
 
 One failing part does not stop the others. The command prints what changed, and exits with an error listing every part that could not be applied (the generation is still recorded).
 
@@ -79,7 +81,7 @@ sudo zoi system distro chroot /mnt/zoios --run "grub-mkconfig -o /boot/grub/grub
 
 ### `zoi system list`
 
-Lists all available system generations on the machine: their ID, creation date, state (`pinned`, `rolled back`), the Zoi package transactions that produced them, and the packages they list.
+Lists all available system generations on the machine: their ID, creation date, state (`pinned`, `rolled back`), the [snapshot](#snapshots) taken just before them, the Zoi package transactions that produced them, and the packages they list.
 
 ```sh
 zoi system list
@@ -103,6 +105,13 @@ Reverts the operating system to a previous generation. The package transactions 
 sudo zoi system rollback 41
 ```
 
+With `--snapshot`, the generation is restored from the btrfs [snapshot](#snapshots) that holds it (the one taken just before the next generation was applied) instead: nothing is undone transaction by transaction, the snapshot becomes the root at the next boot.
+
+```sh
+sudo zoi system rollback 41 --snapshot
+sudo reboot
+```
+
 ### `zoi system pin <id>`
 
 Pins a specific system generation to prevent it from being automatically pruned. Pinned generations are ignored by the `system_generations_limit` cleanup logic.
@@ -117,6 +126,22 @@ Unpins a generation, allowing it to be pruned if it exceeds the system generatio
 
 ```sh
 sudo zoi system unpin 42
+```
+
+### `zoi system snapshot`
+
+Manages the btrfs [snapshots](#snapshots) of `/`.
+
+- `list`: the snapshots: number, date, kind (`pre`: before a change, `manual`, `pre-rollback`: the root a rollback replaced), the generation that followed, the kernel it was taken with, state (`pinned`, `running`) and what it was taken before.
+- `create [-d <description>]`: take one now.
+- `rollback <n>`: make snapshot `n` the root at the next boot. The current root is snapshotted first (roll back to that one to undo), then replaced: reboot right after, as changes made before the reboot are lost.
+- `delete <n>`: delete one (not the one the system runs from).
+- `pin <n>` / `unpin <n>`: keep one from being pruned, or not.
+
+```sh
+zoi system snapshot list
+sudo zoi system snapshot rollback 12
+sudo reboot
 ```
 
 ### `zoi system secret`
@@ -234,7 +259,29 @@ ZoiOS uses a **Transaction-based** architecture:
 1. **The Store:** All packages reside in `/var/lib/zoi/pkgs/store/`, isolated by version and input hashes.
 2. **Shared Pool:** Zoi packages use a "Shared Pool + Mapping" architecture. Files are stored in a central `pool/` directory within the archive and mapped to their final destinations (`/usr`, `/etc`, etc.) at install time based on the scope.
 3. **Generations:** A generation is a lightweight record (e.g. `/var/lib/zoi/generations/42/`) of the system state, linked to a specific Zoi package transaction.
-4. **Traditional Management**: Unlike NixOS, ZoiOS installs files directly into the system root (`usrroot`). Rollbacks are performed by sequentially reverting package transactions, providing a traditional FHS experience with declarative safety.
+4. **Traditional Management**: Unlike NixOS, ZoiOS installs files directly into the system root (`usrroot`). Rollbacks are performed by sequentially reverting package transactions, providing a traditional FHS experience with declarative safety. On btrfs, [snapshots](#snapshots) of `/` put the whole system back at once.
+
+## Snapshots
+
+When `/` is a btrfs subvolume and a snapshots subvolume is mounted at `/.snapshots` (as `zoios-installer` lays out btrfs: `@` at `/`, `@home`, `@log`, `@cache`, and `@snapshots` at `/.snapshots`), ZoiOS snapshots `/` before it changes the system, like snapper does with zypper:
+
+- before `zoi system apply` and `zoi system rollback` (the snapshot is recorded in the generation);
+- before system-scope `zoi install`, `zoi update` and `zoi uninstall`, one per command, as the `snapshots` setting of `/etc/zoi/config.yaml` asks.
+
+| `snapshots`          | Snapshot before                                      |
+| -------------------- | ---------------------------------------------------- |
+| `upgrades` (default) | apply, rollbacks and system updates                  |
+| `auto`               | every system change: also installs and uninstalls    |
+| `apply-only`         | apply and rollbacks                                  |
+| `off`                | nothing (`zoi system snapshot create` still works)   |
+
+A snapshot is a read-only `/.snapshots/<n>/snapshot` with its record in `/.snapshots/<n>/info.json`: what it was taken before, the generation and transactions that followed, and the newest installed kernel. Only `/` is in it: `/home`, `/var/log`, `/var/cache` are their own subvolumes, and `/boot` is the EFI partition. The package database, generations and `/etc` are in `/`, so they roll back with it. As many snapshots are kept as generations ([`system_generations_limit`](/docs/zds/zoi/config)); the oldest unpinned ones are deleted, never the one the system runs from.
+
+Nothing is snapshotted on another filesystem, without `/.snapshots`, or while Zoi works on another root (`--root`, `zoi system distro build`).
+
+**Booting a snapshot.** Each kept snapshot gets a boot entry, listed after the kernels so a kernel stays the default: `zoios-snapshot-<n>.conf` for systemd-boot, a "snapshots" submenu in GRUB, a "ZoiOS snapshots" directory in Limine. It boots the kernel the snapshot was taken with (while that kernel is still installed) with `rootflags=subvol=@snapshots/<n>/snapshot ro`, so a system broken by an update can be started as it was. The snapshot is read-only: to keep it, roll back to it.
+
+**Rolling back.** `zoi system snapshot rollback <n>` (or `zoi system rollback <id> --snapshot`) snapshots the current `/`, mounts the top-level subvolume, renames `@` to `@.zoi-old-<m>` and puts a writable snapshot of `<n>` in its place as `@`; when the filesystem boots its default subvolume rather than `subvol=@`, the new `@` becomes the default. It takes effect at the next boot; the old root is deleted later, once the system runs from the new one. Choose the snapshot's kernel at the next boot if a newer one is the default and the snapshot's modules are for the older one.
 
 ## Bootloaders and Kernels
 
