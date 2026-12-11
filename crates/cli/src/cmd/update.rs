@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use serde_json::json;
 
 use crate::cmd::{utils as cmd_utils, ux};
+use crate::pkg::install::pipeline;
 use crate::pkg::merge::handle_backup_files;
 use crate::pkg::{
     config, db, hooks, install, local, pin, resolve, transaction, types
@@ -477,15 +478,71 @@ fn install_upgrade_graph(
             .lock()
             .map_err(|e| anyhow!("mutex poisoned: {e}"))
     };
-    let mut upgrades = Vec::new();
-    for stage in graph.toposort()? {
-        for pkg_id in stage {
-            let node = graph.nodes.get(&pkg_id).ok_or_else(|| {
-                anyhow!("Package node '{pkg_id}' missing from graph")
-            })?;
-            let Some(action) = install_plan.get(&pkg_id) else {
-                continue;
+    // Ordering is checked before anything starts.
+    graph.toposort()?;
+    let node = |pkg_id: &str| {
+        graph.nodes.get(pkg_id).ok_or_else(|| {
+            anyhow!("Package node '{pkg_id}' missing from graph")
+        })
+    };
+    let action = |pkg_id: &str| {
+        install_plan
+            .get(pkg_id)
+            .ok_or_else(|| anyhow!("Install action missing for '{pkg_id}'"))
+    };
+    // Each package is downloaded, verified and installed as soon as it and
+    // its dependencies are ready (see `zoi_install::pipeline`); a system
+    // upgrade verifies every archive before changing anything.
+    let mut tasks: Vec<pipeline::Task> = graph
+        .nodes
+        .keys()
+        .filter_map(|id| {
+            let lane = match install_plan.get(id)? {
+                install::plan::InstallAction::DownloadAndInstall(_) => {
+                    pipeline::Lane::Download
+                }
+                _ => pipeline::Lane::Jobs
             };
+            Some(pipeline::Task {
+                id: id.clone(),
+                deps: graph
+                    .adj
+                    .get(id)
+                    .map(|deps| deps.iter().cloned().collect())
+                    .unwrap_or_default(),
+                lane
+            })
+        })
+        .collect();
+    tasks.sort_by(|a, b| a.id.cmp(&b.id));
+    let gate = if graph
+        .nodes
+        .values()
+        .any(|node| node.pkg.scope == types::Scope::System)
+        || targets.iter().any(|t| t.scope == types::Scope::System)
+    {
+        pipeline::Gate::VerifyFirst
+    } else {
+        pipeline::Gate::Overlap
+    };
+    let upgrades = Mutex::new(Vec::new());
+    pipeline::run(
+        &tasks,
+        gate,
+        pipeline::Workers::from_config(),
+        |pkg_id| {
+            install::installer::prepare_node(
+                node(pkg_id)?,
+                action(pkg_id)?,
+                Some(m),
+                None,
+                verbose,
+                false
+            )
+        },
+        |_| Ok(()),
+        |pkg_id, prepared| {
+            let node = node(pkg_id)?;
             let target = target_of(node, targets);
             let intent = if target.is_some() {
                 "upgrade"
@@ -493,16 +550,14 @@ fn install_upgrade_graph(
                 "install"
             };
             transaction::record_pending(&mut *lock()?, node.pending(intent)?)?;
-            let mut installed = install::installer::install_node(
+            let mut installed = install::installer::install_prepared_node(
                 node,
-                action,
+                &prepared,
                 Some(m),
-                None,
                 yes,
                 true,
                 true,
-                verbose,
-                false
+                verbose
             )?;
             if let Some(old) = target {
                 keep_install_reason(old, &mut installed);
@@ -513,7 +568,10 @@ fn install_upgrade_graph(
                         new_manifest: Box::new(installed.clone())
                     }
                 )?;
-                upgrades.push((old.clone(), installed));
+                upgrades
+                    .lock()
+                    .map_err(|e| anyhow!("mutex poisoned: {e}"))?
+                    .push((old.clone(), installed));
             } else {
                 transaction::record_operation(
                     &mut *lock()?,
@@ -522,8 +580,13 @@ fn install_upgrade_graph(
                     }
                 )?;
             }
+            Ok(())
         }
-    }
+    )
+    .map_err(pipeline::failures_to_error)?;
+    let upgrades = upgrades
+        .into_inner()
+        .map_err(|e| anyhow!("mutex poisoned: {e}"))?;
     if let Some(missing) = targets.iter().find(|t| {
         !upgrades.iter().any(|(old, _)| {
             old.name == t.name
@@ -850,6 +913,12 @@ pub fn run_scoped(
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
+    // Each package is upgraded in a transaction of its own; the global
+    // hooks, alternatives and kernel steps run once for all of them, after
+    // the last one (and each pre-transaction hook once).
+    let batch = (expanded_package_names.len() > 1 && !dry_run && !plan_json)
+        .then(crate::cmd::post_transaction::Batch::open);
+
     for (i, package_name) in expanded_package_names.iter().enumerate() {
         if i > 0 {
             println!();
@@ -876,6 +945,9 @@ pub fn run_scoped(
             }
         }
     }
+    let problems = batch
+        .map(crate::cmd::post_transaction::Batch::finish)
+        .unwrap_or_default();
 
     if !package_names.is_empty() && !dry_run && !plan_json {
         ux::print_transaction_summary(&ux::TransactionSummary {
@@ -890,6 +962,12 @@ pub fn run_scoped(
         return Err(anyhow!(
             "{failed} of {} package(s) failed to update.",
             expanded_package_names.len()
+        ));
+    }
+    if !problems.is_empty() {
+        return Err(crate::cmd::post_transaction::failure(
+            "The packages were upgraded",
+            &problems
         ));
     }
     Ok(())
@@ -973,14 +1051,22 @@ fn run_update_single_logic(
             })?;
 
     // `zoi pin` records the package's name: the request may be `@repo/name`,
-    // `name:sub` or another spelling of it.
-    if pin::is_pinned(&new_pkg.name)? {
+    // `name:sub` or another spelling of it. A lock that keeps a version or
+    // forbids the package leaves it alone; one that holds it to a range
+    // only when the new version is outside it.
+    if let Some(lock) = pin::lock_for(&new_pkg.name)?
+        && (lock.kind != pin::LockKind::Range
+            || !lock.allows(&new_version, |v, req| {
+                install::pubgrub::version_in_range(v, Some(req))
+            }))
+    {
         if plan_json {
             emit_no_update_plan(package_name, dry_run, "pinned")?;
         } else {
             println!(
-                "Package '{}' is pinned. Skipping update.",
-                package_name.yellow()
+                "Package '{}' is {} (zoi pin). Skipping update.",
+                package_name.yellow(),
+                lock.describe()
             );
         }
         return Ok(UpdateOutcome::Skipped);
@@ -1398,7 +1484,7 @@ fn perform_transaction(
         retain_kernels_before_upgrade();
     }
     // Hooks that must see the old version before it is replaced.
-    let _ = crate::pkg::hooks::global::run_pre_transaction_hooks(
+    crate::cmd::post_transaction::run_pre_transaction_hooks(
         &targets.iter().collect::<Vec<_>>(),
         "upgrade",
         scope
@@ -1450,8 +1536,7 @@ fn perform_transaction(
     // Global hooks, alternatives and, for a kernel, its initramfs and boot
     // entries. Steps after the upgrade that failed: the command fails with
     // them.
-    let problems =
-        crate::cmd::post_transaction::run(&transaction_id, "upgrade", scope);
+    let problems = crate::cmd::post_transaction::run(&transaction_id, scope);
     transaction::commit(&transaction_id)?;
 
     finish_upgrades(&upgrades, new_pkg_ref, plan_json)?;
@@ -1531,8 +1616,12 @@ fn run_update_all_logic(
         };
 
         // `zoi pin` records the package's name; a pin covers every
-        // sub-package.
-        if pin::is_pinned(&manifest.name).unwrap_or(false) {
+        // sub-package. A range lock is checked against the new version.
+        let lock = pin::lock_for(&manifest.name).unwrap_or(None);
+        if lock
+            .as_ref()
+            .is_some_and(|l| l.kind != pin::LockKind::Range)
+        {
             pinned_sources.push(source);
             pb.inc(1);
             continue;
@@ -1552,6 +1641,16 @@ fn run_update_all_logic(
                     continue;
                 }
             };
+
+        if lock.as_ref().is_some_and(|l| {
+            !l.allows(&new_version, |v, req| {
+                install::pubgrub::version_in_range(v, Some(req))
+            })
+        }) {
+            pinned_sources.push(source);
+            pb.inc(1);
+            continue;
+        }
 
         if !zoi_core::version::is_newer(
             zoi_core::version::FullVersion::new(
@@ -1867,7 +1966,7 @@ fn run_update_all_logic(
 
     // Hooks that must see the old versions before they are replaced, once
     // for the whole upgrade (the same scope the PostTransaction run uses).
-    let _ = crate::pkg::hooks::global::run_pre_transaction_hooks(
+    crate::cmd::post_transaction::run_pre_transaction_hooks(
         &groups
             .iter()
             .flatten()
@@ -2026,11 +2125,8 @@ fn run_update_all_logic(
     // Global hooks, alternatives and, on a ZoiOS system upgrading its kernel,
     // the initramfs and boot entries: `zoi update --all` is its rolling
     // upgrade path.
-    let problems = crate::cmd::post_transaction::run(
-        &transaction_id,
-        "upgrade",
-        first_scope
-    );
+    let problems =
+        crate::cmd::post_transaction::run(&transaction_id, first_scope);
     transaction::commit(&transaction_id)?;
 
     if !plan_json {

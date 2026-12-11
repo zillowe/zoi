@@ -360,7 +360,7 @@ pub fn run(
 
     // Hooks that must see the packages before they go (removing a cache the
     // package's tools generated, say) run while the files are still there.
-    let _ = crate::pkg::hooks::global::run_pre_transaction_hooks(
+    crate::cmd::post_transaction::run_pre_transaction_hooks(
         &manifests_to_uninstall.iter().collect::<Vec<_>>(),
         "remove",
         scope_override.unwrap_or_default()
@@ -476,7 +476,6 @@ pub fn run(
     // and module index.
     let mut problems = crate::cmd::post_transaction::run(
         &transaction.id,
-        "remove",
         scope_override.unwrap_or_default()
     );
 

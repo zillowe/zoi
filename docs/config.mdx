@@ -159,6 +159,8 @@ If `true`, Zoi will keep the previous version of a package when upgrading, allow
 
 The number of packages Zoi builds and installs at once. This can speed up the installation of multiple packages or packages with many dependencies. Setting this to `0` uses one job per CPU core. Downloads have their own limit, `download_jobs`.
 
+Downloads and installs overlap: each package is installed as soon as its archive is downloaded and verified and the packages it depends on are installed, while the others are still downloading. A system-scope install first downloads and verifies every archive, so nothing on the system changes before all of them verified, and then installs them in dependency order.
+
 - **Type:** `integer`
 - **Default:** `3`
 - **Example:** `jobs: 5`

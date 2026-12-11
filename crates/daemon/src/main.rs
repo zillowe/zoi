@@ -650,6 +650,10 @@ fn apply_system_config(
     let mut problems: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let before = zoi::cmd::system::transaction_ids();
+    // Installs, updates and removals are transactions of their own; the
+    // global hooks, alternatives and kernel steps run once for all of
+    // them, once the packages are settled.
+    let hooks = zoi::cmd::post_transaction::Batch::open();
 
     // --- Phase 1: Installation ---
     // With the options of packages({...}) table entries, as
@@ -694,6 +698,7 @@ fn apply_system_config(
             ));
         }
     }
+    problems.extend(hooks.finish());
     let transactions = zoi::cmd::system::new_transactions(&before);
 
     // --- Accounts, settings, services ---

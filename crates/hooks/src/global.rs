@@ -378,93 +378,213 @@ pub fn trigger_matches_modified_files(
     modified_files: &[String],
     modified_packages: &[String]
 ) -> bool {
+    trigger_matched_paths(trigger, modified_files, modified_packages).is_some()
+}
+
+/// The files of `modified_files` that `trigger` matches, as the hook sees
+/// them (see [`hook_visible_path`]), or `None` when the trigger matches
+/// neither a file nor a package.
+///
+/// A trigger that only matched by package name gives an empty list.
+#[must_use]
+pub fn trigger_matched_paths(
+    trigger: &HookTrigger,
+    modified_files: &[String],
+    modified_packages: &[String]
+) -> Option<Vec<String>> {
     let sysroot = sysroot::get_sysroot();
 
-    // Check package name triggers first (fastest)
-    for pkg in modified_packages {
-        for pkg_pattern in &trigger.packages {
-            if pkg == pkg_pattern {
-                return true;
-            }
-        }
-        // Backward compatibility: some hooks might use 'paths' for package
-        // names
-        for path_pattern in &trigger.paths {
-            if pkg == path_pattern {
-                return true;
-            }
-        }
+    let package_matched = modified_packages.iter().any(|pkg| {
+        trigger.packages.iter().any(|pattern| pkg == pattern)
+            // Backward compatibility: some hooks might use 'paths' for
+            // package names
+            || trigger.paths.iter().any(|pattern| pkg == pattern)
+    });
+
+    let matched: Vec<String> = modified_files
+        .iter()
+        .filter(|file| file_matches_trigger(trigger, file, sysroot.as_deref()))
+        .map(|file| hook_visible_path(file, sysroot.as_deref()))
+        .collect();
+
+    (package_matched || !matched.is_empty()).then_some(matched)
+}
+
+/// Whether the modified `file` matches one of `trigger`'s directories or
+/// path globs.
+fn file_matches_trigger(
+    trigger: &HookTrigger,
+    file: &str,
+    sysroot: Option<&Path>
+) -> bool {
+    let relative_file = normalized_relative_path(file, sysroot);
+
+    if trigger
+        .dirs
+        .iter()
+        .any(|dir| matches_trigger_dir(dir, &relative_file))
+    {
+        return true;
     }
 
-    for file in modified_files {
-        let relative_file = normalized_relative_path(file, sysroot.as_deref());
-
-        for dir in &trigger.dirs {
-            if matches_trigger_dir(dir, &relative_file) {
+    for path_pattern in &trigger.paths {
+        // Support treating paths ending in / as directory triggers (Arch
+        // style)
+        if path_pattern.ends_with('/') {
+            let dir_pattern = path_pattern.trim_end_matches('/');
+            if matches_trigger_dir(dir_pattern, &relative_file) {
                 return true;
             }
         }
 
-        for path_pattern in &trigger.paths {
-            // Support treating paths ending in / as directory triggers (Arch
-            // style)
-            if path_pattern.ends_with('/') {
-                let dir_pattern = path_pattern.trim_end_matches('/');
-                if matches_trigger_dir(dir_pattern, &relative_file) {
-                    return true;
-                }
+        // Hook authors may write absolute globs (e.g.
+        // `/usr/share/fonts/**`) while modified files normalize to
+        // sysroot-relative form (e.g. `usr/share/fonts/...`). Normalize
+        // the pattern the same way so both styles match. Triggers use
+        // the same `${usrroot}`/`${usrhome}` placeholders as `zcp`
+        // destinations; installed files are recorded with those
+        // placeholders, while older manifests may hold expanded
+        // absolute paths - so try stripped, normalized, and
+        // location-expanded forms.
+        let normalized_pattern = normalized_hook_path(path_pattern);
+        let placeholder_stripped =
+            utils::strip_staging_placeholder(path_pattern);
+        let placeholder_normalized =
+            normalized_hook_path(&placeholder_stripped);
+        // Expanded against the canonical locations (sysroot, home) so
+        // placeholder triggers also match old expanded-absolute
+        // manifests and vice versa.
+        let location_expanded =
+            utils::expand_staging_root_placeholders(path_pattern);
+        let location_expanded_normalized =
+            normalized_hook_path(&location_expanded);
+
+        let mut candidates = vec![path_pattern.as_str()];
+        for extra in [
+            &normalized_pattern,
+            &placeholder_normalized,
+            &location_expanded,
+            &location_expanded_normalized
+        ] {
+            if !candidates.contains(&extra.as_str()) {
+                candidates.push(extra);
             }
+        }
 
-            // Hook authors may write absolute globs (e.g.
-            // `/usr/share/fonts/**`) while modified files normalize to
-            // sysroot-relative form (e.g. `usr/share/fonts/...`). Normalize
-            // the pattern the same way so both styles match. Triggers use
-            // the same `${usrroot}`/`${usrhome}` placeholders as `zcp`
-            // destinations; installed files are recorded with those
-            // placeholders, while older manifests may hold expanded
-            // absolute paths - so try stripped, normalized, and
-            // location-expanded forms.
-            let normalized_pattern = normalized_hook_path(path_pattern);
-            let placeholder_stripped =
-                utils::strip_staging_placeholder(path_pattern);
-            let placeholder_normalized =
-                normalized_hook_path(&placeholder_stripped);
-            // Expanded against the canonical locations (sysroot, home) so
-            // placeholder triggers also match old expanded-absolute
-            // manifests and vice versa.
-            let location_expanded =
-                utils::expand_staging_root_placeholders(path_pattern);
-            let location_expanded_normalized =
-                normalized_hook_path(&location_expanded);
+        for candidate in candidates {
+            let Ok(pattern) = Pattern::new(candidate) else {
+                continue;
+            };
 
-            let mut candidates = vec![path_pattern.as_str()];
-            for extra in [
-                &normalized_pattern,
-                &placeholder_normalized,
-                &location_expanded,
-                &location_expanded_normalized
-            ] {
-                if !candidates.contains(&extra.as_str()) {
-                    candidates.push(extra);
-                }
-            }
-
-            for candidate in candidates {
-                let Ok(pattern) = Pattern::new(candidate) else {
-                    continue;
-                };
-
-                if pattern.matches_path(Path::new(&relative_file))
-                    || pattern.matches(&relative_file)
-                    || pattern.matches(file)
-                {
-                    return true;
-                }
+            if pattern.matches_path(Path::new(&relative_file))
+                || pattern.matches(&relative_file)
+                || pattern.matches(file)
+            {
+                return true;
             }
         }
     }
 
     false
+}
+
+/// A recorded file path as a hook sees it: an absolute path in the root the
+/// hook runs in.
+///
+/// Files under the root (`${usrroot}/usr/lib/libfoo.so`, or an absolute
+/// path inside the sysroot) become `/usr/lib/libfoo.so`, since hooks run
+/// inside the sysroot. Files under the home directory (`${usrhome}/...`)
+/// are expanded to the home directory. Other paths are kept as they are.
+#[must_use]
+pub fn hook_visible_path(file: &str, sysroot: Option<&Path>) -> String {
+    let in_root = |rest: &str| format!("/{}", rest.trim_start_matches('/'));
+    if let Some(rest) = file.strip_prefix("${usrroot}") {
+        return in_root(rest);
+    }
+    if let Some(rest) = file.strip_prefix("${usrhome}") {
+        return match utils::get_user_home() {
+            Some(home) => home
+                .join(rest.trim_start_matches('/'))
+                .to_string_lossy()
+                .into_owned(),
+            None => in_root(rest)
+        };
+    }
+    if let Some(root) = sysroot
+        && let Ok(rest) = Path::new(file).strip_prefix(root)
+    {
+        return in_root(&rest.to_string_lossy());
+    }
+    file.to_string()
+}
+
+/// What one kind of operation changed in a transaction, matched against
+/// hook triggers: the files and the names of the packages it installed,
+/// upgraded or removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookTargets {
+    /// `install`, `upgrade` or `remove`, as `trigger.operation` names it.
+    pub operation: String,
+    /// The files (as recorded in the packages' manifests).
+    pub files: Vec<String>,
+    /// The package names.
+    pub packages: Vec<String>
+}
+
+/// What a triggered hook is run with: every path of the transaction it
+/// matched and the operations that matched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookMatch {
+    /// The matched paths as the hook sees them, sorted and deduplicated.
+    pub paths: Vec<String>,
+    /// The operations whose targets matched, sorted and deduplicated.
+    pub operations: Vec<String>
+}
+
+impl HookMatch {
+    /// The hook's standard input: one path per line, each ending with a
+    /// newline (empty when only package names matched).
+    #[must_use]
+    pub fn stdin(&self) -> String {
+        self.paths.iter().fold(String::new(), |mut out, path| {
+            out.push_str(path);
+            out.push('\n');
+            out
+        })
+    }
+}
+
+/// Whether `hook` is triggered by `targets` (every operation of one
+/// transaction, or of several deferred into one run), and with what.
+///
+/// `trigger.operation` filters each target by its operation; the paths of
+/// all matching targets are merged.
+#[must_use]
+pub fn match_hook(
+    hook: &GlobalHook,
+    targets: &[HookTargets]
+) -> Option<HookMatch> {
+    let mut paths = std::collections::BTreeSet::new();
+    let mut operations = std::collections::BTreeSet::new();
+    for target in targets {
+        if !hook.trigger.operation.is_empty()
+            && !hook.trigger.operation.contains(&target.operation)
+        {
+            continue;
+        }
+        if let Some(matched) = trigger_matched_paths(
+            &hook.trigger,
+            &target.files,
+            &target.packages
+        ) {
+            paths.extend(matched);
+            operations.insert(target.operation.clone());
+        }
+    }
+    (!operations.is_empty()).then(|| HookMatch {
+        paths: paths.into_iter().collect(),
+        operations: operations.into_iter().collect()
+    })
 }
 
 /// The files and package names a transaction is about to remove or replace,
@@ -493,7 +613,8 @@ pub fn pre_transaction_targets(
 }
 
 /// Runs `PreTransaction` hooks for packages that are about to be removed or
-/// upgraded, before any of their files change.
+/// upgraded, before any of their files change: each triggered hook once,
+/// with every matched path (see [`run_global_hooks`]).
 ///
 /// # Errors
 ///
@@ -507,9 +628,11 @@ pub fn run_pre_transaction_hooks(
     let (files, packages) = pre_transaction_targets(manifests);
     run_global_hooks(
         HookWhen::PreTransaction,
-        &files,
-        &packages,
-        operation,
+        &[HookTargets {
+            operation: operation.to_string(),
+            files,
+            packages
+        }],
         scope
     )
 }
@@ -628,15 +751,25 @@ fn is_hook_trusted(hook: &GlobalHook, as_root: bool) -> Result<bool> {
     }
 }
 
-/// Runs all global hooks that match the given criteria.
+/// Runs every global hook `when` that `targets` trigger, each exactly once.
 ///
-/// # Arguments
+/// `targets` holds what the whole transaction changed, one entry per
+/// operation (or what several transactions changed, when one command
+/// defers their hooks to its end): a hook triggered by several packages
+/// or operations still runs once, after (or before) all of them.
 ///
-/// * `when` - Whether to run pre-transaction or post-transaction hooks.
-/// * `modified_files` - List of files modified during the transaction.
-/// * `modified_packages` - List of packages modified during the transaction.
-/// * `operation` - The type of operation being performed (e.g. "install").
-/// * `scope` - The installation scope.
+/// A hook runs through `bash -c` (`pwsh -Command` on Windows), inside the
+/// sysroot when there is one, with:
+///
+/// - on standard input, every path of the transaction its trigger matched, one
+///   per line (each line ends with a newline), sorted and deduplicated, as
+///   absolute paths in the root the hook runs in (`/usr/lib/libfoo.so`); empty
+///   when only package names matched,
+/// - `ZOI_HOOK_PATH_COUNT`: how many paths are on standard input,
+/// - `ZOI_HOOK_OPERATIONS`: the operations that matched (`install`, `upgrade`,
+///   `remove`), space-separated,
+/// - `ZOI_HOOK_WHEN`: `PreTransaction` or `PostTransaction`,
+/// - `ZOI_SCOPE`: `user`, `system` or `project`.
 ///
 /// # Errors
 ///
@@ -644,20 +777,63 @@ fn is_hook_trusted(hook: &GlobalHook, as_root: bool) -> Result<bool> {
 /// executing a hook command fails.
 pub fn run_global_hooks(
     when: HookWhen,
-    modified_files: &[String],
-    modified_packages: &[String],
-    operation: &str,
+    targets: &[HookTargets],
     scope: types::Scope
 ) -> Result<()> {
+    run_global_hooks_once(when, targets, scope, &mut HashSet::new())
+}
+
+/// [`run_global_hooks`], skipping the hooks named in `already_ran` and
+/// adding the ones it runs: a command made of several transactions runs
+/// each `PreTransaction` hook once, before the first transaction that
+/// triggers it.
+///
+/// # Errors
+///
+/// Returns an error if loading hooks, getting the current platform, or
+/// executing a hook command fails.
+pub fn run_global_hooks_once<S: std::hash::BuildHasher>(
+    when: HookWhen,
+    targets: &[HookTargets],
+    scope: types::Scope,
+    already_ran: &mut HashSet<String, S>
+) -> Result<()> {
+    if targets
+        .iter()
+        .all(|t| t.files.is_empty() && t.packages.is_empty())
+    {
+        return Ok(());
+    }
+    let hooks = load_hooks_for_privilege(utils::is_effective_root())?;
+    run_matching_hooks(&hooks, when, targets, scope, already_ran)
+}
+
+/// Runs those of `hooks` that `targets` trigger (see [`run_global_hooks`]
+/// and [`run_global_hooks_once`]), each once; `hooks` are what
+/// [`load_all_hooks`] loaded.
+///
+/// # Errors
+///
+/// Returns an error if getting the current platform, checking a hook's
+/// trust, or executing a hook command fails.
+pub fn run_matching_hooks<S: std::hash::BuildHasher>(
+    hooks: &[GlobalHook],
+    when: HookWhen,
+    targets: &[HookTargets],
+    scope: types::Scope,
+    already_ran: &mut HashSet<String, S>
+) -> Result<()> {
     let as_root = utils::is_effective_root();
-    let all_hooks = load_hooks_for_privilege(as_root)?;
-    let mut triggered_hooks = HashSet::new();
     let current_platform = utils::get_platform()?;
 
     let scope_str = format!("{scope:?}").to_lowercase();
+    let when_str = match when {
+        HookWhen::PreTransaction => "PreTransaction",
+        HookWhen::PostTransaction => "PostTransaction"
+    };
 
-    for hook in all_hooks {
-        if hook.action.when != when {
+    for hook in hooks {
+        if hook.action.when != when || already_ran.contains(&hook.name) {
             continue;
         }
 
@@ -667,91 +843,122 @@ pub fn run_global_hooks(
             continue;
         }
 
-        if !hook.trigger.operation.is_empty()
-            && !hook.trigger.operation.iter().any(|op| op == operation)
+        let Some(matched) = match_hook(hook, targets) else {
+            continue;
+        };
+        already_ran.insert(hook.name.clone());
+
+        if !hook.is_builtin
+            && !hook.from_verified_package
+            && !is_hook_trusted(hook, as_root)?
         {
+            println!("Skipping untrusted hook: {}", hook.name);
             continue;
         }
 
-        if trigger_matches_modified_files(
-            &hook.trigger,
-            modified_files,
-            modified_packages
-        ) && triggered_hooks.insert(hook.name.clone())
-        {
-            if !hook.is_builtin
-                && !hook.from_verified_package
-                && !is_hook_trusted(&hook, as_root)?
-            {
-                println!("Skipping untrusted hook: {}", hook.name);
-                continue;
-            }
+        println!(
+            "{} Running global hook: {} ({})",
+            "::".blue().bold(),
+            hook.name.cyan(),
+            hook.description.dimmed()
+        );
 
-            println!(
-                "{} Running global hook: {} ({})",
-                "::".blue().bold(),
-                hook.name.cyan(),
-                hook.description.dimmed()
-            );
+        let mut envs = HashMap::new();
+        envs.insert("ZOI_SCOPE".to_string(), scope_str.clone());
+        envs.insert("ZOI_HOOK_WHEN".to_string(), when_str.to_string());
+        envs.insert(
+            "ZOI_HOOK_PATH_COUNT".to_string(),
+            matched.paths.len().to_string()
+        );
+        envs.insert(
+            "ZOI_HOOK_OPERATIONS".to_string(),
+            matched.operations.join(" ")
+        );
 
-            #[cfg(target_os = "linux")]
-            let mut command = {
-                let sysroot = zoi_core::sysroot::get_sysroot();
-                if let Some(root) = sysroot {
-                    let mut envs = HashMap::new();
-                    envs.insert("ZOI_SCOPE".to_string(), scope_str.clone());
-                    // Hooks usually expect a basic PATH inside the root
-                    envs.insert(
-                        "PATH".to_string(),
-                        "/usr/bin:/bin:/usr/sbin:/sbin".to_string()
-                    );
-
-                    // Run through a shell inside the root so multi-line
-                    // scripts (e.g. the icon-cache hook with `if`/`for`) and
-                    // quoted commands (e.g. ldconfig's absolute path) work
-                    // exactly like they do on the host path below.
-                    zoi_sandbox::wrap_command_in_root(
-                        &root,
-                        Path::new("/bin/bash"),
-                        &["-c".to_string(), hook.action.exec.clone()],
-                        &envs,
-                        &[], // No extra binds for standard hooks
-                        false
-                    )?
-                } else {
-                    let mut c = Command::new("bash");
-                    c.arg("-c").arg(&hook.action.exec);
-                    c.env("ZOI_SCOPE", &scope_str);
-                    c
-                }
-            };
-
-            #[cfg(not(target_os = "linux"))]
-            let mut command = {
-                let mut c = if cfg!(target_os = "windows") {
-                    let mut cmd = Command::new("pwsh");
-                    cmd.arg("-Command").arg(&hook.action.exec);
-                    cmd
-                } else {
-                    let mut cmd = Command::new("bash");
-                    cmd.arg("-c").arg(&hook.action.exec);
-                    cmd
-                };
-                c.env("ZOI_SCOPE", &scope_str);
-                c
-            };
-
-            let status = command.status()?;
-
-            if !status.success() {
-                eprintln!(
-                    "{}: Global hook '{}' failed.",
-                    "Warning".yellow().bold(),
-                    hook.name
+        #[cfg(target_os = "linux")]
+        let mut command = {
+            let sysroot = zoi_core::sysroot::get_sysroot();
+            if let Some(root) = sysroot {
+                let mut envs = envs.clone();
+                // Hooks usually expect a basic PATH inside the root
+                envs.insert(
+                    "PATH".to_string(),
+                    "/usr/bin:/bin:/usr/sbin:/sbin".to_string()
                 );
+
+                // Run through a shell inside the root so multi-line
+                // scripts (e.g. the icon-cache hook with `if`/`for`) and
+                // quoted commands (e.g. ldconfig's absolute path) work
+                // exactly like they do on the host path below.
+                zoi_sandbox::wrap_command_in_root(
+                    &root,
+                    Path::new("/bin/bash"),
+                    &["-c".to_string(), hook.action.exec.clone()],
+                    &envs,
+                    &[], // No extra binds for standard hooks
+                    false
+                )?
+            } else {
+                let mut c = Command::new("bash");
+                c.arg("-c").arg(&hook.action.exec);
+                c.envs(&envs);
+                c
             }
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let mut command = {
+            let mut c = if cfg!(target_os = "windows") {
+                let mut cmd = Command::new("pwsh");
+                cmd.arg("-Command").arg(&hook.action.exec);
+                cmd
+            } else {
+                let mut cmd = Command::new("bash");
+                cmd.arg("-c").arg(&hook.action.exec);
+                cmd
+            };
+            c.envs(&envs);
+            c
+        };
+
+        let status = run_with_stdin(&mut command, &matched.stdin())?;
+
+        if !status.success() {
+            eprintln!(
+                "{}: Global hook '{}' failed.",
+                "Warning".yellow().bold(),
+                hook.name
+            );
         }
     }
 
     Ok(())
+}
+
+/// Runs `command` with `input` on its standard input and waits for it.
+///
+/// The input is written from another thread, so a hook that never reads
+/// it (or reads only part of it) cannot block on a full pipe; one that
+/// exits without reading it is not an error. The writer is not waited for:
+/// a process the hook left running could hold the pipe open.
+///
+/// # Errors
+///
+/// Returns an error if the command cannot be started or waited for.
+fn run_with_stdin(
+    command: &mut Command,
+    input: &str
+) -> Result<std::process::ExitStatus> {
+    use std::io::Write as _;
+
+    let mut child = command.stdin(std::process::Stdio::piped()).spawn()?;
+    let stdin = child.stdin.take();
+    let input = input.to_string();
+    std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            // A hook that does not read its input closes the pipe early.
+            let _ = stdin.write_all(input.as_bytes());
+        }
+    });
+    Ok(child.wait()?)
 }

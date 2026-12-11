@@ -17,6 +17,8 @@ pub mod installer;
 pub mod lockfile;
 /// Module for package manifests.
 pub mod manifest;
+/// Downloading, verifying and installing packages as one pipeline.
+pub mod pipeline;
 /// Module for package installation logic.
 pub mod pkg_install;
 /// Module for installation plans.

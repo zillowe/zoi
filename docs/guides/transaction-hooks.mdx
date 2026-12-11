@@ -65,18 +65,42 @@ action:
 
 `trigger.dirs` is preferred for directory-wide maintenance triggers such as icon themes. `trigger.paths` remains useful when a hook should only match specific filenames or extensions, such as `${usrroot}/usr/share/applications/*.desktop`. `trigger.packages` is the most reliable way to trigger a hook based on the presence of a specific package in the transaction.
 
-Installed files are recorded with staging placeholders (e.g. `${usrroot}/usr/share/fonts/foo.ttf`). Both sides are normalized before matching, so `${usrroot}/usr/share/fonts/**`, `/usr/share/fonts/**`, and `usr/share/fonts/**` all match the same files. `${pkgstore}/...` files are store-internal and never match system triggers. `zoi install`, `zoi update`, and `zoi uninstall` all run `PostTransaction` hooks once per transaction.
+Installed files are recorded with staging placeholders (e.g. `${usrroot}/usr/share/fonts/foo.ttf`). Both sides are normalized before matching, so `${usrroot}/usr/share/fonts/**`, `/usr/share/fonts/**`, and `usr/share/fonts/**` all match the same files. `${pkgstore}/...` files are store-internal and never match system triggers.
 
-`zoi update` and `zoi uninstall` also run `PreTransaction` hooks once per transaction, before anything is replaced or removed. They match against the files and names of the packages being upgraded or removed, as recorded when those were installed, while the files (and the hooks those packages bundle) are still on disk: use them to clean up what a package's own tools generated, such as a cache, before the package goes. A fresh `zoi install` has nothing on disk to match yet, so it runs no `PreTransaction` hooks.
+### Once per transaction
+
+`zoi install`, `zoi update`, and `zoi uninstall` run each triggered `PostTransaction` hook exactly once per transaction, after all of its packages are in place, however many packages matched it: installing ten packages that ship icons runs `update-icon-cache` once, not ten times. The hook gets every path of the transaction it matched on its standard input (see [Hook Environment](#hook-environment)), so a hook that needs to know what changed can act on all of it in one run.
+
+Each operation of the transaction is matched on its own against `trigger.operation`: when one `zoi install` installs some packages and replaces others, a hook restricted to `["upgrade"]` only matches the replaced ones, and only their paths are passed to it.
+
+Commands made of several transactions run the hooks once for all of them, after the last one: `zoi update a b c` (each package is upgraded in its own transaction), `zoi system apply` (installs, updates and removals) and `zoi system distro build` (whose hooks run after the system settings are written, so the initramfs hook sees the console keymap and locale). Each `PreTransaction` hook of such a command runs once, before the first transaction that triggers it.
+
+`zoi update` and `zoi uninstall` also run `PreTransaction` hooks once per transaction, before anything is replaced or removed, with the paths they matched on standard input like `PostTransaction` hooks. They match against the files and names of the packages being upgraded or removed, as recorded when those were installed, while the files (and the hooks those packages bundle) are still on disk: use them to clean up what a package's own tools generated, such as a cache, before the package goes. A fresh `zoi install` has nothing on disk to match yet, so it runs no `PreTransaction` hooks.
 
 ---
 
 ## Hook Environment
 
-When Zoi executes a hook's `action.exec` command, it injects the following environment variables:
+Zoi runs a hook's `action.exec` with `bash -c` (`pwsh -Command` on Windows), inside the sysroot when it installs into one (`--root`, `zoi system distro build`).
+
+**Standard input** holds every path of the transaction that the hook's trigger matched: one path per line, each line ending with a newline, sorted and without duplicates. Paths are absolute, as the hook sees them from the root it runs in: a file installed as `${usrroot}/usr/share/icons/hicolor/index.theme` is passed as `/usr/share/icons/hicolor/index.theme`, also when Zoi installs into a sysroot; `${usrhome}` files are passed under the user's home directory. When the hook only matched by `trigger.packages`, standard input is empty. A hook does not have to read its input.
+
+```sh
+# Rebuild the cache of each icon theme the transaction touched, and only those.
+while IFS= read -r path; do
+  theme=${path#/usr/share/icons/}; theme=${theme%%/*}
+  printf '%s\n' "/usr/share/icons/$theme"
+done | sort -u | while IFS= read -r dir; do
+  [ -f "$dir/index.theme" ] && gtk-update-icon-cache -q -t -f "$dir"
+done
+```
+
+Environment variables:
 
 - `ZOI_SCOPE`: The scope of the current transaction (`user`, `system`, or `project`).
-- `ZOI_TRANSACTION_ID`: The UUID v7 identifier for the active transaction.
+- `ZOI_HOOK_WHEN`: `PreTransaction` or `PostTransaction`.
+- `ZOI_HOOK_PATH_COUNT`: How many paths are on standard input.
+- `ZOI_HOOK_OPERATIONS`: The operations whose packages matched (`install`, `upgrade`, `remove`), separated by spaces.
 
 This allows hooks to perform scope-specific actions, such as reloading a user-space daemon versus a system-wide service.
 

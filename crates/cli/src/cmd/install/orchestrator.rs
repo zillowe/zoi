@@ -2,16 +2,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::MultiProgress;
 use mlua::LuaSerdeExt;
-use rayon::prelude::*;
 use serde_json::json;
 use zoi_core::types;
-use zoi_install::{installer, lockfile, plan, preflight, resolver, util};
+use zoi_install::{
+    installer, lockfile, pipeline, plan, preflight, resolver, util
+};
 use zoi_plugins::PluginManager;
 use zoi_project as project;
 use zoi_resolver::local;
@@ -1446,18 +1446,15 @@ impl<'a> Orchestrator<'a> {
             }
         }
 
-        let stages = graph.toposort()?;
+        // Ordering is checked before anything starts: a cycle fails here
+        // rather than in the middle of the install.
+        graph.toposort()?;
         let transaction = Mutex::new(transaction::begin()?);
         let transaction_id = transaction
             .lock()
             .expect("Transaction mutex poisoned")
             .id
             .clone();
-        let dependency_installed_count = AtomicUsize::new(0);
-
-        println!("\n{} Preparing packages...", "::".bold().blue());
-        let m_prep = MultiProgress::new();
-        let prepared_nodes = Mutex::new(HashMap::new());
 
         let verbose = options.verbose;
         // Captured on their own: the parallel closures below cannot borrow
@@ -1470,313 +1467,186 @@ impl<'a> Orchestrator<'a> {
         // stale cached bytes.
         let force_redownload = options.force;
 
-        // Archives to download get their own pool of `download_jobs`
-        // threads (6 by default): downloads wait on the network, so more of
-        // them run at once than the `jobs` that build and install. Builds
-        // and local archives stay on the `jobs` pool, alongside.
-        let (downloads, others): (Vec<&String>, Vec<&String>) =
-            stages.iter().flatten().partition(|id| {
-                matches!(
-                    install_plan.get(*id),
+        // Every package goes download -> verify -> install as soon as it
+        // and its dependencies are ready (see `zoi_install::pipeline`).
+        // Archives to download get their own `download_jobs` threads;
+        // builds, local archives and installs run on the `jobs` threads.
+        // With --deps-only the direct packages are neither downloaded nor
+        // installed.
+        let mut tasks: Vec<pipeline::Task> = graph
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                !(options.deps_only
+                    && matches!(node.reason, types::InstallReason::Direct))
+            })
+            .map(|(id, _)| pipeline::Task {
+                id: id.clone(),
+                deps: graph
+                    .adj
+                    .get(id)
+                    .map(|deps| deps.iter().cloned().collect())
+                    .unwrap_or_default(),
+                lane: if matches!(
+                    install_plan.get(id),
                     Some(plan::InstallAction::DownloadAndInstall(_))
-                )
-            });
-        let download_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(util::download_jobs())
-            .build()
-            .map_err(|e| anyhow!("Failed to start the download jobs: {e}"))?;
+                ) {
+                    pipeline::Lane::Download
+                } else {
+                    pipeline::Lane::Jobs
+                }
+            })
+            .collect();
+        tasks.sort_by(|a, b| a.id.cmp(&b.id));
+        // The system is not changed before every archive verified; a user
+        // or project install overlaps downloads with installs.
+        let gate = if graph
+            .nodes
+            .values()
+            .any(|node| node.pkg.scope == types::Scope::System)
+        {
+            pipeline::Gate::VerifyFirst
+        } else {
+            pipeline::Gate::for_scope(scope_override.unwrap_or_default())
+        };
+        if options.deps_only {
+            println!(
+                "\n{} Skipping direct packages (--deps-only).",
+                "::".bold().yellow()
+            );
+        }
+        println!(
+            "\n{} {} {} package{}...",
+            "::".bold().blue(),
+            if gate == pipeline::Gate::VerifyFirst {
+                "Downloading and verifying, then installing"
+            } else {
+                "Downloading and installing"
+            },
+            tasks.len(),
+            if tasks.len() == 1 { "" } else { "s" }
+        );
+        let m = MultiProgress::new();
 
-        let prepare_one = |pkg_id: &&String| -> Result<()> {
-            let pkg_id: &String = pkg_id;
+        let prepare = |pkg_id: &str| -> Result<installer::PreparedNode> {
             let node = graph.nodes.get(pkg_id).ok_or_else(|| {
-                anyhow!(
-                    "Package node '{pkg_id}' missing from graph during \
-                     preparation"
-                )
+                anyhow!("Package node '{pkg_id}' missing from graph")
             })?;
             let action = install_plan.get(pkg_id).ok_or_else(|| {
-                anyhow!(
-                    "Install action missing for package '{pkg_id}' during \
-                     preparation"
-                )
+                anyhow!("Install action missing for package '{pkg_id}'")
             })?;
-
             let (build_type, _) = node_build_settings(
                 project_config_ref,
                 node,
                 default_build_type,
                 default_build
             )?;
-            let prepared = installer::prepare_node(
+            installer::prepare_node(
                 node,
                 action,
-                Some(&m_prep),
+                Some(&m),
                 build_type,
                 verbose,
                 force_redownload
-            )?;
-
-            let mut lock = prepared_nodes.lock().map_err(|e| {
-                anyhow!("Prepared nodes mutex poisoned during preparation: {e}")
-            })?;
-            lock.insert(pkg_id.clone(), prepared);
-            Ok(())
+            )
         };
-        let (downloaded, built) = rayon::join(
-            || {
-                download_pool
-                    .install(|| downloads.par_iter().try_for_each(prepare_one))
-            },
-            || others.par_iter().try_for_each(prepare_one)
-        );
-        downloaded?;
-        built?;
-
         // Before anything is installed: the libraries this system would load
         // must define every symbol version the downloaded packages need.
-        {
-            let prepared = prepared_nodes.lock().map_err(|e| {
-                anyhow!("Prepared nodes mutex poisoned after preparation: {e}")
+        let verify_all =
+            |prepared: &[(&str, &installer::PreparedNode)]| -> Result<()> {
+                let prepared: HashMap<String, installer::PreparedNode> =
+                    prepared
+                        .iter()
+                        .map(|(id, p)| ((*id).to_string(), (*p).clone()))
+                        .collect();
+                zoi_install::compat::check_prepared(
+                    &graph.nodes,
+                    &prepared,
+                    &host_provided
+                )
+            };
+        let install = |pkg_id: &str,
+                       prepared: installer::PreparedNode|
+         -> Result<()> {
+            let node = graph.nodes.get(pkg_id).ok_or_else(|| {
+                anyhow!("Package node '{pkg_id}' missing from graph")
             })?;
-            zoi_install::compat::check_prepared(
-                &graph.nodes,
-                &prepared,
-                &host_provided
+            // Overlapping, each package is checked on its own before it
+            // is installed (with VerifyFirst all of them were, above).
+            if gate == pipeline::Gate::Overlap {
+                zoi_install::compat::check_prepared(
+                    &graph.nodes,
+                    &HashMap::from([(pkg_id.to_string(), prepared.clone())]),
+                    &host_provided
+                )?;
+            }
+            // Written before the package is touched, so an interrupted
+            // install is found and cleaned up.
+            transaction::record_pending(
+                &mut *transaction
+                    .lock()
+                    .map_err(|e| anyhow!("Transaction mutex poisoned: {e}"))?,
+                node.pending("install")?
             )?;
-        }
-
-        // An error other than a package failing to install (a poisoned lock,
-        // the transaction log not written): rolled back like a failed
-        // package.
-        let mut stage_error: Option<anyhow::Error> = None;
-        let any_failed = || {
-            failed_packages
-                .lock()
-                .map_or(true, |failed| !failed.is_empty())
+            let manifest = install_with_upgrade_hooks(
+                node,
+                &prepared,
+                Some(&m),
+                yes,
+                verbose
+            )?;
+            let direct = matches!(node.reason, types::InstallReason::Direct);
+            if direct {
+                installed_manifests
+                    .lock()
+                    .map_err(|e| anyhow!("Installed manifests poisoned: {e}"))?
+                    .push(manifest.clone());
+            }
+            transaction::record_operation(
+                &mut *transaction
+                    .lock()
+                    .map_err(|e| anyhow!("Transaction mutex poisoned: {e}"))?,
+                types::TransactionOperation::Install {
+                    manifest: Box::new(manifest)
+                }
+            )
+            .map_err(|e| anyhow!("Transaction recording failed: {e}"))?;
+            if direct {
+                successfully_installed_sources
+                    .lock()
+                    .map_err(|e| anyhow!("Installed sources poisoned: {e}"))?
+                    .push(InstalledIdentity::of(node));
+            }
+            Ok(())
         };
 
-        if !dependencies.is_empty() || !non_zoi_deps.is_empty() {
-            println!("\n{} Installing dependencies...", "::".bold().blue());
-            let m_deps = MultiProgress::new();
-
-            for stage in &stages {
-                let res =
-                    stage.par_iter().try_for_each(|pkg_id| -> Result<()> {
-                        let node =
-                            graph.nodes.get(pkg_id).ok_or_else(|| {
-                                anyhow!(
-                                    "Package node '{pkg_id}' missing from \
-                                     graph during installation"
-                                )
-                            })?;
-                        if matches!(node.reason, types::InstallReason::Direct) {
-                            return Ok(());
-                        }
-
-                        let prepared = {
-                            let lock = prepared_nodes.lock().map_err(|e| {
-                                anyhow!(
-                                    "Prepared nodes mutex poisoned during \
-                                     dependency install: {e}"
-                                )
-                            })?;
-                            lock.get(pkg_id).cloned().ok_or_else(|| {
-                                anyhow!("Prepared node missing for: {pkg_id}")
-                            })?
-                        };
-
-                        // Written before the package is touched, so an
-                        // interrupted install is found and cleaned up.
-                        transaction::record_pending(
-                            &mut *transaction.lock().map_err(|e| {
-                                anyhow!("Transaction mutex poisoned: {e}")
-                            })?,
-                            node.pending("install")?
-                        )?;
-
-                        match install_with_upgrade_hooks(
-                            node,
-                            &prepared,
-                            Some(&m_deps),
-                            yes,
-                            verbose
-                        ) {
-                            Ok(manifest) => {
-                                dependency_installed_count
-                                    .fetch_add(1, Ordering::Relaxed);
-                                let mut tx_lock =
-                                    transaction.lock().map_err(|e| {
-                                        anyhow!(
-                                            "Transaction mutex poisoned \
-                                             during installation: {e}"
-                                        )
-                                    })?;
-                                if let Err(e) = transaction::record_operation(
-                                    &mut tx_lock,
-                                    types::TransactionOperation::Install {
-                                        manifest: Box::new(manifest)
-                                    }
-                                ) {
-                                    return Err(anyhow!(
-                                        "Transaction recording failed: {e}"
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                let label =
-                                    node.sub_package.as_ref().map_or_else(
-                                        || node.pkg.name.clone(),
-                                        |sub| {
-                                            format!("{}:{sub}", node.pkg.name)
-                                        }
-                                    );
-                                failed_packages
-                                    .lock()
-                                    .expect("Failed packages mutex poisoned")
-                                    .push(label.clone());
-                                eprintln!("Error installing {label}: {e:#}");
-                            }
-                        }
-                        Ok(())
-                    });
-                if let Err(e) = res {
-                    stage_error = Some(e);
-                }
-                // A later stage depends on this one: once a dependency has
-                // failed, nothing after it is installed.
-                if stage_error.is_some() || any_failed() {
-                    break;
-                }
-            }
-        }
-
-        if stage_error.is_some() || any_failed() {
-            // Rolled back below; direct packages are not installed.
-        } else if options.deps_only {
-            println!(
-                "\n{} Skipping direct packages (--deps-only).",
-                "::".bold().yellow()
-            );
-        } else {
-            println!("\n{} Installing packages...", "::".bold().blue());
-            let m_pkg = MultiProgress::new();
-
-            for stage in &stages {
-                let mut stage_direct_ids = Vec::new();
-                for pkg_id in stage {
-                    if let Some(node) = graph.nodes.get(pkg_id)
-                        && matches!(node.reason, types::InstallReason::Direct)
-                    {
-                        let name = if let Some(sub) = &node.sub_package {
-                            format!("{}:{}", node.pkg.name, sub)
-                        } else {
-                            node.pkg.name.clone()
-                        };
-                        let version_display = if node.revision == "1" {
-                            node.version.clone()
-                        } else {
-                            format!("{}-{}", node.version, node.revision)
-                        };
-                        println!("@{name}:{version_display}");
-                        stage_direct_ids.push(pkg_id.clone());
-                    }
-                }
-
-                if stage_direct_ids.is_empty() {
+        // A failure other than a package's (the final verification, an
+        // ordering that cannot work): rolled back like a failed package.
+        let mut stage_error: Option<anyhow::Error> = None;
+        if let Err(failures) = pipeline::run(
+            &tasks,
+            gate,
+            pipeline::Workers::from_config(),
+            prepare,
+            verify_all,
+            install
+        ) {
+            for failure in failures {
+                let Some(node) =
+                    failure.id.as_ref().and_then(|id| graph.nodes.get(id))
+                else {
+                    stage_error.get_or_insert(failure.error);
                     continue;
-                }
-
-                let res = stage_direct_ids.par_iter().try_for_each(
-                    |pkg_id| -> Result<()> {
-                        let node =
-                            graph.nodes.get(pkg_id).ok_or_else(|| {
-                                anyhow!(
-                                    "Package node '{pkg_id}' missing from \
-                                     graph during final installation"
-                                )
-                            })?;
-
-                        let prepared = {
-                            let lock = prepared_nodes.lock().map_err(|e| {
-                                anyhow!(
-                                    "Prepared nodes mutex poisoned during \
-                                     package install: {e}"
-                                )
-                            })?;
-                            lock.get(pkg_id).cloned().ok_or_else(|| {
-                                anyhow!("Prepared node missing for: {pkg_id}")
-                            })?
-                        };
-
-                        // Written before the package is touched, so an
-                        // interrupted install is found and cleaned up.
-                        transaction::record_pending(
-                            &mut *transaction.lock().map_err(|e| {
-                                anyhow!("Transaction mutex poisoned: {e}")
-                            })?,
-                            node.pending("install")?
-                        )?;
-
-                        match install_with_upgrade_hooks(
-                            node,
-                            &prepared,
-                            Some(&m_pkg),
-                            yes,
-                            verbose
-                        ) {
-                            Ok(manifest) => {
-                                installed_manifests
-                                    .lock()
-                                    .expect(
-                                        "Installed manifests mutex poisoned"
-                                    )
-                                    .push(manifest.clone());
-                                let mut tx_lock =
-                                    transaction.lock().map_err(|e| {
-                                        anyhow!(
-                                            "Transaction mutex poisoned \
-                                             during direct package \
-                                             installation: {e}"
-                                        )
-                                    })?;
-                                transaction::record_operation(
-                                    &mut tx_lock,
-                                    types::TransactionOperation::Install {
-                                        manifest: Box::new(manifest)
-                                    }
-                                )?;
-                                successfully_installed_sources
-                                    .lock()
-                                    .expect(
-                                        "Successfully installed sources mutex \
-                                         poisoned"
-                                    )
-                                    .push(InstalledIdentity::of(node));
-                                Ok(())
-                            }
-                            Err(e) => {
-                                let label =
-                                    node.sub_package.as_ref().map_or_else(
-                                        || node.pkg.name.clone(),
-                                        |sub| {
-                                            format!("{}:{sub}", node.pkg.name)
-                                        }
-                                    );
-                                failed_packages
-                                    .lock()
-                                    .expect("Failed packages mutex poisoned")
-                                    .push(label.clone());
-                                eprintln!("Error installing {label}: {e:#}");
-                                Err(e)
-                            }
-                        }
-                    }
+                };
+                let label = node.sub_package.as_ref().map_or_else(
+                    || node.pkg.name.clone(),
+                    |sub| format!("{}:{sub}", node.pkg.name)
                 );
-
-                if let Err(e) = res {
-                    stage_error = Some(e);
-                    break;
-                }
+                eprintln!("Error installing {label}: {:#}", failure.error);
+                failed_packages
+                    .lock()
+                    .expect("Failed packages mutex poisoned")
+                    .push(label);
             }
         }
 
@@ -1803,7 +1673,6 @@ impl<'a> Orchestrator<'a> {
         // packages stay installed if these fail, but the command fails.
         let mut problems = crate::cmd::post_transaction::run(
             &transaction_id,
-            "install",
             scope_override.unwrap_or_default()
         );
 

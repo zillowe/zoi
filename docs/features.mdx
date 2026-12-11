@@ -54,7 +54,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Automated Dev Repo Discovery (`zoi dev --repo`):** Instantly enter a development shell for any Git repository. Zoi clones the repository to a temporary directory, sets up the environment defined in its `zoi.lua`, and cleans up automatically on exit.
 
-- **Global Transaction Hooks:** Automate system maintenance tasks (like font cache updates) based on modified file paths or package names. Hooks run once per transaction, preventing redundant script execution. Support for sysroots ensures hooks execute correctly inside the target OS during distribution builds.
+- **Global Transaction Hooks:** Automate system maintenance tasks (like font cache updates) based on modified file paths or package names. Hooks run once per transaction (and once for commands made of several, like `zoi update a b` or `zoi system apply`), with every matched path on standard input, preventing redundant script execution. Support for sysroots ensures hooks execute correctly inside the target OS during distribution builds.
 
 - **Transaction Inspection:** Inspect recorded package operations and touched files with `zoi transaction list`, `zoi transaction show`, and `zoi transaction files`.
 
@@ -161,7 +161,7 @@ Zoi is packed with features designed to make package management and environment 
   - `zoi mark`: Change the installation reason of a package (explicit vs dependency).
   - `zoi package migrate scoop`: Convert a Scoop manifest (`.json`) into a Zoi `.pkg.lua`.
   - `zoi owner`: Find which package owns a specific file on the system.
-  - `zoi pin`: Lock a package to a specific version to prevent updates.
+  - `zoi pin`: Lock a package to a version or range, or forbid it, for every install and update.
   - `zoi provides`: Find which package provides a specific command or file.
   - `zoi rollback`: Revert a package to its previously installed version.
   - `zoi transaction undo`: Revert every operation recorded in a transaction (defaults to the most recent).
@@ -478,9 +478,9 @@ A sub-package's archive (`name-1.0.0-1-linux-amd64.cli.zpa`) installs that sub-p
 
 `name@version-revision` (`bat@0.27.0-2`) asks for that build. A build the registry has moved on from is installed when its archive is in the archive cache (as `zoi downgrade` offers it), and is an error otherwise. A version the registry does not offer is reported as such.
 
-Zoi resolves dependencies, checks for conflicts, and then sequentially downloads and installs each package, showing progress bars for both download and installation phases.
+Zoi resolves dependencies, checks for conflicts, and then downloads, verifies and installs the packages as a pipeline: each package is installed as soon as its archive is verified and the packages it depends on are installed, while the others are still downloading (`download_jobs` downloads and `jobs` installs at a time). A system-scope install downloads and verifies every archive before it changes anything on the system, then installs them in dependency order.
 
-An install is one transaction. If a package fails to install, nothing that depends on it is installed, and everything the transaction already installed is rolled back. Steps that run after the packages are in place (global hooks, alternatives, the kernel pipeline) do not roll them back, but a failure there makes the command fail.
+An install is one transaction. If a package fails to download, verify or install, nothing more is installed, and everything the transaction already installed is rolled back. Steps that run after the packages are in place (global hooks, alternatives, the kernel pipeline) do not roll them back, but a failure there makes the command fail.
 
 If a requested package is already installed in the target scope at the same version and revision, Zoi skips it with an "already installed" message instead of reinstalling.
 If an older version is installed, Zoi skips it and prints a hint pointing to `zoi update <package>`. A package installed from a local archive or recipe is in no registry, so `zoi update` cannot find its new version: installing a file with another version replaces the installed one (an upgrade, or a downgrade).
@@ -685,25 +685,33 @@ Manage PGP keys for package signature verification.
 
 ---
 
-### `zoi pin <package> <version>`
+### `zoi pin <package> [<version>]`
 
-Pin a package to a specific version.
+Lock a package. Every operation that resolves packages (install, update, the dependencies of other packages) respects the lock: a plan that needs another version, or a forbidden package, fails and names the lock (and suggests `zoi unpin`).
 
-This writes two stores, because they answer different questions:
+- `zoi pin foo`: keep the installed version.
+- `zoi pin foo 1.2` or `zoi pin foo@1.2`: keep version 1.2.
+- `zoi pin 'foo@<2'` or `zoi pin foo --max 1.9`: allow only versions in the range.
+- `zoi pin --forbid foo`: never install foo.
+- `zoi pin list` (or `zoi pin`): show the locks and their kinds.
 
-- `pinned.json` records "may this package be upgraded?", which keeps a general `zoi update` from moving it off the pinned version.
+A lock that keeps a version writes two stores, because they answer different questions:
+
+- `pinned.json` records which versions may be installed, which every resolution respects.
 - The `versions:` map in `config.yaml` records "which version should the shim launch?", keyed by binary name. It is the last fallback in shim resolution, after the `ZOI_<BIN>_VERSION` env var, plugin hooks, `zoi.lua`, and `.tool-versions`.
 
 Every binary the package declares in `metadata.bins` gets an entry; a package with no declared `bins` gets one keyed by its own name. `zoi unpin` clears both.
 
-The version must be one the registry offers (its index, the recipe's version or a channel's) or a build in a store; another is refused with the known versions. When the registry offers no versions of the package (offline, or not synced) the pin is made with a warning. Pinning a package that is already pinned is an error: unpin it first.
+The version must be one the registry offers (its index, the recipe's version or a channel's) or a build in a store; another is refused with the known versions. When the registry offers no versions of the package (offline, or not synced) the pin is made with a warning. A new lock on a package replaces its old one. Entries written before lock kinds existed are "keep" locks.
 
-A pin names the package, so it covers all of its sub-packages and every way of writing it (`name`, `@repo/name`, `name:sub`): `zoi update` skips the package in each case. A pin does not change the version `zoi install` picks.
+A lock names the package, so it covers all of its sub-packages and every way of writing it (`name`, `@repo/name`, `name:sub`). `zoi update` skips a package kept at a version or forbidden, and one held to a range when the new version is outside it.
 
 **Arguments:**
 
-- `<package>`: The name of the package to pin.
-- `<version>`: The version to pin the package to.
+- `<package>`: The package to lock, optionally with `@<version or range>`; `list` shows the locks.
+- `<version>`: The version to keep (default: the installed one).
+- `--max <version>`: Allow no version past this one.
+- `--forbid`: Never install the package.
 
 ---
 

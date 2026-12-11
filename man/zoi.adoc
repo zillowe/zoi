@@ -77,6 +77,14 @@ These options may appear before any command.
 *--pkg-dir*=_DIR_::
   Additional directory to search for .zpa archives. Repeatable.
 
+*--no-recommends*::
+  Leave out recommended packages (*recommends*) and supplements. Also set
+  by *ZOI_NO_RECOMMENDS=1*.
+
+*--choose*=_PACKAGE_::
+  Pick the entries of dependency *options* groups that name _PACKAGE_ (as
+  written, as *@repo/name* or by name) instead of asking. Repeatable.
+
 *-v*, *--version*::
   Print detailed version and build information.
 
@@ -157,7 +165,9 @@ transaction, so they all move to the new version. Upgraded packages keep
 their install reason (a dependency stays a dependency), and dependencies the
 new version adds are recorded in the transaction, so rolling it back removes
 them too. The package's *pre_upgrade* and *post_upgrade* hooks run around the
-upgrade. Pinned packages (*pin*) are skipped, whichever way they are named.
+upgrade. Packages locked to a version or forbidden (*pin*) are skipped,
+whichever way they are named; one held to a range only when the new version
+is outside it.
 Afterwards the old versions are removed from the store, except the newest
 three when *rollback_enabled* is set and the recipe does not say *rollback =
 false*, and any version a sub-package that was not upgraded still uses.
@@ -188,16 +198,21 @@ updates (requires *--all*).
   version rolled back to. The rollback is recorded as a transaction, so
   *transaction undo* returns to the version rolled back from.
 
-*pin* _PACKAGE_ _VERSION_::
-  Pin a package to a specific version so updates skip it, and record that
-  version as the preferred global version for the binaries it provides. A
-  pin names the package, so it covers all of its sub-packages and every way
-  of writing it (*name*, *@repo/name*, *name:sub*). It does not change which
-  version *install* picks.
+*pin* [_PACKAGE_[@_RANGE_] [_VERSION_]] [*--max* _VERSION_] [*--forbid*]::
+  Lock a package. Every resolution (install, update, the dependencies of
+  other packages) respects the lock, and a plan that needs something else
+  fails naming it. *pin* _PACKAGE_ keeps the installed version, *pin*
+  _PACKAGE_ _VERSION_ (or _PACKAGE_@_VERSION_) keeps that version and records
+  it as the preferred global version for the binaries the package provides,
+  *pin* '_PACKAGE_@<2' or *--max* _VERSION_ allows only that range, and
+  *--forbid* never installs the package. A lock names the package, so it
+  covers all of its sub-packages and every way of writing it (*name*,
+  *@repo/name*, *name:sub*); a new lock replaces the old one. *pin list* (or
+  *pin* alone) shows the locks and their kinds.
 
 *unpin* _PACKAGE_::
-  Remove a version pin so the package can be updated again. Clears both the
-  upgrade guard and the shim version preference.
+  Remove a package's lock. For a lock that kept a version, also clears the
+  shim version preference.
 
 *mark*, *m* _PACKAGES_... (*--as-dependency* | *--as-explicit*)::
   Change the installation reason of a package. *--as-dependency*

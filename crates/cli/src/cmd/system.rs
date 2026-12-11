@@ -369,7 +369,13 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                     // sysroot pointed at the target, so the target's keyring
                     // is still empty and archive signatures would not verify.
                     crate::pkg::pgp::ensure_builtin_keys()?;
-
+                }
+                // The packages' hooks run once, after the settings below
+                // are written too: the initramfs hook, say, copies the
+                // console keymap and locale they write.
+                let hooks =
+                    (!dry_run).then(crate::cmd::post_transaction::Batch::open);
+                if !dry_run {
                     install_system_packages(&config, yes)?;
                 }
                 let transactions = new_transactions(&before);
@@ -393,11 +399,19 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                     dry_run
                 );
                 outcome.print();
-                if !dry_run {
-                    rerun_hooks_for_settings(
+                if let Some(hooks) = hooks {
+                    let mut problems = rerun_hooks_for_settings(
+                        &hooks,
                         &settings_root,
                         &outcome.settings.changed
                     );
+                    problems.extend(hooks.finish());
+                    if !problems.is_empty() {
+                        return Err(crate::cmd::post_transaction::failure(
+                            "The packages were installed",
+                            &problems
+                        ));
+                    }
                     // A system without a declared hostname still gets one,
                     // unless a package provided it.
                     let hostname = settings_root.join("etc/hostname");
@@ -1006,18 +1020,24 @@ pub fn format_generations(
     out
 }
 
-/// Runs the `PostTransaction` hooks that depend on the settings files just
-/// written (such as `/etc/vconsole.conf` and `/etc/locale.conf`).
+/// Adds the settings files just written (such as `/etc/vconsole.conf` and
+/// `/etc/locale.conf`) to what the packages' deferred `PostTransaction`
+/// hooks match, and returns what failed.
 ///
-/// The package install ran its hooks before the settings existed, so the
-/// initramfs it built has no console keymap or locale; the initramfs hook
-/// triggers on those files and builds it again. Hooks run against the
-/// sysroot, so this only happens when the sysroot is the target being built
-/// (`--root` names it, or there is no `--root` and the target is `/`):
-/// otherwise they would change a different system.
-fn rerun_hooks_for_settings(target: &std::path::Path, changed: &[String]) {
+/// The package install's hooks are deferred to `hooks` (see
+/// [`crate::cmd::post_transaction::Batch`]), so they run once, after the
+/// settings exist: the initramfs hook triggers on those files too, and its
+/// initramfs gets the console keymap and locale. Hooks run against the
+/// sysroot, so the settings only count when the sysroot is the target being
+/// built (`--root` names it, or there is no `--root` and the target is
+/// `/`): otherwise they would change a different system.
+fn rerun_hooks_for_settings(
+    hooks: &crate::cmd::post_transaction::Batch,
+    target: &std::path::Path,
+    changed: &[String]
+) -> Vec<String> {
     if changed.is_empty() {
-        return;
+        return Vec::new();
     }
     let sysroot = zoi_core::sysroot::get_sysroot()
         .and_then(|root| std::fs::canonicalize(root).ok())
@@ -1030,20 +1050,16 @@ fn rerun_hooks_for_settings(target: &std::path::Path, changed: &[String]) {
              root Zoi is working on (pass the target as --root).",
             "::".dimmed()
         );
-        return;
+        return Vec::new();
     }
-    if let Err(e) = crate::pkg::hooks::global::run_global_hooks(
-        crate::pkg::hooks::global::HookWhen::PostTransaction,
-        changed,
-        &[],
-        "install",
-        zoi_core::types::Scope::System
-    ) {
-        eprintln!(
-            "{}: Running hooks for the new settings failed: {e}",
-            "Warning".yellow().bold()
-        );
-    }
+    hooks.add(
+        zoi_core::types::Scope::System,
+        crate::pkg::hooks::global::HookTargets {
+            operation: "install".to_string(),
+            files: changed.to_vec(),
+            packages: Vec::new()
+        }
+    )
 }
 
 /// The filesystems part of the build plan: a table of the declared

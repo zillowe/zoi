@@ -735,11 +735,11 @@ fn install_graph(
                 .collect::<Result<_>>()
         })?;
 
-    // As `zoi install`: every archive is downloaded and verified, in
-    // parallel, before anything is installed. Packages built from source
-    // are prepared when they are installed, on this thread: building one
-    // installs its own dependencies, and the cycle check follows this
-    // thread.
+    // As `zoi install`: each archive is downloaded and verified, and each
+    // package installed as soon as it and its dependencies are ready (see
+    // `crate::pipeline`). Packages built from source are prepared when
+    // they are installed, on this thread: building one installs its own
+    // dependencies, and the cycle check follows this thread.
     let downloads = resolved
         .values()
         .filter(|(_, action)| {
@@ -747,11 +747,12 @@ fn install_graph(
         })
         .count();
     let summary = summary.then_some(m).flatten();
-    if summary.is_some() && downloads > 0 {
+    if summary.is_some() && !resolved.is_empty() {
         println!(
-            "{} Downloading and verifying {downloads} archive{}",
+            "{} Downloading, verifying and installing {} package{}",
             "::".bold().blue(),
-            if downloads == 1 { "" } else { "s" }
+            resolved.len(),
+            if resolved.len() == 1 { "" } else { "s" }
         );
     }
     let ready_bar = match summary {
@@ -760,89 +761,76 @@ fn install_graph(
         }
         _ => None
     };
-    // Downloads wait on the network, not the CPU: they get their own pool
-    // of `download_jobs` (6 by default), apart from the `jobs` that install.
-    let download_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(crate::util::download_jobs())
-        .build()
-        .map_err(|e| anyhow!("Failed to start the download jobs: {e}"))?;
-    let prepared: HashMap<String, PreparedNode> =
-        download_pool.install(|| {
-            resolved
-                .par_iter()
-                .filter(|(_, (_, action))| {
-                    matches!(action, InstallAction::DownloadAndInstall(_))
-                })
-                .map(|(id, (node, action))| {
-                    let prepared = crate::installer::prepare_node(
-                        node, action, m, None, false, false
-                    )
-                    .map(|prepared| (id.clone(), prepared));
-                    if let Some(bar) = &ready_bar {
-                        bar.inc(1);
-                    }
-                    prepared
-                })
-                .collect::<Result<_>>()
-        })?;
-    if let Some(bar) = &ready_bar {
-        bar.finish_and_clear();
-        let signed = prepared.values().filter(|p| p.signature_verified).count();
-        let checks = if signed == prepared.len() {
-            "hash and signature".to_string()
-        } else {
-            format!("hash; signature for {signed}")
-        };
-        println!(
-            "{} Verified {} archive{} ({checks})",
-            "::".bold().green(),
-            prepared.len(),
-            if prepared.len() == 1 { "" } else { "s" }
-        );
-    }
-    if summary.is_some() && !resolved.is_empty() {
-        println!(
-            "{} Installing {} package{}",
-            "::".bold().blue(),
-            resolved.len(),
-            if resolved.len() == 1 { "" } else { "s" }
-        );
-    }
     let install_bar = match summary {
         Some(multi) if !resolved.is_empty() => {
             Some(summary_bar(multi, resolved.len(), "installed")?)
         }
         _ => None
     };
+    let signed = std::sync::atomic::AtomicUsize::new(0);
 
-    for stage in &stages {
-        // The packages of a stage do not depend on each other.
-        pool.install(|| {
-            stage
-                .par_iter()
-                .filter_map(|id| Some((resolved.get(id)?, prepared.get(id)?)))
-                .try_for_each(|((node, _), prepared)| -> Result<()> {
-                    if let Some(bar) = &install_bar {
-                        bar.set_message(node.pkg.name.clone());
-                    }
-                    crate::installer::install_prepared_node(
-                        node, prepared, m, yes, true, true, false
-                    )?;
-                    if let Some(bar) = &install_bar {
-                        bar.inc(1);
-                    }
-                    Ok(())
-                })
-        })?;
-        for id in stage {
-            if prepared.contains_key(id) {
-                continue;
+    let mut tasks: Vec<crate::pipeline::Task> = resolved
+        .iter()
+        .map(|(id, (_, action))| crate::pipeline::Task {
+            id: id.clone(),
+            deps: graph
+                .adj
+                .get(id)
+                .map(|deps| deps.iter().cloned().collect())
+                .unwrap_or_default(),
+            lane: if matches!(action, InstallAction::DownloadAndInstall(_)) {
+                crate::pipeline::Lane::Download
+            } else {
+                crate::pipeline::Lane::Caller
             }
-            // Already installed when it is not in `resolved`.
-            if let Some((node, action)) = resolved.get(id) {
-                if let Some(bar) = &install_bar {
-                    bar.set_message(node.pkg.name.clone());
-                }
+        })
+        .collect();
+    tasks.sort_by(|a, b| a.id.cmp(&b.id));
+    let gate = if resolved
+        .values()
+        .any(|(node, _)| node.pkg.scope == types::Scope::System)
+    {
+        crate::pipeline::Gate::VerifyFirst
+    } else {
+        crate::pipeline::Gate::Overlap
+    };
+    let entry = |id: &str| {
+        resolved
+            .get(id)
+            .ok_or_else(|| anyhow!("Package not found in graph: {id}"))
+    };
+    let installed_count = crate::pipeline::run(
+        &tasks,
+        gate,
+        crate::pipeline::Workers::from_config(),
+        |id| -> Result<Option<PreparedNode>> {
+            let (node, action) = entry(id)?;
+            if !matches!(action, InstallAction::DownloadAndInstall(_)) {
+                // Built when it is installed, on this thread.
+                return Ok(None);
+            }
+            let prepared = crate::installer::prepare_node(
+                node, action, m, None, false, false
+            )?;
+            if prepared.signature_verified {
+                signed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(bar) = &ready_bar {
+                bar.inc(1);
+            }
+            Ok(Some(prepared))
+        },
+        |_| Ok(()),
+        |id, prepared| {
+            let (node, action) = entry(id)?;
+            if let Some(bar) = &install_bar {
+                bar.set_message(node.pkg.name.clone());
+            }
+            if let Some(prepared) = prepared {
+                crate::installer::install_prepared_node(
+                    node, &prepared, m, yes, true, true, false
+                )?;
+            } else {
                 // Building it may need it again: a cycle (see
                 // `enter_installation`).
                 let _building = if guard_builds {
@@ -853,17 +841,32 @@ fn install_graph(
                 crate::installer::install_node(
                     node, action, m, None, yes, true, true, false, false
                 )?;
-                if let Some(bar) = &install_bar {
-                    bar.inc(1);
-                }
             }
+            if let Some(bar) = &install_bar {
+                bar.inc(1);
+            }
+            Ok(())
         }
-    }
+    )
+    .map_err(crate::pipeline::failures_to_error)?;
 
-    if let Some(bar) = &install_bar {
+    for bar in [ready_bar, install_bar].into_iter().flatten() {
         bar.finish_and_clear();
     }
-    Ok(resolved.len())
+    if summary.is_some() && downloads > 0 {
+        let signed = signed.into_inner();
+        let checks = if signed == downloads {
+            "hash and signature".to_string()
+        } else {
+            format!("hash; signature for {signed}")
+        };
+        println!(
+            "{} Verified {downloads} archive{} ({checks})",
+            "::".bold().green(),
+            if downloads == 1 { "" } else { "s" }
+        );
+    }
+    Ok(installed_count)
 }
 
 #[cfg(test)]
