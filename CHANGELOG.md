@@ -4,13 +4,52 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.35.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.0) - 2026-12-11
+
+### ✨ Features
+
+- [`b2ac2291`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b2ac2291b82e04fc9a281f45c94c0ee00cce8308) *(package)* Detect provided and needed libraries at build time and resolve them
+- [`465681b0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/465681b07c4f8ee9823916df8b9eaa9f0cd84e51) *(system)* Btrfs snapshots before system changes, bootable and restorable, and debuginfod
+- [`2561f196`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2561f196b29af22f1733a28a94ae5551f86bdf84) *(install)* Run global hooks once per transaction and overlap downloads with installs
+- [`f7f5363e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f7f5363e5b5ee8b14946d17845cd03bf1bdfcb40) *(solver)* Lock kinds, suggested fixes, boolean dependencies, recommends and supplements
+- [`3703189c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3703189c9d2135dd9e7ad6c595c3da167348c5cc) *(package)* Fetch, verify and unpack declarative recipe sources before prepare()
+- [`4a1f1bed`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4a1f1bedc0a3e97f584fa1d8a9c5b2fb9cd6debd) *(sync)* Sync from a signed per-platform registry index
+- [`30fd6bbe`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/30fd6bbe9906f96aaeedae5258a7c1beb6c300d9) *(resolver)* Keep recipe evaluations across runs and look up unknown names in the index
+- [`f277ee17`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f277ee17315a58ff4a3f85e4338618a6d2615dd0) *(store)* Index installed packages in the local database
+- [`ad022181`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ad0221817bc1c91459eb6410db59619a18df337d) *(install)* Stream pool objects into place and write system files by atomic rename
+- [`4500167e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/4500167e21082d1a10f1494dd2513f3af047ddd8) *(download)* Use HTTP/2, stall timeouts with resume, registry mirrors and a download_jobs pool
+- [`dbedb810`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/dbedb810a93bf9ec7ed047f9a10d9cef8e03f128) *(db)* Reuse read-only connections, migrate only when out of date, and cache per-run reads
+- [`d4b8e821`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d4b8e8215ae4600c7f414e60b31c444cb59e7ce6) *(sync)* List installed packages with updates after zoi sync
+- [`3773e410`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3773e4109072189418205637a14b96e7ef81ba45) *(man)* List a package's manual pages with zoi man --list
+
+### 🛠️ Build
+
+- [`3c7ffcb1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/3c7ffcb130a704578435657220494ce3046aef23) Remove the Nix flake
+
+### 🛡️ Dependencies
+
+- [`7fc2470f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7fc2470fa9909ebaa14e2b324b430cec171b87d6) Update
+- [`e469bae7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e469bae7a6742ac87afa6a658227907e3fe2348f) Drop unused zoi-uninstall from zoid and serde_yaml from zoi-install
+
+### 🩹 Bug Fixes
+
+- [`e6dd0345`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e6dd0345cc078118c7118ca4d2ecd39bf8a7ea45) *(uninstall)* Count only dependents installed in the dependency's own scope
+- [`5397d788`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5397d7883711ce4589873180ae5ba154d7906d04) *(registry)* Accept new advisories without an ID
+- [`0f0cff29`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0f0cff29916f7dae62f95becfc1b3fefea2eceb9) *(install)* Install, list and remove local archives and split packages correctly
+- [`c6e83444`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c6e83444784e9588027146275abb0a7fe77e18b9) *(project)* Make lockfiles portable, tasks cache correctly and exec clean up after itself
+- [`a210efed`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a210efed82d8e1417fd0191f79e0e263e784f7e0) *(package)* Close packaging security holes and build what was asked
+- [`f1dcdebb`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f1dcdebbf7e9d7ef53a90ede255dd96eb07b22da) *(exec)* Install only required dependencies, and find programs a package keeps in usr/bin
+- [`076e0a8e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/076e0a8ef2f2af6fec837f23464f7d5a44db43bd) *(install)* Give every way of installing the same host checks as zoi install
+- [`399cab84`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/399cab8438a9c70fd1d7a08905ab6559d7760d83) *(man)* Take a package or a page, and lay registry pages out as man does
+- [`f5b3213b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f5b3213bbccf460b383732a63233298f2d851978) *(man)* Show any package's or program's page, installed or from the registry
+
 ## [Prod. Release 1.34.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.34.1) - 2026-12-10
 
 ### 🩹 Bug Fixes
 
 - [`a6114337`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a6114337cf7e9fe8bd8dcf5ed1e6d90cd17382b9) *(system)* Find kernels named after their package, and fail installs that find none
 
-## [Prod. Release 1.34.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.34.0) - 2026-12-09
+## [Prod. Release 1.34.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.34.0) - 2026-12-10
 
 ### ✨ Features
 
@@ -20,6 +59,7 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 
 ### 🩹 Bug Fixes
 
+- [`37394c3f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/37394c3f379a832ccb9c86175a8390f2884f866b) *(build)* Build Zoi for Windows again
 - [`51f9c3a8`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/51f9c3a8b40282dc86d380346ac0000ec60aa830) *(registry)* Refuse an advisory for a package name several repos have
 - [`16286d89`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/16286d897b6e538f0691230e96afa571dde2dfd1) *(daemon)* Find every dependent when PackageKit removes a package with allow_deps
 - [`18d619e2`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/18d619e2035bce96014235ba1c015cdef80d5b6c) *(install)* Give a fallback build its own recipe's dependencies
