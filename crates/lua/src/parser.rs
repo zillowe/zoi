@@ -14,6 +14,7 @@ use zoi_core::{types, utils};
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::functions;
+use crate::trace::EvalTrace;
 
 /// Parses a Lua package definition from a Zoi archive (`.zpa` or `.zsa`).
 ///
@@ -189,20 +190,73 @@ pub fn parse_lua_package_for_platform(
             quiet
         );
     }
-    parse_lua_package_from_file_for_platform(
+    let lua_code = fs::read_to_string(file_path)?;
+    if let Some(package) = crate::eval_cache::lookup(
         file_path,
         platform,
         version_override,
         scope,
+        &lua_code
+    ) {
+        return Ok(package);
+    }
+    let (package, trace) = evaluate_lua_package(
+        file_path,
+        &lua_code,
+        platform,
+        version_override,
+        scope,
         quiet
-    )
+    )?;
+    crate::eval_cache::store(
+        file_path,
+        platform,
+        version_override,
+        &lua_code,
+        &trace,
+        &package
+    );
+    Ok(package)
 }
 
-/// Internal function to parse a Lua package definition from a file for a
-/// specific platform.
+/// Evaluates the recipe at `file_path` for `platform` (never reusing a kept
+/// evaluation) and returns the package with what the evaluation read from
+/// the host ([`EvalTrace::host_keys`] tells whether the result holds on
+/// other hosts). The evaluation is kept for later runs when it can be.
 ///
-/// This function sets up the Lua environment, executes the script, and extracts
-/// the resulting package metadata.
+/// # Errors
+///
+/// Returns an error if the file cannot be read or evaluated.
+pub fn parse_lua_package_traced(
+    file_path: &str,
+    platform: &str,
+    version_override: Option<&str>,
+    scope: Option<types::Scope>,
+    quiet: bool
+) -> Result<(types::Package, EvalTrace)> {
+    let lua_code = fs::read_to_string(file_path)?;
+    let (package, trace) = evaluate_lua_package(
+        file_path,
+        &lua_code,
+        platform,
+        version_override,
+        scope,
+        quiet
+    )?;
+    crate::eval_cache::store(
+        file_path,
+        platform,
+        version_override,
+        &lua_code,
+        &trace,
+        &package
+    );
+    Ok((package, trace))
+}
+
+/// Parses a Lua package definition from a file for a specific platform,
+/// always evaluating it (a definition unpacked from an archive lives in a
+/// temporary directory, so keeping its evaluation would be of no use).
 fn parse_lua_package_from_file_for_platform(
     file_path: &str,
     platform: &str,
@@ -211,6 +265,28 @@ fn parse_lua_package_from_file_for_platform(
     quiet: bool
 ) -> Result<types::Package> {
     let lua_code = fs::read_to_string(file_path)?;
+    evaluate_lua_package(
+        file_path,
+        &lua_code,
+        platform,
+        version_override,
+        scope,
+        quiet
+    )
+    .map(|(package, _)| package)
+}
+
+/// Evaluates the recipe `lua_code` (read from `file_path`) for a specific
+/// platform: sets up the metadata environment, executes the script and
+/// extracts the package it describes, with what it read from the host.
+fn evaluate_lua_package(
+    file_path: &str,
+    lua_code: &str,
+    platform: &str,
+    version_override: Option<&str>,
+    scope: Option<types::Scope>,
+    quiet: bool
+) -> Result<(types::Package, EvalTrace)> {
     let lua = Lua::new();
 
     // Parsing only reads metadata. Package scripts are evaluated without any
@@ -237,7 +313,7 @@ fn parse_lua_package_from_file_for_platform(
 
     // Named after the recipe, so errors point at its file and line.
     let chunk_name = file_path.to_string();
-    lua.load(&lua_code)
+    lua.load(lua_code)
         .set_name(format!("@{chunk_name}"))
         .exec()
         .map_err(|e| {
@@ -384,7 +460,11 @@ fn parse_lua_package_from_file_for_platform(
         anyhow!("Invalid metadata in package file '{file_path}': {e}")
     })?;
 
-    Ok(package)
+    let trace = lua
+        .app_data_ref::<crate::trace::SharedTrace>()
+        .map(|trace| trace.borrow().clone())
+        .unwrap_or_default();
+    Ok((package, trace))
 }
 
 /// Checks that a package's name, version, revision and sub-package names

@@ -133,6 +133,60 @@ fn still_valid(recorded: &Fingerprint, indexed_at: i64) -> bool {
     })
 }
 
+/// A connection to the local database kept for the thread, with the
+/// database's path and file identity (device and inode) when it was opened.
+type KeptConnection = (PathBuf, (u64, u64), Connection);
+
+std::thread_local! {
+    /// The connection [`with_connection`] reuses: install planning looks
+    /// up the installed packages of every package in the graph, and opening
+    /// the database each time (with its pragmas and schema checks) cost
+    /// more than the lookups.
+    static CONNECTION: std::cell::RefCell<Option<KeptConnection>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The device and inode of `path`, if it exists.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// The device and inode of `path`, if it exists.
+#[cfg(not(unix))]
+fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// Runs `f` with a connection to the local database: the thread's kept one
+/// while it is for the same database file (same path, same file: a
+/// replaced or deleted database gets a new connection), else a new one.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be opened, or what `f` returns.
+fn with_connection<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let path = crate::resolve::get_db_root()?.join("local.db");
+    let identity = file_identity(&path);
+    let kept = CONNECTION.with(|kept| {
+        kept.borrow_mut().take().filter(|(p, id, _)| {
+            *p == path && identity.is_some_and(|now| now == *id)
+        })
+    });
+    let conn = match kept {
+        Some((_, _, conn)) => conn,
+        None => open()?
+    };
+    let result = f(&conn);
+    if let Some(identity) = file_identity(&path) {
+        CONNECTION.with(|kept| {
+            *kept.borrow_mut() = Some((path, identity, conn));
+        });
+    }
+    result
+}
+
 /// Opens the local database and creates the index tables.
 fn open() -> Result<Connection> {
     let db_root = crate::resolve::get_db_root()?;
@@ -455,24 +509,25 @@ fn lookup_inner(
     store_root: &Path,
     wanted: &dyn Fn(&str) -> bool
 ) -> Result<Vec<IndexedPackage>> {
-    let conn = open()?;
-    if !store_root.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut packages = Vec::new();
-    for name in store_entries(&conn, store_root)? {
-        if !wanted(&name) {
-            continue;
+    with_connection(|conn| {
+        if !store_root.is_dir() {
+            return Ok(Vec::new());
         }
-        let package_dir = store_root.join(&name);
-        match recorded_dir(&conn, &package_dir)? {
-            Some(recorded) => packages.extend(recorded),
-            None => {
-                packages.extend(index_dir(&conn, store_root, &package_dir));
+        let mut packages = Vec::new();
+        for name in store_entries(conn, store_root)? {
+            if !wanted(&name) {
+                continue;
+            }
+            let package_dir = store_root.join(&name);
+            match recorded_dir(conn, &package_dir)? {
+                Some(recorded) => packages.extend(recorded),
+                None => {
+                    packages.extend(index_dir(conn, store_root, &package_dir));
+                }
             }
         }
-    }
-    Ok(packages)
+        Ok(packages)
+    })
 }
 
 /// Records the package directory `package_dir` of the store at
@@ -480,9 +535,10 @@ fn lookup_inner(
 /// are ignored: the next lookup reads the directory again.
 pub fn refresh(store_root: &Path, package_dir: &Path) {
     #[cfg(unix)]
-    if let Ok(conn) = open() {
-        let _ = index_dir(&conn, store_root, package_dir);
-    }
+    let _ = with_connection(|conn| {
+        index_dir(conn, store_root, package_dir);
+        Ok(())
+    });
     #[cfg(not(unix))]
     let _ = (store_root, package_dir);
 }
@@ -491,7 +547,7 @@ pub fn refresh(store_root: &Path, package_dir: &Path) {
 /// it again. Errors are ignored: a stale record is caught by its
 /// fingerprint anyway.
 pub fn forget(package_dir: &Path) {
-    if let Ok(conn) = open() {
-        let _ = forget_dir_key(&conn, &package_dir.to_string_lossy());
-    }
+    let _ = with_connection(|conn| {
+        forget_dir_key(conn, &package_dir.to_string_lossy())
+    });
 }

@@ -357,7 +357,14 @@ pub struct ZoiDependencyProvider {
     /// What the user picked in each `options` group, by package and group
     /// name, so a group is asked about once however many versions the
     /// solver tries.
-    pub option_choices: RefCell<FxHashMap<(String, String), Vec<String>>>
+    pub option_choices: RefCell<FxHashMap<(String, String), Vec<String>>>,
+    /// The solver package and range each dependency source stands for
+    /// (see [`Self::dependency_target`]), kept for the solve.
+    dependency_targets:
+        RefCell<FxHashMap<String, (PkgName, Ranges<SemVersion>)>>,
+    /// Each package's available versions (see [`Self::get_versions`]),
+    /// kept for the solve: the solver asks every time it picks a version.
+    versions: RefCell<FxHashMap<PkgName, Vec<SemVersion>>>
 }
 
 /// Whether `req` names a channel (`stable`, `lts`, `latest`): those are
@@ -578,7 +585,9 @@ impl ZoiDependencyProvider {
             build_type,
             deps_cache: RefCell::new(FxHashMap::default()),
             chosen_cache: RefCell::new(FxHashMap::default()),
-            option_choices: RefCell::new(FxHashMap::default())
+            option_choices: RefCell::new(FxHashMap::default()),
+            dependency_targets: RefCell::new(FxHashMap::default()),
+            versions: RefCell::new(FxHashMap::default())
         })
     }
 
@@ -766,6 +775,118 @@ impl ZoiDependencyProvider {
             .unwrap_or_else(|| vec!["main".to_string()])
     }
 
+    /// The solver package and version range a dependency on `dep_source`
+    /// (a `zoi` dependency, relative paths already made absolute) of
+    /// `package` stands for. Kept for the rest of the solve: the same
+    /// dependencies appear in many packages (every package needs the C
+    /// library), and resolving one reads the configuration, the registry
+    /// and the recipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dependency cannot be parsed or resolved, or
+    /// its version requirement cannot be read.
+    fn dependency_target(
+        &self,
+        dep_source: &str,
+        package: &PkgName
+    ) -> Result<(PkgName, Ranges<SemVersion>), ZoiSolverError> {
+        if let Some(hit) = self.dependency_targets.borrow().get(dep_source) {
+            return Ok(hit.clone());
+        }
+        let dep_source = dep_source.to_string();
+        let req = match resolve::parse_source_string(&dep_source) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "{} Dependency parse failed for '{}': {}",
+                    "::".bold().red(),
+                    dep_source,
+                    e
+                );
+                return Err(ZoiSolverError::Dependency(format!(
+                    "parse source fail for '{dep_source}': {e}"
+                )));
+            }
+        };
+
+        let resolved_dep = match resolve::resolve_source(
+            &dep_source,
+            self.scope,
+            false,
+            self.yes
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "{} Dependency resolution failed for '{}': {}",
+                    "::".bold().red(),
+                    dep_source,
+                    e
+                );
+                return Err(ZoiSolverError::Dependency(format!(
+                    "resolve fail for '{dep_source}': {e}"
+                )));
+            }
+        };
+
+        let dep_name = PkgName {
+            name: req.name,
+            sub_package: requested_sub_package(
+                &dep_source,
+                req.sub_package,
+                self.scope,
+                self.yes
+            ),
+            repo: resolved_dep.repo_name.clone().unwrap_or_default(),
+            registry: resolved_dep
+                .registry_handle
+                .clone()
+                .unwrap_or_else(|| "zoidberg".to_string()),
+            explicit_source: matches!(
+                resolved_dep.source_type,
+                zoi_core::types::SourceType::LocalFile
+                    | zoi_core::types::SourceType::Url
+                    | zoi_core::types::SourceType::GitRepo(_)
+            )
+            .then(|| dep_source.clone())
+        };
+
+        let range = if req.version_spec.is_some() {
+            match resolve::resolve_requested_version_spec(
+                &dep_source,
+                self.scope,
+                false,
+                true
+            ) {
+                Ok(Some(v)) => requirement_range(&v).map_err(|e| {
+                    ZoiSolverError::Version(format!(
+                        "dependency '{dep_source}' of {package}: {e}"
+                    ))
+                })?,
+                Ok(None) => Ranges::full(),
+                Err(e) => {
+                    eprintln!(
+                        "{} Version resolution failed for '{}': {}",
+                        "::".bold().red(),
+                        dep_source,
+                        e
+                    );
+                    return Err(ZoiSolverError::Dependency(format!(
+                        "version resolve fail for '{dep_source}': {e}"
+                    )));
+                }
+            }
+        } else {
+            Ranges::full()
+        };
+
+        self.dependency_targets
+            .borrow_mut()
+            .insert(dep_source, (dep_name.clone(), range.clone()));
+        Ok((dep_name, range))
+    }
+
     /// Determines if a raw source string matches a resolved `PkgName`.
     fn source_matches_package(&self, package: &PkgName, source: &str) -> bool {
         if let Some(explicit_source) = &package.explicit_source {
@@ -805,6 +926,25 @@ impl ZoiDependencyProvider {
     ///
     /// Returns a `ZoiSolverError` if database queries fail.
     pub fn get_versions(
+        &self,
+        package: &PkgName
+    ) -> Result<Vec<SemVersion>, ZoiSolverError> {
+        if let Some(hit) = self.versions.borrow().get(package) {
+            return Ok(hit.clone());
+        }
+        let versions = self.list_versions(package)?;
+        self.versions
+            .borrow_mut()
+            .insert(package.clone(), versions.clone());
+        Ok(versions)
+    }
+
+    /// [`Self::get_versions`] without the cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `ZoiSolverError` if database queries fail.
+    fn list_versions(
         &self,
         package: &PkgName
     ) -> Result<Vec<SemVersion>, ZoiSolverError> {
@@ -921,7 +1061,10 @@ impl DependencyProvider for ZoiDependencyProvider {
     type V = SemVersion;
     type VS = Ranges<SemVersion>;
     type M = String;
-    type Priority = i32;
+    /// Whether the package is pinned (an explicit source, or a single
+    /// version allowed), then how often it took part in a conflict; ties
+    /// go to the package discovered first (`PubGrub` breaks them so).
+    type Priority = (bool, u32);
     type Err = ZoiSolverError;
 
     fn get_dependencies(
@@ -1107,110 +1250,8 @@ impl DependencyProvider for ZoiDependencyProvider {
                                 dep_req.package, error
                             ))
                         })?;
-                        let req =
-                            match resolve::parse_source_string(&dep_source) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    eprintln!(
-                                        "{} Dependency parse failed for '{}': \
-                                         {}",
-                                        "::".bold().red(),
-                                        dep_source,
-                                        e
-                                    );
-                                    return Err(ZoiSolverError::Dependency(
-                                        format!(
-                                            "parse source fail for \
-                                             '{dep_source}': {e}"
-                                        )
-                                    ));
-                                }
-                            };
-
-                        let resolved_dep = match resolve::resolve_source(
-                            &dep_source,
-                            self.scope,
-                            false,
-                            self.yes
-                        ) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                eprintln!(
-                                    "{} Dependency resolution failed for \
-                                     '{}': {}",
-                                    "::".bold().red(),
-                                    dep_source,
-                                    e
-                                );
-                                return Err(ZoiSolverError::Dependency(
-                                    format!(
-                                        "resolve fail for '{dep_source}': {e}"
-                                    )
-                                ));
-                            }
-                        };
-
-                        let dep_name = PkgName {
-                            name: req.name,
-                            sub_package: requested_sub_package(
-                                &dep_source,
-                                req.sub_package,
-                                self.scope,
-                                self.yes
-                            ),
-                            repo: resolved_dep
-                                .repo_name
-                                .clone()
-                                .unwrap_or_default(),
-                            registry: resolved_dep
-                                .registry_handle
-                                .clone()
-                                .unwrap_or_else(|| "zoidberg".to_string()),
-                            explicit_source: matches!(
-                                resolved_dep.source_type,
-                                zoi_core::types::SourceType::LocalFile
-                                    | zoi_core::types::SourceType::Url
-                                    | zoi_core::types::SourceType::GitRepo(_)
-                            )
-                            .then(|| dep_source.clone())
-                        };
-
-                        let range = if req.version_spec.is_some() {
-                            match resolve::resolve_requested_version_spec(
-                                &dep_source,
-                                self.scope,
-                                false,
-                                true
-                            ) {
-                                Ok(Some(v)) => {
-                                    requirement_range(&v).map_err(|e| {
-                                        ZoiSolverError::Version(format!(
-                                            "dependency '{dep_source}' of \
-                                             {package}: {e}"
-                                        ))
-                                    })?
-                                }
-                                Ok(None) => Ranges::full(),
-                                Err(e) => {
-                                    eprintln!(
-                                        "{} Version resolution failed for \
-                                         '{}': {}",
-                                        "::".bold().red(),
-                                        dep_source,
-                                        e
-                                    );
-                                    return Err(ZoiSolverError::Dependency(
-                                        format!(
-                                            "version resolve fail for \
-                                             '{dep_source}': {e}"
-                                        )
-                                    ));
-                                }
-                            }
-                        } else {
-                            Ranges::full()
-                        };
-
+                        let (dep_name, range) =
+                            self.dependency_target(&dep_source, package)?;
                         deps.insert(dep_name, range);
                     }
                 }
@@ -1260,12 +1301,17 @@ impl DependencyProvider for ZoiDependencyProvider {
         Ok(best_version)
     }
 
+    /// Decides pinned packages first (they leave no choice, and constrain
+    /// the rest early), then the packages that conflicted most, as uv
+    /// does: settling a contested package first saves backtracking.
     fn prioritize(
         &self,
-        _package: &Self::P,
-        _range: &Self::VS,
-        _stats: &pubgrub::PackageResolutionStatistics
+        package: &Self::P,
+        range: &Self::VS,
+        stats: &pubgrub::PackageResolutionStatistics
     ) -> Self::Priority {
-        0
+        let pinned =
+            package.explicit_source.is_some() || range.as_singleton().is_some();
+        (pinned, stats.conflict_count())
     }
 }

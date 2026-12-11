@@ -6,6 +6,8 @@
 
 /// Core Lua API implementations.
 pub mod api;
+/// Recipe evaluations kept across runs.
+mod eval_cache;
 /// High-level Lua environment setup and execution functions.
 pub mod functions;
 /// Lua script parser and validator.
@@ -13,3 +15,5 @@ pub mod parser;
 /// Tests of the Lua API in a full build environment.
 #[cfg(test)]
 mod tests;
+/// What a recipe read from its host while its metadata was evaluated.
+pub mod trace;

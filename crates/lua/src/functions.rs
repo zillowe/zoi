@@ -215,9 +215,120 @@ pub fn setup_lua_environment_with_mode(
             .set("__ZoiPackageService", pkg_service_table)?;
     }
 
+    // In metadata mode every host value a recipe reads is recorded (see
+    // `crate::trace`), so its evaluation can be reused while they hold.
+    let metadata = mode == LuaEnvMode::Metadata;
+    let trace = crate::trace::SharedTrace::default();
+    let host_ctx = crate::trace::HostContext { file_path, scope };
+    if metadata {
+        lua.set_app_data(trace.clone());
+    }
+
     // Host System Information
     // Exposes a 'SYSTEM' table containing OS, Architecture, Distro, etc.
     // Allow maintainers to write platform-specific logic easily.
+    if metadata {
+        let system_table =
+            crate::trace::system_table(lua, platform, &trace, &host_ctx)?;
+        lua.globals().set("SYSTEM", system_table)?;
+    } else {
+        set_system_table(lua, platform)?;
+    }
+
+    let zoi_table = lua.create_table()?;
+    if let Some(ver) = version_override {
+        zoi_table.set("VERSION", ver)?;
+    }
+
+    if metadata {
+        crate::trace::record_scope(lua, &zoi_table, &trace, &host_ctx)?;
+    } else if let Some(s) = scope {
+        let scope_str = format!("{s:?}").to_lowercase();
+        zoi_table.set("scope", scope_str)?;
+    }
+
+    if let Some(dir) = create_pkg_dir {
+        zoi_table.set("CREATE_PKG_DIR", dir)?;
+    }
+
+    // The RUNPATH entry programs in `usr/bin` link with to find libraries
+    // installed privately (zoi_install::private_lib::PRIVATE_RPATH).
+    zoi_table.set("PRIVATE_RPATH", "$ORIGIN/../lib/zoi-private")?;
+
+    if let Some(sub) = sub_package {
+        lua.globals().set("SUBPKG", sub)?;
+    }
+
+    let path_table = lua.create_table()?;
+    let location_table = lua.create_table()?;
+    let root = if cfg!(target_os = "windows") {
+        "C:\\"
+    } else {
+        "/"
+    };
+    pkg_table.set("root", root)?;
+    if metadata {
+        location_table.set("ROOT", root.to_string())?;
+        crate::trace::record_path_tables(
+            lua,
+            &pkg_table,
+            &location_table,
+            &path_table,
+            &trace,
+            &host_ctx
+        )?;
+    } else {
+        set_host_paths(
+            lua,
+            &pkg_table,
+            &location_table,
+            &path_table,
+            file_path,
+            build_dir,
+            staging_dir,
+            build_type
+        )?;
+    }
+    zoi_table.set("PATH", path_table)?;
+    zoi_table.set("PKG", pkg_table.clone())?;
+    if let Some(bd) = build_dir {
+        location_table.set("BUILDDIR", bd)?;
+        lua.globals().set("BUILD_DIR", bd)?;
+    }
+    if let Some(sd) = staging_dir {
+        location_table.set("STAGINGDIR", sd)?;
+        lua.globals().set("STAGING_DIR", sd)?;
+    }
+    zoi_table.set("LOCATION", location_table.clone())?;
+    lua.globals().set("LOCATION", location_table)?;
+
+    lua.globals().set("ZOI", zoi_table)?;
+
+    let utils_table = lua.create_table()?;
+    lua.globals().set("UTILS", utils_table)?;
+
+    add_apis(lua, file_path, quiet)?;
+
+    if let Some(sub) = sub_package {
+        lua.globals().set("SUBPKG", sub)?;
+    }
+
+    if metadata {
+        install_metadata_stubs(lua)?;
+        crate::trace::record_volatile_calls(lua, &trace)?;
+        enable_metadata_sandbox(lua)?;
+    }
+
+    Ok(())
+}
+
+/// Sets the `SYSTEM` table of the full environment: `OS` and `ARCH` from
+/// `platform` and everything known about the host.
+///
+/// # Errors
+///
+/// Returns an error if the table cannot be created or set.
+fn set_system_table(lua: &Lua, platform: &str) -> Result<(), mlua::Error> {
     let system_table = lua.create_table()?;
     let parts: Vec<&str> = platform.split('-').collect();
     system_table.set("OS", *parts.first().unwrap_or(&""))?;
@@ -250,30 +361,25 @@ pub fn setup_lua_environment_with_mode(
         system_table.set("MANAGER", manager)?;
     }
     lua.globals().set("SYSTEM", system_table)?;
+    Ok(())
+}
 
-    let zoi_table = lua.create_table()?;
-    if let Some(ver) = version_override {
-        zoi_table.set("VERSION", ver)?;
-    }
-
-    if let Some(s) = scope {
-        let scope_str = format!("{s:?}").to_lowercase();
-        zoi_table.set("scope", scope_str)?;
-    }
-
-    if let Some(dir) = create_pkg_dir {
-        zoi_table.set("CREATE_PKG_DIR", dir)?;
-    }
-
-    // The RUNPATH entry programs in `usr/bin` link with to find libraries
-    // installed privately (zoi_install::private_lib::PRIVATE_RPATH).
-    zoi_table.set("PRIVATE_RPATH", "$ORIGIN/../lib/zoi-private")?;
-
-    if let Some(sub) = sub_package {
-        lua.globals().set("SUBPKG", sub)?;
-    }
-
-    let path_table = lua.create_table()?;
+/// Sets the host paths of the full environment: `ZOI.PATH`, the `PKG`
+/// paths and `LOCATION`, which in a build points into the staging area.
+///
+/// # Errors
+///
+/// Returns an error if a value cannot be determined or set.
+fn set_host_paths(
+    lua: &Lua,
+    pkg_table: &Table,
+    location_table: &Table,
+    path_table: &Table,
+    file_path: Option<&str>,
+    build_dir: Option<&str>,
+    staging_dir: Option<&str>,
+    build_type: Option<&str>
+) -> Result<(), mlua::Error> {
     if let Ok(user_data_dir) = utils::get_user_data_dir() {
         path_table.set("user", user_data_dir.to_string_lossy().to_string())?;
     }
@@ -281,8 +387,6 @@ pub fn setup_lua_environment_with_mode(
     let system_bin_path =
         utils::get_system_bin_dir().to_string_lossy().to_string();
     path_table.set("system", system_bin_path)?;
-
-    zoi_table.set("PATH", path_table)?;
 
     if let Some(home_dir) = utils::get_user_home() {
         pkg_table.set("home", home_dir.to_string_lossy().to_string())?;
@@ -297,13 +401,6 @@ pub fn setup_lua_environment_with_mode(
         pkg_table.set("template", current_dir.to_string_lossy().to_string())?;
     }
 
-    let root = if cfg!(target_os = "windows") {
-        "C:\\"
-    } else {
-        "/"
-    };
-    pkg_table.set("root", root)?;
-
     if let Some(path_str) = file_path {
         let abs_path = if let Ok(p) = std::fs::canonicalize(path_str) {
             p
@@ -312,9 +409,6 @@ pub fn setup_lua_environment_with_mode(
         };
         pkg_table.set("lua", abs_path.to_string_lossy().to_string())?;
     }
-    zoi_table.set("PKG", pkg_table.clone())?;
-
-    let location_table = lua.create_table()?;
     // prepare() and build() of a package build run in the build directory
     // with no staging directory: the staging paths do not exist yet, and
     // falling back to the real store or `/` would let `make install` write
@@ -384,22 +478,19 @@ pub fn setup_lua_environment_with_mode(
                 .to_string()
         )?;
     }
-    if let Some(bd) = build_dir {
-        location_table.set("BUILDDIR", bd)?;
-        lua.globals().set("BUILD_DIR", bd)?;
-    }
-    if let Some(sd) = staging_dir {
-        location_table.set("STAGINGDIR", sd)?;
-        lua.globals().set("STAGING_DIR", sd)?;
-    }
-    zoi_table.set("LOCATION", location_table.clone())?;
-    lua.globals().set("LOCATION", location_table)?;
+    Ok(())
+}
 
-    lua.globals().set("ZOI", zoi_table)?;
-
-    let utils_table = lua.create_table()?;
-    lua.globals().set("UTILS", utils_table)?;
-
+/// Adds every API table and function to the environment.
+///
+/// # Errors
+///
+/// Returns an error if an API cannot be added.
+fn add_apis(
+    lua: &Lua,
+    file_path: Option<&str>,
+    quiet: bool
+) -> Result<(), mlua::Error> {
     api::http::add_fetch_util(lua)?;
     api::parse::add_parse_util(lua)?;
     api::http::add_git_fetch_util(lua)?;
@@ -431,15 +522,6 @@ pub fn setup_lua_environment_with_mode(
         let path = std::path::Path::new(path_str);
         api::lifecycle::add_import_util(lua, path)?;
         api::lifecycle::add_include_util(lua, path)?;
-    }
-
-    if let Some(sub) = sub_package {
-        lua.globals().set("SUBPKG", sub)?;
-    }
-
-    if mode == LuaEnvMode::Metadata {
-        install_metadata_stubs(lua)?;
-        enable_metadata_sandbox(lua)?;
     }
 
     Ok(())

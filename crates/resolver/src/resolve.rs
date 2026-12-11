@@ -523,6 +523,51 @@ pub fn parse_source_string(source_str: &str) -> Result<PackageRequest> {
     })
 }
 
+/// The recipes of the registry checked out at `registry_path` whose
+/// package, as the last sync indexed it, mentions `name` (a superset of
+/// those that provide it, sorted), from the registry's index next to it
+/// (`<registry>.db`). `None` when there is no usable index: the caller
+/// then looks at every recipe.
+fn indexed_provider_candidates(
+    registry_path: &Path,
+    name: &str
+) -> Option<Vec<PathBuf>> {
+    let mut db_path = registry_path.as_os_str().to_owned();
+    db_path.push(".db");
+    let db_path = PathBuf::from(db_path);
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    )
+    .ok()?;
+    let indexed: i64 = conn
+        .query_row("SELECT COUNT(*) FROM index_cache", [], |row| row.get(0))
+        .ok()?;
+    if indexed == 0 {
+        return None;
+    }
+    // Names are plain (letters, digits, `.`, `_`, `+`, `-`), so JSON holds
+    // them unescaped.
+    let quoted = serde_json::to_string(name).ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT path FROM index_cache WHERE instr(package_json, ?1) > 0"
+        )
+        .ok()?;
+    let mut paths: Vec<PathBuf> = stmt
+        .query_map([quoted], |row| row.get::<_, String>(0))
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .map(|rel| registry_path.join(rel))
+        .collect();
+    paths.sort();
+    Some(paths)
+}
+
 /// Searches for a package in the synced package database.
 fn find_package_in_db(
     request: &PackageRequest,
@@ -789,20 +834,37 @@ fn find_package_in_db(
     }
 
     if found_packages.is_empty() {
+        // The recipes that may provide the name: those the last sync's index
+        // mentions it in, else (no usable index) every recipe.
+        let indexed =
+            indexed_provider_candidates(&registry_db_path, &request.name);
         for repo_name in &repos_to_search {
             let repo_path = registry_db_path.join(repo_name);
             if !repo_path.is_dir() {
                 continue;
             }
-            for entry in WalkDir::new(&repo_path)
-                .into_iter()
-                .filter_map(std::result::Result::ok)
-                .filter(|e| {
-                    e.file_type().is_file()
-                        && e.file_name().to_string_lossy().ends_with(".pkg.lua")
-                })
-            {
-                if let Ok(pkg) = parse_recipe(entry.path(), None, None, true)
+            let recipes: Vec<PathBuf> = match &indexed {
+                Some(candidates) => candidates
+                    .iter()
+                    .filter(|path| {
+                        path.starts_with(&repo_path) && path.is_file()
+                    })
+                    .cloned()
+                    .collect(),
+                None => WalkDir::new(&repo_path)
+                    .into_iter()
+                    .filter_map(std::result::Result::ok)
+                    .filter(|e| {
+                        e.file_type().is_file()
+                            && e.file_name()
+                                .to_string_lossy()
+                                .ends_with(".pkg.lua")
+                    })
+                    .map(walkdir::DirEntry::into_path)
+                    .collect()
+            };
+            for recipe in recipes {
+                if let Ok(pkg) = parse_recipe(&recipe, None, None, true)
                     && default_install_provides(&pkg).is_some_and(|provides| {
                         provides.contains(&request.name)
                     })
@@ -832,7 +894,7 @@ fn find_package_in_db(
                             SourceType::UntrustedRepo(repo_name.clone())
                         };
                     found_packages.push(FoundPackage {
-                        path: entry.path().to_path_buf(),
+                        path: recipe.clone(),
                         source_type,
                         repo_name: pkg.repo.clone(),
                         repo_type,
@@ -1544,6 +1606,34 @@ pub fn resolve_requested_version_spec(
     Ok(Some(version))
 }
 
+/// The key [`resolve_source`] keeps a lookup under. A registry lookup reads
+/// the registry handle, repository, name and sub-package only (the version
+/// is picked from the recipe afterwards), so `@core/glibc`,
+/// `#zoidberg@core/glibc@2.44` and the other spellings the solver meets
+/// share one lookup. Any other source (a file, a URL, git, a manifest) is
+/// kept under the source as written.
+fn source_cache_key(source: &str) -> String {
+    let registry_lookup = !(source.ends_with(".manifest.json")
+        || source.ends_with(".manifest.yaml")
+        || source.starts_with("http://")
+        || source.starts_with("https://")
+        || source.starts_with("#git@")
+        || split_explicit_file_source(source).is_some());
+    if registry_lookup
+        && let Ok(request) = parse_source_string(source)
+        && !request
+            .handle
+            .as_deref()
+            .is_some_and(|handle| handle.starts_with("git:"))
+    {
+        return format!(
+            "\u{1}{:?}\u{1}{:?}\u{1}{}\u{1}{:?}",
+            request.handle, request.repo, request.name, request.sub_package
+        );
+    }
+    source.to_string()
+}
+
 /// Resolves a source identifier into a concrete local path to a `.pkg.lua`
 /// file.
 ///
@@ -1575,7 +1665,7 @@ pub fn resolve_source(
         .zip(get_db_root().ok())
         .map(|(token, db_root)| {
             (
-                source.to_string(),
+                source_cache_key(source),
                 format!("{scope:?}"),
                 zoi_core::sysroot::get_sysroot(),
                 db_root,
