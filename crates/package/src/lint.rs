@@ -60,6 +60,13 @@ pub struct Check {
 /// Every check, by keyword.
 pub const CHECKS: &[Check] = &[
     Check {
+        keyword: "source-invalid",
+        level: Level::Error,
+        description: "a recipe source is malformed: no pinned digest, an \
+                      unsupported URL, a path outside the recipe, an \
+                      unresolvable key (checked with --recipe)"
+    },
+    Check {
         keyword: "elf-execstack",
         level: Level::Error,
         description: "an ELF file asks for an executable stack"
@@ -114,6 +121,13 @@ pub const CHECKS: &[Check] = &[
         keyword: "empty-package",
         level: Level::Warning,
         description: "a sub-package installs nothing"
+    },
+    Check {
+        keyword: "source-advice",
+        level: Level::Warning,
+        description: "a recipe source could be fetched more safely (https, a \
+                      key beside the recipe instead of a URL, a SHA-1-bound \
+                      key)"
     },
     Check {
         keyword: "elf-no-now",
@@ -443,4 +457,40 @@ pub fn lint_archive<S: BuildHasher>(
 ) -> Result<Vec<Finding>> {
     let (manifest, pool) = crate::delta::read_manifest_and_pool(path)?;
     Ok(lint(&manifest, &pool, ignore))
+}
+
+/// Checks the `sources` of the recipe at `recipe` (see
+/// [`crate::sources::check`]) as `source-invalid` and `source-advice`
+/// findings, leaving out the waived ones.
+///
+/// # Errors
+///
+/// Returns an error if the recipe cannot be evaluated.
+pub fn lint_recipe_sources<S: BuildHasher>(
+    recipe: &Path,
+    ignore: &HashSet<String, S>
+) -> Result<Vec<Finding>> {
+    let path = recipe.to_str().ok_or_else(|| {
+        anyhow::anyhow!("The recipe path is not UTF-8: {}", recipe.display())
+    })?;
+    let pkg = zoi_lua::parser::parse_lua_package(path, None, None, true)?;
+    let dir = crate::bundle::package_dir(recipe);
+    Ok(crate::sources::check(&pkg, &dir)
+        .into_iter()
+        .map(|issue| {
+            let check = if issue.error {
+                "source-invalid"
+            } else {
+                "source-advice"
+            };
+            Finding {
+                check,
+                level: level_of(check),
+                sub_package: String::new(),
+                path: None,
+                message: issue.message
+            }
+        })
+        .filter(|finding| !ignore.contains(finding.check))
+        .collect())
 }

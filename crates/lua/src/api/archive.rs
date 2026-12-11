@@ -48,6 +48,74 @@ fn tar_stream(
     Ok(Some(stream))
 }
 
+/// Whether `name` is an archive [`extract_archive`] unpacks: a tarball
+/// (`.tar`, optionally compressed with gzip, xz, bzip2 or zstd) or a `.zip`.
+#[must_use]
+pub fn is_extractable(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2",
+        ".tbz", ".tar.zst", ".tzst", ".zip"
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Unpacks the archive at `path`, whose type is told by `name` (see
+/// [`is_extractable`]), into `out_dir`. Entries that would land outside
+/// `out_dir` are refused.
+///
+/// # Errors
+///
+/// Returns an error if `name` is not a supported archive type or the
+/// archive cannot be read or unpacked.
+pub fn extract_archive(
+    path: &Path,
+    name: &str,
+    out_dir: &Path
+) -> anyhow::Result<()> {
+    let file = fs::File::open(path)?;
+    fs::create_dir_all(out_dir)?;
+    if name.to_ascii_lowercase().ends_with(".zip") {
+        ZipArchive::new(file)?.extract(out_dir)?;
+        return Ok(());
+    }
+    let stream = tar_stream(file, name)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .ok_or_else(|| {
+            anyhow::anyhow!("'{name}' is not an archive Zoi can unpack")
+        })?;
+    tar::Archive::new(stream).unpack(out_dir)?;
+    Ok(())
+}
+
+/// Opens `path` decompressed when `name` ends in a compression suffix
+/// (`.gz`, `.xz`, `.bz2`, `.zst`), or as it is otherwise.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened or the zstd decoder cannot
+/// be set up.
+pub fn decompressed_reader(
+    path: &Path,
+    name: &str
+) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+    let file = fs::File::open(path)?;
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let reader: Box<dyn std::io::Read + Send> = match extension.as_str() {
+        "gz" => Box::new(GzDecoder::new(file)),
+        "xz" => Box::new(XzDecoder::new(file)),
+        "bz2" => Box::new(BzDecoder::new(file)),
+        "zst" => Box::new(ZstdDecoder::new(file)?),
+        _ => Box::new(file)
+    };
+    Ok(reader)
+}
+
 /// Exposes the `UTILS.EXTRACT` function to the Lua environment.
 ///
 /// This utility provides a unified interface for downloading and extracting

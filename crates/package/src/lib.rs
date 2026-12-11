@@ -30,5 +30,7 @@ pub mod pool;
 pub mod registry;
 /// ELF binary relocation for portability.
 pub mod relocate;
+/// Declarative recipe sources: fetching, verifying and placing them.
+pub mod sources;
 /// Build-time ELF stripping and debug-information splitting.
 pub mod strip;

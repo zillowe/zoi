@@ -403,6 +403,21 @@ pub fn run_excluding(
     zoi_lua::api::system::add_cmd_util(&lua_fetch, true)
         .map_err(|e| anyhow!(e.to_string()))?;
 
+    // Declared sources are fetched, verified and placed (unpacked) before
+    // prepare(), which may patch them: the bundle carries the result.
+    let source_opts = super::sources::SourceOptions {
+        pkg_lua_dir: pkg_dir,
+        build_dir: fetch_dir.path(),
+        platform: &platform,
+        build_type: Some(bundle_type),
+        quiet: false
+    };
+    let declared_sources =
+        super::sources::applicable(&meta, &platform, Some(bundle_type));
+    let placed_sources =
+        super::sources::fetch_and_place(&declared_sources, &source_opts)?;
+    super::sources::expose(&lua_fetch, &placed_sources)?;
+
     // Reload script in the fetch environment
     lua_fetch.load(&lua_code).exec().map_err(|e| {
         anyhow!(

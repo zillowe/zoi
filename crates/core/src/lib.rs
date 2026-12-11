@@ -23,6 +23,8 @@ pub mod config;
 pub mod delta;
 /// Dependency resolution and management.
 pub mod dependency;
+/// Resumable HTTP downloads with progress reporting.
+pub mod download;
 /// Symbol versions ELF files need and libraries provide.
 pub mod elf_versions;
 /// Management of frozen/locked package states.
@@ -44,6 +46,8 @@ pub mod recorder;
 /// Background services of packages, on systemd, OpenRC, launchd and
 /// Windows.
 pub mod service;
+/// Declarative upstream sources of recipes.
+pub mod source;
 /// Sysroot and installation path management.
 pub mod sysroot;
 /// Core types used across the codebase.

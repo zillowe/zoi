@@ -111,6 +111,11 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
   and the staging directory whose contents become the package archive.
   *STAGING_DIR* is only set in *package*() and *test*().
 
+*SOURCES*::
+  The declared *sources* (see *metadata*), by name: where each was placed
+  in the build directory, the file itself or the directory an archive was
+  unpacked into. Set during builds.
+
 *BUILD_TYPE*::
   The requested build method: `source` or `pre-compiled`. Also exported
   to `cmd` subshells as `$BUILD_TYPE`.
@@ -158,7 +163,8 @@ tag), *alternatives* (a list of `{name, path, link, priority}` entries;
 *extension* (a table with *type* and a *changes* list, for extension
 packages), *alt* (a pointer to an alternative package definition),
 *completions* (optional: a list of `{shell, filename}` entries naming the
-files staged with *zshell*, which Zoi records by itself), and *debug* (see below).
+files staged with *zshell*, which Zoi records by itself), *debug* and
+*sources* (see below).
 *backup* accepts the placeholders `${pkgstore}`, `${usrroot}` and
 `${usrhome}`.
 +
@@ -180,6 +186,37 @@ as `usr/lib/firmware/**`) or the placeholder path (such as
 and no debug sub-package is built. Stripping needs binutils *strip* and
 *objcopy* (overridable with the *STRIP* and *OBJCOPY* environment
 variables); without them Zoi warns and packages the files unstripped.
+
+*sources* lists the upstream files the build needs. Each entry has a
+*url* (a string, or a list of mirrors tried in order; https or http) or a
+*path* (a file or directory beside the recipe; absolute paths, `..` and
+symlinks out of the recipe's directory are refused), and optionally
+*name* (also *filename*: the file name it is saved as, by default the last
+component of the first URL or of the path). *sha512* and/or *sha256* pin
+its digest as hex; one is required for URL sources (there is no `SKIP`).
+*sig* names detached signatures (URLs, paths beside the recipe, or a
+suffix such as `".sig"` appended to every URL), and *keys* the keys one of
+them must be made with: full fingerprints (looked up beside the recipe as
+`keys/pgp/<FINGERPRINT>.asc` or `keys/<FINGERPRINT>.asc`, then in Zoi's
+keyring and built-in keys), key files beside the recipe, inline armored
+keys, URLs, or keyring key names. *sig_decompressed* says the signature
+covers the decompressed file (`.gz`, `.xz`, `.bz2`, `.zst`). *extract*
+(default: `true` for tarballs and `.zip` files) unpacks into the build
+directory, `false` keeps the file, a string unpacks into that
+subdirectory; *keep* also keeps an unpacked archive's file. *platforms*
+and *types* restrict the source to some platforms or build types.
+Unknown fields are an error.
++
+Before *prepare*() runs, Zoi downloads URL sources into
+`~/.cache/zoi/archives/sources/<algo>-<hex>` (reused by later builds and
+required with *--offline*; interrupted downloads resume), checks every
+digest (a mismatch fails the build, naming the expected and actual
+digest), verifies signatures with Sequoia's standard policy (never
+relaxed: a key bound with SHA-1 never verifies, and the recipe should
+drop *sig* and *keys* and rely on the digest), and unpacks or copies each
+source into the build directory. The *SOURCES* table maps each name to
+where it went. *zoi package doctor*, *zoi helper validate* and *zoi
+package lint --recipe* check the field without downloading.
 
 *dependencies*(_table_)::
   Define build-time and runtime requirements with the keys *runtime*,

@@ -222,9 +222,18 @@ pub fn run(
     }
 
     let lua_code = std::fs::read_to_string(package_file)?;
-    validate_lua_functions(&lua_code, &mut report);
+    validate_lua_functions(&lua_code, !package.sources.is_empty(), &mut report);
 
     validate_path_consistency(package_file, &package, &mut report);
+
+    let pkg_dir = super::bundle::package_dir(package_file);
+    for issue in super::sources::check(&package, &pkg_dir) {
+        if issue.error {
+            report.errors.push(issue.message);
+        } else {
+            report.warnings.push(issue.message);
+        }
+    }
 
     Ok(report)
 }
@@ -256,6 +265,8 @@ fn validate_dependency_group(
         validate_dependency_string(dep, context, "optional", report);
     }
 
+    validate_weak_dependencies(group, context, report);
+
     if let types::DependencyGroup::Complex(complex) = group
         && let Some(subs) = &complex.sub_packages
     {
@@ -282,13 +293,74 @@ fn validate_dependency_group(
     }
 }
 
-/// Validates an individual dependency string.
+/// Validates a group's `recommends` and `supplements`: they must parse,
+/// only runtime dependencies have them, and only Zoi packages can be
+/// recommended (another manager's are ignored).
+fn validate_weak_dependencies(
+    group: &types::DependencyGroup,
+    context: &str,
+    report: &mut DoctorReport
+) {
+    let runtime = context.starts_with("runtime");
+    for (bucket, entries) in [
+        ("recommends", group.recommends()),
+        ("supplements", group.supplements())
+    ] {
+        if !entries.is_empty() && !runtime {
+            report.warnings.push(format!(
+                "{context}.{bucket} is ignored: only runtime dependencies can \
+                 be recommended or supplement others."
+            ));
+        }
+        for dep in entries {
+            validate_dependency_string(dep, context, bucket, report);
+            let foreign =
+                dependencies::dependency_terms(dep).into_iter().any(|term| {
+                    dependencies::parse_dependency_string(&term)
+                        .is_ok_and(|d| d.manager != "zoi")
+                });
+            if foreign {
+                report.warnings.push(format!(
+                    "'{dep}' in {context}.{bucket} names another manager's \
+                     package; only Zoi packages are recommended or \
+                     supplemented, so it is ignored."
+                ));
+            }
+        }
+    }
+}
+
+/// Validates an individual dependency string. A boolean dependency
+/// (`(a or b)`, see `zoi_deps::DepExpr`) must be well-formed, and is only
+/// understood in runtime dependencies.
 fn validate_dependency_string(
     dep: &str,
     context: &str,
     bucket: &str,
     report: &mut DoctorReport
 ) {
+    if dependencies::is_rich_dependency(dep) {
+        match dependencies::check_dependency(dep) {
+            Err(err) => report.errors.push(format!(
+                "Invalid dependency '{dep}' in {context}.{bucket}: {err}",
+            )),
+            Ok(warnings) => {
+                if !context.starts_with("runtime") {
+                    report.errors.push(format!(
+                        "Boolean dependency '{dep}' in {context}.{bucket}: \
+                         boolean dependencies are only supported in runtime \
+                         dependencies."
+                    ));
+                }
+                for warning in warnings {
+                    report
+                        .warnings
+                        .push(format!("{context}.{bucket}: {warning}"));
+                }
+            }
+        }
+        return;
+    }
     match dependencies::parse_dependency_string(dep) {
         Err(err) => report.errors.push(format!(
             "Invalid dependency '{dep}' in {context}.{bucket}: {err}",
@@ -409,8 +481,12 @@ fn validate_sub_package_keys(
 }
 
 /// Scans Lua code for expected lifecycle functions and reports missing ones as
-/// warnings.
-fn validate_lua_functions(lua_code: &str, report: &mut DoctorReport) {
+/// warnings. A recipe with `sources` needs no `prepare()` to fetch them.
+fn validate_lua_functions(
+    lua_code: &str,
+    has_sources: bool,
+    report: &mut DoctorReport
+) {
     let has_prepare = Regex::new(r"(?m)\bfunction\s+prepare\s*\(")
         .is_ok_and(|re| re.is_match(lua_code));
     let has_package = Regex::new(r"(?m)\bfunction\s+package\s*\(")
@@ -418,7 +494,7 @@ fn validate_lua_functions(lua_code: &str, report: &mut DoctorReport) {
     let has_test = Regex::new(r"(?m)\bfunction\s+test\s*\(")
         .is_ok_and(|re| re.is_match(lua_code));
 
-    if !has_prepare {
+    if !has_prepare && !has_sources {
         report.warnings.push(
             "No prepare() function detected. Add it if source fetching/setup \
              is needed."

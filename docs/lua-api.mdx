@@ -20,6 +20,7 @@ These variables are automatically available in your script's scope.
 | `STAGING_DIR` | `string` | Absolute path to the staging directory. Only set in `package()` and `test()`.                 |
 | `BUILD_TYPE`  | `string` | The user-requested build method (e.g. `"source"`).                                            |
 | `SUBPKG`      | `string` | The sub-package being packaged (split packages): set in `package()`, `test()`, `uninstall()`. |
+| `SOURCES`     | `table`  | The declared `metadata.sources` by name: where each was placed in `BUILD_DIR` (the file, or the directory an archive was unpacked into). Set during builds. |
 
 ### Metadata evaluation
 
@@ -319,6 +320,18 @@ These top-level functions are used to define the package's structure and behavio
 
 Defines the package's static properties. See [Creating Packages](/docs/zds/zoi/creating-packages#1-metadata) for a full list of fields.
 
+Its `sources` field lists the upstream files the build needs, each with a `url` (or mirror list) or a `path` beside the recipe, a pinned `sha512`/`sha256`, and optionally a detached `sig` with the `keys` that may have made it:
+
+```lua
+sources = {
+  { url = { mirror1 .. "/foo-" .. version .. ".tar.xz", mirror2 .. "/foo-" .. version .. ".tar.xz" },
+    sha512 = "...", sig = ".sig", keys = { "0123...CDEF" } },
+  { path = "patches/fix.patch", extract = false },
+}
+```
+
+Zoi downloads (into a digest-keyed cache that `--offline` builds use), verifies and unpacks them into `BUILD_DIR` before `prepare()`, and records where each went in `SOURCES`. See [Declarative Sources](/docs/zds/zoi/creating-packages#declarative-sources) for every field.
+
 ### `dependencies(table)`
 
 Defines build-time and runtime requirements. See [Dependencies](/docs/zds/zoi/dependencies) for details.
@@ -358,7 +371,7 @@ Zoi calls these functions in a specific order during the build and installation 
 
 ### `prepare(args)`
 
-Runs first to fetch source code or binaries into `BUILD_DIR`. During `zoi package build` it runs while the source bundle (`.zsa`) is made, so whatever it fetches is bundled. It runs once for the whole package: `args.sub` and `SUBPKG` are nil, and the staging paths of `LOCATION` are unavailable, so it must not depend on the sub-package. `ZOI.VERSION`, `ZOI.scope` (the package's default scope) and `BUILD_TYPE` are set.
+Runs first to fetch source code or binaries into `BUILD_DIR`. Declared `metadata.sources` are already fetched, verified and unpacked there when it runs. During `zoi package build` it runs while the source bundle (`.zsa`) is made, so whatever it fetches is bundled. It runs once for the whole package: `args.sub` and `SUBPKG` are nil, and the staging paths of `LOCATION` are unavailable, so it must not depend on the sub-package. `ZOI.VERSION`, `ZOI.scope` (the package's default scope) and `BUILD_TYPE` are set.
 
 ### `build(args)`
 

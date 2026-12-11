@@ -755,6 +755,26 @@ fn build_for_platform(
         skip_prepare = true;
     }
 
+    // Declared sources are fetched, verified and placed before prepare().
+    // A source bundle carries them placed already (and prepared).
+    let source_opts = super::sources::SourceOptions {
+        pkg_lua_dir,
+        build_dir: build_dir.path(),
+        platform,
+        build_type: Some(resolved_build_type.as_str()),
+        quiet
+    };
+    let declared_sources = super::sources::applicable(
+        &pkg_for_meta,
+        platform,
+        Some(resolved_build_type.as_str())
+    );
+    let placed_sources = if skip_prepare {
+        super::sources::layout(&declared_sources, &source_opts)?
+    } else {
+        super::sources::fetch_and_place(&declared_sources, &source_opts)?
+    };
+
     let staging_dir = build_dir.path().join("staging");
     fs::create_dir_all(&staging_dir)?;
 
@@ -848,6 +868,7 @@ fn build_for_platform(
             quiet
         )
         .map_err(|e| anyhow!(e.to_string()))?;
+        super::sources::expose(&lua_shared, &placed_sources)?;
 
         lua_shared
             .load(&lua_code)
@@ -938,6 +959,7 @@ fn build_for_platform(
             lua.globals()
                 .set("PKG", pkg_table)
                 .map_err(|e| anyhow!(e.to_string()))?;
+            super::sources::expose(&lua, &placed_sources)?;
 
             lua.load(&lua_code)
                 .exec()

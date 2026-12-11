@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 
-use crate::pkg::lint::{CHECKS, Finding, Level, lint_archive};
+use crate::pkg::lint::{
+    CHECKS, Finding, Level, lint_archive, lint_recipe_sources
+};
 
 /// The exit status when an archive has errors (or warnings, with `--strict`).
 const EXIT_FINDINGS: i32 = 1;
@@ -19,10 +21,11 @@ const EXIT_FINDINGS: i32 = 1;
 #[derive(clap::Parser, Debug)]
 pub struct LintCommand {
     /// Built `.zpa` archives to check
-    #[arg(required_unless_present = "list")]
+    #[arg(required_unless_present_any = ["list", "recipe"])]
     pub archives: Vec<PathBuf>,
 
-    /// The package's recipe, whose `lint_ignore` waives checks
+    /// The package's recipe, whose `lint_ignore` waives checks and whose
+    /// `sources` are checked too
     #[arg(long)]
     pub recipe: Option<PathBuf>,
 
@@ -115,6 +118,19 @@ pub fn run(cmd: &LintCommand) -> Result<()> {
     let ignore = waived(cmd)?;
     let mut failing = false;
     let mut report = serde_json::Map::new();
+    if let Some(recipe) = &cmd.recipe {
+        let findings = lint_recipe_sources(recipe, &ignore)?;
+        failing |= findings.iter().any(|finding| {
+            finding.level == Level::Error
+                || (cmd.strict && finding.level == Level::Warning)
+        });
+        let name = recipe.display().to_string();
+        if cmd.json {
+            report.insert(name, serde_json::to_value(&findings)?);
+        } else {
+            print_findings(&name, &findings);
+        }
+    }
     for archive in &cmd.archives {
         let findings = lint_archive(archive, &ignore)?;
         failing |= findings.iter().any(|finding| {

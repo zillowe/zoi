@@ -1450,3 +1450,140 @@ pub fn verify_signature_bytes_with_policy(
     verifier.verify_bytes(data)?;
     Ok(())
 }
+
+/// Returns the certificate built into the Zoi binary whose primary key has
+/// the full fingerprint `fingerprint`, if there is one.
+#[must_use]
+pub fn builtin_cert_by_fingerprint(fingerprint: &str) -> Option<Cert> {
+    let wanted = normalize_full_fingerprint(fingerprint)?;
+    BUILTIN_KEYS.iter().find_map(|(_, bytes)| {
+        Cert::from_bytes(bytes)
+            .ok()
+            .filter(|cert| cert.fingerprint().to_hex() == wanted)
+    })
+}
+
+/// A reader made `Sync` by a lock, for Sequoia's streaming verifier, which
+/// asks for `Send + Sync` readers (decompressors are only `Send`).
+struct LockedReader<R>(std::sync::Mutex<R>);
+
+impl<R: std::io::Read> std::io::Read for LockedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read(buf)
+    }
+}
+
+/// Verifies a detached signature over everything `data` yields against
+/// `certs`, streaming (the data can be larger than memory). One good
+/// signature from any of the certificates is enough.
+///
+/// For upstream sources checked by recipes: Sequoia's standard policy
+/// applies (never relaxed), but not [`post_quantum_required`], which is
+/// about Zoi's own chain of trust. On failure, the error says why the
+/// policy rejected a key or the signature when that is the cause (see
+/// [`explain_policy_rejection`]).
+///
+/// # Errors
+///
+/// Returns an error if the signature cannot be parsed, reading the data
+/// fails, or no good signature from the certificates is found.
+pub fn verify_detached_reader<R: std::io::Read + Send>(
+    data: R,
+    signature: &[u8],
+    certs: &[Cert]
+) -> Result<()> {
+    let policy = &StandardPolicy::new();
+    let helper = MultiCertHelper {
+        certs: certs.to_vec(),
+        require_post_quantum: false
+    };
+    let result = DetachedVerifierBuilder::from_bytes(signature)
+        .and_then(|builder| builder.with_policy(policy, None, helper))
+        .and_then(|mut verifier| {
+            verifier.verify_reader(LockedReader(std::sync::Mutex::new(data)))
+        });
+    result.map_err(|e| match explain_policy_rejection(certs, signature) {
+        Some(why) => anyhow!("{e}: {why}"),
+        None => e
+    })
+}
+
+/// Says why Sequoia's standard policy rejects one of `certs` or the
+/// `signature` (typically SHA-1: a key whose self-signatures bind it with
+/// SHA-1, or a signature made with SHA-1), or `None` when the policy has
+/// nothing against them.
+#[must_use]
+pub fn explain_policy_rejection(
+    certs: &[Cert],
+    signature: &[u8]
+) -> Option<String> {
+    use sequoia_openpgp::Packet;
+    use sequoia_openpgp::policy::Policy;
+    use sequoia_openpgp::types::HashAlgorithm;
+
+    let policy = StandardPolicy::new();
+    let mut reasons = Vec::new();
+
+    if let Ok(packets) = sequoia_openpgp::PacketPile::from_bytes(signature) {
+        for packet in packets.descendants() {
+            if let Packet::Signature(sig) = packet
+                && let Err(e) = policy.signature(
+                    sig,
+                    sequoia_openpgp::policy::HashAlgoSecurity::default()
+                )
+            {
+                reasons.push(format!(
+                    "the signature uses {} ({e})",
+                    sig.hash_algo()
+                ));
+            }
+        }
+    }
+
+    for cert in certs {
+        let fpr = cert.fingerprint().to_hex();
+        let sha1_bound = cert
+            .primary_key()
+            .self_signatures()
+            .chain(cert.userids().flat_map(|u| u.self_signatures()))
+            .chain(cert.keys().subkeys().flat_map(|k| k.self_signatures()))
+            .any(|sig| sig.hash_algo() == HashAlgorithm::SHA1);
+        match cert.with_policy(&policy, None) {
+            Err(e) => reasons.push(format!(
+                "key {fpr} is not valid under the policy ({e:#}){}",
+                if sha1_bound {
+                    "; it is bound with SHA-1 self-signatures"
+                } else {
+                    ""
+                }
+            )),
+            Ok(valid) => {
+                let signing_keys =
+                    valid.keys().for_signing().alive().revoked(false).count();
+                if signing_keys == 0 {
+                    reasons.push(format!(
+                        "key {fpr} has no signing key the policy accepts{}",
+                        if sha1_bound {
+                            " (its subkeys are bound with SHA-1)"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+            }
+        }
+    }
+
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}. Zoi verifies with Sequoia's standard policy and never \
+             relaxes it",
+            reasons.join("; ")
+        ))
+    }
+}
