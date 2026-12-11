@@ -15,8 +15,9 @@ categories.workspace = true
 name = "zoi_core"
 
 [package.metadata.cargo-machete]
-# Only here to enable its `prefer-post-quantum` feature for reqwest.
-ignored = ["rustls"]
+# rustls: only here to enable its `prefer-post-quantum` feature for reqwest.
+# dotenvy: a build dependency (build.rs), which cargo-machete does not scan.
+ignored = ["rustls", "dotenvy"]
 
 [build-dependencies]
 dotenvy.workspace = true

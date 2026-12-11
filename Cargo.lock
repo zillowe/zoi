@@ -4688,7 +4688,6 @@ dependencies = [
  "zoi-rs",
  "zoi-system",
  "zoi-transaction",
- "zoi-uninstall",
 ]
 
 [[package]]
@@ -4757,7 +4756,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "walkdir 3.1.0",
- "yaml_serde",
  "zoi-core",
  "zoi-db",
  "zoi-deps",

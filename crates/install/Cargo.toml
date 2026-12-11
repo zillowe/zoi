@@ -48,7 +48,6 @@ walkdir.workspace = true
 zstd.workspace = true
 spdx.workspace = true
 reqwest.workspace = true
-serde_yaml.workspace = true
 mlua.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -24,7 +24,6 @@ zoi-system.workspace = true
 zoi-transaction.workspace = true
 zoi-db.workspace = true
 zoi-resolver.workspace = true
-zoi-uninstall.workspace = true
 anyhow.workspace = true
 nix.workspace = true
 clap.workspace = true
