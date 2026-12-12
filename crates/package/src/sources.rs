@@ -874,12 +874,28 @@ pub fn check(pkg: &Package, pkg_lua_dir: &Path) -> Vec<SourceIssue> {
             match load_key(spec, None, pkg_lua_dir) {
                 Ok(certs) => {
                     for cert in &certs {
-                        if let Some(why) =
-                            zoi_core::pgp::explain_policy_rejection(
-                                std::slice::from_ref(cert),
-                                &[]
-                            )
+                        let Some(why) = zoi_core::pgp::explain_policy_rejection(
+                            std::slice::from_ref(cert),
+                            &[]
+                        ) else {
+                            continue;
+                        };
+                        // A signature verifies as of when it was made, which
+                        // is unknown here: a key that was valid at some point
+                        // and has expired since still verifies the signatures
+                        // it made before, so only the build can tell. A key
+                        // bound with SHA-1 does not: fetching refuses it
+                        // outright.
+                        let sha1 = why.contains("SHA1") || why.contains("SHA-1");
+                        if !sha1 && zoi_core::pgp::ever_valid_for_signing(cert)
                         {
+                            warnings.push(format!(
+                                "sources: '{name}': key {} is not valid today \
+                                 ({why}); signatures made while it was valid \
+                                 still verify, and the build checks them",
+                                cert.fingerprint()
+                            ));
+                        } else {
                             error(format!(
                                 "sources: '{name}': signatures from key {} \
                                  never verify: {why}.{}",

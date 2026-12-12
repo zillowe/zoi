@@ -627,6 +627,56 @@ end
     assert_eq!(hits_of(&hits, "/tool-2.0.tar.gz"), 1);
 }
 
+#[test]
+fn an_expired_key_is_only_a_warning_in_doctor() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path();
+
+    // Valid for a day, two days ago: the signatures it made back then still
+    // verify, so doctor cannot call it unusable.
+    let day = std::time::Duration::from_secs(86_400);
+    let created = std::time::SystemTime::now() - 2 * day;
+    let cert = openpgp::cert::CertBuilder::general_purpose([
+        "Upstream <u@example.org>"
+    ])
+    .set_creation_time(created)
+    .set_validity_period(day)
+    .generate()
+    .expect("generate an expiring certificate")
+    .0;
+    let fpr = cert.fingerprint().to_hex();
+    fs::create_dir_all(dir.join("keys/pgp")).expect("mkdir");
+    fs::write(dir.join(format!("keys/pgp/{fpr}.asc")), armored(&cert))
+        .expect("write key");
+
+    let recipe = dir.join("r.pkg.lua");
+    fs::write(
+        &recipe,
+        format!(
+            r#"
+metadata({{
+  name = "r", repo = "community", version = "1.0",
+  description = "r", license = "MIT",
+  maintainer = {{ name = "x", email = "x@example.org" }},
+  types = {{ "source" }},
+  sources = {{ {{ url = "https://example.org/r.bin",
+                 sha512 = "{digest}", sig = ".sig",
+                 keys = {{ "{fpr}" }} }} }},
+}})
+"#,
+            digest = "ab".repeat(64)
+        )
+    )
+    .expect("write recipe");
+    let report =
+        zoi::pkg::package::doctor::run(&recipe, None, None).expect("doctor");
+    let errors = report.errors.join("\n");
+    assert!(!errors.contains(&fpr), "{errors}");
+    let warnings = report.warnings.join("\n");
+    assert!(warnings.contains("not valid today"), "{warnings}");
+}
+
 /// A real upstream key (iwd's, Marcel Holtmann's) whose self-signatures use
 /// SHA-1, which Sequoia's standard policy rejects.
 const SHA1_BOUND_KEY: &str = include_str!("assets/sha1-bound-key.asc");

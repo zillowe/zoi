@@ -1511,6 +1511,32 @@ pub fn verify_detached_reader<R: std::io::Read + Send>(
     })
 }
 
+/// Whether `cert` had a signing key Sequoia's standard policy accepts at
+/// some point: at one of its self-signatures' creation times (the moments
+/// its validity can change).
+///
+/// A signature is verified at the time it was made, so a key that has
+/// expired since still verifies signatures made while it was valid. A check
+/// without the signature cannot tell when it was made; this tells it whether
+/// any signature could verify at all.
+#[must_use]
+pub fn ever_valid_for_signing(cert: &Cert) -> bool {
+    let policy = StandardPolicy::new();
+    let mut times = std::iter::once(cert.primary_key().key().creation_time())
+        .chain(
+            cert.primary_key()
+                .self_signatures()
+                .chain(cert.userids().flat_map(|u| u.self_signatures()))
+                .chain(cert.keys().subkeys().flat_map(|k| k.self_signatures()))
+                .filter_map(|sig| sig.signature_creation_time())
+        );
+    times.any(|time| {
+        cert.with_policy(&policy, Some(time)).is_ok_and(|valid| {
+            valid.keys().for_signing().alive().revoked(false).next().is_some()
+        })
+    })
+}
+
 /// Says why Sequoia's standard policy rejects one of `certs` or the
 /// `signature` (typically SHA-1: a key whose self-signatures bind it with
 /// SHA-1, or a signature made with SHA-1), or `None` when the policy has
