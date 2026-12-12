@@ -635,7 +635,7 @@ fn an_expired_key_is_only_a_warning_in_doctor() {
 
     // Valid for a day, two days ago: the signatures it made back then still
     // verify, so doctor cannot call it unusable.
-    let day = std::time::Duration::from_secs(86_400);
+    let day = std::time::Duration::from_hours(24);
     let created = std::time::SystemTime::now() - 2 * day;
     let cert = openpgp::cert::CertBuilder::general_purpose([
         "Upstream <u@example.org>"

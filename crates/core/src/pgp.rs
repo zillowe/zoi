@@ -1532,7 +1532,13 @@ pub fn ever_valid_for_signing(cert: &Cert) -> bool {
         );
     times.any(|time| {
         cert.with_policy(&policy, Some(time)).is_ok_and(|valid| {
-            valid.keys().for_signing().alive().revoked(false).next().is_some()
+            valid
+                .keys()
+                .for_signing()
+                .alive()
+                .revoked(false)
+                .next()
+                .is_some()
         })
     })
 }

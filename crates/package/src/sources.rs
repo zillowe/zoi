@@ -886,7 +886,8 @@ pub fn check(pkg: &Package, pkg_lua_dir: &Path) -> Vec<SourceIssue> {
                         // it made before, so only the build can tell. A key
                         // bound with SHA-1 does not: fetching refuses it
                         // outright.
-                        let sha1 = why.contains("SHA1") || why.contains("SHA-1");
+                        let sha1 =
+                            why.contains("SHA1") || why.contains("SHA-1");
                         if !sha1 && zoi_core::pgp::ever_valid_for_signing(cert)
                         {
                             warnings.push(format!(
