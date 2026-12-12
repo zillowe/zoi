@@ -34,16 +34,13 @@ pub fn conflict_entry_matches(
     };
     let names_package = match target.strip_prefix('@') {
         Some(qualified) => qualified.rsplit_once('/').is_some_and(
-            |(entry_repo, entry_name)| {
-                entry_repo == repo && entry_name == name
-            }
+            |(entry_repo, entry_name)| entry_repo == repo && entry_name == name
         ),
         None => target == name
     };
     names_package
-        && entry_sub.is_none_or(|entry_sub| {
-            sub.is_none_or(|sub| sub == entry_sub)
-        })
+        && entry_sub
+            .is_none_or(|entry_sub| sub.is_none_or(|sub| sub == entry_sub))
 }
 
 /// Whether `entry` is a plain package name (no repository, no
@@ -110,11 +107,9 @@ pub fn get_conflicts(
             continue;
         }
         let names_this = p.conflicts.as_ref().is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| {
-                    conflict_entry_matches(entry, &pkg.repo, &pkg.name, sub)
-                })
+            entries.iter().any(|entry| {
+                conflict_entry_matches(entry, &pkg.repo, &pkg.name, sub)
+            })
         });
         if names_this {
             conflict_messages.push(format!(

@@ -138,7 +138,12 @@ fn conflict_entries_can_name_a_sub_package() {
         Some("legacy")
     ));
     // A package installed whole (before it was split) contains main.
-    assert!(conflict_entry_matches("iptables:main", "core", "iptables", None));
+    assert!(conflict_entry_matches(
+        "iptables:main",
+        "core",
+        "iptables",
+        None
+    ));
     assert!(!conflict_entry_matches(
         "iptables:main",
         "core",
@@ -154,8 +159,18 @@ fn conflict_entries_can_name_a_repository() {
     assert!(conflict_entry_matches("rust", "zillowe", "rust", None));
     // `@repo/name` only the one in that repository.
     assert!(conflict_entry_matches("@core/rust", "core", "rust", None));
-    assert!(!conflict_entry_matches("@core/rust", "zillowe", "rust", None));
-    assert!(!conflict_entry_matches("@core/rust", "core", "rustup", None));
+    assert!(!conflict_entry_matches(
+        "@core/rust",
+        "zillowe",
+        "rust",
+        None
+    ));
+    assert!(!conflict_entry_matches(
+        "@core/rust",
+        "core",
+        "rustup",
+        None
+    ));
     // Nested repositories split at the last `/`.
     assert!(conflict_entry_matches(
         "@core/perl/yaml-tiny",
