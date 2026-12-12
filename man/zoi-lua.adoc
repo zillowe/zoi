@@ -140,7 +140,8 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
   sub-package names to their own *bins*, *provides*, *conflicts* and
   *backup*, which otherwise apply to every sub-package), *type*
   (`package`, `app`, `collection`, or `extension`), *conflicts* (package
-  names, or `name:sub` for one sub-package; checked both ways), *replaces*
+  names in any repository, or `@repo/name` for the one in that repository;
+  `:sub` after either for one sub-package; checked both ways), *replaces*
   (packages this one replaces after a move, rename or merge: IDs with an
   optional version range, such as `@core/perl-error<=0.17031`; *zoi update*
   moves installed ones to this package and their old IDs resolve to it),

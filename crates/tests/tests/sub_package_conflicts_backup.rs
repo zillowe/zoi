@@ -1,5 +1,6 @@
 //! Sub-packages declaring their own `conflicts` and `backup`, and conflict
-//! entries naming a sub-package (`name:sub`).
+//! entries naming a sub-package (`name:sub`) or a repository
+//! (`@repo/name`).
 
 use std::fs;
 
@@ -119,23 +120,76 @@ fn sub_conflicts_and_sub_backup_narrow_each_sub_package() {
 fn conflict_entries_can_name_a_sub_package() {
     assert!(conflict_entry_matches(
         "iptables",
+        "core",
         "iptables",
         Some("legacy")
     ));
-    assert!(conflict_entry_matches("iptables", "iptables", None));
+    assert!(conflict_entry_matches("iptables", "core", "iptables", None));
     assert!(conflict_entry_matches(
         "iptables:main",
+        "core",
         "iptables",
         Some("main")
     ));
     assert!(!conflict_entry_matches(
         "iptables:main",
+        "core",
         "iptables",
         Some("legacy")
     ));
     // A package installed whole (before it was split) contains main.
-    assert!(conflict_entry_matches("iptables:main", "iptables", None));
-    assert!(!conflict_entry_matches("iptables:main", "nftables", None));
+    assert!(conflict_entry_matches("iptables:main", "core", "iptables", None));
+    assert!(!conflict_entry_matches(
+        "iptables:main",
+        "core",
+        "nftables",
+        None
+    ));
+}
+
+#[test]
+fn conflict_entries_can_name_a_repository() {
+    // A plain name matches that name in every repository.
+    assert!(conflict_entry_matches("rust", "core", "rust", None));
+    assert!(conflict_entry_matches("rust", "zillowe", "rust", None));
+    // `@repo/name` only the one in that repository.
+    assert!(conflict_entry_matches("@core/rust", "core", "rust", None));
+    assert!(!conflict_entry_matches("@core/rust", "zillowe", "rust", None));
+    assert!(!conflict_entry_matches("@core/rust", "core", "rustup", None));
+    // Nested repositories split at the last `/`.
+    assert!(conflict_entry_matches(
+        "@core/perl/yaml-tiny",
+        "core/perl",
+        "yaml-tiny",
+        None
+    ));
+    assert!(!conflict_entry_matches(
+        "@core/perl/yaml-tiny",
+        "core",
+        "yaml-tiny",
+        None
+    ));
+    // With a sub-package.
+    assert!(conflict_entry_matches(
+        "@core/iptables:main",
+        "core",
+        "iptables",
+        Some("main")
+    ));
+    assert!(!conflict_entry_matches(
+        "@core/iptables:main",
+        "core",
+        "iptables",
+        Some("legacy")
+    ));
+    assert!(!conflict_entry_matches(
+        "@core/iptables:main",
+        "extra",
+        "iptables",
+        Some("main")
+    ));
+    // No repository: never matches.
+    assert!(!conflict_entry_matches("@rust", "core", "rust", None));
 }
 
 #[test]
@@ -177,6 +231,40 @@ fn conflicts_are_checked_both_ways() {
             .any(|m| m.contains("Installed package 'other'")),
         "a whole install contains every sub-package: {found:?}"
     );
+}
+
+#[test]
+fn repository_qualified_conflicts_skip_other_repositories() {
+    let pkg = parse(r#"conflicts = { "@extra/nftables" },"#);
+
+    // Its own entry: only extra's nftables.
+    let mut extra_nftables = manifest("nftables", None);
+    extra_nftables.repo = "extra".to_string();
+    let found = get_conflicts(&pkg, None, &[extra_nftables]).expect("ok");
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("installed package 'nftables'")),
+        "{found:?}"
+    );
+    let core_nftables = manifest("nftables", None);
+    let found = get_conflicts(&pkg, None, &[core_nftables]).expect("ok");
+    assert!(found.is_empty(), "{found:?}");
+
+    // An installed package's entry: only core's iptables.
+    let mut names_core = manifest("other", None);
+    names_core.conflicts = Some(vec!["@core/iptables".to_string()]);
+    let found = get_conflicts(&pkg, None, &[names_core]).expect("ok");
+    assert!(
+        found
+            .iter()
+            .any(|m| m.contains("Installed package 'other'")),
+        "{found:?}"
+    );
+    let mut names_extra = manifest("other", None);
+    names_extra.conflicts = Some(vec!["@extra/iptables".to_string()]);
+    let found = get_conflicts(&pkg, None, &[names_extra]).expect("ok");
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]

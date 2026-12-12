@@ -12,24 +12,44 @@ use zoi_db as db;
 
 use crate::resolver::InstallNode;
 
-/// Whether the `conflicts` entry `entry` names the package `name` with
-/// sub-package `sub`.
+/// Whether the `conflicts` entry `entry` names the package `name` of
+/// repository `repo` with sub-package `sub`.
 ///
-/// A plain `name` matches every sub-package of that package. `name:sub`
-/// matches only that sub-package, and also a package installed whole
-/// (`sub` is `None`, e.g. before it was split), which contains it.
+/// A plain `name` matches a package of that name in any repository;
+/// `@repo/name` (e.g. `@core/rust`, `@core/perl/yaml-tiny`) only the one in
+/// `repo`. Either matches every sub-package of that package, unless followed
+/// by `:sub`: that matches only that sub-package, and also a package
+/// installed whole (`sub` is `None`, e.g. before it was split), which
+/// contains it.
 #[must_use]
 pub fn conflict_entry_matches(
     entry: &str,
+    repo: &str,
     name: &str,
     sub: Option<&str>
 ) -> bool {
-    match entry.split_once(':') {
-        Some((entry_name, entry_sub)) => {
-            entry_name == name && sub.is_none_or(|s| s == entry_sub)
-        }
-        None => entry == name
-    }
+    let (target, entry_sub) = match entry.split_once(':') {
+        Some((target, entry_sub)) => (target, Some(entry_sub)),
+        None => (entry, None)
+    };
+    let names_package = match target.strip_prefix('@') {
+        Some(qualified) => qualified.rsplit_once('/').is_some_and(
+            |(entry_repo, entry_name)| {
+                entry_repo == repo && entry_name == name
+            }
+        ),
+        None => target == name
+    };
+    names_package
+        && entry_sub.is_none_or(|entry_sub| {
+            sub.is_none_or(|sub| sub == entry_sub)
+        })
+}
+
+/// Whether `entry` is a plain package name (no repository, no
+/// sub-package), which may also name a command found on the host.
+fn is_plain_name(entry: &str) -> bool {
+    !entry.contains(':') && !entry.starts_with('@')
 }
 
 /// `name` or `name:sub`, for messages.
@@ -65,6 +85,7 @@ pub fn get_conflicts(
                 !is_self(p)
                     && conflict_entry_matches(
                         entry,
+                        &p.repo,
                         &p.name,
                         p.sub_package.as_deref()
                     )
@@ -75,7 +96,7 @@ pub fn get_conflicts(
                     "Package '{this}' conflicts with installed package '{}'.",
                     display_name(&p.name, p.sub_package.as_deref())
                 ));
-            } else if !entry.contains(':') && utils::command_exists(entry) {
+            } else if is_plain_name(entry) && utils::command_exists(entry) {
                 conflict_messages.push(format!(
                     "Package '{this}' conflicts with existing command \
                      '{entry}' on your system."
@@ -91,7 +112,9 @@ pub fn get_conflicts(
         let names_this = p.conflicts.as_ref().is_some_and(|entries| {
             entries
                 .iter()
-                .any(|entry| conflict_entry_matches(entry, &pkg.name, sub))
+                .any(|entry| {
+                    conflict_entry_matches(entry, &pkg.repo, &pkg.name, sub)
+                })
         });
         if names_this {
             conflict_messages.push(format!(
@@ -149,14 +172,14 @@ pub fn get_transaction_conflicts(
             }
             let a_name = display_name(&a.name, *a_sub);
             let b_name = display_name(&b.name, *b_sub);
-            let names = |from: &types::Package, name: &str, sub| {
+            let names = |from: &types::Package, to: &types::Package, sub| {
                 from.conflicts.as_ref().is_some_and(|entries| {
-                    entries
-                        .iter()
-                        .any(|entry| conflict_entry_matches(entry, name, sub))
+                    entries.iter().any(|entry| {
+                        conflict_entry_matches(entry, &to.repo, &to.name, sub)
+                    })
                 })
             };
-            if names(a, &b.name, *b_sub) || names(b, &a.name, *a_sub) {
+            if names(a, b, *b_sub) || names(b, a, *a_sub) {
                 messages.push(format!(
                     "Packages '{a_name}' and '{b_name}' conflict and are both \
                      being installed."
