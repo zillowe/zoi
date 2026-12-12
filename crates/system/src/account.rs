@@ -202,6 +202,14 @@ impl PasswdEntry {
     }
 }
 
+/// Today, as the days since 1970-01-01 that `/etc/shadow` counts in.
+fn days_since_epoch() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (secs / 86_400).to_string()
+}
+
 /// A single parsed line of `/etc/shadow`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShadowEntry {
@@ -292,9 +300,10 @@ impl ShadowEntry {
             name: name.to_string(),
             hash: hash
                 .map_or_else(|| "!".into(), std::string::ToString::to_string),
-            // Days since the epoch. `0` is conventional for a just-created
-            // account and tells `chage` the password has never changed.
-            last_change: "0".into(),
+            // The password was set today. `0` would mean "must change at
+            // next login" (shadow(5)), which would throw away the password
+            // the user just chose, at their first login.
+            last_change: days_since_epoch(),
             min: "0".into(),
             max: "99999".into(),
             warn: "7".into(),
@@ -851,6 +860,7 @@ fn ensure_user(
                 && slot.hash != *hash
             {
                 slot.hash.clone_from(hash);
+                slot.last_change = days_since_epoch();
                 push_unique(&mut report.updated_users, name);
             }
         }
@@ -1479,6 +1489,14 @@ mod tests {
             shadow.contains(&format!("alice:{hash}:")),
             "hash not stored verbatim"
         );
+        // The last change is today, not 0 ("must change at next login").
+        let last_change = shadow
+            .lines()
+            .find(|line| line.starts_with("alice:"))
+            .and_then(|line| line.split(':').nth(2))
+            .expect("alice's shadow entry");
+        assert_eq!(last_change, days_since_epoch());
+        assert_ne!(last_change, "0");
     }
 
     #[test]
