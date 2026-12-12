@@ -9,17 +9,17 @@ Zoi provides a rich Lua environment for defining packages. This page serves as a
 
 These variables are automatically available in your script's scope.
 
-| Variable      | Type     | Description                                                                                   |
-| ------------- | -------- | --------------------------------------------------------------------------------------------- |
-| `SYSTEM`      | `table`  | Information about the host system.                                                            |
-| `ZOI`         | `table`  | Information about the Zoi environment.                                                        |
-| `ZOI.scope`   | `string` | The currently requested installation scope (e.g. `"user"`).                                   |
-| `LOCATION`    | `table`  | Absolute paths for common package locations (also `ZOI.LOCATION`).                            |
-| `PKG`         | `table`  | A table populated from your `metadata{...}` fields.                                           |
-| `BUILD_DIR`   | `string` | Absolute path to the temporary build directory (read-only info; assigning it has no effect).  |
-| `STAGING_DIR` | `string` | Absolute path to the staging directory. Only set in `package()` and `test()`.                 |
-| `BUILD_TYPE`  | `string` | The user-requested build method (e.g. `"source"`).                                            |
-| `SUBPKG`      | `string` | The sub-package being packaged (split packages): set in `package()`, `test()`, `uninstall()`. |
+| Variable      | Type     | Description                                                                                                                                                 |
+| ------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SYSTEM`      | `table`  | Information about the host system.                                                                                                                          |
+| `ZOI`         | `table`  | Information about the Zoi environment.                                                                                                                      |
+| `ZOI.scope`   | `string` | The currently requested installation scope (e.g. `"user"`).                                                                                                 |
+| `LOCATION`    | `table`  | Absolute paths for common package locations (also `ZOI.LOCATION`).                                                                                          |
+| `PKG`         | `table`  | A table populated from your `metadata{...}` fields.                                                                                                         |
+| `BUILD_DIR`   | `string` | Absolute path to the temporary build directory (read-only info; assigning it has no effect).                                                                |
+| `STAGING_DIR` | `string` | Absolute path to the staging directory. Only set in `package()` and `test()`.                                                                               |
+| `BUILD_TYPE`  | `string` | The user-requested build method (e.g. `"source"`).                                                                                                          |
+| `SUBPKG`      | `string` | The sub-package being packaged (split packages): set in `package()`, `test()`, `uninstall()`.                                                               |
 | `SOURCES`     | `table`  | The declared `metadata.sources` by name: where each was placed in `BUILD_DIR` (the file, or the directory an archive was unpacked into). Set during builds. |
 
 ### Metadata evaluation
@@ -142,13 +142,13 @@ The destination path is determined by the installation scope:
 
 Stages a shell completion file for a specific shell. The file is copied to `${pkgstore}/shell/{shell}/{filename}`, and installing the package links it straight into the directory that shell reads completions from (`$XDG_DATA_HOME` is honoured for `~/.local/share`):
 
-| Shell  | User scope                                                     | System scope                                                                  |
-| :----- | :------------------------------------------------------------- | :---------------------------------------------------------------------------- |
-| bash   | `~/.local/share/bash-completion/completions/`                  | `/usr/share/bash-completion/completions/`                                     |
-| zsh    | `~/.local/share/zoi/pkgs/shell/zsh/` (add it to `$fpath`)      | `/usr/share/zsh/site-functions/`                                              |
-| fish   | `~/.local/share/fish/vendor_completions.d/`                    | `/usr/share/fish/vendor_completions.d/`                                       |
-| elvish | `~/.local/share/zoi/pkgs/shell/elvish/`                        | `/usr/share/elvish/lib/`                                                      |
-| other  | `~/.local/share/zoi/pkgs/shell/<shell>/`                       | `/usr/local/share/zoi/completions/<shell>/` (`/usr/share/...` on ZoiOS)       |
+| Shell  | User scope                                                | System scope                                                            |
+| :----- | :-------------------------------------------------------- | :---------------------------------------------------------------------- |
+| bash   | `~/.local/share/bash-completion/completions/`             | `/usr/share/bash-completion/completions/`                               |
+| zsh    | `~/.local/share/zoi/pkgs/shell/zsh/` (add it to `$fpath`) | `/usr/share/zsh/site-functions/`                                        |
+| fish   | `~/.local/share/fish/vendor_completions.d/`               | `/usr/share/fish/vendor_completions.d/`                                 |
+| elvish | `~/.local/share/zoi/pkgs/shell/elvish/`                   | `/usr/share/elvish/lib/`                                                |
+| other  | `~/.local/share/zoi/pkgs/shell/<shell>/`                  | `/usr/local/share/zoi/completions/<shell>/` (`/usr/share/...` on ZoiOS) |
 
 Zoi keeps the file's name, so name it the way the shell looks completions up: `<command>` (or `<command>.bash`) for bash, `_<command>` for zsh, `<command>.fish` for fish. The links are recorded as the package's installed files: uninstalling removes them, a file another package (or the user) already has there is a conflict, and rollback links the stored version's completions again. Of a split package, each sub-package links only its own files.
 

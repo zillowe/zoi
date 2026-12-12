@@ -169,8 +169,8 @@ Accounts are written directly to `/etc/passwd`, `/etc/shadow`, `/etc/group` and
 
 Manages system groups.
 
-| Field | Type     | Description                                                                                                                     |
-| :---- | :------- | :------------------------------------------------------------------------------------------------------------------------------ |
+| Field | Type     | Description                                                                                                                    |
+| :---- | :------- | :----------------------------------------------------------------------------------------------------------------------------- |
 | `gid` | `number` | Group ID for a new group (optional; else the lowest free one from 1000). It is an error if another group already has this GID. |
 
 ```lua
@@ -285,18 +285,18 @@ changed and exits with an error listing every part that was not applied.
 What an apply did is recorded in `/var/lib/zoi/applied-state.json`, and the next
 apply undoes what the configuration no longer declares:
 
-| Removed from `system.lua`                       | What happens                                                                                                                   |
-| :---------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------- |
-| `hostname`                                      | `/etc/hostname` is removed, and Zoi's block in `/etc/hosts`.                                                                   |
-| `timezone`                                      | `/etc/localtime` is removed (the system uses UTC).                                                                             |
-| `locale`, `locales`, `locale_settings`          | `/etc/locale.conf` is removed, and Zoi's block in `/etc/locale.gen`.                                                           |
-| `keymap`, `console_font`                        | `/etc/vconsole.conf` is removed.                                                                                               |
-| `keyboard`                                      | `/etc/X11/xorg.conf.d/00-keyboard.conf` is removed.                                                                            |
-| `network = "networkd"` (removed, or `"none"`)   | `/etc/systemd/network/20-wired.network` is removed, `/etc/resolv.conf` too while it points at systemd-resolved's stub, and systemd-networkd and systemd-resolved are disabled. Configure networking some other way first. |
-| `ntp = true`                                    | systemd-timesyncd is disabled.                                                                                                 |
-| a `services({...})` entry with `enable = true`  | The unit is disabled.                                                                                                          |
-| a user or group Zoi created                     | It is removed; a user's home directory is kept.                                                                                |
-| `filesystems({...})`                            | Nothing: `/etc/fstab` is left as it is.                                                                                        |
-| a package                                       | It is uninstalled if you installed it directly (not as a dependency).                                                          |
+| Removed from `system.lua`                      | What happens                                                                                                                                                                                                              |
+| :--------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `hostname`                                     | `/etc/hostname` is removed, and Zoi's block in `/etc/hosts`.                                                                                                                                                              |
+| `timezone`                                     | `/etc/localtime` is removed (the system uses UTC).                                                                                                                                                                        |
+| `locale`, `locales`, `locale_settings`         | `/etc/locale.conf` is removed, and Zoi's block in `/etc/locale.gen`.                                                                                                                                                      |
+| `keymap`, `console_font`                       | `/etc/vconsole.conf` is removed.                                                                                                                                                                                          |
+| `keyboard`                                     | `/etc/X11/xorg.conf.d/00-keyboard.conf` is removed.                                                                                                                                                                       |
+| `network = "networkd"` (removed, or `"none"`)  | `/etc/systemd/network/20-wired.network` is removed, `/etc/resolv.conf` too while it points at systemd-resolved's stub, and systemd-networkd and systemd-resolved are disabled. Configure networking some other way first. |
+| `ntp = true`                                   | systemd-timesyncd is disabled.                                                                                                                                                                                            |
+| a `services({...})` entry with `enable = true` | The unit is disabled.                                                                                                                                                                                                     |
+| a user or group Zoi created                    | It is removed; a user's home directory is kept.                                                                                                                                                                           |
+| `filesystems({...})`                           | Nothing: `/etc/fstab` is left as it is.                                                                                                                                                                                   |
+| a package                                      | It is uninstalled if you installed it directly (not as a dependency).                                                                                                                                                     |
 
 A setting that is still present but invalid keeps what an earlier apply wrote.

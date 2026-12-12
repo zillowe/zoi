@@ -65,22 +65,22 @@ end)
 
 Hooks allow you to intercept Zoi's core operations. This is useful for auditing, logging, or extending Zoi's behavior.
 
-| Hook                       | Argument   | Trigger Point                                                                             |
-| :------------------------- | :--------- | :---------------------------------------------------------------------------------------- |
-| `on_pre_install`           | `pkg`      | Before a package installation starts.                                                     |
-| `on_post_install`          | `manifest` | After a package is successfully installed.                                                |
-| `on_pre_uninstall`         | `manifest` | Before a package is removed.                                                              |
-| `on_post_uninstall`        | `manifest` | After a package is removed.                                                               |
-| `on_pre_extension_add`     | `pkg`      | Before an extension is applied.                                                           |
-| `on_post_extension_add`    | `manifest` | After an extension is successfully applied.                                               |
-| `on_pre_extension_remove`  | `manifest` | Before an extension is reverted.                                                          |
-| `on_post_extension_remove` | `manifest` | After an extension is reverted.                                                           |
-| `on_pre_create`            | `pkg`      | Before building/creating an app from a template.                                          |
-| `on_post_create`           | `pkg`      | After the app is successfully created.                                                    |
-| `on_pre_sync`              | None       | Before the package database is updated.                                                   |
-| `on_post_sync`             | None       | After the package database sync is complete.                                              |
-| `on_rollback`              | None       | When a rollback operation is triggered.                                                   |
-| `on_resolve_shim_version`  | `bin_name` | When a Zoi shim is executed. Return a version string to override.                         |
+| Hook                       | Argument   | Trigger Point                                                                                                                |
+| :------------------------- | :--------- | :--------------------------------------------------------------------------------------------------------------------------- |
+| `on_pre_install`           | `pkg`      | Before a package installation starts.                                                                                        |
+| `on_post_install`          | `manifest` | After a package is successfully installed.                                                                                   |
+| `on_pre_uninstall`         | `manifest` | Before a package is removed.                                                                                                 |
+| `on_post_uninstall`        | `manifest` | After a package is removed.                                                                                                  |
+| `on_pre_extension_add`     | `pkg`      | Before an extension is applied.                                                                                              |
+| `on_post_extension_add`    | `manifest` | After an extension is successfully applied.                                                                                  |
+| `on_pre_extension_remove`  | `manifest` | Before an extension is reverted.                                                                                             |
+| `on_post_extension_remove` | `manifest` | After an extension is reverted.                                                                                              |
+| `on_pre_create`            | `pkg`      | Before building/creating an app from a template.                                                                             |
+| `on_post_create`           | `pkg`      | After the app is successfully created.                                                                                       |
+| `on_pre_sync`              | None       | Before the package database is updated.                                                                                      |
+| `on_post_sync`             | None       | After the package database sync is complete.                                                                                 |
+| `on_rollback`              | None       | When a rollback operation is triggered.                                                                                      |
+| `on_resolve_shim_version`  | `bin_name` | When a Zoi shim is executed. Return a version string to override.                                                            |
 | `on_project_install`       | None       | Triggered by `zoi install` with no package names in a directory without `zoi.lua`. Return `true` to handle the installation. |
 
 ---

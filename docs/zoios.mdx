@@ -7,9 +7,9 @@ ZoiOS (and its reference implementation, Parlex Linux) features a declarative sy
 
 <Callout type="warn">
   The `zoi system` commands that manage the running machine (`apply`, `list`,
-  `status`, `rollback`, `snapshot`, `pin`, `unpin`) are **only available on ZoiOS-based
-  systems**. `zoi system secret` and `zoi system distro` work anywhere, so a
-  ZoiOS system can be built from another Linux distribution.
+  `status`, `rollback`, `snapshot`, `pin`, `unpin`) are **only available on
+  ZoiOS-based systems**. `zoi system secret` and `zoi system distro` work
+  anywhere, so a ZoiOS system can be built from another Linux distribution.
 </Callout>
 
 ## The `zoi system` Command
@@ -268,12 +268,12 @@ When `/` is a btrfs subvolume and a snapshots subvolume is mounted at `/.snapsho
 - before `zoi system apply` and `zoi system rollback` (the snapshot is recorded in the generation);
 - before system-scope `zoi install`, `zoi update` and `zoi uninstall`, one per command, as the `snapshots` setting of `/etc/zoi/config.yaml` asks.
 
-| `snapshots`          | Snapshot before                                      |
-| -------------------- | ---------------------------------------------------- |
-| `upgrades` (default) | apply, rollbacks and system updates                  |
-| `auto`               | every system change: also installs and uninstalls    |
-| `apply-only`         | apply and rollbacks                                  |
-| `off`                | nothing (`zoi system snapshot create` still works)   |
+| `snapshots`          | Snapshot before                                    |
+| -------------------- | -------------------------------------------------- |
+| `upgrades` (default) | apply, rollbacks and system updates                |
+| `auto`               | every system change: also installs and uninstalls  |
+| `apply-only`         | apply and rollbacks                                |
+| `off`                | nothing (`zoi system snapshot create` still works) |
 
 A snapshot is a read-only `/.snapshots/<n>/snapshot` with its record in `/.snapshots/<n>/info.json`: what it was taken before, the generation and transactions that followed, and the newest installed kernel. Only `/` is in it: `/home`, `/var/log`, `/var/cache` are their own subvolumes, and `/boot` is the EFI partition. The package database, generations and `/etc` are in `/`, so they roll back with it. As many snapshots are kept as generations ([`system_generations_limit`](/docs/zds/zoi/config)); the oldest unpinned ones are deleted, never the one the system runs from.
 
@@ -299,11 +299,11 @@ paths:
 The bootloader is taken from `bootloader.type` in `system.lua`, or detected from
 the filesystem when unset:
 
-| Type           | Notes                                                                                                        |
-| -------------- | ------------------------------------------------------------------------------------------------------------ |
-| `systemd-boot` | One `.conf` per kernel in `/boot/loader/entries`. The ESP location is probed (`/boot`, `/boot/efi`, `/efi`). |
+| Type           | Notes                                                                                                                                                                                                                                                                                                                                                          |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `systemd-boot` | One `.conf` per kernel in `/boot/loader/entries`. The ESP location is probed (`/boot`, `/boot/efi`, `/efi`).                                                                                                                                                                                                                                                   |
 | `grub2`        | Writes `/etc/grub.d/15_zoios`, which lists the same per-kernel files (newest first, titled with the distribution's name), disables GRUB's own `10_linux` so kernels are not listed twice, and runs `grub-mkconfig` inside the system. In a root that has no `grub.cfg` yet (GRUB not installed into it yet), `grub-mkconfig` is left for after `grub-install`. |
-| `limine`       | Writes the Zoi entries into `limine.conf` (found next to Limine's EFI executable, in `/boot/limine/` or `/boot/`), keeping everything before them. Limine only reads FAT, so `/boot` is a FAT partition. |
+| `limine`       | Writes the Zoi entries into `limine.conf` (found next to Limine's EFI executable, in `/boot/limine/` or `/boot/`), keeping everything before them. Limine only reads FAT, so `/boot` is a FAT partition.                                                                                                                                                       |
 
 <Callout title="Several kernels stay bootable">
   Zoi keeps previous kernels so a bad update is recoverable. Before an upgrade

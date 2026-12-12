@@ -156,13 +156,13 @@ dependencies({
 })
 ```
 
-| Operator             | Meaning                                                                                                                                                          |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `a or b [or c ...]`  | One of them. The solver takes an alternative that is already installed, else the first one written that works with the rest of the transaction; when one conflicts it moves on to the next. |
-| `a and b`            | All of them.                                                                                                                                                     |
-| `a with b`           | All of them, together. Zoi has no capabilities, so on different packages this is `and` (`zoi package doctor` warns); on one package the version ranges intersect. |
-| `a if c [else b]`    | `a` when `c` holds, else `b` (or nothing).                                                                                                                        |
-| `a unless c [else b]`| `a` when `c` does not hold, else `b` (or nothing).                                                                                                               |
+| Operator              | Meaning                                                                                                                                                                                     |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `a or b [or c ...]`   | One of them. The solver takes an alternative that is already installed, else the first one written that works with the rest of the transaction; when one conflicts it moves on to the next. |
+| `a and b`             | All of them.                                                                                                                                                                                |
+| `a with b`            | All of them, together. Zoi has no capabilities, so on different packages this is `and` (`zoi package doctor` warns); on one package the version ranges intersect.                           |
+| `a if c [else b]`     | `a` when `c` holds, else `b` (or nothing).                                                                                                                                                  |
+| `a unless c [else b]` | `a` when `c` does not hold, else `b` (or nothing).                                                                                                                                          |
 
 - Terms are ordinary dependency strings (`manager:package[@version]`), without descriptions; a description goes after the closing parenthesis.
 - Keywords are separate words. Different operators cannot be mixed without parentheses (`(a or b and c)` is an error), as in RPM.
@@ -203,14 +203,14 @@ dependencies({
 
 Every resolution (install, update, dependencies of other packages) respects the locks `zoi pin` records:
 
-| Command                                          | Lock                                         |
-| ------------------------------------------------ | -------------------------------------------- |
-| `zoi pin foo`                                    | keep the installed version                   |
-| `zoi pin foo 1.2` or `zoi pin foo@1.2`           | keep version 1.2                             |
-| `zoi pin 'foo@<2'` or `zoi pin foo --max 1.9`    | only versions in that range                  |
-| `zoi pin --forbid foo`                           | never install foo                            |
-| `zoi pin list` (or `zoi pin`)                    | show the locks and their kinds               |
-| `zoi unpin foo`                                  | remove the lock                              |
+| Command                                       | Lock                           |
+| --------------------------------------------- | ------------------------------ |
+| `zoi pin foo`                                 | keep the installed version     |
+| `zoi pin foo 1.2` or `zoi pin foo@1.2`        | keep version 1.2               |
+| `zoi pin 'foo@<2'` or `zoi pin foo --max 1.9` | only versions in that range    |
+| `zoi pin --forbid foo`                        | never install foo              |
+| `zoi pin list` (or `zoi pin`)                 | show the locks and their kinds |
+| `zoi unpin foo`                               | remove the lock                |
 
 A plan that needs another version (or a forbidden package) fails, and the error names the lock. Locks are kept by package name in `pinned.json` in Zoi's state directory; entries written by older versions are "keep" locks. A new lock on a package replaces its old one.
 
