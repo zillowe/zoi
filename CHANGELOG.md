@@ -4,6 +4,19 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.35.2](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.35.2) - 2026-12-12
+
+### 🩹 Bug Fixes
+
+- [`b1361fd9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b1361fd9d85c5b5cd0d4d7055f3043fefed9bb4c) *(package)* Warn instead of failing on source keys that have expired since
+- [`d5e490e9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d5e490e970c703dd1dfad7879270bb9f1a26af51) *(system)* Keep the password set in system.lua instead of expiring it at first login
+
+## [Prod. Release 1.35.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.1) - 2026-12-12
+
+### ✨ Features
+
+- [`72b0a84f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/72b0a84ffd5d89c5cf927e3f3a6cdf68d67fd392) *(install)* Let conflicts name a package of one repository with @repo/name
+
 ## [Prod. Release 1.35.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.0) - 2026-12-11
 
 ### ✨ Features
