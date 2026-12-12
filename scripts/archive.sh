@@ -96,10 +96,12 @@ function append_source_archive_checksum() {
         >>"$destination"
 }
 
-# Every published file gets a classical signature (`<file>.asc`, gpg with
-# zillowe-main) and, when ZOI_PQ_SIGNING_KEY_FILE is set, a post-quantum one
-# (`<file>.sig.pq`, ML-DSA-87+Ed448 with zillowe-main-pq) made by the Zoi this
-# pipeline built ($ZOI_BIN). `zoi upgrade` checks the .sig.pq first.
+# Only the checksum files are signed: a classical signature (`<file>.asc`,
+# gpg with zillowe-main) and, when ZOI_PQ_SIGNING_KEY_FILE is set, a
+# post-quantum one (`<file>.sig.pq`, ML-DSA-87+Ed448 with zillowe-main-pq) made
+# by the Zoi this pipeline built ($ZOI_BIN). Every other file is verified
+# through its line in the signed checksums, as `zoi upgrade` (which checks the
+# .sig.pq first), the install scripts and package definitions do.
 function sign_file() {
     local file_to_sign=$1
     echo -e "${CYAN}  -> Signing ${file_to_sign}...${NC}"
@@ -187,9 +189,8 @@ if [ -d "$COMPILED_DIR/packages" ]; then
     for pkg_path in "$COMPILED_DIR/packages"/*; do
         if [ -f "$pkg_path" ]; then
             pkg_filename=$(basename "$pkg_path")
-            echo -e "${CYAN}     -> Copying and signing ${pkg_filename}...${NC}"
+            echo -e "${CYAN}     -> Copying ${pkg_filename}...${NC}"
             cp "$pkg_path" "$ARCHIVE_DIR/"
-            sign_file "$ARCHIVE_DIR/$pkg_filename"
         fi
     done
 fi
@@ -231,12 +232,10 @@ for binary_path in "$COMPILED_DIR"/*; do
     if [[ "$filename" == *"windows"* ]]; then
         (cd "$TMP_ARCHIVE_DIR" && 7z a -tzip -mx=9 "${archive_basename}.zip" "$final_binary_name" >/dev/null)
         mv "${TMP_ARCHIVE_DIR}/${archive_basename}.zip" "${ARCHIVE_DIR}/"
-        sign_file "${ARCHIVE_DIR}/${archive_basename}.zip"
     else
         (cd "$TMP_ARCHIVE_DIR" && tar -cf "${archive_basename}.tar" "$final_binary_name")
         zstd -T0 "${TMP_ARCHIVE_DIR}/${archive_basename}.tar"
         mv "${TMP_ARCHIVE_DIR}/${archive_basename}.tar.zst" "${ARCHIVE_DIR}/"
-        sign_file "${ARCHIVE_DIR}/${archive_basename}.tar.zst"
     fi
 
     # Delta patch generation
@@ -275,7 +274,6 @@ for binary_path in "$COMPILED_DIR"/*; do
                 BSDIFF_NAME="${archive_basename}.from-v${OLD_VERSION}-to-v${CURRENT_VERSION}.bsdiff"
                 zbsdiff "$OLD_BIN_FILE" "$binary_path" "${TMP_ARCHIVE_DIR}/patch.raw"
                 zstd -19 -q "${TMP_ARCHIVE_DIR}/patch.raw" -o "${ARCHIVE_DIR}/${BSDIFF_NAME}"
-                sign_file "${ARCHIVE_DIR}/${BSDIFF_NAME}"
             fi
         fi
     fi
@@ -308,9 +306,8 @@ publish_asset() {
         return
     fi
 
-    echo -e "${CYAN}     -> Copying and signing ${filename}...${NC}"
+    echo -e "${CYAN}     -> Copying ${filename}...${NC}"
     cp "$source" "$ARCHIVE_DIR/"
-    sign_file "$ARCHIVE_DIR/$filename"
 }
 
 if [ -d "$MAN_DIR" ]; then
@@ -328,7 +325,7 @@ echo -e "${CYAN}  -> Processing LICENSE...${NC}"
 publish_asset "./LICENSE"
 
 # The official source tarball (`scripts/source-tarball.sh`): what package
-# definitions build Zoi from, signed and listed in `checksums.txt` like every
+# definitions build Zoi from, listed in the signed `checksums.txt` like every
 # other asset.
 echo -e "${CYAN}  -> Processing source tarball...${NC}"
 for tarball in ./scripts/release/source/zoi-*.tar.gz; do
@@ -380,6 +377,7 @@ if [ -n "${CI_COMMIT_TAG:-}" ]; then
     rm -f "$SOURCE_ARCHIVE_FILE"
 fi
 
+echo -e "${CYAN}🔏 Signing the checksums...${NC}"
 sign_file "$CHECKSUM_FILE"
 sign_file "$CHECKSUM_SHA256_FILE"
 
