@@ -880,9 +880,7 @@ fn page_from_archive(owner: &Owner, page: &str) -> Result<Option<String>> {
     let decoder = zstd::stream::read::Decoder::new(fs::File::open(&archive)?)?;
     tar::Archive::new(decoder).unpack(&extracted)?;
 
-    let manifest: types::PooledZpaManifest = serde_json::from_str(
-        &fs::read_to_string(extracted.join("manifest.json"))?
-    )?;
+    let manifest = read_extracted_manifest(&extracted)?;
     let pool = extracted.join("pool");
     for mapping in manifest.mappings.values() {
         for scope in mapping.scopes.values() {
@@ -906,6 +904,24 @@ fn page_from_archive(owner: &Owner, page: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// The `manifest.json` of an archive unpacked into `extracted`. The archive
+/// is downloaded from the registry, so its `manifest.json` may be a symlink:
+/// it is only read when it resolves inside `extracted`.
+///
+/// # Errors
+///
+/// Returns an error if the manifest is missing, leads outside `extracted`
+/// or is not valid.
+fn read_extracted_manifest(
+    extracted: &Path
+) -> Result<types::PooledZpaManifest> {
+    let text = crate::pkg::utils::read_file_within(
+        extracted,
+        &extracted.join("manifest.json")
+    )?;
+    Ok(serde_json::from_str(&text)?)
 }
 
 /// The pages published next to `owner`'s archive, or `None` when there are
@@ -1437,7 +1453,10 @@ fn decode_entities(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_page, html_to_text, page_name, split_page};
+    use super::{
+        choose_page, html_to_text, page_name, read_extracted_manifest,
+        split_page
+    };
 
     #[test]
     fn pages_lose_their_compression_suffix() {
@@ -1483,5 +1502,34 @@ mod tests {
         assert!(!text.contains('\u{0}'));
         let styled = html_to_text("<p><b>ls</b> <i>x</i></p>", true, 80);
         assert!(styled.contains("l\u{8}ls\u{8}s _\u{8}x"), "{styled:?}");
+    }
+
+    /// A minimal valid pooled manifest.
+    const MANIFEST: &str = r#"{"version":"2","pool":{},"mappings":{}}"#;
+
+    /// The manifest of an unpacked archive is read when it is a file inside
+    /// the extraction directory.
+    #[test]
+    fn an_extracted_manifest_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("manifest.json"), MANIFEST)
+            .expect("write manifest");
+        let manifest =
+            read_extracted_manifest(dir.path()).expect("manifest is read");
+        assert_eq!(manifest.version, "2");
+    }
+
+    /// A downloaded archive whose `manifest.json` is a symlink leading out
+    /// of the extraction directory is refused, not read.
+    #[cfg(unix)]
+    #[test]
+    fn an_extracted_manifest_linking_outside_is_refused() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        let target = outside.path().join("secret.json");
+        std::fs::write(&target, MANIFEST).expect("write outside file");
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(&target, dir.path().join("manifest.json"))
+            .expect("symlink");
+        assert!(read_extracted_manifest(dir.path()).is_err());
     }
 }
