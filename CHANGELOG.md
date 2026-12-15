@@ -4,6 +4,16 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.35.3](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.35.3) - 2026-12-15
+
+### 🛡️ Dependencies
+
+- [`d1348f49`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/d1348f493aa00e1aae67c47561fb3abf0bd17379) Update
+
+### 🩹 Bug Fixes
+
+- [`62d12778`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/62d12778d467666df45fdd9fbf1dc3422489ce7d) *(installer)* Use the right BIOS boot partition type, and tell dracut where to write
+
 ## [Prod. Release 1.35.2](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.35.2) - 2026-12-12
 
 ### 🩹 Bug Fixes
