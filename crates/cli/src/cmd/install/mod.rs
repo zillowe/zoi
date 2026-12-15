@@ -36,6 +36,7 @@ pub fn run(
     retry: u32,
     verbose: bool,
     purl: bool,
+    keep_siblings: bool,
     project_config: Option<project::config::ProjectConfig>
 ) -> Result<()> {
     if plan_json && !dry_run {
@@ -126,6 +127,7 @@ pub fn run(
         retry,
         verbose,
         purl,
+        keep_siblings,
         project_config
     };
 

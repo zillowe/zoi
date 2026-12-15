@@ -41,6 +41,7 @@ fn install_project(
         3,
         false,
         false,
+        false,
         None
     )
 }

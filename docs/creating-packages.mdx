@@ -615,6 +615,11 @@ metadata({
 - `zoi install linux` installs the default sub-packages defined in `main_subs` (`linux:kernel` and `linux:headers`).
 - `zoi install linux:headers` installs only the headers sub-package. Sub-packages can also declare dependencies on other sub-packages of the same package.
 
+The sub-packages of a package are built together, so Zoi keeps the installed ones on the same build, as Debian and Fedora do with exact-version dependencies between sub-packages:
+
+- `zoi update` updates every installed sub-package of a package together.
+- `zoi install linux:headers` with `linux:kernel` installed at an older build first updates `linux:kernel` to the build being installed. `--keep-siblings` leaves it at its build instead. When the build being installed is not the newest (a version was asked for) or an installed sub-package is newer, Zoi updates nothing and warns.
+
 ### Sub-package Archive Structure
 
 Split packages build an independent `.zpa` archive for each sub-package:

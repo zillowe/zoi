@@ -260,6 +260,7 @@ Initiating install for {}...",
         3,
         false,
         false,
+        true,
         None
     )
 }

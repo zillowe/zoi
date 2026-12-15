@@ -87,6 +87,7 @@ pub fn run(args: InstallCommand) -> Result<()> {
         3,
         false,
         false,
+        true,
         None
     )
 }

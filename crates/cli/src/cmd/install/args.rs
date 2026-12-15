@@ -90,7 +90,12 @@ pub struct InstallArgs {
 
     /// Use PURL (Package URL) specification for resolving packages
     #[arg(long)]
-    pub purl: bool
+    pub purl: bool,
+
+    /// Leave installed sub-packages of the same package at their build
+    /// instead of updating them to the build being installed
+    #[arg(long)]
+    pub keep_siblings: bool
 }
 
 impl Runnable for InstallArgs {
@@ -138,6 +143,7 @@ impl InstallArgs {
             self.retry,
             self.verbose,
             self.purl,
+            self.keep_siblings,
             None
         )
     }

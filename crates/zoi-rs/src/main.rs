@@ -89,6 +89,8 @@ fn main() {
                 3,
                 false,
                 false,
+                // A shim installs what a tool needs; it updates nothing else.
+                true,
                 None
             )
         };

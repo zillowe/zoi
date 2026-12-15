@@ -234,6 +234,7 @@ fn apply_moves_and_obsoletes(
             3,
             false,
             false,
+            true,
             None
         )?;
 

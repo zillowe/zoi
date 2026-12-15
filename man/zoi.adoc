@@ -117,6 +117,10 @@ These options may appear before any command.
   only, and requires a zoi.lua in the current directory.
 *--deps-only*:: Install only dependencies, not the packages themselves.
 *--build-deps-only*:: Install only build dependencies.
+*--keep-siblings*:: Leave installed sub-packages of the same package at
+  their build. By default, installing a sub-package first updates the
+  package's sub-packages installed at an older build to the build being
+  installed.
 *--type*=_TYPE_:: Build type when building from source.
 *--dry-run*:: Show what would be done without changing anything.
 *-b*, *--build*:: Force building from source.

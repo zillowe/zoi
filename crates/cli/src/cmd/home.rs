@@ -104,6 +104,7 @@ pub fn run(args: HomeCommand) -> Result<()> {
                     3,
                     false,
                     false,
+                    false,
                     Some(project_config)
                 )?;
             }

@@ -55,6 +55,9 @@ pub struct InstallOptions<'a> {
     pub verbose: bool,
     /// Whether to use PURL (Package URL) specification.
     pub purl: bool,
+    /// Whether to leave installed sub-packages of the packages installed
+    /// at their build (`--keep-siblings`) instead of updating them to it.
+    pub keep_siblings: bool,
     /// Optional project configuration override.
     pub project_config: Option<project::config::ProjectConfig>
 }
@@ -308,6 +311,287 @@ fn node_build_settings<'b>(
         }
     };
     Ok((spec.package_type.as_deref().or(build_type), force_build))
+}
+
+/// An installed sub-package at another build than a sub-package of the same
+/// package being installed.
+#[derive(Debug, Clone)]
+struct SiblingMismatch {
+    /// The installed sibling.
+    installed: types::InstallManifest,
+    /// The sub-package being installed, as `name:sub`.
+    installing: String,
+    /// The build being installed (`[epoch_]version-revision`).
+    target: String,
+    /// Whether the build being installed is newer than the sibling's, so
+    /// updating the sibling brings the two to the same build.
+    behind: bool
+}
+
+/// `name:sub` (or `name`) of an installed package, for messages.
+fn installed_label(manifest: &types::InstallManifest) -> String {
+    match &manifest.sub_package {
+        Some(sub) => format!("{}:{sub}", manifest.name),
+        None => manifest.name.clone()
+    }
+}
+
+/// The request for the installed package `manifest`, without a version:
+/// `#handle@repo/name[:sub]`.
+fn installed_source(manifest: &types::InstallManifest) -> String {
+    match &manifest.sub_package {
+        Some(sub) => format!(
+            "#{}@{}/{}:{sub}",
+            manifest.registry_handle, manifest.repo, manifest.name
+        ),
+        None => format!(
+            "#{}@{}/{}",
+            manifest.registry_handle, manifest.repo, manifest.name
+        )
+    }
+}
+
+/// Whether `a` and `b` are installs of the same package (registry,
+/// repository and name; any sub-package).
+fn same_package(a: &types::InstallManifest, b: &types::InstallManifest) -> bool {
+    a.name.eq_ignore_ascii_case(&b.name)
+        && a.repo.eq_ignore_ascii_case(&b.repo)
+        && a.registry_handle.eq_ignore_ascii_case(&b.registry_handle)
+}
+
+/// The sub-packages among `installed` that belong to the same package as
+/// `node` (same registry, repository and name; another sub-package, one
+/// the new build still provides) and are installed at another build.
+///
+/// The sub-packages of a package are built together and share its store
+/// directory, so they are meant to be installed from the same build: these
+/// are the ones installing `node` alone would leave on another one.
+fn sibling_mismatches(
+    node: &resolver::InstallNode,
+    installed: &[types::InstallManifest]
+) -> Vec<SiblingMismatch> {
+    let Some(sub) = node.sub_package.as_deref() else {
+        return Vec::new();
+    };
+    let target = zoi_core::version::FullVersion::new(
+        node.pkg.epoch,
+        &node.version,
+        &node.revision
+    );
+    installed
+        .iter()
+        .filter_map(|manifest| {
+            let other = manifest.sub_package.as_deref()?;
+            let current = zoi_core::version::FullVersion::new(
+                manifest.epoch,
+                &manifest.version,
+                &manifest.revision
+            );
+            let sibling = other != sub
+                && manifest.name.eq_ignore_ascii_case(&node.pkg.name)
+                && manifest.repo.eq_ignore_ascii_case(&node.pkg.repo)
+                && manifest
+                    .registry_handle
+                    .eq_ignore_ascii_case(&node.registry_handle)
+                && node
+                    .pkg
+                    .sub_packages
+                    .as_ref()
+                    .is_none_or(|subs| subs.iter().any(|s| s == other));
+            (sibling && current.cmp(&target) != std::cmp::Ordering::Equal)
+                .then(|| SiblingMismatch {
+                    installed: manifest.clone(),
+                    installing: format!("{}:{sub}", node.pkg.name),
+                    target: node.store_version(),
+                    behind: zoi_core::version::is_newer(current, target)
+                })
+        })
+        .collect()
+}
+
+/// The sibling mismatches (see [`sibling_mismatches`]) of the registry
+/// sub-packages `graph` installs, each with the scope it is installed in.
+/// A sibling the graph installs itself is not left behind, so it is not
+/// one.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn graph_sibling_mismatches(
+    graph: &resolver::DependencyGraph,
+    scope_override: Option<types::Scope>
+) -> Result<Vec<(types::Scope, SiblingMismatch)>> {
+    let mut installed_by_scope: Vec<(types::Scope, Vec<types::InstallManifest>)> =
+        Vec::new();
+    let mut found: Vec<(types::Scope, SiblingMismatch)> = Vec::new();
+    for node in graph.nodes.values() {
+        // A local archive or recipe is in no registry to update from.
+        if node.sub_package.is_none() || node.registry_handle == "local" {
+            continue;
+        }
+        let scope = scope_override.unwrap_or(node.pkg.scope);
+        if !installed_by_scope.iter().any(|(s, _)| *s == scope) {
+            installed_by_scope
+                .push((scope, local::get_installed_manifests_in_scope(scope)?));
+        }
+        let Some((_, installed)) =
+            installed_by_scope.iter().find(|(s, _)| *s == scope)
+        else {
+            continue;
+        };
+        for mismatch in sibling_mismatches(node, installed) {
+            let in_graph = graph.nodes.values().any(|other| {
+                other.sub_package == mismatch.installed.sub_package
+                    && other.pkg.name.eq_ignore_ascii_case(&mismatch.installed.name)
+                    && other.pkg.repo.eq_ignore_ascii_case(&mismatch.installed.repo)
+            });
+            let seen = found.iter().any(|(s, m)| {
+                *s == scope
+                    && same_package(&m.installed, &mismatch.installed)
+                    && m.installed.sub_package == mismatch.installed.sub_package
+            });
+            if !in_graph && !seen {
+                found.push((scope, mismatch));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Brings installed sub-packages to the build of the sub-packages of the
+/// same package being installed, before they are installed: a sibling at
+/// an older build is updated (with `zoi update`, which takes all of the
+/// package's installed sub-packages along), so the package's sub-packages
+/// stay on one build, as Debian's and Fedora's split packages do with
+/// exact-version dependencies.
+///
+/// Only an older sibling is updated, and only when the build being
+/// installed is the newest (what the update installs); otherwise, and for a
+/// sibling newer than the build being installed, a warning says how to
+/// match them. With `--keep-siblings` the siblings are left as they are.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read or a sibling
+/// fails to update.
+fn sync_sibling_builds(
+    graph: &resolver::DependencyGraph,
+    scope_override: Option<types::Scope>,
+    options: &InstallOptions<'_>
+) -> Result<()> {
+    let mismatches = graph_sibling_mismatches(graph, scope_override)?;
+    let mut to_update: Vec<(types::Scope, types::InstallManifest)> =
+        Vec::new();
+    for (scope, mismatch) in &mismatches {
+        let label = installed_label(&mismatch.installed);
+        let current = mismatch.installed.store_version();
+        if !mismatch.behind {
+            eprintln!(
+                "{} '{}' is installed at {}, newer than the {} of '{}' \
+                 being installed. Sub-packages of a package are meant to \
+                 come from the same build: install '{}' at the version of \
+                 '{}' to match them.",
+                "Warning:".yellow().bold(),
+                label,
+                current,
+                mismatch.target,
+                mismatch.installing,
+                mismatch.installing,
+                label
+            );
+            continue;
+        }
+        if options.keep_siblings {
+            println!(
+                "{} Keeping '{}' at {} (--keep-siblings); '{}' is installed \
+                 at {}.",
+                "::".bold().blue(),
+                label.cyan(),
+                current.yellow(),
+                mismatch.installing.cyan(),
+                mismatch.target.green()
+            );
+            continue;
+        }
+        // `zoi update` installs the newest build: only when that is the one
+        // being installed does updating bring the two together.
+        let newest = zoi_resolver::resolve::resolve_package_and_version(
+            &installed_source(&mismatch.installed),
+            None,
+            true,
+            options.yes
+        )
+        .ok()
+        .map(|(pkg, version, ..)| {
+            zoi_core::version::file_version(pkg.epoch, &version, &pkg.revision)
+        });
+        if newest.as_deref() != Some(mismatch.target.as_str()) {
+            eprintln!(
+                "{} '{}' stays at {}: '{}' is being installed at {}, which \
+                 is not the newest build. Sub-packages of a package are \
+                 meant to come from the same build: install '{}' at {} too \
+                 to match them.",
+                "Warning:".yellow().bold(),
+                label,
+                current,
+                mismatch.installing,
+                mismatch.target,
+                label,
+                mismatch.target
+            );
+            continue;
+        }
+        if !to_update
+            .iter()
+            .any(|(s, m)| s == scope && same_package(m, &mismatch.installed))
+        {
+            to_update.push((*scope, mismatch.installed.clone()));
+        }
+    }
+    if to_update.is_empty() {
+        return Ok(());
+    }
+    println!(
+        "{} Sub-packages of a package come from the same build. Updating \
+         these first (--keep-siblings leaves them as they are):",
+        "::".bold().blue()
+    );
+    for (_, mismatch) in mismatches.iter().filter(|(scope, m)| {
+        m.behind
+            && to_update
+                .iter()
+                .any(|(s, u)| s == scope && same_package(u, &m.installed))
+    }) {
+        println!(
+            "  {} {} -> {} (with '{}')",
+            installed_label(&mismatch.installed).cyan(),
+            mismatch.installed.store_version().yellow(),
+            mismatch.target.green(),
+            mismatch.installing
+        );
+    }
+    for (scope, sibling) in &to_update {
+        let source = installed_source(sibling);
+        crate::cmd::update::run_scoped(
+            Some(*scope),
+            false,
+            std::slice::from_ref(&source),
+            options.yes,
+            options.dry_run,
+            options.explain,
+            false,
+            options.verbose,
+            false
+        )
+        .map_err(|e| {
+            anyhow!(
+                "could not update '{}' to the build being installed: {e}. To \
+                 install without updating it, use --keep-siblings.",
+                installed_label(sibling)
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Creates the install plan, honouring each package's build settings from
@@ -901,6 +1185,14 @@ impl<'a> Orchestrator<'a> {
                 &skipped_dep_strings,
                 options.deps_only
             );
+        }
+
+        // The sub-packages of a package come from one build: installed
+        // siblings of what is installed at an older one are updated first.
+        // A frozen install installs exactly the lockfile, and a plan only
+        // describes this install.
+        if !options.frozen && !options.plan_json {
+            sync_sibling_builds(&graph, scope_override, options)?;
         }
 
         // On a system other than ZoiOS, ZoiOS-only dependencies the host
@@ -1821,6 +2113,129 @@ mod tests {
             graph.nodes.insert(id.to_string(), test_node(deps));
         }
         graph
+    }
+
+    /// `zoi:installer` at `version` (revision 1), from Zoidberg.
+    fn installer_node(version: &str) -> resolver::InstallNode {
+        let mut node = test_node(Vec::new());
+        node.pkg.name = "zoi".to_string();
+        node.pkg.repo = "core".to_string();
+        node.pkg.sub_packages = Some(vec![
+            "main".to_string(),
+            "zoid".to_string(),
+            "installer".to_string(),
+        ]);
+        node.version = version.to_string();
+        node.sub_package = Some("installer".to_string());
+        node.registry_handle = "zoidberg".to_string();
+        node
+    }
+
+    /// An installed `@core/zoi:sub` (or `@core/zoi`) at `version`.
+    fn installed_zoi(sub: Option<&str>, version: &str) -> types::InstallManifest {
+        serde_json::from_value(json!({
+            "name": "zoi",
+            "version": version,
+            "sub_package": sub,
+            "repo": "core",
+            "registry_handle": "zoidberg",
+            "scope": "user",
+            "reason": "Direct",
+            "package_type": "package",
+            "description": "",
+            "platform": "linux-amd64",
+            "installed_files": []
+        }))
+        .expect("test manifest should deserialize")
+    }
+
+    /// The sub-packages (as `sub@version`) that installing `node` leaves at
+    /// another build, and whether each is behind.
+    fn mismatches(
+        node: &resolver::InstallNode,
+        installed: &[types::InstallManifest]
+    ) -> Vec<(String, bool)> {
+        sibling_mismatches(node, installed)
+            .into_iter()
+            .map(|m| {
+                (
+                    format!(
+                        "{}@{}",
+                        m.installed.sub_package.unwrap_or_default(),
+                        m.installed.version
+                    ),
+                    m.behind
+                )
+            })
+            .collect()
+    }
+
+    /// Installing `zoi:installer` 1.41 next to `zoi:main` 1.40 finds main
+    /// behind; siblings already at 1.41 are fine.
+    #[test]
+    fn an_older_sibling_is_behind() {
+        let installed = [
+            installed_zoi(Some("main"), "1.40.0"),
+            installed_zoi(Some("zoid"), "1.41.0")
+        ];
+        assert_eq!(
+            mismatches(&installer_node("1.41.0"), &installed),
+            vec![("main@1.40.0".to_string(), true)]
+        );
+    }
+
+    /// A sibling at a newer build than the one being installed is reported,
+    /// but not as behind: updating it would not match them.
+    #[test]
+    fn a_newer_sibling_is_not_behind() {
+        let installed = [installed_zoi(Some("main"), "1.42.0")];
+        assert_eq!(
+            mismatches(&installer_node("1.41.0"), &installed),
+            vec![("main@1.42.0".to_string(), false)]
+        );
+    }
+
+    /// A new revision of the same version is another build.
+    #[test]
+    fn another_revision_is_another_build() {
+        let mut old = installed_zoi(Some("main"), "1.41.0");
+        old.revision = "1".to_string();
+        let mut node = installer_node("1.41.0");
+        node.revision = "2".to_string();
+        assert_eq!(
+            mismatches(&node, &[old]),
+            vec![("main@1.41.0".to_string(), true)]
+        );
+    }
+
+    /// Only other sub-packages of the same package, from the same registry
+    /// and still provided by the new build, are siblings.
+    #[test]
+    fn only_real_siblings_are_considered() {
+        let mut other_registry = installed_zoi(Some("main"), "1.40.0");
+        other_registry.registry_handle = "mirror".to_string();
+        let mut other_package = installed_zoi(Some("main"), "1.40.0");
+        other_package.name = "zoi-extra".to_string();
+        let installed = [
+            other_registry,
+            other_package,
+            // The same sub-package: an upgrade of it, not a sibling.
+            installed_zoi(Some("installer"), "1.40.0"),
+            // No longer built by the new version.
+            installed_zoi(Some("legacy"), "1.40.0"),
+            // A package that is not split has no siblings.
+            installed_zoi(None, "1.40.0")
+        ];
+        assert!(mismatches(&installer_node("1.41.0"), &installed).is_empty());
+    }
+
+    /// A package that is not split has no siblings to bring along.
+    #[test]
+    fn a_whole_package_has_no_siblings() {
+        let mut node = installer_node("1.41.0");
+        node.sub_package = None;
+        let installed = [installed_zoi(Some("main"), "1.40.0")];
+        assert!(mismatches(&node, &installed).is_empty());
     }
 
     /// `--save` matches what the user typed to what was installed by
