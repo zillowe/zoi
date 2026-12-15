@@ -123,7 +123,8 @@ fn install_args_use_the_loaded_plugins() {
         plan_json: false,
         retry: 3,
         verbose: false,
-        purl: false
+        purl: false,
+        keep_siblings: false
     };
     args.run_with_plugins(true, Some(&pm))
         .expect("the loaded plugin's hook should handle the install");
