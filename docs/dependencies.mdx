@@ -193,7 +193,7 @@ dependencies({
 
 - `recommends` entries are installed with the package, unless `--no-recommends` is given (or `ZOI_NO_RECOMMENDS=1` is set). A recommendation that does not exist, has no matching version, or conflicts with the rest of the transaction is left out instead of failing it (Zoi says so). Only Zoi packages can be recommended.
 - `supplements` is the reverse: the package is added, as if recommended, to every transaction that includes a package one of its entries names (an entry may be a boolean expression, read as a condition). It is found through the synced registry index, so it works for registry packages. A supplement is recorded as a dependency of the package it supplements, and `--no-recommends` leaves it out too.
-- `zoi tree` marks recommended dependencies, and `zoi show` lists both fields.
+- `zoi tree` marks recommended dependencies, and `zoi tree --optional` lists both fields.
 
 ### Choosing options
 

@@ -267,7 +267,8 @@ repository tier. *-t*, *--type*=_TYPE_:: Filter by package type.
 package (as `name:sub`) instead of one row per package.
 
 *show* _PACKAGE_ [_OPTIONS_]::
-  Show detailed information about a package.
+  Show detailed information about a package. Dependencies are only
+  counted; *zoi tree* lists them.
 +
 *--raw*:: Print the unformatted package definition. *--purl*:: Resolve
 using the PURL specification.
@@ -359,10 +360,18 @@ use it. */buildid/*__ID__*/debuginfo* is the debug file,
 */buildid/*__ID__*/executable* the installed file with that build-id (from
 the package that ships its debug info); sources are not served.
 
-*tree* [*-r*|*--reverse*] _PACKAGES_...::
-  Visualize the dependency tree of one or more packages. With *--reverse*
-  (alias *--invert*), show the packages in the synced registries that
-  depend on them at runtime, recursively, instead.
+*tree*, *deps* [_OPTIONS_] _PACKAGES_...::
+  Visualize the resolved runtime dependency tree of one or more packages,
+  as installing them would install it (without optional dependencies).
++
+*-o*, *--optional*:: Also resolve optional dependencies into the tree, and
+  list each package's option groups (every choice), optional and
+  recommended dependencies and the packages it supplements.
+*-a*, *--all*:: Also list every dependency the packages declare: runtime
+  (with each sub-package's), build (for each build type), test, the weak
+  ones of *--optional*, and those detected from each build.
+*-r*, *--reverse*:: Show the packages in the synced registries that depend
+  on them at runtime, recursively, instead (alias *--invert*).
 
 *why* _PACKAGE_::
   Explain why a package is installed (direct request or dependency chain).

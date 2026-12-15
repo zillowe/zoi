@@ -67,7 +67,7 @@ const MAIN_HELP_TEMPLATE: &str = "\
   \x1b[32mowner, owns\x1b[0m         Find which package owns a file
   \x1b[32mprovides\x1b[0m            Find which package provides a specific \
                                   command or file
-  \x1b[32mtree\x1b[0m                Visualize the dependency tree of a package
+  \x1b[32mtree, deps\x1b[0m          Visualize the dependency tree of a package
   \x1b[32mwhy\x1b[0m                 Explains why a package is installed
   \x1b[32mman\x1b[0m                 Shows a manual page by package or name
   \x1b[32mhistory\x1b[0m             Shows the history of package operations
@@ -482,6 +482,7 @@ enum Commands {
     Debuginfo(cmd::debuginfo::DebuginfoCommand),
 
     /// Visualize the dependency tree of a package
+    #[command(visible_alias = "deps")]
     Tree {
         /// The package identifier(s).
         #[arg(value_name = "ALL_PACKAGES", required = true, help = PKG_SOURCE_HELP)]
@@ -490,7 +491,18 @@ enum Commands {
         /// packages, and what depends on those, instead of their
         /// dependencies
         #[arg(short, long, visible_alias = "invert")]
-        reverse: bool
+        reverse: bool,
+        /// Also list every declared dependency of the packages: build
+        /// dependencies of each build type, test dependencies, optional,
+        /// recommended and per-sub-package ones, and those detected from
+        /// the build (includes --optional)
+        #[arg(short, long, conflicts_with = "reverse")]
+        all: bool,
+        /// Also resolve optional dependencies into the tree, and list each
+        /// package's option groups (every choice), optional and
+        /// recommended dependencies and the packages it supplements
+        #[arg(short, long, conflicts_with = "reverse")]
+        optional: bool
     },
 
     /// Unpin a package, allowing it to be updated
@@ -1497,11 +1509,16 @@ pub fn run() -> anyhow::Result<()> {
             },
             Commands::Provides { term } => cmd::provides::run(&term),
             Commands::Debuginfo(args) => cmd::debuginfo::run(args),
-            Commands::Tree { packages, reverse } => {
+            Commands::Tree {
+                packages,
+                reverse,
+                all,
+                optional
+            } => {
                 if reverse {
                     cmd::tree::run_reverse(&packages)
                 } else {
-                    cmd::tree::run(&packages)
+                    cmd::tree::run(&packages, optional, all)
                 }
             }
             Commands::Unpin { package } => cmd::unpin::run(&package, cli.yes),

@@ -1,5 +1,6 @@
 //! Logic for the `show` command.
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::fs;
 
@@ -38,74 +39,12 @@ pub(crate) fn installed_definition(
     })
 }
 
-/// Prints a dependency group with the specified indentation.
-fn print_dependency_group(group: &types::DependencyGroup, indent: usize) {
-    let prefix = " ".repeat(indent * 2);
-    let mut count = 0;
-
-    let required = group.required();
-    if !required.is_empty() {
-        for dep in required {
-            println!("{prefix}- {dep} (required)");
-            count += 1;
-        }
-    }
-
-    let options = group.options();
-    if !options.is_empty() {
-        for opt_group in options {
-            println!(
-                "{}{}: {} (choose {})",
-                prefix,
-                opt_group.name.bold(),
-                opt_group.desc,
-                if opt_group.all { "any" } else { "one" }
-            );
-            for dep in &opt_group.depends {
-                println!("{prefix}  - {dep}");
-                count += 1;
-            }
-        }
-    }
-
-    let optional = group.optional();
-    if !optional.is_empty() {
-        for dep in optional {
-            println!("{prefix}- {dep} (optional)");
-            count += 1;
-        }
-    }
-
-    for dep in group.recommends() {
-        println!("{prefix}- {dep} (recommended)");
-        count += 1;
-    }
-
-    for dep in group.supplements() {
-        println!("{prefix}- {} {dep}", "supplements".italic());
-        count += 1;
-    }
-
-    if let types::DependencyGroup::Complex(complex) = group
-        && let Some(subs) = &complex.sub_packages
-    {
-        for (sub_name, sub_group) in subs {
-            println!("{}{}:", prefix, sub_name.bold().cyan());
-            print_dependency_group(sub_group, indent + 1);
-            count += 1;
-        }
-    }
-
-    if count == 0 {
-        println!("{}- {}", prefix, "None".italic());
-    }
-}
-
 /// Displays detailed information about a package.
 ///
 /// This command fetches and parses the package definition (possibly from a
 /// PURL), and prints metadata such as description, version, dependencies, and
-/// installation status.
+/// installation status. Dependencies are only counted: `zoi tree` lists
+/// them.
 ///
 /// # Errors
 ///
@@ -198,25 +137,24 @@ pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
         });
 
     print_beautiful(&pkg, installed_manifest.as_ref());
+    println!("{}", dependency_summary(&pkg, source));
     if let Some(detected) = &detected {
         print_detected(detected);
     }
     Ok(())
 }
 
-/// Prints what a build was detected to provide and need: these are
-/// dependencies Zoi adds itself, apart from the declared ones.
+/// Prints what a build was detected to provide (the libraries and
+/// pkg-config packages other packages' builds can need). What it was
+/// detected to need is listed by `zoi tree --all`.
 fn print_detected(detected: &zoi_core::autodeps::DetectedDeps) {
-    if detected.is_empty() {
-        return;
-    }
-    println!("\n{}:", "Detected from the build (automatic)".bold());
     let provided: Vec<&String> = detected
         .provides
         .iter()
         .filter(|p| !p.contains('('))
         .collect();
     if !provided.is_empty() {
+        println!("\n{}:", "Detected from the build (automatic)".bold());
         println!("  Provides:");
         for provide in provided {
             let versions = detected
@@ -235,31 +173,77 @@ fn print_detected(detected: &zoi_core::autodeps::DetectedDeps) {
             }
         }
     }
-    let requirements = detected.requirements();
-    if !requirements.is_empty() {
-        println!("  Requires:");
-        for req in requirements {
-            let mut line = format!("    - {}", req.key.cyan());
-            if let Some(newest) = req
-                .symbol_versions
-                .iter()
-                .max_by(|a, b| zoi_core::version::vercmp(a, b))
-            {
-                let _ = write!(line, " ({newest})");
-            }
-            for (op, version) in &req.constraints {
-                let _ = write!(line, " {op} {version}");
-            }
-            if !req.needed_by.is_empty() {
-                let _ = write!(
-                    line,
-                    " {}",
-                    format!("for {}", req.needed_by.join(", ")).dimmed()
-                );
-            }
-            println!("{line}");
+}
+
+/// Adds every package `group` depends on (required, any of its choices,
+/// optional, recommended, and its sub-packages' own) to `out`. What the
+/// group supplements is not a dependency of it.
+fn collect_group(group: &types::DependencyGroup, out: &mut BTreeSet<String>) {
+    out.extend(group.required().iter().cloned());
+    for option in group.options() {
+        out.extend(option.depends.iter().cloned());
+    }
+    out.extend(group.optional().iter().cloned());
+    out.extend(group.recommends().iter().cloned());
+    if let types::DependencyGroup::Complex(complex) = group
+        && let Some(subs) = &complex.sub_packages
+    {
+        for sub_group in subs.values() {
+            collect_group(sub_group, out);
         }
     }
+}
+
+/// How many different packages `pkg` declares as runtime, build (any
+/// build type) and test dependencies.
+fn dependency_counts(pkg: &types::Package) -> (usize, usize, usize) {
+    let Some(deps) = &pkg.dependencies else {
+        return (0, 0, 0);
+    };
+    let count = |group: Option<&types::DependencyGroup>| {
+        let mut out = BTreeSet::new();
+        if let Some(group) = group {
+            collect_group(group, &mut out);
+        }
+        out.len()
+    };
+    let mut build = BTreeSet::new();
+    match &deps.build {
+        Some(types::BuildDependencies::Group(group)) => {
+            collect_group(group, &mut build);
+        }
+        Some(types::BuildDependencies::Typed(typed)) => {
+            for group in typed.types.values() {
+                collect_group(group, &mut build);
+            }
+        }
+        Some(types::BuildDependencies::List(entries)) => {
+            for entry in entries {
+                build.extend(entry.packages.iter().cloned());
+            }
+        }
+        None => {}
+    }
+    (
+        count(deps.runtime.as_ref()),
+        build.len(),
+        count(deps.test.as_ref())
+    )
+}
+
+/// The `Dependencies:` line of `zoi show`: how many of each kind `pkg`
+/// declares, and the `zoi tree` command (for `source`) that lists them.
+fn dependency_summary(pkg: &types::Package, source: &str) -> String {
+    let (runtime, build, test) = dependency_counts(pkg);
+    if runtime + build + test == 0 {
+        return format!("{}: none", "Dependencies".bold());
+    }
+    format!(
+        "{}: {runtime} runtime, {build} build, {test} test (run '{}' to \
+         list them, '--all' for build and test ones)",
+        "Dependencies".bold(),
+        format!("zoi tree {source}").cyan()
+    )
 }
 
 /// Finds the installed manifest for a package request.
@@ -444,41 +428,63 @@ fn print_beautiful(
             }
         );
     }
+}
 
-    if let Some(deps) = &pkg.dependencies {
-        println!("\n{}:", "Dependencies".bold());
+#[cfg(test)]
+mod tests {
+    use super::{dependency_counts, types};
 
-        if let Some(runtime) = &deps.runtime {
-            println!("  Runtime:");
-            print_dependency_group(runtime, 2);
+    /// A package declaring `dependencies` (as JSON).
+    fn package(dependencies: serde_json::Value) -> types::Package {
+        types::Package {
+            dependencies: Some(
+                serde_json::from_value(dependencies)
+                    .expect("test dependencies should deserialize")
+            ),
+            ..Default::default()
         }
+    }
 
-        if let Some(build_deps) = &deps.build {
-            println!("  Build Dependencies:");
-            match build_deps {
-                types::BuildDependencies::Group(group) => {
-                    print_dependency_group(group, 2);
-                }
-                types::BuildDependencies::Typed(typed_build_deps) => {
-                    for (name, group) in &typed_build_deps.types {
-                        println!("    {}:", name.cyan());
-                        print_dependency_group(group, 3);
-                    }
-                }
-                types::BuildDependencies::List(entries) => {
-                    for entry in entries {
-                        println!("    {}:", entry.build_type.cyan());
-                        for package in &entry.packages {
-                            println!("      - {package}");
-                        }
-                    }
-                }
+    /// Every kind of declared runtime dependency counts once per package;
+    /// what a package supplements is not a dependency of it.
+    #[test]
+    fn runtime_dependencies_are_counted_once() {
+        let pkg = package(serde_json::json!({
+            "runtime": {
+                "required": ["glibc"],
+                "options": [{
+                    "name": "tls",
+                    "desc": "TLS backend",
+                    "depends": ["openssl", "gnutls"]
+                }],
+                "optional": ["bubblewrap"],
+                "recommends": ["man-db"],
+                "supplements": ["shell"],
+                "sub_packages": { "main": ["glibc", "zstd"] }
             }
-        }
+        }));
+        assert_eq!(dependency_counts(&pkg), (6, 0, 0));
+    }
 
-        if let Some(test_deps) = &deps.test {
-            println!("  Test Dependencies:");
-            print_dependency_group(test_deps, 2);
-        }
+    /// Build dependencies of every build type are counted together, each
+    /// package once.
+    #[test]
+    fn build_dependencies_of_every_type_are_counted() {
+        let pkg = package(serde_json::json!({
+            "build": {
+                "types": {
+                    "source": ["rust", "pkgconf"],
+                    "pre-compiled": ["pkgconf"]
+                }
+            },
+            "test": ["bash"]
+        }));
+        assert_eq!(dependency_counts(&pkg), (0, 2, 1));
+    }
+
+    /// A package without dependencies counts none.
+    #[test]
+    fn no_dependencies_count_none() {
+        assert_eq!(dependency_counts(&types::Package::default()), (0, 0, 0));
     }
 }

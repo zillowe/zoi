@@ -881,7 +881,7 @@ Installs completion scripts for a given shell and setup PATH for Zoi. If `--hook
 
 ### `zoi show <package_name>`
 
-Shows detailed information about a package.
+Shows detailed information about a package. Its dependencies are only counted (`Dependencies: 3 runtime, 2 build, 1 test`): [`zoi tree`](#zoi-tree-packages) lists them.
 
 **Arguments:**
 
@@ -965,7 +965,9 @@ Apply a declarative user environment from `home.lua` (ZoiOS only). `-f`, `--file
 
 ### `zoi tree <PACKAGES>...`
 
-Visualize the dependency tree of one or more packages. This command uses the PubGrub SAT solver to resolve all dependencies and sub-dependencies, then prints them in a hierarchical tree format.
+(alias: `deps`)
+
+Visualize the dependency tree of one or more packages. This command uses the PubGrub SAT solver to resolve the runtime dependencies and theirs, as installing the packages would (recommended dependencies included and marked, optional ones left out), then prints them in a hierarchical tree format.
 
 **Arguments:**
 
@@ -973,6 +975,8 @@ Visualize the dependency tree of one or more packages. This command uses the Pub
 
 **Options:**
 
+- `-o`, `--optional`: Also resolve optional dependencies into the tree, and list after it each package's option groups (every choice of each), optional and recommended dependencies and the packages it supplements, with its sub-packages' own.
+- `-a`, `--all`: Also list after the tree every dependency each package declares: runtime (with each sub-package's), build (for each build type), test, the weak ones `--optional` lists, and the libraries and pkg-config packages detected from each sub-package's build (see [Automatic dependencies](/docs/zds/zoi/creating-packages#automatic-dependencies)).
 - `-r`, `--reverse` (alias `--invert`): Show what depends on the packages instead: the packages in your synced registries whose runtime dependencies include each one, and recursively what depends on those. Like `tree`, it works for any package, installed or not. Asking about a package without a sub-package also counts dependents of its sub-packages. Packages that appear more than once are marked `(*)` after the first time.
 
 ---
