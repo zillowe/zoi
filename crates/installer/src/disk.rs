@@ -244,8 +244,9 @@ const ROOT_TYPE: &str = "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709";
 /// GPT partition type of a `/home` partition.
 const HOME_TYPE: &str = "933AC7E1-2EB4-4F13-B844-0E14E2AEF915";
 
-/// GPT partition type of a BIOS boot partition (GRUB's core image).
-const BIOS_BOOT_TYPE: &str = "21686148-6947-6649-6E6F-744E65656246";
+/// GPT partition type of a BIOS boot partition (GRUB's core image): the
+/// bytes of "Hah!IdontNeedEFI", in GUID form.
+pub(crate) const BIOS_BOOT_TYPE: &str = "21686148-6449-6E6F-744E-656564454649";
 
 /// GPT partition type of an extended boot partition (a FAT `/boot`
 /// besides the ESP, here for Limine on BIOS).
@@ -800,6 +801,27 @@ pub fn default_target() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bios_boot_type_is_grubs() {
+        // A GUID's first three fields are stored little-endian, the rest as
+        // written: GRUB's BIOS boot partition type spells "Hah!IdontNeedEFI".
+        let mut bytes = Vec::new();
+        for (i, field) in BIOS_BOOT_TYPE.split('-').enumerate() {
+            let mut group: Vec<u8> = (0..field.len())
+                .step_by(2)
+                .map(|at| {
+                    let pair = field.get(at..at + 2).expect("a hex pair");
+                    u8::from_str_radix(pair, 16).expect("hex")
+                })
+                .collect();
+            if i < 3 {
+                group.reverse();
+            }
+            bytes.extend(group);
+        }
+        assert_eq!(bytes, b"Hah!IdontNeedEFI");
+    }
 
     #[test]
     fn partitions_are_named_after_their_disk() {

@@ -149,9 +149,7 @@ fn bios_boot_partition(disk: &str) -> Option<u32> {
         let number = fields.next()?.parse().ok()?;
         fields
             .next()
-            .filter(|t| {
-                t.eq_ignore_ascii_case("21686148-6947-6649-6e6f-744e65656246")
-            })
+            .filter(|t| t.eq_ignore_ascii_case(crate::disk::BIOS_BOOT_TYPE))
             .map(|_| number)
     })
 }
@@ -194,12 +192,15 @@ pub fn install(
         )?;
     }
     for version in &versions {
+        // Where the boot entries look for it (dracut would otherwise choose
+        // a place of its own on the ESP).
+        let image = zoi_system::kernel::initramfs_path(target, version);
         in_target(
             runner,
             zoi,
             target,
             "dracut",
-            &["--force", "--no-hostonly", "--kver", version]
+            &["--force", "--no-hostonly", "--kver", version, &image]
         )?;
     }
 

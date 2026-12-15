@@ -471,6 +471,22 @@ pub fn run_depmod(root: &Path, versions: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The initramfs of kernel `version` in `root`, as a path inside that root:
+/// `/boot/initramfs-<package>.img`, named after the kernel's package as
+/// Zoidberg's kernels are (`initramfs-linux.img`), else after the version.
+/// This is where `find_initrd` (and so the boot entries) look.
+///
+/// dracut must be given it: left to choose, dracut writes into
+/// `<ESP>/<machine-id>/<version>/` when the ESP has a `<machine-id>`
+/// directory (which systemd tools or an earlier installation may leave), and
+/// fails when that version directory is missing.
+#[must_use]
+pub fn initramfs_path(root: &Path, version: &str) -> String {
+    let name =
+        kernel_pkgbase(root, version).unwrap_or_else(|| version.to_string());
+    format!("/{BOOT_DIR}/initramfs-{name}.img")
+}
+
 /// Generates an initramfs for `version` using whichever tool is installed.
 ///
 /// Returns the path to the generated initramfs so the caller can hand it
@@ -506,6 +522,8 @@ pub fn generate_initramfs(
             // --force so an update replaces the previous image rather than
             // being skipped as up to date.
             c.arg("--force").arg("--kver").arg(version);
+            // Where find_initrd looks (see initramfs_path).
+            c.arg(initramfs_path(root, version));
             // dracut defaults to host-only, tailoring the image to the
             // machine it runs on; building into another root (an image or
             // an install target) would tailor it to the build machine.
