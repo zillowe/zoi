@@ -239,8 +239,8 @@ fn dependency_summary(pkg: &types::Package, source: &str) -> String {
         return format!("{}: none", "Dependencies".bold());
     }
     format!(
-        "{}: {runtime} runtime, {build} build, {test} test (run '{}' to \
-         list them, '--all' for build and test ones)",
+        "{}: {runtime} runtime, {build} build, {test} test (run '{}' to list \
+         them, '--all' for build and test ones)",
         "Dependencies".bold(),
         format!("zoi tree {source}").cyan()
     )

@@ -15,10 +15,11 @@ use crate::pkg::{resolve, types};
 ///
 /// With `optional`, optional dependencies are resolved into the tree too,
 /// and each package's option groups (every choice of each), optional and
-/// recommended dependencies and supplemented packages follow it. With `all` (which includes `optional`), every
-/// declared dependency of each package follows its tree instead: build
-/// dependencies of each build type, test dependencies, optional,
-/// recommended and per-sub-package ones, and those detected from the build.
+/// recommended dependencies and supplemented packages follow it. With `all`
+/// (which includes `optional`), every declared dependency of each package
+/// follows its tree instead: build dependencies of each build type, test
+/// dependencies, optional, recommended and per-sub-package ones, and those
+/// detected from the build.
 ///
 /// # Errors
 ///
@@ -75,9 +76,8 @@ pub fn run(package_names: &[String], optional: bool, all: bool) -> Result<()> {
     } else {
         println!(
             "\n{}",
-            "Runtime dependencies only: --optional adds optional, \
-             recommended and supplemented ones, --all also lists build and \
-             test ones."
+            "Runtime dependencies only: --optional adds optional, recommended \
+             and supplemented ones, --all also lists build and test ones."
                 .dimmed()
         );
     }
@@ -114,7 +114,9 @@ fn print_optional(graph: &resolver::DependencyGraph, roots: &[&String]) {
         println!(
             "\n{} Optional, recommended and supplemented by {} {}:",
             "::".bold().blue(),
-            format!("@{}/{}", node.pkg.repo, node.pkg.name).cyan().bold(),
+            format!("@{}/{}", node.pkg.repo, node.pkg.name)
+                .cyan()
+                .bold(),
             node.store_version()
         );
         let printed = node
@@ -191,7 +193,9 @@ fn print_declared(graph: &resolver::DependencyGraph, roots: &[&String]) {
         println!(
             "\n{} Declared dependencies of {} {}:",
             "::".bold().blue(),
-            format!("@{}/{}", node.pkg.repo, node.pkg.name).cyan().bold(),
+            format!("@{}/{}", node.pkg.repo, node.pkg.name)
+                .cyan()
+                .bold(),
             node.store_version()
         );
         print_declared_package(&node.pkg);
@@ -238,11 +242,7 @@ fn print_declared_package(pkg: &types::Package) {
                 let mut build_types: Vec<_> = typed.types.iter().collect();
                 build_types.sort_by(|a, b| a.0.cmp(b.0));
                 for (build_type, group) in build_types {
-                    println!(
-                        "  {} ({}):",
-                        "Build".bold(),
-                        build_type.cyan()
-                    );
+                    println!("  {} ({}):", "Build".bold(), build_type.cyan());
                     print_dependency_group(group, 2);
                 }
             }
@@ -332,11 +332,7 @@ fn print_detected_requirements(
     if requirements.is_empty() {
         return;
     }
-    println!(
-        "  {} ({}):",
-        "Detected from the build".bold(),
-        label.cyan()
-    );
+    println!("  {} ({}):", "Detected from the build".bold(), label.cyan());
     for req in requirements {
         let mut line = format!("    - {}", req.key.cyan());
         if let Some(newest) = req
