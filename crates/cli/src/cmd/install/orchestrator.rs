@@ -353,7 +353,10 @@ fn installed_source(manifest: &types::InstallManifest) -> String {
 
 /// Whether `a` and `b` are installs of the same package (registry,
 /// repository and name; any sub-package).
-fn same_package(a: &types::InstallManifest, b: &types::InstallManifest) -> bool {
+fn same_package(
+    a: &types::InstallManifest,
+    b: &types::InstallManifest
+) -> bool {
     a.name.eq_ignore_ascii_case(&b.name)
         && a.repo.eq_ignore_ascii_case(&b.repo)
         && a.registry_handle.eq_ignore_ascii_case(&b.registry_handle)
@@ -398,13 +401,14 @@ fn sibling_mismatches(
                     .sub_packages
                     .as_ref()
                     .is_none_or(|subs| subs.iter().any(|s| s == other));
-            (sibling && current.cmp(&target) != std::cmp::Ordering::Equal)
-                .then(|| SiblingMismatch {
+            (sibling && current.cmp(&target) != std::cmp::Ordering::Equal).then(
+                || SiblingMismatch {
                     installed: manifest.clone(),
                     installing: format!("{}:{sub}", node.pkg.name),
                     target: node.store_version(),
                     behind: zoi_core::version::is_newer(current, target)
-                })
+                }
+            )
         })
         .collect()
 }
@@ -421,8 +425,10 @@ fn graph_sibling_mismatches(
     graph: &resolver::DependencyGraph,
     scope_override: Option<types::Scope>
 ) -> Result<Vec<(types::Scope, SiblingMismatch)>> {
-    let mut installed_by_scope: Vec<(types::Scope, Vec<types::InstallManifest>)> =
-        Vec::new();
+    let mut installed_by_scope: Vec<(
+        types::Scope,
+        Vec<types::InstallManifest>
+    )> = Vec::new();
     let mut found: Vec<(types::Scope, SiblingMismatch)> = Vec::new();
     for node in graph.nodes.values() {
         // A local archive or recipe is in no registry to update from.
@@ -442,8 +448,14 @@ fn graph_sibling_mismatches(
         for mismatch in sibling_mismatches(node, installed) {
             let in_graph = graph.nodes.values().any(|other| {
                 other.sub_package == mismatch.installed.sub_package
-                    && other.pkg.name.eq_ignore_ascii_case(&mismatch.installed.name)
-                    && other.pkg.repo.eq_ignore_ascii_case(&mismatch.installed.repo)
+                    && other
+                        .pkg
+                        .name
+                        .eq_ignore_ascii_case(&mismatch.installed.name)
+                    && other
+                        .pkg
+                        .repo
+                        .eq_ignore_ascii_case(&mismatch.installed.repo)
             });
             let seen = found.iter().any(|(s, m)| {
                 *s == scope
@@ -480,17 +492,16 @@ fn sync_sibling_builds(
     options: &InstallOptions<'_>
 ) -> Result<()> {
     let mismatches = graph_sibling_mismatches(graph, scope_override)?;
-    let mut to_update: Vec<(types::Scope, types::InstallManifest)> =
-        Vec::new();
+    let mut to_update: Vec<(types::Scope, types::InstallManifest)> = Vec::new();
     for (scope, mismatch) in &mismatches {
         let label = installed_label(&mismatch.installed);
         let current = mismatch.installed.store_version();
         if !mismatch.behind {
             eprintln!(
-                "{} '{}' is installed at {}, newer than the {} of '{}' \
-                 being installed. Sub-packages of a package are meant to \
-                 come from the same build: install '{}' at the version of \
-                 '{}' to match them.",
+                "{} '{}' is installed at {}, newer than the {} of '{}' being \
+                 installed. Sub-packages of a package are meant to come from \
+                 the same build: install '{}' at the version of '{}' to match \
+                 them.",
                 "Warning:".yellow().bold(),
                 label,
                 current,
@@ -527,10 +538,10 @@ fn sync_sibling_builds(
         });
         if newest.as_deref() != Some(mismatch.target.as_str()) {
             eprintln!(
-                "{} '{}' stays at {}: '{}' is being installed at {}, which \
-                 is not the newest build. Sub-packages of a package are \
-                 meant to come from the same build: install '{}' at {} too \
-                 to match them.",
+                "{} '{}' stays at {}: '{}' is being installed at {}, which is \
+                 not the newest build. Sub-packages of a package are meant to \
+                 come from the same build: install '{}' at {} too to match \
+                 them.",
                 "Warning:".yellow().bold(),
                 label,
                 current,
@@ -2132,7 +2143,10 @@ mod tests {
     }
 
     /// An installed `@core/zoi:sub` (or `@core/zoi`) at `version`.
-    fn installed_zoi(sub: Option<&str>, version: &str) -> types::InstallManifest {
+    fn installed_zoi(
+        sub: Option<&str>,
+        version: &str
+    ) -> types::InstallManifest {
         serde_json::from_value(json!({
             "name": "zoi",
             "version": version,
@@ -2226,7 +2240,10 @@ mod tests {
             // A package that is not split has no siblings.
             installed_zoi(None, "1.40.0")
         ];
-        assert_eq!(mismatches(&installer_node("1.41.0"), &installed), Vec::<(String, bool)>::new());
+        assert_eq!(
+            mismatches(&installer_node("1.41.0"), &installed),
+            Vec::<(String, bool)>::new()
+        );
     }
 
     /// A package that is not split has no siblings to bring along.
