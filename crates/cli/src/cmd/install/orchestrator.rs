@@ -2226,7 +2226,7 @@ mod tests {
             // A package that is not split has no siblings.
             installed_zoi(None, "1.40.0")
         ];
-        assert!(mismatches(&installer_node("1.41.0"), &installed).is_empty());
+        assert_eq!(mismatches(&installer_node("1.41.0"), &installed), Vec::<(String, bool)>::new());
     }
 
     /// A package that is not split has no siblings to bring along.
@@ -2235,7 +2235,7 @@ mod tests {
         let mut node = installer_node("1.41.0");
         node.sub_package = None;
         let installed = [installed_zoi(Some("main"), "1.40.0")];
-        assert!(mismatches(&node, &installed).is_empty());
+        assert_eq!(mismatches(&node, &installed), Vec::<(String, bool)>::new());
     }
 
     /// `--save` matches what the user typed to what was installed by
