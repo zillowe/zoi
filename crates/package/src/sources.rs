@@ -350,9 +350,12 @@ fn download(
             url, &partial, None, None
         ) {
             Ok(()) => {
+                // A server can send a broken file or an error page as a
+                // success: the next URL may have the right one.
                 if let Err(e) = verify_digests(&partial, digests, url) {
                     fs::remove_file(&partial).ok();
-                    return Err(e);
+                    failures.push(format!("{e:#}"));
+                    continue;
                 }
                 fs::rename(&partial, &cached)?;
                 if !opts.quiet {
@@ -368,10 +371,7 @@ fn download(
             Err(e) => failures.push(format!("{url}: {e:#}"))
         }
     }
-    Err(anyhow!(
-        "could not download it:\n  {}",
-        failures.join("\n  ")
-    ))
+    Err(anyhow!("could not get it:\n  {}", failures.join("\n  ")))
 }
 
 /// Fails for a URL Zoi does not download from (anything but https and

@@ -1858,7 +1858,9 @@ pub fn run() -> anyhow::Result<()> {
         }
 
         if let Err(e) = result {
-            eprintln!("Error: {e}");
+            // With its causes: the outermost message alone can be as little
+            // as which source failed.
+            eprintln!("Error: {e:#}");
             // A task or environment step that failed: Zoi exits with its
             // code, as `zoi exec` does with the program's.
             let code = e

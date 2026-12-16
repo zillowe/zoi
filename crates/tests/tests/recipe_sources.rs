@@ -281,6 +281,27 @@ fn a_wrong_digest_fails_naming_expected_and_actual() {
 }
 
 #[test]
+fn a_mirror_is_tried_after_a_file_with_a_wrong_digest() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let fixture = Fixture::new(&mut ctx, tmp.path());
+    let archive = gzip(&tar_bytes("demo-1.0"));
+    let (base, hits) = serve(HashMap::from([
+        ("/broken.tar.gz".to_string(), b"<html>busy</html>".to_vec()),
+        ("/demo-1.0.tar.gz".to_string(), archive.clone())
+    ]));
+    let mut source =
+        url_source(format!("{base}/broken.tar.gz"), sha512(&archive));
+    source.url.push(format!("{base}/demo-1.0.tar.gz"));
+
+    fixture
+        .fetch(&[source])
+        .expect("the mirror has the right file");
+    assert_eq!(hits_of(&hits, "/broken.tar.gz"), 1);
+    assert_eq!(hits_of(&hits, "/demo-1.0.tar.gz"), 1);
+}
+
+#[test]
 fn a_url_source_without_a_digest_or_with_a_bad_one_is_refused() {
     let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("tempdir");
