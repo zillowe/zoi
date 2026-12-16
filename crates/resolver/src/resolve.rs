@@ -39,7 +39,31 @@ pub struct ResolvedSource {
     /// An optional sharable manifest associated with the source.
     pub sharable_manifest: Option<types::SharableInstallManifest>,
     /// The Git SHA if the source is from a Git repository.
-    pub git_sha: Option<String>
+    pub git_sha: Option<String>,
+    /// The ID (`@repo/name[:sub]`) of the package that replaces the one asked
+    /// for, when that one was moved (see [`crate::moved`]).
+    pub moved_to: Option<String>
+}
+
+impl ResolvedSource {
+    /// The source `request` stands for when its package was moved: the new
+    /// ID, its sub-package included, with the same version requirement.
+    /// `None` when it was not moved.
+    #[must_use]
+    pub fn moved_source(&self, request: &PackageRequest) -> Option<String> {
+        let id = self.moved_to.as_ref()?;
+        let handle = self
+            .registry_handle
+            .as_ref()
+            .map(|h| format!("#{h}"))
+            .unwrap_or_default();
+        let version = request
+            .version_spec
+            .as_ref()
+            .map(|v| format!("@{v}"))
+            .unwrap_or_default();
+        Some(format!("{handle}{id}{version}"))
+    }
 }
 
 /// Represents a request for a package, parsed from a source string.
@@ -909,6 +933,7 @@ fn find_package_in_db(
 
     // A package that was moved, renamed or retired: its old ID resolves to
     // the package that replaces it, or fails with the reason it was retired.
+    let mut moved_to = None;
     if found_packages.is_empty() {
         let handle = registry_handle.as_deref().unwrap_or_default();
         let repo = request.repo.as_deref();
@@ -944,18 +969,15 @@ fn find_package_in_db(
         match replacements.as_slice() {
             [] => {}
             [replacement] => {
+                let new_id = replacement.new_id(sub);
                 if !quiet {
                     println!(
-                        "{} {} was moved to {}.",
+                        "{} {} was moved to {new_id}.",
                         "::".bold().yellow(),
-                        replacement.matcher.id(),
-                        crate::moved::package_id(
-                            &replacement.pkg.repo,
-                            &replacement.pkg.name,
-                            sub
-                        )
+                        replacement.entry.matcher.id()
                     );
                 }
+                moved_to = Some(new_id);
                 found_packages.push(process_found_package(
                     replacement.recipe.clone(),
                     &replacement.pkg.repo,
@@ -971,13 +993,7 @@ fn find_package_in_db(
                     request.name,
                     several
                         .iter()
-                        .map(|r| {
-                            crate::moved::package_id(
-                                &r.pkg.repo,
-                                &r.pkg.name,
-                                sub
-                            )
-                        })
+                        .map(|r| r.new_id(sub))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
@@ -1010,7 +1026,8 @@ fn find_package_in_db(
             repo_type: Some(chosen.repo_type.clone()),
             registry_handle: registry_handle.clone(),
             sharable_manifest: None,
-            git_sha: None
+            git_sha: None,
+            moved_to
         })
     } else {
         println!(
@@ -1063,7 +1080,8 @@ fn find_package_in_db(
             repo_type: Some(chosen.repo_type.clone()),
             registry_handle: registry_handle.clone(),
             sharable_manifest: None,
-            git_sha: None
+            git_sha: None,
+            moved_to: None
         })
     }
 }
@@ -1105,7 +1123,8 @@ fn download_from_url(url: &str) -> Result<ResolvedSource> {
                     repo_type: None,
                     registry_handle: Some("local".to_string()),
                     sharable_manifest: None,
-                    git_sha: None
+                    git_sha: None,
+                    moved_to: None
                 });
             }
             println!("Cached definition hash mismatch, re-downloading...");
@@ -1118,7 +1137,8 @@ fn download_from_url(url: &str) -> Result<ResolvedSource> {
                 repo_type: None,
                 registry_handle: Some("local".to_string()),
                 sharable_manifest: None,
-                git_sha: None
+                git_sha: None,
+                moved_to: None
             });
         }
     }
@@ -1199,7 +1219,8 @@ fn download_from_url(url: &str) -> Result<ResolvedSource> {
         repo_type: None,
         registry_handle: Some("local".to_string()),
         sharable_manifest: None,
-        git_sha: None
+        git_sha: None,
+        moved_to: None
     })
 }
 
@@ -2111,7 +2132,8 @@ fn resolve_source_recursive(
             repo_type: Some("unofficial".to_string()),
             registry_handle: None,
             sharable_manifest: None,
-            git_sha: None
+            git_sha: None,
+            moved_to: None
         });
     }
 
@@ -2171,7 +2193,8 @@ fn resolve_source_recursive(
             repo_type: Some("unofficial".to_string()),
             registry_handle: Some("local".to_string()),
             sharable_manifest: None,
-            git_sha
+            git_sha,
+            moved_to: None
         }
     } else if source.starts_with("http://") || source.starts_with("https://") {
         if zoi_core::offline::is_offline() {
@@ -2196,7 +2219,8 @@ fn resolve_source_recursive(
             repo_type: None,
             registry_handle: Some("local".to_string()),
             sharable_manifest: None,
-            git_sha: None
+            git_sha: None,
+            moved_to: None
         }
     } else if zoi_core::utils::is_mini_mode() {
         let set_reg = zoi_core::builtin::registry::get_set()?;

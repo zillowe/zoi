@@ -454,6 +454,15 @@ fn validate_sub_package_keys(
                 .collect()
         ),
         (
+            "sub_replaces",
+            package
+                .sub_replaces
+                .iter()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect()
+        ),
+        (
             "sub_scopes",
             package
                 .sub_scopes

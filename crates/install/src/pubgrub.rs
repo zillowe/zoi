@@ -1590,8 +1590,9 @@ impl ZoiDependencyProvider {
         if let Some(hit) = self.dependency_targets.borrow().get(dep_source) {
             return Ok(hit.clone());
         }
-        let dep_source = dep_source.to_string();
-        let req = match resolve::parse_source_string(&dep_source) {
+        let asked = dep_source.to_string();
+        let mut dep_source = asked.clone();
+        let mut req = match resolve::parse_source_string(&dep_source) {
             Ok(r) => r,
             Err(e) => {
                 self.warn(&format!(
@@ -1619,6 +1620,16 @@ impl ZoiDependencyProvider {
                 )));
             }
         };
+        // A dependency on a moved package's old ID is one on its new ID, so
+        // both are the same package to the solver.
+        if let Some(moved) = resolved_dep.moved_source(&req) {
+            req = resolve::parse_source_string(&moved).map_err(|e| {
+                ZoiSolverError::Dependency(format!(
+                    "parse source fail for '{moved}': {e}"
+                ))
+            })?;
+            dep_source = moved;
+        }
 
         let dep_name = PkgName {
             name: req.name,
@@ -1670,7 +1681,7 @@ impl ZoiDependencyProvider {
 
         self.dependency_targets
             .borrow_mut()
-            .insert(dep_source, (dep_name.clone(), range.clone()));
+            .insert(asked, (dep_name.clone(), range.clone()));
         Ok((dep_name, range))
     }
 

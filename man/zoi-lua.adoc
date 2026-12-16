@@ -136,9 +136,9 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
   *sub_packages* and *main_subs* (split packages produce separate archives
   named `<name>-<full_version>-<platform>.<subpkg>.zpa` and individual
   `.<subpkg>.zdelta` patches, sharing a single `<name>-<full_version>.zsa`;
-  *sub_bins*, *sub_provides*, *sub_conflicts* and *sub_backup* map
-  sub-package names to their own *bins*, *provides*, *conflicts* and
-  *backup*, which otherwise apply to every sub-package), *type*
+  *sub_bins*, *sub_provides*, *sub_conflicts*, *sub_backup* and
+  *sub_replaces* map sub-package names to their own *bins*, *provides*,
+  *conflicts*, *backup* and *replaces*, which otherwise apply to every sub-package), *type*
   (`package`, `app`, `collection`, or `extension`), *conflicts* (package
   names in any repository, or `@repo/name` for the one in that repository;
   `:sub` after either for one sub-package; checked both ways), *replaces*

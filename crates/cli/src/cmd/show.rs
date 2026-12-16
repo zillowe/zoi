@@ -66,9 +66,14 @@ pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
     let source = source_str.as_str();
     // A package installed from a local recipe or archive is in no registry;
     // its definition is kept in the store.
+    let mut request = resolve::parse_source_string(source)?;
     let (path, repo_name, registry_handle) =
         match resolve::resolve_source(source, None, false, false) {
             Ok(resolved) => {
+                // A moved package is shown under its new ID.
+                if let Some(moved) = resolved.moved_source(&request) {
+                    request = resolve::parse_source_string(&moved)?;
+                }
                 (resolved.path, resolved.repo_name, resolved.registry_handle)
             }
             Err(e) => match installed_definition(source) {
@@ -103,7 +108,6 @@ pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
             .unwrap_or_else(|_| "N/A".to_string())
     );
 
-    let request = resolve::parse_source_string(source)?;
     let installed_manifest = match find_installed_manifest(&request) {
         Ok(manifest) => manifest,
         Err(e) => {

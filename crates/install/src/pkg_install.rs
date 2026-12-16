@@ -1070,7 +1070,7 @@ fn run_unpacked(
             ) {
                 owned_files.extend(manifest.installed_files);
             }
-            for replaced in replaced_manifests(&metadata, scope) {
+            for replaced in replaced_manifests(&metadata, sub_opt, scope) {
                 owned_files.extend(replaced.installed_files);
             }
 
@@ -2032,7 +2032,7 @@ fn extract_pooled_zpa(
                 previous_digests.extend(digests);
             }
         }
-        for replaced in replaced_manifests(metadata, scope) {
+        for replaced in replaced_manifests(metadata, sub_opt, scope) {
             owned_files.extend(replaced.installed_files);
             if let Some(digests) = replaced.file_digests {
                 previous_digests.extend(digests);
@@ -2589,17 +2589,19 @@ fn place_version_dir(
     Ok(Some(ReplacedVersionDir { holder }))
 }
 
-/// The installed packages `metadata` replaces (its `replaces` entries, within
-/// their version ranges). Their files become this package's own: installing
-/// over them is not a conflict, and their recorded digests tell changed
-/// configuration files from untouched ones.
+/// The installed packages that sub-package `sub` of `metadata` replaces (its
+/// `replaces` entries, within their version ranges). Their files become this
+/// package's own: installing over them is not a conflict, and their recorded
+/// digests tell changed configuration files from untouched ones.
 fn replaced_manifests(
     metadata: &types::Package,
+    sub: Option<&str>,
     scope: types::Scope
 ) -> Vec<types::InstallManifest> {
-    let Some(entries) = &metadata.replaces else {
+    let entries = metadata.replaces_for(sub);
+    if entries.is_empty() {
         return Vec::new();
-    };
+    }
     let installed =
         local::get_installed_manifests_in_scope(scope).unwrap_or_default();
     entries

@@ -35,6 +35,27 @@ Give the range when you can: it covers the versions published under the old ID, 
 
 Several packages can be merged into one by listing all of them; a package split into several is not a move (list the old ID in only one of them, the one that takes its place).
 
+### Merging a Package into a Sub-Package
+
+`replaces` moves an old package to the new one as a whole: its `main_subs` are installed. When the old package became one **sub-package** of a split package, name it in `sub_replaces` instead (Zoi 1.36+):
+
+```lua
+-- core/lvm2/lvm2.pkg.lua
+metadata({
+  name = "lvm2",
+  repo = "core",
+  sub_packages = { "main", "device-mapper" },
+  main_subs = { "main" },
+  -- @core/device-mapper is @core/lvm2:device-mapper now.
+  sub_replaces = {
+    ["device-mapper"] = { "@core/device-mapper<=2.03.35" },
+  },
+  -- ...
+})
+```
+
+Systems with `@core/device-mapper` then get only `@core/lvm2:device-mapper`, and the old ID resolves to it. If an old package is named in both, `sub_replaces` decides. Older Zoi reads only `replaces`, so listing the old package there too moves systems that still run it to the whole package instead of leaving them with an ID that no longer exists.
+
 ### What Zoi Does
 
 - **`zoi update`** finds installed packages that another package replaces (within the version range) before it updates anything:

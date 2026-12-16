@@ -844,9 +844,8 @@ pub fn check_file_conflicts(
         // (`replaces`), whose files it takes over.
         let replaces: Vec<zoi_resolver::moved::PackageMatcher> = node
             .pkg
-            .replaces
+            .replaces_for(sub_package_to_check)
             .iter()
-            .flatten()
             .filter_map(|e| zoi_resolver::moved::PackageMatcher::parse(e).ok())
             .collect();
         let owned_files: HashSet<String> = installed_packages

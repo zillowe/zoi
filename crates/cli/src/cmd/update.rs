@@ -31,11 +31,11 @@ enum UpdateOutcome {
 
 /// The packages a registry replaces and retires, read once per update.
 struct RegistryMoves {
-    /// Recipes that declare `replaces`, with their parsed entries.
+    /// Recipes that declare `replaces` or `sub_replaces`, with their entries.
     replacing: Vec<(
         types::Package,
         std::path::PathBuf,
-        Vec<zoi_resolver::moved::PackageMatcher>
+        Vec<zoi_resolver::moved::ReplacesEntry>
     )>,
     /// The entries of the registry's `obsolete.yaml`.
     obsolete: Vec<zoi_resolver::moved::Obsolete>
@@ -156,19 +156,21 @@ fn apply_moves_and_obsoletes(
             continue;
         }
 
-        let replacements: Vec<&types::Package> = moves
+        let replacements: Vec<(&types::Package, Option<&str>)> = moves
             .replacing
             .iter()
-            .filter(|(pkg, _, matchers)| {
+            .filter(|(pkg, ..)| {
                 !(pkg.name.eq_ignore_ascii_case(&m.name)
                     && pkg.repo.eq_ignore_ascii_case(&m.repo))
-                    && matchers.iter().any(&in_range)
             })
-            .map(|(pkg, _, _)| pkg)
+            .filter_map(|(pkg, _, entries)| {
+                let entry = entries.iter().find(|e| in_range(&e.matcher))?;
+                Some((pkg, entry.new_sub(sub)))
+            })
             .collect();
-        let new_pkg = match replacements.as_slice() {
+        let (new_pkg, new_sub) = match replacements.as_slice() {
             [] => continue,
-            [pkg] => *pkg,
+            [replacement] => *replacement,
             several => {
                 println!(
                     "{} {} {} was replaced by several packages: {}. Install \
@@ -178,14 +180,16 @@ fn apply_moves_and_obsoletes(
                     m.version,
                     several
                         .iter()
-                        .map(|p| package_id(&p.repo, &p.name, sub))
+                        .map(|(p, new_sub)| {
+                            package_id(&p.repo, &p.name, *new_sub)
+                        })
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
                 continue;
             }
         };
-        let new_id = package_id(&new_pkg.repo, &new_pkg.name, sub);
+        let new_id = package_id(&new_pkg.repo, &new_pkg.name, new_sub);
         println!(
             "{} {} {} was moved to {}.",
             "::".bold().yellow(),

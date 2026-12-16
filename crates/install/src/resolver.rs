@@ -251,7 +251,15 @@ pub fn build_graph_from_locked_packages(
     > = HashMap::new();
 
     for locked in locked_packages {
-        let request = resolve::parse_source_string(&locked.source)?;
+        let mut request = resolve::parse_source_string(&locked.source)?;
+        // A package moved since it was locked: its new ID says which
+        // sub-package it is now.
+        if let Some(moved) =
+            resolve::resolve_source(&locked.source, scope_override, true, yes)?
+                .moved_source(&request)
+        {
+            request = resolve::parse_source_string(&moved)?;
+        }
         let (pkg, version_str, _, pkg_lua_path, handle, repo_type, git_sha) =
             resolve::resolve_package_and_version(
                 &locked.source,
@@ -566,7 +574,11 @@ pub fn resolve_dependency_graph(
     // resolved again from it once solved.
     let mut root_specs: HashMap<PkgName, String> = HashMap::new();
 
-    for source in initial_sources {
+    // What was asked for, with the old IDs of moved packages replaced by
+    // their new ones.
+    let mut sources = initial_sources.to_vec();
+
+    for source in &mut sources {
         let parse_result = dependencies::parse_dependency_string(source);
         if let Ok(dep) = parse_result
             && dep.manager != "zoi"
@@ -575,9 +587,14 @@ pub fn resolve_dependency_graph(
             continue;
         }
 
-        let request = resolve::parse_source_string(source)?;
+        let mut request = resolve::parse_source_string(source)?;
         let resolved =
             resolve::resolve_source(source, scope_override, quiet, yes)?;
+        if let Some(moved) = resolved.moved_source(&request) {
+            request = resolve::parse_source_string(&moved)?;
+            *source = moved;
+        }
+        let source: &String = source;
 
         let named_sub = request.sub_package.clone().filter(|s| !s.is_empty());
         // Checked before solving, so the user gets the reason (no such
@@ -655,9 +672,9 @@ pub fn resolve_dependency_graph(
         project_config.or_else(|| zoi_project::config::load().ok());
 
     let request = SolveRequest {
-        root_sources: root_sources_of(&root_deps, initial_sources),
+        root_sources: root_sources_of(&root_deps, &sources),
         root_deps,
-        initial_sources: initial_sources.to_vec(),
+        initial_sources: sources,
         scope: scope_override,
         quiet,
         yes,

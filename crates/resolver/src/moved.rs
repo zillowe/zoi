@@ -4,7 +4,8 @@
 //!   optionally limited to the old package's versions: `replaces = {
 //!   "@core/perl-error<=0.17031" }`. Versions in that range, under the old ID,
 //!   are moved to the replacing package; the old ID can be reused for later
-//!   versions.
+//!   versions. `sub_replaces` does the same for one sub-package: what it lists
+//!   is moved to that sub-package instead of to the whole package.
 //! - A package retired without a successor is listed in `obsolete.yaml` at the
 //!   root of its registry:
 //!
@@ -112,6 +113,48 @@ pub fn package_id(repo: &str, name: &str, sub: Option<&str>) -> String {
     }
 }
 
+/// One `replaces` or `sub_replaces` entry of a recipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacesEntry {
+    /// The old package (and versions) it names.
+    pub matcher: PackageMatcher,
+    /// The sub-package that takes its place, from `sub_replaces`; `None` for
+    /// an entry of `replaces`.
+    pub target_sub: Option<String>
+}
+
+impl ReplacesEntry {
+    /// The sub-package that replaces sub-package `old_sub` of the old
+    /// package: the one `sub_replaces` names, or else the one of the same
+    /// name.
+    #[must_use]
+    pub fn new_sub<'a>(&'a self, old_sub: Option<&'a str>) -> Option<&'a str> {
+        self.target_sub.as_deref().or(old_sub)
+    }
+}
+
+/// The `sub_replaces` entries of `pkg`, then its `replaces` entries: the
+/// first that names a package decides where it is moved. Entries that cannot
+/// be parsed are skipped.
+#[must_use]
+pub fn replaces_entries(pkg: &types::Package) -> Vec<ReplacesEntry> {
+    let mut subs: Vec<(&String, &Vec<String>)> =
+        pkg.sub_replaces.iter().flatten().collect();
+    subs.sort();
+    subs.into_iter()
+        .flat_map(|(sub, entries)| {
+            entries.iter().map(move |e| (e, Some(sub.clone())))
+        })
+        .chain(pkg.replaces.iter().flatten().map(|e| (e, None)))
+        .filter_map(|(entry, target_sub)| {
+            Some(ReplacesEntry {
+                matcher: PackageMatcher::parse(entry).ok()?,
+                target_sub
+            })
+        })
+        .collect()
+}
+
 /// A package that replaces another, found in a synced registry.
 #[derive(Debug, Clone)]
 pub struct Replacement {
@@ -119,17 +162,26 @@ pub struct Replacement {
     pub pkg: types::Package,
     /// Its recipe in the synced registry.
     pub recipe: PathBuf,
-    /// The `replaces` entry that names the old package.
-    pub matcher: PackageMatcher
+    /// The `replaces` or `sub_replaces` entry that names the old package.
+    pub entry: ReplacesEntry
+}
+
+impl Replacement {
+    /// The ID that replaces sub-package `old_sub` of the old package, as
+    /// `@repo/name[:sub]`.
+    #[must_use]
+    pub fn new_id(&self, old_sub: Option<&str>) -> String {
+        package_id(&self.pkg.repo, &self.pkg.name, self.entry.new_sub(old_sub))
+    }
 }
 
 /// Every recipe in the synced registry at `registry_dir` that declares
-/// `replaces`, with its parsed entries. Entries that cannot be parsed are
-/// skipped.
+/// `replaces` or `sub_replaces`, with its entries (see
+/// [`replaces_entries`]).
 #[must_use]
 pub fn replacing_packages(
     registry_dir: &Path
-) -> Vec<(types::Package, PathBuf, Vec<PackageMatcher>)> {
+) -> Vec<(types::Package, PathBuf, Vec<ReplacesEntry>)> {
     let mut found = Vec::new();
     for entry in WalkDir::new(registry_dir)
         .into_iter()
@@ -143,7 +195,8 @@ pub fn replacing_packages(
         let Some(path) = entry.path().to_str() else {
             continue;
         };
-        // Recipes without `replaces` are the common case; skip parsing them.
+        // Recipes without `replaces` (or `sub_replaces`) are the common case;
+        // skip parsing them.
         if !std::fs::read_to_string(path)
             .is_ok_and(|text| text.contains("replaces"))
         {
@@ -154,14 +207,9 @@ pub fn replacing_packages(
         else {
             continue;
         };
-        let matchers: Vec<PackageMatcher> = pkg
-            .replaces
-            .iter()
-            .flatten()
-            .filter_map(|e| PackageMatcher::parse(e).ok())
-            .collect();
-        if !matchers.is_empty() {
-            found.push((pkg, entry.path().to_path_buf(), matchers));
+        let entries = replaces_entries(&pkg);
+        if !entries.is_empty() {
+            found.push((pkg, entry.path().to_path_buf(), entries));
         }
     }
     found
@@ -178,7 +226,7 @@ pub fn find_replacements(
     sub: Option<&str>
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
-    for (pkg, recipe, matchers) in replacing_packages(registry_dir) {
+    for (pkg, recipe, entries) in replacing_packages(registry_dir) {
         // A package does not replace itself (a recipe may keep its old
         // name's versions in `replaces` while reusing the name).
         if pkg.name.eq_ignore_ascii_case(name)
@@ -186,14 +234,14 @@ pub fn find_replacements(
         {
             continue;
         }
-        if let Some(matcher) = matchers
+        if let Some(entry) = entries
             .into_iter()
-            .find(|m| m.names(handle, repo, name, sub))
+            .find(|e| e.matcher.names(handle, repo, name, sub))
         {
             out.push(Replacement {
                 pkg: pkg.clone(),
                 recipe: recipe.clone(),
-                matcher
+                entry
             });
         }
     }

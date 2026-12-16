@@ -557,6 +557,12 @@ pub struct Package {
     /// the configuration files it installs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_backup: Option<HashMap<String, Vec<String>>>,
+    /// `replaces` of individual sub-packages, keyed by sub-package name, in
+    /// the same way as `sub_bins`. The packages listed here are moved to that
+    /// sub-package, where those in `replaces` are moved to the package (its
+    /// `main_subs`). An entry here comes before one in `replaces`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_replaces: Option<HashMap<String, Vec<String>>>,
     /// Whether `zoi package build` detects the shared libraries and
     /// pkg-config packages the package provides and needs (see
     /// [`crate::autodeps`]). Unset means yes; `false` turns it off.
@@ -962,11 +968,23 @@ impl Package {
             .or(self.scopes.as_ref())
     }
 
-    /// Narrows `bins`, `provides`, `conflicts`, `backup`, `zoios` and
-    /// `scopes` to sub-package `sub` (see
+    /// The `replaces` entries of sub-package `sub` (see
+    /// [`Package::effective_sub_package`]): its `sub_replaces` entry, or else
+    /// the package's `replaces`.
+    #[must_use]
+    pub fn replaces_for(&self, sub: Option<&str>) -> &[String] {
+        self.effective_sub_package(sub)
+            .and_then(|sub| self.sub_replaces.as_ref()?.get(sub))
+            .or(self.replaces.as_ref())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Narrows `bins`, `provides`, `conflicts`, `backup`, `replaces`, `zoios`
+    /// and `scopes` to sub-package `sub` (see
     /// [`Package::effective_sub_package`]) where `sub_bins`, `sub_provides`,
-    /// `sub_conflicts`, `sub_backup`, `sub_zoios` or `sub_scopes` declare
-    /// its own; otherwise they stay the package-wide values.
+    /// `sub_conflicts`, `sub_backup`, `sub_replaces`, `sub_zoios` or
+    /// `sub_scopes` declare its own; otherwise they stay the package-wide
+    /// values.
     pub fn apply_sub_package(&mut self, sub: Option<&str>) {
         let Some(sub) = self.effective_sub_package(sub).map(str::to_string)
         else {
@@ -994,6 +1012,11 @@ impl Package {
         if let Some(backup) = self.sub_backup.as_ref().and_then(|m| m.get(&sub))
         {
             self.backup = Some(backup.clone());
+        }
+        if let Some(replaces) =
+            self.sub_replaces.as_ref().and_then(|m| m.get(&sub))
+        {
+            self.replaces = Some(replaces.clone());
         }
         // Each sub-package has its own archive, so its own detected
         // dependencies, or none known.

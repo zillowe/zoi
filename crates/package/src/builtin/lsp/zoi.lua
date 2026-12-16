@@ -127,6 +127,7 @@ LOCATION = {}
 ---@field sub_provides table<string, string[]>? Provides of individual sub-packages (replaces `provides` for those listed).
 ---@field sub_conflicts table<string, string[]>? Conflicts of individual sub-packages (replaces `conflicts` for those listed).
 ---@field sub_backup table<string, string[]>? Backup files of individual sub-packages (replaces `backup` for those listed).
+---@field sub_replaces table<string, string[]>? Packages that individual sub-packages replace: installed ones are moved to that sub-package, where those in `replaces` are moved to the whole package.
 ---@field tags string[]? Keywords for search.
 ---@field readme string? URL to the package's README.
 ---@field rollback boolean? Whether to enable rollback for this package.
