@@ -290,6 +290,37 @@ fn copy_dir_all_should_preserve_symbolic_links() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn copy_dir_all_should_keep_modification_times_of_read_only_files() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+
+    let source = tempfile::tempdir().expect("source directory should exist");
+    let destination =
+        tempfile::tempdir().expect("destination directory should exist");
+    let file = source.path().join("generated.m4");
+    fs::write(&file, "dnl generated").expect("file should be written");
+    let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .expect("file should open")
+        .set_times(fs::FileTimes::new().set_modified(mtime))
+        .expect("time should be set");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444))
+        .expect("file should become read-only");
+
+    utils::copy_dir_all(source.path(), destination.path())
+        .expect("directory should be copied");
+
+    let copied = fs::metadata(destination.path().join("generated.m4"))
+        .expect("copy should exist");
+    assert_eq!(copied.modified().expect("copy should have a time"), mtime);
+    assert!(copied.permissions().readonly());
+}
+
 #[test]
 fn state_migration_copies_the_previous_state_once_without_the_lock() {
     let dir = tempfile::tempdir().expect("temp dir");

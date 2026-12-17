@@ -1113,12 +1113,15 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
         } else {
             let dest_file = dst.join(entry.file_name());
             fs::copy(entry.path(), &dest_file)?;
+            // The modification time too, so make does not take a copied
+            // source tree's generated files for stale. fs::copy gives the copy
+            // the source's permissions: it is opened read-only, which is
+            // enough for its owner to set times, even when it is read-only.
             if let Ok(meta) = entry.metadata()
                 && let Ok(mtime) = meta.modified()
             {
                 let times = fs::FileTimes::new().set_modified(mtime);
-                if let Ok(f) = fs::File::options().write(true).open(&dest_file)
-                {
+                if let Ok(f) = fs::File::open(&dest_file) {
                     let _ = f.set_times(times);
                 }
             }
