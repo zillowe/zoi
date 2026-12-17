@@ -4,6 +4,56 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.36.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.36.0) - 2026-12-17
+
+### ✨ Features
+
+- [`5da75583`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5da7558326b8cc53dc07c56c8be5991194da62ba) *(package)* Build with default hardened flags registries can change
+- [`af17f667`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/af17f66770db2dd20a077f7a0b82055e2bcc0a6f) *(installer)* Partition by hand in cfdisk with tailored instructions
+- [`ec7edd4e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ec7edd4e6108b225eb914f575f66af0d0901ea63) *(installer)* Install across several disks with RAID, or with /home on its own disk
+- [`529f6875`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/529f687505e1f5bbb6c3f54da10994cabcdda73c) *(installer)* Install beside other systems in a disk's free space
+- [`5284e7f7`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5284e7f7f58123352fd0cf264f31c7ad8a9889db) *(system)* Put systemd-boot entries on an XBOOTLDR partition
+- [`37e007e9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/37e007e97b74b468b13e385eaae2f1a5054777b6) *(installer)* Offer unified kernel images with systemd-boot
+- [`6f1ddac5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6f1ddac56118eba50f774734ce3e4b75dfe70054) *(system)* Build unified kernel images for systemd-boot
+- [`8230f51c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8230f51c5126993ddee7211c98991c41822ef03a) *(installer)* Offer TPM2 and FIDO2 unlocking on Parlex
+- [`aa520506`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/aa5205062fe5257d9346374633a47f761d8ac156) *(installer)* Unlock LUKS with a TPM2 or FIDO2 key where the distro supports it
+- [`586ec6cf`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/586ec6cf1ca159ff5e6612c3f741829e997835e8) *(installer)* Choose among the kernels the distribution offers
+- [`89a53f29`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/89a53f29d0e850f53d42a0206627a0614884ba7a) *(installer)* Offer LVM on the root disk, also inside LUKS
+- [`b2033170`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b2033170ade0b401e2cc6ceb2cb8cb4e1f172437) *(installer)* Offer a swap file beside zram
+- [`c5ac0a56`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c5ac0a5691750ec29c39482381f42780459db853) *(installer)* Encrypt saved credentials with a password
+- [`920a99fa`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/920a99faece3cbd7fc3ea92556f94a84ae473e90) *(installer)* Run custom commands in the new system after installing
+- [`003eb58c`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/003eb58cdb1c3af9f4d58fd847f93f8d9ecfcc8b) *(installer)* Show password strength and ask before taking a weak one
+- [`0574c684`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0574c684492cdba0331dfd0b0d37ee1e01624591) *(installer)* Add users to supplementary groups
+- [`37cc6c09`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/37cc6c09328d1ff10800adb6e737304e48b93bfc) *(installer)* Choose btrfs compression and Zoi's snapshot policy
+- [`77f319de`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/77f319dec64dd15f2b88f580a76425279638b5c4) *(installer)* Confirm destructive disk changes with a review and countdown
+
+### 🛡️ Dependencies
+
+- [`c1bbcd46`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c1bbcd4618a59e59747477c01a9d6111d927b8a6) *(installer)* Take GPT partition types from the gpt crate
+
+### 🩹 Bug Fixes
+
+- [`71c9691e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/71c9691e8d8716063fa24271d0490e31c96bfe4f) *(installer)* Use the right XBOOTLDR partition type beside other systems
+- [`934fa7ad`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/934fa7ad3d10ca4dbe057ac413991548d39aae83) *(core)* Write the system lockfile as root after a system install
+
+## [Prod. Release 1.35.9](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.9) - 2026-12-17
+
+### ✨ Features
+
+- [`2657af9e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2657af9ede4d10ef89442e75c3f1ecc13af1d987) *(cli)* Offer to install the package that provides a missing command
+
+### 🩹 Bug Fixes
+
+- [`af04a9bd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/af04a9bde971df307dfc1f08cd91784fc9bde18d) *(package)* Let sandboxed builds load the registry's lua-utils
+- [`c2729ec5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c2729ec5823d45724a27310f91e6caac96567532) *(cli)* Suggest only swapped letters for short missing commands
+- [`07ebbecd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/07ebbecdf32954e87e46cacfeaa3eafc60b77032) *(utils)* Keep the modification times of read-only files copy_dir_all copies
+
+## [Prod. Release 1.35.8](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.8) - 2026-12-17
+
+### ✨ Features
+
+- [`7f593754`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/7f593754e7b8e1e5fa412ae5a3e449104ac7746c) *(lua)* Load shared modules from a registry's lua-utils with REQUIRE
+
 ## [Prod. Release 1.35.7](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.7) - 2026-12-17
 
 ### ✨ Features
