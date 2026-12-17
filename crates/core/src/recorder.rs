@@ -165,13 +165,82 @@ fn write_lockfile(
     let first_system_write =
         scope == types::Scope::System && read_lockfile_at(&path)?.is_none();
     let content = serde_json::to_string_pretty(lockfile)?;
-    fs::write(path, content)?;
+    store_lockfile(&path, &content, scope)?;
     if first_system_write && let Err(e) = drop_migrated_entries(lockfile) {
         eprintln!(
             "Warning: could not remove the system packages from the user \
              lockfile: {e}"
         );
     }
+    Ok(())
+}
+
+/// The hidden helper subcommand that writes the system scope's lockfile as
+/// root (see [`write_system_lockfile`]).
+pub const WRITE_SYSTEM_LOCKFILE_HELPER: &str = "write-system-lockfile";
+
+/// Writes the lockfile `content` to `path`. The system scope's lockfile,
+/// which only root may write, is written as root through `zoi helper
+/// write-system-lockfile` and sudo or doas when this process is a user's:
+/// a system package's install or removal ran as root in a helper, but its
+/// record is kept here. The escalation that helper needed has usually just
+/// cached the credentials, so nothing is asked again.
+fn store_lockfile(
+    path: &Path,
+    content: &str,
+    scope: types::Scope
+) -> Result<()> {
+    if crate::utils::system_scope_needs_escalation(scope) {
+        return write_system_lockfile_as_root(content);
+    }
+    fs::write(path, content)?;
+    Ok(())
+}
+
+/// Runs `zoi helper write-system-lockfile` as root, with `content` in a
+/// temporary file, in the same root as this process.
+fn write_system_lockfile_as_root(content: &str) -> Result<()> {
+    use std::io::Write as _;
+    let escalator =
+        crate::utils::get_privilege_escalator().ok_or_else(|| {
+            anyhow!(
+                "the system lockfile needs root, but neither 'sudo' nor \
+                 'doas' was found"
+            )
+        })?;
+    let mut input = tempfile::NamedTempFile::new()?;
+    input.write_all(content.as_bytes())?;
+    input.flush()?;
+    let mut cmd = std::process::Command::new(escalator);
+    cmd.arg(std::env::current_exe()?);
+    if let Some(root) = crate::sysroot::get_sysroot() {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.arg("helper")
+        .arg(WRITE_SYSTEM_LOCKFILE_HELPER)
+        .arg("--input-json")
+        .arg(input.path());
+    if cmd.status()?.success() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "zoi helper {WRITE_SYSTEM_LOCKFILE_HELPER} failed (see above)"
+        ))
+    }
+}
+
+/// Writes `content`, a serialized lockfile, as the system scope's lockfile.
+/// `zoi helper write-system-lockfile` runs it as root: the content must be a
+/// lockfile, and it goes to the system lockfile's own path, never one the
+/// caller names.
+///
+/// # Errors
+///
+/// Returns an error if `content` is not a lockfile or cannot be written.
+pub fn write_system_lockfile(content: &str) -> Result<()> {
+    let _: types::ZoiLockV2 = serde_json::from_str(content)
+        .map_err(|e| anyhow!("not a Zoi lockfile: {e}"))?;
+    fs::write(get_lockfile_path(types::Scope::System)?, content)?;
     Ok(())
 }
 
@@ -605,4 +674,16 @@ pub fn get_recorded_packages() -> Result<Vec<types::LockPackageDetailV2>> {
         all_packages.extend(project.installed_packages.into_values());
     }
     Ok(all_packages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_system_lockfile;
+
+    #[test]
+    fn the_root_helper_writes_only_lockfiles() {
+        let err = write_system_lockfile("{\"not\": \"a lockfile\"}")
+            .expect_err("content that is no lockfile is refused");
+        assert!(err.to_string().contains("not a Zoi lockfile"), "{err}");
+    }
 }

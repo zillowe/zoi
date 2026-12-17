@@ -58,6 +58,11 @@ pub enum HelperCommands {
     #[command(hide = true)]
     PostUpgradeHooks(InputJsonCommand),
 
+    /// Internal: Write the system scope's lockfile (the record of system
+    /// packages) as root, for an unprivileged Zoi
+    #[command(hide = true)]
+    WriteSystemLockfile(InputJsonCommand),
+
     /// Internal: Snapshot / before a system-scope change, as root
     #[command(hide = true)]
     SnapshotPre(SnapshotPreCommand),
@@ -213,6 +218,10 @@ pub fn run(args: HelperCommand) -> Result<()> {
         HelperCommands::ActivateServices(cmd) => {
             crate::pkg::helper::activate_services(&cmd)
         }
+        HelperCommands::WriteSystemLockfile(cmd) => {
+            let input = crate::pkg::helper::read_temp_input(&cmd.input_json)?;
+            crate::pkg::recorder::write_system_lockfile(&input)
+        }
         HelperCommands::PostTransaction(cmd) => {
             crate::cmd::post_transaction::run_from_helper(&cmd.input_json)
         }
@@ -246,5 +255,27 @@ pub fn run(args: HelperCommand) -> Result<()> {
         HelperCommands::SnapshotRecord(cmd) => {
             crate::cmd::snapshot::helper_record(cmd.number, &cmd.transactions)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::{HelperCommand, HelperCommands};
+
+    #[test]
+    fn the_recorder_names_the_lockfile_helper() {
+        let parsed = HelperCommand::try_parse_from([
+            "helper",
+            zoi_core::recorder::WRITE_SYSTEM_LOCKFILE_HELPER,
+            "--input-json",
+            "/tmp/lock.json"
+        ])
+        .expect("the recorder's helper subcommand exists");
+        assert!(matches!(
+            parsed.command,
+            HelperCommands::WriteSystemLockfile(_)
+        ));
     }
 }
