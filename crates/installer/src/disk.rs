@@ -109,38 +109,105 @@ impl LsblkDevice {
         }
         found
     }
+
+    /// Devices built on this one that keep it busy without being mounted:
+    /// opened LUKS volumes, LVM volumes and RAID arrays.
+    fn all_holders(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for child in &self.children {
+            if child.kind == "crypt"
+                || child.kind == "lvm"
+                || child.kind.starts_with("raid")
+            {
+                found.push(format!("{} ({})", child.path, child.kind));
+            }
+            found.extend(child.all_holders());
+        }
+        found
+    }
+}
+
+/// Mount points of a live system's own medium (dracut's dmsquash-live,
+/// archiso, Debian live).
+const LIVE_MOUNTS: &[&str] =
+    &["/run/initramfs/live", "/run/archiso", "/run/live", "/cdrom"];
+
+/// A whole disk and what is using it, for the checks before installing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskUse {
+    /// The disk.
+    pub disk: Disk,
+    /// It is read-only.
+    pub read_only: bool,
+    /// Where it or something on it is mounted (`[SWAP]` for swap in use).
+    pub mountpoints: Vec<String>,
+    /// Opened LUKS volumes, LVM volumes and RAID arrays on it.
+    pub holders: Vec<String>
+}
+
+impl DiskUse {
+    /// Whether nothing uses it and it can be written.
+    #[must_use]
+    pub fn is_free(&self) -> bool {
+        !self.read_only
+            && self.mountpoints.is_empty()
+            && self.holders.is_empty()
+    }
+
+    /// Whether it holds the medium the live system started from.
+    #[must_use]
+    pub fn is_live_medium(&self) -> bool {
+        self.mountpoints
+            .iter()
+            .any(|m| LIVE_MOUNTS.iter().any(|live| m.starts_with(live)))
+    }
 }
 
 /// Parses `lsblk -J -b -o PATH,SIZE,MODEL,TYPE,RM,RO,TRAN,MOUNTPOINTS`
-/// output into the disks an installation can go to: writable whole disks
-/// with nothing mounted (which leaves out the live system's own medium).
+/// output into every whole disk and what uses it.
+///
+/// # Errors
+///
+/// Returns an error if the output is not lsblk's JSON.
+pub fn parse_disk_use(json: &str) -> Result<Vec<DiskUse>> {
+    let lsblk: Lsblk = serde_json::from_str(json).context("parsing lsblk")?;
+    Ok(lsblk
+        .blockdevices
+        .into_iter()
+        .filter(|d| d.kind == "disk")
+        .map(|d| DiskUse {
+            read_only: d.ro,
+            mountpoints: d.all_mountpoints(),
+            holders: d.all_holders(),
+            disk: Disk {
+                path: d.path,
+                size: d.size.unwrap_or(0),
+                model: d.model.unwrap_or_default().trim().to_string(),
+                removable: d.rm,
+                transport: d.tran.unwrap_or_default()
+            }
+        })
+        .collect())
+}
+
+/// Parses lsblk output (as [`parse_disk_use`]) into the disks an
+/// installation can go to: writable whole disks nothing uses (which leaves
+/// out the live system's own medium).
 ///
 /// # Errors
 ///
 /// Returns an error if the output is not lsblk's JSON.
 pub fn parse_disks(json: &str) -> Result<Vec<Disk>> {
-    let lsblk: Lsblk = serde_json::from_str(json).context("parsing lsblk")?;
-    Ok(lsblk
-        .blockdevices
+    Ok(parse_disk_use(json)?
         .into_iter()
-        .filter(|d| d.kind == "disk" && !d.ro && d.all_mountpoints().is_empty())
-        .map(|d| Disk {
-            path: d.path,
-            size: d.size.unwrap_or(0),
-            model: d.model.unwrap_or_default().trim().to_string(),
-            removable: d.rm,
-            transport: d.tran.unwrap_or_default()
-        })
+        .filter(DiskUse::is_free)
+        .map(|d| d.disk)
         .collect())
 }
 
-/// The disks an installation can go to.
-///
-/// # Errors
-///
-/// Returns an error if `lsblk` fails.
-pub fn list_disks() -> Result<Vec<Disk>> {
-    let json = Runner::query(
+/// `lsblk` output for [`parse_disk_use`].
+fn lsblk_json() -> Result<String> {
+    Runner::query(
         "lsblk",
         &[
             "--json",
@@ -149,8 +216,25 @@ pub fn list_disks() -> Result<Vec<Disk>> {
             "-o",
             "PATH,SIZE,MODEL,TYPE,RM,RO,TRAN,MOUNTPOINTS"
         ]
-    )?;
-    parse_disks(&json)
+    )
+}
+
+/// Every whole disk and what uses it.
+///
+/// # Errors
+///
+/// Returns an error if `lsblk` fails.
+pub fn disk_use() -> Result<Vec<DiskUse>> {
+    parse_disk_use(&lsblk_json()?)
+}
+
+/// The disks an installation can go to.
+///
+/// # Errors
+///
+/// Returns an error if `lsblk` fails.
+pub fn list_disks() -> Result<Vec<Disk>> {
+    parse_disks(&lsblk_json()?)
 }
 
 /// The path of partition `number` on `disk`: `/dev/sda2`, but
@@ -227,7 +311,7 @@ fn uuid_of(runner: &Runner, device: &str) -> Result<String> {
 }
 
 /// The btrfs subvolumes created, and where they are mounted.
-const BTRFS_SUBVOLUMES: &[(&str, &str)] = &[
+pub const BTRFS_SUBVOLUMES: &[(&str, &str)] = &[
     ("@", "/"),
     ("@home", "/home"),
     ("@log", "/var/log"),
@@ -252,11 +336,49 @@ pub(crate) const BIOS_BOOT_TYPE: &str = "21686148-6449-6E6F-744E-656564454649";
 /// besides the ESP, here for Limine on BIOS).
 const XBOOTLDR_TYPE: &str = "BC13C2FF-59E6-4262-A352-B275FD6F7172";
 
+/// What a partition the installer creates is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionRole {
+    /// The BIOS boot partition (GRUB's or Limine's stage 2).
+    BiosBoot,
+    /// The EFI system partition.
+    Esp,
+    /// A FAT `/boot` beside a BIOS boot partition (Limine on BIOS).
+    FatBoot,
+    /// `/`.
+    Root,
+    /// `/home`.
+    Home
+}
+
+/// A partition the installer creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedPartition {
+    /// Its number on the disk.
+    pub number: u32,
+    /// Its size in MiB; `None` for the rest of the disk.
+    pub size_mib: Option<u64>,
+    /// What it is for.
+    pub role: PartitionRole
+}
+
+/// The smallest `/` the installer creates, in GiB.
+pub const MIN_ROOT_GIB: u64 = 8;
+
+/// The smallest separate `/home` the installer creates, in GiB.
+pub const MIN_HOME_GIB: u64 = 1;
+
+/// Room GPT needs besides the partitions (its two tables and alignment),
+/// in MiB.
+const GPT_OVERHEAD_MIB: u64 = 2;
+
 /// How a whole disk is partitioned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionPlan {
     /// The sfdisk script.
     pub script: String,
+    /// The partitions, in order.
+    pub partitions: Vec<PlannedPartition>,
     /// The BIOS boot partition (GRUB's or Limine's stage 2 on BIOS).
     pub bios_boot: Option<u32>,
     /// The FAT partition: the ESP on UEFI, or Limine's `/boot` on BIOS.
@@ -290,29 +412,46 @@ pub fn partition_plan(
     bootloader: Bootloader
 ) -> PartitionPlan {
     let mut script = String::from("label: gpt\n");
-    let mut number = 0;
-    let mut next = || {
-        number += 1;
+    let mut partitions: Vec<PlannedPartition> = Vec::new();
+    let mut add = |script: &mut String,
+                   size_mib: Option<u64>,
+                   kind: &str,
+                   name: &str,
+                   role: PartitionRole| {
+        let number = u32::try_from(partitions.len()).unwrap_or(0) + 1;
+        if let Some(size) = size_mib {
+            let _ = write!(script, "size={size}MiB, ");
+        }
+        let _ = writeln!(script, "type={kind}, name=\"{name}\"");
+        partitions.push(PlannedPartition {
+            number,
+            size_mib,
+            role
+        });
         number
     };
     let mut bios_boot = None;
     let mut fat_boot = None;
     if uefi {
-        script.push_str("size=1GiB, type=U, name=\"ESP\"\n");
-        fat_boot = Some(next());
+        fat_boot =
+            Some(add(&mut script, Some(1024), "U", "ESP", PartitionRole::Esp));
     } else {
-        let _ = writeln!(
-            script,
-            "size=1MiB, type={BIOS_BOOT_TYPE}, name=\"BIOS boot\""
-        );
-        bios_boot = Some(next());
+        bios_boot = Some(add(
+            &mut script,
+            Some(1),
+            BIOS_BOOT_TYPE,
+            "BIOS boot",
+            PartitionRole::BiosBoot
+        ));
         if bootloader == Bootloader::Limine {
             // Limine reads only FAT, so /boot is a FAT partition.
-            let _ = writeln!(
-                script,
-                "size=1GiB, type={XBOOTLDR_TYPE}, name=\"boot\""
-            );
-            fat_boot = Some(next());
+            fat_boot = Some(add(
+                &mut script,
+                Some(1024),
+                XBOOTLDR_TYPE,
+                "boot",
+                PartitionRole::FatBoot
+            ));
         }
     }
     let separate_home =
@@ -320,24 +459,50 @@ pub fn partition_plan(
     let root;
     let mut home = None;
     if separate_home {
-        let _ = writeln!(
-            script,
-            "size={}GiB, type={ROOT_TYPE}, name=\"root\"",
-            disk.root_size_gib
+        root = add(
+            &mut script,
+            Some(disk.root_size_gib.saturating_mul(1024)),
+            ROOT_TYPE,
+            "root",
+            PartitionRole::Root
         );
-        root = next();
-        let _ = writeln!(script, "type={HOME_TYPE}, name=\"home\"");
-        home = Some(next());
+        home = Some(add(
+            &mut script,
+            None,
+            HOME_TYPE,
+            "home",
+            PartitionRole::Home
+        ));
     } else {
-        let _ = writeln!(script, "type={ROOT_TYPE}, name=\"root\"");
-        root = next();
+        root = add(&mut script, None, ROOT_TYPE, "root", PartitionRole::Root);
     }
     PartitionPlan {
         script,
+        partitions,
         bios_boot,
         fat_boot,
         root,
         home
+    }
+}
+
+impl PartitionPlan {
+    /// The smallest disk this plan fits on, in bytes: the fixed sizes, and
+    /// at least [`MIN_ROOT_GIB`] or [`MIN_HOME_GIB`] for a partition taking
+    /// the rest.
+    #[must_use]
+    pub fn required_bytes(&self) -> u64 {
+        let mib: u64 = self
+            .partitions
+            .iter()
+            .map(|p| {
+                p.size_mib.unwrap_or(match p.role {
+                    PartitionRole::Home => MIN_HOME_GIB * 1024,
+                    _ => MIN_ROOT_GIB * 1024
+                })
+            })
+            .fold(GPT_OVERHEAD_MIB, u64::saturating_add);
+        mib.saturating_mul(1024 * 1024)
     }
 }
 
@@ -845,6 +1010,27 @@ mod tests {
         let disk = disks.first().expect("one disk");
         assert_eq!(disk.path, "/dev/sda");
         assert_eq!(disk.describe(), "/dev/sda  500.1 GB  Samsung SSD (sata)");
+        let all = parse_disk_use(json).expect("parses");
+        let usb = all.get(1).expect("the USB stick");
+        assert!(usb.is_live_medium() && !usb.is_free());
+        assert!(all.first().is_some_and(|d| !d.is_live_medium()));
+    }
+
+    #[test]
+    fn opened_volumes_and_swap_keep_a_disk_busy() {
+        let json = r#"{"blockdevices":[
+          {"path":"/dev/vda","size":1,"type":"disk","mountpoints":[null],
+           "children":[{"path":"/dev/vda1","size":1,"type":"part","mountpoints":[null],
+             "children":[{"path":"/dev/mapper/old","size":1,"type":"crypt","mountpoints":[null]}]}]},
+          {"path":"/dev/vdb","size":1,"type":"disk","mountpoints":[null],
+           "children":[{"path":"/dev/vdb1","size":1,"type":"part","mountpoints":["[SWAP]"]}]}
+        ]}"#;
+        let all = parse_disk_use(json).expect("parses");
+        let vda = all.first().expect("vda");
+        assert_eq!(vda.holders, ["/dev/mapper/old (crypt)"]);
+        let vdb = all.get(1).expect("vdb");
+        assert_eq!(vdb.mountpoints, ["[SWAP]"]);
+        assert_eq!(parse_disks(json).expect("parses"), []);
     }
 
     #[test]
@@ -859,10 +1045,13 @@ mod tests {
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         let script = &plan.script;
         assert!(
-            script.starts_with("label: gpt\nsize=1GiB, type=U"),
+            script.starts_with("label: gpt\nsize=1024MiB, type=U"),
             "{script}"
         );
-        assert!(script.contains("size=30GiB"), "{script}");
+        assert!(script.contains("size=30720MiB"), "{script}");
+        assert!(script.ends_with("name=\"home\"\n"), "{script}");
+        // 1 GiB ESP, 30 GiB /, at least 1 GiB /home, and GPT's own room.
+        assert_eq!(plan.required_bytes(), (1024 + 30_720 + 1024 + 2) << 20);
         assert_eq!(
             (plan.fat_boot, plan.root, plan.home),
             (Some(1), 2, Some(3))

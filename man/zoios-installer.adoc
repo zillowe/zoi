@@ -21,9 +21,25 @@ zoios-installer - install a ZoiOS distribution from its live system
 Linux unless another distribution is configured). It shows a menu of every
 choice: keyboard layout, locale, disk layout and encryption, swap,
 bootloader, host name, root password, users, profile, network, extra
-packages, time zone, network time and firmware. Nothing is written to a
-disk until *Install* is confirmed; *Save configuration* writes the answers
-to files that *--config* and *--creds* read back.
+packages, time zone, network time and firmware. *Save configuration* writes
+the answers to files that *--config* and *--creds* read back.
+
+Nothing is written to a disk until *Install* is confirmed. *Install* first
+checks the machine: the disk must exist, be writable, be big enough for the
+layout, and be neither the live system's medium nor in use (mounted, swap,
+an opened LUKS, LVM or RAID volume on it); a missing EFI variables store
+and a removable disk are warned about. It then shows a review of everything
+the installation does: the disk erased, each partition created with its
+size, filesystem, encryption and mount point, the bootloader, accounts and
+software. Erasing a disk is confirmed by typing its name (_sda_,
+_nvme0n1_); then a 5 second countdown starts, and any key cancels it.
+With *--silent*, the review and the checks are printed, a failed check
+stops the installation, and the countdown can be stopped with Ctrl-C.
+
+After a guided installation, a menu offers to reboot into the new system,
+power off (both unmount the target first), open a shell inside it
+(*zoi system distro chroot*) and come back, or exit with it still
+mounted.
 
 Installing needs root (a dry run does not). With the default target,
 _/mnt_, an installation:

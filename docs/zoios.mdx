@@ -164,7 +164,9 @@ Manage sensitive information like passwords, API keys, and ZoiSEC master keys.
 
 ## Installing with `zoios-installer`
 
-`zoios-installer` is the guided installer of the live system, like archinstall: a menu of every choice (keyboard layout, locale, disk layout and encryption, swap, bootloader, hostname, root password, users, profile, network, extra packages, time zone, firmware), and nothing is written to a disk until **Install** is confirmed. On Parlex Linux it is also available as `parlex-installer`, `parlexinstall` and `zoiosinstall`.
+`zoios-installer` is the guided installer of the live system, like archinstall: a menu of every choice (keyboard layout, locale, disk layout and encryption, swap, bootloader, hostname, root password, users, profile, network, extra packages, time zone, firmware), and nothing is written to a disk until **Install** is confirmed.
+
+**Install** checks the machine first (the disk exists, is big enough, and is neither the live medium nor in use; the EFI variables are there for a boot entry), then shows a review of exactly what will happen: the disk erased, every partition with its size, filesystem, encryption and mount point, the bootloader, accounts and software. Erasing a disk is confirmed by typing its name (`sda`, `nvme0n1`), and a 5 second countdown follows that any key cancels. `--silent` prints the review and the checks, stops on a failed check, and counts down too (Ctrl-C stops it). Once installed, a menu offers to reboot, power off, open a shell inside the new system, or exit. On Parlex Linux it is also available as `parlex-installer`, `parlexinstall` and `zoiosinstall`.
 
 ```sh
 zoios-installer                 # guided

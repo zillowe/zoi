@@ -6,6 +6,7 @@
 
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -28,6 +29,7 @@ use crate::config::{
     Firmware, InstallConfig, Network, StaticNetwork, Swap, User, WholeDisk
 };
 use crate::distro::Distro;
+use crate::review::{self, Machine, Review, Severity};
 use crate::{disk, hardware};
 
 /// The terminal, restored when dropped.
@@ -255,6 +257,139 @@ fn message(screen: &mut Screen, title: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Shows `review` and `warnings` and asks to go ahead: by typing the name
+/// of the disk it erases, or with Enter when it erases none. `true` to
+/// install.
+fn review_screen(
+    screen: &mut Screen,
+    title: &str,
+    review: &Review,
+    warnings: &[String]
+) -> Result<bool> {
+    let mut text = review.text();
+    if !warnings.is_empty() {
+        text.push_str("\n\nWarnings\n");
+        for warning in warnings {
+            text.push_str("  ! ");
+            text.push_str(warning);
+            text.push('\n');
+        }
+    }
+    let lines = u16::try_from(text.lines().count()).unwrap_or(u16::MAX);
+    let mut scroll: u16 = 0;
+    let mut typed = String::new();
+    let mut wrong = false;
+    loop {
+        let prompt = match &review.erases {
+            Some(device) => format!(
+                "{}Type {} and Enter to erase it and install; Esc to go back; \
+                 Up/Down to scroll.\n> {typed}_",
+                if wrong {
+                    "That is not the disk's name. "
+                } else {
+                    ""
+                },
+                review::confirmation_word(device)
+            ),
+            None => "Enter to install, Esc to go back, Up/Down to scroll."
+                .to_string()
+        };
+        screen.terminal.draw(|f| {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(5), Constraint::Length(4)])
+                .split(f.area());
+            if let Some(area) = rows.first() {
+                f.render_widget(
+                    Paragraph::new(text.as_str()).scroll((scroll, 0)).block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(title.to_string())
+                    ),
+                    *area
+                );
+            }
+            if let Some(area) = rows.get(1) {
+                let style = if review.erases.is_some() {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                f.render_widget(
+                    Paragraph::new(prompt.as_str())
+                        .style(style)
+                        .wrap(Wrap { trim: false })
+                        .block(Block::default().borders(Borders::ALL)),
+                    *area
+                );
+            }
+        })?;
+        let key = next_key()?;
+        if is_interrupt(&key) {
+            return Ok(false);
+        }
+        match key.code {
+            KeyCode::Esc => return Ok(false),
+            KeyCode::Up => scroll = scroll.saturating_sub(1),
+            KeyCode::Down => scroll = (scroll + 1).min(lines),
+            KeyCode::PageUp => scroll = scroll.saturating_sub(10),
+            KeyCode::PageDown => scroll = (scroll + 10).min(lines),
+            KeyCode::Enter => match &review.erases {
+                Some(device) if review::confirms(&typed, device) => {
+                    return Ok(true);
+                }
+                Some(_) => {
+                    wrong = true;
+                    typed.clear();
+                }
+                None => return Ok(true)
+            },
+            KeyCode::Backspace => {
+                typed.pop();
+            }
+            KeyCode::Char(c) if review.erases.is_some() => typed.push(c),
+            _ => {}
+        }
+    }
+}
+
+/// Counts down `seconds` before `what` starts; any key cancels. `true` when
+/// the countdown ran out.
+fn countdown(screen: &mut Screen, what: &str, seconds: u64) -> Result<bool> {
+    let start = Instant::now();
+    let total = Duration::from_secs(seconds);
+    loop {
+        let Some(remaining) = total.checked_sub(start.elapsed()) else {
+            return Ok(true);
+        };
+        let left = remaining.as_secs() + 1;
+        screen.terminal.draw(|f| {
+            f.render_widget(
+                Paragraph::new(format!(
+                    "{what} in {left} s.\n\nPress any key to cancel."
+                ))
+                .style(
+                    Style::default()
+                        .fg(Color::Red)
+                        .add_modifier(Modifier::BOLD)
+                )
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default().borders(Borders::ALL).title(" Starting ")
+                ),
+                f.area()
+            );
+        })?;
+        let wait = remaining.min(Duration::from_millis(200));
+        if event::poll(wait)?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            return Ok(false);
+        }
+    }
+}
+
 /// Asks a yes/no question; Esc is no.
 fn confirm(screen: &mut Screen, question: &str) -> Result<bool> {
     let options = ["No".to_string(), "Yes".to_string()];
@@ -427,7 +562,9 @@ struct Guided<'a> {
     /// Show advanced choices.
     advanced: bool,
     /// Where "Save configuration" writes.
-    save_dir: PathBuf
+    save_dir: PathBuf,
+    /// Where the new system is assembled.
+    target: PathBuf
 }
 
 impl Guided<'_> {
@@ -926,28 +1063,13 @@ impl Guided<'_> {
                     self.uefi
                 );
                 if problems.is_empty() {
-                    let what = match &self.config.disk {
-                        Some(DiskConfig::WholeDisk(d)) => format!(
-                            "Everything on {} will be erased.",
-                            d.device
-                        ),
-                        _ => "The filesystems mounted at the target will be \
-                              used."
-                            .to_string()
-                    };
-                    if confirm(
-                        screen,
-                        &format!("Install {}? {what}", self.distro.name)
-                    )? {
-                        return Ok(Some(Outcome::Install));
-                    }
-                } else {
-                    message(
-                        screen,
-                        "Not ready to install",
-                        &format!("- {}", problems.join("\n- "))
-                    )?;
+                    return self.review_and_confirm(screen);
                 }
+                message(
+                    screen,
+                    "Not ready to install",
+                    &format!("- {}", problems.join("\n- "))
+                )?;
             }
             Item::Abort => {
                 if confirm(screen, "Leave without installing?")? {
@@ -956,6 +1078,52 @@ impl Guided<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// Checks the machine, shows what the installation will do and has it
+    /// confirmed (a typed disk name when a disk is erased), then counts
+    /// down. `Some(Install)` when it should start.
+    fn review_and_confirm(
+        &mut self,
+        screen: &mut Screen
+    ) -> Result<Option<Outcome>> {
+        let machine = Machine::detect(self.uefi, &self.target);
+        let findings = review::preflight(self.config, &machine);
+        if review::has_errors(&findings) {
+            let errors: Vec<&str> = findings
+                .iter()
+                .filter(|f| f.severity == Severity::Error)
+                .map(|f| f.text.as_str())
+                .collect();
+            message(
+                screen,
+                "Cannot install on this machine",
+                &format!("- {}", errors.join("\n- "))
+            )?;
+            return Ok(None);
+        }
+        let warnings: Vec<String> =
+            findings.into_iter().map(|f| f.text).collect();
+        let review = review::review(
+            self.config,
+            self.credentials,
+            self.distro,
+            &machine
+        );
+        let title = format!(" Install {}: review ", self.distro.name);
+        if !review_screen(screen, &title, &review, &warnings)? {
+            return Ok(None);
+        }
+        let what = match &review.erases {
+            Some(device) => format!("Erasing {device} and installing"),
+            None => format!("Installing {}", self.distro.name)
+        };
+        if countdown(screen, &what, review::COUNTDOWN_SECS)? {
+            Ok(Some(Outcome::Install))
+        } else {
+            message(screen, "Cancelled", "Nothing was changed.")?;
+            Ok(None)
+        }
     }
 
     /// Chooses the disk configuration.
@@ -1275,7 +1443,8 @@ impl Guided<'_> {
     }
 }
 
-/// Runs the guided installer, filling in `config` and `credentials`.
+/// Runs the guided installer, filling in `config` and `credentials` for an
+/// installation into `target`.
 ///
 /// # Errors
 ///
@@ -1286,7 +1455,8 @@ pub fn guided(
     credentials: &mut Credentials,
     uefi: bool,
     advanced: bool,
-    save_dir: PathBuf
+    save_dir: PathBuf,
+    target: PathBuf
 ) -> Result<Outcome> {
     let mut screen = Screen::open()?;
     let mut guided = Guided {
@@ -1295,7 +1465,58 @@ pub fn guided(
         credentials,
         uefi,
         advanced,
-        save_dir
+        save_dir,
+        target
     };
     guided.run(&mut screen)
+}
+
+/// What to do once the system is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterInstall {
+    /// Unmount the new system and restart into it.
+    Reboot,
+    /// Unmount the new system and power off.
+    PowerOff,
+    /// Open a shell inside the new system, then ask again.
+    Chroot,
+    /// Leave the installer, the new system still mounted.
+    Exit
+}
+
+/// Asks what to do after installing `distro_name`, as archinstall does.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be used.
+pub fn after_install(distro_name: &str) -> Result<AfterInstall> {
+    let mut screen = Screen::open()?;
+    let choices = [
+        (
+            AfterInstall::Reboot,
+            "Reboot into the new system".to_string()
+        ),
+        (AfterInstall::PowerOff, "Power off".to_string()),
+        (
+            AfterInstall::Chroot,
+            "Open a shell in the new system (chroot), to change anything first"
+                .to_string()
+        ),
+        (
+            AfterInstall::Exit,
+            "Exit to the live system (the new system stays mounted)"
+                .to_string()
+        )
+    ];
+    let options: Vec<String> = choices.iter().map(|(_, l)| l.clone()).collect();
+    let picked = select(
+        &mut screen,
+        &format!("{distro_name} is installed"),
+        "",
+        &options,
+        0
+    )?;
+    Ok(picked
+        .and_then(|i| choices.get(i))
+        .map_or(AfterInstall::Exit, |(choice, _)| *choice))
 }

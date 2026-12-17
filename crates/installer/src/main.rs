@@ -1,17 +1,21 @@
 //! `zoios-installer`: install a `ZoiOS` distribution (Parlex Linux unless
 //! another is configured) from its live system.
 
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
 use colored::Colorize;
-use zoios_installer::config::{Credentials, InstallConfig, read_json};
+use zoios_installer::config::{
+    Credentials, DiskConfig, InstallConfig, read_json
+};
 use zoios_installer::distro::Distro;
 use zoios_installer::install::{self, Options};
+use zoios_installer::review::{self, Machine, Severity};
 use zoios_installer::run::{LOG_DIR, Runner};
-use zoios_installer::tui::{self, Outcome};
+use zoios_installer::tui::{self, AfterInstall, Outcome};
 use zoios_installer::{disk, hardware};
 
 /// Install a `ZoiOS` distribution, guided or from a saved configuration.
@@ -61,6 +65,108 @@ struct Args {
     list_disks: bool
 }
 
+/// Before a silent installation: checks the machine, prints what will be
+/// done, and counts down so it can still be stopped (not in a dry run).
+fn silent_checks(
+    args: &Args,
+    distro: &Distro,
+    config: &InstallConfig,
+    credentials: &Credentials,
+    uefi: bool
+) -> Result<()> {
+    let machine = Machine::detect(uefi, &args.target);
+    let findings = review::preflight(config, &machine);
+    println!(
+        "{}\n",
+        review::review(config, credentials, distro, &machine).text()
+    );
+    for finding in &findings {
+        let label = match finding.severity {
+            Severity::Error if !args.dry_run => "Error:".red().bold(),
+            _ => "Warning:".yellow().bold()
+        };
+        eprintln!("{label} {}", finding.text);
+    }
+    if args.dry_run {
+        return Ok(());
+    }
+    if review::has_errors(&findings) {
+        return Err(anyhow!(
+            "this machine cannot be installed to as configured"
+        ));
+    }
+    let what = match &config.disk {
+        Some(DiskConfig::WholeDisk(d)) => format!("Erasing {}", d.device),
+        _ => "Installing".to_string()
+    };
+    for left in (1..=review::COUNTDOWN_SECS).rev() {
+        print!("\r{what} in {left} s; Ctrl-C to stop. ");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    println!();
+    Ok(())
+}
+
+/// How to finish by hand, after a silent installation or "Exit".
+fn print_next_steps(target: &Path) {
+    let target = target.display();
+    println!(
+        "\n  Change anything inside it first: zoi system distro chroot \
+         {target}\n  Then unmount it and restart:      umount -R {target} && \
+         reboot"
+    );
+}
+
+/// Asks what to do after the installation, and does it.
+fn after_install(distro: &Distro, zoi: &str, target: &Path) -> Result<()> {
+    let target_str = target.to_string_lossy().into_owned();
+    loop {
+        let choice = tui::after_install(&distro.name)?;
+        let finish = match choice {
+            AfterInstall::Chroot => {
+                println!(
+                    "A shell in {}; leave it with exit to come back.",
+                    distro.name
+                );
+                let status = Command::new(zoi)
+                    .args(["system", "distro", "chroot", &target_str])
+                    .status();
+                if let Err(e) = status {
+                    eprintln!("{} could not start {zoi}: {e}", "Error:".red());
+                }
+                continue;
+            }
+            AfterInstall::Exit => {
+                print_next_steps(target);
+                return Ok(());
+            }
+            AfterInstall::Reboot => "reboot",
+            AfterInstall::PowerOff => "poweroff"
+        };
+        // Unmounted first, so everything is written; systemd closes the
+        // LUKS volumes on the way down.
+        let unmounted = Command::new("umount")
+            .args(["-R", &target_str])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !unmounted {
+            eprintln!(
+                "{} could not unmount {target_str}; see what still uses it \
+                 (fuser -vm {target_str})",
+                "Error:".red()
+            );
+            continue;
+        }
+        let status = Command::new("systemctl").arg(finish).status()?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(anyhow!("systemctl {finish} failed ({status})"))
+        };
+    }
+}
+
 /// Runs the installer.
 fn run(args: &Args) -> Result<()> {
     if args.list_disks {
@@ -89,7 +195,9 @@ fn run(args: &Args) -> Result<()> {
     }
     let uefi = hardware::uefi();
 
-    if !args.silent {
+    if args.silent {
+        silent_checks(args, &distro, &config, &credentials, uefi)?;
+    } else {
         let save_dir = args
             .save_dir
             .clone()
@@ -101,7 +209,8 @@ fn run(args: &Args) -> Result<()> {
             &mut credentials,
             uefi,
             args.advanced,
-            save_dir
+            save_dir,
+            args.target.clone()
         )? {
             Outcome::Install => {}
             Outcome::Abort => {
@@ -132,7 +241,7 @@ fn run(args: &Args) -> Result<()> {
         &credentials,
         &Options {
             target: args.target.clone(),
-            zoi,
+            zoi: zoi.clone(),
             uefi
         }
     );
@@ -148,15 +257,17 @@ fn run(args: &Args) -> Result<()> {
             Ok(())
         }
         Ok(()) => {
-            let target = args.target.display();
             println!(
-                "\n{} {} is installed.{log}\n\n  Change anything inside it \
-                 first: zoi system distro chroot {target}\n  Then unmount it \
-                 and restart:      umount -R {target} && reboot",
+                "\n{} {} is installed.{log}",
                 "Done:".green().bold(),
                 distro.name
             );
-            Ok(())
+            if args.silent {
+                print_next_steps(&args.target);
+                Ok(())
+            } else {
+                after_install(&distro, &zoi, &args.target)
+            }
         }
         Err(e) => Err(anyhow!(
             "{e:#}\n\nThe installation stopped; {} is left mounted to look \

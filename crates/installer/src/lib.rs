@@ -22,6 +22,8 @@ pub mod distro;
 pub mod hardware;
 /// The installation itself.
 pub mod install;
+/// What an installation will do, and the checks before it starts.
+pub mod review;
 /// Running (or showing, in a dry run) the installation's steps.
 pub mod run;
 /// The new system's `system.lua`.
