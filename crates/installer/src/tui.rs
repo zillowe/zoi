@@ -31,6 +31,7 @@ use crate::config::{
 };
 use crate::distro::Distro;
 use crate::review::{self, Machine, Review, Severity};
+use crate::strength::strength;
 use crate::{disk, hardware};
 
 /// The terminal, restored when dropped.
@@ -192,8 +193,22 @@ fn input(
     initial: &str,
     secret: bool
 ) -> Result<Option<String>> {
+    input_with_hint(screen, title, help, initial, secret, &|_| String::new())
+}
+
+/// Like [`input`], with what `hint` says about the text so far shown below
+/// the help.
+fn input_with_hint(
+    screen: &mut Screen,
+    title: &str,
+    help: &str,
+    initial: &str,
+    secret: bool,
+    hint: &dyn Fn(&str) -> String
+) -> Result<Option<String>> {
     let mut text = initial.to_string();
     loop {
+        let hint_text = hint(&text);
         screen.terminal.draw(|f| {
             let rows = Layout::default()
                 .direction(Direction::Vertical)
@@ -217,7 +232,9 @@ fn input(
             if let Some(area) = rows.get(1) {
                 f.render_widget(
                     Paragraph::new(format!(
-                        "{help}\n\nEnter to confirm, Esc to go back."
+                        "{help}\n\n{hint_text}{}Enter to confirm, Esc to go \
+                         back.",
+                        if hint_text.is_empty() { "" } else { "\n\n" }
                     ))
                     .wrap(Wrap { trim: true }),
                     *area
@@ -397,14 +414,41 @@ fn confirm(screen: &mut Screen, question: &str) -> Result<bool> {
     Ok(select(screen, question, "", &options, 0)? == Some(1))
 }
 
-/// Asks for a password twice; `None` if left or not repeated the same.
-fn new_password(screen: &mut Screen, what: &str) -> Result<Option<String>> {
-    let Some(first) = input(screen, what, "Type the password.", "", true)?
+/// Asks for a password (for the account `account`, if it is one) twice,
+/// showing how strong it is and asking before taking a weak one; `None` if
+/// left or not repeated the same.
+fn new_password(
+    screen: &mut Screen,
+    what: &str,
+    account: Option<&str>
+) -> Result<Option<String>> {
+    let hint = |text: &str| {
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!("Strength: {}", strength(text, account).label())
+        }
+    };
+    let Some(first) =
+        input_with_hint(screen, what, "Type the password.", "", true, &hint)?
     else {
         return Ok(None);
     };
     if first.is_empty() {
         message(screen, what, "The password is empty; nothing changed.")?;
+        return Ok(None);
+    }
+    let level = strength(&first, account);
+    if level.is_weak()
+        && !confirm(
+            screen,
+            &format!(
+                "This password is {}: it is short, common or easy to guess. \
+                 Use it anyway?",
+                level.label()
+            )
+        )?
+    {
         return Ok(None);
     }
     let Some(second) = input(
@@ -797,9 +841,11 @@ impl Guided<'_> {
                     )? {
                         let encrypt = i == 1;
                         if encrypt {
-                            if let Some(passphrase) =
-                                new_password(screen, "Encryption passphrase")?
-                            {
+                            if let Some(passphrase) = new_password(
+                                screen,
+                                "Encryption passphrase",
+                                None
+                            )? {
                                 self.credentials.encryption_password =
                                     Some(passphrase);
                                 if let Some(disk) = self.whole_disk() {
@@ -917,7 +963,7 @@ impl Guided<'_> {
                 match select(screen, "Root password", "", &options, 0)? {
                     Some(0) => {
                         if let Some(password) =
-                            new_password(screen, "Root password")?
+                            new_password(screen, "Root password", Some("root"))?
                         {
                             self.credentials.root_password_hash = Some(
                                 zoi_system::secret::hash_password(&password)?
@@ -1335,8 +1381,11 @@ impl Guided<'_> {
                 )?;
                 continue;
             }
-            let Some(password) =
-                new_password(screen, &format!("Password for {name}"))?
+            let Some(password) = new_password(
+                screen,
+                &format!("Password for {name}"),
+                Some(&name)
+            )?
             else {
                 continue;
             };

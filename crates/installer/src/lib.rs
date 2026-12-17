@@ -26,6 +26,8 @@ pub mod install;
 pub mod review;
 /// Running (or showing, in a dry run) the installation's steps.
 pub mod run;
+/// How strong a password is.
+pub mod strength;
 /// The new system's `system.lua`.
 pub mod system_lua;
 /// The guided, menu-driven installer.
