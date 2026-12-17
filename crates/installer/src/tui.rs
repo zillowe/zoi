@@ -577,6 +577,8 @@ enum Item {
     Firmware,
     /// Extra registries (advanced).
     Registries,
+    /// Commands run in the new system after installing (advanced).
+    CustomCommands,
     /// Save the configuration.
     Save,
     /// Install.
@@ -634,6 +636,7 @@ impl Guided<'_> {
         ];
         if self.advanced {
             items.push(Item::Registries);
+            items.push(Item::CustomCommands);
         }
         items.extend([Item::Save, Item::Install, Item::Abort]);
         items
@@ -767,6 +770,14 @@ impl Guided<'_> {
                     "none".to_string()
                 } else {
                     c.registries.join(" ")
+                }
+            ),
+            Item::CustomCommands => (
+                "Custom commands",
+                match c.custom_commands.len() {
+                    0 => "none".to_string(),
+                    1 => "1 command".to_string(),
+                    n => format!("{n} commands")
                 }
             ),
             Item::Save => ("Save configuration", String::new()),
@@ -1076,6 +1087,7 @@ impl Guided<'_> {
                         list.split_whitespace().map(String::from).collect();
                 }
             }
+            Item::CustomCommands => self.edit_custom_commands(screen)?,
             Item::Save => {
                 let default = self.save_dir.to_string_lossy().into_owned();
                 if let Some(dir) = input(
@@ -1288,6 +1300,45 @@ impl Guided<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Adds and removes the commands run in the new system after installing.
+    fn edit_custom_commands(&mut self, screen: &mut Screen) -> Result<()> {
+        loop {
+            let commands = &mut self.config.custom_commands;
+            let mut options: Vec<String> =
+                commands.iter().map(|c| format!("Remove: {c}")).collect();
+            options.push("Add a command".to_string());
+            options.push("Done".to_string());
+            let Some(i) = select(
+                screen,
+                "Custom commands",
+                "Run in order inside the new system, as root, once it is \
+                 installed.",
+                &options,
+                options.len().saturating_sub(2)
+            )?
+            else {
+                return Ok(());
+            };
+            if i < commands.len() {
+                commands.remove(i);
+                continue;
+            }
+            if i > commands.len() {
+                return Ok(());
+            }
+            if let Some(command) = input(
+                screen,
+                "Add a command",
+                "A shell command line, such as: systemctl enable fstrim.timer",
+                "",
+                false
+            )? && !command.trim().is_empty()
+            {
+                commands.push(command.trim().to_string());
+            }
+        }
     }
 
     /// Chooses when Zoi snapshots a btrfs `/`.

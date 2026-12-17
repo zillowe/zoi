@@ -516,6 +516,17 @@ pub fn review(
         lines: software
     });
 
+    if !config.custom_commands.is_empty() {
+        sections.push(Section {
+            title: "Commands run in the new system afterwards".to_string(),
+            lines: config
+                .custom_commands
+                .iter()
+                .map(|c| format!("$ {c}"))
+                .collect()
+        });
+    }
+
     Review {
         sections,
         erases: match &config.disk {

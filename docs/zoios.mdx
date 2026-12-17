@@ -194,6 +194,7 @@ What it does (with the default target, `/mnt`):
 2. Writes the new system's `/etc/zoi/system.lua` from your answers (each user's groups: `wheel` for sudo, and any others you list, such as `video` or `docker`), with `kernel_params` naming the root filesystem (and the LUKS volumes to unlock), and the files packages do not provide: sudoers for `wheel`, zram swap, network files, and the Wi-Fi networks iwd knows on the live system.
 3. Runs `zoi system distro build` into `/mnt`.
 4. Generates the initramfs and installs the bootloader from inside the new system: systemd-boot (UEFI; the ESP is `/boot`), GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) or Limine (BIOS or UEFI; `/boot` is a FAT partition: the ESP, or on BIOS a FAT boot partition beside the BIOS boot partition Limine's `bios-install` uses).
+5. Runs the configuration's `custom_commands`, if any, inside the new system (`--advanced` offers them in the menu).
 
 An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
 

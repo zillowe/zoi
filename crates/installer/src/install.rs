@@ -182,6 +182,28 @@ fn add_users_to_groups(
     Ok(())
 }
 
+/// Runs the configuration's own commands inside the new system, in order;
+/// the first that fails stops the installation.
+fn run_custom_commands(
+    runner: &mut Runner,
+    zoi: &str,
+    config: &InstallConfig,
+    target: &Path
+) -> Result<()> {
+    if config.custom_commands.is_empty() {
+        return Ok(());
+    }
+    runner.stage("Running the custom commands in the new system");
+    let target = target.to_string_lossy();
+    for command in &config.custom_commands {
+        runner.run(
+            zoi,
+            &["system", "distro", "chroot", &target, "--run", command]
+        )?;
+    }
+    Ok(())
+}
+
 /// `path` (absolute, in the new system) under `target`.
 fn in_target(target: &Path, path: &str) -> PathBuf {
     target.join(path.trim_start_matches('/'))
@@ -382,6 +404,8 @@ pub fn install(
         options.uefi
     )?;
 
+    run_custom_commands(runner, zoi, config, &target)?;
+
     if let Some(log) = runner.log_path().map(Path::to_path_buf) {
         let to = in_target(&target, "/var/log/zoios-installer/install.log");
         runner.copy(&log, &to)?;
@@ -526,6 +550,8 @@ mod tests {
             timeout: None
         });
         config.snapshots = Some(SnapshotPolicy::Auto);
+        config.custom_commands =
+            vec!["echo 'hi there' > /etc/motd".to_string()];
         let credentials = Credentials {
             root_password_hash: Some("$y$x".to_string()),
             encryption_password: Some("secret".to_string()),
@@ -554,6 +580,7 @@ mod tests {
             "limine bios-install /dev/vdz 1",
             "mount -o subvol=@snapshots,compress=zstd,noatime",
             "etc/zoi/config.yaml (644)",
+            "--run 'echo '\\''hi there'\\'' > /etc/motd'",
             "limine-bios.sys",
             "boot/limine/limine.conf"
         ] {

@@ -78,7 +78,11 @@ pub struct InstallConfig {
     /// `/etc/zoi/config.yaml`); only a btrfs root with `/.snapshots` has
     /// snapshots. Unset keeps Zoi's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshots: Option<SnapshotPolicy>
+    pub snapshots: Option<SnapshotPolicy>,
+    /// Shell commands run inside the new system once it is installed, in
+    /// order (archinstall's `custom_commands`).
+    #[serde(default)]
+    pub custom_commands: Vec<String>
 }
 
 /// The current configuration version.
@@ -329,7 +333,8 @@ impl InstallConfig {
             packages: Vec::new(),
             services: Vec::new(),
             registries: Vec::new(),
-            snapshots: None
+            snapshots: None,
+            custom_commands: Vec::new()
         }
     }
 
