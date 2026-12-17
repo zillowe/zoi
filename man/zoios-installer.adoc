@@ -157,8 +157,12 @@ Secure Boot state) or a FIDO2 key in each LUKS volume, the passphrase
 staying as a fallback, and the kernel command line gets
 *rd.luks.options=*__UUID__**=tpm2-device=auto** (or *fido2-device=auto*).
 They are offered only when the distribution definition has a *tpm2* or
-*fido2* feature (the packages its initramfs needs for them), and TPM2 only
-on a machine with a TPM 2.0. *bootloader* is
+*fido2* feature (the packages its initramfs needs for them: Parlex installs
+*tpm2-tss* and *tpm2-tools*, or *libfido2*), and TPM2 only on a machine
+with a TPM 2.0. The new system gets
+_/etc/dracut.conf.d/50-zoios-luks-unlock.conf_, which adds dracut's
+*systemd-cryptsetup* and *tpm2-tss* (or *fido2*) modules to every
+initramfs. *bootloader* is
 `{"type": "systemd-boot|grub|limine", "removable": false, "timeout": 3}`.
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",

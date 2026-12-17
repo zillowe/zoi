@@ -956,6 +956,8 @@ mod tests {
     #[test]
     fn tpm2_unlocking_needs_encryption_and_the_distros_support() {
         let mut distro = Distro::builtin().expect("distro");
+        assert!(distro.features.contains_key("fido2"));
+        let tpm2 = distro.features.remove("tpm2").expect("Parlex has TPM2");
         let (mut config, credentials) = complete(&distro);
         if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
             d.unlock = Unlock::Tpm2;
@@ -964,9 +966,7 @@ mod tests {
         let all = config.problems(&credentials, &distro, true).join("\n");
         assert!(all.contains("needs disk encryption"), "{all}");
         assert!(all.contains("does not support tpm2"), "{all}");
-        distro
-            .features
-            .insert("tpm2".to_string(), vec!["@core/tpm2-tss".to_string()]);
+        distro.features.insert("tpm2".to_string(), tpm2);
         if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
             d.encrypt = true;
         }

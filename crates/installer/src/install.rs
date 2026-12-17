@@ -40,6 +40,23 @@ pub struct Options {
 const ZRAM_CONF: &str =
     "[zram0]\nzram-size = min(ram / 2, 8192)\ncompression-algorithm = zstd\n";
 
+/// The dracut modules unlocking LUKS with `unlock`, as a dracut.conf.d
+/// drop-in; `None` for the passphrase. Asked for by name, so host-only
+/// images Zoi's kernel pipeline makes later have them too.
+#[must_use]
+pub fn dracut_unlock_conf(unlock: crate::config::Unlock) -> Option<String> {
+    let module = match unlock {
+        crate::config::Unlock::Passphrase => return None,
+        crate::config::Unlock::Tpm2 => "tpm2-tss",
+        crate::config::Unlock::Fido2 => "fido2"
+    };
+    Some(format!(
+        "# zoios-installer: unlock the LUKS volumes with systemd-cryptsetup's \
+         {module} support.\nadd_dracutmodules+=\" systemd-cryptsetup {module} \
+         \"\n"
+    ))
+}
+
 /// The sudoers rule letting `wheel` use sudo.
 const SUDOERS_WHEEL: &str = "%wheel ALL=(ALL:ALL) ALL\n";
 
@@ -444,6 +461,13 @@ pub fn install(
     let saved = in_target(&target, "/etc/zoios-installer").join(CONFIG_FILE);
     runner.write(&saved, &serde_json::to_string_pretty(config)?, 0o644)?;
     seed_files(runner, config, &target, wifi)?;
+    if let Some(conf) = dracut_unlock_conf(layout.unlock) {
+        runner.write(
+            &in_target(&target, "/etc/dracut.conf.d/50-zoios-luks-unlock.conf"),
+            &conf,
+            0o644
+        )?;
+    }
 
     runner.stage(&format!("Installing {}", distro.name));
     runner.run(
@@ -523,6 +547,37 @@ mod tests {
         }
         let group = "root:x:0:\nvideo:x:985:\naudio:x:984:\n";
         assert_eq!(missing_groups(&config, group), ["devs"]);
+    }
+
+    #[test]
+    fn tpm2_and_fido2_ask_dracut_for_their_modules() {
+        use crate::config::Unlock;
+        assert_eq!(dracut_unlock_conf(Unlock::Passphrase), None);
+        let tpm2 = dracut_unlock_conf(Unlock::Tpm2).expect("tpm2");
+        assert!(
+            tpm2.contains(
+                "add_dracutmodules+=\" systemd-cryptsetup tpm2-tss \""
+            ),
+            "{tpm2}"
+        );
+        let fido2 = dracut_unlock_conf(Unlock::Fido2).expect("fido2");
+        assert!(fido2.contains(" fido2 "), "{fido2}");
+        // The installed system gets the libraries systemd dlopens.
+        let distro = Distro::builtin().expect("distro");
+        let config = InstallConfig::defaults(&distro);
+        let layout = Layout {
+            unlock: Unlock::Tpm2,
+            ..Default::default()
+        };
+        let packages = crate::system_lua::packages(
+            &config,
+            &distro,
+            &layout,
+            &crate::system_lua::Extras::default()
+        );
+        for wanted in ["@core/tpm2-tss", "@core/tpm2-tools"] {
+            assert!(packages.contains(&wanted.to_string()), "{packages:?}");
+        }
     }
 
     #[test]
@@ -610,10 +665,7 @@ mod tests {
     /// logical volume activated early. The TPM2 is enrolled too.
     #[test]
     fn a_dry_run_puts_lvm_in_luks() {
-        let mut distro = Distro::builtin().expect("distro");
-        distro
-            .features
-            .insert("tpm2".to_string(), vec!["@core/tpm2-tss".to_string()]);
+        let distro = Distro::builtin().expect("distro");
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
             device: "/dev/vdz".to_string(),
@@ -657,6 +709,7 @@ mod tests {
             "systemd-cryptenroll --unlock-key-file=/dev/stdin \
              --tpm2-device=auto --tpm2-pcrs=7 /dev/vdz2",
             "rd.luks.options=<UUID of /dev/vdz2>=tpm2-device=auto",
+            "etc/dracut.conf.d/50-zoios-luks-unlock.conf (644)",
             "pvcreate --yes /dev/mapper/cryptlvm",
             "vgcreate --yes zoios /dev/mapper/cryptlvm",
             "lvcreate --yes -L 30G -n root zoios",
