@@ -11,6 +11,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+use zoi_core::types::SnapshotPolicy;
 
 use crate::distro::Distro;
 
@@ -72,7 +73,12 @@ pub struct InstallConfig {
     pub services: Vec<String>,
     /// Extra registry URLs, beside the distribution's.
     #[serde(default)]
-    pub registries: Vec<String>
+    pub registries: Vec<String>,
+    /// When Zoi snapshots `/` (the `snapshots` setting of the new system's
+    /// `/etc/zoi/config.yaml`); only a btrfs root with `/.snapshots` has
+    /// snapshots. Unset keeps Zoi's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<SnapshotPolicy>
 }
 
 /// The current configuration version.
@@ -113,7 +119,11 @@ pub struct WholeDisk {
     /// Encrypt `/` (and `/home`) with LUKS2; the passphrase is in
     /// [`Credentials`].
     #[serde(default)]
-    pub encrypt: bool
+    pub encrypt: bool,
+    /// Compress btrfs with zstd (the `compress=zstd` mount option); other
+    /// filesystems ignore it.
+    #[serde(default = "yes")]
+    pub compress: bool
 }
 
 /// The default size of `/` beside a separate `/home`.
@@ -128,7 +138,8 @@ pub enum Filesystem {
     /// ext4.
     Ext4,
     /// btrfs, with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and
-    /// `/.snapshots`, compressed with zstd.
+    /// `/.snapshots`, compressed with zstd unless [`WholeDisk::compress`]
+    /// is off.
     Btrfs,
     /// XFS.
     Xfs,
@@ -313,7 +324,8 @@ impl InstallConfig {
             users: Vec::new(),
             packages: Vec::new(),
             services: Vec::new(),
-            registries: Vec::new()
+            registries: Vec::new(),
+            snapshots: None
         }
     }
 
@@ -572,7 +584,8 @@ mod tests {
             filesystem: Filesystem::Btrfs,
             separate_home: false,
             root_size_gib: 40,
-            encrypt: true
+            encrypt: true,
+            compress: true
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
@@ -670,6 +683,24 @@ mod tests {
         assert!(plain_path("/dev/nvme0n1"));
         assert!(!plain_path("/dev/../etc/passwd"));
         assert!(!plain_path("dev/sda"));
+    }
+
+    #[test]
+    fn older_configurations_still_read() {
+        let config: InstallConfig = serde_json::from_str(
+            r#"{"hostname": "h", "timezone": "UTC", "locale": "C.UTF-8",
+                "keymap": "us", "profile": "minimal",
+                "disk": {"mode": "whole_disk", "device": "/dev/vda",
+                         "filesystem": "btrfs"}}"#
+        )
+        .expect("parses");
+        let Some(DiskConfig::WholeDisk(disk)) = &config.disk else {
+            panic!("a whole disk");
+        };
+        assert!(disk.compress, "btrfs is compressed unless turned off");
+        assert_eq!(config.snapshots, None);
+        let text = serde_json::to_string(&config).expect("json");
+        assert!(!text.contains("snapshots"), "{text}");
     }
 
     #[test]

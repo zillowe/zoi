@@ -23,6 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Borders, List, ListItem, ListState, Paragraph, Wrap
 };
+use zoi_core::types::SnapshotPolicy;
 
 use crate::config::{
     Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
@@ -1180,9 +1181,9 @@ impl Guided<'_> {
         let fs_names: Vec<String> = Filesystem::ALL
             .iter()
             .map(|f| match f {
-                Filesystem::Btrfs => "btrfs (subvolumes, zstd compression, \
-                                      snapshots)"
-                    .to_string(),
+                Filesystem::Btrfs => {
+                    "btrfs (subvolumes, compression, snapshots)".to_string()
+                }
                 other => other.name().to_string()
             })
             .collect();
@@ -1208,13 +1209,26 @@ impl Guided<'_> {
                 root_size_gib = size;
             }
         }
+        let mut compress = true;
+        if filesystem == Filesystem::Btrfs {
+            let options = [
+                "zstd compression (less written, often faster)".to_string(),
+                "No compression".to_string()
+            ];
+            match select(screen, "btrfs compression", "", &options, 0)? {
+                Some(i) => compress = i == 0,
+                None => return Ok(())
+            }
+            self.edit_snapshots(screen)?;
+        }
         let encrypt = self.whole_disk().is_some_and(|d| d.encrypt);
         self.config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
             device: chosen.path.clone(),
             filesystem,
             separate_home,
             root_size_gib,
-            encrypt
+            encrypt,
+            compress
         }));
         if self.config.bootloader.is_none() {
             self.config.bootloader = Some(BootloaderConfig {
@@ -1226,6 +1240,43 @@ impl Guided<'_> {
                 removable: false,
                 timeout: Some(3)
             });
+        }
+        Ok(())
+    }
+
+    /// Chooses when Zoi snapshots a btrfs `/`.
+    fn edit_snapshots(&mut self, screen: &mut Screen) -> Result<()> {
+        let choices = [
+            (
+                SnapshotPolicy::Upgrades,
+                "Before system changes and updates (Zoi's default)"
+            ),
+            (
+                SnapshotPolicy::Auto,
+                "Before every system install, update and removal too"
+            ),
+            (SnapshotPolicy::ApplyOnly, "Only before zoi system apply"),
+            (
+                SnapshotPolicy::Off,
+                "Never automatically (zoi system snapshot create)"
+            )
+        ];
+        let options: Vec<String> =
+            choices.iter().map(|(_, l)| (*l).to_string()).collect();
+        let current = choices
+            .iter()
+            .position(|(p, _)| Some(*p) == self.config.snapshots)
+            .unwrap_or(0);
+        if let Some(i) = select(
+            screen,
+            "Snapshots of /",
+            "Zoi snapshots / into @snapshots, and each snapshot can be booted \
+             or rolled back to.",
+            &options,
+            current
+        )? && let Some((policy, _)) = choices.get(i)
+        {
+            self.config.snapshots = Some(*policy);
         }
         Ok(())
     }

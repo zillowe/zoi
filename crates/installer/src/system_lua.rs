@@ -319,7 +319,8 @@ mod tests {
             filesystem: crate::config::Filesystem::Btrfs,
             separate_home: false,
             root_size_gib: 40,
-            encrypt: true
+            encrypt: true,
+            compress: true
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,

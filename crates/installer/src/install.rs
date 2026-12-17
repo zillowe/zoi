@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
+use zoi_core::types::SnapshotPolicy;
 
 use crate::config::{
     CONFIG_FILE, Credentials, DiskConfig, InstallConfig, Network, Swap
@@ -61,6 +62,55 @@ pub fn static_network_file(net: &crate::config::StaticNetwork) -> String {
         let _ = writeln!(text, "DNS={dns}");
     }
     text
+}
+
+/// `existing` (the text of an `/etc/zoi/config.yaml`, maybe empty) with
+/// its `snapshots` setting made `policy`, keeping everything else.
+///
+/// # Errors
+///
+/// Returns an error if `existing` is not a YAML mapping.
+pub fn with_snapshot_policy(
+    existing: &str,
+    policy: SnapshotPolicy
+) -> Result<String> {
+    let mut value: serde_yaml::Value = if existing.trim().is_empty() {
+        serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
+    } else {
+        serde_yaml::from_str(existing)?
+    };
+    let map = value
+        .as_mapping_mut()
+        .ok_or_else(|| anyhow!("/etc/zoi/config.yaml is not a mapping"))?;
+    map.insert("snapshots".into(), serde_yaml::to_value(policy)?);
+    Ok(serde_yaml::to_string(&value)?)
+}
+
+/// Sets when Zoi snapshots `/` in the new system, if the configuration
+/// says and `/` can be snapshotted (btrfs with `/.snapshots`).
+fn set_snapshot_policy(
+    runner: &mut Runner,
+    config: &InstallConfig,
+    layout: &Layout,
+    target: &Path
+) -> Result<()> {
+    let Some(policy) = config.snapshots else {
+        return Ok(());
+    };
+    let snapshots = layout
+        .filesystems
+        .iter()
+        .any(|f| f.mount == "/.snapshots" && f.fstype == "btrfs");
+    if layout.root_fstype != "btrfs" || !snapshots {
+        runner.note(
+            "snapshots: / is not btrfs with a /.snapshots subvolume, so the \
+             setting is left out"
+        );
+        return Ok(());
+    }
+    let path = in_target(target, "/etc/zoi/config.yaml");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    runner.write(&path, &with_snapshot_policy(&existing, policy)?, 0o644)
 }
 
 /// `path` (absolute, in the new system) under `target`.
@@ -249,6 +299,8 @@ pub fn install(
         ]
     )?;
 
+    set_snapshot_policy(runner, config, &layout, &target)?;
+
     boot::install(
         runner,
         zoi,
@@ -291,6 +343,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_snapshot_policy_is_merged_into_zois_config() {
+        let text = with_snapshot_policy(
+            "max_delta_steps: 3\nsnapshots: off\n",
+            SnapshotPolicy::Auto
+        )
+        .expect("merges");
+        let read: serde_yaml::Value =
+            serde_yaml::from_str(&text).expect("yaml");
+        assert_eq!(
+            read.get("snapshots").and_then(serde_yaml::Value::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            read.get("max_delta_steps")
+                .and_then(serde_yaml::Value::as_u64),
+            Some(3)
+        );
+        let fresh = with_snapshot_policy("", SnapshotPolicy::ApplyOnly)
+            .expect("new file");
+        assert_eq!(fresh.trim(), "snapshots: apply-only");
+        assert!(with_snapshot_policy("- a list", SnapshotPolicy::Off).is_err());
+    }
+
     /// A dry run of a whole installation changes nothing and needs no root.
     #[test]
     fn a_dry_run_shows_the_whole_installation() {
@@ -301,7 +377,8 @@ mod tests {
             filesystem: crate::config::Filesystem::Ext4,
             separate_home: false,
             root_size_gib: 40,
-            encrypt: false
+            encrypt: false,
+            compress: true
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Grub,
@@ -352,13 +429,15 @@ mod tests {
             filesystem: crate::config::Filesystem::Btrfs,
             separate_home: false,
             root_size_gib: 40,
-            encrypt: true
+            encrypt: true,
+            compress: true
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Limine,
             removable: false,
             timeout: None
         });
+        config.snapshots = Some(SnapshotPolicy::Auto);
         let credentials = Credentials {
             root_password_hash: Some("$y$x".to_string()),
             encryption_password: Some("secret".to_string()),
@@ -385,6 +464,8 @@ mod tests {
             "cryptsetup luksFormat --type luks2 --batch-mode --key-file=- \
              /dev/vdz3",
             "limine bios-install /dev/vdz 1",
+            "mount -o subvol=@snapshots,compress=zstd,noatime",
+            "etc/zoi/config.yaml (644)",
             "limine-bios.sys",
             "boot/limine/limine.conf"
         ] {

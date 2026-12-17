@@ -12,6 +12,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use zoi_core::types::SnapshotPolicy;
+
 use crate::config::{
     Bootloader, Credentials, DiskConfig, Filesystem, Firmware, InstallConfig,
     Network, Swap
@@ -290,6 +292,19 @@ fn mib_label(size_mib: Option<u64>) -> String {
     }
 }
 
+/// When Zoi snapshots `/`, for people.
+#[must_use]
+pub fn snapshot_policy_label(policy: SnapshotPolicy) -> &'static str {
+    match policy {
+        SnapshotPolicy::Auto => {
+            "before system changes, updates, installs and removals"
+        }
+        SnapshotPolicy::Upgrades => "before system changes and updates",
+        SnapshotPolicy::ApplyOnly => "only before zoi system apply",
+        SnapshotPolicy::Off => "never automatically"
+    }
+}
+
 /// `items`, or `none`.
 fn list_or_none(items: &[String]) -> String {
     if items.is_empty() {
@@ -350,9 +365,17 @@ fn disk_section(config: &InstallConfig, machine: &Machine) -> Section {
                     .map(|(name, mount)| format!("{name} ({mount})"))
                     .collect();
                 lines.push(format!(
-                    "btrfs subvolumes: {}; zstd compression; Zoi snapshots / \
-                     into @snapshots before system changes",
-                    subvolumes.join(", ")
+                    "btrfs subvolumes: {}; {}",
+                    subvolumes.join(", "),
+                    if whole.compress {
+                        "zstd compression"
+                    } else {
+                        "no compression"
+                    }
+                ));
+                lines.push(format!(
+                    "Snapshots of / (into @snapshots): {}",
+                    snapshot_policy_label(config.snapshots.unwrap_or_default())
                 ));
             }
             if whole.encrypt {
@@ -532,7 +555,8 @@ mod tests {
             filesystem: Filesystem::Btrfs,
             separate_home: false,
             root_size_gib: 40,
-            encrypt: true
+            encrypt: true,
+            compress: true
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
@@ -646,7 +670,8 @@ mod tests {
             "/dev/vda1",
             "1 GiB  EFI system partition, FAT32, at /boot",
             "the rest  /, btrfs in LUKS2",
-            "@snapshots (/.snapshots)",
+            "@snapshots (/.snapshots); zstd compression",
+            "Snapshots of / (into @snapshots): before system changes and",
             "Bootloader: systemd-boot, menu timeout 3 s",
             "root: locked",
             "zaid (sudo)",

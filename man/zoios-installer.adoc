@@ -50,7 +50,8 @@ _/mnt_, an installation:
   (UEFI) or a 1 MiB BIOS boot partition (GRUB on BIOS), then _/_, then
   _/home_ when it is separate. _/_ (and _/home_) can be LUKS2 volumes. The
   filesystem is ext4, btrfs (with subvolumes for _/_, _/home_,
-  _/var/log_, _/var/cache_ and _/.snapshots_, compressed with zstd), XFS or
+  _/var/log_, _/var/cache_ and _/.snapshots_, compressed with zstd unless
+  turned off, laid out for Zoi's snapshots of _/_), XFS or
   F2FS. Alternatively, filesystems partitioned and mounted at the target
   beforehand are used as they are.
 . Writes the new system's _/etc/zoi/system.lua_ from the answers (mode
@@ -119,11 +120,15 @@ fails, the target is left mounted to look at.
   *locale*, *keymap*, *ntp* (default true), *disk*, *bootloader*, *swap*
   (*zram*, the default, or *none*), *network*, *profile*, *firmware*
   (*detect*, the default, *all* or *none*), *users*, *packages*, *services*
-  (extra systemd units to enable) and *registries* (extra registry URLs).
+  (extra systemd units to enable), *registries* (extra registry URLs) and
+  *snapshots* (optional: *upgrades*, *auto*, *apply-only* or *off*, written
+  as the *snapshots* setting of the new system's _/etc/zoi/config.yaml_ when
+  _/_ is btrfs with _/.snapshots_; unset keeps Zoi's default).
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
 "ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
-"encrypt": false}` or `{"mode": "pre_mounted"}`. *bootloader* is
+"encrypt": false, "compress": true}` or `{"mode": "pre_mounted"}`;
+*compress* (default true) mounts btrfs with `compress=zstd`. *bootloader* is
 `{"type": "systemd-boot|grub|limine", "removable": false, "timeout": 3}`.
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",

@@ -319,8 +319,16 @@ pub const BTRFS_SUBVOLUMES: &[(&str, &str)] = &[
     ("@snapshots", "/.snapshots")
 ];
 
-/// The mount options of btrfs subvolumes.
-const BTRFS_OPTIONS: &str = "compress=zstd,noatime";
+/// The mount options of the btrfs subvolume `subvolume`, compressed with
+/// zstd when `compress`.
+#[must_use]
+pub fn btrfs_options(subvolume: &str, compress: bool) -> String {
+    if compress {
+        format!("subvol={subvolume},compress=zstd,noatime")
+    } else {
+        format!("subvol={subvolume},noatime")
+    }
+}
 
 /// GPT partition type of a Linux root partition on x86-64.
 const ROOT_TYPE: &str = "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709";
@@ -674,7 +682,7 @@ pub fn set_up_whole_disk(
         runner.run("umount", &[&target_str])?;
         for (subvolume, mount) in BTRFS_SUBVOLUMES {
             let dir = format!("{}{}", target_str.trim_end_matches('/'), mount);
-            let options = format!("subvol={subvolume},{BTRFS_OPTIONS}");
+            let options = btrfs_options(subvolume, disk.compress);
             if *mount != "/" {
                 runner.run("mkdir", &["-p", &dir])?;
             }
@@ -1040,7 +1048,8 @@ mod tests {
             filesystem: Filesystem::Ext4,
             separate_home: true,
             root_size_gib: 30,
-            encrypt: false
+            encrypt: false,
+            compress: true
         };
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         let script = &plan.script;
