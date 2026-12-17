@@ -143,6 +143,54 @@ fn write_entries(
     Ok(())
 }
 
+/// Builds a unified kernel image per kernel in the new system into `dir`
+/// (`<ESP>/EFI/Linux`), as Zoi's kernel pipeline does on every update.
+fn write_ukis(
+    runner: &mut Runner,
+    target: &Path,
+    kernel_params: &str,
+    dir: &Path
+) -> Result<()> {
+    runner.stage("Building the unified kernel images");
+    if runner.dry_run() {
+        let args = zoi_system::uki::ukify_args(
+            Path::new("/boot/<kernel>"),
+            Path::new("/boot/<initramfs>"),
+            kernel_params,
+            "<version>",
+            &zoi_system::uki::guest_path(
+                target,
+                &dir.join(zoi_system::uki::uki_name("<version>"))
+            ),
+            None
+        );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        runner.note(&format!(
+            "would run in the new system, per kernel: {}",
+            crate::run::command_line("ukify", &args)
+        ));
+        return Ok(());
+    }
+    let kernels = zoi_system::kernel::discover_kernels(target)?;
+    if kernels.iter().all(|k| k.initrd.is_none()) {
+        anyhow::bail!(
+            "found no kernel with an initramfs in {}/boot to build a unified \
+             kernel image of",
+            target.display()
+        );
+    }
+    let built =
+        zoi_system::uki::build_ukis(target, &kernels, kernel_params, dir)?;
+    for version in built {
+        runner.note(&format!(
+            "{} in {}",
+            zoi_system::uki::uki_name(&version),
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The disk a partition is on and its number (`/dev/sda1` -> `/dev/sda`,
 /// 1).
 fn disk_and_number(partition: &str) -> Option<(String, u32)> {
@@ -235,14 +283,23 @@ pub fn install(
                 &format!("default zoios-*\ntimeout {timeout}\neditor no\n"),
                 0o644
             )?;
-            write_entries(
-                runner,
-                target,
-                distro,
-                kernel_params,
-                &SystemdBoot::new(esp_dir.join("loader/entries")),
-                &esp_dir.join("loader/entries")
-            )?;
+            if boot.uki {
+                write_ukis(
+                    runner,
+                    target,
+                    kernel_params,
+                    &esp_dir.join(zoi_system::uki::UKI_DIR)
+                )?;
+            } else {
+                write_entries(
+                    runner,
+                    target,
+                    distro,
+                    kernel_params,
+                    &SystemdBoot::new(esp_dir.join("loader/entries")),
+                    &esp_dir.join("loader/entries")
+                )?;
+            }
         }
         Bootloader::Grub => {
             let defaults = target.join("etc/default/grub");

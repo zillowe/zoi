@@ -88,6 +88,9 @@ pub fn packages(
     match config.bootloader.as_ref().map(|b| b.kind) {
         Some(Bootloader::SystemdBoot) => {
             add_all(&mut list, distro.feature("systemd-boot"));
+            if config.bootloader.as_ref().is_some_and(|b| b.uki) {
+                add_all(&mut list, distro.feature("uki"));
+            }
         }
         Some(Bootloader::Grub) if layout.esp.is_some() => {
             add_all(&mut list, distro.feature("grub-efi"));
@@ -218,6 +221,9 @@ pub fn render(
         }
         if let Some(timeout) = boot.timeout {
             let _ = writeln!(lua, "\ttimeout = {timeout},");
+        }
+        if boot.uki {
+            lua.push_str("\tuki = true,\n");
         }
         lua.push_str("})\n\n");
     }
@@ -352,7 +358,8 @@ mod tests {
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
             removable: false,
-            timeout: Some(3)
+            timeout: Some(3),
+            uki: true
         });
         config.users.push(User {
             name: "zaid".to_string(),
@@ -389,6 +396,7 @@ mod tests {
         let boot = read.bootloader.expect("bootloader");
         assert_eq!(boot.boot_type, "systemd-boot");
         assert_eq!(boot.efi_dir.as_deref(), Some("/boot"));
+        assert!(boot.uki);
         for wanted in [
             "@core/parlex",
             "@core/linux",
@@ -396,6 +404,7 @@ mod tests {
             "@core/cryptsetup",
             "@core/dosfstools",
             "@core/zram-generator",
+            "@core/systemd:ukify",
             "@core/iwd",
             "@core/sudo",
             "@core/linux-firmware:intel",

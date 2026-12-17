@@ -622,7 +622,8 @@ mod tests {
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Grub,
             removable: false,
-            timeout: None
+            timeout: None,
+            uki: false
         });
         config.swap = Swap::File;
         config.swap_size_gib = Some(2);
@@ -680,7 +681,8 @@ mod tests {
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::SystemdBoot,
             removable: false,
-            timeout: None
+            timeout: None,
+            uki: true
         });
         let credentials = Credentials {
             root_password_hash: Some("$y$x".to_string()),
@@ -711,6 +713,8 @@ mod tests {
             "rd.luks.options=<UUID of /dev/vdz2>=tpm2-device=auto",
             "etc/dracut.conf.d/50-zoios-luks-unlock.conf (644)",
             "pvcreate --yes /dev/mapper/cryptlvm",
+            "ukify build '--linux=/boot/<kernel>'",
+            "EFI/Linux/zoios-<version>.efi",
             "vgcreate --yes zoios /dev/mapper/cryptlvm",
             "lvcreate --yes -L 30G -n root zoios",
             "lvcreate --yes -l 100%FREE -n home zoios",
@@ -741,7 +745,8 @@ mod tests {
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Limine,
             removable: false,
-            timeout: None
+            timeout: None,
+            uki: false
         });
         config.snapshots = Some(SnapshotPolicy::Auto);
         config.custom_commands =

@@ -287,7 +287,11 @@ pub struct BootloaderConfig {
     pub removable: bool,
     /// Seconds the boot menu waits.
     #[serde(default)]
-    pub timeout: Option<u32>
+    pub timeout: Option<u32>,
+    /// Boot unified kernel images (systemd-boot only), which Zoi rebuilds
+    /// with `ukify` on every kernel, initramfs or command line change.
+    #[serde(default)]
+    pub uki: bool
 }
 
 /// Swap.
@@ -526,6 +530,11 @@ impl InstallConfig {
                     "systemd-boot needs UEFI, but this machine started in \
                      BIOS mode: choose GRUB"
                         .to_string()
+                );
+            }
+            Some(b) if b.uki && b.kind != Bootloader::SystemdBoot => {
+                problems.push(
+                    "unified kernel images need systemd-boot".to_string()
                 );
             }
             Some(_) => {}
@@ -792,7 +801,8 @@ mod tests {
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
             removable: false,
-            timeout: Some(3)
+            timeout: Some(3),
+            uki: false
         });
         config.users.push(User {
             name: "zaid".to_string(),
@@ -834,10 +844,16 @@ mod tests {
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::Grub,
             removable: false,
-            timeout: None
+            timeout: None,
+            uki: false
         });
         let all = config.problems(&credentials, &distro, false).join("\n");
         assert!(all.contains("needs systemd-boot or Limine"), "{all}");
+        if let Some(b) = &mut config.bootloader {
+            b.uki = true;
+        }
+        let all = config.problems(&credentials, &distro, false).join("\n");
+        assert!(all.contains("unified kernel images need systemd-boot"));
     }
 
     #[test]

@@ -40,7 +40,8 @@ fn another_distribution_decides_the_installed_system() {
     config.bootloader = Some(BootloaderConfig {
         kind: Bootloader::Grub,
         removable: false,
-        timeout: None
+        timeout: None,
+        uki: false
     });
     config.swap = Swap::None;
     config.network = Network::None;

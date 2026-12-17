@@ -710,8 +710,9 @@ impl Guided<'_> {
                 "Bootloader",
                 c.bootloader.as_ref().map_or_else(unset, |b| {
                     format!(
-                        "{}{}",
+                        "{}{}{}",
                         b.kind.label(),
+                        if b.uki { ", unified kernel images" } else { "" },
                         if b.removable { " (removable)" } else { "" }
                     )
                 })
@@ -896,7 +897,8 @@ impl Guided<'_> {
                                                 Bootloader::Limine
                                             },
                                             removable: false,
-                                            timeout: Some(3)
+                                            timeout: Some(3),
+                                            uki: false
                                         });
                                 }
                             }
@@ -990,10 +992,19 @@ impl Guided<'_> {
                              EFI boot entry?"
                         )?;
                     }
+                    let uki = *kind == Bootloader::SystemdBoot
+                        && self.distro.features.contains_key("uki")
+                        && confirm(
+                            screen,
+                            "Boot unified kernel images (kernel, initramfs \
+                             and command line in one EFI file, rebuilt on \
+                             every update)?"
+                        )?;
                     self.config.bootloader = Some(BootloaderConfig {
                         kind: *kind,
                         removable,
-                        timeout: Some(3)
+                        timeout: Some(3),
+                        uki
                     });
                 }
             }
@@ -1402,7 +1413,8 @@ impl Guided<'_> {
                     Bootloader::Grub
                 },
                 removable: false,
-                timeout: Some(3)
+                timeout: Some(3),
+                uki: false
             });
         }
         Ok(())

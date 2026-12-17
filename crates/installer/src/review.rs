@@ -528,8 +528,13 @@ pub fn review(
     )];
     if let Some(b) = &config.bootloader {
         boot.push(format!(
-            "Bootloader: {}{}, menu timeout {} s",
+            "Bootloader: {}{}{}, menu timeout {} s",
             b.kind.label(),
+            if b.uki {
+                ", booting unified kernel images (EFI/Linux on the ESP)"
+            } else {
+                ""
+            },
             if b.removable && machine.uefi {
                 ", at the removable-media path (no EFI boot entry)"
             } else {
@@ -709,7 +714,8 @@ mod tests {
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
             removable: false,
-            timeout: Some(3)
+            timeout: Some(3),
+            uki: false
         });
         config.users.push(User {
             name: "zaid".to_string(),

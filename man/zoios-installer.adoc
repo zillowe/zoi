@@ -163,7 +163,12 @@ with a TPM 2.0. The new system gets
 _/etc/dracut.conf.d/50-zoios-luks-unlock.conf_, which adds dracut's
 *systemd-cryptsetup* and *tpm2-tss* (or *fido2*) modules to every
 initramfs. *bootloader* is
-`{"type": "systemd-boot|grub|limine", "removable": false, "timeout": 3}`.
+`{"type": "systemd-boot|grub|limine", "removable": false, "timeout": 3,
+"uki": false}`; *uki* (systemd-boot only, offered when the distribution
+has a *uki* feature) boots unified kernel images: the installer builds one
+per kernel with *ukify* into _EFI/Linux_ on the ESP, writes `uki = true` in
+the new system's *bootloader({...})*, and Zoi rebuilds them on every kernel,
+initramfs or command line change.
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
 "interface": ..., "address": "192.168.1.15/24", "gateway": ..., "dns":
@@ -214,7 +219,7 @@ definition. Its keys:
   The kernel chosen unless another is picked (else the first).
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
-  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *tpm2*, *fido2*, *zram*, *wifi*, *networkmanager*, *grub*,
+  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh*.
 *firmware*::
   *all* (every firmware package), *pci_vendors* (packages by PCI vendor
