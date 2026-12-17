@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
-use crate::config::{Bootloader, Filesystem, WholeDisk};
+use crate::config::{Bootloader, Filesystem, Unlock, WholeDisk};
 use crate::run::Runner;
 
 /// A disk the installer can use.
@@ -297,7 +297,9 @@ pub struct Layout {
     pub lvm: bool,
     /// The logical volume holding `/` (`zoios/root`), when the installer
     /// created it.
-    pub lvm_root: Option<String>
+    pub lvm_root: Option<String>,
+    /// What else unlocks the LUKS volumes (enrolled by the installer).
+    pub unlock: Unlock
 }
 
 /// The UUID of the filesystem or LUKS header on `device`; a placeholder in
@@ -606,6 +608,26 @@ fn luks(
     ))
 }
 
+/// Enrolls `unlock` (a TPM2 or FIDO2 key) into the LUKS volume on
+/// `partition`, which `passphrase` opens.
+fn enroll(
+    runner: &mut Runner,
+    partition: &str,
+    unlock: Unlock,
+    passphrase: &str
+) -> Result<()> {
+    if unlock == Unlock::Passphrase {
+        return Ok(());
+    }
+    if unlock == Unlock::Fido2 {
+        runner.note("touch the security key when it blinks");
+    }
+    let mut args = vec!["--unlock-key-file=/dev/stdin"];
+    args.extend_from_slice(unlock.enroll_args());
+    args.push(partition);
+    runner.run_with_secret("systemd-cryptenroll", &args, passphrase)
+}
+
 /// Makes `pv` an LVM physical volume in [`VOLUME_GROUP`] holding the
 /// logical volume `root` and, with a separate `/home`, `home`. Returns
 /// their devices.
@@ -706,11 +728,15 @@ pub fn set_up_whole_disk(
         Some(secret) => {
             let (device, volume) =
                 luks(runner, &root_partition, luks_name, secret)?;
+            enroll(runner, &root_partition, disk.unlock, secret)?;
             layout.luks.push(volume);
             device
         }
         None => root_partition.clone()
     };
+    if passphrase.is_some() {
+        layout.unlock = disk.unlock;
+    }
     let mut lvm_home = None;
     if disk.lvm {
         let (root_lv, home_lv) = logical_volumes(runner, disk, &root_device)?;
@@ -722,6 +748,7 @@ pub fn set_up_whole_disk(
     let home_device = match (&home_partition, passphrase) {
         (Some(part), Some(secret)) => {
             let (device, volume) = luks(runner, part, "home", secret)?;
+            enroll(runner, part, disk.unlock, secret)?;
             layout.luks.push(volume);
             Some(device)
         }
@@ -1182,7 +1209,8 @@ mod tests {
             root_size_gib: 30,
             encrypt: false,
             compress: true,
-            lvm: false
+            lvm: false,
+            unlock: crate::config::Unlock::Passphrase
         };
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         let script = &plan.script;
@@ -1249,7 +1277,8 @@ mod tests {
             root_size_gib: 30,
             encrypt: true,
             compress: true,
-            lvm: true
+            lvm: true,
+            unlock: crate::config::Unlock::Passphrase
         };
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         assert_eq!((plan.root, plan.home), (2, None));

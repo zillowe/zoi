@@ -82,6 +82,9 @@ pub fn packages(
     if layout.lvm {
         add_all(&mut list, distro.feature("lvm"));
     }
+    if let Some(feature) = layout.unlock.feature() {
+        add_all(&mut list, distro.feature(feature));
+    }
     match config.bootloader.as_ref().map(|b| b.kind) {
         Some(Bootloader::SystemdBoot) => {
             add_all(&mut list, distro.feature("systemd-boot"));
@@ -343,7 +346,8 @@ mod tests {
             root_size_gib: 40,
             encrypt: true,
             compress: true,
-            lvm: false
+            lvm: false,
+            unlock: crate::config::Unlock::Passphrase
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,

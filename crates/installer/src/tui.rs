@@ -27,7 +27,8 @@ use zoi_core::types::SnapshotPolicy;
 
 use crate::config::{
     Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
-    Firmware, InstallConfig, Network, StaticNetwork, Swap, User, WholeDisk
+    Firmware, InstallConfig, Network, StaticNetwork, Swap, Unlock, User,
+    WholeDisk
 };
 use crate::distro::Distro;
 use crate::review::{self, Machine, Review, Severity};
@@ -688,7 +689,11 @@ impl Guided<'_> {
                 "Disk encryption",
                 match &c.disk {
                     Some(DiskConfig::WholeDisk(d)) if d.encrypt => {
-                        "LUKS2".to_string()
+                        match d.unlock {
+                            Unlock::Passphrase => "LUKS2".to_string(),
+                            Unlock::Tpm2 => "LUKS2, TPM2 unlock".to_string(),
+                            Unlock::Fido2 => "LUKS2, FIDO2 unlock".to_string()
+                        }
                     }
                     Some(DiskConfig::WholeDisk(_)) => "none".to_string(),
                     _ => "(with a whole disk)".to_string()
@@ -872,8 +877,10 @@ impl Guided<'_> {
                             )? {
                                 self.credentials.encryption_password =
                                     Some(passphrase);
+                                let unlock = self.choose_unlock(screen)?;
                                 if let Some(disk) = self.whole_disk() {
                                     disk.encrypt = true;
+                                    disk.unlock = unlock;
                                 }
                                 // GRUB cannot read an encrypted /boot.
                                 let grub =
@@ -897,6 +904,7 @@ impl Guided<'_> {
                             self.credentials.encryption_password = None;
                             if let Some(disk) = self.whole_disk() {
                                 disk.encrypt = false;
+                                disk.unlock = Unlock::Passphrase;
                             }
                         }
                     }
@@ -1375,6 +1383,7 @@ impl Guided<'_> {
                  disks later?"
             )?;
         let encrypt = self.whole_disk().is_some_and(|d| d.encrypt);
+        let unlock = self.whole_disk().map_or(Unlock::Passphrase, |d| d.unlock);
         self.config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
             device: chosen.path.clone(),
             filesystem,
@@ -1382,7 +1391,8 @@ impl Guided<'_> {
             root_size_gib,
             encrypt,
             compress,
-            lvm
+            lvm,
+            unlock
         }));
         if self.config.bootloader.is_none() {
             self.config.bootloader = Some(BootloaderConfig {
@@ -1396,6 +1406,39 @@ impl Guided<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Asks what else unlocks the disk, of what the distribution supports
+    /// (the passphrase only, when it supports neither TPM2 nor FIDO2).
+    fn choose_unlock(&mut self, screen: &mut Screen) -> Result<Unlock> {
+        let mut kinds = vec![Unlock::Passphrase];
+        for kind in [Unlock::Tpm2, Unlock::Fido2] {
+            if kind
+                .feature()
+                .is_some_and(|f| self.distro.features.contains_key(f))
+            {
+                kinds.push(kind);
+            }
+        }
+        if kinds.len() < 2 {
+            return Ok(Unlock::Passphrase);
+        }
+        let options: Vec<String> = kinds
+            .iter()
+            .map(|k| match k {
+                Unlock::Passphrase => "Type the passphrase at every boot",
+                Unlock::Tpm2 => {
+                    "This machine's TPM2 unlocks it (the passphrase still can)"
+                }
+                Unlock::Fido2 => {
+                    "A FIDO2 security key unlocks it (the passphrase still can)"
+                }
+            })
+            .map(String::from)
+            .collect();
+        Ok(select(screen, "Unlocking at boot", "", &options, 0)?
+            .and_then(|i| kinds.get(i).copied())
+            .unwrap_or(Unlock::Passphrase))
     }
 
     /// Adds and removes the commands run in the new system after installing.

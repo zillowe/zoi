@@ -16,7 +16,7 @@ use zoi_core::types::SnapshotPolicy;
 
 use crate::config::{
     Bootloader, Credentials, DiskConfig, Filesystem, Firmware, InstallConfig,
-    Network, Swap
+    Network, Swap, Unlock
 };
 use crate::disk::{self, DiskUse, PartitionRole};
 use crate::distro::Distro;
@@ -45,7 +45,9 @@ pub struct Machine {
     pub memory_kib: u64,
     /// The LVM volume groups already on the machine, with a physical
     /// volume of each (`vgs -o vg_name,pv_name`).
-    pub volume_groups: Vec<(String, String)>
+    pub volume_groups: Vec<(String, String)>,
+    /// It has a TPM 2.0.
+    pub tpm2: bool
 }
 
 impl Machine {
@@ -77,7 +79,11 @@ impl Machine {
                 &["--noheadings", "-o", "vg_name,pv_name"]
             )
             .map(|out| parse_vgs(&out))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+            tpm2: std::fs::read_to_string(
+                "/sys/class/tpm/tpm0/tpm_version_major"
+            )
+            .is_ok_and(|v| v.trim() == "2")
         }
     }
 
@@ -225,6 +231,24 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                                 gib(needed)
                             )));
                         }
+                    }
+                    if whole.encrypt
+                        && whole.unlock == Unlock::Tpm2
+                        && !machine.tpm2
+                    {
+                        found.push(Finding::error(
+                            "this machine has no TPM 2.0 to unlock the disk \
+                             with (is it turned on in the firmware settings?)"
+                                .to_string()
+                        ));
+                    }
+                    if whole.encrypt && whole.unlock == Unlock::Fido2 {
+                        found.push(Finding::warning(
+                            "keep the FIDO2 security key plugged in: it is \
+                             enrolled while the disk is set up, and asks to \
+                             be touched"
+                                .to_string()
+                        ));
                     }
                     // One on the disk itself goes with it.
                     if whole.lvm
@@ -467,10 +491,10 @@ fn disk_section(config: &InstallConfig, machine: &Machine) -> Section {
                 ));
             }
             if whole.encrypt {
-                lines.push(
-                    "Encryption: LUKS2, the passphrase is asked at every boot"
-                        .to_string()
-                );
+                lines.push(format!(
+                    "Encryption: LUKS2, unlocked at boot by {}",
+                    whole.unlock.label()
+                ));
             }
         }
         Some(DiskConfig::PreMounted) => {
@@ -679,7 +703,8 @@ mod tests {
             root_size_gib: 40,
             encrypt: true,
             compress: true,
-            lvm: false
+            lvm: false,
+            unlock: crate::config::Unlock::Passphrase
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
@@ -699,7 +724,8 @@ mod tests {
             target: PathBuf::from("/mnt"),
             target_free: None,
             memory_kib: 4 << 20,
-            volume_groups: Vec::new()
+            volume_groups: Vec::new(),
+            tpm2: false
         };
         (distro, config, machine)
     }
@@ -853,6 +879,20 @@ mod tests {
         assert!(found.iter().any(|f| f.text.contains("another disk")));
         assert!(on_disk("/dev/nvme0n1p2", "/dev/nvme0n1"));
         assert!(!on_disk("/dev/sdab1", "/dev/sda"));
+    }
+
+    #[test]
+    fn tpm2_unlocking_needs_a_tpm() {
+        let (distro, mut config, mut machine) = setup();
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.unlock = Unlock::Tpm2;
+        }
+        assert!(has_errors(&preflight(&config, &machine)));
+        machine.tpm2 = true;
+        assert_eq!(preflight(&config, &machine), []);
+        let text =
+            review(&config, &Credentials::default(), &distro, &machine).text();
+        assert!(text.contains("unlocked at boot by the TPM2"), "{text}");
     }
 
     #[test]

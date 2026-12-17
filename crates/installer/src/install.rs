@@ -561,7 +561,8 @@ mod tests {
             root_size_gib: 40,
             encrypt: false,
             compress: true,
-            lvm: false
+            lvm: false,
+            unlock: crate::config::Unlock::Passphrase
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Grub,
@@ -606,10 +607,13 @@ mod tests {
     }
 
     /// LVM on LUKS: one physical volume in the LUKS volume, and the root
-    /// logical volume activated early.
+    /// logical volume activated early. The TPM2 is enrolled too.
     #[test]
     fn a_dry_run_puts_lvm_in_luks() {
-        let distro = Distro::builtin().expect("distro");
+        let mut distro = Distro::builtin().expect("distro");
+        distro
+            .features
+            .insert("tpm2".to_string(), vec!["@core/tpm2-tss".to_string()]);
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
             device: "/dev/vdz".to_string(),
@@ -618,7 +622,8 @@ mod tests {
             root_size_gib: 30,
             encrypt: true,
             compress: true,
-            lvm: true
+            lvm: true,
+            unlock: crate::config::Unlock::Tpm2
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::SystemdBoot,
@@ -649,6 +654,9 @@ mod tests {
         for step in [
             "luksFormat --type luks2 --batch-mode --key-file=- /dev/vdz2",
             "open --key-file=- /dev/vdz2 cryptlvm",
+            "systemd-cryptenroll --unlock-key-file=/dev/stdin \
+             --tpm2-device=auto --tpm2-pcrs=7 /dev/vdz2",
+            "rd.luks.options=<UUID of /dev/vdz2>=tpm2-device=auto",
             "pvcreate --yes /dev/mapper/cryptlvm",
             "vgcreate --yes zoios /dev/mapper/cryptlvm",
             "lvcreate --yes -L 30G -n root zoios",
@@ -674,7 +682,8 @@ mod tests {
             root_size_gib: 40,
             encrypt: true,
             compress: true,
-            lvm: false
+            lvm: false,
+            unlock: crate::config::Unlock::Passphrase
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Limine,

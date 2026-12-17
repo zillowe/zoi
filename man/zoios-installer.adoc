@@ -150,7 +150,15 @@ fails, the target is left mounted to look at.
 `compress=zstd`. With *lvm*, one partition fills the rest of the disk as an
 LVM physical volume (inside LUKS when encrypted, as *cryptlvm*) in the
 volume group *zoios*, with the logical volumes *root* and, for a separate
-_/home_, *home*; the kernel command line gets *rd.lvm.lv=zoios/root*. *bootloader* is
+_/home_, *home*; the kernel command line gets *rd.lvm.lv=zoios/root*.
+*unlock* (with *encrypt*) is *passphrase* (the default), *tpm2* or *fido2*:
+*systemd-cryptenroll* enrolls this machine's TPM2 (sealed to PCR 7, the
+Secure Boot state) or a FIDO2 key in each LUKS volume, the passphrase
+staying as a fallback, and the kernel command line gets
+*rd.luks.options=*__UUID__**=tpm2-device=auto** (or *fido2-device=auto*).
+They are offered only when the distribution definition has a *tpm2* or
+*fido2* feature (the packages its initramfs needs for them), and TPM2 only
+on a machine with a TPM 2.0. *bootloader* is
 `{"type": "systemd-boot|grub|limine", "removable": false, "timeout": 3}`.
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
@@ -202,7 +210,7 @@ definition. Its keys:
   The kernel chosen unless another is picked (else the first).
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
-  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *zram*, *wifi*, *networkmanager*, *grub*,
+  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *tpm2*, *fido2*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh*.
 *firmware*::
   *all* (every firmware package), *pci_vendors* (packages by PCI vendor

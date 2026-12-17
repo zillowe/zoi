@@ -27,6 +27,14 @@ pub fn kernel_params(layout: &Layout) -> String {
         .iter()
         .map(|v| format!("rd.luks.name={}={}", v.uuid, v.name))
         .collect();
+    if let Some(option) = layout.unlock.crypttab_option() {
+        params.extend(
+            layout
+                .luks
+                .iter()
+                .map(|v| format!("rd.luks.options={}={option}", v.uuid))
+        );
+    }
     // Only the root volume is activated early, as Fedora does; the system
     // activates the others.
     if let Some(lv) = &layout.lvm_root {
@@ -431,13 +439,14 @@ mod tests {
              root=/dev/mapper/root rootflags=subvol=@ rw"
         );
         layout.luks.truncate(1);
+        layout.unlock = crate::config::Unlock::Tpm2;
         layout.root_subvolume = None;
         layout.root_device = "/dev/zoios/root".to_string();
         layout.lvm_root = Some("zoios/root".to_string());
         assert_eq!(
             kernel_params(&layout),
-            "rd.luks.name=1111=root rd.lvm.lv=zoios/root root=/dev/zoios/root \
-             rw"
+            "rd.luks.name=1111=root rd.luks.options=1111=tpm2-device=auto \
+             rd.lvm.lv=zoios/root root=/dev/zoios/root rw"
         );
     }
 

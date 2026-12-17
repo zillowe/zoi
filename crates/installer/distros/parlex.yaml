@@ -50,6 +50,10 @@ features:
   vfat: ["@core/dosfstools"]
   luks: ["@core/cryptsetup"]
   lvm: ["@core/lvm2"]
+  # tpm2 and fido2 (unlocking LUKS with a TPM2 or a FIDO2 key) are left out
+  # until @core/systemd is built with -Dtpm2 and -Dlibfido2; then:
+  # tpm2: ["@core/tpm2-tss"]
+  # fido2: ["@core/libfido2"]
   zram: ["@core/zram-generator"]
   wifi: ["@core/iwd", "@core/wireless-regdb"]
   networkmanager: ["@core/networkmanager"]

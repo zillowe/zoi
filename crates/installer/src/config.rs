@@ -138,7 +138,69 @@ pub struct WholeDisk {
     /// Put `/` (and a separate `/home`) on LVM logical volumes, in one
     /// physical volume filling the disk (inside LUKS when encrypted).
     #[serde(default)]
-    pub lvm: bool
+    pub lvm: bool,
+    /// What else unlocks the LUKS volumes at boot, besides the passphrase.
+    #[serde(default)]
+    pub unlock: Unlock
+}
+
+/// What unlocks the LUKS volumes at boot. The passphrase always can, as a
+/// fallback.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Unlock {
+    /// The passphrase, typed at boot.
+    #[default]
+    Passphrase,
+    /// This machine's TPM2, sealed to the Secure Boot state (PCR 7).
+    Tpm2,
+    /// A FIDO2 security key, plugged in during the installation.
+    Fido2
+}
+
+impl Unlock {
+    /// The distribution feature (packages) it needs, and the
+    /// `rd.luks.options` it adds; `None` for the passphrase.
+    #[must_use]
+    pub fn feature(self) -> Option<&'static str> {
+        match self {
+            Self::Passphrase => None,
+            Self::Tpm2 => Some("tpm2"),
+            Self::Fido2 => Some("fido2")
+        }
+    }
+
+    /// The `systemd-cryptenroll` arguments enrolling it.
+    #[must_use]
+    pub fn enroll_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Passphrase => &[],
+            Self::Tpm2 => &["--tpm2-device=auto", "--tpm2-pcrs=7"],
+            Self::Fido2 => &["--fido2-device=auto"]
+        }
+    }
+
+    /// The crypttab option unlocking with it.
+    #[must_use]
+    pub fn crypttab_option(self) -> Option<&'static str> {
+        match self {
+            Self::Passphrase => None,
+            Self::Tpm2 => Some("tpm2-device=auto"),
+            Self::Fido2 => Some("fido2-device=auto")
+        }
+    }
+
+    /// Its name, for people.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Passphrase => "the passphrase",
+            Self::Tpm2 => "the TPM2 (PCR 7), or the passphrase",
+            Self::Fido2 => "a FIDO2 security key, or the passphrase"
+        }
+    }
 }
 
 /// The default size of `/` beside a separate `/home`.
@@ -432,6 +494,20 @@ impl InstallConfig {
                             .to_string()
                     );
                 }
+                if let Some(feature) = disk.unlock.feature() {
+                    if !disk.encrypt {
+                        problems.push(format!(
+                            "{feature} unlocking needs disk encryption"
+                        ));
+                    }
+                    if !distro.features.contains_key(feature) {
+                        problems.push(format!(
+                            "{} does not support {feature} unlocking (its \
+                             definition has no '{feature}' feature)",
+                            distro.name
+                        ));
+                    }
+                }
                 if disk.separate_home
                     && disk.filesystem != Filesystem::Btrfs
                     && disk.root_size_gib < 8
@@ -710,7 +786,8 @@ mod tests {
             root_size_gib: 40,
             encrypt: true,
             compress: true,
-            lvm: false
+            lvm: false,
+            unlock: Unlock::Passphrase
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
@@ -874,6 +951,29 @@ mod tests {
         assert!(all.contains("swap file"), "{all}");
         config.swap_size_gib = Some(16);
         assert_eq!(config.swap_file_gib(2 << 20), Some(16));
+    }
+
+    #[test]
+    fn tpm2_unlocking_needs_encryption_and_the_distros_support() {
+        let mut distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.unlock = Unlock::Tpm2;
+            d.encrypt = false;
+        }
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("needs disk encryption"), "{all}");
+        assert!(all.contains("does not support tpm2"), "{all}");
+        distro
+            .features
+            .insert("tpm2".to_string(), vec!["@core/tpm2-tss".to_string()]);
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.encrypt = true;
+        }
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
