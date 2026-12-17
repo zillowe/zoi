@@ -239,7 +239,8 @@ These should be included in the package.
 
   The rendered pages and the `LICENSE` are attached to each release under
   its `downloads` directory, and their digests appear in the release's
-  `checksums.txt` (sha512) and `checksums-256.txt` (sha256):
+  `SHA512SUMS` and `SHA256SUMS`, which are signed (`.asc` with gpg,
+  `.sig.pq` post-quantum):
 
   ```text
   <release>/downloads/zoi.1

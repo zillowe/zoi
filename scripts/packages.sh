@@ -12,8 +12,8 @@ echo "Publishing version: $VERSION"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCHIVE_DIR="${REPO_ROOT}/scripts/archived"
-CHECKSUM_FILE="${ARCHIVE_DIR}/checksums.txt"
-CHECKSUM_SHA256_FILE="${ARCHIVE_DIR}/checksums-256.txt"
+CHECKSUM_FILE="${ARCHIVE_DIR}/SHA512SUMS"
+CHECKSUM_SHA256_FILE="${ARCHIVE_DIR}/SHA256SUMS"
 
 # Looks up a digest by exact asset name.
 #

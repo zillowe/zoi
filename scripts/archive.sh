@@ -10,8 +10,11 @@ NC='\033[0m'
 
 COMPILED_DIR="./scripts/release"
 ARCHIVE_DIR="./scripts/archived"
-CHECKSUM_FILE="${ARCHIVE_DIR}/checksums.txt"
-CHECKSUM_SHA256_FILE="${ARCHIVE_DIR}/checksums-256.txt"
+# The signed lists of every file's digest, as every Zillowe Foundation release
+# names them: SHA512SUMS and SHA256SUMS, each with SUMS.asc (gpg) and
+# SUMS.sig.pq (post-quantum).
+CHECKSUM_FILE="${ARCHIVE_DIR}/SHA512SUMS"
+CHECKSUM_SHA256_FILE="${ARCHIVE_DIR}/SHA256SUMS"
 GITLAB_PROJECT_PATH="zillowe/zillwen/zusty/zoi"
 PUBLIC_KEY_URL="https://zillowe.pages.dev/keys/zillowe-main.asc"
 
@@ -96,9 +99,9 @@ function append_source_archive_checksum() {
         >>"$destination"
 }
 
-# Only the checksum files are signed: a classical signature (`<file>.asc`,
+# Only the checksum files are signed: a classical signature (`<SUMS>.asc`,
 # gpg with zillowe-main) and, when ZOI_PQ_SIGNING_KEY_FILE is set, a
-# post-quantum one (`<file>.sig.pq`, ML-DSA-87+Ed448 with zillowe-main-pq) made
+# post-quantum one (`<SUMS>.sig.pq`, ML-DSA-87+Ed448 with zillowe-main-pq) made
 # by the Zoi this pipeline built ($ZOI_BIN). Every other file is verified
 # through its line in the signed checksums, as `zoi upgrade` (which checks the
 # .sig.pq first), the install scripts and package definitions do.
@@ -195,7 +198,7 @@ if [ -d "$COMPILED_DIR/packages" ]; then
     done
 fi
 
-# SHA-512 of each raw `zoi` binary, appended to checksums.txt below as
+# SHA-512 of each raw `zoi` binary, appended to SHA512SUMS below as
 # `<name>.bin` entries. `zoi upgrade` uses them to verify a binary rebuilt from
 # a delta patch; the raw binaries themselves are not published.
 BIN_CHECKSUMS=$(mktemp)
@@ -294,7 +297,7 @@ done
 # contents change the moment a commit lands on the branch.
 #
 # Both are staged before the checksum pass below so they are covered by
-# `checksums.txt` and by its detached signature, which is what lets a package
+# `SHA512SUMS` and by its detached signatures, which is what lets a package
 # verify a downloaded file against the same trust anchor as a binary.
 MAN_DIR="./scripts/release/man"
 
@@ -325,7 +328,7 @@ echo -e "${CYAN}  -> Processing LICENSE...${NC}"
 publish_asset "./LICENSE"
 
 # The official source tarball (`scripts/source-tarball.sh`): what package
-# definitions build Zoi from, listed in the signed `checksums.txt` like every
+# definitions build Zoi from, listed in the signed `SHA512SUMS` like every
 # other asset.
 echo -e "${CYAN}  -> Processing source tarball...${NC}"
 for tarball in ./scripts/release/source/zoi-*.tar.gz; do
@@ -336,8 +339,8 @@ done
 echo -e "${CYAN}🔐 Generating sha512 checksums...${NC}"
 (
     cd "$ARCHIVE_DIR" || exit 1
-    find . -maxdepth 1 -type f -not -name "checksums.txt" \
-        -not -name "checksums-256.txt" -not -name "*.asc" -not -name "*.sig.pq" \
+    find . -maxdepth 1 -type f -not -name "SHA512SUMS" \
+        -not -name "SHA256SUMS" -not -name "*.asc" -not -name "*.sig.pq" \
         -exec sha512sum {} +
 ) >"$CHECKSUM_FILE"
 cat "$BIN_CHECKSUMS" >>"$CHECKSUM_FILE"
@@ -359,8 +362,8 @@ fi
 echo -e "${CYAN}🔐 Generating sha256 checksums...${NC}"
 (
     cd "$ARCHIVE_DIR" || exit 1
-    find . -maxdepth 1 -type f -not -name "checksums-256.txt" \
-        -not -name "checksums.txt" -not -name "*.asc" -not -name "*.sig.pq" \
+    find . -maxdepth 1 -type f -not -name "SHA256SUMS" \
+        -not -name "SHA512SUMS" -not -name "*.asc" -not -name "*.sig.pq" \
         -exec sha256sum {} +
 ) >"$CHECKSUM_SHA256_FILE"
 

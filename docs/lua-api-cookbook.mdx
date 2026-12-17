@@ -114,13 +114,13 @@ end
 
 ## Advanced Verification
 
-When a project provides a central `checksums.txt` file, you can use `UTILS.PARSE.checksumFile` to extract the relevant hash for your specific platform archive.
+When a project provides a central checksum file (such as `SHA512SUMS`), you can use `UTILS.PARSE.checksumFile` to extract the relevant hash for your specific platform archive.
 
 ```lua
 function prepare()
     if BUILD_TYPE == "pre-compiled" then
         local base = "https://example.com/releases/download/v" .. PKG.version
-        local content = UTILS.FETCH.url(base .. "/checksums.txt")
+        local content = UTILS.FETCH.url(base .. "/SHA512SUMS")
 
         -- Zoi platform archives follow a pattern
         local filename = string.format("my-app-%s-%s.tar.gz", SYSTEM.OS, SYSTEM.ARCH)
@@ -130,7 +130,7 @@ function prepare()
         end
 
         -- Verified before it is extracted; a mismatch stops the build.
-        local file = UTILS.DOWNLOAD(base .. "/" .. filename, filename, "sha256-" .. hash)
+        local file = UTILS.DOWNLOAD(base .. "/" .. filename, filename, "sha512-" .. hash)
         UTILS.EXTRACT(file, "precompiled")
     end
 end

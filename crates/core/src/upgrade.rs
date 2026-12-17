@@ -40,11 +40,16 @@ struct GitLabRelease {
 const BRANCH_NAMES: [&str; 4] = ["Prod", "Dev", "Spec", "Pub"];
 
 /// Built-in key that makes the post-quantum release signatures
-/// (`<asset>.sig.pq`, ML-DSA-87+Ed448).
+/// (`SHA512SUMS.sig.pq`, ML-DSA-87+Ed448).
 const RELEASE_PQ_KEY: &str = "zillowe-main-pq";
 
-/// Built-in key that makes the classical release signatures (`<asset>.asc`).
+/// Built-in key that makes the classical release signatures
+/// (`SHA512SUMS.asc`).
 const RELEASE_KEY: &str = "zillowe-main";
+
+/// The release's signed list of the SHA-512 of every file it publishes, as
+/// every Zillowe Foundation release names it.
+const SUMS: &str = "SHA512SUMS";
 
 /// Projects a ZFVM version onto the `SemVer` string used for the bsdiff patch
 /// naming that `scripts/archive.sh` writes.
@@ -204,7 +209,7 @@ fn sha512_hex(data: &[u8]) -> String {
     hex::encode(Sha512::digest(data))
 }
 
-/// Name of the `checksums.txt` entry carrying the SHA-512 of the raw `zoi`
+/// Name of the `SHA512SUMS` entry carrying the SHA-512 of the raw `zoi`
 /// binary for a platform.
 ///
 /// The published archives are not reproducible from the binary alone (tar and
@@ -271,10 +276,10 @@ fn get_platform_info() -> Result<(&'static str, &'static str)> {
     Ok((os, arch))
 }
 
-/// Verifies the release's `checksums.txt` against Zoi's built-in release keys.
+/// Verifies the release's `SHA512SUMS` against Zoi's built-in release keys.
 ///
-/// The post-quantum signature (`checksums.txt.sig.pq`) is tried first. If it
-/// is missing or does not verify, the classical one (`checksums.txt.asc`) is
+/// The post-quantum signature (`SHA512SUMS.sig.pq`) is tried first. If it
+/// is missing or does not verify, the classical one (`SHA512SUMS.asc`) is
 /// checked instead, unless the policy requires post-quantum signatures
 /// (`require_post_quantum`), in which case the upgrade stops.
 fn verify_checksums_signature(base_url: &str, checksums: &[u8]) -> Result<()> {
@@ -282,13 +287,13 @@ fn verify_checksums_signature(base_url: &str, checksums: &[u8]) -> Result<()> {
     match verify_release_signature(
         base_url,
         checksums,
-        "checksums.txt.sig.pq",
+        &format!("{SUMS}.sig.pq"),
         RELEASE_PQ_KEY,
         true
     ) {
         Ok(()) => {
             println!(
-                "{} checksums.txt signature verified (post-quantum, {})",
+                "{} {SUMS} signature verified (post-quantum, {})",
                 "::".bold().green(),
                 RELEASE_PQ_KEY
             );
@@ -296,8 +301,8 @@ fn verify_checksums_signature(base_url: &str, checksums: &[u8]) -> Result<()> {
         }
         Err(e) if require_pq => {
             return Err(anyhow!(
-                "The post-quantum signature of checksums.txt could not be \
-                 verified, and post-quantum signatures are required: {e}"
+                "The post-quantum signature of {SUMS} could not be verified, \
+                 and post-quantum signatures are required: {e}"
             ));
         }
         Err(e) => println!(
@@ -309,15 +314,15 @@ fn verify_checksums_signature(base_url: &str, checksums: &[u8]) -> Result<()> {
     verify_release_signature(
         base_url,
         checksums,
-        "checksums.txt.asc",
+        &format!("{SUMS}.asc"),
         RELEASE_KEY,
         false
     )
     .map_err(|e| {
-        anyhow!("The signature of checksums.txt could not be verified: {e}")
+        anyhow!("The signature of {SUMS} could not be verified: {e}")
     })?;
     println!(
-        "{} checksums.txt signature verified (classical, {})",
+        "{} {SUMS} signature verified (classical, {})",
         "::".bold().green(),
         RELEASE_KEY
     );
@@ -604,27 +609,27 @@ pub fn run(
     let base_url = format!(
         "https://gitlab.com/{GITLAB_PROJECT_PATH}/-/releases/{latest_tag}/downloads"
     );
-    let checksums_txt_url = format!("{base_url}/checksums.txt");
+    let sums_url = format!("{base_url}/{SUMS}");
 
-    println!("Downloading archive and checksums from: {checksums_txt_url}");
+    println!("Downloading archive and checksums from: {sums_url}");
     // - An error page must never be parsed as a checksum list: a 404 body
     // - would simply fail to match, but failing loudly is clearer.
-    let checksums_txt_bytes = reqwest::blocking::get(&checksums_txt_url)?
+    let sums_bytes = reqwest::blocking::get(&sums_url)?
         .error_for_status()
-        .map_err(|e| anyhow!("Failed to download checksums.txt: {e}"))?
+        .map_err(|e| anyhow!("Failed to download {SUMS}: {e}"))?
         .bytes()?;
     // - Every hash below comes from this file, so its signature is what
     // - makes the upgrade trustworthy beyond HTTPS.
-    verify_checksums_signature(&base_url, &checksums_txt_bytes)?;
-    let checksums_txt_content = String::from_utf8(checksums_txt_bytes.to_vec())
-        .map_err(|_| anyhow!("checksums.txt is not valid UTF-8"))?;
+    verify_checksums_signature(&base_url, &sums_bytes)?;
+    let sums_content = String::from_utf8(sums_bytes.to_vec())
+        .map_err(|_| anyhow!("{SUMS} is not valid UTF-8"))?;
 
     let (new_binary_path, _temp_dir_guard) = if force {
-        fallback_full_upgrade(&base_url, &checksums_txt_content, os, arch)?
+        fallback_full_upgrade(&base_url, &sums_content, os, arch)?
     } else {
         match try_delta_upgrade(
             &base_url,
-            &checksums_txt_content,
+            &sums_content,
             os,
             arch,
             &current_version,
@@ -635,12 +640,7 @@ pub fn run(
                 println!(
                     "Delta upgrade failed: {e}. Falling back to full upgrade."
                 );
-                fallback_full_upgrade(
-                    &base_url,
-                    &checksums_txt_content,
-                    os,
-                    arch
-                )?
+                fallback_full_upgrade(&base_url, &sums_content, os, arch)?
             }
         }
     };

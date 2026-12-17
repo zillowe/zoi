@@ -15,8 +15,8 @@
 # Usage: scripts/man.sh [OUTPUT_DIR]   (default: scripts/release/man)
 #
 # Output lands in `scripts/release/man/` and is picked up by `archive.sh`,
-# which copies it into the release assets, signs each page, and folds it into
-# `checksums.txt`. Package definitions then download the rendered page instead
+# which copies it into the release assets and lists each page in the signed
+# `SHA512SUMS` and `SHA256SUMS`. Package definitions then download the rendered page instead
 # of rendering it themselves, which keeps a Ruby toolchain out of the build
 # dependency closure of every system that installs Zoi.
 

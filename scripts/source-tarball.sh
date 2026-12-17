@@ -12,7 +12,7 @@
 # In the release it lands in `scripts/release/source/` (a subdirectory, so
 # the binary loop in `archive.sh` does not take it for a binary) and is
 # picked up by `archive.sh`,
-# which signs it and lists it in `checksums.txt`. Package definitions build
+# which lists it in the signed `SHA512SUMS` and `SHA256SUMS`. Package definitions build
 # from this tarball rather than from GitLab's generated tag archive.
 #
 # Usage: scripts/source-tarball.sh [OUTPUT_DIR]   (default: scripts/release/source)
