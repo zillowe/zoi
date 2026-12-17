@@ -68,6 +68,28 @@ pub fn detect_firmware(distro: &Distro) -> Vec<String> {
     )
 }
 
+/// `MemTotal` in `meminfo` text (`/proc/meminfo`), in KiB.
+#[must_use]
+pub fn mem_total_kib(meminfo: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        line.strip_prefix("MemTotal:")?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
+/// This machine's RAM in KiB (0 if unknown).
+#[must_use]
+pub fn memory_kib() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| mem_total_kib(&m))
+        .unwrap_or(0)
+}
+
 /// Whether the machine has a Wi-Fi interface.
 #[must_use]
 pub fn has_wifi() -> bool {
@@ -95,6 +117,13 @@ pub fn interfaces() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_is_read_from_meminfo() {
+        let meminfo = "MemTotal:       16314536 kB\nMemFree: 1 kB\n";
+        assert_eq!(mem_total_kib(meminfo), Some(16_314_536));
+        assert_eq!(mem_total_kib("nothing"), None);
+    }
 
     #[test]
     fn firmware_follows_the_devices() {

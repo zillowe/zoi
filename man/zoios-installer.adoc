@@ -56,7 +56,9 @@ _/mnt_, an installation:
   _/var/log_, _/var/cache_ and _/.snapshots_, compressed with zstd unless
   turned off, laid out for Zoi's snapshots of _/_), XFS or
   F2FS. Alternatively, filesystems partitioned and mounted at the target
-  beforehand are used as they are.
+  beforehand are used as they are. A swap file is _/swapfile_, or on btrfs
+  _/swap/swapfile_ in an _@swap_ subvolume that snapshots leave out (on a
+  pre-mounted btrfs, mount such a subvolume at _/mnt/swap_ first).
 . Writes the new system's _/etc/zoi/system.lua_ from the answers (mode
   0600: it holds password hashes), with *kernel_params* naming the root
   filesystem and the LUKS volumes to unlock, plus what packages do not
@@ -128,7 +130,8 @@ fails, the target is left mounted to look at.
   Every answer but secrets: *version* (1), *distro* (the distribution id it
   was made for; a mismatch is warned about), *hostname*, *timezone*,
   *locale*, *keymap*, *ntp* (default true), *disk*, *bootloader*, *swap*
-  (*zram*, the default, or *none*), *network*, *profile*, *firmware*
+  (*zram*, the default; *file*; or *none*), *swap_size_gib* (the swap
+  file's size; default as much as the RAM, 1 to 8 GiB), *network*, *profile*, *firmware*
   (*detect*, the default, *all* or *none*), *users*, *packages*, *services*
   (extra systemd units to enable), *registries* (extra registry URLs) and
   *snapshots* (optional: *upgrades*, *auto*, *apply-only* or *off*, written

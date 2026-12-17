@@ -689,9 +689,9 @@ impl Guided<'_> {
             ),
             Item::Swap => (
                 "Swap",
-                match c.swap {
-                    Swap::Zram => "zram".to_string(),
-                    Swap::None => "none".to_string()
+                match c.swap_size_gib.filter(|_| c.swap == Swap::File) {
+                    Some(gib) => format!("swap file, {gib} GiB"),
+                    None => c.swap.label().to_string()
                 }
             ),
             Item::Bootloader => (
@@ -890,19 +890,40 @@ impl Guided<'_> {
                 }
             }
             Item::Swap => {
+                let kinds = [Swap::Zram, Swap::File, Swap::None];
                 let options = [
                     "zram: compressed swap in RAM".to_string(),
+                    "A swap file on the root filesystem (on btrfs, in its own \
+                     subvolume)"
+                        .to_string(),
                     "No swap".to_string()
                 ];
-                if let Some(i) = select(
-                    screen,
-                    "Swap",
-                    "",
-                    &options,
-                    usize::from(self.config.swap == Swap::None)
-                )? {
-                    self.config.swap =
-                        if i == 0 { Swap::Zram } else { Swap::None };
+                let current = kinds
+                    .iter()
+                    .position(|k| *k == self.config.swap)
+                    .unwrap_or(0);
+                if let Some(i) = select(screen, "Swap", "", &options, current)?
+                    && let Some(kind) = kinds.get(i)
+                {
+                    self.config.swap = *kind;
+                    if *kind == Swap::File {
+                        let default = self
+                            .config
+                            .swap_file_gib(hardware::memory_kib())
+                            .unwrap_or(1);
+                        if let Some(size) = input(
+                            screen,
+                            "Swap file size (GiB)",
+                            "As much as the RAM (up to 8 GiB) unless changed.",
+                            &default.to_string(),
+                            false
+                        )? && let Ok(size) = size.trim().parse::<u64>()
+                        {
+                            self.config.swap_size_gib = Some(size);
+                        }
+                    } else {
+                        self.config.swap_size_gib = None;
+                    }
                 }
             }
             Item::Bootloader => {

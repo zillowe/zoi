@@ -54,6 +54,9 @@ pub struct InstallConfig {
     /// Swap.
     #[serde(default)]
     pub swap: Swap,
+    /// The size of a swap file in GiB (default: [`default_swap_gib`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_size_gib: Option<u64>,
     /// Networking of the installed system.
     #[serde(default)]
     pub network: Network,
@@ -226,8 +229,30 @@ pub enum Swap {
     /// Compressed swap in RAM (zram-generator), half the RAM up to 8 GiB.
     #[default]
     Zram,
+    /// A swap file: `/swapfile`, or on btrfs `/swap/swapfile` in an `@swap`
+    /// subvolume (so snapshots leave it out).
+    File,
     /// No swap.
     None
+}
+
+impl Swap {
+    /// Its name, for people.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zram => "zram (compressed, in RAM)",
+            Self::File => "swap file",
+            Self::None => "none"
+        }
+    }
+}
+
+/// The default swap file size in GiB for `memory_kib` of RAM: as much as
+/// the RAM, between 1 and 8 GiB.
+#[must_use]
+pub fn default_swap_gib(memory_kib: u64) -> u64 {
+    memory_kib.div_ceil(1024 * 1024).clamp(1, 8)
 }
 
 /// Networking of the installed system.
@@ -322,6 +347,7 @@ impl InstallConfig {
             disk: None,
             bootloader: None,
             swap: Swap::default(),
+            swap_size_gib: None,
             network: Network::default(),
             profile: distro
                 .default_profile
@@ -336,6 +362,16 @@ impl InstallConfig {
             snapshots: None,
             custom_commands: Vec::new()
         }
+    }
+
+    /// The size of the swap file in GiB on a machine with `memory_kib` of
+    /// RAM, when there is one.
+    #[must_use]
+    pub fn swap_file_gib(&self, memory_kib: u64) -> Option<u64> {
+        (self.swap == Swap::File).then(|| {
+            self.swap_size_gib
+                .unwrap_or_else(|| default_swap_gib(memory_kib))
+        })
     }
 
     /// What is missing or contradictory before installing; empty when it
@@ -408,6 +444,11 @@ impl InstallConfig {
                 );
             }
             Some(_) => {}
+        }
+        if self.swap == Swap::File && self.swap_size_gib == Some(0) {
+            problems.push(
+                "the swap file needs a size of 1 GiB or more".to_string()
+            );
         }
         let has_admin = self.users.iter().any(|u| u.sudo);
         if credentials.root_password_hash.is_none() && !has_admin {
@@ -801,6 +842,23 @@ mod tests {
         assert_eq!(config.snapshots, None);
         let text = serde_json::to_string(&config).expect("json");
         assert!(!text.contains("snapshots"), "{text}");
+    }
+
+    #[test]
+    fn swap_files_are_sized_after_the_ram() {
+        assert_eq!(default_swap_gib(0), 1);
+        assert_eq!(default_swap_gib(4 * 1024 * 1024 - 100), 4);
+        assert_eq!(default_swap_gib(64 * 1024 * 1024), 8);
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        assert_eq!(config.swap_file_gib(1 << 20), None);
+        config.swap = Swap::File;
+        assert_eq!(config.swap_file_gib(2 << 20), Some(2));
+        config.swap_size_gib = Some(0);
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("swap file"), "{all}");
+        config.swap_size_gib = Some(16);
+        assert_eq!(config.swap_file_gib(2 << 20), Some(16));
     }
 
     #[test]

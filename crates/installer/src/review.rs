@@ -40,7 +40,9 @@ pub struct Machine {
     /// Where the new system is assembled.
     pub target: PathBuf,
     /// Free bytes on the filesystem mounted at the target, when one is.
-    pub target_free: Option<u64>
+    pub target_free: Option<u64>,
+    /// RAM in KiB.
+    pub memory_kib: u64
 }
 
 impl Machine {
@@ -65,7 +67,8 @@ impl Machine {
             efi_vars,
             disks: disk::disk_use().unwrap_or_default(),
             target: target.to_path_buf(),
-            target_free
+            target_free,
+            memory_kib: crate::hardware::memory_kib()
         }
     }
 
@@ -177,7 +180,11 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                             machine.uefi,
                             boot.kind
                         );
-                        let needed = plan.required_bytes();
+                        let swap = config
+                            .swap_file_gib(machine.memory_kib)
+                            .unwrap_or(0);
+                        let needed =
+                            plan.required_bytes().saturating_add(swap << 30);
                         if d.disk.size < needed {
                             found.push(Finding::error(format!(
                                 "{} holds {}, but this layout needs at least \
@@ -204,12 +211,21 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                  first",
                 machine.target.display()
             ))),
-            Some(free) if free < MIN_TARGET_BYTES => {
+            Some(free)
+                if free
+                    < MIN_TARGET_BYTES.saturating_add(
+                        config.swap_file_gib(machine.memory_kib).unwrap_or(0)
+                            << 30
+                    ) =>
+            {
                 found.push(Finding::error(format!(
                     "{} has {} free, but an installation needs at least {}",
                     machine.target.display(),
                     gib(free),
-                    gib(MIN_TARGET_BYTES)
+                    gib(MIN_TARGET_BYTES.saturating_add(
+                        config.swap_file_gib(machine.memory_kib).unwrap_or(0)
+                            << 30
+                    ))
                 )));
             }
             Some(_) => {}
@@ -360,10 +376,11 @@ fn disk_section(config: &InstallConfig, machine: &Machine) -> Section {
                 ));
             }
             if whole.filesystem == Filesystem::Btrfs {
-                let subvolumes: Vec<String> = disk::BTRFS_SUBVOLUMES
-                    .iter()
-                    .map(|(name, mount)| format!("{name} ({mount})"))
-                    .collect();
+                let subvolumes: Vec<String> =
+                    disk::btrfs_subvolumes(config.swap == Swap::File)
+                        .iter()
+                        .map(|(name, mount)| format!("{name} ({mount})"))
+                        .collect();
                 lines.push(format!(
                     "btrfs subvolumes: {}; {}",
                     subvolumes.join(", "),
@@ -498,9 +515,20 @@ pub fn review(
     ));
     software.push(format!(
         "Swap: {}",
-        match config.swap {
-            Swap::Zram => "zram",
-            Swap::None => "none"
+        match config.swap_file_gib(machine.memory_kib) {
+            Some(gib) => format!(
+                "a {gib} GiB swap file{}",
+                match &config.disk {
+                    Some(DiskConfig::WholeDisk(d))
+                        if d.filesystem == Filesystem::Btrfs =>
+                    {
+                        " at /swap/swapfile (btrfs subvolume @swap)"
+                    }
+                    Some(DiskConfig::WholeDisk(_)) => " at /swapfile",
+                    _ => ""
+                }
+            ),
+            None => config.swap.label().to_string()
         }
     ));
     software.push(format!(
@@ -586,7 +614,8 @@ mod tests {
             efi_vars: true,
             disks: vec![free_disk("/dev/vda")],
             target: PathBuf::from("/mnt"),
-            target_free: None
+            target_free: None,
+            memory_kib: 4 << 20
         };
         (distro, config, machine)
     }
@@ -655,6 +684,25 @@ mod tests {
         }
         let found = preflight(&config, &machine);
         assert!(!found.iter().any(|f| f.text.contains("EFI variables")));
+    }
+
+    #[test]
+    fn a_swap_file_needs_room_and_is_shown() {
+        let (distro, mut config, mut machine) = setup();
+        config.swap = Swap::File;
+        if let Some(d) = machine.disks.first_mut() {
+            // Enough for the ESP and /, not for a 4 GiB swap file too.
+            d.disk.size = 10 << 30;
+        }
+        let found = preflight(&config, &machine);
+        assert!(found.iter().any(|f| f.text.contains("needs at least")));
+        let text =
+            review(&config, &Credentials::default(), &distro, &machine).text();
+        assert!(
+            text.contains("a 4 GiB swap file at /swap/swapfile"),
+            "{text}"
+        );
+        assert!(text.contains("@swap (/swap)"), "{text}");
     }
 
     #[test]

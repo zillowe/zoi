@@ -265,6 +265,72 @@ fn seed_files(
     Ok(())
 }
 
+/// Creates a swap file of `gib` GiB in the new system and adds it to
+/// `layout` (so to `/etc/fstab`): `/swap/swapfile` in the btrfs subvolume
+/// mounted at `/swap`, else `/swapfile`.
+fn make_swap_file(
+    runner: &mut Runner,
+    layout: &mut Layout,
+    target: &Path,
+    gib: u64
+) -> Result<()> {
+    runner.stage(&format!("Creating a {gib} GiB swap file"));
+    let file = if layout.root_fstype == "btrfs" {
+        let (_, mount) = disk::BTRFS_SWAP_SUBVOLUME;
+        if !layout
+            .filesystems
+            .iter()
+            .any(|f| f.mount == mount && f.fstype == "btrfs")
+        {
+            return Err(anyhow!(
+                "a swap file on btrfs needs its own subvolume: create one \
+                 (btrfs subvolume create <top>/@swap) and mount it at \
+                 {}{mount}",
+                target.display()
+            ));
+        }
+        let file = format!("{mount}/swapfile");
+        let path = in_target(target, &file).to_string_lossy().into_owned();
+        // mkswapfile makes it NOCOW and uncompressed, as swap needs.
+        runner.run(
+            "btrfs",
+            &[
+                "filesystem",
+                "mkswapfile",
+                "--size",
+                &format!("{gib}g"),
+                &path
+            ]
+        )?;
+        file
+    } else {
+        let file = "/swapfile".to_string();
+        let path = in_target(target, &file).to_string_lossy().into_owned();
+        // Written out rather than fallocated: XFS and F2FS refuse swap
+        // files with holes or unwritten extents.
+        runner.run(
+            "dd",
+            &[
+                "if=/dev/zero",
+                &format!("of={path}"),
+                "bs=1M",
+                &format!("count={}", gib.saturating_mul(1024)),
+                "status=progress"
+            ]
+        )?;
+        runner.run("chmod", &["600", &path])?;
+        runner.run("mkswap", &[&path])?;
+        file
+    };
+    layout.filesystems.push(disk::MountedFs {
+        device: file,
+        mount: "none".to_string(),
+        fstype: "swap".to_string(),
+        options: "defaults".to_string()
+    });
+    Ok(())
+}
+
 /// Sets up the disks as the configuration says.
 fn set_up_disks(
     runner: &mut Runner,
@@ -283,6 +349,7 @@ fn set_up_disks(
             options.uefi,
             boot.kind,
             credentials.encryption_password.as_deref(),
+            config.swap == Swap::File,
             &options.target
         ),
         Some(DiskConfig::PreMounted) => {
@@ -358,7 +425,10 @@ pub fn install(
     if !runner.dry_run() {
         std::fs::create_dir_all(&target)?;
     }
-    let layout = set_up_disks(runner, config, credentials, options)?;
+    let mut layout = set_up_disks(runner, config, credentials, options)?;
+    if let Some(gib) = config.swap_file_gib(hardware::memory_kib()) {
+        make_swap_file(runner, &mut layout, &target, gib)?;
+    }
 
     let wifi = hardware::has_wifi();
     let extras = Extras {
@@ -497,6 +567,8 @@ mod tests {
             removable: false,
             timeout: None
         });
+        config.swap = Swap::File;
+        config.swap_size_gib = Some(2);
         let credentials = Credentials {
             root_password_hash: Some("$y$x".to_string()),
             ..Default::default()
@@ -524,6 +596,8 @@ mod tests {
             "mkfs.ext4 -F -L root /dev/vdz2",
             "system distro build --target",
             "grub-install --target=i386-pc /dev/vdz",
+            "/mnt/swapfile bs=1M count=2048",
+            "mkswap ",
             "etc/zoi/system.lua (600)"
         ] {
             assert!(log.contains(step), "{step}\n{log}");

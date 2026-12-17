@@ -319,11 +319,27 @@ pub const BTRFS_SUBVOLUMES: &[(&str, &str)] = &[
     ("@snapshots", "/.snapshots")
 ];
 
+/// The btrfs subvolume holding a swap file, and where it is mounted: its
+/// own, so snapshots of `/` leave the swap file out.
+pub const BTRFS_SWAP_SUBVOLUME: (&str, &str) = ("@swap", "/swap");
+
+/// The btrfs subvolumes to create, with [`BTRFS_SWAP_SUBVOLUME`] when a
+/// swap file goes on it.
+#[must_use]
+pub fn btrfs_subvolumes(swap_file: bool) -> Vec<(&'static str, &'static str)> {
+    let mut list = BTRFS_SUBVOLUMES.to_vec();
+    if swap_file {
+        list.push(BTRFS_SWAP_SUBVOLUME);
+    }
+    list
+}
+
 /// The mount options of the btrfs subvolume `subvolume`, compressed with
 /// zstd when `compress`.
 #[must_use]
 pub fn btrfs_options(subvolume: &str, compress: bool) -> String {
-    if compress {
+    // A swap file is never compressed (it is NOCOW).
+    if compress && subvolume != BTRFS_SWAP_SUBVOLUME.0 {
         format!("subvol={subvolume},compress=zstd,noatime")
     } else {
         format!("subvol={subvolume},noatime")
@@ -572,7 +588,8 @@ fn luks(
 
 /// Erases `disk` and lays it out, mounting the result at `target`. `uefi`
 /// and `bootloader` decide the boot partition; `passphrase` encrypts `/`
-/// (and `/home`) when the disk asks for it.
+/// (and `/home`) when the disk asks for it; `swap_file` adds a btrfs
+/// subvolume for one.
 ///
 /// # Errors
 ///
@@ -583,6 +600,7 @@ pub fn set_up_whole_disk(
     uefi: bool,
     bootloader: Bootloader,
     passphrase: Option<&str>,
+    swap_file: bool,
     target: &Path
 ) -> Result<Layout> {
     let in_use = list_disks()
@@ -673,14 +691,15 @@ pub fn set_up_whole_disk(
     runner.stage(&format!("Mounting at {target_str}"));
     if disk.filesystem == Filesystem::Btrfs {
         runner.run("mount", &[&root_device, &target_str])?;
-        for (subvolume, _) in BTRFS_SUBVOLUMES {
+        let subvolumes = btrfs_subvolumes(swap_file);
+        for (subvolume, _) in &subvolumes {
             runner.run(
                 "btrfs",
                 &["subvolume", "create", &format!("{target_str}/{subvolume}")]
             )?;
         }
         runner.run("umount", &[&target_str])?;
-        for (subvolume, mount) in BTRFS_SUBVOLUMES {
+        for (subvolume, mount) in &subvolumes {
             let dir = format!("{}{}", target_str.trim_end_matches('/'), mount);
             let options = btrfs_options(subvolume, disk.compress);
             if *mount != "/" {
