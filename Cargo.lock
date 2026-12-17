@@ -730,9 +730,9 @@ dependencies = [
 
 [[package]]
 name = "ctor"
-version = "1.0.14"
+version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
+checksum = "634fddd2efdd9320b175eef51a91fa8c787e76f8f848024daf372cf4fd286392"
 dependencies = [
  "link-section",
  "linktime-proc-macro",
@@ -964,9 +964,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "erased-serde"
-version = "0.4.11"
+version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e59b668157f32d3459d4bd634861a06ffa2503a461ca5f0916b9f0252605e66"
+checksum = "8c54bb9649de9c5a40d6b8cca14d0f3d5e785b4351af73ba52de5e3b98809075"
 dependencies = [
  "serde",
  "serde_core",
@@ -1401,9 +1401,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
-version = "0.27.10"
+version = "0.27.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
+checksum = "9c0534eaceb2efbacd90cfc1e9263d6b58a94340cafa4f0c3f093181ff5826a1"
 dependencies = [
  "http",
  "hyper",
@@ -1589,9 +1589,9 @@ dependencies = [
 
 [[package]]
 name = "indoc"
-version = "2.0.8"
+version = "2.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a37b2691796cffeb8a8cd305ac66e65841559f147f4e63231d0eafa4db5384d1"
+checksum = "76e7217d10630ccd0e2f599fb4093264334839c620648a103ac60b863438b05d"
 dependencies = [
  "rustversion",
 ]
@@ -1768,9 +1768,9 @@ dependencies = [
 
 [[package]]
 name = "jobserver"
-version = "0.1.35"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -1820,9 +1820,9 @@ dependencies = [
 
 [[package]]
 name = "keccak"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e02f1e37c90b7e3bbc99980de74d43c7e4c926069ab6265c66237d9b1e90fa8"
+checksum = "28996985e93b439ec41d932c04b414f8cdfacc0d6b7e98814eee1fe68f1eceb8"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -1860,9 +1860,9 @@ dependencies = [
 
 [[package]]
 name = "libbz2-rs-sys"
-version = "0.2.7"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5314d1d545fce0307c770d791adf20d997e0b63b64e1ffeed8a920e290eabe4"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
 
 [[package]]
 name = "libc"
@@ -1872,9 +1872,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libgit2-sys"
-version = "0.18.8+1.9.7"
+version = "0.18.9+1.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50"
+checksum = "a4315c5691563638d32059b225706b6c84ebff27805b2cdab83887371c4e5db3"
 dependencies = [
  "cc",
  "libc",
@@ -1948,9 +1948,9 @@ dependencies = [
 
 [[package]]
 name = "link-section"
-version = "0.19.4"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
+checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
 
 [[package]]
 name = "linktime-proc-macro"
@@ -2951,9 +2951,9 @@ dependencies = [
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -4539,9 +4539,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"
@@ -4561,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-audit"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "jiff",
@@ -4572,7 +4572,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-cli"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -4629,7 +4629,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-common"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "serde",
@@ -4639,7 +4639,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-core"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "clap_complete",
@@ -4678,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-daemon"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "async-io",
@@ -4697,7 +4697,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-db"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -4710,7 +4710,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-deps"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -4724,7 +4724,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-hooks"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -4739,7 +4739,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-install"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -4777,7 +4777,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-lua"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "ar",
@@ -4806,7 +4806,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-mini"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -4818,7 +4818,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-package"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -4852,7 +4852,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-plugins"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -4877,7 +4877,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-project"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "clap_complete",
@@ -4897,7 +4897,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-purl"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "purl",
@@ -4908,7 +4908,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-resolver"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -4932,7 +4932,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-rs"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -4948,7 +4948,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-sandbox"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "zoi-core",
@@ -4956,7 +4956,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-sync"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -4982,7 +4982,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-system"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5004,7 +5004,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-telemetry"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "dotenvy",
  "jiff",
@@ -5018,7 +5018,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-tests"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -5073,7 +5073,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-transaction"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -5089,7 +5089,7 @@ dependencies = [
 
 [[package]]
 name = "zoi-uninstall"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "colored",
@@ -5107,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "zoios-installer"
-version = "1.35.6"
+version = "1.35.7"
 dependencies = [
  "anyhow",
  "clap",

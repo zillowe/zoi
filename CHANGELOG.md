@@ -4,7 +4,37 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
-## [Prod. Release 1.35.3](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.35.3) - 2026-12-15
+## [Prod. Release 1.35.7](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.7) - 2026-12-17
+
+### ✨ Features
+
+- [`9b749ccd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9b749ccde07a77236dcc636c5f2bb0417930e0b6) *(release)* Publish SHA512SUMS and SHA256SUMS instead of checksums.txt
+
+## [Prod. Release 1.35.6](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.6) - 2026-12-16
+
+### 🩹 Bug Fixes
+
+- [`2a3c6f32`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2a3c6f32f13ba98d7bf7386a97068dafad5b3ffe) *(package)* Try the next URL after a source with a wrong hash
+
+## [Prod. Release 1.35.5](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.5) - 2026-12-16
+
+### ✨ Features
+
+- [`8f93da37`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8f93da37b17cb2314b68bf88201716a6fe0f33df) *(resolver)* Move packages into a sub-package with sub_replaces
+
+## [Prod. Release 1.35.4](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.4) - 2026-12-16
+
+### ✨ Features
+
+- [`ba9e6af6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ba9e6af6a7954ad6d6989beb25c3d9c59cf6d805) *(tree)* List every kind of dependency, and only count them in show
+- [`edd321d4`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/edd321d4585595c0d36f11f53b35ede2dec62a34) *(install)* Keep the sub-packages of a package on one build
+
+### 🩹 Bug Fixes
+
+- [`44f0193a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/44f0193ae466446e2ad2495a7af4b33c7eeac0d9) *(tests)* Set keep_siblings in the project install arguments
+- [`ae925fa6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ae925fa6edb25aee9f4ae58e0a676e01c2936389) *(security)* Confine the manifest of archives zoi man downloads
+
+## [Prod. Release 1.35.3](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.3) - 2026-12-15
 
 ### 🛡️ Dependencies
 
@@ -14,7 +44,7 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 
 - [`62d12778`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/62d12778d467666df45fdd9fbf1dc3422489ce7d) *(installer)* Use the right BIOS boot partition type, and tell dracut where to write
 
-## [Prod. Release 1.35.2](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/tags/Prod-Release-1.35.2) - 2026-12-12
+## [Prod. Release 1.35.2](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.35.2) - 2026-12-12
 
 ### 🩹 Bug Fixes
 
