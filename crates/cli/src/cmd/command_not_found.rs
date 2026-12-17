@@ -176,8 +176,30 @@ pub fn one_edit_apart(a: &str, b: &str) -> bool {
     }
 }
 
-/// The commands on `PATH` one edit away from `command` (see
-/// [`one_edit_apart`]), sorted, at most five.
+/// Whether `candidate` is worth suggesting for the mistyped `command`: one
+/// edit away (see [`one_edit_apart`]), and for names of three letters or
+/// fewer, where any one edit reaches dozens of commands, only two letters
+/// swapped (`sl` for `ls`).
+#[must_use]
+pub fn is_similar(command: &str, candidate: &str) -> bool {
+    if command.chars().count() <= 3 {
+        let mut a: Vec<char> = command.chars().collect();
+        let b: Vec<char> = candidate.chars().collect();
+        if a.len() != b.len() || a == b {
+            return false;
+        }
+        return (1..a.len()).any(|i| {
+            a.swap(i - 1, i);
+            let same = a == b;
+            a.swap(i - 1, i);
+            same
+        });
+    }
+    one_edit_apart(command, candidate)
+}
+
+/// The commands on `PATH` similar to `command` (see [`is_similar`]),
+/// sorted, at most five.
 fn similar_installed_commands(command: &str) -> Vec<String> {
     let Some(path) = std::env::var_os("PATH") else {
         return Vec::new();
@@ -192,7 +214,7 @@ fn similar_installed_commands(command: &str) -> Vec<String> {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if one_edit_apart(command, name) && is_executable(&entry.path()) {
+            if is_similar(command, name) && is_executable(&entry.path()) {
                 similar.insert(name.to_string());
             }
         }

@@ -2,7 +2,7 @@
 //! missing command, and the similar commands it suggests.
 
 use zoi::cmd::command_not_found::{
-    Mode, not_found_message, one_edit_apart, providers
+    Mode, is_similar, not_found_message, one_edit_apart, providers
 };
 use zoi::pkg::db::CommandEntry;
 
@@ -110,6 +110,16 @@ fn similar_commands_are_one_edit_apart() {
     assert!(!one_edit_apart("vim", "vim"));
     assert!(!one_edit_apart("emacs", "vim"));
     assert!(!one_edit_apart("abc", "cab"));
+}
+
+#[test]
+fn short_names_are_only_similar_with_letters_swapped() {
+    assert!(is_similar("sl", "ls"));
+    assert!(is_similar("gti", "git"));
+    assert!(!is_similar("sl", "sa"));
+    assert!(!is_similar("sl", "nl"));
+    assert!(!is_similar("vom", "vim"));
+    assert!(is_similar("pyton", "python"));
 }
 
 #[test]
