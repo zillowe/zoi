@@ -219,6 +219,9 @@ pub fn render(
         if let Some(esp) = &layout.esp {
             let _ = writeln!(lua, "\tefi_dir = {},", lua_string(esp));
         }
+        if let Some(xbootldr) = &layout.xbootldr {
+            let _ = writeln!(lua, "\txbootldr_dir = {},", lua_string(xbootldr));
+        }
         if let Some(timeout) = boot.timeout {
             let _ = writeln!(lua, "\ttimeout = {timeout},");
         }
@@ -330,6 +333,35 @@ mod tests {
             esp: Some("/boot".to_string()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_xbootldr_partition_reaches_the_bootloader_block() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.bootloader = Some(BootloaderConfig {
+            kind: Bootloader::SystemdBoot,
+            removable: false,
+            timeout: None,
+            uki: false
+        });
+        let mut layout = layout();
+        layout.esp = Some("/efi".to_string());
+        layout.xbootldr = Some("/boot".to_string());
+        let lua = render(
+            &config,
+            &Credentials::default(),
+            &distro,
+            &layout,
+            &Extras::default()
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("system.lua");
+        std::fs::write(&path, &lua).expect("write");
+        let read = zoi_system::config::load_system_lua(&path).expect("parse");
+        let boot = read.bootloader.expect("bootloader");
+        assert_eq!(boot.efi_dir.as_deref(), Some("/efi"));
+        assert_eq!(boot.xbootldr_dir.as_deref(), Some("/boot"));
     }
 
     #[test]

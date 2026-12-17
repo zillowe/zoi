@@ -1,0 +1,934 @@
+//! Installing beside other systems, into a disk's free space.
+//!
+//! As Anaconda's automatic partitioning does with free space, and unlike
+//! archinstall (which erases or takes a layout as given), the installer
+//! reads the disk's GPT, takes its largest free region and appends the new
+//! system's partitions there with `sfdisk --append`; no existing partition
+//! is moved, resized or formatted. Only UEFI machines are handled: every
+//! system then starts from the EFI system partition, which is shared.
+//!
+//! The ESP is reused: as `/boot` when it has room for kernels (1 GiB free),
+//! else at `/efi` beside a new 1 GiB XBOOTLDR partition holding `/boot`
+//! (systemd-boot reads both), or at `/boot/efi` with GRUB, which keeps
+//! `/boot` on the root filesystem. The other systems' EFI loaders found on
+//! the ESP go into the boot menu: systemd-boot lists Windows by itself and
+//! gets entries for the others; GRUB gets a chainloading entry for each.
+//!
+//! Everything here is planned from `sfdisk --json` output and a listing of
+//! the ESP, so it is tested without disks.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+
+use crate::config::{Bootloader, Filesystem, WholeDisk};
+use crate::disk::{
+    MIN_HOME_GIB, MIN_ROOT_GIB, OtherLoader, PartitionRole, PlannedPartition
+};
+use crate::run::Runner;
+
+/// GPT partition type of an EFI system partition.
+pub const ESP_TYPE: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+
+/// GPT partition type of an extended boot loader partition (XBOOTLDR).
+pub const XBOOTLDR_TYPE: &str = "BC13C2FF-59E6-4262-A352-B275FD779FF1";
+
+/// The size of a new XBOOTLDR `/boot`, in MiB.
+const XBOOTLDR_MIB: u64 = 1024;
+
+/// Free room on the ESP for it to hold `/boot` (kernels and initramfs
+/// images, or unified kernel images) itself, in bytes.
+const ESP_BOOT_ROOM: u64 = 1 << 30;
+
+/// Free room on the ESP GRUB needs (its EFI executable), in bytes.
+const ESP_GRUB_ROOM: u64 = 16 << 20;
+
+/// Partitions start on 1 MiB boundaries.
+const ALIGN_BYTES: u64 = 1 << 20;
+
+/// One partition of a GPT, from `sfdisk --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TablePartition {
+    /// Its device (`/dev/nvme0n1p1`).
+    pub node: String,
+    /// First sector.
+    pub start: u64,
+    /// Length in sectors.
+    pub size: u64,
+    /// Partition type GUID.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// GPT partition name.
+    #[serde(default)]
+    pub name: Option<String>
+}
+
+/// A disk's partition table, from `sfdisk --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PartitionTable {
+    /// `gpt` or `dos`.
+    pub label: String,
+    /// The disk.
+    pub device: String,
+    /// First sector partitions may use.
+    #[serde(default)]
+    pub firstlba: u64,
+    /// Last sector partitions may use.
+    #[serde(default)]
+    pub lastlba: u64,
+    /// Bytes per sector.
+    #[serde(default = "default_sector_size")]
+    pub sectorsize: u64,
+    /// The partitions.
+    #[serde(default)]
+    pub partitions: Vec<TablePartition>
+}
+
+/// The usual sector size.
+fn default_sector_size() -> u64 {
+    512
+}
+
+/// `sfdisk --json` output.
+#[derive(Debug, Deserialize)]
+struct Sfdisk {
+    /// The table.
+    partitiontable: PartitionTable
+}
+
+/// A free region of a disk, in sectors, aligned to 1 MiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    /// First sector.
+    pub start: u64,
+    /// Length in sectors.
+    pub sectors: u64
+}
+
+/// Parses `sfdisk --json <disk>` output.
+///
+/// # Errors
+///
+/// Returns an error if it is not sfdisk's JSON.
+pub fn parse_sfdisk(json: &str) -> Result<PartitionTable> {
+    let parsed: Sfdisk =
+        serde_json::from_str(json).context("parsing sfdisk --json")?;
+    Ok(parsed.partitiontable)
+}
+
+/// The partition number at the end of `node` (`/dev/nvme0n1p5` -> 5).
+fn partition_number(node: &str) -> Option<u32> {
+    let digits: String = node
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    digits.parse().ok()
+}
+
+impl PartitionTable {
+    /// Sectors per 1 MiB.
+    fn align(&self) -> u64 {
+        (ALIGN_BYTES / self.sectorsize.max(1)).max(1)
+    }
+
+    /// `sectors` in bytes.
+    #[must_use]
+    pub fn bytes(&self, sectors: u64) -> u64 {
+        sectors.saturating_mul(self.sectorsize)
+    }
+
+    /// `mib` MiB in sectors.
+    fn sectors_of_mib(&self, mib: u64) -> u64 {
+        mib.saturating_mul(self.align())
+    }
+
+    /// The free regions, 1 MiB aligned, of at least 1 MiB.
+    #[must_use]
+    pub fn free_regions(&self) -> Vec<Region> {
+        let align = self.align();
+        let mut used: Vec<(u64, u64)> = self
+            .partitions
+            .iter()
+            .map(|p| (p.start, p.start + p.size))
+            .collect();
+        used.sort_unstable();
+        let mut regions = Vec::new();
+        let mut cursor = self.firstlba;
+        // One past the last usable sector.
+        let end = self.lastlba + 1;
+        for (start, stop) in used.into_iter().chain([(end, end)]) {
+            let from = cursor.div_ceil(align) * align;
+            let to = start.min(end) / align * align;
+            if to > from && to - from >= align {
+                regions.push(Region {
+                    start: from,
+                    sectors: to - from
+                });
+            }
+            cursor = cursor.max(stop);
+        }
+        regions
+    }
+
+    /// The largest free region.
+    #[must_use]
+    pub fn largest_free(&self) -> Option<Region> {
+        self.free_regions().into_iter().max_by_key(|r| r.sectors)
+    }
+
+    /// The EFI system partition.
+    #[must_use]
+    pub fn esp(&self) -> Option<&TablePartition> {
+        self.partitions
+            .iter()
+            .find(|p| p.kind.eq_ignore_ascii_case(ESP_TYPE))
+    }
+
+    /// The `count` lowest partition numbers no partition uses.
+    fn free_numbers(&self, count: usize) -> Vec<u32> {
+        let used: Vec<u32> = self
+            .partitions
+            .iter()
+            .filter_map(|p| partition_number(&p.node))
+            .collect();
+        (1..).filter(|n| !used.contains(n)).take(count).collect()
+    }
+}
+
+/// A new partition in the free region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPartition {
+    /// Its device.
+    pub node: String,
+    /// First sector.
+    pub start: u64,
+    /// Length in sectors.
+    pub sectors: u64,
+    /// What it is for.
+    pub role: PartitionRole
+}
+
+/// How the new system goes beside the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BesidePlan {
+    /// The `sfdisk --append` script.
+    pub script: String,
+    /// The new partitions, in order.
+    pub partitions: Vec<NewPartition>,
+    /// The free region they fill.
+    pub region: Region,
+    /// The ESP, reused.
+    pub esp: String,
+    /// Where the ESP is mounted in the new system.
+    pub esp_mount: &'static str,
+    /// The new XBOOTLDR `/boot`, when the ESP is too small for kernels.
+    pub xbootldr: Option<String>,
+    /// The partition holding `/` (or LVM's physical volume).
+    pub root: String,
+    /// A separate `/home` partition.
+    pub home: Option<String>
+}
+
+/// Plans installing `disk` (its options; the device is `table`'s) beside
+/// what is on `table`, booting with `bootloader` on a UEFI machine whose
+/// ESP has `esp_free` bytes free.
+///
+/// # Errors
+///
+/// Returns an error, saying what to do, when the disk is not GPT, has no
+/// ESP, the bootloader cannot share it, or the free space is too small.
+pub fn plan(
+    table: &PartitionTable,
+    disk: &WholeDisk,
+    bootloader: Bootloader,
+    esp_free: u64
+) -> Result<BesidePlan> {
+    if table.label != "gpt" {
+        bail!(
+            "{} has an MBR (dos) partition table: installing beside other \
+             systems needs GPT and UEFI",
+            table.device
+        );
+    }
+    let esp = table.esp().ok_or_else(|| {
+        anyhow!(
+            "{} has no EFI system partition to share: create one, or install \
+             on a whole disk",
+            table.device
+        )
+    })?;
+    let (esp_mount, xbootldr) = match bootloader {
+        Bootloader::Limine => bail!(
+            "Limine cannot share another system's ESP here: choose \
+             systemd-boot or GRUB"
+        ),
+        Bootloader::Grub => {
+            if esp_free < ESP_GRUB_ROOM {
+                bail!(
+                    "the EFI system partition {} has too little free space \
+                     for GRUB",
+                    esp.node
+                );
+            }
+            ("/boot/efi", false)
+        }
+        Bootloader::SystemdBoot if esp_free >= ESP_BOOT_ROOM => {
+            ("/boot", false)
+        }
+        Bootloader::SystemdBoot => ("/efi", true)
+    };
+    let region = table
+        .largest_free()
+        .ok_or_else(|| anyhow!("{} has no free space", table.device))?;
+
+    let separate_home =
+        disk.separate_home && disk.filesystem != Filesystem::Btrfs;
+    let lvm = disk.lvm;
+    // The fixed sizes, then what takes the rest.
+    let mut wanted: Vec<(Option<u64>, PartitionRole, &str, &str)> = Vec::new();
+    if xbootldr {
+        wanted.push((
+            Some(XBOOTLDR_MIB),
+            PartitionRole::FatBoot,
+            XBOOTLDR_TYPE,
+            "boot"
+        ));
+    }
+    if lvm {
+        wanted.push((None, PartitionRole::Lvm, crate::disk::LVM_TYPE, "lvm"));
+    } else if separate_home {
+        wanted.push((
+            Some(disk.root_size_gib.saturating_mul(1024)),
+            PartitionRole::Root,
+            crate::disk::ROOT_TYPE,
+            "root"
+        ));
+        wanted.push((
+            None,
+            PartitionRole::Home,
+            crate::disk::HOME_TYPE,
+            "home"
+        ));
+    } else {
+        wanted.push((
+            None,
+            PartitionRole::Root,
+            crate::disk::ROOT_TYPE,
+            "root"
+        ));
+    }
+    let fixed_mib: u64 = wanted.iter().filter_map(|w| w.0).sum();
+    let rest_min_mib = if separate_home {
+        MIN_HOME_GIB * 1024
+    } else if lvm && disk.separate_home {
+        (disk.root_size_gib + MIN_HOME_GIB) * 1024
+    } else {
+        MIN_ROOT_GIB * 1024
+    };
+    let needed = table.sectors_of_mib(fixed_mib + rest_min_mib);
+    if region.sectors < needed {
+        bail!(
+            "the largest free space on {} is {}, but the installation needs \
+             {}: make room first (shrink Windows in its Disk Management, or \
+             another system with its own tools), then start again",
+            table.device,
+            crate::review::gib(table.bytes(region.sectors)),
+            crate::review::gib(table.bytes(needed))
+        );
+    }
+
+    let numbers = table.free_numbers(wanted.len());
+    let mut script = String::new();
+    let mut partitions = Vec::new();
+    let mut cursor = region.start;
+    let region_end = region.start + region.sectors;
+    for ((size_mib, role, kind, name), number) in wanted.iter().zip(numbers) {
+        let node = crate::disk::partition_path(&table.device, number);
+        let sectors = size_mib
+            .map_or(region_end - cursor, |mib| table.sectors_of_mib(mib));
+        let _ = writeln!(
+            script,
+            "{node} : start={cursor}, size={sectors}, type={kind}, \
+             name=\"{name}\""
+        );
+        partitions.push(NewPartition {
+            node,
+            start: cursor,
+            sectors,
+            role: *role
+        });
+        cursor += sectors;
+    }
+    let find = |role: PartitionRole| {
+        partitions
+            .iter()
+            .find(|p| p.role == role)
+            .map(|p| p.node.clone())
+    };
+    let root = find(PartitionRole::Lvm)
+        .or_else(|| find(PartitionRole::Root))
+        .ok_or_else(|| anyhow!("no root partition planned"))?;
+    Ok(BesidePlan {
+        script,
+        xbootldr: find(PartitionRole::FatBoot),
+        home: find(PartitionRole::Home),
+        root,
+        partitions,
+        region,
+        esp: esp.node.clone(),
+        esp_mount
+    })
+}
+
+impl BesidePlan {
+    /// The new partitions as the shared planning type (for sizes).
+    #[must_use]
+    pub fn planned(&self, table: &PartitionTable) -> Vec<PlannedPartition> {
+        self.partitions
+            .iter()
+            .filter_map(|p| {
+                Some(PlannedPartition {
+                    number: partition_number(&p.node)?,
+                    size_mib: Some(table.bytes(p.sectors) >> 20),
+                    min_mib: 0,
+                    role: p.role
+                })
+            })
+            .collect()
+    }
+}
+
+/// The other systems' EFI loaders among `files` (paths on the ESP, as
+/// `EFI/fedora/shimx64.efi`), leaving out the fallback loader, systemd-boot
+/// and unified kernel images, and `own` (this distribution's directory).
+#[must_use]
+pub fn other_loaders(files: &[String], own: &str) -> Vec<OtherLoader> {
+    /// Loaders preferred in a directory holding several.
+    const PREFERRED: &[&str] =
+        &["shimx64.efi", "grubx64.efi", "systemd-bootx64.efi"];
+    let mut by_dir: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for file in files {
+        let parts: Vec<&str> =
+            file.trim_start_matches('/').split('/').collect();
+        let [efi, dir, rest @ ..] = parts.as_slice() else {
+            continue;
+        };
+        if !efi.eq_ignore_ascii_case("EFI")
+            || rest.is_empty()
+            || !Path::new(file)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("efi"))
+        {
+            continue;
+        }
+        let skip = ["boot", "linux", "systemd", own];
+        if skip.iter().any(|s| dir.eq_ignore_ascii_case(s)) {
+            continue;
+        }
+        by_dir
+            .entry((*dir).to_string())
+            .or_default()
+            .push(format!("/{}", parts.join("/")));
+    }
+    let mut found = Vec::new();
+    for (dir, loaders) in by_dir {
+        if dir.eq_ignore_ascii_case("Microsoft") {
+            if let Some(path) = loaders
+                .iter()
+                .find(|l| l.to_ascii_lowercase().ends_with("/bootmgfw.efi"))
+            {
+                found.push(OtherLoader {
+                    title: "Windows Boot Manager".to_string(),
+                    path: path.clone(),
+                    found_by_systemd_boot: true
+                });
+            }
+            continue;
+        }
+        let chosen = PREFERRED
+            .iter()
+            .find_map(|name| {
+                loaders.iter().find(|l| {
+                    l.to_ascii_lowercase().ends_with(&format!("/{name}"))
+                })
+            })
+            .or_else(|| loaders.first());
+        if let Some(path) = chosen {
+            found.push(OtherLoader {
+                title: dir,
+                path: path.clone(),
+                found_by_systemd_boot: false
+            });
+        }
+    }
+    found
+}
+
+/// A systemd-boot entry starting `loader` (written on the ESP, as the
+/// loader is there).
+#[must_use]
+pub fn systemd_boot_entry(loader: &OtherLoader) -> String {
+    format!(
+        "title {}\nsort-key zz-other\nefi {}\n",
+        loader.title, loader.path
+    )
+}
+
+/// The file name of `loader`'s systemd-boot entry.
+#[must_use]
+pub fn systemd_boot_entry_name(loader: &OtherLoader) -> String {
+    let name: String = loader
+        .title
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("other-{name}.conf")
+}
+
+/// `/etc/grub.d/30_zoios_other`: a chainloading menu entry for each of
+/// `loaders`, found on the ESP with the filesystem UUID `esp_uuid`.
+#[must_use]
+pub fn grub_other_script(loaders: &[OtherLoader], esp_uuid: &str) -> String {
+    let mut text = String::from(
+        "#!/bin/sh\n# zoios-installer: the other systems found on the EFI \
+         system partition.\ncat <<'EOF'\n"
+    );
+    for loader in loaders {
+        let title = loader.title.replace('\'', "");
+        let _ = write!(
+            text,
+            "menuentry '{title}' {{\n\tinsmod part_gpt\n\tinsmod \
+             fat\n\tinsmod chain\n\tsearch --no-floppy --fs-uuid --set=root \
+             {esp_uuid}\n\tchainloader {}\n}}\n",
+            loader.path
+        );
+    }
+    text.push_str("EOF\n");
+    text
+}
+
+/// What the installer learnt about a disk to install beside its systems.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskDetails {
+    /// Its partition table.
+    pub table: PartitionTable,
+    /// Each partition's filesystem type and label (`ntfs`, `Windows`).
+    pub filesystems: Vec<(String, String, String)>,
+    /// Free bytes on the ESP.
+    pub esp_free: u64,
+    /// The files under the ESP's `EFI` directory (`EFI/x/y.efi`).
+    pub esp_files: Vec<String>
+}
+
+/// `lsblk` output of partitions' filesystems.
+#[derive(Debug, Deserialize)]
+struct LsblkFs {
+    /// The devices.
+    blockdevices: Vec<LsblkFsDevice>
+}
+
+/// One device in it.
+#[derive(Debug, Deserialize)]
+struct LsblkFsDevice {
+    /// Path.
+    path: String,
+    /// Filesystem type.
+    #[serde(default)]
+    fstype: Option<String>,
+    /// Filesystem label.
+    #[serde(default)]
+    label: Option<String>
+}
+
+/// Parses `lsblk -J -l -o PATH,FSTYPE,LABEL` output.
+///
+/// # Errors
+///
+/// Returns an error if it is not lsblk's JSON.
+pub fn parse_filesystems(json: &str) -> Result<Vec<(String, String, String)>> {
+    let parsed: LsblkFs =
+        serde_json::from_str(json).context("parsing lsblk")?;
+    Ok(parsed
+        .blockdevices
+        .into_iter()
+        .map(|d| {
+            (
+                d.path,
+                d.fstype.unwrap_or_default(),
+                d.label.unwrap_or_default()
+            )
+        })
+        .collect())
+}
+
+/// Lists the files under `dir/EFI`, three levels deep, as `EFI/...`.
+fn list_efi(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = vec![(dir.join("EFI"), "EFI".to_string(), 0)];
+    while let Some((path, shown, depth)) = stack.pop() {
+        for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child = format!("{shown}/{name}");
+            if entry.path().is_dir() {
+                if depth < 3 {
+                    stack.push((entry.path(), child, depth + 1));
+                }
+            } else {
+                found.push(child);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Reads `device`'s partition table and filesystems, and its ESP's free
+/// space and EFI loaders: where the ESP is mounted, or with `mount_esp`
+/// mounting it read-only for a moment (else it counts as full).
+///
+/// # Errors
+///
+/// Returns an error if the table cannot be read or the ESP mounted.
+pub fn inspect(device: &str, mount_esp: bool) -> Result<DiskDetails> {
+    let table = parse_sfdisk(&Runner::query("sfdisk", &["--json", device])?)?;
+    let filesystems = parse_filesystems(&Runner::query(
+        "lsblk",
+        &["-J", "-l", "-o", "PATH,FSTYPE,LABEL", device]
+    )?)?;
+    let mut esp_free = 0;
+    let mut esp_files = Vec::new();
+    if let Some(esp) = table.esp() {
+        let mounted = Runner::query(
+            "findmnt",
+            &["-n", "-o", "TARGET", "--source", &esp.node]
+        )
+        .ok()
+        .and_then(|out| out.lines().next().map(str::to_string))
+        .filter(|t| !t.is_empty());
+        let (dir, ours) = if let Some(dir) = mounted {
+            (dir, false)
+        } else if !mount_esp {
+            return Ok(DiskDetails {
+                table,
+                filesystems,
+                esp_free,
+                esp_files
+            });
+        } else {
+            let dir = "/run/zoios-installer/esp".to_string();
+            std::fs::create_dir_all(&dir)?;
+            Runner::query("mount", &["-o", "ro", &esp.node, &dir])
+                .with_context(|| {
+                    format!("mounting {} to look at it", esp.node)
+                })?;
+            (dir, true)
+        };
+        esp_free = Runner::query("df", &["-B1", "--output=avail", &dir])
+            .ok()
+            .and_then(|out| crate::review::parse_df_avail(&out))
+            .unwrap_or(0);
+        esp_files = list_efi(Path::new(&dir));
+        if ours {
+            let _ = Runner::query("umount", &[&dir]);
+        }
+    }
+    Ok(DiskDetails {
+        table,
+        filesystems,
+        esp_free,
+        esp_files
+    })
+}
+
+/// Adds the new system's partitions to `disk.device` (described by
+/// `details`) as [`plan`] says, keeping every other partition, then
+/// encrypts, formats and mounts them at `target` (see
+/// [`crate::disk::format_and_mount`]), sharing the ESP. `own` is the
+/// distribution's id, whose EFI directory is not another system.
+///
+/// # Errors
+///
+/// Returns an error if the plan is impossible or a step fails.
+#[allow(clippy::too_many_arguments)]
+pub fn set_up(
+    runner: &mut Runner,
+    disk: &WholeDisk,
+    details: &DiskDetails,
+    bootloader: Bootloader,
+    passphrase: Option<&str>,
+    swap_file: bool,
+    own: &str,
+    target: &Path
+) -> Result<crate::disk::Layout> {
+    let plan = plan(&details.table, disk, bootloader, details.esp_free)?;
+    runner.stage(&format!(
+        "Adding partitions to {} (the others are kept as they are)",
+        disk.device
+    ));
+    runner.run_with_input(
+        "sfdisk",
+        &["--append", &disk.device],
+        &plan.script
+    )?;
+    runner.run("udevadm", &["settle"])?;
+    let mut fat = vec![crate::disk::FatMount {
+        device: plan.esp.clone(),
+        mount: plan.esp_mount.to_string(),
+        format: None,
+        esp: true
+    }];
+    if let Some(xbootldr) = &plan.xbootldr {
+        fat.push(crate::disk::FatMount {
+            device: xbootldr.clone(),
+            mount: "/boot".to_string(),
+            format: Some("BOOT"),
+            esp: false
+        });
+    }
+    let prepared = crate::disk::Prepared {
+        root: plan.root.clone(),
+        home: plan.home.clone(),
+        fat
+    };
+    let mut layout = crate::disk::format_and_mount(
+        runner, disk, &prepared, passphrase, swap_file, target
+    )?;
+    layout.boot_disk = Some(disk.device.clone());
+    layout.other_systems = other_loaders(&details.esp_files, own);
+    Ok(layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Unlock;
+
+    /// A 512 GiB disk with Windows: a 100 MiB ESP, the MSR, Windows
+    /// (200 GiB), its recovery partition, and free space after.
+    fn windows_disk() -> PartitionTable {
+        parse_sfdisk(
+            r#"{"partitiontable": {"label": "gpt", "id": "X",
+            "device": "/dev/nvme0n1", "unit": "sectors", "firstlba": 2048,
+            "lastlba": 1073741790, "sectorsize": 512, "partitions": [
+              {"node": "/dev/nvme0n1p1", "start": 2048, "size": 204800,
+               "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+               "name": "EFI system partition"},
+              {"node": "/dev/nvme0n1p2", "start": 206848, "size": 32768,
+               "type": "E3C9E316-0B5C-4DB8-817D-F92DF00215AE"},
+              {"node": "/dev/nvme0n1p3", "start": 239616, "size": 419430400,
+               "type": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"},
+              {"node": "/dev/nvme0n1p4", "start": 419670016, "size": 1435648,
+               "type": "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"}
+            ]}}"#
+        )
+        .expect("parses")
+    }
+
+    /// The options of a plain btrfs installation.
+    fn options() -> WholeDisk {
+        WholeDisk {
+            device: "/dev/nvme0n1".to_string(),
+            filesystem: Filesystem::Btrfs,
+            separate_home: false,
+            root_size_gib: 40,
+            encrypt: false,
+            compress: true,
+            lvm: false,
+            unlock: Unlock::Passphrase
+        }
+    }
+
+    #[test]
+    fn free_space_is_found_and_aligned() {
+        let table = windows_disk();
+        let regions = table.free_regions();
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        let region = table.largest_free().expect("free space");
+        // Right after the recovery partition, on a 1 MiB boundary.
+        assert_eq!(region.start, 421_105_664);
+        assert_eq!(region.start % 2048, 0);
+        assert_eq!(region.start + region.sectors, 1_073_739_776);
+        assert_eq!(
+            table.esp().map(|e| e.node.as_str()),
+            Some("/dev/nvme0n1p1")
+        );
+        assert_eq!(table.free_numbers(2), [5, 6]);
+    }
+
+    #[test]
+    fn a_small_esp_gets_an_xbootldr_beside_it() {
+        let table = windows_disk();
+        let plan = plan(&table, &options(), Bootloader::SystemdBoot, 70 << 20)
+            .expect("plan");
+        assert_eq!(plan.esp, "/dev/nvme0n1p1");
+        assert_eq!(plan.esp_mount, "/efi");
+        assert_eq!(plan.xbootldr.as_deref(), Some("/dev/nvme0n1p5"));
+        assert_eq!(plan.root, "/dev/nvme0n1p6");
+        assert_eq!(
+            plan.script,
+            "/dev/nvme0n1p5 : start=421105664, size=2097152, \
+             type=BC13C2FF-59E6-4262-A352-B275FD779FF1, \
+             name=\"boot\"\n/dev/nvme0n1p6 : start=423202816, size=650536960, \
+             type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name=\"root\"\n"
+        );
+        // Room on the ESP: it is /boot, and no XBOOTLDR is made.
+        let roomy = plan_ok(&table, Bootloader::SystemdBoot, 2 << 30);
+        assert_eq!((roomy.esp_mount, roomy.xbootldr), ("/boot", None));
+        let grub = plan_ok(&table, Bootloader::Grub, 70 << 20);
+        assert_eq!((grub.esp_mount, grub.xbootldr), ("/boot/efi", None));
+    }
+
+    /// [`plan`] that must succeed.
+    fn plan_ok(
+        table: &PartitionTable,
+        boot: Bootloader,
+        free: u64
+    ) -> BesidePlan {
+        plan(table, &options(), boot, free).expect("plan")
+    }
+
+    #[test]
+    fn what_cannot_be_shared_is_refused() {
+        let mut table = windows_disk();
+        let err = plan(&table, &options(), Bootloader::Limine, 1 << 30)
+            .expect_err("limine");
+        assert!(err.to_string().contains("Limine"), "{err}");
+        // Little free space left.
+        if let Some(p) = table.partitions.last_mut() {
+            p.size = 1_073_741_790 - 419_670_016 - 4 * 2048 * 1024;
+        }
+        let err = plan(&table, &options(), Bootloader::SystemdBoot, 0)
+            .expect_err("too small");
+        assert!(err.to_string().contains("make room first"), "{err}");
+        let mut dos = windows_disk();
+        dos.label = "dos".to_string();
+        assert!(plan(&dos, &options(), Bootloader::Grub, 1 << 30).is_err());
+        let mut no_esp = windows_disk();
+        no_esp.partitions.remove(0);
+        let err = plan(&no_esp, &options(), Bootloader::Grub, 1 << 30)
+            .expect_err("no esp");
+        assert!(err.to_string().contains("no EFI system partition"), "{err}");
+    }
+
+    #[test]
+    fn other_loaders_are_found_on_the_esp() {
+        let files: Vec<String> = [
+            "EFI/Boot/bootx64.efi",
+            "EFI/Microsoft/Boot/bootmgfw.efi",
+            "EFI/Microsoft/Boot/memtest.efi",
+            "EFI/fedora/grubx64.efi",
+            "EFI/fedora/shimx64.efi",
+            "EFI/fedora/mmx64.efi",
+            "EFI/parlex/grubx64.efi",
+            "EFI/systemd/systemd-bootx64.efi",
+            "EFI/Linux/zoios-6.12.1.efi"
+        ]
+        .map(String::from)
+        .to_vec();
+        let found = other_loaders(&files, "parlex");
+        assert_eq!(
+            found,
+            [
+                OtherLoader {
+                    title: "Windows Boot Manager".to_string(),
+                    path: "/EFI/Microsoft/Boot/bootmgfw.efi".to_string(),
+                    found_by_systemd_boot: true
+                },
+                OtherLoader {
+                    title: "fedora".to_string(),
+                    path: "/EFI/fedora/shimx64.efi".to_string(),
+                    found_by_systemd_boot: false
+                }
+            ]
+        );
+        let fedora = found.get(1).expect("fedora");
+        assert_eq!(
+            systemd_boot_entry(fedora),
+            "title fedora\nsort-key zz-other\nefi /EFI/fedora/shimx64.efi\n"
+        );
+        assert_eq!(systemd_boot_entry_name(fedora), "other-fedora.conf");
+        let grub = grub_other_script(&found, "ABCD-1234");
+        assert!(grub.contains("menuentry 'Windows Boot Manager'"), "{grub}");
+        assert!(grub.contains("--set=root ABCD-1234"), "{grub}");
+        assert!(
+            grub.contains("chainloader /EFI/fedora/shimx64.efi"),
+            "{grub}"
+        );
+    }
+
+    /// A dry run adds partitions without wiping, and formats only the new
+    /// ones.
+    #[test]
+    fn a_dry_run_keeps_the_other_partitions() {
+        let details = DiskDetails {
+            table: windows_disk(),
+            filesystems: Vec::new(),
+            esp_free: 70 << 20,
+            esp_files: vec![
+                "EFI/Microsoft/Boot/bootmgfw.efi".to_string(),
+                "EFI/fedora/shimx64.efi".to_string(),
+            ]
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(dir.path()));
+        let layout = set_up(
+            &mut runner,
+            &options(),
+            &details,
+            Bootloader::SystemdBoot,
+            None,
+            false,
+            "parlex",
+            &dir.path().join("mnt")
+        )
+        .expect("dry run");
+        assert_eq!(layout.esp.as_deref(), Some("/efi"));
+        assert_eq!(layout.xbootldr.as_deref(), Some("/boot"));
+        assert_eq!(layout.other_systems.len(), 2);
+        let log = std::fs::read_to_string(dir.path().join("install.log"))
+            .expect("log");
+        for step in [
+            "$ sfdisk --append /dev/nvme0n1",
+            "mkfs.fat -F 32 -n BOOT /dev/nvme0n1p5",
+            "mkfs.btrfs -f -L root /dev/nvme0n1p6",
+            "mount -o umask=0077 /dev/nvme0n1p1"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        for never in ["wipefs", "/dev/nvme0n1p1 ", "mkfs.fat -F 32 -n ESP"] {
+            let formatted =
+                log.lines().any(|l| l.contains("mkfs") && l.contains(never));
+            assert!(!formatted && !log.contains("wipefs"), "{never}\n{log}");
+        }
+    }
+
+    #[test]
+    fn filesystems_are_read_from_lsblk() {
+        let json = r#"{"blockdevices":[{"path":"/dev/sda","fstype":null,"label":null},
+          {"path":"/dev/sda3","fstype":"ntfs","label":"Windows"}]}"#;
+        assert_eq!(
+            parse_filesystems(json).expect("parses"),
+            [
+                ("/dev/sda".to_string(), String::new(), String::new()),
+                (
+                    "/dev/sda3".to_string(),
+                    "ntfs".to_string(),
+                    "Windows".to_string()
+                )
+            ]
+        );
+    }
+}

@@ -55,8 +55,21 @@ _/mnt_, an installation:
   filesystem is ext4, btrfs (with subvolumes for _/_, _/home_,
   _/var/log_, _/var/cache_ and _/.snapshots_, compressed with zstd unless
   turned off, laid out for Zoi's snapshots of _/_), XFS or
-  F2FS. Alternatively, filesystems partitioned and mounted at the target
-  beforehand are used as they are. A swap file is _/swapfile_, or on btrfs
+  F2FS. Or, on a UEFI machine, the new system goes beside the systems
+  already on a GPT disk (*beside*, dual boot): its partitions are added to
+  the disk's largest free space with *sfdisk --append*, and no existing
+  partition is formatted, moved or resized (make room beforehand, as with
+  Windows' Disk Management). The disk's EFI system partition is shared: as
+  _/boot_ when it has 1 GiB free, else at _/efi_ beside a new 1 GiB XBOOTLDR
+  _/boot_ (systemd-boot), or at _/boot/efi_ with _/boot_ on the root
+  filesystem (GRUB; Limine is not offered). The other systems' EFI loaders
+  found on it go into the boot menu: systemd-boot lists Windows by itself
+  and gets an entry (_loader/entries/other-*.conf_ on the ESP) for each
+  other one; GRUB gets a chainloading entry for each in
+  _/etc/grub.d/30_zoios_other_. The review lists every partition kept and
+  added, and the disk's name must be typed as for erasing it. Alternatively,
+  filesystems partitioned and mounted at the target beforehand are used as
+  they are. A swap file is _/swapfile_, or on btrfs
   _/swap/swapfile_ in an _@swap_ subvolume that snapshots leave out (on a
   pre-mounted btrfs, mount such a subvolume at _/mnt/swap_ first).
 . Writes the new system's _/etc/zoi/system.lua_ from the answers (mode
@@ -145,8 +158,8 @@ fails, the target is left mounted to look at.
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
 "ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
-"encrypt": false, "compress": true, "lvm": false}` or `{"mode":
-"pre_mounted"}`; *compress* (default true) mounts btrfs with
+"encrypt": false, "compress": true, "lvm": false}`, `{"mode": "beside",
+...}` with the same fields, or `{"mode": "pre_mounted"}`; *compress* (default true) mounts btrfs with
 `compress=zstd`. With *lvm*, one partition fills the rest of the disk as an
 LVM physical volume (inside LUKS when encrypted, as *cryptlvm*) in the
 volume group *zoios*, with the logical volumes *root* and, for a separate

@@ -108,9 +108,33 @@ fn yes() -> bool {
 pub enum DiskConfig {
     /// Erase a whole disk and lay it out.
     WholeDisk(WholeDisk),
+    /// Install beside the systems on a disk, into its largest free space
+    /// (UEFI and GPT), sharing its EFI system partition: see
+    /// [`crate::beside`]. The options are a whole disk's.
+    Beside(WholeDisk),
     /// Use filesystems the user prepared and mounted at the mount point
     /// (archinstall's "pre-mounted configuration").
     PreMounted
+}
+
+impl DiskConfig {
+    /// The layout options, when the installer lays out a disk (erased, or
+    /// its free space).
+    #[must_use]
+    pub fn layout(&self) -> Option<&WholeDisk> {
+        match self {
+            Self::WholeDisk(disk) | Self::Beside(disk) => Some(disk),
+            Self::PreMounted => None
+        }
+    }
+
+    /// [`DiskConfig::layout`], to change.
+    pub fn layout_mut(&mut self) -> Option<&mut WholeDisk> {
+        match self {
+            Self::WholeDisk(disk) | Self::Beside(disk) => Some(disk),
+            Self::PreMounted => None
+        }
+    }
 }
 
 /// A whole disk, erased and laid out by the installer.
@@ -468,7 +492,30 @@ impl InstallConfig {
         }
         match &self.disk {
             None => problems.push("choose how to set up the disk".to_string()),
-            Some(DiskConfig::WholeDisk(disk)) => {
+            Some(
+                config @ (DiskConfig::WholeDisk(disk)
+                | DiskConfig::Beside(disk))
+            ) => {
+                if matches!(config, DiskConfig::Beside(_)) {
+                    if !uefi {
+                        problems.push(
+                            "installing beside other systems needs a machine \
+                             started with UEFI"
+                                .to_string()
+                        );
+                    }
+                    if self
+                        .bootloader
+                        .as_ref()
+                        .is_some_and(|b| b.kind == Bootloader::Limine)
+                    {
+                        problems.push(
+                            "installing beside other systems needs \
+                             systemd-boot or GRUB, which share their ESP"
+                                .to_string()
+                        );
+                    }
+                }
                 if !disk.device.starts_with("/dev/")
                     || !plain_path(&disk.device)
                 {
@@ -989,6 +1036,35 @@ mod tests {
         assert_eq!(
             config.problems(&credentials, &distro, true),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn installing_beside_needs_uefi_and_a_sharing_bootloader() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        let Some(DiskConfig::WholeDisk(disk)) = config.disk.clone() else {
+            panic!("a whole disk");
+        };
+        config.disk = Some(DiskConfig::Beside(disk));
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
+        let text = serde_json::to_string(&config.disk).expect("json");
+        assert!(text.contains(r#""mode":"beside""#), "{text}");
+        if let Some(b) = &mut config.bootloader {
+            b.kind = Bootloader::Limine;
+        }
+        let all = config.problems(&credentials, &distro, false).join("\n");
+        assert!(all.contains("needs a machine started with UEFI"), "{all}");
+        assert!(all.contains("share their ESP"), "{all}");
+        assert!(
+            config
+                .disk
+                .as_ref()
+                .and_then(DiskConfig::layout)
+                .is_some_and(|d| d.encrypt)
         );
     }
 

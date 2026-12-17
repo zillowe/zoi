@@ -4,6 +4,7 @@
 //! it. Lists filter as you type. Nothing is written to a disk until
 //! "Install" is confirmed.
 
+use std::fmt::Write as _;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -299,16 +300,21 @@ fn review_screen(
     let mut typed = String::new();
     let mut wrong = false;
     loop {
-        let prompt = match &review.erases {
-            Some(device) => format!(
-                "{}Type {} and Enter to erase it and install; Esc to go back; \
+        let prompt = match review.confirm_device() {
+            Some((device, erases)) => format!(
+                "{}Type {} and Enter to {} and install; Esc to go back; \
                  Up/Down to scroll.\n> {typed}_",
                 if wrong {
                     "That is not the disk's name. "
                 } else {
                     ""
                 },
-                review::confirmation_word(device)
+                review::confirmation_word(device),
+                if erases {
+                    "erase it"
+                } else {
+                    "add partitions to it"
+                }
             ),
             None => "Enter to install, Esc to go back, Up/Down to scroll."
                 .to_string()
@@ -329,7 +335,7 @@ fn review_screen(
                 );
             }
             if let Some(area) = rows.get(1) {
-                let style = if review.erases.is_some() {
+                let style = if review.confirm_device().is_some() {
                     Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
@@ -353,8 +359,8 @@ fn review_screen(
             KeyCode::Down => scroll = (scroll + 1).min(lines),
             KeyCode::PageUp => scroll = scroll.saturating_sub(10),
             KeyCode::PageDown => scroll = (scroll + 10).min(lines),
-            KeyCode::Enter => match &review.erases {
-                Some(device) if review::confirms(&typed, device) => {
+            KeyCode::Enter => match review.confirm_device() {
+                Some((device, _)) if review::confirms(&typed, device) => {
                     return Ok(true);
                 }
                 Some(_) => {
@@ -366,7 +372,9 @@ fn review_screen(
             KeyCode::Backspace => {
                 typed.pop();
             }
-            KeyCode::Char(c) if review.erases.is_some() => typed.push(c),
+            KeyCode::Char(c) if review.confirm_device().is_some() => {
+                typed.push(c);
+            }
             _ => {}
         }
     }
@@ -590,6 +598,17 @@ enum Item {
     Abort
 }
 
+/// How the disk is set up, as chosen in the menu.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskMode {
+    /// Erase a whole disk.
+    Whole,
+    /// Into a disk's free space, beside its systems.
+    Beside,
+    /// Filesystems mounted at the target.
+    PreMounted
+}
+
 /// What the guided installer ended with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -651,10 +670,7 @@ impl Guided<'_> {
 
     /// The whole disk being set up, if that is the disk configuration.
     fn whole_disk(&mut self) -> Option<&mut WholeDisk> {
-        match &mut self.config.disk {
-            Some(DiskConfig::WholeDisk(disk)) => Some(disk),
-            _ => None
-        }
+        self.config.disk.as_mut().and_then(DiskConfig::layout_mut)
     }
 
     /// The label and current value of `item`.
@@ -671,8 +687,16 @@ impl Guided<'_> {
                     Some(DiskConfig::PreMounted) => {
                         "already mounted at the target".to_string()
                     }
-                    Some(DiskConfig::WholeDisk(d)) => format!(
-                        "erase {}: {}{}{}",
+                    Some(
+                        config @ (DiskConfig::WholeDisk(d)
+                        | DiskConfig::Beside(d))
+                    ) => format!(
+                        "{} {}: {}{}{}",
+                        if matches!(config, DiskConfig::Beside(_)) {
+                            "beside the systems on"
+                        } else {
+                            "erase"
+                        },
                         d.device,
                         d.filesystem.name(),
                         if d.lvm { " on LVM" } else { "" },
@@ -687,16 +711,14 @@ impl Guided<'_> {
             ),
             Item::Encryption => (
                 "Disk encryption",
-                match &c.disk {
-                    Some(DiskConfig::WholeDisk(d)) if d.encrypt => {
-                        match d.unlock {
-                            Unlock::Passphrase => "LUKS2".to_string(),
-                            Unlock::Tpm2 => "LUKS2, TPM2 unlock".to_string(),
-                            Unlock::Fido2 => "LUKS2, FIDO2 unlock".to_string()
-                        }
-                    }
-                    Some(DiskConfig::WholeDisk(_)) => "none".to_string(),
-                    _ => "(with a whole disk)".to_string()
+                match c.disk.as_ref().and_then(DiskConfig::layout) {
+                    Some(d) if d.encrypt => match d.unlock {
+                        Unlock::Passphrase => "LUKS2".to_string(),
+                        Unlock::Tpm2 => "LUKS2, TPM2 unlock".to_string(),
+                        Unlock::Fido2 => "LUKS2, FIDO2 unlock".to_string()
+                    },
+                    Some(_) => "none".to_string(),
+                    None => "(with a whole disk)".to_string()
                 }
             ),
             Item::Swap => (
@@ -1254,7 +1276,8 @@ impl Guided<'_> {
         &mut self,
         screen: &mut Screen
     ) -> Result<Option<Outcome>> {
-        let machine = Machine::detect(self.uefi, &self.target);
+        let machine = Machine::detect(self.uefi, &self.target)
+            .with_disk_details(self.config);
         let findings = review::preflight(self.config, &machine);
         if review::has_errors(&findings) {
             let errors: Vec<&str> = findings
@@ -1281,8 +1304,11 @@ impl Guided<'_> {
         if !review_screen(screen, &title, &review, &warnings)? {
             return Ok(None);
         }
-        let what = match &review.erases {
-            Some(device) => format!("Erasing {device} and installing"),
+        let what = match review.confirm_device() {
+            Some((device, true)) => format!("Erasing {device} and installing"),
+            Some((device, false)) => {
+                format!("Adding partitions to {device} and installing")
+            }
             None => format!("Installing {}", self.distro.name)
         };
         if countdown(screen, &what, review::COUNTDOWN_SECS)? {
@@ -1295,15 +1321,33 @@ impl Guided<'_> {
 
     /// Chooses the disk configuration.
     fn edit_disk(&mut self, screen: &mut Screen) -> Result<()> {
-        let options = [
-            "Use a whole disk (erases it)".to_string(),
+        let mut modes =
+            vec![(DiskMode::Whole, "Use a whole disk (erases it)".to_string())];
+        if self.uefi {
+            modes.push((
+                DiskMode::Beside,
+                "Install beside the systems on a disk, in its free space \
+                 (keeps them; dual boot)"
+                    .to_string()
+            ));
+        }
+        modes.push((
+            DiskMode::PreMounted,
             "Use filesystems already mounted at the target (partition and \
              mount them yourself)"
                 .to_string()
-        ];
-        match select(screen, "Disk configuration", "", &options, 0)? {
-            Some(0) => {}
-            Some(_) => {
+        ));
+        let options: Vec<String> =
+            modes.iter().map(|(_, l)| l.clone()).collect();
+        let mode = match select(screen, "Disk configuration", "", &options, 0)?
+            .and_then(|i| modes.get(i))
+        {
+            Some((mode, _)) => *mode,
+            None => return Ok(())
+        };
+        match mode {
+            DiskMode::Whole | DiskMode::Beside => {}
+            DiskMode::PreMounted => {
                 self.config.disk = Some(DiskConfig::PreMounted);
                 message(
                     screen,
@@ -1317,7 +1361,6 @@ impl Guided<'_> {
                 )?;
                 return Ok(());
             }
-            None => return Ok(())
         }
         let disks = disk::list_disks().unwrap_or_default();
         if disks.is_empty() {
@@ -1331,19 +1374,26 @@ impl Guided<'_> {
         }
         let names: Vec<String> =
             disks.iter().map(disk::Disk::describe).collect();
-        let Some(i) = select(
-            screen,
-            "The disk to erase",
-            "Everything on it is lost.",
-            &names,
-            0
-        )?
-        else {
+        let (title, help) = if mode == DiskMode::Beside {
+            (
+                "The disk to install beside its systems on",
+                "Its partitions are kept; the new system goes into its free \
+                 space."
+            )
+        } else {
+            ("The disk to erase", "Everything on it is lost.")
+        };
+        let Some(i) = select(screen, title, help, &names, 0)? else {
             return Ok(());
         };
         let Some(chosen) = disks.get(i) else {
             return Ok(());
         };
+        if mode == DiskMode::Beside
+            && !self.show_free_space(screen, &chosen.path)?
+        {
+            return Ok(());
+        }
         let fs_names: Vec<String> = Filesystem::ALL
             .iter()
             .map(|f| match f {
@@ -1395,7 +1445,7 @@ impl Guided<'_> {
             )?;
         let encrypt = self.whole_disk().is_some_and(|d| d.encrypt);
         let unlock = self.whole_disk().map_or(Unlock::Passphrase, |d| d.unlock);
-        self.config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
+        let options = WholeDisk {
             device: chosen.path.clone(),
             filesystem,
             separate_home,
@@ -1404,7 +1454,22 @@ impl Guided<'_> {
             compress,
             lvm,
             unlock
-        }));
+        };
+        self.config.disk = Some(if mode == DiskMode::Beside {
+            DiskConfig::Beside(options)
+        } else {
+            DiskConfig::WholeDisk(options)
+        });
+        // Limine cannot share another system's ESP.
+        if mode == DiskMode::Beside
+            && self
+                .config
+                .bootloader
+                .as_ref()
+                .is_some_and(|b| b.kind == Bootloader::Limine)
+        {
+            self.config.bootloader = None;
+        }
         if self.config.bootloader.is_none() {
             self.config.bootloader = Some(BootloaderConfig {
                 kind: if self.uefi {
@@ -1418,6 +1483,88 @@ impl Guided<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Shows what is on `device` and the free space the new system would
+    /// take; `false` when it cannot go there.
+    fn show_free_space(
+        &mut self,
+        screen: &mut Screen,
+        device: &str
+    ) -> Result<bool> {
+        let details = match crate::beside::inspect(device, true) {
+            Ok(details) => details,
+            Err(e) => {
+                message(screen, "Install beside", &format!("{e:#}"))?;
+                return Ok(false);
+            }
+        };
+        let table = &details.table;
+        let free = table.largest_free().map_or(0, |r| table.bytes(r.sectors));
+        let others =
+            crate::beside::other_loaders(&details.esp_files, &self.distro.id);
+        let mut text = format!(
+            "{device} holds {} partitions; its largest free space is {}.\n",
+            table.partitions.len(),
+            review::gib(free)
+        );
+        for (path, fstype, label) in &details.filesystems {
+            if !fstype.is_empty() {
+                let _ = writeln!(text, "  {path}: {fstype} {label}");
+            }
+        }
+        let _ = writeln!(
+            text,
+            "\nSystems found on its EFI system partition: {}.",
+            if others.is_empty() {
+                "none".to_string()
+            } else {
+                others
+                    .iter()
+                    .map(|o| o.title.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+        // Checked with systemd-boot, GRUB's needs being smaller.
+        let probe = WholeDisk {
+            device: device.to_string(),
+            filesystem: Filesystem::Ext4,
+            separate_home: false,
+            root_size_gib: 40,
+            encrypt: false,
+            compress: true,
+            lvm: false,
+            unlock: Unlock::Passphrase
+        };
+        match crate::beside::plan(
+            table,
+            &probe,
+            Bootloader::SystemdBoot,
+            details.esp_free
+        ) {
+            Ok(plan) => {
+                let _ = write!(
+                    text,
+                    "\nThe new system goes into that free space{}. Nothing \
+                     else on the disk is changed; the review before \
+                     installing lists every partition.",
+                    if plan.xbootldr.is_some() {
+                        ", with a 1 GiB /boot of its own as the EFI system \
+                         partition is small"
+                    } else {
+                        ""
+                    }
+                );
+                message(screen, "Install beside", &text)?;
+                Ok(true)
+            }
+            Err(e) => {
+                let _ = write!(text, "\n{e:#}");
+                message(screen, "Install beside", &text)?;
+                Ok(false)
+            }
+        }
     }
 
     /// Asks what else unlocks the disk, of what the distribution supports

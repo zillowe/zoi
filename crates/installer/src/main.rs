@@ -80,7 +80,7 @@ fn silent_checks(
     credentials: &Credentials,
     uefi: bool
 ) -> Result<()> {
-    let machine = Machine::detect(uefi, &args.target);
+    let machine = Machine::detect(uefi, &args.target).with_disk_details(config);
     let findings = review::preflight(config, &machine);
     println!(
         "{}\n",
@@ -103,6 +103,9 @@ fn silent_checks(
     }
     let what = match &config.disk {
         Some(DiskConfig::WholeDisk(d)) => format!("Erasing {}", d.device),
+        Some(DiskConfig::Beside(d)) => {
+            format!("Adding partitions to {}", d.device)
+        }
         _ => "Installing".to_string()
     };
     for left in (1..=review::COUNTDOWN_SECS).rev() {

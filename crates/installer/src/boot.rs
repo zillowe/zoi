@@ -273,11 +273,21 @@ pub fn install(
             let esp = esp.unwrap_or("/boot");
             let esp_arg = format!("--esp-path={esp}");
             let mut args = vec!["install", esp_arg.as_str()];
+            // Kernels and entries on an XBOOTLDR partition beside the ESP.
+            let boot_arg =
+                layout.xbootldr.as_ref().map(|x| format!("--boot-path={x}"));
+            if let Some(arg) = &boot_arg {
+                args.push(arg);
+            }
             if boot.removable {
                 args.push("--no-variables");
             }
             in_target(runner, zoi, target, "bootctl", &args)?;
             let esp_dir = target.join(esp.trim_start_matches('/'));
+            let boot_dir = layout.xbootldr.as_ref().map_or_else(
+                || esp_dir.clone(),
+                |x| target.join(x.trim_start_matches('/'))
+            );
             runner.write(
                 &esp_dir.join("loader/loader.conf"),
                 &format!("default zoios-*\ntimeout {timeout}\neditor no\n"),
@@ -288,7 +298,7 @@ pub fn install(
                     runner,
                     target,
                     kernel_params,
-                    &esp_dir.join(zoi_system::uki::UKI_DIR)
+                    &boot_dir.join(zoi_system::uki::UKI_DIR)
                 )?;
             } else {
                 write_entries(
@@ -296,9 +306,22 @@ pub fn install(
                     target,
                     distro,
                     kernel_params,
-                    &SystemdBoot::new(esp_dir.join("loader/entries")),
-                    &esp_dir.join("loader/entries")
+                    &SystemdBoot::new(boot_dir.join("loader/entries")),
+                    &boot_dir.join("loader/entries")
                 )?;
+            }
+            // Other systems' loaders: systemd-boot lists Windows itself; the
+            // others get an entry on the ESP, where their loaders are.
+            for other in &layout.other_systems {
+                if !other.found_by_systemd_boot {
+                    runner.write(
+                        &esp_dir.join("loader/entries").join(
+                            crate::beside::systemd_boot_entry_name(other)
+                        ),
+                        &crate::beside::systemd_boot_entry(other),
+                        0o644
+                    )?;
+                }
             }
         }
         Bootloader::Grub => {
@@ -358,6 +381,25 @@ pub fn install(
                 &zoi_system::boot::grub_script(),
                 0o755
             )?;
+            // Other systems' loaders on the shared ESP, chainloaded.
+            if !layout.other_systems.is_empty() {
+                let esp_uuid = layout
+                    .filesystems
+                    .iter()
+                    .find(|f| Some(f.mount.as_str()) == esp)
+                    .and_then(|f| f.device.strip_prefix("UUID="))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("cannot tell the ESP's filesystem UUID")
+                    })?;
+                runner.write(
+                    &grub_d.join("30_zoios_other"),
+                    &crate::beside::grub_other_script(
+                        &layout.other_systems,
+                        esp_uuid
+                    ),
+                    0o755
+                )?;
+            }
             runner.note("disable /etc/grub.d/10_linux");
             if !runner.dry_run() {
                 zoi_system::boot::disable_grub_linux_script(&grub_d)?;
@@ -469,6 +511,7 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Bootloader;
     use crate::disk::LuksVolume;
 
     #[test]
@@ -505,6 +548,85 @@ mod tests {
             "rd.luks.name=1111=root rd.luks.options=1111=tpm2-device=auto \
              rd.lvm.lv=zoios/root root=/dev/zoios/root rw"
         );
+    }
+
+    /// Beside Windows and Fedora on a shared ESP: systemd-boot on the ESP,
+    /// entries on XBOOTLDR, Fedora's loader listed; GRUB chainloads both.
+    #[test]
+    fn a_shared_esp_lists_the_other_systems() {
+        use crate::disk::{MountedFs, OtherLoader};
+        let distro = Distro::builtin().expect("distro");
+        let layout = Layout {
+            filesystems: vec![MountedFs {
+                device: "UUID=ABCD-1234".to_string(),
+                mount: "/efi".to_string(),
+                fstype: "vfat".to_string(),
+                options: "umask=0077".to_string()
+            }],
+            esp: Some("/efi".to_string()),
+            xbootldr: Some("/boot".to_string()),
+            other_systems: vec![
+                OtherLoader {
+                    title: "Windows Boot Manager".to_string(),
+                    path: "/EFI/Microsoft/Boot/bootmgfw.efi".to_string(),
+                    found_by_systemd_boot: true
+                },
+                OtherLoader {
+                    title: "fedora".to_string(),
+                    path: "/EFI/fedora/shimx64.efi".to_string(),
+                    found_by_systemd_boot: false
+                },
+            ],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("mnt");
+        let mut boot = BootloaderConfig {
+            kind: Bootloader::SystemdBoot,
+            removable: false,
+            timeout: None,
+            uki: false
+        };
+        let mut runner = Runner::new(true, Some(&dir.path().join("sd")));
+        install(
+            &mut runner,
+            "zoi",
+            &target,
+            &boot,
+            &layout,
+            &distro,
+            "rw",
+            true
+        )
+        .expect("systemd-boot");
+        let log = std::fs::read_to_string(dir.path().join("sd/install.log"))
+            .expect("log");
+        for step in [
+            "bootctl install --esp-path=/efi --boot-path=/boot",
+            "mnt/efi/loader/loader.conf",
+            "mnt/boot/loader/entries",
+            "mnt/efi/loader/entries/other-fedora.conf"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        assert!(!log.contains("other-windows"), "{log}");
+
+        boot.kind = Bootloader::Grub;
+        let mut runner = Runner::new(true, Some(&dir.path().join("grub")));
+        install(
+            &mut runner,
+            "zoi",
+            &target,
+            &boot,
+            &layout,
+            &distro,
+            "rw",
+            true
+        )
+        .expect("grub");
+        let log = std::fs::read_to_string(dir.path().join("grub/install.log"))
+            .expect("log");
+        assert!(log.contains("etc/grub.d/30_zoios_other (755)"), "{log}");
     }
 
     #[test]

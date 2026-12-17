@@ -351,6 +351,7 @@ fn make_swap_file(
 /// Sets up the disks as the configuration says.
 fn set_up_disks(
     runner: &mut Runner,
+    distro: &Distro,
     config: &InstallConfig,
     credentials: &Credentials,
     options: &Options
@@ -369,6 +370,20 @@ fn set_up_disks(
             config.swap == Swap::File,
             &options.target
         ),
+        Some(DiskConfig::Beside(beside)) => {
+            let details =
+                crate::beside::inspect(&beside.device, !runner.dry_run())?;
+            crate::beside::set_up(
+                runner,
+                beside,
+                &details,
+                boot.kind,
+                credentials.encryption_password.as_deref(),
+                config.swap == Swap::File,
+                &distro.id,
+                &options.target
+            )
+        }
         Some(DiskConfig::PreMounted) => {
             runner.stage(&format!(
                 "Using the filesystems mounted at {}",
@@ -442,7 +457,8 @@ pub fn install(
     if !runner.dry_run() {
         std::fs::create_dir_all(&target)?;
     }
-    let mut layout = set_up_disks(runner, config, credentials, options)?;
+    let mut layout =
+        set_up_disks(runner, distro, config, credentials, options)?;
     if let Some(gib) = config.swap_file_gib(hardware::memory_kib()) {
         make_swap_file(runner, &mut layout, &target, gib)?;
     }

@@ -10,6 +10,8 @@
 //!
 //! The modules are usable on their own, to script an installation.
 
+/// Installing beside other systems, into a disk's free space.
+pub mod beside;
 /// The new system's bootloader, initramfs and kernel command line.
 pub mod boot;
 /// The installation's configuration and credentials.

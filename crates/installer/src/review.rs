@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 
 use zoi_core::types::SnapshotPolicy;
 
+use crate::beside::DiskDetails;
 use crate::config::{
     Bootloader, Credentials, DiskConfig, Filesystem, Firmware, InstallConfig,
-    Network, Swap, Unlock
+    Network, Swap, Unlock, WholeDisk
 };
 use crate::disk::{self, DiskUse, PartitionRole};
 use crate::distro::Distro;
@@ -47,7 +48,10 @@ pub struct Machine {
     /// volume of each (`vgs -o vg_name,pv_name`).
     pub volume_groups: Vec<(String, String)>,
     /// It has a TPM 2.0.
-    pub tpm2: bool
+    pub tpm2: bool,
+    /// The disk to install beside other systems on, as read (see
+    /// [`Machine::with_disk_details`]), or why it could not be.
+    pub beside: Option<std::result::Result<DiskDetails, String>>
 }
 
 impl Machine {
@@ -83,8 +87,22 @@ impl Machine {
             tpm2: std::fs::read_to_string(
                 "/sys/class/tpm/tpm0/tpm_version_major"
             )
-            .is_ok_and(|v| v.trim() == "2")
+            .is_ok_and(|v| v.trim() == "2"),
+            beside: None
         }
+    }
+
+    /// Reads the disk `config` installs beside other systems on (its
+    /// partitions, and the ESP's room and loaders), when it does.
+    #[must_use]
+    pub fn with_disk_details(mut self, config: &InstallConfig) -> Self {
+        if let Some(DiskConfig::Beside(beside)) = &config.disk {
+            self.beside = Some(
+                crate::beside::inspect(&beside.device, true)
+                    .map_err(|e| format!("{e:#}"))
+            );
+        }
+        self
     }
 
     /// The disk at `path`.
@@ -164,7 +182,7 @@ pub fn has_errors(findings: &[Finding]) -> bool {
 }
 
 /// `bytes` in GiB, for sizes the installer chose.
-fn gib(bytes: u64) -> String {
+pub(crate) fn gib(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let gib = bytes as f64 / f64::from(1u32 << 30);
     format!("{gib:.1} GiB")
@@ -176,7 +194,34 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
     let mut found = Vec::new();
     let bootloader = config.bootloader.as_ref();
     match &config.disk {
-        Some(DiskConfig::WholeDisk(whole)) => {
+        Some(
+            disk_config @ (DiskConfig::WholeDisk(whole)
+            | DiskConfig::Beside(whole))
+        ) => {
+            let beside = matches!(disk_config, DiskConfig::Beside(_));
+            if beside {
+                match (&machine.beside, bootloader) {
+                    (None, _) => found.push(Finding::error(format!(
+                        "{} was not looked at",
+                        whole.device
+                    ))),
+                    (Some(Err(e)), _) => found.push(Finding::error(format!(
+                        "cannot read {}: {e}",
+                        whole.device
+                    ))),
+                    (Some(Ok(details)), Some(boot)) => {
+                        if let Err(e) = crate::beside::plan(
+                            &details.table,
+                            whole,
+                            boot.kind,
+                            details.esp_free
+                        ) {
+                            found.push(Finding::error(format!("{e:#}")));
+                        }
+                    }
+                    (Some(Ok(_)), None) => {}
+                }
+            }
             match machine.disk(&whole.device) {
                 None => found.push(Finding::error(format!(
                     "{} is not a disk on this machine (zoios-installer \
@@ -211,7 +256,7 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                             whole.device
                         )));
                     }
-                    if let Some(boot) = bootloader {
+                    if let Some(boot) = bootloader.filter(|_| !beside) {
                         let plan = disk::partition_plan(
                             whole,
                             machine.uefi,
@@ -333,7 +378,22 @@ pub struct Review {
     /// What it does, part by part.
     pub sections: Vec<Section>,
     /// The disk it erases, if it erases one.
-    pub erases: Option<String>
+    pub erases: Option<String>,
+    /// The disk whose partition table it changes (adding partitions beside
+    /// the others), if it does.
+    pub changes: Option<String>
+}
+
+impl Review {
+    /// The disk whose name must be typed to go ahead, and whether it is
+    /// erased (else partitions are added to it).
+    #[must_use]
+    pub fn confirm_device(&self) -> Option<(&str, bool)> {
+        self.erases
+            .as_deref()
+            .map(|d| (d, true))
+            .or_else(|| self.changes.as_deref().map(|d| (d, false)))
+    }
 }
 
 impl Review {
@@ -400,9 +460,17 @@ fn list_or_none(items: &[String]) -> String {
 }
 
 /// The disk part of the review.
-fn disk_section(config: &InstallConfig, machine: &Machine) -> Section {
+fn disk_section(
+    config: &InstallConfig,
+    machine: &Machine,
+    own: &str
+) -> Section {
     let mut lines = Vec::new();
     match &config.disk {
+        Some(DiskConfig::Beside(whole)) => {
+            lines.extend(beside_lines(config, whole, machine, own));
+            lines.extend(layout_lines(config, whole));
+        }
         Some(DiskConfig::WholeDisk(whole)) => {
             let described = machine
                 .disk(&whole.device)
@@ -448,6 +516,128 @@ fn disk_section(config: &InstallConfig, machine: &Machine) -> Section {
                     mib_label(part.size_mib)
                 ));
             }
+            lines.extend(layout_lines(config, whole));
+        }
+        Some(DiskConfig::PreMounted) => {
+            lines.push(format!(
+                "Use the filesystems mounted at {} as they are: nothing is \
+                 partitioned or formatted",
+                machine.target.display()
+            ));
+        }
+        None => lines.push("(not chosen)".to_string())
+    }
+    Section {
+        title: "Disk".to_string(),
+        lines
+    }
+}
+
+/// What installing beside the systems on `whole.device` changes there.
+fn beside_lines(
+    config: &InstallConfig,
+    whole: &WholeDisk,
+    machine: &Machine,
+    own: &str
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let described = machine
+        .disk(&whole.device)
+        .map_or_else(|| whole.device.clone(), |d| d.disk.describe());
+    lines.push(format!("CHANGE the partition table of {described}"));
+    let Some(Ok(details)) = &machine.beside else {
+        lines.push("(its partitions could not be read)".to_string());
+        return lines;
+    };
+    let boot = config
+        .bootloader
+        .as_ref()
+        .map_or(Bootloader::SystemdBoot, |b| b.kind);
+    let Ok(plan) =
+        crate::beside::plan(&details.table, whole, boot, details.esp_free)
+    else {
+        lines.push("(the new system does not fit: see the checks)".to_string());
+        return lines;
+    };
+    lines.push(
+        "Its partitions are kept: none is formatted, moved or resized. New \
+         partitions go into its largest free space:"
+            .to_string()
+    );
+    let table = &details.table;
+    for part in &table.partitions {
+        let (fstype, label) = details
+            .filesystems
+            .iter()
+            .find(|(path, _, _)| *path == part.node)
+            .map(|(_, f, l)| (f.as_str(), l.as_str()))
+            .unwrap_or_default();
+        let mut what = if fstype.is_empty() {
+            part.name.clone().unwrap_or_default()
+        } else if label.is_empty() {
+            fstype.to_string()
+        } else {
+            format!("{fstype} \"{label}\"")
+        };
+        if part.node == plan.esp {
+            what = format!(
+                "EFI system partition ({what}): shared, mounted at {}, {} is \
+                 added to it",
+                plan.esp_mount,
+                boot.label()
+            );
+        }
+        lines.push(format!(
+            "  kept {:<16} {:>10}  {what}",
+            part.node,
+            gib(table.bytes(part.size))
+        ));
+    }
+    let fs = whole.filesystem.name();
+    let luks = if whole.encrypt { " in LUKS2" } else { "" };
+    let last = plan.partitions.len().saturating_sub(1);
+    for (i, part) in plan.partitions.iter().enumerate() {
+        let what = match part.role {
+            PartitionRole::FatBoot => {
+                "XBOOTLDR /boot (kernels and their entries), FAT32".to_string()
+            }
+            PartitionRole::Home => format!("/home, {fs}{luks}"),
+            PartitionRole::Lvm => format!(
+                "LVM physical volume{luks}, volume group {}:",
+                disk::VOLUME_GROUP
+            ),
+            _ => format!("/, {fs}{luks}")
+        };
+        let size = if i == last {
+            format!("{} (rest)", gib(table.bytes(part.sectors)))
+        } else {
+            gib(table.bytes(part.sectors))
+        };
+        lines.push(format!("  NEW  {:<16} {size:>10}  {what}", part.node));
+    }
+    let others = crate::beside::other_loaders(&details.esp_files, own);
+    lines.push(format!(
+        "Other systems in the boot menu: {}",
+        if others.is_empty() {
+            "none found on the ESP".to_string()
+        } else {
+            others
+                .iter()
+                .map(|o| o.title.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    ));
+    lines
+}
+
+/// The parts of the review common to an erased disk and free space: LVM's
+/// volumes, btrfs and encryption.
+fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
+    let mut lines = Vec::new();
+    let fs = whole.filesystem.name();
+    {
+        {
             if whole.lvm {
                 let vg = disk::VOLUME_GROUP;
                 if whole.separate_home && whole.filesystem != Filesystem::Btrfs
@@ -497,19 +687,8 @@ fn disk_section(config: &InstallConfig, machine: &Machine) -> Section {
                 ));
             }
         }
-        Some(DiskConfig::PreMounted) => {
-            lines.push(format!(
-                "Use the filesystems mounted at {} as they are: nothing is \
-                 partitioned or formatted",
-                machine.target.display()
-            ));
-        }
-        None => lines.push("(not chosen)".to_string())
     }
-    Section {
-        title: "Disk".to_string(),
-        lines
-    }
+    lines
 }
 
 /// What `config` will install on `machine`, part by part.
@@ -520,7 +699,7 @@ pub fn review(
     distro: &Distro,
     machine: &Machine
 ) -> Review {
-    let mut sections = vec![disk_section(config, machine)];
+    let mut sections = vec![disk_section(config, machine, &distro.id)];
 
     let mut boot = vec![format!(
         "Firmware: {}",
@@ -629,14 +808,12 @@ pub fn review(
         match config.swap_file_gib(machine.memory_kib) {
             Some(gib) => format!(
                 "a {gib} GiB swap file{}",
-                match &config.disk {
-                    Some(DiskConfig::WholeDisk(d))
-                        if d.filesystem == Filesystem::Btrfs =>
-                    {
+                match config.disk.as_ref().and_then(DiskConfig::layout) {
+                    Some(d) if d.filesystem == Filesystem::Btrfs => {
                         " at /swap/swapfile (btrfs subvolume @swap)"
                     }
-                    Some(DiskConfig::WholeDisk(_)) => " at /swapfile",
-                    _ => ""
+                    Some(_) => " at /swapfile",
+                    None => ""
                 }
             ),
             None => config.swap.label().to_string()
@@ -670,6 +847,10 @@ pub fn review(
         sections,
         erases: match &config.disk {
             Some(DiskConfig::WholeDisk(whole)) => Some(whole.device.clone()),
+            _ => None
+        },
+        changes: match &config.disk {
+            Some(DiskConfig::Beside(beside)) => Some(beside.device.clone()),
             _ => None
         }
     }
@@ -731,7 +912,8 @@ mod tests {
             target_free: None,
             memory_kib: 4 << 20,
             volume_groups: Vec::new(),
-            tpm2: false
+            tpm2: false,
+            beside: None
         };
         (distro, config, machine)
     }
@@ -899,6 +1081,59 @@ mod tests {
         let text =
             review(&config, &Credentials::default(), &distro, &machine).text();
         assert!(text.contains("unlocked at boot by the TPM2"), "{text}");
+    }
+
+    #[test]
+    fn installing_beside_shows_what_is_kept_and_added() {
+        let (distro, mut config, mut machine) = setup();
+        let Some(DiskConfig::WholeDisk(mut disk)) = config.disk.clone() else {
+            panic!("a whole disk");
+        };
+        disk.device = "/dev/nvme0n1".to_string();
+        config.disk = Some(DiskConfig::Beside(disk));
+        machine.disks = vec![free_disk("/dev/nvme0n1")];
+        let table = crate::beside::parse_sfdisk(
+            r#"{"partitiontable": {"label": "gpt", "device": "/dev/nvme0n1",
+            "firstlba": 2048, "lastlba": 1073741790, "sectorsize": 512,
+            "partitions": [
+              {"node": "/dev/nvme0n1p1", "start": 2048, "size": 204800,
+               "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"},
+              {"node": "/dev/nvme0n1p2", "start": 206848, "size": 419430400,
+               "type": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"}]}}"#
+        )
+        .expect("table");
+        machine.beside = Some(Ok(DiskDetails {
+            table,
+            filesystems: vec![(
+                "/dev/nvme0n1p2".to_string(),
+                "ntfs".to_string(),
+                "Windows".to_string()
+            )],
+            esp_free: 60 << 20,
+            esp_files: vec!["EFI/Microsoft/Boot/bootmgfw.efi".to_string()]
+        }));
+        assert_eq!(preflight(&config, &machine), []);
+        let review =
+            review(&config, &Credentials::default(), &distro, &machine);
+        assert_eq!(review.erases, None);
+        assert_eq!(review.confirm_device(), Some(("/dev/nvme0n1", false)));
+        let text = review.text();
+        for wanted in [
+            "CHANGE the partition table of /dev/nvme0n1",
+            "kept /dev/nvme0n1p1",
+            "shared, mounted at /efi, systemd-boot is added to it",
+            "ntfs \"Windows\"",
+            "NEW  /dev/nvme0n1p3",
+            "XBOOTLDR /boot",
+            "NEW  /dev/nvme0n1p4",
+            "/, btrfs in LUKS2",
+            "Other systems in the boot menu: Windows Boot Manager"
+        ] {
+            assert!(text.contains(wanted), "{wanted}\n{text}");
+        }
+        // Not read: no installing.
+        machine.beside = Some(Err("no such disk".to_string()));
+        assert!(has_errors(&preflight(&config, &machine)));
     }
 
     #[test]

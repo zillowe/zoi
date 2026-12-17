@@ -299,7 +299,23 @@ pub struct Layout {
     /// created it.
     pub lvm_root: Option<String>,
     /// What else unlocks the LUKS volumes (enrolled by the installer).
-    pub unlock: Unlock
+    pub unlock: Unlock,
+    /// Where an XBOOTLDR partition (a FAT `/boot` beside a shared ESP) is
+    /// mounted in the installed system, when there is one.
+    pub xbootldr: Option<String>,
+    /// Other systems' EFI loaders on the ESP, for the boot menu.
+    pub other_systems: Vec<OtherLoader>
+}
+
+/// Another system's EFI loader on the ESP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherLoader {
+    /// The menu title (`Windows Boot Manager`, `fedora`).
+    pub title: String,
+    /// The loader's path on the ESP (`/EFI/fedora/shimx64.efi`).
+    pub path: String,
+    /// systemd-boot finds it by itself (Windows on the same ESP).
+    pub found_by_systemd_boot: bool
 }
 
 /// The UUID of the filesystem or LUKS header on `device`; a placeholder in
@@ -354,10 +370,10 @@ pub fn btrfs_options(subvolume: &str, compress: bool) -> String {
 }
 
 /// GPT partition type of a Linux root partition on x86-64.
-const ROOT_TYPE: &str = "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709";
+pub(crate) const ROOT_TYPE: &str = "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709";
 
 /// GPT partition type of a `/home` partition.
-const HOME_TYPE: &str = "933AC7E1-2EB4-4F13-B844-0E14E2AEF915";
+pub(crate) const HOME_TYPE: &str = "933AC7E1-2EB4-4F13-B844-0E14E2AEF915";
 
 /// GPT partition type of a BIOS boot partition (GRUB's core image): the
 /// bytes of "Hah!IdontNeedEFI", in GUID form.
@@ -407,7 +423,7 @@ pub const MIN_HOME_GIB: u64 = 1;
 pub const VOLUME_GROUP: &str = "zoios";
 
 /// GPT partition type of an LVM physical volume.
-const LVM_TYPE: &str = "E6D6D379-F507-44C2-A23C-238F2A3DF928";
+pub(crate) const LVM_TYPE: &str = "E6D6D379-F507-44C2-A23C-238F2A3DF928";
 
 /// Room GPT needs besides the partitions (its two tables and alignment),
 /// in MiB.
@@ -688,7 +704,6 @@ pub fn set_up_whole_disk(
             disk.device
         ));
     }
-    let target_str = target.to_string_lossy().into_owned();
     let plan = partition_plan(disk, uefi, bootloader);
     let script = plan.script.clone();
     let root_part = plan.root;
@@ -709,9 +724,76 @@ pub fn set_up_whole_disk(
     )?;
     runner.run("udevadm", &["settle"])?;
 
+    let fat_partition = plan.fat_boot.map(|n| partition_path(&disk.device, n));
+    let mut fat = Vec::new();
+    if let (Some(mount), Some(part)) =
+        (fat_boot_mount(uefi, bootloader), &fat_partition)
+    {
+        fat.push(FatMount {
+            device: part.clone(),
+            mount: mount.to_string(),
+            format: Some(if uefi { "ESP" } else { "BOOT" }),
+            esp: true
+        });
+    }
+    let prepared = Prepared {
+        root: partition_path(&disk.device, root_part),
+        home: home_part.map(|n| partition_path(&disk.device, n)),
+        fat
+    };
+    let mut layout = format_and_mount(
+        runner, disk, &prepared, passphrase, swap_file, target
+    )?;
+    layout.fat_partition = fat_partition;
+    layout.boot_disk = Some(disk.device.clone());
+    layout.bios_boot_partition = plan.bios_boot;
+    Ok(layout)
+}
+
+/// A FAT partition of the new system: an ESP, an XBOOTLDR `/boot`, or
+/// Limine's `/boot` on BIOS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FatMount {
+    /// The partition.
+    pub device: String,
+    /// Where it is mounted in the new system.
+    pub mount: String,
+    /// The label to format it with; `None` keeps it (a shared ESP).
+    pub format: Option<&'static str>,
+    /// It is the ESP (or the FAT `/boot` standing in for it): `layout.esp`.
+    pub esp: bool
+}
+
+/// The block devices an installation formats and mounts, once they exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// What holds `/`: a partition, or a RAID array (encrypted, or made a
+    /// physical volume, as the disk configuration says).
+    pub root: String,
+    /// What holds a separate `/home`, if any.
+    pub home: Option<String>,
+    /// The FAT partitions.
+    pub fat: Vec<FatMount>
+}
+
+/// Encrypts, divides (LVM), formats and mounts `prepared` at `target` as
+/// `disk` says, with a btrfs subvolume for a swap file when `swap_file`.
+///
+/// # Errors
+///
+/// Returns an error if a step fails.
+pub fn format_and_mount(
+    runner: &mut Runner,
+    disk: &WholeDisk,
+    prepared: &Prepared,
+    passphrase: Option<&str>,
+    swap_file: bool,
+    target: &Path
+) -> Result<Layout> {
+    let target_str = target.to_string_lossy().into_owned();
     let mut layout = Layout::default();
-    let root_partition = partition_path(&disk.device, root_part);
-    let home_partition = home_part.map(|n| partition_path(&disk.device, n));
+    let root_partition = prepared.root.clone();
+    let home_partition = prepared.home.clone();
 
     let passphrase = if disk.encrypt {
         Some(
@@ -760,10 +842,10 @@ pub fn set_up_whole_disk(
     if let Some(home) = &home_device {
         mkfs(runner, disk.filesystem, "home", home)?;
     }
-    let fat_partition = plan.fat_boot.map(|n| partition_path(&disk.device, n));
-    if let Some(part) = &fat_partition {
-        let label = if uefi { "ESP" } else { "BOOT" };
-        runner.run("mkfs.fat", &["-F", "32", "-n", label, part])?;
+    for fat in &prepared.fat {
+        if let Some(label) = fat.format {
+            runner.run("mkfs.fat", &["-F", "32", "-n", label, &fat.device])?;
+        }
     }
 
     let fs_name = disk.filesystem.name().to_string();
@@ -830,23 +912,26 @@ pub fn set_up_whole_disk(
         }
     }
 
-    if let (Some(esp), Some(part)) =
-        (fat_boot_mount(uefi, bootloader), &fat_partition)
-    {
-        let dir = format!("{}{esp}", target_str.trim_end_matches('/'));
+    // Parents first: /boot before /boot/efi.
+    let mut fats: Vec<&FatMount> = prepared.fat.iter().collect();
+    fats.sort_by_key(|f| f.mount.len());
+    for fat in fats {
+        let dir = format!("{}{}", target_str.trim_end_matches('/'), fat.mount);
         runner.run("mkdir", &["-p", &dir])?;
-        runner.run("mount", &["-o", "umask=0077", part, &dir])?;
+        runner.run("mount", &["-o", "umask=0077", &fat.device, &dir])?;
         layout.filesystems.push(MountedFs {
-            device: format!("UUID={}", uuid_of(runner, part)?),
-            mount: esp.to_string(),
+            device: format!("UUID={}", uuid_of(runner, &fat.device)?),
+            mount: fat.mount.clone(),
             fstype: "vfat".to_string(),
             options: "umask=0077".to_string()
         });
-        layout.esp = Some(esp.to_string());
+        if fat.esp {
+            layout.esp = Some(fat.mount.clone());
+            layout.fat_partition = Some(fat.device.clone());
+        } else {
+            layout.xbootldr = Some(fat.mount.clone());
+        }
     }
-    layout.fat_partition = fat_partition;
-    layout.boot_disk = Some(disk.device.clone());
-    layout.bios_boot_partition = plan.bios_boot;
     Ok(layout)
 }
 
