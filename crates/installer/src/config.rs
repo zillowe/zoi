@@ -282,7 +282,11 @@ pub struct User {
     pub sudo: bool,
     /// Login shell (`/usr/bin/bash` when unset).
     #[serde(default)]
-    pub shell: Option<String>
+    pub shell: Option<String>,
+    /// Supplementary groups besides `wheel` (`video`, `docker`); a group no
+    /// package creates is created.
+    #[serde(default)]
+    pub groups: Vec<String>
 }
 
 /// Passwords: hashes for accounts, the passphrase for disk encryption.
@@ -422,6 +426,16 @@ impl InstallConfig {
                      _ and hold only lowercase letters, digits, _ or -",
                     user.name
                 ));
+            }
+            for group in &user.groups {
+                if !valid_username(group) {
+                    problems.push(format!(
+                        "the group '{group}' of {} must start with a \
+                         lowercase letter or _ and hold only lowercase \
+                         letters, digits, _ or -",
+                        user.name
+                    ));
+                }
             }
             if user.name == "root" {
                 problems.push(
@@ -595,7 +609,8 @@ mod tests {
         config.users.push(User {
             name: "zaid".to_string(),
             sudo: true,
-            shell: None
+            shell: None,
+            groups: Vec::new()
         });
         let credentials = Credentials {
             encryption_password: Some("secret".to_string()),

@@ -113,6 +113,75 @@ fn set_snapshot_policy(
     runner.write(&path, &with_snapshot_policy(&existing, policy)?, 0o644)
 }
 
+/// The group names in `group`, the text of an `/etc/group`.
+fn group_names(group: &str) -> Vec<&str> {
+    group
+        .lines()
+        .filter_map(|l| l.split(':').next())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// The users' own groups (beside `wheel`) that `/etc/group` (as text)
+/// does not have yet.
+#[must_use]
+pub fn missing_groups(config: &InstallConfig, group: &str) -> Vec<String> {
+    let existing = group_names(group);
+    let mut missing: Vec<String> = Vec::new();
+    for name in config.users.iter().flat_map(|u| &u.groups) {
+        if !existing.contains(&name.as_str()) && !missing.contains(name) {
+            missing.push(name.clone());
+        }
+    }
+    missing
+}
+
+/// Adds the users to their own groups once the packages' hooks (which run
+/// at the end of `zoi system distro build`, `systemd-sysusers` among them)
+/// created the groups packages declare: the build applies the accounts
+/// before that, and skips groups that are not there yet. Groups no package
+/// created are created, as `groupadd` would.
+fn add_users_to_groups(
+    runner: &mut Runner,
+    config: &InstallConfig,
+    target: &Path
+) -> Result<()> {
+    if config.users.iter().all(|u| u.groups.is_empty()) {
+        return Ok(());
+    }
+    runner.stage("Adding the users to their groups");
+    let group = std::fs::read_to_string(in_target(target, "/etc/group"))
+        .unwrap_or_default();
+    let missing = missing_groups(config, &group);
+    for user in config.users.iter().filter(|u| !u.groups.is_empty()) {
+        runner.note(&format!("{}: {}", user.name, user.groups.join(", ")));
+    }
+    if !missing.is_empty() {
+        runner.note(&format!("creating {}", missing.join(", ")));
+    }
+    if runner.dry_run() {
+        return Ok(());
+    }
+    let system = zoi_system::config::load_system_lua(in_target(
+        target,
+        "/etc/zoi/system.lua"
+    ))?;
+    let mut groups = system.groups.clone();
+    for name in missing {
+        groups.entry(name).or_default();
+    }
+    let report = zoi_system::account::apply_accounts_in(
+        target,
+        &groups,
+        &system.users,
+        false
+    )?;
+    for warning in &report.warnings {
+        runner.note(warning);
+    }
+    Ok(())
+}
+
 /// `path` (absolute, in the new system) under `target`.
 fn in_target(target: &Path, path: &str) -> PathBuf {
     target.join(path.trim_start_matches('/'))
@@ -299,6 +368,7 @@ pub fn install(
         ]
     )?;
 
+    add_users_to_groups(runner, config, &target)?;
     set_snapshot_policy(runner, config, &layout, &target)?;
 
     boot::install(
@@ -341,6 +411,24 @@ mod tests {
                 "DNS=9.9.9.9\n"
             )
         );
+    }
+
+    #[test]
+    fn only_groups_nothing_created_are_missing() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        for (name, groups) in
+            [("a", ["video", "devs"]), ("b", ["devs", "audio"])]
+        {
+            config.users.push(crate::config::User {
+                name: name.to_string(),
+                sudo: false,
+                shell: None,
+                groups: groups.map(String::from).to_vec()
+            });
+        }
+        let group = "root:x:0:\nvideo:x:985:\naudio:x:984:\n";
+        assert_eq!(missing_groups(&config, group), ["devs"]);
     }
 
     #[test]

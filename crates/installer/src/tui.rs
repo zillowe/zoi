@@ -1344,6 +1344,32 @@ impl Guided<'_> {
                 screen,
                 &format!("May {name} use sudo (administrator)?")
             )?;
+            let groups = input(
+                screen,
+                &format!("Other groups for {name}"),
+                "Space-separated, such as video audio input; empty for none. \
+                 A group no package creates is created.",
+                "",
+                false
+            )?
+            .unwrap_or_default();
+            let groups: Vec<String> =
+                groups.split_whitespace().map(String::from).collect();
+            if let Some(bad) =
+                groups.iter().find(|g| !crate::config::valid_username(g))
+            {
+                message(
+                    screen,
+                    "Groups",
+                    &format!("'{bad}' is not a group name; no groups added.")
+                )?;
+            }
+            let groups =
+                if groups.iter().all(|g| crate::config::valid_username(g)) {
+                    groups
+                } else {
+                    Vec::new()
+                };
             self.credentials.users.insert(
                 name.clone(),
                 zoi_system::secret::hash_password(&password)?
@@ -1352,7 +1378,8 @@ impl Guided<'_> {
             self.config.users.push(User {
                 name,
                 sudo,
-                shell: None
+                shell: None,
+                groups
             });
         }
     }

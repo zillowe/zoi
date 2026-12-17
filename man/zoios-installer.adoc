@@ -133,7 +133,10 @@ fails, the target is left mounted to look at.
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
 "interface": ..., "address": "192.168.1.15/24", "gateway": ..., "dns":
-[...]}`. Each user is `{"name": ..., "sudo": false, "shell": "/usr/bin/bash"}`.
+[...]}`. Each user is `{"name": ..., "sudo": false, "shell": "/usr/bin/bash",
+"groups": []}`: *sudo* adds the user to *wheel*, *groups* lists other
+supplementary groups (`video`, `docker`). Groups packages create are joined
+once the packages' hooks have run; others are created.
 
 *zoios-credentials.json*::
   *root_password_hash* (yescrypt; absent leaves root locked), *users* (each

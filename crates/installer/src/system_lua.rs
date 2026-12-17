@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use crate::config::{
-    Bootloader, Credentials, Firmware, InstallConfig, Network, Swap
+    Bootloader, Credentials, Firmware, InstallConfig, Network, Swap, User
 };
 use crate::disk::Layout;
 use crate::distro::Distro;
@@ -148,6 +148,18 @@ pub fn services(
     list
 }
 
+/// The supplementary groups of `user`: `wheel` when it may use sudo, then
+/// its own.
+#[must_use]
+pub fn user_groups(user: &User) -> Vec<String> {
+    let mut groups = Vec::new();
+    if user.sudo {
+        groups.push("wheel".to_string());
+    }
+    add_all(&mut groups, user.groups.iter().cloned());
+    groups
+}
+
 /// Renders the installed system's `system.lua`.
 #[must_use]
 pub fn render(
@@ -226,8 +238,12 @@ pub fn render(
                 let _ =
                     writeln!(lua, "\t\tpassword_hash = {},", lua_string(hash));
             }
-            if user.sudo {
-                lua.push_str("\t\tgroups = { \"wheel\" },\n");
+            let groups = user_groups(user);
+            if !groups.is_empty() {
+                let quoted: Vec<String> =
+                    groups.iter().map(|g| lua_string(g)).collect();
+                let _ =
+                    writeln!(lua, "\t\tgroups = {{ {} }},", quoted.join(", "));
             }
             let shell = user.shell.as_deref().unwrap_or("/usr/bin/bash");
             let _ = writeln!(lua, "\t\tshell = {},", lua_string(shell));
@@ -269,7 +285,7 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BootloaderConfig, DiskConfig, User, WholeDisk};
+    use crate::config::{BootloaderConfig, DiskConfig, WholeDisk};
     use crate::disk::{LuksVolume, MountedFs};
 
     /// An encrypted btrfs layout on a UEFI machine.
@@ -330,7 +346,8 @@ mod tests {
         config.users.push(User {
             name: "zaid".to_string(),
             sudo: true,
-            shell: None
+            shell: None,
+            groups: vec!["video".to_string(), "wheel".to_string()]
         });
         let mut credentials = Credentials {
             root_password_hash: Some("$y$j9T$root".to_string()),
@@ -379,7 +396,10 @@ mod tests {
         }
         let zaid = read.users.get("zaid").expect("zaid");
         assert_eq!(zaid.password_hash.as_deref(), Some("$y$j9T$zaid"));
-        assert_eq!(zaid.groups.as_deref(), Some(&["wheel".to_string()][..]));
+        assert_eq!(
+            zaid.groups.as_deref(),
+            Some(&["wheel".to_string(), "video".to_string()][..])
+        );
         assert!(read.users.contains_key("root"));
         assert!(read.groups.contains_key("wheel"));
         assert!(read.services.get("sshd.service").is_some_and(|s| s.enable));

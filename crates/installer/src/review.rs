@@ -457,11 +457,12 @@ pub fn review(
         }
     )];
     for user in &config.users {
-        accounts.push(format!(
-            "{}{}",
-            user.name,
-            if user.sudo { " (sudo)" } else { "" }
-        ));
+        let groups = crate::system_lua::user_groups(user);
+        accounts.push(if groups.is_empty() {
+            user.name.clone()
+        } else {
+            format!("{} (groups: {})", user.name, groups.join(", "))
+        });
     }
     sections.push(Section {
         title: "Accounts".to_string(),
@@ -566,7 +567,8 @@ mod tests {
         config.users.push(User {
             name: "zaid".to_string(),
             sudo: true,
-            shell: None
+            shell: None,
+            groups: Vec::new()
         });
         let machine = Machine {
             uefi: true,
@@ -674,7 +676,7 @@ mod tests {
             "Snapshots of / (into @snapshots): before system changes and",
             "Bootloader: systemd-boot, menu timeout 3 s",
             "root: locked",
-            "zaid (sudo)",
+            "zaid (groups: wheel)",
             "Profile: minimal"
         ] {
             assert!(text.contains(wanted), "{wanted}\n{text}");
