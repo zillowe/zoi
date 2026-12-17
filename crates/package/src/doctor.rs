@@ -237,6 +237,7 @@ pub fn run(
 
     let lua_code = std::fs::read_to_string(package_file)?;
     validate_lua_functions(&lua_code, !package.sources.is_empty(), &mut report);
+    validate_lua_utils(package_file, &lua_code, &mut report);
 
     validate_path_consistency(package_file, &package, &mut report);
 
@@ -537,6 +538,35 @@ fn validate_lua_functions(
              maintainability."
                 .to_string()
         );
+    }
+}
+
+/// Reports each module the recipe loads with `REQUIRE("<name>")` that
+/// cannot be found (see [`zoi_lua::api::lifecycle::resolve_lua_util`]), or
+/// whose name is not a module name. Loading it would only fail once the
+/// build uses it.
+fn validate_lua_utils(
+    package_file: &Path,
+    lua_code: &str,
+    report: &mut DoctorReport
+) {
+    use zoi_lua::api::lifecycle::{
+        LUA_UTILS_DIR, is_lua_util_name, required_lua_util_names,
+        resolve_lua_util
+    };
+    for name in required_lua_util_names(lua_code) {
+        if !is_lua_util_name(&name) {
+            report.errors.push(format!(
+                "REQUIRE(\"{name}\"): not a module name (lowercase letters, \
+                 digits, '-' and '_')."
+            ));
+        } else if resolve_lua_util(package_file, &name).is_none() {
+            report.errors.push(format!(
+                "REQUIRE(\"{name}\"): {LUA_UTILS_DIR}/{name}.lua is neither \
+                 next to the recipe nor at the root of its registry (next to \
+                 repo.yaml)."
+            ));
+        }
     }
 }
 

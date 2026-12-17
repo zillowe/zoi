@@ -29,7 +29,7 @@ Zoi evaluates every `.pkg.lua` to read its metadata, including during `zoi sync`
 - APIs that run commands or change files are unavailable and raise an error if called from top-level code: `cmd`, `zpatch`, `zsed`, the `z*` staging functions (`zcp`, `zlicense`, `zdoc`, `zman`, `zshell`, `zln`, `zchmod`, `zchown`, `zmkdir`, `zrm`), `addPgpKey`, `UTILS.FILE`, `UTILS.DOWNLOAD`, `UTILS.EXTRACT`, `UTILS.MAKE_ARCHIVE`, and `UTILS.FS.copy`/`move`/`chmod`. Call them inside lifecycle functions (`prepare`, `build`, `package`, …), which run with the full API.
 - Read-only helpers stay available: `UTILS.FETCH.*`, `UTILS.PARSE.*`, `UTILS.FS.exists`, `UTILS.ARCHIVE.list`, `verifyHash`, `verifySignature`, `SYSTEM`, `ZOI`, and the registration functions (`metadata`, `dependencies`, …).
 - Builtin libraries and `UTILS` are read-only, so top-level code cannot redefine functions such as `string.trim`.
-- `IMPORT` and `INCLUDE` only accept relative paths inside the package directory.
+- `IMPORT` and `INCLUDE` only accept relative paths inside the package directory; `REQUIRE` only loads modules from `lua-utils` (below).
 
 `cmd` always runs in the build directory Zoi created, never in a directory chosen by the script.
 
@@ -309,6 +309,39 @@ Executes another Lua script located in the same directory. Useful for sharing lo
   contains errors, the entire package will be skipped during `zoi sync` indexing
   and won't be available for installation.
 </Callout>
+
+### `REQUIRE(name)` (Zoi 1.35.7+)
+
+Loads a shared Lua module of the recipe's registry and returns what it returns, usually a table of helper functions. Recipes use it for build steps and helpers that many of them repeat; their metadata stays in the recipe, so it can still be read on its own.
+
+```lua
+-- core/foo/foo.pkg.lua
+local autotools = REQUIRE("autotools")
+
+metadata({ name = "foo", --[[ ... ]] })
+
+function build()
+    autotools.build("foo-" .. version, { "--disable-static" })
+end
+```
+
+```lua
+-- lua-utils/autotools.lua, at the root of the registry
+local M = {}
+
+--- Configures and builds the source tree in `dir`.
+function M.build(dir, flags)
+    cmd(string.format([[cd "%s" && ./configure --prefix=/usr %s && make -j"$(nproc)"]], dir, table.concat(flags or {}, " ")), { check = true })
+end
+
+return M
+```
+
+- **Where:** `lua-utils/<name>.lua` next to the recipe comes first, then the one at the root of the registry the recipe is in (the nearest directory above it with a `repo.yaml`). A name is one plain file name: lowercase letters, digits, `-` and `_`.
+- **Once:** a module runs the first time it is required; later calls return the same value. A module may require other modules.
+- **Environment:** a module runs with the recipe's globals, so its functions can call `cmd`, `zcp` and the rest of the API, and read `ROOT`, `BUILD_DIR` and the other variables of the stage that calls them. Use it from lifecycle functions (`prepare`, `build`, `package`, `test`), not for metadata.
+- **Bundles:** a `.zsa` carries the modules its recipe loads in its own `lua-utils`, so a build from the bundle finds them without the registry.
+- **Installed packages** keep only their recipe. There, and wherever a module cannot be found, `REQUIRE` returns a stand-in that raises an error naming the module as soon as it is used, so reading the recipe's metadata still works. `zoi package doctor` and bundling report a module that cannot be found.
 
 ---
 

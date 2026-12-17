@@ -398,6 +398,14 @@ immediately.
 *INCLUDE*(_file_name_)::
   Execute another Lua script located next to this one.
 
+*REQUIRE*(_name_)::
+  Load the shared module *lua-utils/*_name_*.lua*, from next to the script
+  or else the root of its registry (next to *repo.yaml*), and return what
+  it returns. It runs once per name, with the script's globals. For build
+  steps and helper functions, not metadata. A *.zsa* bundle carries the
+  modules its script loads; where a module is missing (an installed
+  package keeps only its script), a stand-in fails as soon as it is used.
+
 *verifyHash*(_file_, _"algo-hash"_)::
   Verify a file checksum such as `"sha256-<hex>"`. Returns `true` on a
   match and `false` on a mismatch; it does not raise, so check the result

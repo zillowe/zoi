@@ -344,6 +344,13 @@ function IMPORT(filename) end
 ---@param filename string
 function INCLUDE(filename) end
 
+--- Loads a shared module, lua-utils/<name>.lua, from next to the recipe or
+--- the root of its registry, and returns what it returns (once per name).
+--- For build steps and helpers; a missing module fails only when used.
+---@param name string Module name: lowercase letters, digits, '-' and '_'.
+---@return any module
+function REQUIRE(name) end
+
 --- Verifies a file's checksum.
 ---@param file_path string
 ---@param hash_spec string e.g. "sha256-..."

@@ -178,6 +178,12 @@ pub fn run_excluding(
     lua.globals()
         .set("__ZoiReferencedFiles", refs_table)
         .map_err(|e| anyhow!(e.to_string()))?;
+    // The shared modules REQUIRE loads (name -> file), carried in the bundle.
+    let lua_utils_table =
+        lua.create_table().map_err(|e| anyhow!(e.to_string()))?;
+    lua.globals()
+        .set("__ZoiLuaUtils", lua_utils_table)
+        .map_err(|e| anyhow!(e.to_string()))?;
 
     // Setup a mocked environment for metadata and asset discovery
     // We run it twice: once to find local assets, and once to actually run
@@ -293,6 +299,31 @@ pub fn run_excluding(
             files_to_include.insert(val.map_err(|e| anyhow!(e.to_string()))?);
         }
     }
+
+    // The shared modules the recipe loads with REQUIRE, from the registry's
+    // lua-utils: those it loaded (with the modules they load), and those it
+    // names, which must exist. The bundle carries them in its own lua-utils,
+    // where REQUIRE looks first, as a build from the bundle has no registry.
+    let mut lua_utils: Vec<(String, PathBuf)> = Vec::new();
+    for name in zoi_lua::api::lifecycle::required_lua_util_names(&lua_code) {
+        if zoi_lua::api::lifecycle::resolve_lua_util(package_file, &name)
+            .is_none()
+        {
+            return Err(anyhow!(
+                "'{}' requires '{name}', but {}/{name}.lua is neither next to \
+                 it nor at the root of its registry",
+                package_file.display(),
+                zoi_lua::api::lifecycle::LUA_UTILS_DIR
+            ));
+        }
+    }
+    if let Ok(used) = lua.globals().get::<Table>("__ZoiLuaUtils") {
+        for pair in used.pairs::<String, String>() {
+            let (name, path) = pair.map_err(|e| anyhow!(e.to_string()))?;
+            lua_utils.push((name, PathBuf::from(path)));
+        }
+    }
+    lua_utils.sort();
 
     // Collect from __ZoiBuildOperations (zcp/zln with ${pkgluadir})
     if let Ok(ops) = lua.globals().get::<Table>("__ZoiBuildOperations") {
@@ -558,6 +589,19 @@ pub fn run_excluding(
                 }
             }
         }
+    }
+
+    // Shared modules from the registry's lua-utils. One already in the
+    // package directory was included with it.
+    let canonical_pkg_dir = fs::canonicalize(pkg_dir)?;
+    for (name, path) in &lua_utils {
+        if path.starts_with(&canonical_pkg_dir) {
+            continue;
+        }
+        let rel =
+            format!("{}/{name}.lua", zoi_lua::api::lifecycle::LUA_UTILS_DIR);
+        tar_builder.append_path_with_name(path, &rel)?;
+        println!("  Included shared: {rel}");
     }
 
     // Include fetched files from BUILD_DIR. They are counted, not listed:

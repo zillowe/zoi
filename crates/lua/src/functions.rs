@@ -73,6 +73,7 @@ const METADATA_MUTABLE_GLOBALS: &[&str] = &[
     "__ZoiPackageHooks",
     "__ZoiPackageService",
     "__ZoiReferencedFiles",
+    "__ZoiLuaUtils",
     "__ZoiBuildOperations",
     "__ZoiUninstallOperations",
     "__ZoiPackageShells"
@@ -522,6 +523,7 @@ fn add_apis(
         let path = std::path::Path::new(path_str);
         api::lifecycle::add_import_util(lua, path)?;
         api::lifecycle::add_include_util(lua, path)?;
+        api::lifecycle::add_require_util(lua, path)?;
     }
 
     Ok(())

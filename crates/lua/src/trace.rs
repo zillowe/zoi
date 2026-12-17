@@ -359,12 +359,13 @@ const VOLATILE_GLOBALS: &[&str] = &[
     "verifySignature",
     "IMPORT",
     "INCLUDE",
+    "REQUIRE",
     "print"
 ];
 
 /// Records every call that reads the host, the network or the clock as
 /// volatile: the `UTILS` helpers (except the pure parsers), the hash and
-/// signature checks, `IMPORT`/`INCLUDE`, `print` (an evaluation that
+/// signature checks, `IMPORT`/`INCLUDE`/`REQUIRE`, `print` (an evaluation that
 /// prints must print again) and `os`/`math.random`.
 ///
 /// # Errors

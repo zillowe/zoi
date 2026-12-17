@@ -938,7 +938,7 @@ To create a source bundle (`.zsa`), use the `bundle` command:
 zoi package bundle /path/to/your-package.pkg.lua
 ```
 
-A bundle holds the `.pkg.lua`, the files next to it (and in its subdirectories), the files it references through `INCLUDE`, `IMPORT` and `${pkgluadir}`, and whatever `prepare()` fetched. Hidden files (starting with `.`) and what earlier builds left there are left out: `.zpa`, `.zsa` and `.zdelta` archives with their `.files`, `.hash`, `.size` and `.sig` sidecars, and the build's output directory when it sits inside the package directory. Exclude anything else with `.zoiignore` (below).
+A bundle holds the `.pkg.lua`, the files next to it (and in its subdirectories), the files it references through `INCLUDE`, `IMPORT` and `${pkgluadir}`, the shared modules it loads with `REQUIRE` (in its `lua-utils`), and whatever `prepare()` fetched. Hidden files (starting with `.`) and what earlier builds left there are left out: `.zpa`, `.zsa` and `.zdelta` archives with their `.files`, `.hash`, `.size` and `.sig` sidecars, and the build's output directory when it sits inside the package directory. Exclude anything else with `.zoiignore` (below).
 
 `prepare()` runs while the bundle is made, once for the whole package: without a sub-package (`args.sub` is nil), with `ZOI.VERSION` and the build type set. Without `--type`, the type is picked as `zoi package build` picks it (`pre-compiled`, then `source`, then the first listed).
 
