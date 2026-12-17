@@ -26,6 +26,8 @@ pub mod hardware;
 pub mod install;
 /// Partitioning by hand in cfdisk, and giving the partitions a use.
 pub mod manual;
+/// GPT partition types.
+pub mod parttype;
 /// What an installation will do, and the checks before it starts.
 pub mod review;
 /// Running (or showing, in a dry run) the installation's steps.

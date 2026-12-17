@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
 use crate::config::{Bootloader, Filesystem, RaidLevel, Unlock, WholeDisk};
+use crate::parttype;
 use crate::run::Runner;
 
 /// A disk the installer can use.
@@ -375,20 +376,6 @@ pub fn btrfs_options(subvolume: &str, compress: bool) -> String {
     }
 }
 
-/// GPT partition type of a Linux root partition on x86-64.
-pub(crate) const ROOT_TYPE: &str = "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709";
-
-/// GPT partition type of a `/home` partition.
-pub(crate) const HOME_TYPE: &str = "933AC7E1-2EB4-4F13-B844-0E14E2AEF915";
-
-/// GPT partition type of a BIOS boot partition (GRUB's core image): the
-/// bytes of "Hah!IdontNeedEFI", in GUID form.
-pub(crate) const BIOS_BOOT_TYPE: &str = "21686148-6449-6E6F-744E-656564454649";
-
-/// GPT partition type of an extended boot partition (a FAT `/boot`
-/// besides the ESP, here for Limine on BIOS).
-pub(crate) const XBOOTLDR_TYPE: &str = "BC13C2FF-59E6-4262-A352-B275FD6F7172";
-
 /// What a partition the installer creates is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionRole {
@@ -428,16 +415,13 @@ pub const MIN_HOME_GIB: u64 = 1;
 /// The LVM volume group the installer creates.
 pub const VOLUME_GROUP: &str = "zoios";
 
-/// GPT partition type of an LVM physical volume.
-pub(crate) const LVM_TYPE: &str = "E6D6D379-F507-44C2-A23C-238F2A3DF928";
-
-/// GPT partition type of a Linux RAID member.
-pub(crate) const RAID_TYPE: &str = "A19D880F-05FC-4D3B-A006-743F0F84911E";
-
 /// The sfdisk script of a `/home` disk: one partition.
 #[must_use]
 pub fn home_disk_script() -> String {
-    format!("label: gpt\ntype={HOME_TYPE}, name=\"home\"\n")
+    format!(
+        "label: gpt\ntype={}, name=\"home\"\n",
+        parttype::sfdisk(parttype::HOME)
+    )
 }
 
 /// Room GPT needs besides the partitions (its two tables and alignment),
@@ -515,13 +499,18 @@ pub fn partition_plan(
     let mut bios_boot = None;
     let mut fat_boot = None;
     if uefi {
-        fat_boot =
-            Some(add(&mut script, Some(1024), "U", "ESP", PartitionRole::Esp));
+        fat_boot = Some(add(
+            &mut script,
+            Some(1024),
+            &parttype::sfdisk(parttype::ESP),
+            "ESP",
+            PartitionRole::Esp
+        ));
     } else {
         bios_boot = Some(add(
             &mut script,
             Some(1),
-            BIOS_BOOT_TYPE,
+            &parttype::sfdisk(parttype::BIOS_BOOT),
             "BIOS boot",
             PartitionRole::BiosBoot
         ));
@@ -530,7 +519,7 @@ pub fn partition_plan(
             fat_boot = Some(add(
                 &mut script,
                 Some(1024),
-                XBOOTLDR_TYPE,
+                &parttype::sfdisk(parttype::XBOOTLDR),
                 "boot",
                 PartitionRole::FatBoot
             ));
@@ -540,29 +529,42 @@ pub fn partition_plan(
     let mut home = None;
     if disk.lvm {
         // The logical volumes divide it.
-        root = add(&mut script, None, LVM_TYPE, "lvm", PartitionRole::Lvm);
+        root = add(
+            &mut script,
+            None,
+            &parttype::sfdisk(parttype::LVM),
+            "lvm",
+            PartitionRole::Lvm
+        );
     } else if separate_home {
         root = add(
             &mut script,
             Some(disk.root_size_gib.saturating_mul(1024)),
-            ROOT_TYPE,
+            &parttype::sfdisk(parttype::ROOT),
             "root",
             PartitionRole::Root
         );
         home = Some(add(
             &mut script,
             None,
-            HOME_TYPE,
+            &parttype::sfdisk(parttype::HOME),
             "home",
             PartitionRole::Home
         ));
     } else {
-        root = add(&mut script, None, ROOT_TYPE, "root", PartitionRole::Root);
+        root = add(
+            &mut script,
+            None,
+            &parttype::sfdisk(parttype::ROOT),
+            "root",
+            PartitionRole::Root
+        );
     }
     // mdadm's members are RAID partitions, whatever they hold.
     if disk.raid.is_some_and(RaidLevel::is_md) {
-        for kind in [ROOT_TYPE, HOME_TYPE, LVM_TYPE] {
-            script = script.replace(kind, RAID_TYPE);
+        let raid = parttype::sfdisk(parttype::RAID);
+        for kind in [parttype::ROOT, parttype::HOME, parttype::LVM] {
+            script = script.replace(&parttype::sfdisk(kind), &raid);
         }
     }
     PartitionPlan {
@@ -1466,7 +1468,9 @@ mod tests {
         // A GUID's first three fields are stored little-endian, the rest as
         // written: GRUB's BIOS boot partition type spells "Hah!IdontNeedEFI".
         let mut bytes = Vec::new();
-        for (i, field) in BIOS_BOOT_TYPE.split('-').enumerate() {
+        for (i, field) in
+            parttype::sfdisk(parttype::BIOS_BOOT).split('-').enumerate()
+        {
             let mut group: Vec<u8> = (0..field.len())
                 .step_by(2)
                 .map(|at| {
@@ -1545,7 +1549,10 @@ mod tests {
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         let script = &plan.script;
         assert!(
-            script.starts_with("label: gpt\nsize=1024MiB, type=U"),
+            script.starts_with(
+                "label: gpt\nsize=1024MiB, \
+                 type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+            ),
             "{script}"
         );
         assert!(script.contains("size=30720MiB"), "{script}");
@@ -1558,7 +1565,11 @@ mod tests {
         );
         disk.filesystem = Filesystem::Btrfs;
         let plan = partition_plan(&disk, false, Bootloader::Grub);
-        assert!(plan.script.contains(BIOS_BOOT_TYPE), "{}", plan.script);
+        assert!(
+            plan.script.contains(&parttype::sfdisk(parttype::BIOS_BOOT)),
+            "{}",
+            plan.script
+        );
         assert_eq!((plan.bios_boot, plan.fat_boot), (Some(1), None));
         assert_eq!(plan.home, None, "btrfs keeps /home in a subvolume");
         // Limine on BIOS: its stage 2 partition, then a FAT /boot.
@@ -1567,7 +1578,11 @@ mod tests {
             (plan.bios_boot, plan.fat_boot, plan.root),
             (Some(1), Some(2), 3)
         );
-        assert!(plan.script.contains(XBOOTLDR_TYPE), "{}", plan.script);
+        assert!(
+            plan.script.contains(&parttype::sfdisk(parttype::XBOOTLDR)),
+            "{}",
+            plan.script
+        );
         assert_eq!(fat_boot_mount(false, Bootloader::Limine), Some("/boot"));
         assert_eq!(fat_boot_mount(true, Bootloader::Grub), Some("/boot/efi"));
         assert_eq!(fat_boot_mount(false, Bootloader::Grub), None);
@@ -1615,7 +1630,11 @@ mod tests {
         };
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         assert_eq!((plan.root, plan.home), (2, None));
-        assert!(plan.script.contains(LVM_TYPE), "{}", plan.script);
+        assert!(
+            plan.script.contains(&parttype::sfdisk(parttype::LVM)),
+            "{}",
+            plan.script
+        );
         // The ESP, then / and at least 1 GiB of /home in the volume group.
         assert_eq!(plan.required_bytes(), (1024 + 30_720 + 1024 + 2) << 20);
     }

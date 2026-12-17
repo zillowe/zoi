@@ -20,58 +20,40 @@ use crate::config::{
     Bootloader, Filesystem, ManualLayout, ManualMount, ManualPartition
 };
 use crate::disk::{self, FatMount, Layout, MountedFs};
+use crate::parttype::{BIOS_BOOT, ESP, HOME, ROOT, ROOT_NAME, SWAP, XBOOTLDR};
 use crate::review::{Finding, Severity, gib};
 use crate::run::Runner;
-
-/// GPT partition type of a BIOS boot partition.
-const BIOS_BOOT: &str = disk::BIOS_BOOT_TYPE;
-
-/// GPT partition type of an EFI system partition.
-const ESP: &str = crate::beside::ESP_TYPE;
-
-/// GPT partition type of an XBOOTLDR partition.
-const XBOOTLDR: &str = disk::XBOOTLDR_TYPE;
-
-/// GPT partition type of a Linux root partition on x86-64.
-const ROOT: &str = disk::ROOT_TYPE;
-
-/// GPT partition type of a `/home` partition.
-const HOME: &str = disk::HOME_TYPE;
-
-/// GPT partition type of a swap partition.
-const SWAP: &str = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F";
 
 /// The smallest ESP that holds kernels, in bytes.
 const ESP_KERNELS: u64 = 512 << 20;
 
 /// Whether `partition`'s type is `kind`.
-fn is(partition: &TablePartition, kind: &str) -> bool {
-    partition.kind.eq_ignore_ascii_case(kind)
+fn is(partition: &TablePartition, kind: uuid::Uuid) -> bool {
+    crate::parttype::is(&partition.kind, kind)
 }
 
 /// The name cfdisk shows for a partition type.
 #[must_use]
 pub fn type_name(kind: &str) -> &'static str {
-    const NAMES: &[(&str, &str)] = &[
+    use crate::parttype as types;
+    let names = [
         (ESP, "EFI System"),
         (BIOS_BOOT, "BIOS boot"),
         (XBOOTLDR, "Linux extended boot"),
-        (ROOT, "Linux root (x86-64)"),
+        (ROOT, ROOT_NAME),
         (HOME, "Linux home"),
         (SWAP, "Linux swap"),
-        ("0FC63DAF-8483-4772-8E79-3D69D8477DE4", "Linux filesystem"),
-        ("E6D6D379-F507-44C2-A23C-238F2A3DF928", "Linux LVM"),
-        ("A19D880F-05FC-4D3B-A006-743F0F84911E", "Linux RAID"),
-        (
-            "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
-            "Microsoft basic data"
-        ),
-        ("E3C9E316-0B5C-4DB8-817D-F92DF00215AE", "Microsoft reserved"),
-        ("DE94BBA4-06D1-4D40-A16A-BFD50179D6AC", "Windows recovery")
+        (types::LINUX_FS, "Linux filesystem"),
+        (types::LVM, "Linux LVM"),
+        (types::RAID, "Linux RAID"),
+        (types::LUKS, "Linux LUKS"),
+        (types::MICROSOFT_BASIC, "Microsoft basic data"),
+        (types::MICROSOFT_RESERVED, "Microsoft reserved"),
+        (types::WINDOWS_RECOVERY, "Windows recovery")
     ];
-    NAMES
+    names
         .iter()
-        .find(|(guid, _)| guid.eq_ignore_ascii_case(kind))
+        .find(|(guid, _)| crate::parttype::is(kind, *guid))
         .map_or("other", |(_, name)| name)
 }
 
@@ -228,7 +210,7 @@ pub fn instructions(situation: &Situation<'_>) -> String {
         &mut text,
         format!(
             "[New] 8G or more (Enter takes all the free space), [Type] \
-             \"Linux root (x86-64)\": /{}.",
+             \"{ROOT_NAME}\": /{}.",
             if situation.encrypt {
                 " (leave it unformatted: the installer encrypts it with LUKS2)"
             } else {
@@ -307,9 +289,10 @@ fn known_filesystem(fstype: &str) -> Option<Filesystem> {
 /// The uses the partition types of `details` suggest, with `bootloader`:
 /// "EFI System" for the ESP (`/boot`, `/efi` beside an XBOOTLDR `/boot`,
 /// or `/boot/efi` with GRUB), "Linux extended boot" for `/boot`, "Linux
-/// root (x86-64)" for `/`, "Linux home" and "Linux swap". A partition with
-/// no filesystem is to be formatted; one with a filesystem is kept, but
-/// `/`, which is formatted unless encryption is off and it holds data.
+/// root" of this architecture for `/`, "Linux home" and "Linux swap". A
+/// partition with no filesystem is to be formatted; one with a filesystem is
+/// kept, but `/`, which is formatted unless encryption is off and it holds
+/// data.
 #[must_use]
 pub fn prefill(details: &DiskDetails, bootloader: Bootloader) -> ManualLayout {
     let table = &details.table;
@@ -412,11 +395,10 @@ pub fn validate(
         assigned.iter().find(|(p, _)| p.mount == mount).copied()
     };
     match at(ManualMount::Root) {
-        None => found.push(error(
-            "give one partition the mount point / (in cfdisk, of type \"Linux \
-             root (x86-64)\")"
-                .to_string()
-        )),
+        None => found.push(error(format!(
+            "give one partition the mount point / (in cfdisk, of type \
+             \"{ROOT_NAME}\")"
+        ))),
         Some((_, part))
             if table.bytes(part.size) < disk::MIN_ROOT_GIB << 30 =>
         {
@@ -905,7 +887,7 @@ mod tests {
             "1. [New] 1G, [Type] \"EFI System\" (the ESP; it holds the \
              kernels)",
             "2. [New] 8G or more",
-            "\"Linux root (x86-64)\"",
+            ROOT_NAME,
             "\"Linux home\"",
             "\"Linux swap\"",
             "[Write] saves the table (type \"yes\")",
@@ -989,7 +971,11 @@ mod tests {
             grub.partitions.first().map(|p| p.mount),
             Some(ManualMount::BootEfi)
         );
-        assert_eq!(type_name(SWAP), "Linux swap");
+        assert_eq!(type_name(&crate::parttype::sfdisk(SWAP)), "Linux swap");
+        assert_eq!(
+            type_name("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"),
+            "Microsoft basic data"
+        );
         assert_eq!(type_name("0000"), "other");
     }
 

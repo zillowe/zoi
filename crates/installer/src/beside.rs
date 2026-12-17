@@ -27,14 +27,8 @@ use crate::config::{Bootloader, Filesystem, WholeDisk};
 use crate::disk::{
     MIN_HOME_GIB, MIN_ROOT_GIB, OtherLoader, PartitionRole, PlannedPartition
 };
+use crate::parttype;
 use crate::run::Runner;
-
-/// GPT partition type of an EFI system partition.
-pub const ESP_TYPE: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
-
-/// GPT partition type of an extended boot loader partition (XBOOTLDR), as
-/// the Discoverable Partitions Specification and util-linux name it.
-pub const XBOOTLDR_TYPE: &str = crate::disk::XBOOTLDR_TYPE;
 
 /// The size of a new XBOOTLDR `/boot`, in MiB.
 const XBOOTLDR_MIB: u64 = 1024;
@@ -191,7 +185,7 @@ impl PartitionTable {
     pub fn esp(&self) -> Option<&TablePartition> {
         self.partitions
             .iter()
-            .find(|p| p.kind.eq_ignore_ascii_case(ESP_TYPE))
+            .find(|p| parttype::is(&p.kind, parttype::ESP))
     }
 
     /// The `count` lowest partition numbers no partition uses.
@@ -295,37 +289,28 @@ pub fn plan(
         disk.separate_home && disk.filesystem != Filesystem::Btrfs;
     let lvm = disk.lvm;
     // The fixed sizes, then what takes the rest.
-    let mut wanted: Vec<(Option<u64>, PartitionRole, &str, &str)> = Vec::new();
+    let mut wanted: Vec<(Option<u64>, PartitionRole, uuid::Uuid, &str)> =
+        Vec::new();
     if xbootldr {
         wanted.push((
             Some(XBOOTLDR_MIB),
             PartitionRole::FatBoot,
-            XBOOTLDR_TYPE,
+            parttype::XBOOTLDR,
             "boot"
         ));
     }
     if lvm {
-        wanted.push((None, PartitionRole::Lvm, crate::disk::LVM_TYPE, "lvm"));
+        wanted.push((None, PartitionRole::Lvm, parttype::LVM, "lvm"));
     } else if separate_home {
         wanted.push((
             Some(disk.root_size_gib.saturating_mul(1024)),
             PartitionRole::Root,
-            crate::disk::ROOT_TYPE,
+            parttype::ROOT,
             "root"
         ));
-        wanted.push((
-            None,
-            PartitionRole::Home,
-            crate::disk::HOME_TYPE,
-            "home"
-        ));
+        wanted.push((None, PartitionRole::Home, parttype::HOME, "home"));
     } else {
-        wanted.push((
-            None,
-            PartitionRole::Root,
-            crate::disk::ROOT_TYPE,
-            "root"
-        ));
+        wanted.push((None, PartitionRole::Root, parttype::ROOT, "root"));
     }
     let fixed_mib: u64 = wanted.iter().filter_map(|w| w.0).sum();
     let rest_min_mib = if separate_home {
@@ -358,8 +343,8 @@ pub fn plan(
             .map_or(region_end - cursor, |mib| table.sectors_of_mib(mib));
         let _ = writeln!(
             script,
-            "{node} : start={cursor}, size={sectors}, type={kind}, \
-             name=\"{name}\""
+            "{node} : start={cursor}, size={sectors}, type={}, name=\"{name}\"",
+            parttype::sfdisk(*kind)
         );
         partitions.push(NewPartition {
             node,

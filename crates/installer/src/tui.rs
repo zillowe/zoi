@@ -2102,7 +2102,7 @@ impl Guided<'_> {
                 )
             )?
         };
-        let is_esp = part.kind.eq_ignore_ascii_case(crate::beside::ESP_TYPE);
+        let is_esp = crate::parttype::is(&part.kind, crate::parttype::ESP);
         let loaders =
             crate::beside::other_loaders(&details.esp_files, &self.distro.id);
         let format_anyway = format

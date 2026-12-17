@@ -655,11 +655,13 @@ fn manual_lines(
                         .filesystem
                         .map_or("ext4", Filesystem::name)
                         .to_string(),
-                    _ if part.kind.eq_ignore_ascii_case(
-                        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
-                    ) || part
-                        .kind
-                        .eq_ignore_ascii_case(disk::XBOOTLDR_TYPE) =>
+                    _ if crate::parttype::is(
+                        &part.kind,
+                        crate::parttype::ESP
+                    ) || crate::parttype::is(
+                        &part.kind,
+                        crate::parttype::XBOOTLDR
+                    ) =>
                     {
                         "FAT32".to_string()
                     }

@@ -212,7 +212,7 @@ fn bios_boot_partition(disk: &str) -> Option<u32> {
         let number = fields.next()?.parse().ok()?;
         fields
             .next()
-            .filter(|t| t.eq_ignore_ascii_case(crate::disk::BIOS_BOOT_TYPE))
+            .filter(|t| crate::parttype::is(t, crate::parttype::BIOS_BOOT))
             .map(|_| number)
     })
 }
