@@ -24,6 +24,8 @@ pub mod distro;
 pub mod hardware;
 /// The installation itself.
 pub mod install;
+/// Partitioning by hand in cfdisk, and giving the partitions a use.
+pub mod manual;
 /// What an installation will do, and the checks before it starts.
 pub mod review;
 /// Running (or showing, in a dry run) the installation's steps.

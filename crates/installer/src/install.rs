@@ -384,6 +384,19 @@ fn set_up_disks(
                 &options.target
             )
         }
+        Some(DiskConfig::Manual(manual)) => {
+            let details =
+                crate::beside::inspect(&manual.device, !runner.dry_run())?;
+            crate::manual::set_up(
+                runner,
+                manual,
+                &details,
+                credentials.encryption_password.as_deref(),
+                config.swap == Swap::File,
+                &distro.id,
+                &options.target
+            )
+        }
         Some(DiskConfig::PreMounted) => {
             runner.stage(&format!(
                 "Using the filesystems mounted at {}",

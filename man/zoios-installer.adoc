@@ -160,7 +160,8 @@ fails, the target is left mounted to look at.
 "ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
 "encrypt": false, "compress": true, "lvm": false, "raid": null,
 "raid_disks": [], "home_disk": null}`, `{"mode": "beside",
-...}` with the same fields, or `{"mode": "pre_mounted"}`; *compress* (default true) mounts btrfs with
+...}` with the same fields, `{"mode": "manual", ...}` (see *Partitioning
+manually*), or `{"mode": "pre_mounted"}`; *compress* (default true) mounts btrfs with
 `compress=zstd`. With *lvm*, one partition fills the rest of the disk as an
 LVM physical volume (inside LUKS when encrypted, as *cryptlvm*) in the
 volume group *zoios*, with the logical volumes *root* and, for a separate
@@ -216,6 +217,48 @@ once the packages' hooks have run; others are created.
 
 An installation needs a disk setup, a bootloader, and a root password or a
 user who may use sudo.
+
+== Partitioning manually
+
+The *Partition manually (cfdisk)* disk mode first shows what to make on
+the chosen disk for this machine and these choices: a GPT (cfdisk asks
+for the label type on an empty disk: choose *gpt*); on UEFI an "EFI
+System" partition (1 GiB when it holds the kernels, 512 MiB with GRUB),
+or the existing one kept, with a 1 GiB "Linux extended boot" partition
+for _/boot_ when it is too small (systemd-boot); on BIOS a 1 MiB "BIOS
+boot" partition; "Linux root (x86-64)" for _/_ (8 GiB or more); optionally
+"Linux home" and "Linux swap"; an unencrypted _/boot_ for GRUB beside an
+encrypted _/_; and, when other systems are on the disk, to use free space
+only and shrink Windows from Windows. It lists the cfdisk keys: *New*,
+*Type*, *Write* (typing "yes") and *Quit*.
+
+cfdisk then runs with the installer's screen put aside (it comes back
+whatever cfdisk does; without cfdisk on the live system, partition from
+another console). The table is read again (*partprobe*, *udevadm settle*,
+*sfdisk --json*), and each partition is shown with its size, type,
+filesystem and label, to be given a use: _/_, _/boot_, _/efi_,
+_/boot/efi_, _/home_, swap or none, a filesystem for _/_ and _/home_, and
+whether to format it. The uses are guessed from the partition types, and
+cfdisk can be opened again. The layout is then checked: exactly one _/_;
+on UEFI the "EFI System" partition at _/boot_ (systemd-boot, Limine),
+_/efi_ (systemd-boot, with a "Linux extended boot" _/boot_) or _/boot/efi_
+(GRUB), FAT, with room for kernels at _/boot_, and never formatted while
+it holds other systems' loaders unless that is confirmed; a "BIOS boot"
+partition for GRUB or Limine in BIOS mode; sizes; no partition used
+twice; and a warning for each filesystem a format erases. The review
+lists every partition as FORMAT, keep or unused, and typing the disk's
+name confirms formatting.
+
+Manual layouts are plain filesystems, with LUKS2 on _/_ if asked (it is
+then formatted); LVM and RAID are set up by *Use a whole disk*. In
+*zoios-install.json* the layout is `{"mode": "manual", "device":
+"/dev/vda", "encrypt": false, "unlock": "passphrase", "compress": true,
+"partitions": [{"partition": "PARTUUID=...", "mount": "/", "filesystem":
+"ext4", "format": true}, ...]}`: *partition* is `PARTUUID=<uuid>` (kept
+when partitions are renumbered) or a device path; *mount* is `/`, `/boot`,
+`/efi`, `/boot/efi`, `/home` or `swap`; *filesystem* is for `/`, `/home`
+and a non-FAT `/boot`; *format_anyway* allows formatting an ESP holding
+other systems' loaders.
 
 == Distribution definition
 

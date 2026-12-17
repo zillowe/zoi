@@ -114,7 +114,104 @@ pub enum DiskConfig {
     Beside(WholeDisk),
     /// Use filesystems the user prepared and mounted at the mount point
     /// (archinstall's "pre-mounted configuration").
-    PreMounted
+    PreMounted,
+    /// Partitions the user made (in cfdisk), each given a use: see
+    /// [`crate::manual`].
+    Manual(ManualLayout)
+}
+
+/// Partitions made by hand, and what each is for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManualLayout {
+    /// The disk they are on.
+    pub device: String,
+    /// The partitions given a use; the others are left alone.
+    #[serde(default)]
+    pub partitions: Vec<ManualPartition>,
+    /// Encrypt `/` with LUKS2 (it is then formatted); the passphrase is in
+    /// [`Credentials`].
+    #[serde(default)]
+    pub encrypt: bool,
+    /// What else unlocks `/` at boot, besides the passphrase.
+    #[serde(default)]
+    pub unlock: Unlock,
+    /// Compress a btrfs `/` and `/home` with zstd.
+    #[serde(default = "yes")]
+    pub compress: bool
+}
+
+/// A partition made by hand, given a use.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManualPartition {
+    /// `PARTUUID=<uuid>` (stays right when partitions are renumbered) or a
+    /// device path (`/dev/sda2`).
+    pub partition: String,
+    /// What it is for.
+    pub mount: ManualMount,
+    /// The filesystem of `/`, `/home` or a non-FAT `/boot` (an ESP and an
+    /// XBOOTLDR `/boot` are FAT, swap is swap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<Filesystem>,
+    /// Create the filesystem, erasing what it holds; else use it as it is.
+    #[serde(default)]
+    pub format: bool,
+    /// Format it even though it holds other systems' boot loaders (an ESP).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub format_anyway: bool
+}
+
+/// What a partition made by hand is for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ManualMount {
+    /// `/`.
+    #[serde(rename = "/")]
+    Root,
+    /// `/boot`: the ESP, an XBOOTLDR partition, or (GRUB) any filesystem.
+    #[serde(rename = "/boot")]
+    Boot,
+    /// `/efi`: the ESP beside an XBOOTLDR `/boot`.
+    #[serde(rename = "/efi")]
+    Efi,
+    /// `/boot/efi`: the ESP, with GRUB.
+    #[serde(rename = "/boot/efi")]
+    BootEfi,
+    /// `/home`.
+    #[serde(rename = "/home")]
+    Home,
+    /// Swap space.
+    #[serde(rename = "swap")]
+    Swap
+}
+
+impl ManualMount {
+    /// Every use, in the order offered.
+    pub const ALL: [Self; 6] = [
+        Self::Root,
+        Self::Boot,
+        Self::Efi,
+        Self::BootEfi,
+        Self::Home,
+        Self::Swap
+    ];
+
+    /// Its mount point (`swap` for swap).
+    #[must_use]
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Root => "/",
+            Self::Boot => "/boot",
+            Self::Efi => "/efi",
+            Self::BootEfi => "/boot/efi",
+            Self::Home => "/home",
+            Self::Swap => "swap"
+        }
+    }
+
+    /// Whether the partition needs a filesystem chosen.
+    #[must_use]
+    pub fn takes_filesystem(self) -> bool {
+        matches!(self, Self::Root | Self::Home)
+    }
 }
 
 impl DiskConfig {
@@ -124,7 +221,7 @@ impl DiskConfig {
     pub fn layout(&self) -> Option<&WholeDisk> {
         match self {
             Self::WholeDisk(disk) | Self::Beside(disk) => Some(disk),
-            Self::PreMounted => None
+            Self::PreMounted | Self::Manual(_) => None
         }
     }
 
@@ -132,7 +229,7 @@ impl DiskConfig {
     pub fn layout_mut(&mut self) -> Option<&mut WholeDisk> {
         match self {
             Self::WholeDisk(disk) | Self::Beside(disk) => Some(disk),
-            Self::PreMounted => None
+            Self::PreMounted | Self::Manual(_) => None
         }
     }
 }
@@ -231,6 +328,120 @@ impl RaidLevel {
             Self::Raid10 => "RAID10 (striped mirrors)",
             Self::BtrfsRaid1 => "btrfs RAID1 (btrfs mirrors data and metadata)"
         }
+    }
+}
+
+impl ManualLayout {
+    /// The partition given `mount`, if one is.
+    #[must_use]
+    pub fn at(&self, mount: ManualMount) -> Option<&ManualPartition> {
+        self.partitions.iter().find(|p| p.mount == mount)
+    }
+
+    /// What is wrong with it, without looking at the disk (see
+    /// [`crate::manual::validate`] for that).
+    fn problems(
+        &self,
+        credentials: &Credentials,
+        distro: &Distro,
+        bootloader: Option<&BootloaderConfig>
+    ) -> Vec<String> {
+        let mut problems = Vec::new();
+        if !self.device.starts_with("/dev/") || !plain_path(&self.device) {
+            problems.push(format!(
+                "'{}' is not a disk device path (/dev/...)",
+                self.device
+            ));
+        }
+        for part in &self.partitions {
+            let id = &part.partition;
+            let ok = match id.strip_prefix("PARTUUID=") {
+                Some(uuid) => {
+                    !uuid.is_empty()
+                        && uuid
+                            .chars()
+                            .all(|c| c.is_ascii_hexdigit() || c == '-')
+                }
+                None => id.starts_with("/dev/") && plain_path(id)
+            };
+            if !ok {
+                problems.push(format!(
+                    "'{id}' is neither PARTUUID=<uuid> nor a /dev path"
+                ));
+            }
+            if part.mount.takes_filesystem() && part.filesystem.is_none() {
+                problems.push(format!(
+                    "choose a filesystem for {}",
+                    part.mount.path()
+                ));
+            }
+        }
+        let roots = self
+            .partitions
+            .iter()
+            .filter(|p| p.mount == ManualMount::Root)
+            .count();
+        if roots != 1 {
+            problems.push(
+                "give exactly one partition the mount point /".to_string()
+            );
+        }
+        for mount in ManualMount::ALL {
+            if mount != ManualMount::Swap
+                && self.partitions.iter().filter(|p| p.mount == mount).count()
+                    > 1
+            {
+                problems.push(format!(
+                    "{} is given to more than one partition",
+                    mount.path()
+                ));
+            }
+        }
+        let mut ids: Vec<&str> = self
+            .partitions
+            .iter()
+            .map(|p| p.partition.as_str())
+            .collect();
+        ids.sort_unstable();
+        if ids.windows(2).any(|w| w.first() == w.get(1)) {
+            problems.push("a partition is given two uses".to_string());
+        }
+        if self.encrypt {
+            if credentials
+                .encryption_password
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                problems.push("disk encryption needs a passphrase".to_string());
+            }
+            if self.at(ManualMount::Root).is_some_and(|p| !p.format) {
+                problems.push(
+                    "encrypting / formats it: set it to be formatted"
+                        .to_string()
+                );
+            }
+            if bootloader.is_some_and(|b| b.kind == Bootloader::Grub)
+                && self.at(ManualMount::Boot).is_none()
+            {
+                problems.push(
+                    "GRUB cannot read /boot from an encrypted /: give a \
+                     partition the mount point /boot, or choose systemd-boot"
+                        .to_string()
+                );
+            }
+        }
+        if let Some(feature) = self.unlock.feature() {
+            if !self.encrypt {
+                problems.push(format!("{feature} unlocking needs encryption"));
+            }
+            if !distro.features.contains_key(feature) {
+                problems.push(format!(
+                    "{} does not support {feature} unlocking",
+                    distro.name
+                ));
+            }
+        }
+        problems
     }
 }
 
@@ -708,6 +919,13 @@ impl InstallConfig {
                 }
             }
             Some(DiskConfig::PreMounted) => {}
+            Some(DiskConfig::Manual(manual)) => {
+                problems.extend(manual.problems(
+                    credentials,
+                    distro,
+                    self.bootloader.as_ref()
+                ));
+            }
         }
         match &self.bootloader {
             None => problems.push("choose a bootloader".to_string()),

@@ -326,7 +326,7 @@ pub struct OtherLoader {
 
 /// The UUID of the filesystem or LUKS header on `device`; a placeholder in
 /// a dry run, where nothing was created.
-fn uuid_of(runner: &Runner, device: &str) -> Result<String> {
+pub(crate) fn uuid_of(runner: &Runner, device: &str) -> Result<String> {
     if runner.dry_run() {
         return Ok(format!("<UUID of {device}>"));
     }
@@ -590,7 +590,7 @@ impl PartitionPlan {
 }
 
 /// Creates a filesystem of type `fs` labelled `label` on `device`.
-fn mkfs(
+pub(crate) fn mkfs(
     runner: &mut Runner,
     fs: Filesystem,
     label: &str,
@@ -612,7 +612,7 @@ fn mkfs(
 
 /// Opens `partition` as LUKS2 volume `name` after formatting it with
 /// `passphrase`. Returns the volume's device and its LUKS details.
-fn luks(
+pub(crate) fn luks(
     runner: &mut Runner,
     partition: &str,
     name: &str,
@@ -647,7 +647,7 @@ fn luks(
 
 /// Enrolls `unlock` (a TPM2 or FIDO2 key) into the LUKS volume on
 /// `partition`, which `passphrase` opens.
-fn enroll(
+pub(crate) fn enroll(
     runner: &mut Runner,
     partition: &str,
     unlock: Unlock,
@@ -1038,34 +1038,18 @@ pub fn format_and_mount(
 
     runner.stage(&format!("Mounting at {target_str}"));
     if disk.filesystem == Filesystem::Btrfs {
-        runner.run("mount", &[&root_device, &target_str])?;
-        let mut subvolumes = btrfs_subvolumes(swap_file);
-        // /home on a filesystem of its own needs no subvolume.
-        if home_device.is_some() {
-            subvolumes.retain(|(_, mount)| *mount != "/home");
-        }
-        for (subvolume, _) in &subvolumes {
-            runner.run(
-                "btrfs",
-                &["subvolume", "create", &format!("{target_str}/{subvolume}")]
-            )?;
-        }
-        runner.run("umount", &[&target_str])?;
-        for (subvolume, mount) in &subvolumes {
-            let dir = format!("{}{}", target_str.trim_end_matches('/'), mount);
-            let options = btrfs_options(subvolume, disk.compress);
-            if *mount != "/" {
-                runner.run("mkdir", &["-p", &dir])?;
-            }
-            runner.run("mount", &["-o", &options, &root_device, &dir])?;
-            layout.filesystems.push(MountedFs {
-                device: root_ref.clone(),
-                mount: (*mount).to_string(),
-                fstype: fs_name.clone(),
-                options
-            });
-        }
-        layout.root_subvolume = Some("@".to_string());
+        mount_btrfs_subvolumes(
+            runner,
+            &BtrfsRoot {
+                device: &root_device,
+                reference: &root_ref,
+                compress: disk.compress,
+                swap_file,
+                home_elsewhere: home_device.is_some()
+            },
+            target,
+            &mut layout
+        )?;
         if let Some(home) = &home_device {
             let dir = format!("{}/home", target_str.trim_end_matches('/'));
             let options = if disk.compress {
@@ -1134,6 +1118,63 @@ pub fn format_and_mount(
         }
     }
     Ok(layout)
+}
+
+/// A new btrfs `/` to lay out in subvolumes.
+pub(crate) struct BtrfsRoot<'a> {
+    /// Its device.
+    pub device: &'a str,
+    /// How `/etc/fstab` names it.
+    pub reference: &'a str,
+    /// Compress with zstd.
+    pub compress: bool,
+    /// Make `@swap` for a swap file.
+    pub swap_file: bool,
+    /// `/home` is another filesystem: no `@home`.
+    pub home_elsewhere: bool
+}
+
+/// Creates the subvolumes of the freshly made btrfs `root` and mounts them
+/// at `target`, adding them to `layout`.
+///
+/// # Errors
+///
+/// Returns an error if a step fails.
+pub(crate) fn mount_btrfs_subvolumes(
+    runner: &mut Runner,
+    root: &BtrfsRoot<'_>,
+    target: &Path,
+    layout: &mut Layout
+) -> Result<()> {
+    let target_str = target.to_string_lossy().into_owned();
+    runner.run("mount", &[root.device, &target_str])?;
+    let mut subvolumes = btrfs_subvolumes(root.swap_file);
+    if root.home_elsewhere {
+        subvolumes.retain(|(_, mount)| *mount != "/home");
+    }
+    for (subvolume, _) in &subvolumes {
+        runner.run(
+            "btrfs",
+            &["subvolume", "create", &format!("{target_str}/{subvolume}")]
+        )?;
+    }
+    runner.run("umount", &[&target_str])?;
+    for (subvolume, mount) in &subvolumes {
+        let dir = format!("{}{}", target_str.trim_end_matches('/'), mount);
+        let options = btrfs_options(subvolume, root.compress);
+        if *mount != "/" {
+            runner.run("mkdir", &["-p", &dir])?;
+        }
+        runner.run("mount", &["-o", &options, root.device, &dir])?;
+        layout.filesystems.push(MountedFs {
+            device: root.reference.to_string(),
+            mount: (*mount).to_string(),
+            fstype: "btrfs".to_string(),
+            options
+        });
+    }
+    layout.root_subvolume = Some("@".to_string());
+    Ok(())
 }
 
 /// `findmnt --json` output.

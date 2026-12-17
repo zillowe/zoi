@@ -63,7 +63,10 @@ pub struct TablePartition {
     pub kind: String,
     /// GPT partition name.
     #[serde(default)]
-    pub name: Option<String>
+    pub name: Option<String>,
+    /// Its PARTUUID.
+    #[serde(default)]
+    pub uuid: Option<String>
 }
 
 /// A disk's partition table, from `sfdisk --json`.
@@ -120,7 +123,7 @@ pub fn parse_sfdisk(json: &str) -> Result<PartitionTable> {
 }
 
 /// The partition number at the end of `node` (`/dev/nvme0n1p5` -> 5).
-fn partition_number(node: &str) -> Option<u32> {
+pub(crate) fn partition_number(node: &str) -> Option<u32> {
     let digits: String = node
         .chars()
         .rev()

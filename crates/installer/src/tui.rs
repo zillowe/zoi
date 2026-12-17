@@ -28,8 +28,8 @@ use zoi_core::types::SnapshotPolicy;
 
 use crate::config::{
     Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
-    Firmware, InstallConfig, Network, RaidLevel, StaticNetwork, Swap, Unlock,
-    User, WholeDisk
+    Firmware, InstallConfig, ManualMount, Network, RaidLevel, StaticNetwork,
+    Swap, Unlock, User, WholeDisk
 };
 use crate::distro::Distro;
 use crate::review::{self, Machine, Review, Severity};
@@ -52,6 +52,30 @@ impl Screen {
             terminal: Terminal::new(CrosstermBackend::new(stdout))?
         })
     }
+}
+
+impl Screen {
+    /// Leaves the full-screen interface for `run` (cfdisk, a shell), and
+    /// comes back to it whatever `run` did.
+    fn suspend<T>(&mut self, run: impl FnOnce() -> T) -> Result<T> {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+        let result = run();
+        enable_raw_mode()?;
+        execute!(self.terminal.backend_mut(), EnterAlternateScreen)?;
+        self.terminal.clear()?;
+        Ok(result)
+    }
+}
+
+/// Where `program` is on `PATH`, as `command -v` finds it.
+fn find_program(program: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH")?
+        .to_string_lossy()
+        .split(':')
+        .map(|dir| Path::new(dir).join(program))
+        .find(|path| path.is_file())
 }
 
 impl Drop for Screen {
@@ -301,7 +325,7 @@ fn review_screen(
     let mut wrong = false;
     loop {
         let prompt = match review.confirm_device() {
-            Some((device, erases)) => format!(
+            Some((device, destruction)) => format!(
                 "{}Type {} and Enter to {} and install; Esc to go back; \
                  Up/Down to scroll.\n> {typed}_",
                 if wrong {
@@ -310,11 +334,7 @@ fn review_screen(
                     ""
                 },
                 review::confirmation_word(device),
-                if erases {
-                    "erase it"
-                } else {
-                    "add partitions to it"
-                }
+                destruction.verb()
             ),
             None => "Enter to install, Esc to go back, Up/Down to scroll."
                 .to_string()
@@ -683,6 +703,16 @@ fn choose_more_disks(
     }
 }
 
+/// How the partition assignment screen ended.
+enum Assigned {
+    /// With a valid layout.
+    Done(crate::config::ManualLayout),
+    /// To open cfdisk again, keeping these choices.
+    Cfdisk(crate::config::ManualLayout),
+    /// Left without choosing.
+    Left
+}
+
 /// How the disk is set up, as chosen in the menu.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskMode {
@@ -690,6 +720,8 @@ enum DiskMode {
     Whole,
     /// Into a disk's free space, beside its systems.
     Beside,
+    /// Partitioned by hand in cfdisk.
+    Manual,
     /// Filesystems mounted at the target.
     PreMounted
 }
@@ -772,6 +804,19 @@ impl Guided<'_> {
                     Some(DiskConfig::PreMounted) => {
                         "already mounted at the target".to_string()
                     }
+                    Some(DiskConfig::Manual(m)) => format!(
+                        "partitioned by hand on {}: {}",
+                        m.device,
+                        m.partitions
+                            .iter()
+                            .map(|p| format!(
+                                "{}{}",
+                                p.mount.path(),
+                                if p.format { " (format)" } else { "" }
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                     Some(
                         config @ (DiskConfig::WholeDisk(d)
                         | DiskConfig::Beside(d))
@@ -809,7 +854,13 @@ impl Guided<'_> {
                         Unlock::Fido2 => "LUKS2, FIDO2 unlock".to_string()
                     },
                     Some(_) => "none".to_string(),
-                    None => "(with a whole disk)".to_string()
+                    None => match &c.disk {
+                        Some(DiskConfig::Manual(m)) if m.encrypt => {
+                            "LUKS2 on /".to_string()
+                        }
+                        Some(DiskConfig::Manual(_)) => "none".to_string(),
+                        _ => "(with a whole disk)".to_string()
+                    }
                 }
             ),
             Item::Swap => (
@@ -960,6 +1011,11 @@ impl Guided<'_> {
                 }
             }
             Item::Disk => self.edit_disk(screen)?,
+            Item::Encryption
+                if matches!(self.config.disk, Some(DiskConfig::Manual(_))) =>
+            {
+                self.edit_manual_encryption(screen)?;
+            }
             Item::Encryption => {
                 if self.whole_disk().is_none() {
                     message(
@@ -1396,9 +1452,14 @@ impl Guided<'_> {
             return Ok(None);
         }
         let what = match review.confirm_device() {
-            Some((device, true)) => format!("Erasing {device} and installing"),
-            Some((device, false)) => {
+            Some((device, review::Destruction::Erase)) => {
+                format!("Erasing {device} and installing")
+            }
+            Some((device, review::Destruction::AddPartitions)) => {
                 format!("Adding partitions to {device} and installing")
+            }
+            Some((device, review::Destruction::Format)) => {
+                format!("Formatting partitions of {device} and installing")
             }
             None => format!("Installing {}", self.distro.name)
         };
@@ -1423,6 +1484,12 @@ impl Guided<'_> {
             ));
         }
         modes.push((
+            DiskMode::Manual,
+            "Partition manually (cfdisk), then choose what each partition is \
+             for"
+            .to_string()
+        ));
+        modes.push((
             DiskMode::PreMounted,
             "Use filesystems already mounted at the target (partition and \
              mount them yourself)"
@@ -1438,6 +1505,7 @@ impl Guided<'_> {
         };
         match mode {
             DiskMode::Whole | DiskMode::Beside => {}
+            DiskMode::Manual => return self.edit_manual(screen),
             DiskMode::PreMounted => {
                 self.config.disk = Some(DiskConfig::PreMounted);
                 message(
@@ -1676,6 +1744,391 @@ impl Guided<'_> {
                 Ok(false)
             }
         }
+    }
+
+    /// Turns encryption of `/` on or off in a layout made by hand.
+    fn edit_manual_encryption(&mut self, screen: &mut Screen) -> Result<()> {
+        let options = [
+            "No encryption".to_string(),
+            "Encrypt / (LUKS2; it is formatted)".to_string()
+        ];
+        let Some(i) = select(screen, "Disk encryption", "", &options, 0)?
+        else {
+            return Ok(());
+        };
+        let (encrypt, unlock) = if i == 1 {
+            let Some(passphrase) =
+                new_password(screen, "Encryption passphrase", None)?
+            else {
+                return Ok(());
+            };
+            self.credentials.encryption_password = Some(passphrase);
+            (true, self.choose_unlock(screen)?)
+        } else {
+            self.credentials.encryption_password = None;
+            (false, Unlock::Passphrase)
+        };
+        if let Some(DiskConfig::Manual(manual)) = &mut self.config.disk {
+            manual.encrypt = encrypt;
+            manual.unlock = unlock;
+            if encrypt
+                && let Some(root) = manual
+                    .partitions
+                    .iter_mut()
+                    .find(|p| p.mount == ManualMount::Root)
+            {
+                root.format = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Partitioning by hand: the instructions, cfdisk, then each
+    /// partition's use, until the layout is valid (or left).
+    fn edit_manual(&mut self, screen: &mut Screen) -> Result<()> {
+        let disks = disk::list_disks().unwrap_or_default();
+        if disks.is_empty() {
+            message(
+                screen,
+                "Partition manually",
+                "No free disk was found (disks with something mounted are not \
+                 offered)."
+            )?;
+            return Ok(());
+        }
+        let names: Vec<String> =
+            disks.iter().map(disk::Disk::describe).collect();
+        let Some(device) = select(
+            screen,
+            "The disk to partition",
+            "Nothing changes on it until you write the table in cfdisk.",
+            &names,
+            0
+        )?
+        .and_then(|i| disks.get(i))
+        .map(|d| d.path.clone()) else {
+            return Ok(());
+        };
+        if self.config.bootloader.is_none() {
+            self.config.bootloader = Some(BootloaderConfig {
+                kind: if self.uefi {
+                    Bootloader::SystemdBoot
+                } else {
+                    Bootloader::Grub
+                },
+                removable: false,
+                timeout: Some(3),
+                uki: false
+            });
+        }
+        let previous = match &self.config.disk {
+            Some(DiskConfig::Manual(m)) if m.device == device => {
+                Some(m.clone())
+            }
+            _ => None
+        };
+        let encrypt = previous.as_ref().is_some_and(|m| m.encrypt);
+        let bootloader = self
+            .config
+            .bootloader
+            .as_ref()
+            .map_or(Bootloader::SystemdBoot, |b| b.kind);
+
+        // The instructions, then cfdisk.
+        let details = crate::beside::inspect(&device, true).ok();
+        let text = crate::manual::instructions(&crate::manual::Situation {
+            device: &device,
+            uefi: self.uefi,
+            bootloader,
+            details: details.as_ref(),
+            encrypt,
+            own: &self.distro.id
+        });
+        message(screen, "Partition manually", &text)?;
+        let options = [
+            format!("Open cfdisk on {device}"),
+            "It is partitioned already: choose what each partition is for"
+                .to_string()
+        ];
+        match select(screen, "Partition manually", "", &options, 0)? {
+            Some(0) => Self::run_cfdisk(screen, &device)?,
+            Some(_) => {}
+            None => return Ok(())
+        }
+
+        let mut layout: Option<crate::config::ManualLayout> = previous;
+        loop {
+            let details = match crate::beside::inspect(&device, true) {
+                Ok(details) => details,
+                Err(e) => {
+                    message(
+                        screen,
+                        "Partition manually",
+                        &format!(
+                            "Cannot read the partition table of {device}: \
+                             {e:#}\n\nOpen cfdisk again and write a GPT."
+                        )
+                    )?;
+                    let options =
+                        ["Open cfdisk again".to_string(), "Back".to_string()];
+                    match select(screen, "Partition manually", "", &options, 0)?
+                    {
+                        Some(0) => {
+                            Self::run_cfdisk(screen, &device)?;
+                            continue;
+                        }
+                        _ => return Ok(())
+                    }
+                }
+            };
+            // Earlier choices stay for the partitions still there.
+            let mut current = crate::manual::prefill(&details, bootloader);
+            if let Some(old) = &layout {
+                current.encrypt = old.encrypt;
+                current.unlock = old.unlock;
+                current.compress = old.compress;
+                for part in &old.partitions {
+                    if crate::manual::find(&details, &part.partition).is_some()
+                    {
+                        current
+                            .partitions
+                            .retain(|p| p.partition != part.partition);
+                        current.partitions.push(part.clone());
+                    }
+                }
+            }
+            current.encrypt |= encrypt;
+            match self.assign_partitions(screen, &details, current)? {
+                Assigned::Done(done) => {
+                    self.config.disk = Some(DiskConfig::Manual(done));
+                    return Ok(());
+                }
+                Assigned::Cfdisk(kept) => {
+                    layout = Some(kept);
+                    Self::run_cfdisk(screen, &device)?;
+                }
+                Assigned::Left => return Ok(())
+            }
+        }
+    }
+
+    /// Runs cfdisk on `device` with the interface suspended, then has the
+    /// kernel read the new table.
+    fn run_cfdisk(screen: &mut Screen, device: &str) -> Result<()> {
+        let Some(cfdisk) = find_program("cfdisk") else {
+            message(
+                screen,
+                "cfdisk is missing",
+                &format!(
+                    "cfdisk is not on this live system. Partition {device} \
+                     with fdisk, gdisk or parted on another console (Alt+F2), \
+                     then come back: the table is read again."
+                )
+            )?;
+            return Ok(());
+        };
+        let status = screen.suspend(|| {
+            std::process::Command::new(&cfdisk).arg(device).status()
+        })?;
+        // The kernel learns of the new partitions, whatever cfdisk did.
+        let _ = std::process::Command::new("partprobe").arg(device).status();
+        let _ = std::process::Command::new("udevadm").arg("settle").status();
+        if let Err(e) = status {
+            message(screen, "cfdisk", &format!("cfdisk could not start: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// The screen giving each partition of `details` a use, starting from
+    /// `layout`.
+    fn assign_partitions(
+        &mut self,
+        screen: &mut Screen,
+        details: &crate::beside::DiskDetails,
+        mut layout: crate::config::ManualLayout
+    ) -> Result<Assigned> {
+        let bootloader = self
+            .config
+            .bootloader
+            .as_ref()
+            .map_or(Bootloader::SystemdBoot, |b| b.kind);
+        let table = &details.table;
+        let mut at = 0;
+        loop {
+            let mut rows: Vec<String> = table
+                .partitions
+                .iter()
+                .map(|part| {
+                    let (fstype, label) =
+                        crate::manual::filesystem_of(details, part);
+                    let use_of = layout.partitions.iter().find(|p| {
+                        crate::manual::find(details, &p.partition)
+                            .is_some_and(|t| t.node == part.node)
+                    });
+                    format!(
+                        "{:<16} {:>9}  {:<20} {:<6} {:<10} -> {}",
+                        part.node,
+                        review::gib(table.bytes(part.size)),
+                        crate::manual::type_name(&part.kind),
+                        fstype,
+                        label,
+                        use_of.map_or_else(
+                            || "not used".to_string(),
+                            |p| format!(
+                                "{}{}{}",
+                                p.mount.path(),
+                                p.filesystem
+                                    .map(|f| format!(" {}", f.name()))
+                                    .unwrap_or_default(),
+                                if p.format { ", FORMAT" } else { ", keep" }
+                            )
+                        )
+                    )
+                })
+                .collect();
+            let count = rows.len();
+            rows.push("Check and continue".to_string());
+            rows.push("Open cfdisk again".to_string());
+            let Some(i) = select(
+                screen,
+                "What is each partition for?",
+                "Enter on a partition to change its use.",
+                &rows,
+                at
+            )?
+            else {
+                return Ok(Assigned::Left);
+            };
+            at = i;
+            if i == count + 1 {
+                return Ok(Assigned::Cfdisk(layout));
+            }
+            if i == count {
+                let findings = crate::manual::validate(
+                    &layout,
+                    details,
+                    self.uefi,
+                    bootloader,
+                    &self.distro.id
+                );
+                let errors: Vec<&str> = findings
+                    .iter()
+                    .filter(|f| f.severity == Severity::Error)
+                    .map(|f| f.text.as_str())
+                    .collect();
+                if !errors.is_empty() {
+                    message(
+                        screen,
+                        "Fix these first",
+                        &format!("- {}", errors.join("\n- "))
+                    )?;
+                    continue;
+                }
+                let warnings: Vec<&str> =
+                    findings.iter().map(|f| f.text.as_str()).collect();
+                if warnings.is_empty()
+                    || confirm(
+                        screen,
+                        &format!("{} Go on?", warnings.join(" "))
+                    )?
+                {
+                    return Ok(Assigned::Done(layout));
+                }
+                continue;
+            }
+            if let Some(part) = table.partitions.get(i) {
+                self.assign_one(screen, details, part, &mut layout)?;
+            }
+        }
+    }
+
+    /// Asks what `part` is for, and whether to format it.
+    fn assign_one(
+        &mut self,
+        screen: &mut Screen,
+        details: &crate::beside::DiskDetails,
+        part: &crate::beside::TablePartition,
+        layout: &mut crate::config::ManualLayout
+    ) -> Result<()> {
+        let reference = crate::manual::reference(part);
+        let mut options: Vec<String> = ManualMount::ALL
+            .iter()
+            .map(|m| m.path().to_string())
+            .collect();
+        options.push("not used".to_string());
+        let Some(choice) =
+            select(screen, &format!("{} is for", part.node), "", &options, 0)?
+        else {
+            return Ok(());
+        };
+        layout.partitions.retain(|p| {
+            crate::manual::find(details, &p.partition)
+                .is_none_or(|t| t.node != part.node)
+        });
+        let Some(mount) = ManualMount::ALL.get(choice).copied() else {
+            return Ok(());
+        };
+        let (fstype, label) = crate::manual::filesystem_of(details, part);
+        let mut filesystem = None;
+        if mount.takes_filesystem() {
+            let names: Vec<String> = Filesystem::ALL
+                .iter()
+                .map(|f| f.name().to_string())
+                .collect();
+            let current = Filesystem::ALL
+                .iter()
+                .position(|f| f.name() == fstype)
+                .unwrap_or(0);
+            let Some(f) = select(screen, "Filesystem", "", &names, current)?
+            else {
+                return Ok(());
+            };
+            filesystem = Filesystem::ALL.get(f).copied();
+        }
+        let format = if fstype.is_empty() {
+            true
+        } else {
+            confirm(
+                screen,
+                &format!(
+                    "Format {}? It holds {fstype}{}, which formatting erases; \
+                     No keeps it as it is.",
+                    part.node,
+                    if label.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" \"{label}\"")
+                    }
+                )
+            )?
+        };
+        let is_esp = part.kind.eq_ignore_ascii_case(crate::beside::ESP_TYPE);
+        let loaders =
+            crate::beside::other_loaders(&details.esp_files, &self.distro.id);
+        let format_anyway = format
+            && is_esp
+            && !loaders.is_empty()
+            && confirm(
+                screen,
+                &format!(
+                    "{} holds the boot loaders of {}: formatting it makes \
+                     them unbootable. Format it anyway?",
+                    part.node,
+                    loaders
+                        .iter()
+                        .map(|l| l.title.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            )?;
+        layout.partitions.push(crate::config::ManualPartition {
+            partition: reference,
+            mount,
+            filesystem,
+            format,
+            format_anyway
+        });
+        Ok(())
     }
 
     /// Asks what else unlocks the disk, of what the distribution supports

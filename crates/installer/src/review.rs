@@ -49,9 +49,10 @@ pub struct Machine {
     pub volume_groups: Vec<(String, String)>,
     /// It has a TPM 2.0.
     pub tpm2: bool,
-    /// The disk to install beside other systems on, as read (see
-    /// [`Machine::with_disk_details`]), or why it could not be.
-    pub beside: Option<std::result::Result<DiskDetails, String>>
+    /// The disk to install beside other systems on, or partitioned by hand,
+    /// as read (see [`Machine::with_disk_details`]), or why it could not
+    /// be.
+    pub details: Option<std::result::Result<DiskDetails, String>>
 }
 
 impl Machine {
@@ -88,17 +89,23 @@ impl Machine {
                 "/sys/class/tpm/tpm0/tpm_version_major"
             )
             .is_ok_and(|v| v.trim() == "2"),
-            beside: None
+            details: None
         }
     }
 
-    /// Reads the disk `config` installs beside other systems on (its
-    /// partitions, and the ESP's room and loaders), when it does.
+    /// Reads the disk `config` installs beside other systems on, or that
+    /// was partitioned by hand (its partitions, and the ESP's room and
+    /// loaders), when it does.
     #[must_use]
     pub fn with_disk_details(mut self, config: &InstallConfig) -> Self {
-        if let Some(DiskConfig::Beside(beside)) = &config.disk {
-            self.beside = Some(
-                crate::beside::inspect(&beside.device, true)
+        let device = match &config.disk {
+            Some(DiskConfig::Beside(beside)) => Some(&beside.device),
+            Some(DiskConfig::Manual(manual)) => Some(&manual.device),
+            _ => None
+        };
+        if let Some(device) = device {
+            self.details = Some(
+                crate::beside::inspect(device, true)
                     .map_err(|e| format!("{e:#}"))
             );
         }
@@ -193,6 +200,8 @@ pub(crate) fn gib(bytes: u64) -> String {
 pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
     let mut found = Vec::new();
     let bootloader = config.bootloader.as_ref();
+    // The distribution's own EFI directory is not another system's.
+    let own = config.distro.as_str();
     match &config.disk {
         Some(
             disk_config @ (DiskConfig::WholeDisk(whole)
@@ -200,7 +209,7 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
         ) => {
             let beside = matches!(disk_config, DiskConfig::Beside(_));
             if beside {
-                match (&machine.beside, bootloader) {
+                match (&machine.details, bootloader) {
                     (None, _) => found.push(Finding::error(format!(
                         "{} was not looked at",
                         whole.device
@@ -292,6 +301,29 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                      it over after each kernel update",
                     whole.device
                 )));
+            }
+        }
+        Some(DiskConfig::Manual(manual)) => {
+            check_disk(&mut found, machine, &manual.device);
+            match (&machine.details, bootloader) {
+                (Some(Ok(details)), Some(boot)) => {
+                    found.extend(crate::manual::validate(
+                        manual,
+                        details,
+                        machine.uefi,
+                        boot.kind,
+                        own
+                    ));
+                }
+                (Some(Err(e)), _) => found.push(Finding::error(format!(
+                    "cannot read {}: {e}",
+                    manual.device
+                ))),
+                (None, _) => found.push(Finding::error(format!(
+                    "{} was not looked at",
+                    manual.device
+                ))),
+                (Some(Ok(_)), None) => {}
             }
         }
         Some(DiskConfig::PreMounted) => match machine.target_free {
@@ -400,18 +432,51 @@ pub struct Review {
     pub erases: Option<String>,
     /// The disk whose partition table it changes (adding partitions beside
     /// the others), if it does.
-    pub changes: Option<String>
+    pub changes: Option<String>,
+    /// The disk some of whose partitions it formats (partitioned by hand),
+    /// if it does.
+    pub formats: Option<String>
+}
+
+/// What typing a disk's name confirms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destruction {
+    /// Erasing the whole disk.
+    Erase,
+    /// Adding partitions beside the others.
+    AddPartitions,
+    /// Formatting some of its partitions.
+    Format
+}
+
+impl Destruction {
+    /// What is done to the disk, for the prompt ("erase it").
+    #[must_use]
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Erase => "erase it",
+            Self::AddPartitions => "add partitions to it",
+            Self::Format => "format the partitions listed"
+        }
+    }
 }
 
 impl Review {
-    /// The disk whose name must be typed to go ahead, and whether it is
-    /// erased (else partitions are added to it).
+    /// The disk whose name must be typed to go ahead, and what is done to
+    /// it.
     #[must_use]
-    pub fn confirm_device(&self) -> Option<(&str, bool)> {
+    pub fn confirm_device(&self) -> Option<(&str, Destruction)> {
         self.erases
             .as_deref()
-            .map(|d| (d, true))
-            .or_else(|| self.changes.as_deref().map(|d| (d, false)))
+            .map(|d| (d, Destruction::Erase))
+            .or_else(|| {
+                self.changes
+                    .as_deref()
+                    .map(|d| (d, Destruction::AddPartitions))
+            })
+            .or_else(|| {
+                self.formats.as_deref().map(|d| (d, Destruction::Format))
+            })
     }
 }
 
@@ -545,12 +610,94 @@ fn disk_section(
                 machine.target.display()
             ));
         }
+        Some(DiskConfig::Manual(manual)) => {
+            lines.extend(manual_lines(manual, machine));
+        }
         None => lines.push("(not chosen)".to_string())
     }
     Section {
         title: "Disk".to_string(),
         lines
     }
+}
+
+/// What happens to each partition of a disk partitioned by hand.
+fn manual_lines(
+    manual: &crate::config::ManualLayout,
+    machine: &Machine
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Partitioned by hand: {} (its partition table is not changed)",
+        manual.device
+    )];
+    let Some(Ok(details)) = &machine.details else {
+        lines.push("(its partitions could not be read)".to_string());
+        return lines;
+    };
+    let table = &details.table;
+    for part in &table.partitions {
+        let (fstype, label) = crate::manual::filesystem_of(details, part);
+        let current = match (fstype, label) {
+            ("", _) => "no filesystem".to_string(),
+            (f, "") => f.to_string(),
+            (f, l) => format!("{f} \"{l}\"")
+        };
+        let use_of = manual.partitions.iter().find(|p| {
+            crate::manual::find(details, &p.partition)
+                .is_some_and(|t| t.node == part.node)
+        });
+        let (action, what) = match use_of {
+            None => ("unused", format!("{current}, left alone")),
+            Some(p) => {
+                let fs = match p.mount {
+                    crate::config::ManualMount::Swap => "swap".to_string(),
+                    m if m.takes_filesystem() => p
+                        .filesystem
+                        .map_or("ext4", Filesystem::name)
+                        .to_string(),
+                    _ if part.kind.eq_ignore_ascii_case(
+                        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+                    ) || part
+                        .kind
+                        .eq_ignore_ascii_case(disk::XBOOTLDR_TYPE) =>
+                    {
+                        "FAT32".to_string()
+                    }
+                    _ => p
+                        .filesystem
+                        .map_or("ext4", Filesystem::name)
+                        .to_string()
+                };
+                let luks = manual.encrypt
+                    && p.mount == crate::config::ManualMount::Root;
+                if p.format || luks {
+                    (
+                        "FORMAT",
+                        format!(
+                            "{} as {fs}{} (now {current})",
+                            p.mount.path(),
+                            if luks { " in LUKS2" } else { "" }
+                        )
+                    )
+                } else {
+                    ("keep", format!("{}, {current} as it is", p.mount.path()))
+                }
+            }
+        };
+        lines.push(format!(
+            "  {action:<6} {:<16} {:>10}  {:<22} {what}",
+            part.node,
+            gib(table.bytes(part.size)),
+            crate::manual::type_name(&part.kind)
+        ));
+    }
+    if manual.encrypt {
+        lines.push(format!(
+            "Encryption: / in LUKS2, unlocked at boot by {}",
+            manual.unlock.label()
+        ));
+    }
+    lines
 }
 
 /// The other disks a layout erases: a RAID set's, and the `/home` disk.
@@ -625,7 +772,7 @@ fn beside_lines(
         .disk(&whole.device)
         .map_or_else(|| whole.device.clone(), |d| d.disk.describe());
     lines.push(format!("CHANGE the partition table of {described}"));
-    let Some(Ok(details)) = &machine.beside else {
+    let Some(Ok(details)) = &machine.details else {
         lines.push("(its partitions could not be read)".to_string());
         return lines;
     };
@@ -932,6 +1079,15 @@ pub fn review(
         changes: match &config.disk {
             Some(DiskConfig::Beside(beside)) => Some(beside.device.clone()),
             _ => None
+        },
+        formats: match &config.disk {
+            Some(DiskConfig::Manual(manual))
+                if manual.encrypt
+                    || manual.partitions.iter().any(|p| p.format) =>
+            {
+                Some(manual.device.clone())
+            }
+            _ => None
         }
     }
 }
@@ -996,7 +1152,7 @@ mod tests {
             memory_kib: 4 << 20,
             volume_groups: Vec::new(),
             tpm2: false,
-            beside: None
+            details: None
         };
         (distro, config, machine)
     }
@@ -1185,7 +1341,7 @@ mod tests {
                "type": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"}]}}"#
         )
         .expect("table");
-        machine.beside = Some(Ok(DiskDetails {
+        machine.details = Some(Ok(DiskDetails {
             table,
             filesystems: vec![(
                 "/dev/nvme0n1p2".to_string(),
@@ -1199,7 +1355,10 @@ mod tests {
         let review =
             review(&config, &Credentials::default(), &distro, &machine);
         assert_eq!(review.erases, None);
-        assert_eq!(review.confirm_device(), Some(("/dev/nvme0n1", false)));
+        assert_eq!(
+            review.confirm_device(),
+            Some(("/dev/nvme0n1", Destruction::AddPartitions))
+        );
         let text = review.text();
         for wanted in [
             "CHANGE the partition table of /dev/nvme0n1",
@@ -1215,7 +1374,7 @@ mod tests {
             assert!(text.contains(wanted), "{wanted}\n{text}");
         }
         // Not read: no installing.
-        machine.beside = Some(Err("no such disk".to_string()));
+        machine.details = Some(Err("no such disk".to_string()));
         assert!(has_errors(&preflight(&config, &machine)));
     }
 
@@ -1249,6 +1408,63 @@ mod tests {
             d.mountpoints = vec!["/data".to_string()];
         }
         assert!(has_errors(&preflight(&config, &machine)));
+    }
+
+    #[test]
+    fn a_layout_made_by_hand_lists_what_is_formatted_and_kept() {
+        let (distro, mut config, mut machine) = setup();
+        let details = DiskDetails {
+            table: crate::beside::parse_sfdisk(
+                r#"{"partitiontable": {"label": "gpt", "device": "/dev/vda",
+                "firstlba": 2048, "lastlba": 209715166, "sectorsize": 512,
+                "partitions": [
+                  {"node": "/dev/vda1", "start": 2048, "size": 2097152,
+                   "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "uuid": "A-1"},
+                  {"node": "/dev/vda2", "start": 2099200, "size": 83886080,
+                   "type": "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709", "uuid": "B-2"},
+                  {"node": "/dev/vda3", "start": 85985280, "size": 104857600,
+                   "type": "933AC7E1-2EB4-4F13-B844-0E14E2AEF915", "uuid": "C-3"},
+                  {"node": "/dev/vda4", "start": 190842880, "size": 2048,
+                   "type": "0FC63DAF-8483-4772-8E79-3D69D8477DE4"}]}}"#
+            )
+            .expect("table"),
+            filesystems: vec![(
+                "/dev/vda3".to_string(),
+                "ext4".to_string(),
+                "home".to_string()
+            )],
+            esp_free: 0,
+            esp_files: Vec::new()
+        };
+        let mut manual =
+            crate::manual::prefill(&details, Bootloader::SystemdBoot);
+        manual.encrypt = true;
+        config.disk = Some(DiskConfig::Manual(manual));
+        machine.details = Some(Ok(details));
+        let credentials = Credentials {
+            encryption_password: Some("x".to_string()),
+            ..Default::default()
+        };
+        assert!(!has_errors(&preflight(&config, &machine)));
+        let review = review(&config, &credentials, &distro, &machine);
+        assert_eq!(
+            review.confirm_device(),
+            Some(("/dev/vda", Destruction::Format))
+        );
+        let text = review.text();
+        for wanted in [
+            "Partitioned by hand: /dev/vda",
+            "FORMAT /dev/vda1",
+            "EFI System             /boot as FAT32 (now no filesystem)",
+            "FORMAT /dev/vda2",
+            "/ as ext4 in LUKS2",
+            "keep   /dev/vda3",
+            "/home, ext4 \"home\" as it is",
+            "unused /dev/vda4",
+            "Encryption: / in LUKS2"
+        ] {
+            assert!(text.contains(wanted), "{wanted}\n{text}");
+        }
     }
 
     #[test]

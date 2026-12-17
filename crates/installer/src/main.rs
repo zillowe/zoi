@@ -106,6 +106,9 @@ fn silent_checks(
         Some(DiskConfig::Beside(d)) => {
             format!("Adding partitions to {}", d.device)
         }
+        Some(DiskConfig::Manual(m)) => {
+            format!("Formatting partitions of {}", m.device)
+        }
         _ => "Installing".to_string()
     };
     for left in (1..=review::COUNTDOWN_SECS).rev() {
