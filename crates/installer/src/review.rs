@@ -514,6 +514,17 @@ pub fn review(
             b.timeout.unwrap_or(3)
         ));
     }
+    if let Some(kernel) = distro.chosen_kernel(config.kernel.as_deref()) {
+        boot.push(format!(
+            "Kernel: {}{}",
+            kernel.name,
+            if kernel.description.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", kernel.description)
+            }
+        ));
+    }
     sections.push(Section {
         title: "Boot".to_string(),
         lines: boot

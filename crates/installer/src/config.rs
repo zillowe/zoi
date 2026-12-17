@@ -51,6 +51,10 @@ pub struct InstallConfig {
     /// The bootloader.
     #[serde(default)]
     pub bootloader: Option<BootloaderConfig>,
+    /// The kernel, by name, from those the distribution offers (default:
+    /// the distribution's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
     /// Swap.
     #[serde(default)]
     pub swap: Swap,
@@ -350,6 +354,7 @@ impl InstallConfig {
             ntp: true,
             disk: None,
             bootloader: None,
+            kernel: None,
             swap: Swap::default(),
             swap_size_gib: None,
             network: Network::default(),
@@ -498,6 +503,11 @@ impl InstallConfig {
             && distro.profile(&self.profile).is_none()
         {
             problems.push(format!("there is no profile '{}'", self.profile));
+        }
+        if let Some(kernel) = &self.kernel
+            && distro.kernel(kernel).is_none()
+        {
+            problems.push(format!("there is no kernel '{kernel}'"));
         }
         if let Network::Static(net) = &self.network {
             let address = |a: &str| {

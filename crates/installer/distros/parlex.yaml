@@ -32,6 +32,13 @@ profiles:
       - "@core/git"
 default_profile: minimal
 
+# The kernels to choose from; the installer asks when there are several.
+kernels:
+  - name: linux
+    description: The latest stable Linux kernel
+    packages: ["@core/linux"]
+default_kernel: linux
+
 # The packages a choice in the installer needs. Keys the installer knows:
 # ext4, btrfs, xfs, f2fs, vfat, luks, lvm, zram, wifi, networkmanager, grub,
 # grub-efi, systemd-boot, limine, sudo, ssh.

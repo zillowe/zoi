@@ -66,6 +66,9 @@ pub fn packages(
 ) -> Vec<String> {
     let mut list = Vec::new();
     add_all(&mut list, distro.base_packages.iter().cloned());
+    if let Some(kernel) = distro.chosen_kernel(config.kernel.as_deref()) {
+        add_all(&mut list, kernel.packages.iter().cloned());
+    }
     if let Some(profile) = distro.profile(&config.profile) {
         add_all(&mut list, profile.packages.iter().cloned());
     }
@@ -384,6 +387,7 @@ mod tests {
         assert_eq!(boot.efi_dir.as_deref(), Some("/boot"));
         for wanted in [
             "@core/parlex",
+            "@core/linux",
             "@core/btrfs-progs",
             "@core/cryptsetup",
             "@core/dosfstools",

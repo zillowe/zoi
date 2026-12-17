@@ -41,6 +41,12 @@ pub struct Distro {
     /// The profile chosen unless the user picks another.
     #[serde(default)]
     pub default_profile: Option<String>,
+    /// The kernels to choose from (none: the base packages bring one).
+    #[serde(default)]
+    pub kernels: Vec<Kernel>,
+    /// The kernel chosen unless the user picks another (else the first).
+    #[serde(default)]
+    pub default_kernel: Option<String>,
     /// The packages each installer feature needs, by feature (`luks`,
     /// `btrfs`, `grub`, ...).
     #[serde(default)]
@@ -67,6 +73,19 @@ pub struct Profile {
     /// systemd units it enables.
     #[serde(default)]
     pub services: Vec<String>
+}
+
+/// A kernel the distribution offers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Kernel {
+    /// The name the user picks (`linux-lts`).
+    pub name: String,
+    /// What it is.
+    #[serde(default)]
+    pub description: String,
+    /// The packages installing it.
+    #[serde(default)]
+    pub packages: Vec<String>
 }
 
 /// Which firmware packages a machine needs.
@@ -191,6 +210,22 @@ impl Distro {
         self.features.get(feature).cloned().unwrap_or_default()
     }
 
+    /// The kernel named `name`.
+    #[must_use]
+    pub fn kernel(&self, name: &str) -> Option<&Kernel> {
+        self.kernels.iter().find(|k| k.name == name)
+    }
+
+    /// The kernel installed when `chosen` (a configuration's choice) is
+    /// unset: the default, else the first; `None` without kernels.
+    #[must_use]
+    pub fn chosen_kernel(&self, chosen: Option<&str>) -> Option<&Kernel> {
+        chosen
+            .or(self.default_kernel.as_deref())
+            .and_then(|name| self.kernel(name))
+            .or_else(|| self.kernels.first())
+    }
+
     /// The profile named `name`.
     #[must_use]
     pub fn profile(&self, name: &str) -> Option<&Profile> {
@@ -210,6 +245,8 @@ mod tests {
         let default = distro.default_profile.clone().expect("a default");
         assert!(distro.profile(&default).is_some());
         assert_ne!(distro.feature("luks"), [] as [std::string::String; 0]);
+        let kernel = distro.chosen_kernel(None).expect("a kernel");
+        assert_eq!(kernel.packages, ["@core/linux"]);
     }
 
     #[test]
@@ -218,5 +255,16 @@ mod tests {
         let minimal = Distro::parse("name: X\nid: x\n").expect("minimal");
         assert_eq!(minimal.defaults, Defaults::default());
         assert_eq!(minimal.feature("luks"), Vec::<String>::new());
+        assert_eq!(minimal.chosen_kernel(None), None);
+        let two = Distro::parse(
+            "name: X\nid: x\nkernels:\n  - name: a\n  - name: \
+             b\ndefault_kernel: b\n"
+        )
+        .expect("kernels");
+        assert_eq!(two.chosen_kernel(None).map(|k| k.name.as_str()), Some("b"));
+        assert_eq!(
+            two.chosen_kernel(Some("a")).map(|k| k.name.as_str()),
+            Some("a")
+        );
     }
 }

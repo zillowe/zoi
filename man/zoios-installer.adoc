@@ -130,7 +130,8 @@ fails, the target is left mounted to look at.
 *zoios-install.json*::
   Every answer but secrets: *version* (1), *distro* (the distribution id it
   was made for; a mismatch is warned about), *hostname*, *timezone*,
-  *locale*, *keymap*, *ntp* (default true), *disk*, *bootloader*, *swap*
+  *locale*, *keymap*, *ntp* (default true), *disk*, *bootloader*, *kernel*
+  (a kernel the distribution offers, by name; default its own), *swap*
   (*zram*, the default; *file*; or *none*), *swap_size_gib* (the swap
   file's size; default as much as the RAM, 1 to 8 GiB), *network*, *profile*, *firmware*
   (*detect*, the default, *all* or *none*), *users*, *packages*, *services*
@@ -194,6 +195,11 @@ definition. Its keys:
   systemd units the profile enables.
 *default_profile*::
   The profile chosen unless another is picked (else the first).
+*kernels*::
+  A list of `{name, description, packages}`: the kernels to choose from.
+  With more than one, the menu has a *Kernel* choice.
+*default_kernel*::
+  The kernel chosen unless another is picked (else the first).
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
   *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *zram*, *wifi*, *networkmanager*, *grub*,

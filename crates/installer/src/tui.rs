@@ -557,6 +557,8 @@ enum Item {
     Swap,
     /// Bootloader.
     Bootloader,
+    /// Kernel (when the distribution offers several).
+    Kernel,
     /// Host name.
     Hostname,
     /// Root password.
@@ -624,6 +626,7 @@ impl Guided<'_> {
             Item::Encryption,
             Item::Swap,
             Item::Bootloader,
+            Item::Kernel,
             Item::Hostname,
             Item::RootPassword,
             Item::Users,
@@ -634,6 +637,9 @@ impl Guided<'_> {
             Item::Ntp,
             Item::Firmware,
         ];
+        if self.distro.kernels.len() < 2 {
+            items.retain(|i| *i != Item::Kernel);
+        }
         if self.advanced {
             items.push(Item::Registries);
             items.push(Item::CustomCommands);
@@ -704,6 +710,12 @@ impl Guided<'_> {
                         if b.removable { " (removable)" } else { "" }
                     )
                 })
+            ),
+            Item::Kernel => (
+                "Kernel",
+                self.distro
+                    .chosen_kernel(c.kernel.as_deref())
+                    .map_or_else(unset, |k| k.name.clone())
             ),
             Item::Hostname => ("Hostname", c.hostname.clone()),
             Item::RootPassword => (
@@ -975,6 +987,33 @@ impl Guided<'_> {
                         removable,
                         timeout: Some(3)
                     });
+                }
+            }
+            Item::Kernel => {
+                let kernels = &self.distro.kernels;
+                let options: Vec<String> = kernels
+                    .iter()
+                    .map(|k| {
+                        if k.description.is_empty() {
+                            k.name.clone()
+                        } else {
+                            format!("{}: {}", k.name, k.description)
+                        }
+                    })
+                    .collect();
+                let chosen = self
+                    .distro
+                    .chosen_kernel(self.config.kernel.as_deref())
+                    .map(|k| k.name.clone());
+                let current = kernels
+                    .iter()
+                    .position(|k| Some(&k.name) == chosen.as_ref())
+                    .unwrap_or(0);
+                if let Some(i) =
+                    select(screen, "Kernel", "", &options, current)?
+                    && let Some(kernel) = kernels.get(i)
+                {
+                    self.config.kernel = Some(kernel.name.clone());
                 }
             }
             Item::Hostname => {

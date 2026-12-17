@@ -201,7 +201,7 @@ An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unenc
 
 ### Other ZoiOS distributions
 
-What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, and default answers. `zoios-installer` reads `--distro`, `/etc/zoios-installer/distro.yaml` or `/usr/share/zoios-installer/distro.yaml`, and otherwise uses the built-in Parlex Linux definition ([`crates/installer/distros/parlex.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/installer/distros/parlex.yaml)) as an example to start from.
+What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles, the kernels to choose from, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, and default answers. `zoios-installer` reads `--distro`, `/etc/zoios-installer/distro.yaml` or `/usr/share/zoios-installer/distro.yaml`, and otherwise uses the built-in Parlex Linux definition ([`crates/installer/distros/parlex.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/installer/distros/parlex.yaml)) as an example to start from.
 
 ## Declarative Configuration
 
