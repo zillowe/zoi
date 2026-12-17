@@ -489,7 +489,9 @@ impl InstallConfig {
     }
 
     /// Writes this configuration and `credentials` into `dir`, the
-    /// credentials readable by their owner only. Returns the two paths.
+    /// credentials readable by their owner only, and sealed with
+    /// `password` when one is given ([`crate::seal`]). Returns the two
+    /// paths.
     ///
     /// # Errors
     ///
@@ -497,16 +499,18 @@ impl InstallConfig {
     pub fn save(
         &self,
         credentials: &Credentials,
-        dir: &Path
+        dir: &Path,
+        password: Option<&str>
     ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
         std::fs::create_dir_all(dir)?;
         let config_path = dir.join(CONFIG_FILE);
         std::fs::write(&config_path, serde_json::to_string_pretty(self)?)?;
         let creds_path = dir.join(CREDENTIALS_FILE);
-        write_private(
-            &creds_path,
-            &serde_json::to_string_pretty(credentials)?
-        )?;
+        let mut text = serde_json::to_string_pretty(credentials)?;
+        if let Some(password) = password {
+            text = crate::seal::seal(&text, password)?;
+        }
+        write_private(&creds_path, &text)?;
         Ok((config_path, creds_path))
     }
 }
@@ -537,6 +541,52 @@ pub fn write_private(path: &Path, contents: &str) -> Result<()> {
 ///
 /// Returns an error if it cannot be read or is not the expected JSON.
 pub fn read_json<T: serde::de::DeserializeOwned>(source: &str) -> Result<T> {
+    let text = read_text(source)?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {source}"))
+}
+
+/// The environment variable a sealed credentials file's password can be
+/// given in.
+pub const CREDS_KEY_ENV: &str = "ZOIOS_CREDS_DECRYPTION_KEY";
+
+/// Reads credentials from a file path or URL, opening a sealed file with
+/// `key`, or else with what `ask` returns (asked again after a wrong
+/// password, three times at most; `None` gives up).
+///
+/// # Errors
+///
+/// Returns an error if it cannot be read, opened or parsed.
+pub fn read_credentials(
+    source: &str,
+    key: Option<&str>,
+    ask: &mut dyn FnMut(bool) -> Result<Option<String>>
+) -> Result<Credentials> {
+    let mut text = read_text(source)?;
+    if crate::seal::is_sealed(&text) {
+        text = if let Some(key) = key {
+            crate::seal::unseal(&text, key)
+                .with_context(|| format!("opening {source}"))?
+        } else {
+            let mut opened = None;
+            for attempt in 0..3 {
+                let Some(password) = ask(attempt > 0)? else {
+                    break;
+                };
+                if let Ok(plain) = crate::seal::unseal(&text, &password) {
+                    opened = Some(plain);
+                    break;
+                }
+            }
+            opened.ok_or_else(|| {
+                anyhow!("{source} is encrypted, and was not opened")
+            })?
+        };
+    }
+    serde_json::from_str(&text).with_context(|| format!("parsing {source}"))
+}
+
+/// The text of a file path or an `http(s)://` URL (fetched with curl).
+fn read_text(source: &str) -> Result<String> {
     let text =
         if source.starts_with("http://") || source.starts_with("https://") {
             let output = std::process::Command::new("curl")
@@ -554,7 +604,7 @@ pub fn read_json<T: serde::de::DeserializeOwned>(source: &str) -> Result<T> {
             std::fs::read_to_string(source)
                 .with_context(|| format!("reading {source}"))?
         };
-    serde_json::from_str(&text).with_context(|| format!("parsing {source}"))
+    Ok(text)
 }
 
 /// Whether `path` is a plain absolute path: letters, digits and `/._-+:`,
@@ -665,7 +715,7 @@ mod tests {
         let (config, credentials) = complete(&distro);
         let dir = tempfile::tempdir().expect("tempdir");
         let (config_path, creds_path) =
-            config.save(&credentials, dir.path()).expect("save");
+            config.save(&credentials, dir.path(), None).expect("save");
         let read: InstallConfig =
             read_json(&config_path.to_string_lossy()).expect("read");
         assert_eq!(read, config);
@@ -677,6 +727,36 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn sealed_credentials_need_their_password() {
+        let distro = Distro::builtin().expect("distro");
+        let (config, credentials) = complete(&distro);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_, creds_path) = config
+            .save(&credentials, dir.path(), Some("open sesame"))
+            .expect("save");
+        let creds = creds_path.to_string_lossy();
+        let text = std::fs::read_to_string(&*creds_path).expect("read");
+        assert!(!text.contains("secret"), "{text}");
+        let mut never = |_| -> Result<Option<String>> { Ok(None) };
+        let read = read_credentials(&creds, Some("open sesame"), &mut never)
+            .expect("opens with the key");
+        assert_eq!(read, credentials);
+        assert!(read_credentials(&creds, Some("wrong"), &mut never).is_err());
+        assert!(read_credentials(&creds, None, &mut never).is_err());
+        // Asked again after a wrong password.
+        let mut answers = vec!["open sesame", "wrong"];
+        let mut retried = false;
+        let mut ask = |again: bool| -> Result<Option<String>> {
+            retried |= again;
+            Ok(answers.pop().map(String::from))
+        };
+        let read =
+            read_credentials(&creds, None, &mut ask).expect("opens when asked");
+        assert_eq!(read, credentials);
+        assert!(retried);
     }
 
     #[test]

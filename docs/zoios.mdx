@@ -178,6 +178,7 @@ zoios-installer --list-disks
 Options:
 
 - `--config <file|url>` and `--creds <file|url>`: start from a saved configuration and credentials; with `--silent`, install them without asking anything.
+- `--creds-decryption-key <password>`: the password of an encrypted credentials file (else `$ZOIOS_CREDS_DECRYPTION_KEY`, else it is asked for).
 - `--dry-run`: show every step of the installation without changing anything.
 - `--advanced`: also offer the choices most installations do not need.
 - `--distro <file>`: the distribution definition to use (see below).
@@ -196,7 +197,7 @@ What it does (with the default target, `/mnt`):
 4. Generates the initramfs and installs the bootloader from inside the new system: systemd-boot (UEFI; the ESP is `/boot`), GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) or Limine (BIOS or UEFI; `/boot` is a FAT partition: the ESP, or on BIOS a FAT boot partition beside the BIOS boot partition Limine's `bios-install` uses).
 5. Runs the configuration's `custom_commands`, if any, inside the new system (`--advanced` offers them in the menu).
 
-An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
+An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only, and optionally encrypted with a password: Argon2id and AES-256-GCM, as archinstall offers), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
 
 ### Other ZoiOS distributions
 

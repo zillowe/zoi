@@ -24,10 +24,14 @@ workspace = true
 [dependencies]
 zoi-core.workspace = true
 zoi-system.workspace = true
+aes-gcm.workspace = true
 anyhow.workspace = true
+argon2.workspace = true
+base64.workspace = true
 clap.workspace = true
 colored.workspace = true
 crossterm.workspace = true
+rand.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true

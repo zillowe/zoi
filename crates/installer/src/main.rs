@@ -9,7 +9,8 @@ use anyhow::{Result, anyhow};
 use clap::Parser;
 use colored::Colorize;
 use zoios_installer::config::{
-    Credentials, DiskConfig, InstallConfig, read_json
+    CREDS_KEY_ENV, Credentials, DiskConfig, InstallConfig, read_credentials,
+    read_json
 };
 use zoios_installer::distro::Distro;
 use zoios_installer::install::{self, Options};
@@ -29,6 +30,11 @@ struct Args {
     /// Credentials to start from (zoios-credentials.json), a path or URL
     #[arg(long, value_name = "FILE|URL")]
     creds: Option<String>,
+
+    /// The password of an encrypted --creds file (default:
+    /// `$ZOIOS_CREDS_DECRYPTION_KEY`, else asked)
+    #[arg(long, value_name = "PASSWORD")]
+    creds_decryption_key: Option<String>,
 
     /// Install the --config and --creds without asking anything
     #[arg(long, requires = "config")]
@@ -181,7 +187,22 @@ fn run(args: &Args) -> Result<()> {
         None => InstallConfig::defaults(&distro)
     };
     let mut credentials = match &args.creds {
-        Some(source) => read_json::<Credentials>(source)?,
+        Some(source) => {
+            let key = args
+                .creds_decryption_key
+                .clone()
+                .or_else(|| std::env::var(CREDS_KEY_ENV).ok());
+            read_credentials(source, key.as_deref(), &mut |again| {
+                tui::ask_secret(
+                    "Credentials file password",
+                    &format!(
+                        "{}{source} is encrypted. Type the password it was \
+                         saved with.",
+                        if again { "Wrong password. " } else { "" }
+                    )
+                )
+            })?
+        }
         None => Credentials::default()
     };
     if !config.distro.is_empty() && config.distro != distro.id {

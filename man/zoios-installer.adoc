@@ -79,7 +79,13 @@ fails, the target is left mounted to look at.
   fetched with *curl*.
 
 *--creds* _FILE|URL_::
-  Start from saved credentials (_zoios-credentials.json_).
+  Start from saved credentials (_zoios-credentials.json_). An encrypted
+  file is opened with *--creds-decryption-key*, else
+  *$ZOIOS_CREDS_DECRYPTION_KEY*, else a password asked for (three tries).
+
+*--creds-decryption-key* _PASSWORD_::
+  The password of an encrypted *--creds* file. It stays in the shell's
+  history; the environment variable or the prompt do not.
 
 *--silent*::
   Install the *--config* and *--creds* without asking anything (requires
@@ -149,7 +155,12 @@ once the packages' hooks have run; others are created.
   *root_password_hash* (yescrypt; absent leaves root locked), *users* (each
   user's password hash, by login name) and *encryption_password* (the disk
   encryption passphrase, which cannot be hashed). Written readable by its
-  owner only.
+  owner only. *Save configuration* can also encrypt it with a password, as
+  archinstall does: the file is then `{"encrypted": {"kdf": "argon2id",
+  "m_cost": ..., "t_cost": ..., "p_cost": ..., "cipher": "aes-256-gcm",
+  "salt": ..., "nonce": ..., "ciphertext": ...}}` (base64 fields), the key
+  derived from the password with Argon2id and the JSON encrypted with
+  AES-256-GCM.
 
 An installation needs a disk setup, a bootloader, and a root password or a
 user who may use sudo.

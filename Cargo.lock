@@ -5109,10 +5109,14 @@ dependencies = [
 name = "zoios-installer"
 version = "1.35.9"
 dependencies = [
+ "aes-gcm",
  "anyhow",
+ "argon2",
+ "base64 0.23.1",
  "clap",
  "colored",
  "crossterm",
+ "rand 0.10.5",
  "ratatui",
  "serde",
  "serde_json",

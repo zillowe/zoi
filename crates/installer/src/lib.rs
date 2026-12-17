@@ -26,6 +26,8 @@ pub mod install;
 pub mod review;
 /// Running (or showing, in a dry run) the installation's steps.
 pub mod run;
+/// Encrypting a saved credentials file with a password.
+pub mod seal;
 /// How strong a password is.
 pub mod strength;
 /// The new system's `system.lua`.

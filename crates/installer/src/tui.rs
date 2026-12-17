@@ -1098,10 +1098,38 @@ impl Guided<'_> {
                     &default,
                     false
                 )? {
-                    let text = match self
-                        .config
-                        .save(self.credentials, Path::new(dir.trim()))
-                    {
+                    let options = [
+                        "Readable by root only".to_string(),
+                        "Also encrypted with a password".to_string()
+                    ];
+                    let Some(how) = select(
+                        screen,
+                        "The credentials file",
+                        "It holds the password hashes and the disk encryption \
+                         passphrase.",
+                        &options,
+                        0
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let password = if how == 1 {
+                        match new_password(
+                            screen,
+                            "Credentials file password",
+                            None
+                        )? {
+                            Some(p) => Some(p),
+                            None => return Ok(None)
+                        }
+                    } else {
+                        None
+                    };
+                    let text = match self.config.save(
+                        self.credentials,
+                        Path::new(dir.trim()),
+                        password.as_deref()
+                    ) {
                         Ok((config, creds)) => format!(
                             "Saved {} and {}.\n\nInstall the same system \
                              with:\n  zoios-installer --config {} --creds {}",
@@ -1647,6 +1675,16 @@ pub fn guided(
         target
     };
     guided.run(&mut screen)
+}
+
+/// Asks for a secret (shown as `*`) on a screen of its own; `None` on Esc.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be used.
+pub fn ask_secret(title: &str, help: &str) -> Result<Option<String>> {
+    let mut screen = Screen::open()?;
+    input(&mut screen, title, help, "", true)
 }
 
 /// What to do once the system is installed.
