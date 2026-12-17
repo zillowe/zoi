@@ -38,3 +38,5 @@ pub mod service;
 /// fstab from `system.lua`.
 pub mod settings;
 pub mod snapshot;
+/// Unified kernel images.
+pub mod uki;

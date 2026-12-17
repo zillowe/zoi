@@ -58,6 +58,7 @@ Configures the system bootloader.
 | `type`    | `string` | `"systemd-boot"`, `"grub2"` or `"limine"`. Optional: when unset the bootloader is detected.                                        |
 | `efi_dir` | `string` | Where the EFI system partition (or Limine's FAT `/boot`) is mounted, e.g. `"/boot"` or `"/boot/efi"`. Optional: probed when unset. |
 | `timeout` | `number` | Boot menu timeout in seconds. Optional: when unset the bootloader's own setting is kept.                                           |
+| `uki`     | `boolean`| Boot unified kernel images instead of separate kernel and initramfs entries (`systemd-boot` only). Optional: `false` when unset.     |
 
 ```lua
 bootloader({
@@ -88,6 +89,26 @@ read it from the configuration last applied, or from `/etc/zoi/system.lua`).
 One boot entry is written per kernel, including kernels preserved as fallbacks by
 [`kernel_retention`](/docs/zds/zoi/config), so several remain selectable after an
 update.
+
+With `uki = true` (and `systemd-boot`), each of those kernels becomes a unified
+kernel image instead: one EFI executable holding the kernel, its initramfs and
+the command line (`kernel_params`), built with systemd's `ukify` (on Parlex,
+`@core/systemd:ukify`) inside the system's root, and written to
+`<efi_dir>/EFI/Linux/zoios-<version>.efi`, where `systemd-boot` lists it by
+itself. The images are rebuilt on every kernel, initramfs or `kernel_params`
+change, the images of removed kernels are deleted, and the kernels' `.conf`
+entries are removed so each is listed once (snapshot entries stay). A Secure
+Boot key in `/etc/zoi/secure-boot/` signs them. Turning `uki` off again deletes
+Zoi's images and writes `.conf` entries. If `ukify` fails, the `.conf` entries
+are written instead, so the system stays bootable, and the command reports the
+error.
+
+```lua
+bootloader({
+    type = "systemd-boot",
+    uki = true,
+})
+```
 
 ---
 

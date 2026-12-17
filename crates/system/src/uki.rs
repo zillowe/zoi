@@ -1,0 +1,266 @@
+//! Unified kernel images: a kernel, its initramfs and its command line in
+//! one signed-or-signable EFI executable, built with systemd's `ukify`.
+//!
+//! With `bootloader({ type = "systemd-boot", uki = true })` in `system.lua`,
+//! the kernel pipeline ([`crate::kernel::regenerate_all_in`]) builds one
+//! image per bootable kernel into `EFI/Linux/` on the partition
+//! systemd-boot reads (the ESP, or the XBOOTLDR partition when there is
+//! one), where systemd-boot lists it by itself (a "type #2" entry, from the
+//! Boot Loader Specification). The images are named `zoios-<version>.efi`:
+//! Zoi rebuilds them on every kernel, initramfs or command line change and
+//! deletes those of kernels that are gone, and never touches other files
+//! there. Their per-kernel `.conf` entries are removed, so each kernel is
+//! listed once.
+//!
+//! `ukify` runs inside the system's root, as dracut does, so it reads that
+//! system's `/etc/os-release` (the menu title and sort key) and its own
+//! stub. A Secure Boot key in `/etc/zoi/secure-boot` (as
+//! [`crate::kernel::sign_for_secure_boot`] uses) signs the image.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use colored::Colorize;
+
+use crate::kernel::KernelImage;
+
+/// Prefix of the image file names Zoi owns in `EFI/Linux`.
+pub const UKI_PREFIX: &str = "zoios-";
+
+/// Where the images go, under the partition systemd-boot reads.
+pub const UKI_DIR: &str = "EFI/Linux";
+
+/// The file name of the image of kernel `version`.
+#[must_use]
+pub fn uki_name(version: &str) -> String {
+    format!("{UKI_PREFIX}{version}.efi")
+}
+
+/// `host` (a path under `root`) as the system under `root` sees it.
+#[must_use]
+pub fn guest_path(root: &Path, host: &Path) -> PathBuf {
+    host.strip_prefix(root).map_or_else(
+        |_| host.to_path_buf(),
+        |inside| Path::new("/").join(inside)
+    )
+}
+
+/// A Secure Boot key and certificate, as paths inside the system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningKey {
+    /// The private key.
+    pub key: PathBuf,
+    /// The certificate.
+    pub cert: PathBuf
+}
+
+/// The `ukify` arguments building the image of `version` from `kernel` and
+/// `initrd` with `cmdline` into `output` (all paths inside the system),
+/// signed with `signing` when given.
+#[must_use]
+pub fn ukify_args(
+    kernel: &Path,
+    initrd: &Path,
+    cmdline: &str,
+    version: &str,
+    output: &Path,
+    signing: Option<&SigningKey>
+) -> Vec<String> {
+    let mut args = vec![
+        "build".to_string(),
+        format!("--linux={}", kernel.display()),
+        format!("--initrd={}", initrd.display()),
+        format!("--uname={version}"),
+    ];
+    let cmdline = cmdline.trim();
+    if !cmdline.is_empty() {
+        args.push(format!("--cmdline={cmdline}"));
+    }
+    if let Some(signing) = signing {
+        args.push(format!(
+            "--secureboot-private-key={}",
+            signing.key.display()
+        ));
+        args.push(format!(
+            "--secureboot-certificate={}",
+            signing.cert.display()
+        ));
+    }
+    args.push(format!("--output={}", output.display()));
+    args
+}
+
+/// The Secure Boot key of the system under `root`, if it has one.
+fn signing_key(root: &Path) -> Option<SigningKey> {
+    let key = crate::kernel::secure_boot_key(root)?;
+    let cert = root.join("etc/zoi/secure-boot.crt");
+    cert.is_file().then(|| SigningKey {
+        key: guest_path(root, &key),
+        cert: guest_path(root, &cert)
+    })
+}
+
+/// Builds the image of each of `kernels` (with `cmdline`) into `dir` (a
+/// host path under `root`), replacing older ones. Returns the versions
+/// built.
+///
+/// # Errors
+///
+/// Returns an error if `ukify` is missing, fails, or `dir` cannot be
+/// written; images built before the failure stay.
+pub fn build_ukis(
+    root: &Path,
+    kernels: &[KernelImage],
+    cmdline: &str,
+    dir: &Path
+) -> Result<Vec<String>> {
+    if !crate::kernel::has_binary(root, "ukify") {
+        bail!(
+            "ukify is not installed in {}: install systemd's ukify (on \
+             Parlex, @core/systemd:ukify) to build unified kernel images",
+            root.display()
+        );
+    }
+    fs::create_dir_all(dir).with_context(|| {
+        format!("creating {}. Is the ESP mounted?", dir.display())
+    })?;
+    let signing = signing_key(root);
+    let mut built = Vec::new();
+    for kernel in kernels {
+        let Some(initrd) = &kernel.initrd else {
+            continue;
+        };
+        let name = uki_name(&kernel.version);
+        let partial = dir.join(format!("{name}.new"));
+        let args = ukify_args(
+            &guest_path(root, &kernel.image),
+            &guest_path(root, initrd),
+            cmdline,
+            &kernel.version,
+            &guest_path(root, &partial),
+            signing.as_ref()
+        );
+        println!(
+            "{} Building the unified kernel image of {}...",
+            "::".bold().blue(),
+            kernel.version
+        );
+        let mut command = Command::new("ukify");
+        command.args(&args);
+        if !crate::kernel::run_in_root(root, &mut command)? {
+            let _ = fs::remove_file(&partial);
+            bail!("ukify failed for kernel {}", kernel.version);
+        }
+        // Replaced at once, so the menu never lists a half-written image.
+        fs::rename(&partial, dir.join(&name)).with_context(|| {
+            format!("installing {}", dir.join(&name).display())
+        })?;
+        built.push(kernel.version.clone());
+    }
+    Ok(built)
+}
+
+/// Deletes the images Zoi built in `dir` for kernels not in `keep`
+/// (versions), and any half-written one. Returns the file names deleted.
+///
+/// # Errors
+///
+/// Returns an error if an image cannot be deleted.
+pub fn prune_ukis(dir: &Path, keep: &[String]) -> Result<Vec<String>> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(Vec::new());
+    };
+    let wanted: Vec<String> = keep.iter().map(|v| uki_name(v)).collect();
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // `zoios-<version>.efi`, or `.efi.new` while being written.
+        let ours = name.starts_with(UKI_PREFIX)
+            && Path::new(name.trim_end_matches(".new"))
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("efi"));
+        if ours && !wanted.contains(&name) {
+            fs::remove_file(entry.path()).with_context(|| {
+                format!("removing {}", entry.path().display())
+            })?;
+            removed.push(name);
+        }
+    }
+    removed.sort();
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ukify_gets_paths_inside_the_system() {
+        let root = Path::new("/mnt");
+        let args = ukify_args(
+            &guest_path(root, Path::new("/mnt/boot/vmlinuz-linux")),
+            &guest_path(root, Path::new("/mnt/boot/initramfs-linux.img")),
+            " root=UUID=x rw ",
+            "6.12.1",
+            &guest_path(
+                root,
+                Path::new("/mnt/boot/EFI/Linux/zoios-6.12.1.efi.new")
+            ),
+            None
+        );
+        assert_eq!(
+            args,
+            [
+                "build",
+                "--linux=/boot/vmlinuz-linux",
+                "--initrd=/boot/initramfs-linux.img",
+                "--uname=6.12.1",
+                "--cmdline=root=UUID=x rw",
+                "--output=/boot/EFI/Linux/zoios-6.12.1.efi.new"
+            ]
+        );
+        let signed = ukify_args(
+            Path::new("/k"),
+            Path::new("/i"),
+            "",
+            "1",
+            Path::new("/o"),
+            Some(&SigningKey {
+                key: "/etc/zoi/secure-boot/DB.key".into(),
+                cert: "/etc/zoi/secure-boot.crt".into()
+            })
+        );
+        assert!(!signed.iter().any(|a| a.starts_with("--cmdline")));
+        assert!(signed.contains(
+            &"--secureboot-private-key=/etc/zoi/secure-boot/DB.key".to_string()
+        ));
+        assert_eq!(
+            guest_path(Path::new("/"), Path::new("/boot/x")),
+            Path::new("/boot/x")
+        );
+    }
+
+    #[test]
+    fn pruning_keeps_wanted_and_foreign_images() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in [
+            "zoios-6.12.1.efi",
+            "zoios-6.11.0.efi",
+            "zoios-6.12.2.efi.new",
+            "arch-linux.efi"
+        ] {
+            fs::write(dir.path().join(name), "x").expect("write");
+        }
+        let removed =
+            prune_ukis(dir.path(), &["6.12.1".to_string()]).expect("prune");
+        assert_eq!(removed, ["zoios-6.11.0.efi", "zoios-6.12.2.efi.new"]);
+        assert!(dir.path().join("zoios-6.12.1.efi").exists());
+        assert!(dir.path().join("arch-linux.efi").exists());
+        assert_eq!(
+            prune_ukis(&dir.path().join("missing"), &[]).expect("none"),
+            Vec::<String>::new()
+        );
+    }
+}

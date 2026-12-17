@@ -64,7 +64,10 @@ pub struct BootloaderConfig {
     /// e.g. `"/boot"` or `"/boot/efi"`. Probed when unset.
     pub efi_dir: Option<String>,
     /// Boot menu timeout in seconds.
-    pub timeout: Option<u32>
+    pub timeout: Option<u32>,
+    /// Boot unified kernel images (systemd-boot only): see [`crate::uki`].
+    #[serde(default)]
+    pub uki: bool
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

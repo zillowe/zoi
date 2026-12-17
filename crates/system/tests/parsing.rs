@@ -49,6 +49,15 @@ filesystems({
 }
 
 #[test]
+fn unified_kernel_images_are_a_bootloader_setting() {
+    let mut file = NamedTempFile::new().expect("temp file");
+    file.write_all(b"bootloader({ type = \"systemd-boot\", uki = true })\n")
+        .expect("write");
+    let config = load_system_lua(file.path()).expect("parse");
+    assert!(config.bootloader.expect("bootloader block").uki);
+}
+
+#[test]
 fn bootloader_type_is_optional() {
     let mut file = NamedTempFile::new().expect("temp file");
     file.write_all(b"bootloader({ timeout = 5, efi_dir = \"/efi\" })\n")
@@ -59,6 +68,7 @@ fn bootloader_type_is_optional() {
     assert_eq!(boot.boot_type, "");
     assert_eq!(boot.timeout, Some(5));
     assert_eq!(boot.efi_dir.as_deref(), Some("/efi"));
+    assert!(!boot.uki, "unified kernel images are off unless asked for");
     // The source is kept, to be saved with the generation.
     assert!(config.source.expect("source").contains("bootloader"));
 }

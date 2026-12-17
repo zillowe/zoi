@@ -107,6 +107,12 @@ pub trait BootloaderManager {
     /// Returns an error if the bootloader configuration cannot be rewritten.
     fn remove_entry(&self, version: &str) -> Result<()>;
 
+    /// Where this bootloader finds unified kernel images by itself (a host
+    /// path), when it does: `EFI/Linux` beside systemd-boot's entries.
+    fn uki_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Replaces the snapshot entries with `entries` (none removes them
     /// all). They are listed after the kernels, never as the default.
     ///
@@ -250,6 +256,12 @@ pub fn set_config_line(existing: &str, key: &str, line: &str) -> String {
 impl BootloaderManager for SystemdBoot {
     fn name(&self) -> &'static str {
         "systemd-boot"
+    }
+
+    fn uki_dir(&self) -> Option<PathBuf> {
+        // `<partition>/loader/entries` -> `<partition>/EFI/Linux`.
+        let partition = self.entries_dir.parent()?.parent()?;
+        Some(partition.join(crate::uki::UKI_DIR))
     }
 
     fn install_entries(&self, entries: &[BootEntry]) -> Result<Vec<String>> {
@@ -1247,6 +1259,14 @@ mod tests {
             cmdline: "quiet rw".to_string(),
             label: None
         }
+    }
+
+    #[test]
+    fn only_systemd_boot_finds_unified_kernel_images() {
+        let esp = SystemdBoot::new("/mnt/boot/loader/entries");
+        assert_eq!(esp.uki_dir(), Some(PathBuf::from("/mnt/boot/EFI/Linux")));
+        let limine = Limine::new("/boot/limine/limine.conf", None);
+        assert_eq!(limine.uki_dir(), None);
     }
 
     #[test]

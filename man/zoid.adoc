@@ -120,7 +120,10 @@ bootable machine behind rather than only a changed filesystem. The pipeline is:
 - Write a boot entry per installed and retained kernel to *systemd-boot*,
   *grub2* or *limine*, as configured by the `bootloader({...})` block
   (`type`, `efi_dir`, `timeout`) of the configuration last applied (or of
-  `/etc/zoi/system.lua`), or detected from the filesystem.
+  `/etc/zoi/system.lua`), or detected from the filesystem. With `uki = true`
+  and *systemd-boot*, build a unified kernel image per kernel with *ukify*
+  instead, into `EFI/Linux/zoios-<version>.efi` on the ESP, and delete the
+  images of kernels that are gone.
 
 For a system in another root (`zoi --root`, `zoi system distro build`) every
 step, the bootloader included, works inside that root; the host's bootloader

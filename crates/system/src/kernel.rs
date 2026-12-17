@@ -875,7 +875,7 @@ pub fn all_bootable_kernels(root: &Path) -> Result<Vec<KernelImage>> {
 }
 
 /// Returns true when `binary` exists under `root` or on the host `PATH`.
-fn has_binary(root: &Path, binary: &str) -> bool {
+pub(crate) fn has_binary(root: &Path, binary: &str) -> bool {
     ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         .iter()
         .any(|dir| {
@@ -1048,7 +1048,7 @@ pub fn sign_for_secure_boot(root: &Path, version: &str) -> Result<bool> {
 ///
 /// Looked up under `/etc/zoi/secure-boot` inside the root so a key never leaks
 /// into an image build unless it was deliberately placed there.
-fn secure_boot_key(root: &Path) -> Option<PathBuf> {
+pub(crate) fn secure_boot_key(root: &Path) -> Option<PathBuf> {
     let dir = root.join("etc/zoi/secure-boot");
     for name in ["DB.key", "db.key", "MOK.key", "mok.key"] {
         let candidate = dir.join(name);
@@ -1263,6 +1263,13 @@ fn extract_kernel_params(content: &str) -> Option<String> {
     Some(tail[..end].to_string())
 }
 
+/// Whether the `bootloader({...})` block asks for unified kernel images.
+fn bootloader_wants_uki(
+    config: Option<&crate::config::BootloaderConfig>
+) -> bool {
+    config.is_some_and(|c| c.uki)
+}
+
 /// Runs the full kernel pipeline unconditionally: depmod, initramfs, signing
 /// and bootloader entries.
 ///
@@ -1374,21 +1381,71 @@ pub fn regenerate_all_in(
 
     let menu = all_bootable_kernels(&root)?;
     if !menu.is_empty() {
+        let wants_uki = bootloader_wants_uki(bootloader);
         match crate::boot::detect_bootloader_in(&root, bootloader) {
             Ok(bootloader) => {
                 report.bootloader = Some(bootloader.name().to_string());
-                let entries: Vec<crate::boot::BootEntry> = menu
-                    .iter()
-                    .filter_map(|k| {
-                        crate::boot::BootEntry::from_kernel(k, cmdline).ok()
-                    })
-                    .collect();
+                let uki_dir = bootloader.uki_dir();
+                if wants_uki && uki_dir.is_none() {
+                    report.warnings.push(format!(
+                        "uki = true needs systemd-boot; {} gets its usual \
+                         entries",
+                        bootloader.name()
+                    ));
+                }
+                let ukis = match uki_dir.as_deref().filter(|_| wants_uki) {
+                    Some(dir) => {
+                        match crate::uki::build_ukis(&root, &menu, cmdline, dir)
+                        {
+                            Ok(built) => Some(built),
+                            Err(e) => {
+                                report.errors.push(format!(
+                                    "Failed to build the unified kernel \
+                                     images ({e:#}); writing boot entries \
+                                     instead"
+                                ));
+                                None
+                            }
+                        }
+                    }
+                    None => None
+                };
+                // Only Zoi's images of kernels still there stay (none when
+                // they are turned off).
+                if let Some(dir) = &uki_dir
+                    && let Err(e) = crate::uki::prune_ukis(
+                        dir,
+                        ukis.as_deref().unwrap_or_default()
+                    )
+                {
+                    report.warnings.push(format!(
+                        "Failed to remove old unified kernel images: {e}"
+                    ));
+                }
+                if let Some(built) = ukis {
+                    // Each kernel is listed once: by its image.
+                    for version in &built {
+                        if let Err(e) = bootloader.remove_entry(version) {
+                            report.warnings.push(format!(
+                                "Failed to remove the entry of {version}: {e}"
+                            ));
+                        }
+                    }
+                    report.boot_entries = built;
+                } else {
+                    let entries: Vec<crate::boot::BootEntry> = menu
+                        .iter()
+                        .filter_map(|k| {
+                            crate::boot::BootEntry::from_kernel(k, cmdline).ok()
+                        })
+                        .collect();
 
-                match bootloader.install_entries(&entries) {
-                    Ok(installed) => report.boot_entries = installed,
-                    Err(e) => report
-                        .errors
-                        .push(format!("Failed to write boot entries: {e}"))
+                    match bootloader.install_entries(&entries) {
+                        Ok(installed) => report.boot_entries = installed,
+                        Err(e) => report
+                            .errors
+                            .push(format!("Failed to write boot entries: {e}"))
+                    }
                 }
                 // The snapshots' entries boot kernels by version: one that
                 // was just removed takes its entries with it.
