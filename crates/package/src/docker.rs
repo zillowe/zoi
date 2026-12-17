@@ -65,19 +65,26 @@ pub fn run(
         package_dir.to_path_buf()
     };
 
-    let container_workdir = "/work";
+    // The recipe's directory, and its registry's shared modules when it
+    // loads them (see [`super::bwrap::work_layout`]).
+    let layout = super::bwrap::work_layout(&abs_package_file, package_dir);
     let container_output_dir = "/output";
 
-    let mut docker_args = vec![
-        "run".to_string(),
-        "--rm".to_string(),
-        "-v".to_string(),
-        format!("{}:{}", package_dir.display(), container_workdir),
+    let mut docker_args = vec!["run".to_string(), "--rm".to_string()];
+    for (host, guest) in &layout.rw {
+        docker_args.push("-v".to_string());
+        docker_args.push(format!("{}:{}", host.display(), guest.display()));
+    }
+    for (host, guest) in &layout.ro {
+        docker_args.push("-v".to_string());
+        docker_args.push(format!("{}:{}:ro", host.display(), guest.display()));
+    }
+    docker_args.extend([
         "-v".to_string(),
         format!("{}:{}", abs_output_dir.display(), container_output_dir),
         "-w".to_string(),
-        container_workdir.to_string(),
-    ];
+        layout.workdir.display().to_string()
+    ]);
 
     if let Ok(user_id) = Command::new("id").arg("-u").output() {
         let uid = String::from_utf8_lossy(&user_id.stdout).trim().to_string();

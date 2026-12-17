@@ -5,9 +5,81 @@
 //! process is isolated from the host system and has restricted access
 //! to the filesystem and network.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
+use zoi_lua::api::lifecycle::{LUA_UTILS_DIR, required_lua_util_names};
+
+/// Where a sandboxed build sees the recipe's directory, unless it needs its
+/// registry's shared modules ([`REGISTRY_DIR`]).
+const WORKDIR: &str = "/work";
+
+/// Where a sandboxed build sees the recipe's registry, when the recipe loads
+/// shared modules from it with `REQUIRE`: its `repo.yaml` and `lua-utils`,
+/// with the recipe's directory under it as `recipe`.
+const REGISTRY_DIR: &str = "/zoi-registry";
+
+/// How a sandboxed build sees the recipe's directory, and what is bound in
+/// for it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WorkLayout {
+    /// The recipe's directory inside the sandbox.
+    pub(crate) workdir: PathBuf,
+    /// Bound writable: the recipe's directory, at `workdir`.
+    pub(crate) rw: Vec<(PathBuf, PathBuf)>,
+    /// Bound read-only: the registry's `repo.yaml` and `lua-utils`, when
+    /// the recipe needs them.
+    pub(crate) ro: Vec<(PathBuf, PathBuf)>
+}
+
+/// The sandbox layout for the recipe `package_file` in `package_dir`.
+///
+/// `REQUIRE` finds modules in `lua-utils` next to the recipe or at the root
+/// of its registry. The recipe's directory alone (at [`WORKDIR`]) has only
+/// the first: a recipe that loads modules and has none of its own gets its
+/// registry's `repo.yaml` and `lua-utils` too (read-only, at
+/// [`REGISTRY_DIR`]), with its directory below them, so they resolve as on
+/// the host. A `.zsa` bundle carries its modules itself.
+pub(crate) fn work_layout(
+    package_file: &Path,
+    package_dir: &Path
+) -> WorkLayout {
+    let loads_modules = package_file
+        .to_str()
+        .is_some_and(|name| name.ends_with(".pkg.lua"))
+        && std::fs::read_to_string(package_file)
+            .is_ok_and(|code| !required_lua_util_names(&code).is_empty());
+    let registry_root = (loads_modules
+        && !package_dir.join(LUA_UTILS_DIR).exists())
+    .then(|| {
+        package_dir
+            .ancestors()
+            .skip(1)
+            .find(|dir| dir.join("repo.yaml").is_file())
+    })
+    .flatten()
+    .filter(|root| root.join(LUA_UTILS_DIR).is_dir());
+
+    match registry_root {
+        Some(root) => {
+            let registry = PathBuf::from(REGISTRY_DIR);
+            let workdir = registry.join("recipe");
+            WorkLayout {
+                rw: vec![(package_dir.to_path_buf(), workdir.clone())],
+                ro: vec![
+                    (root.join("repo.yaml"), registry.join("repo.yaml")),
+                    (root.join(LUA_UTILS_DIR), registry.join(LUA_UTILS_DIR)),
+                ],
+                workdir
+            }
+        }
+        None => WorkLayout {
+            workdir: PathBuf::from(WORKDIR),
+            rw: vec![(package_dir.to_path_buf(), PathBuf::from(WORKDIR))],
+            ro: Vec::new()
+        }
+    }
+}
 
 /// Runs the package build process inside a Bubblewrap sandbox.
 ///
@@ -59,7 +131,6 @@ pub fn run(
 
     #[cfg(target_os = "linux")]
     {
-        use std::path::PathBuf;
         use std::process::Command;
 
         use colored::Colorize;
@@ -91,8 +162,8 @@ pub fn run(
             package_dir.to_path_buf()
         };
 
-        // We use a temporary directory for the build inside the sandbox
-        let container_workdir = "/work";
+        let layout = work_layout(&abs_package_file, package_dir);
+        let container_workdir = layout.workdir.display().to_string();
         let container_output_dir = "/output";
 
         let zoi_exe = std::env::current_exe()?;
@@ -132,15 +203,17 @@ pub fn run(
         let sysroot = zoi_core::sysroot::get_sysroot();
 
         let status = if let Some(root) = &sysroot {
-            let extra_binds = vec![
-                (package_dir.to_path_buf(), PathBuf::from(container_workdir)),
-                (abs_output_dir.clone(), PathBuf::from(container_output_dir)),
-            ];
+            let mut extra_binds = layout.rw.clone();
+            extra_binds.push((
+                abs_output_dir.clone(),
+                PathBuf::from(container_output_dir)
+            ));
             run_in_sysroot(
                 root,
                 &home_dir,
                 &build_args,
                 &extra_binds,
+                &layout.ro,
                 &zoi_exe,
                 fakeroot
             )?
@@ -182,16 +255,13 @@ pub fn run(
                 "/etc".to_string(),
                 "/etc".to_string(),
                 "--bind".to_string(),
-                package_dir.display().to_string(),
-                container_workdir.to_string(),
-                "--bind".to_string(),
                 abs_output_dir.display().to_string(),
                 container_output_dir.to_string(),
                 "--ro-bind".to_string(),
                 zoi_exe_dir.display().to_string(),
                 "/zoi_bin".to_string(),
                 "--chdir".to_string(),
-                container_workdir.to_string(),
+                container_workdir.clone(),
                 "--setenv".to_string(),
                 "PATH".to_string(),
                 "/zoi_bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
@@ -199,6 +269,17 @@ pub fn run(
                 "ZOI_SKIP_LOCK".to_string(),
                 "1".to_string(),
             ];
+
+            for (host, guest) in &layout.rw {
+                bwrap_args.push("--bind".to_string());
+                bwrap_args.push(host.display().to_string());
+                bwrap_args.push(guest.display().to_string());
+            }
+            for (host, guest) in &layout.ro {
+                bwrap_args.push("--ro-bind".to_string());
+                bwrap_args.push(host.display().to_string());
+                bwrap_args.push(guest.display().to_string());
+            }
 
             // Zoi's data directories are exposed read-only: the inner
             // `zoi package build --method native` only reads registry
@@ -320,8 +401,6 @@ pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        use std::path::PathBuf;
-
         use colored::Colorize;
 
         let root = zoi_core::sysroot::get_sysroot().ok_or_else(|| {
@@ -346,7 +425,8 @@ pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
             package_dir.to_path_buf()
         };
 
-        let container_workdir = "/work";
+        let layout = work_layout(&abs_package_file, package_dir);
+        let container_workdir = layout.workdir.display().to_string();
         let container_output_dir = "/output";
 
         let zoi_exe = std::env::current_exe()?;
@@ -381,15 +461,17 @@ pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
             build_args.push("--keep-zsa".to_string());
         }
 
-        let extra_binds = vec![
-            (package_dir.to_path_buf(), PathBuf::from(container_workdir)),
-            (abs_output_dir.clone(), PathBuf::from(container_output_dir)),
-        ];
+        let mut extra_binds = layout.rw.clone();
+        extra_binds.push((
+            abs_output_dir.clone(),
+            PathBuf::from(container_output_dir)
+        ));
         let status = run_in_sysroot(
             &root,
             &home_dir,
             &build_args,
             &extra_binds,
+            &layout.ro,
             &zoi_exe,
             opts.fakeroot
         )?;
@@ -417,7 +499,8 @@ pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
 }
 
 /// Runs `zoi` with `args` inside the sysroot `root`, with the package and
-/// output directories bound in by `extra_binds`.
+/// output directories bound in by `extra_binds` (writable) and `extra_ro_binds`
+/// (read-only: the registry's shared modules).
 ///
 /// The Zoi binary `zoi_exe` is bound read-only as `/zoi_bin/zoi`, alone: its
 /// directory (`/usr/bin` on most hosts) would put every host tool in front of
@@ -428,7 +511,8 @@ fn run_in_sysroot(
     root: &Path,
     home_dir: &Path,
     args: &[String],
-    extra_binds: &[(std::path::PathBuf, std::path::PathBuf)],
+    extra_binds: &[(PathBuf, PathBuf)],
+    extra_ro_binds: &[(PathBuf, PathBuf)],
     zoi_exe: &Path,
     fakeroot: bool
 ) -> Result<std::process::ExitStatus> {
@@ -448,10 +532,9 @@ fn run_in_sysroot(
     envs.insert("ZOI_SKIP_LOCK".to_string(), "1".to_string());
     envs.insert("HOME".to_string(), home_dir.display().to_string());
 
-    let ro_binds = [(
-        zoi_exe.to_path_buf(),
-        std::path::PathBuf::from("/zoi_bin/zoi")
-    )];
+    let mut ro_binds =
+        vec![(zoi_exe.to_path_buf(), PathBuf::from("/zoi_bin/zoi"))];
+    ro_binds.extend_from_slice(extra_ro_binds);
     let mut cmd = zoi_sandbox::wrap_build_command_in_root(
         root,
         Path::new("/zoi_bin/zoi"),
@@ -523,7 +606,70 @@ fn build_command_args(
 
 #[cfg(test)]
 mod tests {
-    use super::build_command_args;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::{WorkLayout, build_command_args, work_layout};
+
+    /// A registry with `lua-utils/sh.lua` and the recipe
+    /// `core/demo/demo.pkg.lua` holding `code`; returns the recipe's path.
+    fn registry(root: &Path, code: &str) -> PathBuf {
+        let dir = root.join("core/demo");
+        fs::create_dir_all(&dir).expect("recipe directory");
+        fs::create_dir_all(root.join("lua-utils")).expect("lua-utils");
+        fs::write(root.join("repo.yaml"), "name: demo\n").expect("repo.yaml");
+        fs::write(root.join("lua-utils/sh.lua"), "return {}\n")
+            .expect("sh.lua");
+        let recipe = dir.join("demo.pkg.lua");
+        fs::write(&recipe, code).expect("recipe");
+        recipe
+    }
+
+    #[test]
+    fn recipes_loading_modules_see_their_registry() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let recipe = registry(&root, "local sh = REQUIRE(\"sh\")\n");
+        let dir = root.join("core/demo");
+        assert_eq!(
+            work_layout(&recipe, &dir),
+            WorkLayout {
+                workdir: PathBuf::from("/zoi-registry/recipe"),
+                rw: vec![(dir.clone(), PathBuf::from("/zoi-registry/recipe"))],
+                ro: vec![
+                    (
+                        root.join("repo.yaml"),
+                        PathBuf::from("/zoi-registry/repo.yaml")
+                    ),
+                    (
+                        root.join("lua-utils"),
+                        PathBuf::from("/zoi-registry/lua-utils")
+                    ),
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn other_recipes_keep_the_plain_work_directory() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().canonicalize().expect("canonical temp dir");
+        let dir = root.join("core/demo");
+        let plain = WorkLayout {
+            workdir: PathBuf::from("/work"),
+            rw: vec![(dir.clone(), PathBuf::from("/work"))],
+            ro: Vec::new()
+        };
+
+        // No REQUIRE.
+        let recipe = registry(&root, "metadata({ name = \"demo\" })\n");
+        assert_eq!(work_layout(&recipe, &dir), plain);
+
+        // Its own lua-utils, which REQUIRE finds first.
+        let recipe = registry(&root, "local sh = REQUIRE(\"sh\")\n");
+        fs::create_dir_all(dir.join("lua-utils")).expect("own lua-utils");
+        assert_eq!(work_layout(&recipe, &dir), plain);
+    }
 
     #[test]
     fn build_arguments_keep_shell_syntax_as_data() {

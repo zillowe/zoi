@@ -341,6 +341,7 @@ return M
 - **Once:** a module runs the first time it is required; later calls return the same value. A module may require other modules.
 - **Environment:** a module runs with the recipe's globals, so its functions can call `cmd`, `zcp` and the rest of the API, and read `ROOT`, `BUILD_DIR` and the other variables of the stage that calls them. Use it from lifecycle functions (`prepare`, `build`, `package`, `test`), not for metadata.
 - **Bundles:** a `.zsa` carries the modules its recipe loads in its own `lua-utils`, so a build from the bundle finds them without the registry.
+- **Sandboxed builds** (`--method bwrap`, `docker`, `--pure`) see the registry's `repo.yaml` and `lua-utils` read-only beside the recipe's directory, when the recipe loads modules and has no `lua-utils` of its own.
 - **Installed packages** keep only their recipe. There, and wherever a module cannot be found, `REQUIRE` returns a stand-in that raises an error naming the module as soon as it is used, so reading the recipe's metadata still works. `zoi package doctor` and bundling report a module that cannot be found.
 
 ---
