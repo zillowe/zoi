@@ -76,6 +76,9 @@ pub fn packages(
     if !layout.luks.is_empty() {
         add_all(&mut list, distro.feature("luks"));
     }
+    if layout.lvm {
+        add_all(&mut list, distro.feature("lvm"));
+    }
     match config.bootloader.as_ref().map(|b| b.kind) {
         Some(Bootloader::SystemdBoot) => {
             add_all(&mut list, distro.feature("systemd-boot"));
@@ -336,7 +339,8 @@ mod tests {
             separate_home: false,
             root_size_gib: 40,
             encrypt: true,
-            compress: true
+            compress: true,
+            lvm: false
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,

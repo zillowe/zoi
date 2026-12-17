@@ -292,7 +292,12 @@ pub struct Layout {
     /// The disk the system boots from (where GRUB or Limine goes on BIOS).
     pub boot_disk: Option<String>,
     /// The number of its BIOS boot partition, when known.
-    pub bios_boot_partition: Option<u32>
+    pub bios_boot_partition: Option<u32>,
+    /// A filesystem is on LVM.
+    pub lvm: bool,
+    /// The logical volume holding `/` (`zoios/root`), when the installer
+    /// created it.
+    pub lvm_root: Option<String>
 }
 
 /// The UUID of the filesystem or LUKS header on `device`; a placeholder in
@@ -372,7 +377,9 @@ pub enum PartitionRole {
     /// `/`.
     Root,
     /// `/home`.
-    Home
+    Home,
+    /// An LVM physical volume holding `/` (and `/home`).
+    Lvm
 }
 
 /// A partition the installer creates.
@@ -382,6 +389,8 @@ pub struct PlannedPartition {
     pub number: u32,
     /// Its size in MiB; `None` for the rest of the disk.
     pub size_mib: Option<u64>,
+    /// The least it needs in MiB, when it takes the rest of the disk.
+    pub min_mib: u64,
     /// What it is for.
     pub role: PartitionRole
 }
@@ -391,6 +400,12 @@ pub const MIN_ROOT_GIB: u64 = 8;
 
 /// The smallest separate `/home` the installer creates, in GiB.
 pub const MIN_HOME_GIB: u64 = 1;
+
+/// The LVM volume group the installer creates.
+pub const VOLUME_GROUP: &str = "zoios";
+
+/// GPT partition type of an LVM physical volume.
+const LVM_TYPE: &str = "E6D6D379-F507-44C2-A23C-238F2A3DF928";
 
 /// Room GPT needs besides the partitions (its two tables and alignment),
 /// in MiB.
@@ -437,6 +452,8 @@ pub fn partition_plan(
 ) -> PartitionPlan {
     let mut script = String::from("label: gpt\n");
     let mut partitions: Vec<PlannedPartition> = Vec::new();
+    let separate_home =
+        disk.separate_home && disk.filesystem != Filesystem::Btrfs;
     let mut add = |script: &mut String,
                    size_mib: Option<u64>,
                    kind: &str,
@@ -447,9 +464,17 @@ pub fn partition_plan(
             let _ = write!(script, "size={size}MiB, ");
         }
         let _ = writeln!(script, "type={kind}, name=\"{name}\"");
+        let min_mib = match role {
+            PartitionRole::Home => MIN_HOME_GIB * 1024,
+            PartitionRole::Lvm if separate_home => {
+                (disk.root_size_gib + MIN_HOME_GIB).saturating_mul(1024)
+            }
+            _ => MIN_ROOT_GIB * 1024
+        };
         partitions.push(PlannedPartition {
             number,
             size_mib,
+            min_mib,
             role
         });
         number
@@ -478,11 +503,12 @@ pub fn partition_plan(
             ));
         }
     }
-    let separate_home =
-        disk.separate_home && disk.filesystem != Filesystem::Btrfs;
     let root;
     let mut home = None;
-    if separate_home {
+    if disk.lvm {
+        // The logical volumes divide it.
+        root = add(&mut script, None, LVM_TYPE, "lvm", PartitionRole::Lvm);
+    } else if separate_home {
         root = add(
             &mut script,
             Some(disk.root_size_gib.saturating_mul(1024)),
@@ -512,19 +538,13 @@ pub fn partition_plan(
 
 impl PartitionPlan {
     /// The smallest disk this plan fits on, in bytes: the fixed sizes, and
-    /// at least [`MIN_ROOT_GIB`] or [`MIN_HOME_GIB`] for a partition taking
-    /// the rest.
+    /// the least a partition taking the rest needs.
     #[must_use]
     pub fn required_bytes(&self) -> u64 {
         let mib: u64 = self
             .partitions
             .iter()
-            .map(|p| {
-                p.size_mib.unwrap_or(match p.role {
-                    PartitionRole::Home => MIN_HOME_GIB * 1024,
-                    _ => MIN_ROOT_GIB * 1024
-                })
-            })
+            .map(|p| p.size_mib.unwrap_or(p.min_mib))
             .fold(GPT_OVERHEAD_MIB, u64::saturating_add);
         mib.saturating_mul(1024 * 1024)
     }
@@ -584,6 +604,40 @@ fn luks(
             name: name.to_string()
         }
     ))
+}
+
+/// Makes `pv` an LVM physical volume in [`VOLUME_GROUP`] holding the
+/// logical volume `root` and, with a separate `/home`, `home`. Returns
+/// their devices.
+fn logical_volumes(
+    runner: &mut Runner,
+    disk: &WholeDisk,
+    pv: &str
+) -> Result<(String, Option<String>)> {
+    runner.run("pvcreate", &["--yes", pv])?;
+    runner.run("vgcreate", &["--yes", VOLUME_GROUP, pv])?;
+    let separate_home =
+        disk.separate_home && disk.filesystem != Filesystem::Btrfs;
+    let root_size = format!("{}G", disk.root_size_gib);
+    let size: [&str; 2] = if separate_home {
+        ["-L", &root_size]
+    } else {
+        ["-l", "100%FREE"]
+    };
+    runner.run(
+        "lvcreate",
+        &["--yes", size[0], size[1], "-n", "root", VOLUME_GROUP]
+    )?;
+    let home = if separate_home {
+        runner.run(
+            "lvcreate",
+            &["--yes", "-l", "100%FREE", "-n", "home", VOLUME_GROUP]
+        )?;
+        Some(format!("/dev/{VOLUME_GROUP}/home"))
+    } else {
+        None
+    };
+    Ok((format!("/dev/{VOLUME_GROUP}/root"), home))
 }
 
 /// Erases `disk` and lays it out, mounting the result at `target`. `uefi`
@@ -647,15 +701,24 @@ pub fn set_up_whole_disk(
     };
 
     runner.stage("Creating filesystems");
-    let root_device = match passphrase {
+    let luks_name = if disk.lvm { "cryptlvm" } else { "root" };
+    let mut root_device = match passphrase {
         Some(secret) => {
             let (device, volume) =
-                luks(runner, &root_partition, "root", secret)?;
+                luks(runner, &root_partition, luks_name, secret)?;
             layout.luks.push(volume);
             device
         }
         None => root_partition.clone()
     };
+    let mut lvm_home = None;
+    if disk.lvm {
+        let (root_lv, home_lv) = logical_volumes(runner, disk, &root_device)?;
+        root_device = root_lv;
+        lvm_home = home_lv;
+        layout.lvm = true;
+        layout.lvm_root = Some(format!("{VOLUME_GROUP}/root"));
+    }
     let home_device = match (&home_partition, passphrase) {
         (Some(part), Some(secret)) => {
             let (device, volume) = luks(runner, part, "home", secret)?;
@@ -663,7 +726,7 @@ pub fn set_up_whole_disk(
             Some(device)
         }
         (Some(part), None) => Some(part.clone()),
-        (None, _) => None
+        (None, _) => lvm_home
     };
 
     mkfs(runner, disk.filesystem, "root", &root_device)?;
@@ -869,21 +932,21 @@ pub fn parse_mounted(
         let inside = if inside.is_empty() { "/" } else { inside }.to_string();
         let source = mount.source.split('[').next().unwrap_or(&mount.source);
         let info = inspect(source).unwrap_or_default();
-        let device = if let Some(name) = &info.crypt_name {
-            if let Some(uuid) = &info.luks_uuid
-                && !layout.luks.iter().any(|l| &l.uuid == uuid)
-            {
-                layout.luks.push(LuksVolume {
-                    uuid: uuid.clone(),
-                    name: name.clone()
-                });
-            }
-            source.to_string()
-        } else {
+        layout.lvm |= info.lvm;
+        let device = if info.luks.is_empty() {
             mount
                 .uuid
                 .as_ref()
                 .map_or_else(|| source.to_string(), |u| format!("UUID={u}"))
+        } else {
+            // Named by its device path, which exists once the initramfs
+            // has opened the LUKS volumes under it.
+            for volume in &info.luks {
+                if !layout.luks.iter().any(|l| l.uuid == volume.uuid) {
+                    layout.luks.push(volume.clone());
+                }
+            }
+            source.to_string()
         };
         if inside == "/" {
             layout.root_device.clone_from(&device);
@@ -919,43 +982,93 @@ pub fn parse_mounted(
     Ok(layout)
 }
 
-/// What the installer needs to know about a mounted device.
+/// What the installer needs to know about a mounted device: what it is
+/// built on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceInfo {
-    /// Its `/dev/mapper` name, when it is an opened LUKS volume.
-    pub crypt_name: Option<String>,
-    /// The UUID of the LUKS partition under it.
-    pub luks_uuid: Option<String>,
-    /// The whole disk it is on.
+    /// The LUKS volumes under it (to unlock at boot).
+    pub luks: Vec<LuksVolume>,
+    /// It is (or is built on) an LVM logical volume.
+    pub lvm: bool,
+    /// The whole disk it is on (the first, if several).
     pub disk: Option<String>
 }
 
-/// Finds out about `device` with `lsblk` and `blkid`.
+/// A device and what it is built on, in `lsblk --inverse --json` output.
+#[derive(Debug, Deserialize)]
+struct StackDevice {
+    /// Device path.
+    path: String,
+    /// `part`, `crypt`, `lvm`, `disk`, ...
+    #[serde(rename = "type")]
+    kind: String,
+    /// Its UUID (the LUKS header's, on a LUKS partition).
+    #[serde(default)]
+    uuid: Option<String>,
+    /// The devices it is built on.
+    #[serde(default)]
+    children: Vec<StackDevice>
+}
+
+/// `lsblk --inverse --json` output.
+#[derive(Debug, Deserialize)]
+struct Stack {
+    /// The device asked about.
+    blockdevices: Vec<StackDevice>
+}
+
+/// Reads what a device is built on from
+/// `lsblk --inverse --json -p -o PATH,TYPE,UUID <device>` output: LUKS
+/// volumes (an LV on LUKS, LUKS on a partition), LVM, and the disk.
+///
+/// # Errors
+///
+/// Returns an error if the output is not lsblk's JSON.
+pub fn parse_device_stack(json: &str) -> Result<DeviceInfo> {
+    /// Gathers what `device` and everything under it are.
+    fn walk(device: &StackDevice, info: &mut DeviceInfo) {
+        match device.kind.as_str() {
+            "lvm" => info.lvm = true,
+            "disk" if info.disk.is_none() => {
+                info.disk = Some(device.path.clone());
+            }
+            "crypt" => {
+                let name = Path::new(&device.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                // The LUKS header is on what the volume is opened from.
+                let uuid = device.children.iter().find_map(|c| c.uuid.clone());
+                if let Some(uuid) = uuid
+                    && !info.luks.iter().any(|l| l.uuid == uuid)
+                {
+                    info.luks.push(LuksVolume { uuid, name });
+                }
+            }
+            _ => {}
+        }
+        for under in &device.children {
+            walk(under, info);
+        }
+    }
+    let stack: Stack =
+        serde_json::from_str(json).context("parsing lsblk --inverse")?;
+    let mut info = DeviceInfo::default();
+    for device in &stack.blockdevices {
+        walk(device, &mut info);
+    }
+    Ok(info)
+}
+
+/// Finds out what `device` is built on, with `lsblk`.
 #[must_use]
 pub fn inspect_device(device: &str) -> Option<DeviceInfo> {
-    let kind = Runner::query("lsblk", &["-ndo", "TYPE", device]).ok()?;
-    let mut info = DeviceInfo::default();
-    // The partition the filesystem (or the LUKS volume) is on.
-    let mut partition = device.to_string();
-    if kind.trim() == "crypt" {
-        info.crypt_name = Path::new(device)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
-        let parent =
-            Runner::query("lsblk", &["-ndo", "PKNAME", device]).ok()?;
-        partition = format!("/dev/{}", parent.trim());
-        info.luks_uuid =
-            Runner::query("blkid", &["-s", "UUID", "-o", "value", &partition])
-                .ok()
-                .map(|u| u.trim().to_string())
-                .filter(|u| !u.is_empty());
-    }
-    info.disk = Runner::query("lsblk", &["-ndo", "PKNAME", &partition])
-        .ok()
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty())
-        .map(|d| format!("/dev/{d}"));
-    Some(info)
+    let json = Runner::query(
+        "lsblk",
+        &["--inverse", "--json", "-p", "-o", "PATH,TYPE,UUID", device]
+    )
+    .ok()?;
+    parse_device_stack(&json).ok()
 }
 
 /// Reads the layout mounted at `target`.
@@ -1068,7 +1181,8 @@ mod tests {
             separate_home: true,
             root_size_gib: 30,
             encrypt: false,
-            compress: true
+            compress: true,
+            lvm: false
         };
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         let script = &plan.script;
@@ -1102,6 +1216,49 @@ mod tests {
     }
 
     #[test]
+    fn a_device_stack_finds_luks_under_lvm() {
+        // An LV on LUKS on a partition, as `lsblk --inverse` shows it.
+        let json = r#"{"blockdevices":[
+          {"path":"/dev/mapper/vg-root","type":"lvm","uuid":"fs-uuid","children":[
+            {"path":"/dev/mapper/cryptlvm","type":"crypt","uuid":"pv-uuid","children":[
+              {"path":"/dev/nvme0n1p2","type":"part","uuid":"luks-uuid","children":[
+                {"path":"/dev/nvme0n1","type":"disk","uuid":null}]}]}]}]}"#;
+        let info = parse_device_stack(json).expect("parses");
+        assert!(info.lvm);
+        assert_eq!(info.disk.as_deref(), Some("/dev/nvme0n1"));
+        assert_eq!(
+            info.luks,
+            [LuksVolume {
+                uuid: "luks-uuid".to_string(),
+                name: "cryptlvm".to_string()
+            }]
+        );
+        let plain = r#"{"blockdevices":[{"path":"/dev/sda2","type":"part",
+          "uuid":"x","children":[{"path":"/dev/sda","type":"disk"}]}]}"#;
+        let info = parse_device_stack(plain).expect("parses");
+        assert_eq!((info.lvm, info.luks.len()), (false, 0));
+        assert_eq!(info.disk.as_deref(), Some("/dev/sda"));
+    }
+
+    #[test]
+    fn lvm_takes_one_partition() {
+        let disk = WholeDisk {
+            device: "/dev/vda".to_string(),
+            filesystem: Filesystem::Ext4,
+            separate_home: true,
+            root_size_gib: 30,
+            encrypt: true,
+            compress: true,
+            lvm: true
+        };
+        let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
+        assert_eq!((plan.root, plan.home), (2, None));
+        assert!(plan.script.contains(LVM_TYPE), "{}", plan.script);
+        // The ESP, then / and at least 1 GiB of /home in the volume group.
+        assert_eq!(plan.required_bytes(), (1024 + 30_720 + 1024 + 2) << 20);
+    }
+
+    #[test]
     fn a_mounted_layout_is_read_back() {
         let json = r#"{"filesystems":[{"target":"/mnt","source":"/dev/mapper/root[/@]","fstype":"btrfs","options":"rw,relatime,compress=zstd:3,space_cache=v2,subvolid=256,subvol=/@","uuid":"aaaa",
           "children":[
@@ -1111,8 +1268,11 @@ mod tests {
           ]}]}"#;
         let inspect = |dev: &str| {
             (dev == "/dev/mapper/root").then(|| DeviceInfo {
-                crypt_name: Some("root".to_string()),
-                luks_uuid: Some("luks-uuid".to_string()),
+                luks: vec![LuksVolume {
+                    uuid: "luks-uuid".to_string(),
+                    name: "root".to_string()
+                }],
+                lvm: false,
                 disk: Some("/dev/vda".to_string())
             })
         };

@@ -560,7 +560,8 @@ mod tests {
             separate_home: false,
             root_size_gib: 40,
             encrypt: false,
-            compress: true
+            compress: true,
+            lvm: false
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Grub,
@@ -604,6 +605,62 @@ mod tests {
         }
     }
 
+    /// LVM on LUKS: one physical volume in the LUKS volume, and the root
+    /// logical volume activated early.
+    #[test]
+    fn a_dry_run_puts_lvm_in_luks() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
+            device: "/dev/vdz".to_string(),
+            filesystem: crate::config::Filesystem::Xfs,
+            separate_home: true,
+            root_size_gib: 30,
+            encrypt: true,
+            compress: true,
+            lvm: true
+        }));
+        config.bootloader = Some(crate::config::BootloaderConfig {
+            kind: crate::config::Bootloader::SystemdBoot,
+            removable: false,
+            timeout: None
+        });
+        let credentials = Credentials {
+            root_password_hash: Some("$y$x".to_string()),
+            encryption_password: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(&dir.path().join("log")));
+        install(
+            &mut runner,
+            &distro,
+            &config,
+            &credentials,
+            &Options {
+                target: dir.path().join("mnt"),
+                zoi: "zoi".to_string(),
+                uefi: true
+            }
+        )
+        .expect("dry run");
+        let log = std::fs::read_to_string(dir.path().join("log/install.log"))
+            .expect("log");
+        for step in [
+            "luksFormat --type luks2 --batch-mode --key-file=- /dev/vdz2",
+            "open --key-file=- /dev/vdz2 cryptlvm",
+            "pvcreate --yes /dev/mapper/cryptlvm",
+            "vgcreate --yes zoios /dev/mapper/cryptlvm",
+            "lvcreate --yes -L 30G -n root zoios",
+            "lvcreate --yes -l 100%FREE -n home zoios",
+            "mkfs.xfs -f -L root /dev/zoios/root",
+            "mkfs.xfs -f -L home /dev/zoios/home",
+            "rd.lvm.lv=zoios/root root=/dev/zoios/root"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+    }
+
     /// Limine on a BIOS machine, with an encrypted disk: a BIOS boot
     /// partition for its stage 2, a FAT /boot, and `limine bios-install`.
     #[test]
@@ -616,7 +673,8 @@ mod tests {
             separate_home: false,
             root_size_gib: 40,
             encrypt: true,
-            compress: true
+            compress: true,
+            lvm: false
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Limine,

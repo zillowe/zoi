@@ -130,7 +130,11 @@ pub struct WholeDisk {
     /// Compress btrfs with zstd (the `compress=zstd` mount option); other
     /// filesystems ignore it.
     #[serde(default = "yes")]
-    pub compress: bool
+    pub compress: bool,
+    /// Put `/` (and a separate `/home`) on LVM logical volumes, in one
+    /// physical volume filling the disk (inside LUKS when encrypted).
+    #[serde(default)]
+    pub lvm: bool
 }
 
 /// The default size of `/` beside a separate `/home`.
@@ -695,7 +699,8 @@ mod tests {
             separate_home: false,
             root_size_gib: 40,
             encrypt: true,
-            compress: true
+            compress: true,
+            lvm: false
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,

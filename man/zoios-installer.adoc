@@ -97,7 +97,8 @@ fails, the target is left mounted to look at.
   Show every step of the installation without changing anything.
 
 *--advanced*::
-  Also offer the choices most installations do not need: extra registries,
+  Also offer the choices most installations do not need: LVM, extra
+  registries,
   custom commands run in the new system after installing,
   and on UEFI, installing the bootloader to the removable-media path
   (_EFI/BOOT/BOOTX64.EFI_) without an EFI boot entry.
@@ -143,8 +144,12 @@ fails, the target is left mounted to look at.
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
 "ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
-"encrypt": false, "compress": true}` or `{"mode": "pre_mounted"}`;
-*compress* (default true) mounts btrfs with `compress=zstd`. *bootloader* is
+"encrypt": false, "compress": true, "lvm": false}` or `{"mode":
+"pre_mounted"}`; *compress* (default true) mounts btrfs with
+`compress=zstd`. With *lvm*, one partition fills the rest of the disk as an
+LVM physical volume (inside LUKS when encrypted, as *cryptlvm*) in the
+volume group *zoios*, with the logical volumes *root* and, for a separate
+_/home_, *home*; the kernel command line gets *rd.lvm.lv=zoios/root*. *bootloader* is
 `{"type": "systemd-boot|grub|limine", "removable": false, "timeout": 3}`.
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
@@ -191,7 +196,7 @@ definition. Its keys:
   The profile chosen unless another is picked (else the first).
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
-  *xfs*, *f2fs*, *vfat*, *luks*, *zram*, *wifi*, *networkmanager*, *grub*,
+  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh*.
 *firmware*::
   *all* (every firmware package), *pci_vendors* (packages by PCI vendor

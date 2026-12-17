@@ -42,7 +42,10 @@ pub struct Machine {
     /// Free bytes on the filesystem mounted at the target, when one is.
     pub target_free: Option<u64>,
     /// RAM in KiB.
-    pub memory_kib: u64
+    pub memory_kib: u64,
+    /// The LVM volume groups already on the machine, with a physical
+    /// volume of each (`vgs -o vg_name,pv_name`).
+    pub volume_groups: Vec<(String, String)>
 }
 
 impl Machine {
@@ -68,7 +71,13 @@ impl Machine {
             disks: disk::disk_use().unwrap_or_default(),
             target: target.to_path_buf(),
             target_free,
-            memory_kib: crate::hardware::memory_kib()
+            memory_kib: crate::hardware::memory_kib(),
+            volume_groups: Runner::query(
+                "vgs",
+                &["--noheadings", "-o", "vg_name,pv_name"]
+            )
+            .map(|out| parse_vgs(&out))
+            .unwrap_or_default()
         }
     }
 
@@ -82,6 +91,28 @@ impl Machine {
 #[must_use]
 pub fn parse_df_avail(output: &str) -> Option<u64> {
     output.lines().nth(1)?.trim().parse().ok()
+}
+
+/// The volume groups and their physical volumes in
+/// `vgs --noheadings -o vg_name,pv_name` output.
+#[must_use]
+pub fn parse_vgs(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?.to_string(), fields.next()?.to_string()))
+        })
+        .collect()
+}
+
+/// Whether `partition` is a partition of `disk` (`/dev/nvme0n1p2` of
+/// `/dev/nvme0n1`).
+fn on_disk(partition: &str, disk: &str) -> bool {
+    partition.strip_prefix(disk).is_some_and(|rest| {
+        let number = rest.strip_prefix('p').unwrap_or(rest);
+        !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+    })
 }
 
 /// How much a finding matters.
@@ -194,6 +225,20 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                                 gib(needed)
                             )));
                         }
+                    }
+                    // One on the disk itself goes with it.
+                    if whole.lvm
+                        && machine.volume_groups.iter().any(|(vg, pv)| {
+                            vg == disk::VOLUME_GROUP
+                                && !on_disk(pv, &whole.device)
+                        })
+                    {
+                        found.push(Finding::error(format!(
+                            "a volume group named {0} is already on another \
+                             disk: remove it (vgremove {0}) or install \
+                             without LVM",
+                            disk::VOLUME_GROUP
+                        )));
                     }
                     if d.disk.removable || d.disk.transport == "usb" {
                         found.push(Finding::warning(format!(
@@ -367,13 +412,39 @@ fn disk_section(config: &InstallConfig, machine: &Machine) -> Section {
                         format!("boot partition, FAT32, at {fat_mount}")
                     }
                     PartitionRole::Root => format!("/, {fs}{luks}"),
-                    PartitionRole::Home => format!("/home, {fs}{luks}")
+                    PartitionRole::Home => format!("/home, {fs}{luks}"),
+                    PartitionRole::Lvm => format!(
+                        "LVM physical volume{luks}, volume group {}:",
+                        disk::VOLUME_GROUP
+                    )
                 };
                 lines.push(format!(
                     "  {:<16} {:>9}  {what}",
                     disk::partition_path(&whole.device, part.number),
                     mib_label(part.size_mib)
                 ));
+            }
+            if whole.lvm {
+                let vg = disk::VOLUME_GROUP;
+                if whole.separate_home && whole.filesystem != Filesystem::Btrfs
+                {
+                    lines.push(format!(
+                        "    {:<14} {:>9}  /, {fs}",
+                        format!("/dev/{vg}/root"),
+                        format!("{} GiB", whole.root_size_gib)
+                    ));
+                    lines.push(format!(
+                        "    {:<14} {:>9}  /home, {fs}",
+                        format!("/dev/{vg}/home"),
+                        "the rest"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "    {:<14} {:>9}  /, {fs}",
+                        format!("/dev/{vg}/root"),
+                        "all of it"
+                    ));
+                }
             }
             if whole.filesystem == Filesystem::Btrfs {
                 let subvolumes: Vec<String> =
@@ -596,7 +667,8 @@ mod tests {
             separate_home: false,
             root_size_gib: 40,
             encrypt: true,
-            compress: true
+            compress: true,
+            lvm: false
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
@@ -615,7 +687,8 @@ mod tests {
             disks: vec![free_disk("/dev/vda")],
             target: PathBuf::from("/mnt"),
             target_free: None,
-            memory_kib: 4 << 20
+            memory_kib: 4 << 20,
+            volume_groups: Vec::new()
         };
         (distro, config, machine)
     }
@@ -740,6 +813,35 @@ mod tests {
         ] {
             assert!(text.contains(wanted), "{wanted}\n{text}");
         }
+    }
+
+    #[test]
+    fn lvm_is_reviewed_and_its_group_must_be_free() {
+        let (distro, mut config, mut machine) = setup();
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.lvm = true;
+            d.filesystem = Filesystem::Ext4;
+            d.separate_home = true;
+        }
+        let text =
+            review(&config, &Credentials::default(), &distro, &machine).text();
+        for wanted in [
+            "LVM physical volume in LUKS2, volume group zoios",
+            "/dev/zoios/root    40 GiB  /, ext4",
+            "/dev/zoios/home  the rest  /home, ext4"
+        ] {
+            assert!(text.contains(wanted), "{wanted}\n{text}");
+        }
+        assert_eq!(preflight(&config, &machine), []);
+        // An old installation's on the same disk is erased with it.
+        machine.volume_groups = parse_vgs("  zoios /dev/vda2\n");
+        assert_eq!(preflight(&config, &machine), []);
+        machine.volume_groups =
+            parse_vgs("  zoios /dev/vdab2\n  data /dev/sdb\n");
+        let found = preflight(&config, &machine);
+        assert!(found.iter().any(|f| f.text.contains("another disk")));
+        assert!(on_disk("/dev/nvme0n1p2", "/dev/nvme0n1"));
+        assert!(!on_disk("/dev/sdab1", "/dev/sda"));
     }
 
     #[test]

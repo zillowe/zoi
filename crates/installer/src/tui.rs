@@ -665,9 +665,10 @@ impl Guided<'_> {
                         "already mounted at the target".to_string()
                     }
                     Some(DiskConfig::WholeDisk(d)) => format!(
-                        "erase {}: {}{}",
+                        "erase {}: {}{}{}",
                         d.device,
                         d.filesystem.name(),
+                        if d.lvm { " on LVM" } else { "" },
                         if d.separate_home && d.filesystem != Filesystem::Btrfs
                         {
                             format!(", / {} GiB + /home", d.root_size_gib)
@@ -1328,6 +1329,12 @@ impl Guided<'_> {
             }
             self.edit_snapshots(screen)?;
         }
+        let lvm = self.advanced
+            && confirm(
+                screen,
+                "Put / (and /home) on LVM logical volumes, to resize or add \
+                 disks later?"
+            )?;
         let encrypt = self.whole_disk().is_some_and(|d| d.encrypt);
         self.config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
             device: chosen.path.clone(),
@@ -1335,7 +1342,8 @@ impl Guided<'_> {
             separate_home,
             root_size_gib,
             encrypt,
-            compress
+            compress,
+            lvm
         }));
         if self.config.bootloader.is_none() {
             self.config.bootloader = Some(BootloaderConfig {

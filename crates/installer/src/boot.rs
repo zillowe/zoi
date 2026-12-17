@@ -27,6 +27,11 @@ pub fn kernel_params(layout: &Layout) -> String {
         .iter()
         .map(|v| format!("rd.luks.name={}={}", v.uuid, v.name))
         .collect();
+    // Only the root volume is activated early, as Fedora does; the system
+    // activates the others.
+    if let Some(lv) = &layout.lvm_root {
+        params.push(format!("rd.lvm.lv={lv}"));
+    }
     params.push(format!("root={}", layout.root_device));
     if let Some(subvolume) = &layout.root_subvolume {
         params.push(format!("rootflags=subvol={subvolume}"));
@@ -424,6 +429,15 @@ mod tests {
             kernel_params(&layout),
             "rd.luks.name=1111=root rd.luks.name=2222=home \
              root=/dev/mapper/root rootflags=subvol=@ rw"
+        );
+        layout.luks.truncate(1);
+        layout.root_subvolume = None;
+        layout.root_device = "/dev/zoios/root".to_string();
+        layout.lvm_root = Some("zoios/root".to_string());
+        assert_eq!(
+            kernel_params(&layout),
+            "rd.luks.name=1111=root rd.lvm.lv=zoios/root root=/dev/zoios/root \
+             rw"
         );
     }
 
