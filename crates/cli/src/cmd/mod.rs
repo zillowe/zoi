@@ -11,6 +11,8 @@ pub mod autoremove;
 pub mod cache;
 /// The `clone` command.
 pub mod clone;
+/// The `command-not-found` command, run by the shells' hooks.
+pub mod command_not_found;
 /// The `complete` command.
 pub mod complete;
 /// The `create` command.

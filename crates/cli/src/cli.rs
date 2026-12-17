@@ -476,6 +476,24 @@ enum Commands {
         term: String
     },
 
+    /// Name the package that provides a missing command and offer to
+    /// install it (the shells' command-not-found hooks run this)
+    #[command(hide = true)]
+    CommandNotFound {
+        /// The shell asking (bash, zsh, fish, powershell or elvish), for its
+        /// message
+        #[arg(long, default_value = "sh")]
+        shell: String,
+        /// Install without running the command afterwards
+        #[arg(long)]
+        no_run: bool,
+        /// The command that was not found
+        command: String,
+        /// Its arguments, to run it with once installed
+        #[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>
+    },
+
     /// Fetch the split debug info of a program by its build-id, or serve
     /// it to debuggers (debuginfod)
     #[command(alias = "debuginfod")]
@@ -1150,6 +1168,7 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Show { .. } => "show",
         Commands::Pin { .. } => "pin",
         Commands::Provides { .. } => "provides",
+        Commands::CommandNotFound { .. } => "command-not-found",
         Commands::Debuginfo(_) => "debuginfo",
         Commands::Tree { .. } => "tree",
         Commands::Unpin { .. } => "unpin",
@@ -1267,6 +1286,8 @@ pub fn run() -> anyhow::Result<()> {
     //   sensitive reports.
     // What the shell hook runs at every prompt: its stdout is evaluated by
     // the shell, so nothing may prompt or print there (plugins included).
+    // The command-not-found handler too: it answers a mistyped command, so
+    // it prints only its own message.
     let is_hook_command = matches!(
         cli.command,
         Some(
@@ -1274,6 +1295,7 @@ pub fn run() -> anyhow::Result<()> {
                 export_shell: Some(_),
                 ..
             } | Commands::Shell { hook: true, .. }
+                | Commands::CommandNotFound { .. }
         )
     );
     let prompt_pending_crashes = !is_hook_command
@@ -1291,8 +1313,12 @@ pub fn run() -> anyhow::Result<()> {
     crate::pkg::pkgdir::set_pkg_dirs(all_pkg_dirs);
 
     // The helper runs for another Zoi process (as root, through sudo), whose
-    // PATH is not the user's.
-    if !matches!(cli.command, Some(Commands::Helper(_))) {
+    // PATH is not the user's; the command-not-found handler prints only its
+    // own message.
+    if !matches!(
+        cli.command,
+        Some(Commands::Helper(_) | Commands::CommandNotFound { .. })
+    ) {
         utils::check_path();
     }
 
@@ -1508,6 +1534,12 @@ pub fn run() -> anyhow::Result<()> {
                 None => Err(anyhow::anyhow!("Name a package to pin."))
             },
             Commands::Provides { term } => cmd::provides::run(&term),
+            Commands::CommandNotFound {
+                shell,
+                no_run,
+                command,
+                args
+            } => cmd::command_not_found::run(&shell, &command, &args, no_run),
             Commands::Debuginfo(args) => cmd::debuginfo::run(args),
             Commands::Tree {
                 packages,

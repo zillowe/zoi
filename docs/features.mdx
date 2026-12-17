@@ -69,6 +69,26 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Reverse Search (`zoi provides`):** Instantly find which package provides a specific binary or file path across the entire registry.
 
+- **Command Not Found:** When a command is missing, the shell names the package that provides it and offers to install it, then runs the command:
+
+  ```text
+  $ autoconf
+  bash: autoconf: command not found...
+  Install package '@core/autoconf' to provide command 'autoconf'? [N/y]
+  ```
+
+  The lookup reads only the synced registries, so it answers at once and offline. Hooks for bash, zsh, fish, PowerShell and elvish are installed in `/usr/share/zoi/`; ZoiOS distributions such as Parlex Linux load them for bash and zsh, and fish loads its own from `vendor_functions.d`. Elsewhere, source the one for your shell:
+
+  | Shell      | Add to                         | Line                                              |
+  | ---------- | ------------------------------ | ------------------------------------------------- |
+  | bash       | `~/.bashrc`                    | `. /usr/share/zoi/command-not-found.bash`         |
+  | zsh        | `~/.zshrc`                     | `. /usr/share/zoi/command-not-found.zsh`          |
+  | fish       | (loaded by itself)             |                                                   |
+  | PowerShell | `$PROFILE`                     | `. /usr/share/zoi/command-not-found.ps1`          |
+  | elvish     | `~/.config/elvish/rc.elv`      | `use zoi-command-not-found`                       |
+
+  Elvish has no handler for missing commands: its hook names the package after Elvish reports the error, and the command is run again by hand once installed. `ZOI_COMMAND_NOT_FOUND=list` only names the package, `=off` turns the handler off.
+
 - **Alternatives (`zoi alt`):** Commands with several interchangeable implementations, such as `awk` or `vi`, are managed through a priority-based registry rather than by having every package fight over the same file. See [Alternatives](/docs/zds/zoi/guides/alternatives).
 
 - **Version Multiplexing via Intelligent Shims:** Automatically switch between different versions of the same tool (e.g. Node.js 18 vs 20) based on your current project (`zoi.lua`), global configuration, or legacy files (like `.nvmrc` and `.python-version`) via its extensible Lua plugin system. Replaces static symlinks with intelligent shims that resolve the correct version at runtime.

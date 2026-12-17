@@ -207,6 +207,26 @@ They are loaded on every transaction and can be overridden by users in
 see [Storage Locations](https://zillowe.qzz.io/docs/zds/zoi/storage))
 if they use the same name.
 
+## Command-Not-Found Hooks
+
+`crates/cli/shell/` holds the shells' command-not-found hooks, which run
+`zoi command-not-found` for a missing command: it names the package that
+provides it and offers to install it (as Fedora's
+PackageKit-command-not-found does). Ship them with `zoi` at these paths:
+
+| File                                        | Install as                                                         |
+| ------------------------------------------- | ------------------------------------------------------------------ |
+| `crates/cli/shell/command-not-found.bash`   | `/usr/share/zoi/command-not-found.bash`                            |
+| `crates/cli/shell/command-not-found.zsh`    | `/usr/share/zoi/command-not-found.zsh`                             |
+| `crates/cli/shell/command-not-found.ps1`    | `/usr/share/zoi/command-not-found.ps1`                             |
+| `crates/cli/shell/command-not-found.fish`   | `/usr/share/fish/vendor_functions.d/fish_command_not_found.fish`   |
+| `crates/cli/shell/command-not-found.elv`    | `/usr/share/elvish/lib/zoi-command-not-found.elv`                  |
+
+Fish loads its hook by itself. The others are sourced from the shell's
+startup file: a distribution where Zoi is the system package manager (as
+on ZoiOS) sources the bash and zsh ones from `/etc/bash.bashrc` and
+`/etc/zsh/zshrc`; elsewhere users add them (see the `zoi(1)` man page).
+
 ## Completions and Man Pages
 
 Zoi provides commands to generate shell completions and man pages.

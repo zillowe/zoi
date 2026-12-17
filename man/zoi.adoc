@@ -343,6 +343,18 @@ rather than risk clobbering an existing project.
   `so:libssl.so.3` or `pkgconfig:zlib` lists the packages whose builds
   provide that shared library or pkg-config package.
 
+*command-not-found* [*--shell* _SHELL_] [*--no-run*] _COMMAND_ [_ARGS_...]::
+  What the shells' command-not-found hooks run: names the package that
+  provides _COMMAND_, from the synced registries alone (no sync, no
+  downloads), and on a terminal asks to install it ("Install package
+  \'@core/autoconf' to provide command \'autoconf'? [N/y]"), then runs
+  _COMMAND_ with _ARGS_ (not with *--no-run*). Several providers are listed;
+  without one, similar commands on *PATH* are suggested. Exits 127, or with
+  the command's status once it ran. The hooks, for bash, zsh, fish,
+  PowerShell and elvish, are installed in _/usr/share/zoi/_ (fish's in its
+  _vendor_functions.d_) and are sourced from the shell's startup file;
+  ZoiOS distributions such as Parlex Linux load them for bash and zsh.
+
 *debuginfo*, *debuginfod* [*--find*] _BUILD-ID_|_FILE_::
   Fetch the split debug info of a program or library by its GNU build-id
   (given in hex, or read from _FILE_, a path or a command on *PATH*). The
@@ -913,6 +925,11 @@ a setting. See the online configuration reference for every key.
 *HOME*::
   Home directory, used to locate the user configuration and data when the
   XDG variables are unset.
+
+*ZOI_COMMAND_NOT_FOUND*::
+  How the command-not-found hooks answer a missing command: *ask* (the
+  default) offers to install the package that provides it, *list* only names
+  it, *off* prints the shell's usual message.
 
 *ZOI_DB_DIR*::
   Directory holding the synced registries and their indexes, instead of the

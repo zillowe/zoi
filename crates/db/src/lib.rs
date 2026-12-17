@@ -1378,6 +1378,59 @@ pub fn get_packages_for_completion(
     Ok(entries)
 }
 
+/// A package or sub-package that installs commands, for looking up which one
+/// provides a command (see [`get_command_entries`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandEntry {
+    /// The name of the package.
+    pub name: String,
+    /// The repository where the package is located.
+    pub repo: String,
+    /// A short description of the package.
+    pub description: String,
+    /// The name of the sub-package, if this row is one; `None` is the
+    /// package itself, which installs its default sub-package.
+    pub sub_package: Option<String>,
+    /// The commands it installs.
+    pub bins: Vec<String>
+}
+
+/// Retrieves every package and sub-package of registry `registry_handle`
+/// that installs commands, from the database alone (no file lists, no
+/// network), for the shell's command-not-found handler.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn get_command_entries(registry_handle: &str) -> Result<Vec<CommandEntry>> {
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare(
+        "SELECT name, repo, description, sub_package, bins FROM packages \
+         WHERE bins IS NOT NULL"
+    )?;
+
+    let rows = stmt.query_map([], |row| {
+        let bins_raw: String = row.get(4)?;
+        Ok(CommandEntry {
+            name: row.get(0)?,
+            repo: row.get(1)?,
+            description: row.get(2).unwrap_or_default(),
+            sub_package: row.get(3)?,
+            bins: serde_json::from_str(&bins_raw).unwrap_or_default()
+        })
+    })?;
+
+    let mut entries = Vec::new();
+    for row in rows {
+        let entry = row?;
+        if !entry.bins.is_empty() {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
 /// Updates or inserts a security advisory in the database.
 ///
 /// # Errors
