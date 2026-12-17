@@ -67,7 +67,13 @@ pub struct BootloaderConfig {
     pub timeout: Option<u32>,
     /// Boot unified kernel images (systemd-boot only): see [`crate::uki`].
     #[serde(default)]
-    pub uki: bool
+    pub uki: bool,
+    /// Where an extended boot loader partition (XBOOTLDR, a FAT `/boot`
+    /// beside a small or shared ESP) is mounted, e.g. `"/boot"`
+    /// (systemd-boot only): its entries, kernels and unified kernel images
+    /// go there, `loader.conf` stays on the ESP (`efi_dir`).
+    #[serde(default)]
+    pub xbootldr_dir: Option<String>
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

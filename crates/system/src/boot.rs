@@ -153,7 +153,10 @@ pub struct SystemdBoot {
     /// Entries directory, as a host path.
     entries_dir: PathBuf,
     /// Menu timeout to write to `loader.conf`, when configured.
-    timeout: Option<u32>
+    timeout: Option<u32>,
+    /// The ESP's `loader` directory (host path), when the entries are on
+    /// an XBOOTLDR partition: `loader.conf` is only read from the ESP.
+    loader_dir: Option<PathBuf>
 }
 
 impl SystemdBoot {
@@ -163,8 +166,42 @@ impl SystemdBoot {
         Self {
             root: PathBuf::from("/"),
             entries_dir: entries_dir.into(),
-            timeout: None
+            timeout: None,
+            loader_dir: None
         }
+    }
+
+    /// The same manager, writing `loader.conf` into `loader_dir` (the
+    /// ESP's `loader` directory, a host path) rather than beside the
+    /// entries: for entries on an XBOOTLDR partition.
+    #[must_use]
+    pub fn with_loader_dir(mut self, loader_dir: impl Into<PathBuf>) -> Self {
+        self.loader_dir = Some(loader_dir.into());
+        self
+    }
+
+    /// The manager for the system under `root` whose XBOOTLDR partition is
+    /// mounted at `xbootldr` and ESP at `efi_dir` (else `/efi`, then
+    /// `/boot/efi`), both paths inside it.
+    #[must_use]
+    pub fn with_xbootldr(
+        root: &Path,
+        xbootldr: &str,
+        efi_dir: Option<&str>
+    ) -> Self {
+        let esp = efi_dir.map_or_else(
+            || {
+                ["/efi", DEFAULT_EFI_DIR]
+                    .into_iter()
+                    .map(|dir| in_root(root, dir))
+                    .find(|dir| dir.join("loader").is_dir())
+                    .unwrap_or_else(|| in_root(root, "/efi"))
+            },
+            |dir| in_root(root, dir)
+        );
+        Self::new(in_root(root, xbootldr).join("loader/entries"))
+            .with_root(root)
+            .with_loader_dir(esp.join("loader"))
     }
 
     /// The same manager for the system under `root` (`entries_dir` is
@@ -211,7 +248,11 @@ impl SystemdBoot {
         let Some(timeout) = self.timeout else {
             return Ok(());
         };
-        let Some(loader) = self.entries_dir.parent() else {
+        let Some(loader) = self
+            .loader_dir
+            .as_deref()
+            .or_else(|| self.entries_dir.parent())
+        else {
             return Ok(());
         };
         let path = loader.join("loader.conf");
@@ -1172,6 +1213,16 @@ pub fn detect_bootloader_in(
     let name = config.map_or("", |c| c.boot_type.trim());
     let efi_dir = config.and_then(|c| c.efi_dir.as_deref());
     let timeout = config.and_then(|c| c.timeout);
+    let xbootldr = config.and_then(|c| c.xbootldr_dir.as_deref());
+    // An XBOOTLDR partition is only systemd-boot's: its entries go there.
+    if let Some(xbootldr) = xbootldr
+        && matches!(name, "" | "systemd-boot" | "systemd_boot" | "bootctl")
+    {
+        return Ok(Box::new(
+            SystemdBoot::with_xbootldr(root, xbootldr, efi_dir)
+                .with_timeout(timeout)
+        ));
+    }
 
     if !name.is_empty() {
         return match name {
@@ -1259,6 +1310,42 @@ mod tests {
             cmdline: "quiet rw".to_string(),
             label: None
         }
+    }
+
+    #[test]
+    fn xbootldr_holds_the_entries_and_the_esp_loader_conf() {
+        let dir = temp_dir();
+        let root = dir.path();
+        fs::create_dir_all(root.join("efi/loader")).expect("esp");
+        fs::create_dir_all(root.join("boot")).expect("xbootldr");
+        fs::write(root.join("boot/vmlinuz-6.12.1"), "k").expect("kernel");
+        fs::write(root.join("boot/initramfs-6.12.1.img"), "i").expect("initrd");
+        let config = crate::config::BootloaderConfig {
+            boot_type: "systemd-boot".to_string(),
+            xbootldr_dir: Some("/boot".to_string()),
+            timeout: Some(4),
+            ..Default::default()
+        };
+        let manager =
+            detect_bootloader_in(root, Some(&config)).expect("systemd-boot");
+        assert_eq!(
+            manager.uki_dir(),
+            Some(root.join("boot/EFI/Linux")),
+            "images go beside the kernels, on XBOOTLDR"
+        );
+        let kernel = KernelImage {
+            version: "6.12.1".into(),
+            image: root.join("boot/vmlinuz-6.12.1"),
+            initrd: Some(root.join("boot/initramfs-6.12.1.img")),
+            modules: None
+        };
+        let entry = BootEntry::from_kernel(&kernel, "rw").expect("entry");
+        manager.install_entries(&[entry]).expect("written");
+        assert!(root.join("boot/loader/entries/zoios-6.12.1.conf").is_file());
+        let loader = fs::read_to_string(root.join("efi/loader/loader.conf"))
+            .expect("loader.conf on the ESP");
+        assert!(loader.contains("timeout 4"), "{loader}");
+        assert!(!root.join("boot/loader/loader.conf").exists());
     }
 
     #[test]

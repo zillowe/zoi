@@ -59,6 +59,7 @@ Configures the system bootloader.
 | `efi_dir` | `string` | Where the EFI system partition (or Limine's FAT `/boot`) is mounted, e.g. `"/boot"` or `"/boot/efi"`. Optional: probed when unset. |
 | `timeout` | `number` | Boot menu timeout in seconds. Optional: when unset the bootloader's own setting is kept.                                           |
 | `uki`     | `boolean`| Boot unified kernel images instead of separate kernel and initramfs entries (`systemd-boot` only). Optional: `false` when unset.     |
+| `xbootldr_dir` | `string` | Where an extended boot loader partition (XBOOTLDR) is mounted, e.g. `"/boot"` (`systemd-boot` only). Optional.             |
 
 ```lua
 bootloader({
@@ -76,6 +77,13 @@ none yet; without it the usual places (`/boot`, `/boot/efi`, `/efi`) are probed,
 because the entries have to land on the filesystem the firmware actually reads.
 GRUB does not use it: its entries are read from `/boot/loader/entries` by the
 `/etc/grub.d/15_zoios` script.
+
+With `xbootldr_dir`, the kernels, their entries (`<xbootldr_dir>/loader/entries`)
+and unified kernel images (`<xbootldr_dir>/EFI/Linux`) are on the XBOOTLDR
+partition, a FAT `/boot` that `systemd-boot` reads besides the ESP. That is how
+a system shares a small ESP with another one (Windows makes 100 MB ones), as
+`zoios-installer` sets it up when installing beside another system;
+`loader.conf` stays on the ESP (`efi_dir`, else `/efi` or `/boot/efi`).
 
 `timeout` is written where each bootloader reads it: `timeout` in
 `<efi_dir>/loader/loader.conf` for `systemd-boot`, `GRUB_TIMEOUT` in
