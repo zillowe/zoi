@@ -387,7 +387,7 @@ pub(crate) const BIOS_BOOT_TYPE: &str = "21686148-6449-6E6F-744E-656564454649";
 
 /// GPT partition type of an extended boot partition (a FAT `/boot`
 /// besides the ESP, here for Limine on BIOS).
-const XBOOTLDR_TYPE: &str = "BC13C2FF-59E6-4262-A352-B275FD6F7172";
+pub(crate) const XBOOTLDR_TYPE: &str = "BC13C2FF-59E6-4262-A352-B275FD6F7172";
 
 /// What a partition the installer creates is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

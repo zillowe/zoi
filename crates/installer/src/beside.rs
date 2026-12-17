@@ -32,8 +32,9 @@ use crate::run::Runner;
 /// GPT partition type of an EFI system partition.
 pub const ESP_TYPE: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 
-/// GPT partition type of an extended boot loader partition (XBOOTLDR).
-pub const XBOOTLDR_TYPE: &str = "BC13C2FF-59E6-4262-A352-B275FD779FF1";
+/// GPT partition type of an extended boot loader partition (XBOOTLDR), as
+/// the Discoverable Partitions Specification and util-linux name it.
+pub const XBOOTLDR_TYPE: &str = crate::disk::XBOOTLDR_TYPE;
 
 /// The size of a new XBOOTLDR `/boot`, in MiB.
 const XBOOTLDR_MIB: u64 = 1024;
@@ -785,7 +786,7 @@ mod tests {
         assert_eq!(
             plan.script,
             "/dev/nvme0n1p5 : start=421105664, size=2097152, \
-             type=BC13C2FF-59E6-4262-A352-B275FD779FF1, \
+             type=BC13C2FF-59E6-4262-A352-B275FD6F7172, \
              name=\"boot\"\n/dev/nvme0n1p6 : start=423202816, size=650536960, \
              type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name=\"root\"\n"
         );
