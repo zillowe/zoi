@@ -500,6 +500,14 @@ pub fn install(
         ]
     )?;
 
+    if let Some(conf) = &layout.md_conf {
+        // After the build: mdadm's package brings a commented example.
+        runner.write(
+            &in_target(&target, "/etc/mdadm.conf"),
+            &format!("# zoios-installer: the RAID arrays.\n{conf}"),
+            0o644
+        )?;
+    }
     add_users_to_groups(runner, config, &target)?;
     set_snapshot_policy(runner, config, &layout, &target)?;
 
@@ -597,6 +605,17 @@ mod tests {
     }
 
     #[test]
+    fn md_uuids_are_read_from_mdadm() {
+        let detail =
+            "MD_LEVEL=raid1\nMD_DEVICES=2\nMD_UUID=1a2b:3c4d:5e6f:7a8b\n";
+        assert_eq!(
+            disk::md_uuid(detail).as_deref(),
+            Some("1a2b:3c4d:5e6f:7a8b")
+        );
+        assert_eq!(disk::md_uuid("MD_LEVEL=raid1\n"), None);
+    }
+
+    #[test]
     fn the_snapshot_policy_is_merged_into_zois_config() {
         let text = with_snapshot_policy(
             "max_delta_steps: 3\nsnapshots: off\n",
@@ -633,7 +652,10 @@ mod tests {
             encrypt: false,
             compress: true,
             lvm: false,
-            unlock: crate::config::Unlock::Passphrase
+            unlock: crate::config::Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Grub,
@@ -692,7 +714,10 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: true,
-            unlock: crate::config::Unlock::Tpm2
+            unlock: crate::config::Unlock::Tpm2,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::SystemdBoot,
@@ -742,6 +767,124 @@ mod tests {
         }
     }
 
+    /// Runs a dry-run installation of `disk` with `bootloader` and returns
+    /// the log.
+    fn dry_run_log(
+        disk: crate::config::WholeDisk,
+        bootloader: crate::config::Bootloader,
+        uefi: bool
+    ) -> String {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        let encrypt = disk.encrypt;
+        config.disk = Some(DiskConfig::WholeDisk(disk));
+        config.bootloader = Some(crate::config::BootloaderConfig {
+            kind: bootloader,
+            removable: false,
+            timeout: None,
+            uki: false
+        });
+        let credentials = Credentials {
+            root_password_hash: Some("$y$x".to_string()),
+            encryption_password: encrypt.then(|| "secret".to_string()),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(&dir.path().join("log")));
+        install(
+            &mut runner,
+            &distro,
+            &config,
+            &credentials,
+            &Options {
+                target: dir.path().join("mnt"),
+                zoi: "zoi".to_string(),
+                uefi
+            }
+        )
+        .expect("dry run");
+        std::fs::read_to_string(dir.path().join("log/install.log"))
+            .expect("log")
+    }
+
+    /// mdadm RAID1 of two disks on BIOS, `/` and `/home` arrays: GRUB on
+    /// both disks, and dracut told to assemble the arrays.
+    #[test]
+    fn a_dry_run_mirrors_two_disks_with_mdadm() {
+        let log = dry_run_log(
+            crate::config::WholeDisk {
+                device: "/dev/vdy".to_string(),
+                filesystem: crate::config::Filesystem::Ext4,
+                separate_home: true,
+                root_size_gib: 30,
+                encrypt: false,
+                compress: true,
+                lvm: false,
+                unlock: crate::config::Unlock::Passphrase,
+                raid: Some(crate::config::RaidLevel::Raid1),
+                raid_disks: vec!["/dev/vdz".to_string()],
+                home_disk: None
+            },
+            crate::config::Bootloader::Grub,
+            false
+        );
+        for step in [
+            "$ wipefs --all --force /dev/vdy",
+            "$ wipefs --all --force /dev/vdz",
+            "type=A19D880F-05FC-4D3B-A006-743F0F84911E, name=\"root\"",
+            "mdadm --create /dev/md/root --run --level=1 --raid-devices=2 \
+             --metadata=1.2 --name=root /dev/vdy2 /dev/vdz2",
+            "mdadm --create /dev/md/home --run --level=1 --raid-devices=2 \
+             --metadata=1.2 --name=home /dev/vdy3 /dev/vdz3",
+            "mkfs.ext4 -F -L root /dev/md/root",
+            "mkfs.ext4 -F -L home /dev/md/home",
+            "grub-install --target=i386-pc /dev/vdz",
+            "grub-install --target=i386-pc /dev/vdy",
+            "rd.md.uuid=<UUID of /dev/md/root> rd.md.uuid=<UUID of \
+             /dev/md/home>"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+    }
+
+    /// btrfs RAID1 of two encrypted disks on UEFI, with /home on a third:
+    /// each member is its own LUKS volume, the other ESP is formatted.
+    #[test]
+    fn a_dry_run_makes_btrfs_raid1_and_a_home_disk() {
+        let log = dry_run_log(
+            crate::config::WholeDisk {
+                device: "/dev/vdx".to_string(),
+                filesystem: crate::config::Filesystem::Btrfs,
+                separate_home: false,
+                root_size_gib: 40,
+                encrypt: true,
+                compress: true,
+                lvm: false,
+                unlock: crate::config::Unlock::Passphrase,
+                raid: Some(crate::config::RaidLevel::BtrfsRaid1),
+                raid_disks: vec!["/dev/vdy".to_string()],
+                home_disk: Some("/dev/vdz".to_string())
+            },
+            crate::config::Bootloader::SystemdBoot,
+            true
+        );
+        for step in [
+            "open --key-file=- /dev/vdx2 root",
+            "open --key-file=- /dev/vdy2 root1",
+            "open --key-file=- /dev/vdz1 home",
+            "mkfs.btrfs -f -L root -d raid1 -m raid1 /dev/mapper/root \
+             /dev/mapper/root1",
+            "mkfs.fat -F 32 -n ESP /dev/vdy1",
+            "mkfs.btrfs -f -L home /dev/mapper/home",
+            "mount -o compress=zstd,noatime /dev/mapper/home",
+            "rd.luks.name=<UUID of /dev/vdy2>=root1"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        assert!(!log.contains("@home"), "/home is its own filesystem\n{log}");
+        assert!(!log.contains("mdadm --create"), "{log}");
+    }
+
     /// Limine on a BIOS machine, with an encrypted disk: a BIOS boot
     /// partition for its stage 2, a FAT /boot, and `limine bios-install`.
     #[test]
@@ -756,7 +899,10 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: false,
-            unlock: crate::config::Unlock::Passphrase
+            unlock: crate::config::Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Limine,

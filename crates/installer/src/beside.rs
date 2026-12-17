@@ -700,8 +700,10 @@ pub fn set_up(
     }
     let prepared = crate::disk::Prepared {
         root: plan.root.clone(),
+        root_members: Vec::new(),
         home: plan.home.clone(),
-        fat
+        fat,
+        spare_fat: Vec::new()
     };
     let mut layout = crate::disk::format_and_mount(
         runner, disk, &prepared, passphrase, swap_file, target
@@ -747,7 +749,10 @@ mod tests {
             encrypt: false,
             compress: true,
             lvm: false,
-            unlock: Unlock::Passphrase
+            unlock: Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         }
     }
 

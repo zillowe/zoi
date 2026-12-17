@@ -28,8 +28,8 @@ use zoi_core::types::SnapshotPolicy;
 
 use crate::config::{
     Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
-    Firmware, InstallConfig, Network, StaticNetwork, Swap, Unlock, User,
-    WholeDisk
+    Firmware, InstallConfig, Network, RaidLevel, StaticNetwork, Swap, Unlock,
+    User, WholeDisk
 };
 use crate::distro::Distro;
 use crate::review::{self, Machine, Review, Severity};
@@ -598,6 +598,91 @@ enum Item {
     Abort
 }
 
+/// Asks whether to use `others` too: a RAID set with the chosen disk,
+/// or one of them for `/home`. `None` when left.
+#[allow(clippy::type_complexity)]
+fn choose_more_disks(
+    screen: &mut Screen,
+    others: &[&disk::Disk],
+    filesystem: Filesystem,
+    separate_home: bool
+) -> Result<Option<(Option<RaidLevel>, Vec<String>, Option<String>)>> {
+    let mut options = vec![
+        "No: only this disk".to_string(),
+        "RAID across this disk and others (all erased)".to_string(),
+    ];
+    if !separate_home {
+        options.push("/home on another disk (erased)".to_string());
+    }
+    let Some(choice) = select(screen, "More disks?", "", &options, 0)? else {
+        return Ok(None);
+    };
+    match choice {
+        1 => {
+            let mut picked: Vec<String> = Vec::new();
+            loop {
+                let left: Vec<&&disk::Disk> = others
+                    .iter()
+                    .filter(|d| !picked.contains(&d.path))
+                    .collect();
+                let mut names: Vec<String> =
+                    left.iter().map(|d| d.describe()).collect();
+                names.push(format!("Done ({} more disks)", picked.len()));
+                let Some(i) = select(
+                    screen,
+                    "Add a disk to the RAID set",
+                    "It is erased and laid out as the first.",
+                    &names,
+                    0
+                )?
+                else {
+                    return Ok(None);
+                };
+                match left.get(i) {
+                    Some(d) => picked.push(d.path.clone()),
+                    None => break
+                }
+            }
+            if picked.is_empty() {
+                return Ok(Some((None, Vec::new(), None)));
+            }
+            let count = picked.len() + 1;
+            let levels: Vec<RaidLevel> = RaidLevel::ALL
+                .into_iter()
+                .filter(|l| count >= l.min_disks())
+                .filter(|l| {
+                    *l != RaidLevel::BtrfsRaid1
+                        || filesystem == Filesystem::Btrfs
+                })
+                .collect();
+            let names: Vec<String> =
+                levels.iter().map(|l| l.label().to_string()).collect();
+            let Some(level) = select(screen, "RAID level", "", &names, 0)?
+                .and_then(|i| levels.get(i).copied())
+            else {
+                return Ok(None);
+            };
+            Ok(Some((Some(level), picked, None)))
+        }
+        2 => {
+            let names: Vec<String> =
+                others.iter().map(|d| d.describe()).collect();
+            let Some(home) = select(
+                screen,
+                "The disk for /home",
+                "Everything on it is lost.",
+                &names,
+                0
+            )?
+            .and_then(|i| others.get(i)) else {
+                return Ok(None);
+            };
+            Ok(Some((None, Vec::new(), Some(home.path.clone()))))
+        }
+        _ => Ok(Some((None, Vec::new(), None)))
+    }
+}
+
 /// How the disk is set up, as chosen in the menu.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiskMode {
@@ -691,18 +776,24 @@ impl Guided<'_> {
                         config @ (DiskConfig::WholeDisk(d)
                         | DiskConfig::Beside(d))
                     ) => format!(
-                        "{} {}: {}{}{}",
+                        "{} {}: {}{}{}{}",
                         if matches!(config, DiskConfig::Beside(_)) {
                             "beside the systems on"
                         } else {
                             "erase"
                         },
-                        d.device,
+                        d.disks().join(" "),
                         d.filesystem.name(),
                         if d.lvm { " on LVM" } else { "" },
+                        d.raid.map_or_else(String::new, |r| format!(
+                            ", {}",
+                            r.label()
+                        )),
                         if d.separate_home && d.filesystem != Filesystem::Btrfs
                         {
                             format!(", / {} GiB + /home", d.root_size_gib)
+                        } else if let Some(home) = &d.home_disk {
+                            format!(", /home on {home}")
                         } else {
                             String::new()
                         }
@@ -1437,7 +1528,21 @@ impl Guided<'_> {
             }
             self.edit_snapshots(screen)?;
         }
-        let lvm = self.advanced
+        let others: Vec<&disk::Disk> =
+            disks.iter().filter(|d| d.path != chosen.path).collect();
+        let (raid, raid_disks, home_disk) = if mode == DiskMode::Whole
+            && !others.is_empty()
+        {
+            match choose_more_disks(screen, &others, filesystem, separate_home)?
+            {
+                Some(extra) => extra,
+                None => return Ok(())
+            }
+        } else {
+            (None, Vec::new(), None)
+        };
+        let lvm = raid != Some(RaidLevel::BtrfsRaid1)
+            && self.advanced
             && confirm(
                 screen,
                 "Put / (and /home) on LVM logical volumes, to resize or add \
@@ -1453,7 +1558,10 @@ impl Guided<'_> {
             encrypt,
             compress,
             lvm,
-            unlock
+            unlock,
+            raid,
+            raid_disks,
+            home_disk
         };
         self.config.disk = Some(if mode == DiskMode::Beside {
             DiskConfig::Beside(options)
@@ -1535,7 +1643,10 @@ impl Guided<'_> {
             encrypt: false,
             compress: true,
             lvm: false,
-            unlock: Unlock::Passphrase
+            unlock: Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         };
         match crate::beside::plan(
             table,

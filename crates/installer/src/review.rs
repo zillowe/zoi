@@ -222,101 +222,76 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                     (Some(Ok(_)), None) => {}
                 }
             }
-            match machine.disk(&whole.device) {
-                None => found.push(Finding::error(format!(
-                    "{} is not a disk on this machine (zoios-installer \
-                     --list-disks lists them)",
-                    whole.device
-                ))),
-                Some(d) => {
-                    if d.is_live_medium() {
-                        found.push(Finding::error(format!(
-                            "{} holds the live system this installer runs from",
-                            whole.device
-                        )));
-                    } else if !d.mountpoints.is_empty() {
-                        found.push(Finding::error(format!(
-                            "something on {} is in use ({}): unmount it \
-                             (umount -R, swapoff) first",
-                            whole.device,
-                            d.mountpoints.join(", ")
-                        )));
-                    }
-                    if !d.holders.is_empty() {
-                        found.push(Finding::error(format!(
-                            "{} is in use by {}: close them first (cryptsetup \
-                             close, vgchange -an, mdadm --stop)",
-                            whole.device,
-                            d.holders.join(", ")
-                        )));
-                    }
-                    if d.read_only {
-                        found.push(Finding::error(format!(
-                            "{} is read-only",
-                            whole.device
-                        )));
-                    }
-                    if let Some(boot) = bootloader.filter(|_| !beside) {
-                        let plan = disk::partition_plan(
-                            whole,
-                            machine.uefi,
-                            boot.kind
-                        );
-                        let swap = config
-                            .swap_file_gib(machine.memory_kib)
-                            .unwrap_or(0);
-                        let needed =
-                            plan.required_bytes().saturating_add(swap << 30);
-                        if d.disk.size < needed {
-                            found.push(Finding::error(format!(
-                                "{} holds {}, but this layout needs at least \
-                                 {}",
-                                whole.device,
-                                gib(d.disk.size),
-                                gib(needed)
-                            )));
-                        }
-                    }
-                    if whole.encrypt
-                        && whole.unlock == Unlock::Tpm2
-                        && !machine.tpm2
-                    {
-                        found.push(Finding::error(
-                            "this machine has no TPM 2.0 to unlock the disk \
-                             with (is it turned on in the firmware settings?)"
-                                .to_string()
-                        ));
-                    }
-                    if whole.encrypt && whole.unlock == Unlock::Fido2 {
-                        found.push(Finding::warning(
-                            "keep the FIDO2 security key plugged in: it is \
-                             enrolled while the disk is set up, and asks to \
-                             be touched"
-                                .to_string()
-                        ));
-                    }
-                    // One on the disk itself goes with it.
-                    if whole.lvm
-                        && machine.volume_groups.iter().any(|(vg, pv)| {
-                            vg == disk::VOLUME_GROUP
-                                && !on_disk(pv, &whole.device)
-                        })
-                    {
-                        found.push(Finding::error(format!(
-                            "a volume group named {0} is already on another \
-                             disk: remove it (vgremove {0}) or install \
-                             without LVM",
-                            disk::VOLUME_GROUP
-                        )));
-                    }
-                    if d.disk.removable || d.disk.transport == "usb" {
-                        found.push(Finding::warning(format!(
-                            "{} is a removable disk: make sure it is the one \
-                             to install to",
-                            whole.device
-                        )));
-                    }
+            let swap = config.swap_file_gib(machine.memory_kib).unwrap_or(0);
+            let plan = bootloader
+                .map(|b| disk::partition_plan(whole, machine.uefi, b.kind));
+            let mut members = vec![whole.device.as_str()];
+            members.extend(whole.raid_disks.iter().map(String::as_str));
+            for (i, device) in members.iter().enumerate() {
+                let Some(d) = check_disk(&mut found, machine, device) else {
+                    continue;
+                };
+                // Every RAID member holds the whole layout; the swap file
+                // is on the first (an mdadm array or btrfs counts it once).
+                let needed = plan.as_ref().filter(|_| !beside).map(|p| {
+                    p.required_bytes().saturating_add(if i == 0 {
+                        swap << 30
+                    } else {
+                        0
+                    })
+                });
+                if let Some(needed) = needed
+                    && d.disk.size < needed
+                {
+                    found.push(Finding::error(format!(
+                        "{device} holds {}, but this layout needs at least {}",
+                        gib(d.disk.size),
+                        gib(needed)
+                    )));
                 }
+            }
+            if let Some(home) = &whole.home_disk
+                && let Some(d) = check_disk(&mut found, machine, home)
+                && d.disk.size < disk::MIN_HOME_GIB << 30
+            {
+                found.push(Finding::error(format!(
+                    "{home} is too small for /home"
+                )));
+            }
+            if whole.encrypt && whole.unlock == Unlock::Tpm2 && !machine.tpm2 {
+                found.push(Finding::error(
+                    "this machine has no TPM 2.0 to unlock the disk with (is \
+                     it turned on in the firmware settings?)"
+                        .to_string()
+                ));
+            }
+            if whole.encrypt && whole.unlock == Unlock::Fido2 {
+                found.push(Finding::warning(
+                    "keep the FIDO2 security key plugged in: it is enrolled \
+                     while the disk is set up, and asks to be touched"
+                        .to_string()
+                ));
+            }
+            // One on the disks themselves goes with them.
+            if whole.lvm
+                && machine.volume_groups.iter().any(|(vg, pv)| {
+                    vg == disk::VOLUME_GROUP
+                        && !whole.disks().iter().any(|d| on_disk(pv, d))
+                })
+            {
+                found.push(Finding::error(format!(
+                    "a volume group named {0} is already on another disk: \
+                     remove it (vgremove {0}) or install without LVM",
+                    disk::VOLUME_GROUP
+                )));
+            }
+            if whole.raid.is_some() && machine.uefi {
+                found.push(Finding::warning(format!(
+                    "only {}'s EFI system partition is used: the other disks \
+                     get one too, empty; to boot from them if {0} fails, copy \
+                     it over after each kernel update",
+                    whole.device
+                )));
             }
         }
         Some(DiskConfig::PreMounted) => match machine.target_free {
@@ -361,6 +336,50 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
         ));
     }
     found
+}
+
+/// Checks that `device` is a disk the installation can erase, adding
+/// what is wrong to `found`; the disk when it exists.
+fn check_disk<'a>(
+    found: &mut Vec<Finding>,
+    machine: &'a Machine,
+    device: &str
+) -> Option<&'a DiskUse> {
+    let Some(d) = machine.disk(device) else {
+        found.push(Finding::error(format!(
+            "{device} is not a disk on this machine (zoios-installer \
+             --list-disks lists them)"
+        )));
+        return None;
+    };
+    if d.is_live_medium() {
+        found.push(Finding::error(format!(
+            "{device} holds the live system this installer runs from"
+        )));
+    } else if !d.mountpoints.is_empty() {
+        found.push(Finding::error(format!(
+            "something on {device} is in use ({}): unmount it (umount -R, \
+             swapoff) first",
+            d.mountpoints.join(", ")
+        )));
+    }
+    if !d.holders.is_empty() {
+        found.push(Finding::error(format!(
+            "{device} is in use by {}: close them first (cryptsetup close, \
+             vgchange -an, mdadm --stop)",
+            d.holders.join(", ")
+        )));
+    }
+    if d.read_only {
+        found.push(Finding::error(format!("{device} is read-only")));
+    }
+    if d.disk.removable || d.disk.transport == "usb" {
+        found.push(Finding::warning(format!(
+            "{device} is a removable disk: make sure it is the one to install \
+             to"
+        )));
+    }
+    Some(d)
 }
 
 /// A part of the review.
@@ -516,6 +535,7 @@ fn disk_section(
                     mib_label(part.size_mib)
                 ));
             }
+            lines.extend(multi_disk_lines(whole, machine, &plan));
             lines.extend(layout_lines(config, whole));
         }
         Some(DiskConfig::PreMounted) => {
@@ -531,6 +551,66 @@ fn disk_section(
         title: "Disk".to_string(),
         lines
     }
+}
+
+/// The other disks a layout erases: a RAID set's, and the `/home` disk.
+fn multi_disk_lines(
+    whole: &WholeDisk,
+    machine: &Machine,
+    plan: &disk::PartitionPlan
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let describe = |device: &str| {
+        machine
+            .disk(device)
+            .map_or_else(|| device.to_string(), |d| d.disk.describe())
+    };
+    if let Some(level) = whole.raid {
+        for other in &whole.raid_disks {
+            lines.push(format!(
+                "ERASE {} too, laid out the same",
+                describe(other)
+            ));
+        }
+        let mut members = vec![whole.device.as_str()];
+        members.extend(whole.raid_disks.iter().map(String::as_str));
+        let parts = |n: u32| {
+            members
+                .iter()
+                .map(|m| disk::partition_path(m, n))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+        if level.is_md() {
+            lines.push(format!(
+                "/dev/md/root: {} of {}, holding /",
+                level.label(),
+                parts(plan.root)
+            ));
+            if let Some(home) = plan.home {
+                lines.push(format!(
+                    "/dev/md/home: {} of {}, holding /home",
+                    level.label(),
+                    parts(home)
+                ));
+            }
+        } else {
+            lines.push(format!(
+                "/: {} across {}",
+                level.label(),
+                parts(plan.root)
+            ));
+        }
+    }
+    if let Some(home) = &whole.home_disk {
+        lines.push(format!(
+            "ERASE {} too: one partition, /home, {}{}",
+            describe(home),
+            whole.filesystem.name(),
+            if whole.encrypt { " in LUKS2" } else { "" }
+        ));
+    }
+    lines
 }
 
 /// What installing beside the systems on `whole.device` changes there.
@@ -890,7 +970,10 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: false,
-            unlock: crate::config::Unlock::Passphrase
+            unlock: crate::config::Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
@@ -1133,6 +1216,38 @@ mod tests {
         }
         // Not read: no installing.
         machine.beside = Some(Err("no such disk".to_string()));
+        assert!(has_errors(&preflight(&config, &machine)));
+    }
+
+    #[test]
+    fn raid_sets_and_home_disks_are_reviewed_and_checked() {
+        let (distro, mut config, mut machine) = setup();
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.filesystem = Filesystem::Ext4;
+            d.raid = Some(crate::config::RaidLevel::Raid1);
+            d.raid_disks = vec!["/dev/vdb".to_string()];
+            d.home_disk = Some("/dev/vdc".to_string());
+        }
+        machine
+            .disks
+            .extend([free_disk("/dev/vdb"), free_disk("/dev/vdc")]);
+        let found = preflight(&config, &machine);
+        assert!(!has_errors(&found), "{found:?}");
+        assert!(found.iter().any(|f| f.text.contains("only /dev/vda's EFI")));
+        let text =
+            review(&config, &Credentials::default(), &distro, &machine).text();
+        for wanted in [
+            "ERASE /dev/vdb  500.0 GB  Disk (nvme) too, laid out the same",
+            "/dev/md/root: RAID1 (mirrored) of /dev/vda2 + /dev/vdb2",
+            "ERASE /dev/vdc  500.0 GB  Disk (nvme) too: one partition, /home, \
+             ext4 in LUKS2"
+        ] {
+            assert!(text.contains(wanted), "{wanted}\n{text}");
+        }
+        // A RAID member that is in use stops the installation.
+        if let Some(d) = machine.disks.get_mut(1) {
+            d.mountpoints = vec!["/data".to_string()];
+        }
         assert!(has_errors(&preflight(&config, &machine)));
     }
 

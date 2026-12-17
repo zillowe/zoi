@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
-use crate::config::{Bootloader, Filesystem, Unlock, WholeDisk};
+use crate::config::{Bootloader, Filesystem, RaidLevel, Unlock, WholeDisk};
 use crate::run::Runner;
 
 /// A disk the installer can use.
@@ -304,7 +304,13 @@ pub struct Layout {
     /// mounted in the installed system, when there is one.
     pub xbootldr: Option<String>,
     /// Other systems' EFI loaders on the ESP, for the boot menu.
-    pub other_systems: Vec<OtherLoader>
+    pub other_systems: Vec<OtherLoader>,
+    /// More disks to install the BIOS bootloader to (a RAID set's).
+    pub extra_boot_disks: Vec<String>,
+    /// The UUIDs of the mdadm arrays to assemble at boot.
+    pub md_uuids: Vec<String>,
+    /// `/etc/mdadm.conf` for the new system.
+    pub md_conf: Option<String>
 }
 
 /// Another system's EFI loader on the ESP.
@@ -425,6 +431,15 @@ pub const VOLUME_GROUP: &str = "zoios";
 /// GPT partition type of an LVM physical volume.
 pub(crate) const LVM_TYPE: &str = "E6D6D379-F507-44C2-A23C-238F2A3DF928";
 
+/// GPT partition type of a Linux RAID member.
+pub(crate) const RAID_TYPE: &str = "A19D880F-05FC-4D3B-A006-743F0F84911E";
+
+/// The sfdisk script of a `/home` disk: one partition.
+#[must_use]
+pub fn home_disk_script() -> String {
+    format!("label: gpt\ntype={HOME_TYPE}, name=\"home\"\n")
+}
+
 /// Room GPT needs besides the partitions (its two tables and alignment),
 /// in MiB.
 const GPT_OVERHEAD_MIB: u64 = 2;
@@ -543,6 +558,12 @@ pub fn partition_plan(
         ));
     } else {
         root = add(&mut script, None, ROOT_TYPE, "root", PartitionRole::Root);
+    }
+    // mdadm's members are RAID partitions, whatever they hold.
+    if disk.raid.is_some_and(RaidLevel::is_md) {
+        for kind in [ROOT_TYPE, HOME_TYPE, LVM_TYPE] {
+            script = script.replace(kind, RAID_TYPE);
+        }
     }
     PartitionPlan {
         script,
@@ -695,34 +716,74 @@ pub fn set_up_whole_disk(
     swap_file: bool,
     target: &Path
 ) -> Result<Layout> {
-    let in_use = list_disks()
-        .is_ok_and(|disks| !disks.iter().any(|d| d.path == disk.device));
-    if in_use && !runner.dry_run() {
-        return Err(anyhow!(
-            "{} is in use (something on it is mounted) or is not a writable \
-             disk",
-            disk.device
-        ));
+    let free = list_disks().ok();
+    for device in disk.disks() {
+        let in_use = free
+            .as_ref()
+            .is_some_and(|d| !d.iter().any(|d| d.path == device));
+        if in_use && !runner.dry_run() {
+            return Err(anyhow!(
+                "{device} is in use (something on it is mounted) or is not a \
+                 writable disk"
+            ));
+        }
     }
     let plan = partition_plan(disk, uefi, bootloader);
-    let script = plan.script.clone();
-    let root_part = plan.root;
-    let home_part = plan.home;
-
-    runner.stage(&format!("Partitioning {}", disk.device));
-    runner.run("wipefs", &["--all", "--force", &disk.device])?;
-    runner.run_with_input(
-        "sfdisk",
-        &[
-            "--wipe",
-            "always",
-            "--wipe-partitions",
-            "always",
-            &disk.device
-        ],
-        &script
-    )?;
+    // The RAID set's disks, each laid out as the first.
+    let mut members = vec![disk.device.as_str()];
+    members.extend(disk.raid_disks.iter().map(String::as_str));
+    for device in &members {
+        runner.stage(&format!("Partitioning {device}"));
+        runner.run("wipefs", &["--all", "--force", device])?;
+        runner.run_with_input(
+            "sfdisk",
+            &["--wipe", "always", "--wipe-partitions", "always", device],
+            &plan.script
+        )?;
+    }
+    if let Some(home) = &disk.home_disk {
+        runner.stage(&format!("Partitioning {home} for /home"));
+        runner.run("wipefs", &["--all", "--force", home])?;
+        runner.run_with_input(
+            "sfdisk",
+            &["--wipe", "always", "--wipe-partitions", "always", home],
+            &home_disk_script()
+        )?;
+    }
     runner.run("udevadm", &["settle"])?;
+
+    let roots: Vec<String> = members
+        .iter()
+        .map(|m| partition_path(m, plan.root))
+        .collect();
+    let homes: Option<Vec<String>> = plan
+        .home
+        .map(|n| members.iter().map(|m| partition_path(m, n)).collect());
+    let mut md = MdArrays::default();
+    let (root, root_members, home) = match disk.raid {
+        Some(level) if level.is_md() => {
+            runner.stage("Creating the RAID arrays");
+            let root = md.create(runner, "root", level, &roots)?;
+            let home = match &homes {
+                Some(parts) => Some(md.create(runner, "home", level, parts)?),
+                None => None
+            };
+            md.scan(runner);
+            (root, Vec::new(), home)
+        }
+        Some(_) => (
+            roots.first().cloned().unwrap_or_default(),
+            roots.iter().skip(1).cloned().collect(),
+            None
+        ),
+        None => (
+            roots.first().cloned().unwrap_or_default(),
+            Vec::new(),
+            homes.and_then(|h| h.into_iter().next())
+        )
+    };
+    let home =
+        home.or_else(|| disk.home_disk.as_ref().map(|d| partition_path(d, 1)));
 
     let fat_partition = plan.fat_boot.map(|n| partition_path(&disk.device, n));
     let mut fat = Vec::new();
@@ -736,10 +797,24 @@ pub fn set_up_whole_disk(
             esp: true
         });
     }
+    // The other disks' ESPs are made, for a copy of the first to boot
+    // from if it fails, but not mounted.
+    let spare_fat: Vec<String> = plan
+        .fat_boot
+        .map(|n| {
+            members
+                .iter()
+                .skip(1)
+                .map(|m| partition_path(m, n))
+                .collect()
+        })
+        .unwrap_or_default();
     let prepared = Prepared {
-        root: partition_path(&disk.device, root_part),
-        home: home_part.map(|n| partition_path(&disk.device, n)),
-        fat
+        root,
+        root_members,
+        home,
+        fat,
+        spare_fat
     };
     let mut layout = format_and_mount(
         runner, disk, &prepared, passphrase, swap_file, target
@@ -747,7 +822,77 @@ pub fn set_up_whole_disk(
     layout.fat_partition = fat_partition;
     layout.boot_disk = Some(disk.device.clone());
     layout.bios_boot_partition = plan.bios_boot;
+    layout.extra_boot_disks =
+        members.iter().skip(1).map(ToString::to_string).collect();
+    layout.md_uuids = md.uuids;
+    layout.md_conf = md.conf;
     Ok(layout)
+}
+
+/// The mdadm arrays an installation creates.
+#[derive(Debug, Default)]
+struct MdArrays {
+    /// Their UUIDs, for `rd.md.uuid=`.
+    uuids: Vec<String>,
+    /// `mdadm --detail --scan` once they exist, for `/etc/mdadm.conf`.
+    conf: Option<String>
+}
+
+impl MdArrays {
+    /// Creates the array `/dev/md/<name>` of `level` from `parts`.
+    fn create(
+        &mut self,
+        runner: &mut Runner,
+        name: &str,
+        level: RaidLevel,
+        parts: &[String]
+    ) -> Result<String> {
+        let device = format!("/dev/md/{name}");
+        let level_arg = format!("--level={}", level.md_level());
+        let count = format!("--raid-devices={}", parts.len());
+        let name_arg = format!("--name={name}");
+        let mut args = vec![
+            "--create",
+            device.as_str(),
+            "--run",
+            level_arg.as_str(),
+            count.as_str(),
+            "--metadata=1.2",
+            name_arg.as_str(),
+        ];
+        args.extend(parts.iter().map(String::as_str));
+        runner.run("mdadm", &args)?;
+        let uuid = if runner.dry_run() {
+            format!("<UUID of {device}>")
+        } else {
+            let detail =
+                Runner::query("mdadm", &["--detail", "--export", &device])?;
+            md_uuid(&detail)
+                .ok_or_else(|| anyhow!("{device} has no MD_UUID"))?
+        };
+        self.uuids.push(uuid);
+        Ok(device)
+    }
+
+    /// Records `mdadm --detail --scan`, for `/etc/mdadm.conf`.
+    fn scan(&mut self, runner: &mut Runner) {
+        if runner.dry_run() {
+            runner
+                .note("would record mdadm --detail --scan as /etc/mdadm.conf");
+            return;
+        }
+        self.conf = Runner::query("mdadm", &["--detail", "--scan"]).ok();
+    }
+}
+
+/// `MD_UUID` in `mdadm --detail --export` output.
+#[must_use]
+pub fn md_uuid(detail: &str) -> Option<String> {
+    detail
+        .lines()
+        .find_map(|l| l.strip_prefix("MD_UUID="))
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
 }
 
 /// A FAT partition of the new system: an ESP, an XBOOTLDR `/boot`, or
@@ -770,10 +915,16 @@ pub struct Prepared {
     /// What holds `/`: a partition, or a RAID array (encrypted, or made a
     /// physical volume, as the disk configuration says).
     pub root: String,
-    /// What holds a separate `/home`, if any.
+    /// More devices of a btrfs RAID1 `/` (each encrypted alike).
+    pub root_members: Vec<String>,
+    /// What holds a separate `/home`, if any (a partition, an array, or a
+    /// disk of its own).
     pub home: Option<String>,
     /// The FAT partitions.
-    pub fat: Vec<FatMount>
+    pub fat: Vec<FatMount>,
+    /// FAT partitions formatted as ESPs but not mounted: the RAID set's
+    /// other disks'.
+    pub spare_fat: Vec<String>
 }
 
 /// Encrypts, divides (LVM), formats and mounts `prepared` at `target` as
@@ -819,6 +970,20 @@ pub fn format_and_mount(
     if passphrase.is_some() {
         layout.unlock = disk.unlock;
     }
+    // A btrfs RAID1's other devices, encrypted alike.
+    let mut root_members = Vec::new();
+    for (i, member) in prepared.root_members.iter().enumerate() {
+        root_members.push(match passphrase {
+            Some(secret) => {
+                let name = format!("root{}", i + 1);
+                let (device, volume) = luks(runner, member, &name, secret)?;
+                enroll(runner, member, disk.unlock, secret)?;
+                layout.luks.push(volume);
+                device
+            }
+            None => member.clone()
+        });
+    }
     let mut lvm_home = None;
     if disk.lvm {
         let (root_lv, home_lv) = logical_volumes(runner, disk, &root_device)?;
@@ -838,7 +1003,15 @@ pub fn format_and_mount(
         (None, _) => lvm_home
     };
 
-    mkfs(runner, disk.filesystem, "root", &root_device)?;
+    if root_members.is_empty() {
+        mkfs(runner, disk.filesystem, "root", &root_device)?;
+    } else {
+        // btrfs mirrors data and metadata across the devices itself.
+        let mut args = vec!["-f", "-L", "root", "-d", "raid1", "-m", "raid1"];
+        args.push(&root_device);
+        args.extend(root_members.iter().map(String::as_str));
+        runner.run("mkfs.btrfs", &args)?;
+    }
     if let Some(home) = &home_device {
         mkfs(runner, disk.filesystem, "home", home)?;
     }
@@ -846,6 +1019,9 @@ pub fn format_and_mount(
         if let Some(label) = fat.format {
             runner.run("mkfs.fat", &["-F", "32", "-n", label, &fat.device])?;
         }
+    }
+    for spare in &prepared.spare_fat {
+        runner.run("mkfs.fat", &["-F", "32", "-n", "ESP", spare])?;
     }
 
     let fs_name = disk.filesystem.name().to_string();
@@ -863,7 +1039,11 @@ pub fn format_and_mount(
     runner.stage(&format!("Mounting at {target_str}"));
     if disk.filesystem == Filesystem::Btrfs {
         runner.run("mount", &[&root_device, &target_str])?;
-        let subvolumes = btrfs_subvolumes(swap_file);
+        let mut subvolumes = btrfs_subvolumes(swap_file);
+        // /home on a filesystem of its own needs no subvolume.
+        if home_device.is_some() {
+            subvolumes.retain(|(_, mount)| *mount != "/home");
+        }
         for (subvolume, _) in &subvolumes {
             runner.run(
                 "btrfs",
@@ -886,6 +1066,27 @@ pub fn format_and_mount(
             });
         }
         layout.root_subvolume = Some("@".to_string());
+        if let Some(home) = &home_device {
+            let dir = format!("{}/home", target_str.trim_end_matches('/'));
+            let options = if disk.compress {
+                "compress=zstd,noatime"
+            } else {
+                "noatime"
+            };
+            runner.run("mkdir", &["-p", &dir])?;
+            runner.run("mount", &["-o", options, home, &dir])?;
+            let home_ref = if passphrase.is_some() {
+                home.clone()
+            } else {
+                format!("UUID={}", uuid_of(runner, home)?)
+            };
+            layout.filesystems.push(MountedFs {
+                device: home_ref,
+                mount: "/home".to_string(),
+                fstype: fs_name.clone(),
+                options: options.to_string()
+            });
+        }
     } else {
         runner.run("mount", &[&root_device, &target_str])?;
         layout.filesystems.push(MountedFs {
@@ -1295,7 +1496,10 @@ mod tests {
             encrypt: false,
             compress: true,
             lvm: false,
-            unlock: crate::config::Unlock::Passphrase
+            unlock: crate::config::Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         };
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         let script = &plan.script;
@@ -1363,7 +1567,10 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: true,
-            unlock: crate::config::Unlock::Passphrase
+            unlock: crate::config::Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         };
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         assert_eq!((plan.root, plan.home), (2, None));

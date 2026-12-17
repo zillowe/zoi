@@ -82,6 +82,9 @@ pub fn packages(
     if layout.lvm {
         add_all(&mut list, distro.feature("lvm"));
     }
+    if !layout.md_uuids.is_empty() {
+        add_all(&mut list, distro.feature("mdadm"));
+    }
     if let Some(feature) = layout.unlock.feature() {
         add_all(&mut list, distro.feature(feature));
     }
@@ -385,7 +388,10 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: false,
-            unlock: crate::config::Unlock::Passphrase
+            unlock: crate::config::Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,

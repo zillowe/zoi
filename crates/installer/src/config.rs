@@ -165,7 +165,136 @@ pub struct WholeDisk {
     pub lvm: bool,
     /// What else unlocks the LUKS volumes at boot, besides the passphrase.
     #[serde(default)]
-    pub unlock: Unlock
+    pub unlock: Unlock,
+    /// How `device` and [`WholeDisk::raid_disks`] make one: mdadm RAID
+    /// under `/` (and a separate `/home`), or btrfs's own RAID1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raid: Option<RaidLevel>,
+    /// The other disks of the RAID set, erased and laid out as `device`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raid_disks: Vec<String>,
+    /// Another disk, erased, holding `/home` (one partition).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_disk: Option<String>
+}
+
+/// A RAID level across several disks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RaidLevel {
+    /// mdadm RAID0: striped, no redundancy.
+    Raid0,
+    /// mdadm RAID1: mirrored.
+    Raid1,
+    /// mdadm RAID10: striped mirrors (four disks or more).
+    Raid10,
+    /// btrfs's own RAID1 of data and metadata (btrfs only).
+    BtrfsRaid1
+}
+
+impl RaidLevel {
+    /// Every level, in the order offered.
+    pub const ALL: [Self; 4] =
+        [Self::Raid1, Self::Raid0, Self::Raid10, Self::BtrfsRaid1];
+
+    /// The least disks it takes.
+    #[must_use]
+    pub fn min_disks(self) -> usize {
+        match self {
+            Self::Raid10 => 4,
+            _ => 2
+        }
+    }
+
+    /// Whether mdadm builds it (else btrfs does).
+    #[must_use]
+    pub fn is_md(self) -> bool {
+        self != Self::BtrfsRaid1
+    }
+
+    /// mdadm's `--level`.
+    #[must_use]
+    pub fn md_level(self) -> &'static str {
+        match self {
+            Self::Raid0 => "0",
+            Self::Raid1 | Self::BtrfsRaid1 => "1",
+            Self::Raid10 => "10"
+        }
+    }
+
+    /// Its name, for people.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Raid0 => "RAID0 (striped, no redundancy)",
+            Self::Raid1 => "RAID1 (mirrored)",
+            Self::Raid10 => "RAID10 (striped mirrors)",
+            Self::BtrfsRaid1 => "btrfs RAID1 (btrfs mirrors data and metadata)"
+        }
+    }
+}
+
+impl WholeDisk {
+    /// Every disk it erases: `device`, the RAID set's others and the
+    /// `/home` disk.
+    #[must_use]
+    pub fn disks(&self) -> Vec<&str> {
+        let mut disks = vec![self.device.as_str()];
+        disks.extend(self.raid_disks.iter().map(String::as_str));
+        disks.extend(self.home_disk.as_deref());
+        disks
+    }
+
+    /// What is wrong with its RAID set and `/home` disk.
+    fn multi_disk_problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        let disks = self.disks();
+        for disk in &disks {
+            if !disk.starts_with("/dev/") || !plain_path(disk) {
+                problems.push(format!("'{disk}' is not a disk device path"));
+            }
+        }
+        let mut unique = disks.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() != disks.len() {
+            problems.push("each disk can only be used once".to_string());
+        }
+        match self.raid {
+            Some(level) => {
+                let count = 1 + self.raid_disks.len();
+                if count < level.min_disks() {
+                    problems.push(format!(
+                        "{} needs {} disks or more",
+                        level.label(),
+                        level.min_disks()
+                    ));
+                }
+                if level == RaidLevel::BtrfsRaid1 {
+                    if self.filesystem != Filesystem::Btrfs {
+                        problems.push("btrfs RAID1 needs btrfs".to_string());
+                    }
+                    if self.lvm {
+                        problems.push(
+                            "btrfs RAID1 and LVM do not go together"
+                                .to_string()
+                        );
+                    }
+                }
+            }
+            None if !self.raid_disks.is_empty() => {
+                problems.push("choose a RAID level for the disks".to_string());
+            }
+            None => {}
+        }
+        if self.home_disk.is_some() && self.separate_home {
+            problems.push(
+                "/home is either on its own disk or a partition, not both"
+                    .to_string()
+            );
+        }
+        problems
+    }
 }
 
 /// What unlocks the LUKS volumes at boot. The passphrase always can, as a
@@ -516,6 +645,16 @@ impl InstallConfig {
                         );
                     }
                 }
+                if matches!(config, DiskConfig::Beside(_))
+                    && (disk.raid.is_some() || disk.home_disk.is_some())
+                {
+                    problems.push(
+                        "installing beside other systems uses one disk: no \
+                         RAID or /home disk"
+                            .to_string()
+                    );
+                }
+                problems.extend(disk.multi_disk_problems());
                 if !disk.device.starts_with("/dev/")
                     || !plain_path(&disk.device)
                 {
@@ -843,7 +982,10 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: false,
-            unlock: Unlock::Passphrase
+            unlock: Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,
@@ -1066,6 +1208,39 @@ mod tests {
                 .and_then(DiskConfig::layout)
                 .is_some_and(|d| d.encrypt)
         );
+    }
+
+    #[test]
+    fn raid_sets_are_checked() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        let problems = |config: &InstallConfig| {
+            config.problems(&credentials, &distro, true).join("\n")
+        };
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.raid = Some(RaidLevel::Raid10);
+            d.raid_disks = vec!["/dev/vdb".to_string(), "/dev/vda".to_string()];
+            d.home_disk = Some("/dev/vdc".to_string());
+            d.separate_home = true;
+        }
+        let all = problems(&config);
+        assert!(all.contains("needs 4 disks"), "{all}");
+        assert!(all.contains("only be used once"), "{all}");
+        assert!(all.contains("not both"), "{all}");
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.raid = Some(RaidLevel::BtrfsRaid1);
+            d.raid_disks = vec!["/dev/vdb".to_string()];
+            d.separate_home = false;
+            d.filesystem = Filesystem::Ext4;
+        }
+        assert!(problems(&config).contains("btrfs RAID1 needs btrfs"));
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.filesystem = Filesystem::Btrfs;
+            assert_eq!(d.disks(), ["/dev/vda", "/dev/vdb", "/dev/vdc"]);
+        }
+        assert_eq!(problems(&config), "");
+        let text = serde_json::to_string(&config.disk).expect("json");
+        assert!(text.contains(r#""raid":"btrfs-raid1""#), "{text}");
     }
 
     #[test]

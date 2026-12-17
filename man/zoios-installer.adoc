@@ -158,12 +158,25 @@ fails, the target is left mounted to look at.
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
 "ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
-"encrypt": false, "compress": true, "lvm": false}`, `{"mode": "beside",
+"encrypt": false, "compress": true, "lvm": false, "raid": null,
+"raid_disks": [], "home_disk": null}`, `{"mode": "beside",
 ...}` with the same fields, or `{"mode": "pre_mounted"}`; *compress* (default true) mounts btrfs with
 `compress=zstd`. With *lvm*, one partition fills the rest of the disk as an
 LVM physical volume (inside LUKS when encrypted, as *cryptlvm*) in the
 volume group *zoios*, with the logical volumes *root* and, for a separate
 _/home_, *home*; the kernel command line gets *rd.lvm.lv=zoios/root*.
+*raid* (*raid1*, *raid0*, *raid10* or *btrfs-raid1*) makes *device* and
+*raid_disks* one: each is erased and laid out alike. With mdadm levels
+(*raid10* takes four disks or more), the partitions for _/_ (and a separate
+_/home_) become the arrays _/dev/md/root_ (and _/dev/md/home_), with LUKS
+and LVM on top as chosen; the new system gets _/etc/mdadm.conf_ and
+*rd.md.uuid=* for each array, as dracut assembles only those it is told
+about. *btrfs-raid1* (btrfs only, not with LVM) lets btrfs mirror data and
+metadata across the disks' root partitions, each its own LUKS volume when
+encrypted. On BIOS, GRUB goes on every disk of the set; on UEFI only the
+first disk's EFI system partition is used, the others get an empty one to
+copy it to. *home_disk* erases another disk and puts _/home_ on it (one
+partition, the same filesystem and encryption; not with *separate_home*).
 *unlock* (with *encrypt*) is *passphrase* (the default), *tpm2* or *fido2*:
 *systemd-cryptenroll* enrolls this machine's TPM2 (sealed to PCR 7, the
 Secure Boot state) or a FIDO2 key in each LUKS volume, the passphrase
@@ -232,7 +245,7 @@ definition. Its keys:
   The kernel chosen unless another is picked (else the first).
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
-  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
+  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *mdadm*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh*.
 *firmware*::
   *all* (every firmware package), *pci_vendors* (packages by PCI vendor

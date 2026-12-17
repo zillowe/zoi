@@ -35,6 +35,8 @@ pub fn kernel_params(layout: &Layout) -> String {
                 .map(|v| format!("rd.luks.options={}={option}", v.uuid))
         );
     }
+    // dracut assembles only the arrays it is told about.
+    params.extend(layout.md_uuids.iter().map(|u| format!("rd.md.uuid={u}")));
     // Only the root volume is activated early, as Fedora does; the system
     // activates the others.
     if let Some(lv) = &layout.lvm_root {
@@ -352,6 +354,16 @@ pub fn install(
                     args
                 }
                 (None, Some(disk)) => {
+                    // A RAID set's other disks boot too.
+                    for extra in &layout.extra_boot_disks {
+                        in_target(
+                            runner,
+                            zoi,
+                            target,
+                            "grub-install",
+                            &["--target=i386-pc", extra]
+                        )?;
+                    }
                     vec!["--target=i386-pc".to_string(), disk.clone()]
                 }
                 (None, None) => {
@@ -543,10 +555,12 @@ mod tests {
         layout.root_subvolume = None;
         layout.root_device = "/dev/zoios/root".to_string();
         layout.lvm_root = Some("zoios/root".to_string());
+        layout.md_uuids = vec!["aa:bb:cc:dd".to_string()];
         assert_eq!(
             kernel_params(&layout),
             "rd.luks.name=1111=root rd.luks.options=1111=tpm2-device=auto \
-             rd.lvm.lv=zoios/root root=/dev/zoios/root rw"
+             rd.md.uuid=aa:bb:cc:dd rd.lvm.lv=zoios/root root=/dev/zoios/root \
+             rw"
         );
     }
 
