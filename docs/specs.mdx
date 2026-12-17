@@ -105,6 +105,7 @@ repos:
   - **`name`** (String): Name of the sub-repo (e.g. `main`).
   - **`type`** (String): Type of the repository (`official`, `community`, `unofficial`, `testing`, `archive`).
   - **`active`** (Boolean): Whether the sub-repo is active and should be read.
+- **`build_flags`** (Boolean or Object, Optional): Changes to the default compiler and linker flags builds of the registry's recipes export (`cflags`, `cxxflags`, `ldflags`, `rustflags`, `makeflags`, each a replacement string or a `set`/`remove`/`append` table, and `platforms` for per-OS or per-platform changes), or `false` for none. Only builds read it; clients syncing the registry ignore it. A `.zsa` bundle carries it as `.zoi-build-flags.yaml`. See [Build Flags](/docs/zds/zoi/creating-packages#build-flags).
 
 ### Delta Patches
 

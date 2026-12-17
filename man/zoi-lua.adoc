@@ -120,6 +120,11 @@ declare *project*, *packages*, *registries*, *tasks*, *environments*,
   The requested build method: `source` or `pre-compiled`. Also exported
   to `cmd` subshells as `$BUILD_TYPE`.
 
+*BUILD_FLAGS*::
+  The build flags exported to `cmd` subshells, by variable: *CFLAGS*,
+  *CXXFLAGS*, *LDFLAGS*, *RUSTFLAGS* and *MAKEFLAGS* (only those set).
+  Informational; see *build_flags* under *metadata*.
+
 *SUBPKG*::
   The sub-package being packaged, in *package*(), *test*() and
   *uninstall*() of split packages; otherwise nil (always in *prepare*()
@@ -172,8 +177,8 @@ tag), *alternatives* (a list of `{name, path, link, priority}` entries;
 *extension* (a table with *type* and a *changes* list, for extension
 packages), *alt* (a pointer to an alternative package definition),
 *completions* (optional: a list of `{shell, filename}` entries naming the
-files staged with *zshell*, which Zoi records by itself), *debug* and
-*sources* (see below).
+files staged with *zshell*, which Zoi records by itself), *build_flags*,
+*debug* and *sources* (see below).
 *backup* accepts the placeholders `${pkgstore}`, `${usrroot}` and
 `${usrhome}`.
 +
@@ -195,6 +200,19 @@ as `usr/lib/firmware/**`) or the placeholder path (such as
 and no debug sub-package is built. Stripping needs binutils *strip* and
 *objcopy* (overridable with the *STRIP* and *OBJCOPY* environment
 variables); without them Zoi warns and packages the files unstripped.
+
+*build_flags* changes the compiler and linker flags builds export to
+`cmd` subshells: *CFLAGS*, *CXXFLAGS*, *LDFLAGS* and *RUSTFLAGS* default to
+Arch Linux's `makepkg.conf` values for the target platform (optimised and
+hardened; `-O2 -pipe` on macOS, none on Windows), as changed by the
+`build_flags` of the registry's `repo.yaml`. `false` drops them all. A
+table changes them per variable (*cflags*, *cxxflags*, *ldflags*,
+*rustflags*, *makeflags*): a string replaces the variable, a table
+`{ set = ..., remove = { ... }, append = ... }` edits it; *platforms* maps
+an operating system (`linux`) or platform (`linux-arm64`) to such changes
+for it alone. *CXXFLAGS* start from the final *CFLAGS*. A debug
+sub-package adds `-g` (and `-C debuginfo=2` to *RUSTFLAGS*). A variable
+already set in Zoi's environment is passed on unchanged instead.
 
 *sources* lists the upstream files the build needs. Each entry has a
 *url* (a string, or a list of mirrors tried in order; https or http) or a

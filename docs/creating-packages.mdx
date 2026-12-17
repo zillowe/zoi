@@ -90,6 +90,7 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `quiet`            | `boolean` \| `list` \| `table` | Silence command output during lifecycle functions. Can be a boolean (`true`), a list of stage names (`{ "prepare", "build" }`), or a map (`{ build = true }`).                                                                                                                                                                                                                                       |
 | `sandbox`          | `table`                        | Configuration for Linux-native Bubblewrap isolation. See the [Sandboxing Apps](/docs/zds/zoi/guides/sandboxing) guide.                                                                                                                                                                                                                                                                               |
 | `completions`      | `list`                         | Optional: the shell completion files the package stages with `zshell`, as `{ shell = "bash", filename = "my-tool" }` tables. Zoi records the files `zshell` stages by itself, so uninstalling or rolling back removes and restores their links either way.                                                                                                                                           |
+| `build_flags`      | `boolean` \| `table`           | Changes to the compiler and linker flags (`CFLAGS`, `CXXFLAGS`, `LDFLAGS`, `RUSTFLAGS`) the package is built with, applied after the registry's; `false` builds without any. See [Build Flags](#build-flags).                                                                                                                                                                                    |
 | `debug`            | `table`                        | How ELF files are stripped at build time, and whether the removed debug information ships as a `<name>:debug` sub-package. See [Stripping and Debug Sub-packages](#stripping-and-debug-sub-packages).                                                                                                                                                                                                |
 | `sources`          | `list`                         | Upstream files the build needs (tarballs, patches), each pinned with `sha512`/`sha256` and optionally signed. Zoi downloads, verifies and unpacks them into `BUILD_DIR` before `prepare()`. See [Declarative Sources](#declarative-sources).                                                                                                                                                         |
 | `auto_deps`        | `boolean`                      | `false` turns off detecting the shared libraries and pkg-config packages the build provides and needs. See [Automatic Dependencies](#automatic-dependencies).                                                                                                                                                                                                                                        |
@@ -389,6 +390,7 @@ When Zoi executes your script, it provides a rich environment of global variable
 | `STAGING_DIR` | `string` | The absolute path to the staging directory. Only set in `package()` and `test()`; `zcp` operations stage into it.                                                                                                                                                |
 | `BUILD_TYPE`  | `string` | The build type specified by the user (e.g. `"source"`, `"pre-compiled"`).                                                                                                                                                                                        |
 | `SUBPKG`      | `string` | For split packages, the name of the sub-package currently being packaged: set in `package()`, `test()` and `uninstall()`, `nil` in `prepare()` and `build()` and for non-split packages.                                                                         |
+| `BUILD_FLAGS` | `table`  | The build flags the shell of `cmd` gets, by variable: `CFLAGS`, `CXXFLAGS`, `LDFLAGS`, `RUSTFLAGS` and `MAKEFLAGS` (only those set). Informational: change them with [`build_flags`](#build-flags).                                                                         |
 | `SOURCES`     | `table`  | The declared `sources`, by name: where each was placed in `BUILD_DIR` (the file, or the directory an archive was unpacked into). Set in `prepare()`, `build()`, `package()` and `test()`.                                                                        |
 
 ### Helper Functions
@@ -682,6 +684,74 @@ The debug sub-package:
 - **Layout:** debug files are installed under `/usr/lib/debug/.build-id/xx/yyyy.debug` (or `${pkgstore}/lib/debug/...` for files in the package store), where gdb and debuginfod look them up by the binary's build-id. Binaries without a build-id get `/usr/lib/debug/<path>.debug` and a `.gnu_debuglink` section pointing at it.
 - **Installation:** it is never installed by default, and never part of `main_subs`. Install it explicitly, for example `zoi install @core/gcc:debug`, or let `zoi debuginfo <build-id|file>` (or `zoi debuginfo serve`, for debuginfod clients such as gdb) fetch only the one debug file a debugger asks for.
 - **Naming:** the name `debug` is reserved: a package with `sub_package = true` cannot also declare a `debug` entry in `sub_packages`.
+
+### Build Flags
+
+Like a distribution's build tool (Arch Linux's `makepkg.conf`), Zoi builds every package with optimised and hardened compiler and linker flags. They are exported to the shell `cmd` runs in during `prepare()`, `build()`, `package()` and `test()`, in native builds as well as Bubblewrap, `--pure` and Docker ones. Build systems that are told not to choose flags of their own use them: meson with `--buildtype=plain`, cmake with `CMAKE_BUILD_TYPE=None`, autotools, cargo, and plain makefiles that read `$CFLAGS`.
+
+The defaults depend on the platform the package is built for:
+
+| Variable    | `linux-amd64`                                                                                                                                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CFLAGS`    | `-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer` |
+| `CXXFLAGS`  | `CFLAGS` plus `-Wp,-D_GLIBCXX_ASSERTIONS`                                                                                                                                                                        |
+| `LDFLAGS`   | `-Wl,-O1 -Wl,--sort-common -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-z,pack-relative-relocs`                                                                                                                  |
+| `RUSTFLAGS` | `-Cforce-frame-pointers=yes`                                                                                                                                                                                     |
+
+- **`linux-arm64`:** the same, but `CFLAGS` start with `-march=armv8-a` (no `-mtune`), add `-fstack-protector-strong`, and use `-mbranch-protection=standard` instead of `-fcf-protection`, as Arch Linux ARM.
+- **Other Linux architectures:** the same `LDFLAGS` and `RUSTFLAGS`, with `CFLAGS` of `-O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fno-omit-frame-pointer`.
+- **macOS:** `CFLAGS` and `CXXFLAGS` of `-O2 -pipe`; Apple Clang and ld64 harden by default and reject the GNU flags.
+- **Windows:** none.
+
+`MAKEFLAGS` is not set by default.
+
+A package that builds a [debug sub-package](#stripping-and-debug-sub-packages) also gets `-g -ffile-prefix-map=<build dir>=/usr/src/debug/<name>` in `CFLAGS` and `CXXFLAGS` and `-C debuginfo=2 --remap-path-prefix=<build dir>=/usr/src/debug/<name>` in `RUSTFLAGS`, so its binaries carry the debug information that is split off, without the random build directory in it.
+
+A registry changes the defaults with `build_flags` in its [`repo.yaml`](/docs/zds/zoi/repositories#the-repoyaml-file), and a recipe changes the result with `build_flags` in its metadata. Both take the same form:
+
+```lua
+metadata({
+  -- ...
+  build_flags = {
+    -- A string replaces a variable (an empty string empties it).
+    rustflags = "",
+    -- A table edits it: `set` replaces it, `remove` takes flags out (each
+    -- matched as a whole word), `append` adds flags at the end, in that order.
+    cflags = { remove = { "-Werror=format-security" }, append = "-fcommon" },
+    -- Changes for one operating system ("linux", "macos") or platform
+    -- ("linux-arm64"), applied after the ones above, the OS's first.
+    platforms = {
+      ["linux-arm64"] = { cflags = { remove = { "-mbranch-protection=standard" } } },
+    },
+  },
+})
+```
+
+```yaml
+# repo.yaml
+build_flags:
+  ldflags:
+    append: "-Wl,--build-id=sha1"
+  makeflags: "-j8"
+  platforms:
+    linux-amd64:
+      cflags:
+        set: "-march=x86-64-v2 -O2 -pipe"
+```
+
+The keys are `cflags`, `cxxflags`, `ldflags`, `rustflags`, `makeflags` and `platforms`; unknown keys are an error (`zoi reg check` reports a broken `build_flags` in `repo.yaml`). `CXXFLAGS` start from the final `CFLAGS` plus the C++-only defaults, so a change to `cflags` applies to C++ too, unless `cxxflags` replaces them.
+
+`build_flags = false` builds without any of Zoi's flags: in a recipe, the package gets none; in `repo.yaml`, the registry's recipes start from none (their own `build_flags` still apply). `true` is the same as leaving it out.
+
+The order, each step changing the one before:
+
+1. The defaults for the target platform.
+2. The registry's `build_flags`. A recipe's registry is the nearest directory above it with a `repo.yaml`; a `.zsa` bundle carries the registry's `build_flags` with it.
+3. The recipe's `build_flags`.
+4. The debug flags, for a debug sub-package (unless a step said `false`).
+5. **The user's environment wins:** a variable already set when Zoi runs (`CFLAGS="-O0 -g" zoi package build ...`, even to an empty value) is passed on unchanged instead. Bubblewrap builds see the host's environment; `--pure` and Docker builds do not, so they always get the resolved flags.
+
+A recipe can still change a variable for one command, with `cmd("make", { env = { CFLAGS = "..." } })`, or for the rest of the build, with `cmd("export CFLAGS=...")`. Note that cargo ignores the `rustflags` of a project's `.cargo/config.toml` when `RUSTFLAGS` is set; a recipe that relies on them sets `rustflags = ""` (or adds them to `RUSTFLAGS`).
 
 ---
 
