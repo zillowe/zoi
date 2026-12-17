@@ -22,6 +22,8 @@ pub mod docker;
 pub mod doctor;
 /// System-wide environment health checks.
 pub mod doctor_system;
+/// Default compiler and linker flags for package builds.
+pub mod flags;
 /// LSP support for package development.
 pub mod init_lsp;
 /// Quality checks on built package archives (`zoi package lint`).

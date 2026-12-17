@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use zoi_lua::api::lifecycle::{LUA_UTILS_DIR, required_lua_util_names};
 
-/// Where a sandboxed build sees the recipe's directory, unless it needs its
-/// registry's shared modules ([`REGISTRY_DIR`]).
+/// Where a sandboxed build sees the recipe's directory, unless it belongs
+/// to a registry ([`REGISTRY_DIR`]).
 const WORKDIR: &str = "/work";
 
-/// Where a sandboxed build sees the recipe's registry, when the recipe loads
-/// shared modules from it with `REQUIRE`: its `repo.yaml` and `lua-utils`,
-/// with the recipe's directory under it as `recipe`.
+/// Where a sandboxed build sees the recipe's registry: its `repo.yaml` (for
+/// the registry's build flags) and, when the recipe loads shared modules
+/// from it with `REQUIRE`, its `lua-utils`, with the recipe's directory
+/// under it as `recipe`.
 const REGISTRY_DIR: &str = "/zoi-registry";
 
 /// How a sandboxed build sees the recipe's directory, and what is bound in
@@ -27,57 +28,56 @@ pub(crate) struct WorkLayout {
     pub(crate) workdir: PathBuf,
     /// Bound writable: the recipe's directory, at `workdir`.
     pub(crate) rw: Vec<(PathBuf, PathBuf)>,
-    /// Bound read-only: the registry's `repo.yaml` and `lua-utils`, when
-    /// the recipe needs them.
+    /// Bound read-only: the registry's `repo.yaml`, and its `lua-utils`
+    /// when the recipe needs them.
     pub(crate) ro: Vec<(PathBuf, PathBuf)>
 }
 
 /// The sandbox layout for the recipe `package_file` in `package_dir`.
 ///
-/// `REQUIRE` finds modules in `lua-utils` next to the recipe or at the root
-/// of its registry. The recipe's directory alone (at [`WORKDIR`]) has only
-/// the first: a recipe that loads modules and has none of its own gets its
-/// registry's `repo.yaml` and `lua-utils` too (read-only, at
-/// [`REGISTRY_DIR`]), with its directory below them, so they resolve as on
-/// the host. A `.zsa` bundle carries its modules itself.
+/// The build reads its registry's `build_flags` from the `repo.yaml` above
+/// the recipe, and `REQUIRE` finds modules in `lua-utils` next to the recipe
+/// or at the root of its registry. The recipe's directory alone (at
+/// [`WORKDIR`]) has neither of the registry's: a recipe in a registry gets
+/// its `repo.yaml` (and, when it loads modules and has none of its own, its
+/// `lua-utils`) read-only at [`REGISTRY_DIR`], with its directory below
+/// them, so they resolve as on the host. A `.zsa` bundle carries both
+/// itself.
 pub(crate) fn work_layout(
     package_file: &Path,
     package_dir: &Path
 ) -> WorkLayout {
+    let Some(root) = package_dir
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("repo.yaml").is_file())
+    else {
+        return WorkLayout {
+            workdir: PathBuf::from(WORKDIR),
+            rw: vec![(package_dir.to_path_buf(), PathBuf::from(WORKDIR))],
+            ro: Vec::new()
+        };
+    };
+
     let loads_modules = package_file
         .to_str()
         .is_some_and(|name| name.ends_with(".pkg.lua"))
         && std::fs::read_to_string(package_file)
             .is_ok_and(|code| !required_lua_util_names(&code).is_empty());
-    let registry_root = (loads_modules
-        && !package_dir.join(LUA_UTILS_DIR).exists())
-    .then(|| {
-        package_dir
-            .ancestors()
-            .skip(1)
-            .find(|dir| dir.join("repo.yaml").is_file())
-    })
-    .flatten()
-    .filter(|root| root.join(LUA_UTILS_DIR).is_dir());
+    let shares_modules = loads_modules
+        && !package_dir.join(LUA_UTILS_DIR).exists()
+        && root.join(LUA_UTILS_DIR).is_dir();
 
-    match registry_root {
-        Some(root) => {
-            let registry = PathBuf::from(REGISTRY_DIR);
-            let workdir = registry.join("recipe");
-            WorkLayout {
-                rw: vec![(package_dir.to_path_buf(), workdir.clone())],
-                ro: vec![
-                    (root.join("repo.yaml"), registry.join("repo.yaml")),
-                    (root.join(LUA_UTILS_DIR), registry.join(LUA_UTILS_DIR)),
-                ],
-                workdir
-            }
-        }
-        None => WorkLayout {
-            workdir: PathBuf::from(WORKDIR),
-            rw: vec![(package_dir.to_path_buf(), PathBuf::from(WORKDIR))],
-            ro: Vec::new()
-        }
+    let registry = PathBuf::from(REGISTRY_DIR);
+    let workdir = registry.join("recipe");
+    let mut ro = vec![(root.join("repo.yaml"), registry.join("repo.yaml"))];
+    if shares_modules {
+        ro.push((root.join(LUA_UTILS_DIR), registry.join(LUA_UTILS_DIR)));
+    }
+    WorkLayout {
+        rw: vec![(package_dir.to_path_buf(), workdir.clone())],
+        ro,
+        workdir
     }
 }
 
@@ -651,24 +651,43 @@ mod tests {
     }
 
     #[test]
-    fn other_recipes_keep_the_plain_work_directory() {
+    fn other_recipes_see_only_their_registry_manifest() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
         let dir = root.join("core/demo");
-        let plain = WorkLayout {
-            workdir: PathBuf::from("/work"),
-            rw: vec![(dir.clone(), PathBuf::from("/work"))],
-            ro: Vec::new()
+        let manifest_only = WorkLayout {
+            workdir: PathBuf::from("/zoi-registry/recipe"),
+            rw: vec![(dir.clone(), PathBuf::from("/zoi-registry/recipe"))],
+            ro: vec![(
+                root.join("repo.yaml"),
+                PathBuf::from("/zoi-registry/repo.yaml")
+            )]
         };
 
         // No REQUIRE.
         let recipe = registry(&root, "metadata({ name = \"demo\" })\n");
-        assert_eq!(work_layout(&recipe, &dir), plain);
+        assert_eq!(work_layout(&recipe, &dir), manifest_only);
 
         // Its own lua-utils, which REQUIRE finds first.
         let recipe = registry(&root, "local sh = REQUIRE(\"sh\")\n");
         fs::create_dir_all(dir.join("lua-utils")).expect("own lua-utils");
-        assert_eq!(work_layout(&recipe, &dir), plain);
+        assert_eq!(work_layout(&recipe, &dir), manifest_only);
+    }
+
+    #[test]
+    fn recipes_outside_a_registry_keep_the_plain_work_directory() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path().canonicalize().expect("canonical temp dir");
+        let recipe = dir.join("demo.pkg.lua");
+        fs::write(&recipe, "local sh = REQUIRE(\"sh\")\n").expect("recipe");
+        assert_eq!(
+            work_layout(&recipe, &dir),
+            WorkLayout {
+                workdir: PathBuf::from("/work"),
+                rw: vec![(dir.clone(), PathBuf::from("/work"))],
+                ro: Vec::new()
+            }
+        );
     }
 
     #[test]

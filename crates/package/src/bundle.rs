@@ -419,6 +419,16 @@ pub fn run_excluding(
         .globals()
         .set("BUILD_TYPE", bundle_type)
         .map_err(|e| anyhow!(e.to_string()))?;
+    // prepare() sees the build flags as build() will (rarely needed: it
+    // fetches and patches). The bundle carries the registry's, below.
+    super::flags::apply(
+        &lua_fetch,
+        package_file,
+        &meta,
+        &platform,
+        fetch_dir.path(),
+        false
+    )?;
 
     lua_fetch
         .globals()
@@ -655,6 +665,19 @@ pub fn run_excluding(
         fetched += 1;
     }
     println!("  Included {fetched} fetched files");
+
+    // The registry's build flags: a build from the bundle has no registry
+    // to read them from.
+    if let Some(flags) = super::flags::registry_flags(package_file)? {
+        let yaml = serde_yaml::to_string(&flags)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_path(super::flags::BUNDLE_FLAGS_FILE)?;
+        header.set_size(yaml.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar_builder.append(&header, yaml.as_bytes())?;
+        println!("  Included the registry's build flags");
+    }
 
     // Mark as a full bundle so build knows to skip prepare. The marker
     // names the bundle's own definition: a bundle can also carry the

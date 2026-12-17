@@ -1025,6 +1025,17 @@ pub fn check(registry_root: &Path) -> Result<()> {
         warnings += 1;
     }
 
+    // Builds of every recipe read the registry's build flags: a broken
+    // section would fail them all.
+    let manifest = fs::read_to_string(registry_root.join("repo.yaml"))?;
+    if let Err(e) = crate::flags::parse_repo_yaml_flags(&manifest) {
+        eprintln!(
+            "    {} Invalid build_flags in repo.yaml: {e}",
+            "Error:".red().bold()
+        );
+        errors += 1;
+    }
+
     if errors > 0 {
         return Err(anyhow!(
             "Registry check failed with {errors} error(s) and {warnings} \

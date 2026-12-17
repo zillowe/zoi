@@ -83,6 +83,9 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
     };
 
     let lua_code = std::fs::read_to_string(&args.package_file)?;
+    // Built with the flags of a real build, debug information included.
+    let keep_debug =
+        crate::pkg::package::flags::keeps_debug(&pkg_for_meta, &platform);
 
     // As in a build, prepare() and build() run once, without a sub-package
     // or staging directory; package() and test() then run per sub-package.
@@ -102,6 +105,14 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
             false
         )
         .map_err(|e| anyhow!(e.to_string()))?;
+        crate::pkg::package::flags::apply(
+            &lua,
+            &args.package_file,
+            &pkg_for_meta,
+            &platform,
+            build_dir.path(),
+            keep_debug
+        )?;
         lua.load(&lua_code)
             .exec()
             .map_err(|e| anyhow!(e.to_string()))?;
@@ -167,6 +178,14 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
             false
         )
         .map_err(|e| anyhow!(e.to_string()))?;
+        crate::pkg::package::flags::apply(
+            &lua,
+            &args.package_file,
+            &pkg_for_meta,
+            &platform,
+            build_dir.path(),
+            keep_debug
+        )?;
 
         let pkg_table = lua
             .to_value(&pkg_for_meta)

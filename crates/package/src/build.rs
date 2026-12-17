@@ -875,6 +875,14 @@ fn build_for_platform(
             quiet
         )
         .map_err(|e| anyhow!(e.to_string()))?;
+        super::flags::apply(
+            &lua_shared,
+            package_file,
+            &pkg_for_meta,
+            platform,
+            build_dir.path(),
+            debug_sub
+        )?;
         super::sources::expose(&lua_shared, &placed_sources)?;
 
         lua_shared
@@ -966,6 +974,14 @@ fn build_for_platform(
             lua.globals()
                 .set("PKG", pkg_table)
                 .map_err(|e| anyhow!(e.to_string()))?;
+            super::flags::apply(
+                &lua,
+                package_file,
+                &pkg_for_meta,
+                platform,
+                build_dir.path(),
+                debug_sub
+            )?;
             super::sources::expose(&lua, &placed_sources)?;
 
             lua.load(&lua_code)

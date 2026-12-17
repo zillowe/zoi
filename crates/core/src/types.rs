@@ -694,6 +694,12 @@ pub struct Package {
     /// and no debug sub-package is produced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug: Option<DebugConfig>,
+    /// Changes to the compiler and linker flags (`CFLAGS`, `LDFLAGS`, ...)
+    /// Zoi builds the package with, applied after the registry's: `false`
+    /// builds without any. When absent, the defaults (as changed by the
+    /// registry) are used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_flags: Option<BuildFlagsOption>,
     /// Upstream files the build needs, fetched, verified and placed in the
     /// build directory before `prepare()` (see [`crate::source`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -840,6 +846,195 @@ pub struct DebugConfig {
     /// (`${pkgstore}/lib/**`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>
+}
+
+/// The compiler and linker flags of package builds, as a registry
+/// (`build_flags` in `repo.yaml`) or a recipe (`build_flags` in its
+/// metadata) changes them.
+///
+/// Written as `false` (no flags at all: the defaults and the changes before
+/// this one are dropped), `true` (the same as leaving it out) or a table of
+/// changes ([`BuildFlagsConfig`]).
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum BuildFlagsOption {
+    /// `true` keeps the flags as they are, `false` drops them all.
+    Enabled(bool),
+    /// Changes to some of the flags.
+    Config(Box<BuildFlagsConfig>)
+}
+
+impl<'de> Deserialize<'de> for BuildFlagsOption {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D
+    ) -> Result<Self, D::Error> {
+        /// Reads a boolean or a table, reporting what is wrong in the table
+        /// (an untagged enum only says that nothing matched).
+        struct OptionVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OptionVisitor {
+            type Value = BuildFlagsOption;
+
+            fn expecting(
+                &self,
+                f: &mut std::fmt::Formatter<'_>
+            ) -> std::fmt::Result {
+                f.write_str("a boolean or a table of build flags")
+            }
+
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                value: bool
+            ) -> Result<Self::Value, E> {
+                Ok(BuildFlagsOption::Enabled(value))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A
+            ) -> Result<Self::Value, A::Error> {
+                BuildFlagsConfig::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map)
+                )
+                .map(|config| BuildFlagsOption::Config(Box::new(config)))
+            }
+        }
+
+        deserializer.deserialize_any(OptionVisitor)
+    }
+}
+
+/// Changes to the build flags: for every platform, then for some
+/// (`platforms`).
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BuildFlagsConfig {
+    /// `CFLAGS`, the C compiler's flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cflags: Option<FlagValue>,
+    /// `CXXFLAGS`, the C++ compiler's flags. They start as the final
+    /// `CFLAGS` plus the C++-only defaults, so a change to `cflags` applies
+    /// to C++ too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cxxflags: Option<FlagValue>,
+    /// `LDFLAGS`, the linker's flags (as passed to the compiler driver).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldflags: Option<FlagValue>,
+    /// `RUSTFLAGS`, the flags cargo passes to rustc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustflags: Option<FlagValue>,
+    /// `MAKEFLAGS`, the flags of make (unset by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub makeflags: Option<FlagValue>,
+    /// Changes for some platforms only, applied after the ones above. Keyed
+    /// by operating system (`linux`, `macos`) or platform (`linux-arm64`);
+    /// when both match, the operating system's apply first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platforms: BTreeMap<String, BuildFlagSet>
+}
+
+impl BuildFlagsConfig {
+    /// The changes that apply to every platform.
+    #[must_use]
+    pub fn common(&self) -> BuildFlagSet {
+        BuildFlagSet {
+            cflags: self.cflags.clone(),
+            cxxflags: self.cxxflags.clone(),
+            ldflags: self.ldflags.clone(),
+            rustflags: self.rustflags.clone(),
+            makeflags: self.makeflags.clone()
+        }
+    }
+}
+
+/// Changes to the build flags of one platform (an entry of
+/// [`BuildFlagsConfig::platforms`]).
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BuildFlagSet {
+    /// `CFLAGS`, the C compiler's flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cflags: Option<FlagValue>,
+    /// `CXXFLAGS`, the C++ compiler's flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cxxflags: Option<FlagValue>,
+    /// `LDFLAGS`, the linker's flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldflags: Option<FlagValue>,
+    /// `RUSTFLAGS`, the flags cargo passes to rustc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustflags: Option<FlagValue>,
+    /// `MAKEFLAGS`, the flags of make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub makeflags: Option<FlagValue>
+}
+
+/// A change to one build flags variable: a string replaces it, a table
+/// edits it ([`FlagEdit`]).
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum FlagValue {
+    /// The variable's new value (`""` empties it).
+    Replace(String),
+    /// Flags to remove and add.
+    Edit(FlagEdit)
+}
+
+impl<'de> Deserialize<'de> for FlagValue {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D
+    ) -> Result<Self, D::Error> {
+        /// Reads a string or a table, reporting what is wrong in the table.
+        struct ValueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = FlagValue;
+
+            fn expecting(
+                &self,
+                f: &mut std::fmt::Formatter<'_>
+            ) -> std::fmt::Result {
+                f.write_str(
+                    "a string of flags or a table with set, remove and append"
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                value: &str
+            ) -> Result<Self::Value, E> {
+                Ok(FlagValue::Replace(value.to_string()))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A
+            ) -> Result<Self::Value, A::Error> {
+                FlagEdit::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map)
+                )
+                .map(FlagValue::Edit)
+            }
+        }
+
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+/// An edit of a build flags variable, applied in field order: `set`, then
+/// `remove`, then `append`.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FlagEdit {
+    /// Replaces the variable first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
+    /// Flags to take out, each matched as a whole word (`-fcf-protection`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<String>,
+    /// Flags to add at the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append: Option<String>
 }
 
 /// Specifies quiet options for package lifecycle functions.

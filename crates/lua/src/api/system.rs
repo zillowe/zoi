@@ -195,6 +195,14 @@ impl ShellSession {
             }
         }
 
+        // The build flags, which the user's own environment overrides (the
+        // Rust side leaves those variables out).
+        if let Some(build_env) = lua.app_data_ref::<super::BuildEnv>() {
+            for (name, value) in &build_env.vars {
+                push_env_assignment(&mut env_cmds, name, value);
+            }
+        }
+
         // Allow GNU autotools builds to run as root in containerized CI
         // environments
         if cfg!(target_os = "windows") {

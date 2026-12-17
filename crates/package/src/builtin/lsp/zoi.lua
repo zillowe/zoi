@@ -75,6 +75,21 @@ LOCATION = {}
 ---@field sub_package boolean? Also produce a "<name>:debug" sub-package with the split-off debug information under /usr/lib/debug/.build-id/ (defaults to false). Never installed by default.
 ---@field exclude string[]? Glob patterns of staged files never to strip, matched against the path inside its root (e.g. "usr/lib/firmware/**") or the full placeholder path (e.g. "${pkgstore}/lib/**").
 
+---@class FlagEdit
+---@field set string? Replaces the variable first.
+---@field remove string[]? Flags to take out, each matched as a whole word (e.g. "-fcf-protection").
+---@field append string? Flags to add at the end.
+
+---@class BuildFlagSet
+---@field cflags (string|FlagEdit)? CFLAGS: a string replaces them, a table edits them.
+---@field cxxflags (string|FlagEdit)? CXXFLAGS. They start as the final CFLAGS plus the C++-only defaults.
+---@field ldflags (string|FlagEdit)? LDFLAGS.
+---@field rustflags (string|FlagEdit)? RUSTFLAGS.
+---@field makeflags (string|FlagEdit)? MAKEFLAGS (unset by default).
+
+---@class BuildFlagsConfig: BuildFlagSet
+---@field platforms table<string, BuildFlagSet>? Changes for an OS ("linux", "macos") or platform ("linux-arm64") only, applied after the others (OS first).
+
 ---@class ExtensionChange
 ---@field type "repo-git"|"registry-repo"|"registry-add"|"repo-add"|"project"|"pgp"|"plugin"|"hook" The kind of change.
 ---@field add string? Value for repo-git, registry-repo, registry-add, repo-add and project changes.
@@ -138,6 +153,7 @@ LOCATION = {}
 ---@field alt string? Pointer to an alternative package definition.
 ---@field completions ShellCompletion[]? Shell completion scripts provided by the package.
 ---@field quiet (boolean | string[] | table<string, boolean>)? Lifecycle functions to silence command output for (e.g. {"prepare", "build"}, {build = true}, or true).
+---@field build_flags (boolean|BuildFlagsConfig)? Changes to the default compiler and linker flags (CFLAGS, CXXFLAGS, LDFLAGS, RUSTFLAGS), applied after the registry's. false builds without any.
 ---@field debug DebugConfig? Build-time stripping of debug information and the optional "<name>:debug" sub-package. Without it, ELF files are fully stripped and no debug sub-package is built.
 PKG = {}
 
@@ -149,6 +165,9 @@ STAGING_DIR = ""
 
 ---@type "source"|"pre-compiled" The build method requested by the user.
 BUILD_TYPE = ""
+
+---@type table<"CFLAGS"|"CXXFLAGS"|"LDFLAGS"|"RUSTFLAGS"|"MAKEFLAGS", string> The build flags exported to cmd's shell (only those set). Informational: assigning it changes nothing.
+BUILD_FLAGS = {}
 
 ---@type string? For split packages, the name of the sub-package being processed.
 SUBPKG = nil

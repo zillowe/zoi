@@ -37,6 +37,17 @@ pub struct LuaEnvDirs {
     pub staging_dir: Option<String>
 }
 
+/// Environment variables exported to the shell `cmd` runs in, owned by the
+/// Rust side: the build flags (`CFLAGS`, `LDFLAGS`, ...) of a package build.
+///
+/// The `BUILD_FLAGS` Lua global shows them, but is informational only, like
+/// `BUILD_DIR`: assigning to it changes nothing.
+#[derive(Debug, Clone, Default)]
+pub struct BuildEnv {
+    /// The variables and their values, exported in order.
+    pub vars: Vec<(String, String)>
+}
+
 /// Returns the Rust-side build directory of the Lua environment.
 ///
 /// # Errors
