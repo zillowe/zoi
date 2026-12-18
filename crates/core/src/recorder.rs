@@ -535,18 +535,37 @@ fn resolve_registry_info(
 }
 
 /// Resolves the current Git HEAD revision for a repository.
+///
+/// `.git/HEAD` is the repository's, not Zoi's: only a ref under `refs/`
+/// without `..` is followed (a crafted `ref: ../../etc/shadow` would
+/// otherwise read any file), and only a commit ID (40 or 64 hex digits) is
+/// returned. A packed ref, or anything else, gives `None`.
 fn resolve_git_head(repo_path: &Path) -> Option<String> {
-    let head_file = repo_path.join(".git").join("HEAD");
-    let content = fs::read_to_string(&head_file).ok()?;
+    let git_dir = repo_path.join(".git");
+    let content = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let content = content.trim();
-    if let Some(ref_path) = content.strip_prefix("ref: ") {
-        let ref_file = repo_path.join(".git").join(ref_path);
-        fs::read_to_string(&ref_file)
-            .ok()
-            .map(|s| s.trim().to_string())
-    } else {
-        Some(content.to_string())
-    }
+    let id = match content.strip_prefix("ref: ") {
+        Some(ref_path) => {
+            let safe = ref_path.starts_with("refs/")
+                && Path::new(ref_path)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !safe {
+                return None;
+            }
+            fs::read_to_string(git_dir.join(ref_path))
+                .ok()?
+                .trim()
+                .to_string()
+        }
+        None => content.to_string()
+    };
+    is_commit_id(&id).then_some(id)
+}
+
+/// Whether `id` is a Git commit ID: 40 (SHA-1) or 64 (SHA-256) hex digits.
+fn is_commit_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Updates the installation reason for a package in the lockfile.
@@ -678,7 +697,39 @@ pub fn get_recorded_packages() -> Result<Vec<types::LockPackageDetailV2>> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_system_lockfile;
+    use std::fs;
+
+    use super::{resolve_git_head, write_system_lockfile};
+
+    /// A repository whose `.git/HEAD` holds `head`, with a branch
+    /// `refs/heads/main` at a commit.
+    fn repo(head: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let git = dir.path().join(".git");
+        fs::create_dir_all(git.join("refs/heads")).expect("refs");
+        fs::write(git.join("HEAD"), head).expect("HEAD");
+        fs::write(git.join("refs/heads/main"), format!("{}\n", "a".repeat(40)))
+            .expect("branch");
+        dir
+    }
+
+    #[test]
+    fn git_head_follows_branches_and_detached_commits() {
+        let branch = repo("ref: refs/heads/main\n");
+        assert_eq!(resolve_git_head(branch.path()), Some("a".repeat(40)));
+        let detached = repo(&format!("{}\n", "b".repeat(64)));
+        assert_eq!(resolve_git_head(detached.path()), Some("b".repeat(64)));
+    }
+
+    #[test]
+    fn git_head_never_reads_outside_the_refs() {
+        let outside = repo("ref: refs/../../../../etc/hostname\n");
+        assert_eq!(resolve_git_head(outside.path()), None);
+        let absolute = repo("ref: /etc/hostname\n");
+        assert_eq!(resolve_git_head(absolute.path()), None);
+        let not_an_id = repo("not a commit\n");
+        assert_eq!(resolve_git_head(not_an_id.path()), None);
+    }
 
     #[test]
     fn the_root_helper_writes_only_lockfiles() {
