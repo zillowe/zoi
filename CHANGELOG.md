@@ -4,6 +4,16 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.37.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.37.0) - 2026-12-18
+
+### ✨ Features
+
+- [`a6e357fc`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a6e357fcdcb98b768127346639af37eb3e2131e8) *(installer)* Set up Secure Boot and AppArmor, seal the TPM2 last
+- [`678e7130`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/678e7130d18a9ae1e65f19b12463e18af6c9728d) *(cli)* Add zoi system secure-boot status and sign
+- [`af9da73e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/af9da73ec992420b499c79d70f5870d6b9adf45b) *(system)* Sign a boot chain that boots under Secure Boot
+- [`2c2ab23a`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/2c2ab23a024931710d8fe0752742a74ce0cdab5e) *(cache)* Show the size of the archives and of all caches in cache list
+- [`ed99e58f`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/ed99e58f0e0a3536c8f2f80af6efd96f8bd86f51) *(man)* Cache pages fetched from the registry for each package version
+
 ## [Prod. Release 1.36.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.36.1) - 2026-12-18
 
 ### ✨ Features
@@ -13,8 +23,18 @@ To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | b
 - [`c1337b05`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c1337b05310e7c201dcb73961121e137f6709704) *(cli)* Download a package set's whole dependency closure
 - [`8cc12f15`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8cc12f159f48a78082facecc8dfd05887f204671) *(sync)* Write the synced registries into an offline package set
 
+### 🛡️ Dependencies
+
+- [`5f89a4a6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5f89a4a6657df6d0d602ba8d031566f095cc79f1) Update
+
+### 🧪 Testing
+
+- [`42dd8732`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/42dd8732c325c4acf2583f9386c119e69c319a52) Give each offline set test its own keyring
+
 ### 🩹 Bug Fixes
 
+- [`870f4115`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/870f4115950b4a507b89871b363b30bdaac0564c) *(installer)* Build on Windows again
+- [`26134177`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/26134177dbd99f37fe784b0bd929ce2599ff2862) *(core)* Read only Git refs and commit IDs when recording a repository's head
 - [`bc4c13d3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/bc4c13d3ddb01e6a86fb9e32ee3b95e0331b9c62) *(install)* Only warn about missing libraries of packages that are installed
 
 ## [Prod. Release 1.36.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.36.0) - 2026-12-17
