@@ -90,7 +90,7 @@ Zoidberg **SHALL NOT** host content that is:
 
 - Legally questionable (patent-encumbered formats in certain jurisdictions).
 - Offensive, discriminatory, or derogatory.
-- Proprietary binary blobs (excluding permissible firmware for `core` hardware support).
+- Proprietary binary blobs in the `core` and `main` tiers (excluding permissible firmware for `core` hardware support). The `extra` tier **MAY** carry non-free software ([3.5](#35-non-free-software-extra-only)).
 
 ### 3.4. Repackaged Upstream Binaries (`extra` only)
 
@@ -99,11 +99,22 @@ Some software cannot reasonably be built from source in Zoidberg yet, for exampl
 - **Build Type:** The recipe **MUST** declare `types = { "pre-compiled" }` and nothing else. It **MUST NOT** also claim a `source` build.
 - **Official Releases Only:** The binary **MUST** be the release asset upstream publishes for the exact `version` (a GitHub, GitLab or Codeberg release asset, or upstream's own download server), never a CI artifact, a nightly, or a third party's build.
 - **Verification:** The rules of [section 5](#5-upstream-sources) apply to the binary as to a source archive: its hash (`sha512`, or `sha256` as [5.3](#53-mandatory-hashes) allows) is pinned in the recipe, and an OpenPGP signature or checksum file that upstream signs **MUST** be checked when upstream publishes one.
-- **Redistribution:** The license **MUST** permit redistributing the binary. Software in this tier **SHOULD** still be Free Software; proprietary binaries remain impermissible ([3.3](#33-impermissible-content)).
+- **Redistribution:** The license **MUST** permit redistributing the binary, unless the package is built locally as [3.5](#35-non-free-software-extra-only) describes. Non-free binaries follow [3.5](#35-non-free-software-extra-only).
 - **No Changes to the Binary:** The recipe stages the binary as upstream ships it and **MUST NOT** patch or rebuild it; only files around it (completions, manual pages, license, desktop files) may be added. Zoi's own processing of staged files (such as ELF relocation) applies as to every package.
 - **Platforms:** `platforms` **MUST** list only the platforms upstream publishes a binary for, each with its own pinned hash.
 - **Labelled:** The recipe **MUST** state in a comment at the top why the software is not built from source, so it can move to a source build (and possibly another tier) once that becomes possible.
 - **Prebuilt Components in Source Builds:** A `source` build in the `extra` tier **MAY** keep prebuilt components that upstream's own build pulls in and that cannot be built yet, such as native addons installed from npm or a runtime embedded into the program (`bun build --compile`). Everything else **MUST** be built from source, the components **MUST** come from upstream's pinned dependency set (its lockfile), and the recipe **MUST** list each of them in a comment, so the label `source` stays honest about what was built and what was not.
+
+### 3.5. Non-free Software (`extra` only)
+
+The `extra` tier **MAY** carry non-free software (drivers, codecs, firmware tools, plug-ins) so that hardware and formats work, as other distributions' non-free repositories do. It **MUST NOT** be in the `core` or `main` tiers.
+
+- **License:** The `license` field **MUST** name the actual license: an SPDX identifier when one exists (`FDK-AAC`, `UnRAR`), otherwise `LicenseRef-<Vendor>-<Name>`. Zoi warns when a package's license is neither OSI-approved nor FSF free.
+- **Published When Allowed:** If the license permits redistributing the package, it is built and published like any other package.
+- **Built Locally Otherwise:** If the license forbids redistribution, the recipe **MUST** set `zpa = false` and `zsa = false`: CI never builds or publishes an archive or source bundle of it, and `zoi install` builds it on the user's machine, downloading upstream's files there. Those files **MUST NOT** be committed to the registry.
+- **Verification:** Hashes and signatures follow [section 5](#5-upstream-sources), as for any download.
+- **Optional Only:** `core` and `main` packages **MAY** name a non-free package only as an optional dependency. A free package that loads a non-free component at run time (a driver, a codec plug-in) is built against free headers or interfaces in its own tier.
+- **Labelled:** The recipe **MUST** say at the top what is non-free, why it is packaged, and whether it is published or built locally.
 
 ---
 
