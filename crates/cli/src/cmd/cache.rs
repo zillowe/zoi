@@ -74,7 +74,9 @@ pub fn clear(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-/// Lists files in the local archive cache.
+/// Lists files in the local archive cache, then the size of all of Zoi's
+/// caches: the archives, and the rest of its cache directory (package
+/// definitions, manual pages fetched from a registry, debug info...).
 ///
 /// As root this also lists the system-wide archive cache that
 /// `zoi system distro build` and other sysroot installs use.
@@ -86,20 +88,58 @@ pub fn clear(dry_run: bool) -> Result<()> {
 pub fn list() -> Result<()> {
     let dirs = cache::archive_cache_dirs()?;
     let mut total = 0;
+    let mut archive_bytes = 0;
     for (i, dir) in dirs.iter().enumerate() {
         if i > 0 {
             println!();
         }
-        total += list_dir(dir, dirs.len() > 1)?;
+        let (count, bytes) = list_dir(dir, dirs.len() > 1)?;
+        total += count;
+        archive_bytes += bytes;
     }
     if dirs.len() > 1 && total > 0 {
-        println!("\nTotal: {total} archives");
+        println!(
+            "\nTotal: {total} archives, {}",
+            crate::pkg::utils::format_bytes(archive_bytes)
+        );
     }
+
+    // Everything under the cache root (the user's archive cache is inside
+    // it), plus the archive caches that live elsewhere.
+    let root = cache::get_cache_root()?;
+    let mut all = dir_size(&root);
+    for dir in &dirs {
+        if !dir.starts_with(&root) {
+            all += dir_size(dir);
+        }
+    }
+    let other = all.saturating_sub(archive_bytes);
+    println!(
+        "\n{} Zoi's caches: {} ({} archives, {} other: package definitions, \
+         manual pages, debug info and the like)",
+        "::".bold().blue(),
+        crate::pkg::utils::format_bytes(all).bold(),
+        crate::pkg::utils::format_bytes(archive_bytes),
+        crate::pkg::utils::format_bytes(other)
+    );
     Ok(())
 }
 
-/// Lists the archives in one cache directory and returns how many there are.
-fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<usize> {
+/// The size of the files under `dir` (0 when it does not exist), without
+/// following symbolic links.
+fn dir_size(dir: &std::path::Path) -> u64 {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// Lists the archives in one cache directory and returns how many there are
+/// and their size.
+fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<(usize, u64)> {
     if show_path {
         println!(
             "{} Archives in {}:",
@@ -111,10 +151,11 @@ fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<usize> {
     }
     if !dir.exists() {
         println!("Cache is empty.");
-        return Ok(0);
+        return Ok((0, 0));
     }
 
     let mut count = 0;
+    let mut bytes = 0;
     let mut entries: Vec<_> =
         fs::read_dir(dir)?.filter_map(Result::ok).collect();
     entries.sort_by_key(std::fs::DirEntry::file_name);
@@ -125,6 +166,7 @@ fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<usize> {
         }
         let filename = entry.file_name().to_string_lossy().to_string();
         let size = fs::metadata(&path)?.len();
+        bytes += size;
         let is_partial = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
@@ -141,14 +183,15 @@ fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<usize> {
         count += 1;
     }
 
+    let size = crate::pkg::utils::format_bytes(bytes);
     if count == 0 {
         println!("No archives found in cache.");
     } else if !show_path {
-        println!("\nTotal: {count} archives");
+        println!("\nTotal: {count} archives, {size}");
     } else {
-        println!("{count} archives");
+        println!("{count} archives, {size}");
     }
-    Ok(count)
+    Ok((count, bytes))
 }
 
 /// Adds a new cache mirror URL.
