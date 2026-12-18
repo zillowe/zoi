@@ -4657,6 +4657,7 @@ dependencies = [
  "zoi-telemetry",
  "zoi-transaction",
  "zoi-uninstall",
+ "zoios-installer",
  "zstd",
 ]
 

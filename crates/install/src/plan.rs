@@ -121,3 +121,130 @@ pub fn create_install_plan<S: std::hash::BuildHasher + Sync>(
 
     Ok(plan)
 }
+
+/// The archive file `details` downloads, as the cache and pkg-dirs name it.
+#[must_use]
+pub fn archive_file_name(details: &PrebuiltDetails) -> Option<&str> {
+    util::get_filename_from_url(&details.info.final_url)
+}
+
+/// What an offline install of `plan` (over `nodes`) lacks, one line per
+/// package, sorted: archives `available` does not have, and packages with no
+/// archive, which would have to be built from source.
+#[must_use]
+pub fn missing_offline_with<S: std::hash::BuildHasher>(
+    nodes: &HashMap<String, InstallNode, S>,
+    plan: &HashMap<String, InstallAction, S>,
+    available: impl Fn(&str) -> bool
+) -> Vec<String> {
+    let mut missing: Vec<String> = plan
+        .iter()
+        .filter_map(|(id, action)| {
+            let node = nodes.get(id)?;
+            let name = format!(
+                "@{}/{}{} {}",
+                node.pkg.repo,
+                node.pkg.name,
+                node.sub_package
+                    .as_deref()
+                    .map(|s| format!(":{s}"))
+                    .unwrap_or_default(),
+                node.version
+            );
+            match action {
+                InstallAction::DownloadAndInstall(details) => {
+                    let file = archive_file_name(details)?;
+                    (!available(file)).then(|| format!("{name} ({file})"))
+                }
+                InstallAction::BuildAndInstall => Some(format!(
+                    "{name} (no pre-built archive: it would be built from \
+                     source)"
+                )),
+                InstallAction::InstallFromArchive(_) => None
+            }
+        })
+        .collect();
+    missing.sort();
+    missing
+}
+
+/// [`missing_offline_with`] against the pkg-dirs (an offline package set's
+/// archives among them) and the archive cache.
+#[must_use]
+pub fn missing_offline<S: std::hash::BuildHasher>(
+    nodes: &HashMap<String, InstallNode, S>,
+    plan: &HashMap<String, InstallAction, S>
+) -> Vec<String> {
+    let cache = zoi_core::cache::get_archive_cache_root().ok();
+    missing_offline_with(nodes, plan, |file| {
+        zoi_core::pkgdir::find_in_pkg_dirs(file).is_some()
+            || cache.as_ref().is_some_and(|c| c.join(file).is_file())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A resolved node of package `name`.
+    fn node(name: &str) -> InstallNode {
+        InstallNode {
+            pkg: types::Package {
+                name: name.to_string(),
+                repo: "core".to_string(),
+                ..Default::default()
+            },
+            version: "1.0".to_string(),
+            revision: "1".to_string(),
+            sub_package: None,
+            repo_type: String::new(),
+            description: String::new(),
+            reason: types::InstallReason::Direct,
+            source: name.to_string(),
+            registry_handle: "zoidberg".to_string(),
+            chosen_options: Vec::new(),
+            chosen_optionals: Vec::new(),
+            dependencies: Vec::new(),
+            git_sha: None
+        }
+    }
+
+    /// Downloading `file`.
+    fn download(file: &str) -> InstallAction {
+        InstallAction::DownloadAndInstall(PrebuiltDetails {
+            info: types::PrebuiltInfo {
+                final_url: format!("https://example.invalid/pkgs/{file}"),
+                pgp_url: None,
+                hash_url: None,
+                size_url: None,
+                files_url: None,
+                mirror_urls: Vec::new()
+            },
+            download_size: 0,
+            installed_size: 0
+        })
+    }
+
+    #[test]
+    fn an_offline_install_lists_everything_it_lacks() {
+        let nodes: HashMap<String, InstallNode> = ["a", "b", "c"]
+            .into_iter()
+            .map(|n| (n.to_string(), node(n)))
+            .collect();
+        let plan: HashMap<String, InstallAction> = HashMap::from([
+            ("a".to_string(), download("a-1.0-1-linux-amd64.zpa")),
+            ("b".to_string(), download("b-1.0-1-linux-amd64.zpa")),
+            ("c".to_string(), InstallAction::BuildAndInstall)
+        ]);
+        let missing =
+            missing_offline_with(&nodes, &plan, |file| file.starts_with("a-"));
+        assert_eq!(
+            missing,
+            [
+                "@core/b 1.0 (b-1.0-1-linux-amd64.zpa)",
+                "@core/c 1.0 (no pre-built archive: it would be built from \
+                 source)"
+            ]
+        );
+    }
+}

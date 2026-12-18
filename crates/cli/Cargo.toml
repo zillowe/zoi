@@ -67,6 +67,7 @@ zoi-sync.workspace = true
 zoi-uninstall.workspace = true
 zoi-transaction.workspace = true
 zoi-plugins.workspace = true
+zoios-installer.workspace = true
 diffy.workspace = true
 ratatui.workspace = true
 rayon.workspace = true

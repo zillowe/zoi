@@ -325,21 +325,67 @@ enum Commands {
                       directory."
     )]
     Download {
-        /// Package identifier (e.g. @repo/name, path, or URL)
-        #[arg(value_name = "PACKAGE", required = true, help = PKG_SOURCE_HELP)]
-        package: String,
+        /// Package identifiers (e.g. @repo/name, path, or URL)
+        #[arg(
+            value_name = "PACKAGE",
+            required_unless_present = "distro",
+            help = PKG_SOURCE_HELP
+        )]
+        packages: Vec<String>,
 
         /// Download the binary archive (.zpa) [default]
         #[arg(long, group = "type")]
         archive: bool,
 
         /// Download the source bundle (.zsa)
-        #[arg(long, group = "type")]
+        #[arg(long, group = "type", conflicts_with = "deps")]
         source: bool,
 
-        /// Directory to output the downloaded file to
+        /// Directory to output the downloaded files to (with --db: the
+        /// set's archives/ directory)
         #[arg(short, long)]
-        output_dir: Option<PathBuf>
+        output_dir: Option<PathBuf>,
+
+        /// Download every package the installation needs: the whole
+        /// dependency closure, resolved as `zoi install` would, with the
+        /// archives' signatures
+        #[arg(long)]
+        deps: bool,
+
+        /// Resolve for a fresh system of this distribution (parlex, zoios)
+        /// instead of this machine: this machine's libraries and installed
+        /// packages satisfy nothing
+        #[arg(long = "for", value_name = "DISTRO", requires = "deps")]
+        for_distro: Option<String>,
+
+        /// Also download what an installation of this distribution may need
+        /// (base, kernels, the profile, every installer choice, firmware):
+        /// parlex, or a distribution definition file. Implies --for
+        #[arg(long, value_name = "DISTRO|FILE", requires = "deps")]
+        distro: Option<String>,
+
+        /// The profile of --distro (default: its default one); repeatable
+        #[arg(long = "profile", value_name = "NAME", requires = "distro")]
+        profiles: Vec<String>,
+
+        /// The platform to download for (only this machine's, e.g.
+        /// linux-amd64)
+        #[arg(long, value_name = "PLATFORM", requires = "deps")]
+        platform: Option<String>,
+
+        /// The scope to resolve for (system with --for)
+        #[arg(long, value_enum, requires = "deps")]
+        scope: Option<SetupScope>,
+
+        /// Resolve with the offline package set at DIR (zoi sync --output),
+        /// downloading into its archives/ directory
+        #[arg(
+            long,
+            value_name = "DIR",
+            requires = "deps",
+            value_hint = ValueHint::DirPath
+        )]
+        db: Option<PathBuf>
     },
 
     /// Downloads or updates the package database from the remote repository
@@ -1714,17 +1760,50 @@ pub fn run() -> anyhow::Result<()> {
                 None => Err(anyhow::anyhow!("No package given to run"))
             },
             Commands::Download {
-                package,
+                packages,
                 archive: _,
                 source,
-                output_dir
+                output_dir,
+                deps,
+                for_distro,
+                distro,
+                profiles,
+                platform,
+                scope,
+                db
             } => {
-                let download_type = if source {
-                    cmd::download::DownloadType::Source
+                if deps {
+                    cmd::download::run_deps(&cmd::download::DepsRequest {
+                        packages,
+                        output_dir,
+                        for_distro,
+                        distro,
+                        profiles,
+                        platform,
+                        scope: scope.map(|s| match s {
+                            SetupScope::User => crate::pkg::types::Scope::User,
+                            SetupScope::System => {
+                                crate::pkg::types::Scope::System
+                            }
+                        }),
+                        db,
+                        verbose: false
+                    })
                 } else {
-                    cmd::download::DownloadType::Archive
-                };
-                cmd::download::run(&package, download_type, output_dir)
+                    let download_type = if source {
+                        cmd::download::DownloadType::Source
+                    } else {
+                        cmd::download::DownloadType::Archive
+                    };
+                    for package in &packages {
+                        cmd::download::run_one(
+                            package,
+                            download_type,
+                            output_dir.clone()
+                        )?;
+                    }
+                    Ok(())
+                }
             }
             Commands::Clone { package, location } => {
                 cmd::clone::run(&package, location, cli.yes)

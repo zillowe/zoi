@@ -226,6 +226,67 @@ impl Distro {
             .or_else(|| self.kernels.first())
     }
 
+    /// Every package an installation of this distribution may need, for an
+    /// offline package set (`zoi download --deps --distro`): the base
+    /// packages, every kernel, the packages of `profiles` (its default
+    /// profile when empty), every installer feature's (filesystems,
+    /// bootloaders, encryption, networking, ...), and all firmware, so any
+    /// choice in the installer can be made offline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a profile does not exist.
+    pub fn offline_packages(&self, profiles: &[String]) -> Result<Vec<String>> {
+        let mut list: Vec<String> = Vec::new();
+        let mut add = |items: &[String]| {
+            for item in items {
+                if !list.contains(item) {
+                    list.push(item.clone());
+                }
+            }
+        };
+        add(&self.base_packages);
+        for kernel in &self.kernels {
+            add(&kernel.packages);
+        }
+        let wanted: Vec<String> = if profiles.is_empty() {
+            self.default_profile
+                .clone()
+                .or_else(|| self.profiles.first().map(|p| p.name.clone()))
+                .into_iter()
+                .collect()
+        } else {
+            profiles.to_vec()
+        };
+        for name in &wanted {
+            let profile = self.profile(name).ok_or_else(|| {
+                anyhow!(
+                    "{} has no profile '{name}' (it has: {})",
+                    self.name,
+                    self.profiles
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+            add(&profile.packages);
+        }
+        for packages in self.features.values() {
+            add(packages);
+        }
+        add(&self.firmware.all);
+        for packages in self
+            .firmware
+            .pci_vendors
+            .values()
+            .chain(self.firmware.cpu_vendors.values())
+        {
+            add(packages);
+        }
+        Ok(list)
+    }
+
     /// The profile named `name`.
     #[must_use]
     pub fn profile(&self, name: &str) -> Option<&Profile> {
@@ -247,6 +308,37 @@ mod tests {
         assert_ne!(distro.feature("luks"), [] as [std::string::String; 0]);
         let kernel = distro.chosen_kernel(None).expect("a kernel");
         assert_eq!(kernel.packages, ["@core/linux"]);
+    }
+
+    #[test]
+    fn an_offline_set_holds_every_choice() {
+        let distro = Distro::builtin().expect("distro");
+        let all = distro.offline_packages(&[]).expect("default profile");
+        for wanted in [
+            "@core/parlex",
+            "@core/linux",
+            "@core/btrfs-progs",
+            "@core/cryptsetup",
+            "@core/grub",
+            "@core/limine",
+            "@core/linux-firmware",
+            "@core/linux-firmware:intel",
+            "@core/intel-ucode"
+        ] {
+            assert!(all.contains(&wanted.to_string()), "{wanted}: {all:?}");
+        }
+        assert!(!all.contains(&"@main/tmux".to_string()), "minimal only");
+        let server = distro
+            .offline_packages(&["server".to_string()])
+            .expect("server");
+        assert!(server.contains(&"@main/tmux".to_string()));
+        let mut unique = server.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), server.len());
+        let error = distro
+            .offline_packages(&["desktop".to_string()])
+            .expect_err("no such profile");
+        assert!(error.to_string().contains("minimal, server"), "{error}");
     }
 
     #[test]

@@ -251,9 +251,13 @@ pub fn download_and_cache_archive(
     };
 
     let mut from_cache = false;
+    // An archive found in a pkg-dir (an offline package set) brings its
+    // detached signature next to it.
+    let mut pkg_dir_sig: Option<PathBuf> = None;
     let mut archive_path = if let Some(path) =
         pkgdir::find_in_pkg_dirs(archive_filename)
     {
+        pkg_dir_sig = Some(sidecar_signature(&path)).filter(|p| p.is_file());
         if pb.is_none() {
             println!("Found archive in pkg-dir: {}", path.display());
         }
@@ -561,13 +565,16 @@ pub fn download_and_cache_archive(
         && let Some(ref identifiers) = pgp_identifiers
         && !identifiers.is_empty()
     {
-        let sig_path = if cached_sig_path.exists() {
+        let sig_path = if let Some(beside) = &pkg_dir_sig {
+            beside.clone()
+        } else if cached_sig_path.exists() {
             cached_sig_path.clone()
         } else {
             if zoi_core::offline::is_offline() {
                 return Err(anyhow!(
-                    "Signature not found in cache and cannot download: Zoi is \
-                     in offline mode."
+                    "Signature of {archive_filename} not found next to it or \
+                     in the cache, and Zoi is offline: put {sig_filename} \
+                     beside the archive."
                 ));
             }
             let temp_dir =
@@ -1021,6 +1028,15 @@ fn persist_rebuilt_archive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The detached signature that goes with `archive`: `<archive>.sig` next to
+/// it.
+#[must_use]
+pub fn sidecar_signature(archive: &Path) -> PathBuf {
+    let mut name = archive.as_os_str().to_os_string();
+    name.push(".sig");
+    PathBuf::from(name)
+}
+
 /// Attempts to verify an embedded `manifest.sig` entry inside a downloaded
 /// archive against the pooled `manifest.json` it signs (and, through the
 /// manifest's recorded digest, the bundled `.pkg.lua`).
@@ -1133,7 +1149,20 @@ pub fn archive_detected_deps(
 
 #[cfg(test)]
 mod tests {
-    use super::{persist_rebuilt_archive, validate_signature_requirements};
+    use std::path::Path;
+
+    use super::{
+        persist_rebuilt_archive, sidecar_signature,
+        validate_signature_requirements
+    };
+
+    #[test]
+    fn a_detached_signature_sits_next_to_its_archive() {
+        assert_eq!(
+            sidecar_signature(Path::new("/media/usb/archives/a-1-1.zpa")),
+            Path::new("/media/usb/archives/a-1-1.zpa.sig")
+        );
+    }
 
     #[test]
     fn signature_enforcement_requires_a_signature_url() {
