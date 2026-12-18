@@ -586,6 +586,10 @@ enum Item {
     Swap,
     /// Bootloader.
     Bootloader,
+    /// UEFI Secure Boot (when the distribution supports it).
+    SecureBoot,
+    /// `AppArmor` (when the distribution packages it).
+    AppArmor,
     /// Kernel (when the distribution offers several).
     Kernel,
     /// Host name.
@@ -765,6 +769,8 @@ impl Guided<'_> {
             Item::Encryption,
             Item::Swap,
             Item::Bootloader,
+            Item::SecureBoot,
+            Item::AppArmor,
             Item::Kernel,
             Item::Hostname,
             Item::RootPassword,
@@ -779,6 +785,12 @@ impl Guided<'_> {
         ];
         if self.distro.kernels.len() < 2 {
             items.retain(|i| *i != Item::Kernel);
+        }
+        if !self.uefi || !self.distro.features.contains_key("secureboot") {
+            items.retain(|i| *i != Item::SecureBoot);
+        }
+        if !self.distro.features.contains_key("apparmor") {
+            items.retain(|i| *i != Item::AppArmor);
         }
         if self.advanced {
             items.push(Item::Registries);
@@ -883,6 +895,24 @@ impl Guided<'_> {
                         if b.removable { " (removable)" } else { "" }
                     )
                 })
+            ),
+            Item::SecureBoot => (
+                "Secure Boot",
+                crate::secureboot::Plan::new(
+                    c.secure_boot.as_ref(),
+                    zoi_system::secure_boot::firmware_state()
+                )
+                .summary()
+                .to_string()
+            ),
+            Item::AppArmor => (
+                "AppArmor",
+                if c.apparmor_enabled(self.distro) {
+                    "enforced"
+                } else {
+                    "off"
+                }
+                .to_string()
             ),
             Item::Kernel => (
                 "Kernel",
@@ -1186,6 +1216,14 @@ impl Guided<'_> {
                         uki
                     });
                 }
+            }
+            Item::SecureBoot => self.edit_secure_boot(screen)?,
+            Item::AppArmor => {
+                self.config.apparmor = Some(confirm(
+                    screen,
+                    "Enforce AppArmor (programs with a profile are confined \
+                     to what it allows)?"
+                )?);
             }
             Item::Kernel => {
                 let kernels = &self.distro.kernels;
@@ -2142,6 +2180,56 @@ impl Guided<'_> {
         Ok(())
     }
 
+    /// Asks how to set up Secure Boot, after showing the firmware's state.
+    fn edit_secure_boot(&mut self, screen: &mut Screen) -> Result<()> {
+        use zoi_system::secure_boot::SecureBootState;
+
+        let state = zoi_system::secure_boot::firmware_state();
+        let setup = |enroll, microsoft| {
+            Some(crate::config::SecureBootSetup { enroll, microsoft })
+        };
+        let mut choices: Vec<(String, Option<crate::config::SecureBootSetup>)> =
+            Vec::new();
+        if state == SecureBootState::SetupMode {
+            choices.push((
+                "Make keys and enroll them with Microsoft's (recommended: \
+                 graphics cards and Windows keep starting)"
+                    .to_string(),
+                setup(true, true)
+            ));
+            choices.push((
+                "Make keys and enroll only them (no Microsoft certificates)"
+                    .to_string(),
+                setup(true, false)
+            ));
+        }
+        choices.push((
+            "Make keys and sign the system; enroll them later".to_string(),
+            setup(false, true)
+        ));
+        choices.push(("No Secure Boot".to_string(), None));
+        let help = format!(
+            "The firmware's Secure Boot: {}. {}",
+            state.label(),
+            match state {
+                SecureBootState::SetupMode => {
+                    "No keys are enrolled, so this machine's own can be: the \
+                     system is then signed with them and verified from the \
+                     first boot, and the TPM2 seal (if chosen) is made at that \
+                     boot."
+                }
+                other => crate::secureboot::foreign_keys_advice(other)
+            }
+        );
+        let names: Vec<String> = choices.iter().map(|c| c.0.clone()).collect();
+        if let Some(i) = select(screen, "Secure Boot", &help, &names, 0)?
+            && let Some((_, choice)) = choices.get(i)
+        {
+            self.config.secure_boot = *choice;
+        }
+        Ok(())
+    }
+
     /// Asks what else unlocks the disk, of what the distribution supports
     /// (the passphrase only, when it supports neither TPM2 nor FIDO2).
     fn choose_unlock(&mut self, screen: &mut Screen) -> Result<Unlock> {
@@ -2571,6 +2659,15 @@ pub fn guided(
     save_dir: PathBuf,
     target: PathBuf
 ) -> Result<Outcome> {
+    // Firmware in setup mode is an offer to enroll this machine's keys.
+    if config.secure_boot.is_none()
+        && uefi
+        && distro.features.contains_key("secureboot")
+        && zoi_system::secure_boot::firmware_state()
+            == zoi_system::secure_boot::SecureBootState::SetupMode
+    {
+        config.secure_boot = Some(crate::config::SecureBootSetup::default());
+    }
     let mut screen = Screen::open()?;
     let mut guided = Guided {
         distro,

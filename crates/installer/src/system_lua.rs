@@ -22,7 +22,9 @@ pub struct Extras {
     /// The machine has Wi-Fi.
     pub wifi: bool,
     /// The kernel command line.
-    pub kernel_params: String
+    pub kernel_params: String,
+    /// What is done about Secure Boot.
+    pub secure_boot: crate::secureboot::Plan
 }
 
 /// A Lua string literal holding `text`.
@@ -88,12 +90,24 @@ pub fn packages(
     if let Some(feature) = layout.unlock.feature() {
         add_all(&mut list, distro.feature(feature));
     }
+    let signs = extras.secure_boot.signs();
+    if signs {
+        add_all(&mut list, distro.feature("secureboot"));
+    }
+    if config.apparmor_enabled(distro) {
+        add_all(&mut list, distro.feature("apparmor"));
+    }
     match config.bootloader.as_ref().map(|b| b.kind) {
         Some(Bootloader::SystemdBoot) => {
             add_all(&mut list, distro.feature("systemd-boot"));
-            if config.bootloader.as_ref().is_some_and(|b| b.uki) {
+            if signs || config.bootloader.as_ref().is_some_and(|b| b.uki) {
                 add_all(&mut list, distro.feature("uki"));
             }
+        }
+        // GRUB boots signed unified kernel images under Secure Boot.
+        Some(Bootloader::Grub) if layout.esp.is_some() && signs => {
+            add_all(&mut list, distro.feature("grub-efi"));
+            add_all(&mut list, distro.feature("uki"));
         }
         Some(Bootloader::Grub) if layout.esp.is_some() => {
             add_all(&mut list, distro.feature("grub-efi"));
@@ -228,11 +242,27 @@ pub fn render(
         if let Some(timeout) = boot.timeout {
             let _ = writeln!(lua, "\ttimeout = {timeout},");
         }
-        if boot.uki {
+        // Signed for Secure Boot, systemd-boot and GRUB boot the images.
+        let secure_uki = extras.secure_boot.signs()
+            && matches!(boot.kind, Bootloader::SystemdBoot | Bootloader::Grub)
+            && layout.esp.is_some();
+        if boot.uki || secure_uki {
             lua.push_str("\tuki = true,\n");
         }
         lua.push_str("})\n\n");
     }
+
+    if distro.features.contains_key("apparmor") || config.apparmor.is_some() {
+        let _ = writeln!(
+            lua,
+            "security({{\n\tapparmor = {},\n\tlockdown = \"auto\",\n}})\n",
+            config.apparmor_enabled(distro)
+        );
+    }
+    lua.push_str(&crate::secureboot::system_lua_block(
+        extras.secure_boot,
+        config.secure_boot.as_ref()
+    ));
 
     lua.push_str("packages({\n");
     for package in packages(config, distro, layout, extras) {
@@ -416,7 +446,8 @@ mod tests {
             detected_firmware: vec!["@core/linux-firmware:intel".to_string()],
             wifi: true,
             kernel_params: "rd.luks.name=1234=root root=/dev/mapper/root rw"
-                .to_string()
+                .to_string(),
+            secure_boot: crate::secureboot::Plan::CreateAndEnroll
         };
         let lua = render(&config, &credentials, &distro, &layout(), &extras);
 
@@ -464,5 +495,17 @@ mod tests {
         assert!(read.services.get("sshd.service").is_some_and(|s| s.enable));
         assert!(read.services.get("iwd.service").is_some_and(|s| s.enable));
         assert_eq!(read.filesystems.len(), 2);
+        // Parlex enforces AppArmor, and the keys were enrolled.
+        for wanted in ["@core/apparmor", "@core/sbctl", "@core/sbsigntools"] {
+            assert!(
+                read.packages.contains(&wanted.to_string()),
+                "{wanted}\n{lua}"
+            );
+        }
+        let security = read.security.expect("security");
+        assert_eq!(security.apparmor, Some(true));
+        let secure_boot = read.secure_boot.expect("secure_boot");
+        assert_eq!(secure_boot.enabled, Some(true));
+        assert_eq!(secure_boot.keys.as_deref(), Some("sbctl"));
     }
 }

@@ -7,8 +7,11 @@
 //!    do not provide (sudoers, zram, network, Wi-Fi networks).
 //! 5. `zoi system distro build`: install the packages, accounts, settings and
 //!    services from `system.lua`.
-//! 6. Generate the initramfs and install the bootloader.
-//! 7. Copy the configuration and the log into the new system.
+//! 6. Secure Boot: make the owner's keys and enroll them (in setup mode), see
+//!    [`crate::secureboot`].
+//! 7. Generate the initramfs, sign the boot chain and install the bootloader.
+//! 8. Seal LUKS to the TPM2, now that what PCR 7 measures is in place.
+//! 9. Copy the configuration and the log into the new system.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -33,7 +36,10 @@ pub struct Options {
     /// The zoi binary to run.
     pub zoi: String,
     /// Whether the machine started with UEFI.
-    pub uefi: bool
+    pub uefi: bool,
+    /// The firmware's Secure Boot state
+    /// ([`zoi_system::secure_boot::firmware_state`]).
+    pub secure_boot: zoi_system::secure_boot::SecureBootState
 }
 
 /// The zram-generator configuration: half the RAM, at most 8 GiB, zstd.
@@ -348,6 +354,79 @@ fn make_swap_file(
     Ok(())
 }
 
+/// Seals the LUKS volumes to the TPM2 (PCR 7) when the configuration
+/// unlocks them with it. Done last, once the bootloader is in place: when
+/// Secure Boot keys were enrolled during the installation PCR 7 will
+/// measure them only from the next boot on, so the seal is made then, at
+/// the first boot with Secure Boot on, by a unit using a one-time key file
+/// kept on the encrypted root ([`crate::secureboot::first_boot_tpm2_unit`]).
+fn seal_tpm2(
+    runner: &mut Runner,
+    layout: &Layout,
+    credentials: &Credentials,
+    target: &Path,
+    secure_boot: crate::secureboot::Plan
+) -> Result<()> {
+    if layout.unlock != crate::config::Unlock::Tpm2 || layout.luks.is_empty() {
+        return Ok(());
+    }
+    let passphrase = credentials
+        .encryption_password
+        .as_deref()
+        .ok_or_else(|| anyhow!("disk encryption needs a passphrase"))?;
+    runner.stage("Sealing the encrypted volumes to the TPM2");
+    let devices: Vec<String> = layout
+        .luks
+        .iter()
+        .map(|v| format!("/dev/disk/by-uuid/{}", v.uuid))
+        .collect();
+    if secure_boot != crate::secureboot::Plan::CreateAndEnroll {
+        for device in &devices {
+            let mut args = vec!["--unlock-key-file=/dev/stdin"];
+            args.extend_from_slice(crate::config::Unlock::Tpm2.enroll_args());
+            args.push(device);
+            runner.run_with_secret("systemd-cryptenroll", &args, passphrase)?;
+        }
+        return Ok(());
+    }
+    runner.note(
+        "the Secure Boot keys were just enrolled: the volumes are sealed to \
+         the TPM2 at the first boot with Secure Boot on (until then the \
+         passphrase unlocks them)"
+    );
+    let key_file = in_target(target, crate::secureboot::TPM2_ENROLL_KEY);
+    let mut key = String::new();
+    if !runner.dry_run() {
+        let mut bytes = [0_u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))?;
+        for byte in bytes {
+            let _ = write!(key, "{byte:02x}");
+        }
+    }
+    runner.write(&key_file, &key, 0o600)?;
+    let key_file_str = key_file.to_string_lossy().into_owned();
+    for device in &devices {
+        runner.run_with_secret(
+            "cryptsetup",
+            &["luksAddKey", "--key-file=-", device, &key_file_str],
+            passphrase
+        )?;
+    }
+    let uuids: Vec<String> =
+        layout.luks.iter().map(|v| v.uuid.clone()).collect();
+    let unit = crate::secureboot::TPM2_ENROLL_UNIT;
+    runner.write(
+        &in_target(target, "/etc/systemd/system").join(unit),
+        &crate::secureboot::first_boot_tpm2_unit(&uuids),
+        0o644
+    )?;
+    runner.run(
+        "systemctl",
+        &[&format!("--root={}", target.display()), "enable", unit]
+    )
+}
+
 /// Sets up the disks as the configuration says.
 fn set_up_disks(
     runner: &mut Runner,
@@ -445,10 +524,25 @@ pub fn install(
     if !runner.dry_run() && !zoi_core::utils::is_effective_root() {
         return Err(anyhow!("installing needs root"));
     }
-    let boot = config
+    let mut boot = config
         .bootloader
         .clone()
         .ok_or_else(|| anyhow!("no bootloader chosen"))?;
+    let secure_boot = crate::secureboot::Plan::new(
+        config.secure_boot.as_ref(),
+        if options.uefi {
+            options.secure_boot
+        } else {
+            zoi_system::secure_boot::SecureBootState::Unsupported
+        }
+    );
+    // Under Secure Boot systemd-boot boots signed unified kernel images
+    // only: an entry with a separate initramfs would boot unverified.
+    if secure_boot.signs()
+        && boot.kind == crate::config::Bootloader::SystemdBoot
+    {
+        boot.uki = true;
+    }
     let target = options.target.clone();
     let target_str = target.to_string_lossy().into_owned();
     let zoi = options.zoi.as_str();
@@ -493,7 +587,8 @@ pub fn install(
     let extras = Extras {
         detected_firmware: hardware::detect_firmware(distro),
         wifi,
-        kernel_params: boot::kernel_params(&layout)
+        kernel_params: boot::kernel_params(&layout),
+        secure_boot
     };
     runner.stage("Writing the system configuration");
     let lua = system_lua::render(config, credentials, distro, &layout, &extras);
@@ -539,6 +634,29 @@ pub fn install(
     add_users_to_groups(runner, config, &target)?;
     set_snapshot_policy(runner, config, &layout, &target)?;
 
+    // Keys first, then everything signed with them as the bootloader is
+    // installed, and only then the TPM2 seal: PCR 7 measures the keys.
+    if config.secure_boot.is_some() {
+        runner.note(&format!(
+            "Secure Boot ({}): {}",
+            options.secure_boot.label(),
+            secure_boot.describe(options.secure_boot)
+        ));
+    }
+    let signing = crate::secureboot::set_up_keys(
+        runner,
+        zoi,
+        &target,
+        secure_boot,
+        config.secure_boot.as_ref()
+    )?;
+    // The kernel command line as the installed system's pipeline makes it:
+    // with the security({...}) parameters (AppArmor, lockdown).
+    let cmdline = if runner.dry_run() {
+        extras.kernel_params.clone()
+    } else {
+        zoi_system::kernel::configured_boot(&target).cmdline
+    };
     boot::install(
         runner,
         zoi,
@@ -546,9 +664,11 @@ pub fn install(
         &boot,
         &layout,
         distro,
-        &extras.kernel_params,
-        options.uefi
+        &cmdline,
+        options.uefi,
+        signing.as_ref()
     )?;
+    seal_tpm2(runner, &layout, credentials, &target, secure_boot)?;
 
     run_custom_commands(runner, zoi, config, &target)?;
 
@@ -708,7 +828,9 @@ mod tests {
             &Options {
                 target: target.clone(),
                 zoi: "zoi".to_string(),
-                uefi: false
+                uefi: false,
+                secure_boot:
+                    zoi_system::secure_boot::SecureBootState::Unsupported
             }
         )
         .expect("dry run");
@@ -767,7 +889,9 @@ mod tests {
             &Options {
                 target: dir.path().join("mnt"),
                 zoi: "zoi".to_string(),
-                uefi: false
+                uefi: false,
+                secure_boot:
+                    zoi_system::secure_boot::SecureBootState::Unsupported
             }
         )
         .expect("dry run");
@@ -824,7 +948,9 @@ mod tests {
             &Options {
                 target: dir.path().join("mnt"),
                 zoi: "zoi".to_string(),
-                uefi: true
+                uefi: true,
+                secure_boot:
+                    zoi_system::secure_boot::SecureBootState::Unsupported
             }
         )
         .expect("dry run");
@@ -833,8 +959,10 @@ mod tests {
         for step in [
             "luksFormat --type luks2 --batch-mode --key-file=- /dev/vdz2",
             "open --key-file=- /dev/vdz2 cryptlvm",
+            "/dev/vdz2 is sealed to the TPM2 at the end of the installation",
             "systemd-cryptenroll --unlock-key-file=/dev/stdin \
-             --tpm2-device=auto --tpm2-pcrs=7 /dev/vdz2",
+             --tpm2-device=auto --tpm2-pcrs=7 '/dev/disk/by-uuid/<UUID of \
+             /dev/vdz2>'",
             "rd.luks.options=<UUID of /dev/vdz2>=tpm2-device=auto",
             "etc/dracut.conf.d/50-zoios-luks-unlock.conf (644)",
             "pvcreate --yes /dev/mapper/cryptlvm",
@@ -849,6 +977,148 @@ mod tests {
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
+        // Sealed once the bootloader is in place.
+        assert!(log.find("bootctl") < log.find("systemd-cryptenroll"));
+    }
+
+    /// Secure Boot from setup mode: keys made and enrolled in the new
+    /// system, systemd-boot signed before bootctl installs it, signed
+    /// unified kernel images, and the TPM2 seal left to the first boot.
+    #[test]
+    fn a_dry_run_enrolls_keys_then_signs_then_seals() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
+            device: "/dev/vdz".to_string(),
+            filesystem: crate::config::Filesystem::Ext4,
+            separate_home: false,
+            root_size_gib: 30,
+            encrypt: true,
+            compress: true,
+            lvm: false,
+            unlock: crate::config::Unlock::Tpm2,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
+        }));
+        // uki is turned on by Secure Boot.
+        config.bootloader = Some(crate::config::BootloaderConfig {
+            kind: crate::config::Bootloader::SystemdBoot,
+            removable: false,
+            timeout: None,
+            uki: false
+        });
+        config.secure_boot = Some(crate::config::SecureBootSetup::default());
+        let credentials = Credentials {
+            root_password_hash: Some("$y$x".to_string()),
+            encryption_password: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(&dir.path().join("log")));
+        install(
+            &mut runner,
+            &distro,
+            &config,
+            &credentials,
+            &Options {
+                target: dir.path().join("mnt"),
+                zoi: "zoi".to_string(),
+                uefi: true,
+                secure_boot:
+                    zoi_system::secure_boot::SecureBootState::SetupMode
+            }
+        )
+        .expect("dry run");
+        let log = std::fs::read_to_string(dir.path().join("log/install.log"))
+            .expect("log");
+        let order = [
+            "--run 'sbctl create-keys'",
+            "--run 'sbctl enroll-keys --microsoft'",
+            "would sign SystemdBoot's EFI files with \
+             /var/lib/sbctl/keys/db/db.key",
+            "bootctl install",
+            "--secureboot-private-key=/var/lib/sbctl/keys/db/db.key",
+            "cryptsetup luksAddKey --key-file=- '/dev/disk/by-uuid/<UUID of \
+             /dev/vdz2>'",
+            "etc/systemd/system/zoios-tpm2-enroll.service (644)",
+            "enable zoios-tpm2-enroll.service"
+        ];
+        let mut at = 0;
+        for step in order {
+            let found = log
+                .get(at..)
+                .and_then(|rest| rest.find(step))
+                .unwrap_or_else(|| panic!("{step} (in order)\n{log}"));
+            at += found + step.len();
+        }
+        assert!(!log.contains("systemd-cryptenroll"), "{log}");
+        assert!(!log.contains("secret"), "the passphrase is not logged");
+    }
+
+    /// GRUB under Secure Boot: a standalone image, built with its menu
+    /// inside and signed, and an EFI boot entry for it; no grub-install.
+    #[test]
+    fn a_dry_run_builds_a_signed_standalone_grub() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
+            device: "/dev/vdz".to_string(),
+            filesystem: crate::config::Filesystem::Ext4,
+            separate_home: false,
+            root_size_gib: 30,
+            encrypt: false,
+            compress: true,
+            lvm: false,
+            unlock: crate::config::Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
+        }));
+        config.bootloader = Some(crate::config::BootloaderConfig {
+            kind: crate::config::Bootloader::Grub,
+            removable: false,
+            timeout: None,
+            uki: false
+        });
+        config.secure_boot = Some(crate::config::SecureBootSetup {
+            enroll: false,
+            microsoft: true
+        });
+        let credentials = Credentials {
+            root_password_hash: Some("$y$x".to_string()),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(&dir.path().join("log")));
+        install(
+            &mut runner,
+            &distro,
+            &config,
+            &credentials,
+            &Options {
+                target: dir.path().join("mnt"),
+                zoi: "zoi".to_string(),
+                uefi: true,
+                secure_boot: zoi_system::secure_boot::SecureBootState::Disabled
+            }
+        )
+        .expect("dry run");
+        let log = std::fs::read_to_string(dir.path().join("log/install.log"))
+            .expect("log");
+        for step in [
+            "--run 'sbctl create-keys'",
+            "the keys are not enrolled into the firmware",
+            "EFI/Linux/zoios-<version>.efi",
+            "grub-mkstandalone --format=x86_64-efi",
+            "--disable-shim-lock",
+            "efibootmgr --create",
+            "\\EFI\\parlex\\grubx64.efi"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        assert!(!log.contains("grub-install"), "{log}");
+        assert!(!log.contains("--run 'sbctl enroll-keys"), "{log}");
     }
 
     /// Runs a dry-run installation of `disk` with `bootloader` and returns
@@ -883,7 +1153,9 @@ mod tests {
             &Options {
                 target: dir.path().join("mnt"),
                 zoi: "zoi".to_string(),
-                uefi
+                uefi,
+                secure_boot:
+                    zoi_system::secure_boot::SecureBootState::Unsupported
             }
         )
         .expect("dry run");
@@ -1012,7 +1284,9 @@ mod tests {
             &Options {
                 target: dir.path().join("mnt"),
                 zoi: "zoi".to_string(),
-                uefi: false
+                uefi: false,
+                secure_boot:
+                    zoi_system::secure_boot::SecureBootState::Unsupported
             }
         )
         .expect("dry run");

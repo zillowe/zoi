@@ -269,7 +269,8 @@ fn run(args: &Args) -> Result<()> {
         &Options {
             target: args.target.clone(),
             zoi: zoi.clone(),
-            uefi
+            uefi,
+            secure_boot: zoi_system::secure_boot::firmware_state()
         }
     );
     let log = runner

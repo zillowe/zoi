@@ -49,6 +49,8 @@ pub struct Machine {
     pub volume_groups: Vec<(String, String)>,
     /// It has a TPM 2.0.
     pub tpm2: bool,
+    /// The firmware's Secure Boot state.
+    pub secure_boot: zoi_system::secure_boot::SecureBootState,
     /// The disk to install beside other systems on, or partitioned by hand,
     /// as read (see [`Machine::with_disk_details`]), or why it could not
     /// be.
@@ -89,6 +91,7 @@ impl Machine {
                 "/sys/class/tpm/tpm0/tpm_version_major"
             )
             .is_ok_and(|v| v.trim() == "2"),
+            secure_boot: zoi_system::secure_boot::firmware_state(),
             details: None
         }
     }
@@ -200,6 +203,25 @@ pub(crate) fn gib(bytes: u64) -> String {
 pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
     let mut found = Vec::new();
     let bootloader = config.bootloader.as_ref();
+    if let Some(setup) = &config.secure_boot {
+        use zoi_system::secure_boot::SecureBootState;
+        match machine.secure_boot {
+            SecureBootState::Enabled => found.push(Finding::warning(format!(
+                "Secure Boot: {}",
+                crate::secureboot::foreign_keys_advice(machine.secure_boot)
+            ))),
+            SecureBootState::SetupMode if setup.enroll => {
+                found.push(Finding::warning(
+                    "Secure Boot: this machine's new keys are enrolled into \
+                     the firmware, replacing its setup mode; turn Secure Boot \
+                     on in its settings after the installation if it does not \
+                     turn on by itself"
+                        .to_string()
+                ));
+            }
+            _ => {}
+        }
+    }
     // The distribution's own EFI directory is not another system's.
     let own = config.distro.as_str();
     match &config.disk {
@@ -985,6 +1007,29 @@ pub fn review(
             b.timeout.unwrap_or(3)
         ));
     }
+    if config.secure_boot.is_some()
+        || (machine.uefi && distro.features.contains_key("secureboot"))
+    {
+        let plan = crate::secureboot::Plan::new(
+            config.secure_boot.as_ref(),
+            machine.secure_boot
+        );
+        boot.push(format!(
+            "Secure Boot (firmware: {}): {}",
+            machine.secure_boot.label(),
+            plan.describe(machine.secure_boot)
+        ));
+    }
+    if distro.features.contains_key("apparmor") || config.apparmor.is_some() {
+        boot.push(format!(
+            "AppArmor: {}",
+            if config.apparmor_enabled(distro) {
+                "enforced, lockdown when Secure Boot is on"
+            } else {
+                "off"
+            }
+        ));
+    }
     if let Some(kernel) = distro.chosen_kernel(config.kernel.as_deref()) {
         boot.push(format!(
             "Kernel: {}{}",
@@ -1197,6 +1242,7 @@ mod tests {
             memory_kib: 4 << 20,
             volume_groups: Vec::new(),
             tpm2: false,
+            secure_boot: zoi_system::secure_boot::SecureBootState::Disabled,
             details: None
         };
         (distro, config, machine)

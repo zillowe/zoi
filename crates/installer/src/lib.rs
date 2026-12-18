@@ -36,6 +36,8 @@ pub mod review;
 pub mod run;
 /// Encrypting a saved credentials file with a password.
 pub mod seal;
+/// UEFI Secure Boot: the owner's keys, enrolled and signing the boot chain.
+pub mod secureboot;
 /// How strong a password is.
 pub mod strength;
 /// The new system's `system.lua`.

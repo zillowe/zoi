@@ -13,6 +13,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use zoi_system::boot::{BootEntry, BootloaderManager, Limine, SystemdBoot};
+use zoi_system::secure_boot::{Loader, SigningKey};
 
 use crate::config::{Bootloader, BootloaderConfig};
 use crate::disk::Layout;
@@ -151,8 +152,9 @@ fn write_ukis(
     runner: &mut Runner,
     target: &Path,
     kernel_params: &str,
-    dir: &Path
-) -> Result<()> {
+    dir: &Path,
+    signing: Option<&SigningKey>
+) -> Result<Vec<String>> {
     runner.stage("Building the unified kernel images");
     if runner.dry_run() {
         let args = zoi_system::uki::ukify_args(
@@ -164,14 +166,14 @@ fn write_ukis(
                 target,
                 &dir.join(zoi_system::uki::uki_name("<version>"))
             ),
-            None
+            signing
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         runner.note(&format!(
             "would run in the new system, per kernel: {}",
             crate::run::command_line("ukify", &args)
         ));
-        return Ok(());
+        return Ok(vec!["<version>".to_string()]);
     }
     let kernels = zoi_system::kernel::discover_kernels(target)?;
     if kernels.iter().all(|k| k.initrd.is_none()) {
@@ -181,14 +183,54 @@ fn write_ukis(
             target.display()
         );
     }
-    let built =
-        zoi_system::uki::build_ukis(target, &kernels, kernel_params, dir)?;
-    for version in built {
+    let built = zoi_system::uki::build_ukis(
+        target,
+        &kernels,
+        kernel_params,
+        dir,
+        signing
+    )?;
+    for version in &built {
         runner.note(&format!(
             "{} in {}",
-            zoi_system::uki::uki_name(&version),
+            zoi_system::uki::uki_name(version),
             dir.display()
         ));
+    }
+    Ok(built)
+}
+
+/// Signs `loader`'s files (and fwupd's) in the new system with `key`; `esp`
+/// is the ESP (a host path) when the installed copies there are signed
+/// too.
+fn sign_boot_files(
+    runner: &mut Runner,
+    target: &Path,
+    key: &SigningKey,
+    loader: Loader,
+    esp: Option<&Path>
+) -> Result<()> {
+    runner.stage("Signing the boot files for Secure Boot");
+    if runner.dry_run() {
+        runner.note(&format!(
+            "would sign {loader:?}'s EFI files with {}",
+            key.key.display()
+        ));
+        return Ok(());
+    }
+    let plan = zoi_system::secure_boot::signing_plan(target, loader, esp);
+    let report = zoi_system::secure_boot::sign_targets(target, key, &plan);
+    for file in &report.signed {
+        runner.note(&format!("signed {file}"));
+    }
+    for file in &report.kept {
+        runner.note(file);
+    }
+    if !report.errors.is_empty() {
+        anyhow::bail!(
+            "the boot files could not be signed: {}",
+            report.errors.join("; ")
+        );
     }
     Ok(())
 }
@@ -217,8 +259,121 @@ fn bios_boot_partition(disk: &str) -> Option<u32> {
     })
 }
 
+/// Adds an EFI boot entry `label` starting `loader` (a path on the ESP,
+/// with backslashes) from the FAT partition of `layout`.
+fn efi_boot_entry(
+    runner: &mut Runner,
+    zoi: &str,
+    target: &Path,
+    layout: &Layout,
+    label: &str,
+    loader: &str
+) -> Result<()> {
+    let (disk, number) = match &layout.fat_partition {
+        Some(part) if !runner.dry_run() => {
+            disk_and_number(part).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot tell which disk and partition {part} is"
+                )
+            })?
+        }
+        _ => ("<disk>".to_string(), 1)
+    };
+    let number = number.to_string();
+    in_target(
+        runner,
+        zoi,
+        target,
+        "efibootmgr",
+        &[
+            "--create", "--disk", &disk, "--part", &number, "--label", label,
+            "--loader", loader
+        ]
+    )
+}
+
+/// Installs GRUB for Secure Boot: signed unified kernel images on the ESP,
+/// and GRUB's own image built standalone with a menu chainloading them
+/// inside it (GRUB verifies no configuration read from disk), signed with
+/// `key` ([`zoi_system::secure_boot::build_grub`]), at GRUB's place on the
+/// ESP mounted at `esp` (or the removable-media path).
+fn install_signed_grub(
+    runner: &mut Runner,
+    zoi: &str,
+    target: &Path,
+    boot: &BootloaderConfig,
+    layout: &Layout,
+    distro: &Distro,
+    kernel_params: &str,
+    key: &SigningKey,
+    esp: &str
+) -> Result<()> {
+    let esp_dir = target.join(esp.trim_start_matches('/'));
+    let dir = esp_dir.join(zoi_system::uki::UKI_DIR);
+    let built = write_ukis(runner, target, kernel_params, &dir, Some(key))?;
+    let image = if boot.removable {
+        esp_dir.join("EFI/BOOT/BOOTX64.EFI")
+    } else {
+        esp_dir.join("EFI").join(&distro.id).join("grubx64.efi")
+    };
+    runner.stage("Building GRUB's signed EFI image");
+    if runner.dry_run() {
+        let args = zoi_system::secure_boot::grub_mkstandalone_args(
+            Path::new(zoi_system::secure_boot::GRUB_EMBEDDED_CONFIG),
+            &zoi_system::uki::guest_path(target, &image)
+        );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        runner.note(&format!(
+            "would run in the new system: {}, then sign it with {}",
+            crate::run::command_line("grub-mkstandalone", &args),
+            key.key.display()
+        ));
+    } else {
+        let images: Vec<(String, std::path::PathBuf)> = built
+            .iter()
+            .map(|v| (v.clone(), dir.join(zoi_system::uki::uki_name(v))))
+            .collect();
+        // The entries the menu is made from again on kernel updates.
+        SystemdBoot::new(target.join("boot/loader/entries"))
+            .with_root(target)
+            .install_efi_entries(&images)
+            .context("writing the boot entries")?;
+        let entries =
+            zoi_system::boot::grub_image_entries(target, &built, &dir);
+        let config = zoi_system::secure_boot::grub_config(
+            &entries,
+            boot.timeout.unwrap_or(3)
+        );
+        let done = zoi_system::secure_boot::build_grub(
+            target,
+            key,
+            std::slice::from_ref(&image),
+            &config
+        )?;
+        for file in done {
+            runner.note(&format!("built and signed {file}"));
+        }
+    }
+    if !layout.other_systems.is_empty() {
+        runner.note(
+            "the other systems are started from the firmware's boot menu: \
+             GRUB's signed image only lists this system's kernels"
+        );
+    }
+    if !boot.removable {
+        let loader = format!("\\EFI\\{}\\grubx64.efi", distro.id);
+        efi_boot_entry(runner, zoi, target, layout, &distro.name, &loader)?;
+    }
+    // fwupd's EFI application.
+    sign_boot_files(runner, target, key, Loader::Grub, Some(&esp_dir))
+}
+
 /// Generates an initramfs for each kernel in the new system, installs the
-/// bootloader and writes its boot entries.
+/// bootloader and writes its boot entries. With `signing` (Secure Boot,
+/// see [`crate::secureboot`]) the bootloader's files are signed with it
+/// before they are installed, systemd-boot and GRUB boot signed unified
+/// kernel images (GRUB chainloads them), and Limine's configuration is
+/// hashed and enrolled.
 ///
 /// # Errors
 ///
@@ -232,7 +387,8 @@ pub fn install(
     layout: &Layout,
     distro: &Distro,
     kernel_params: &str,
-    uefi: bool
+    uefi: bool,
+    signing: Option<&SigningKey>
 ) -> Result<()> {
     let target_str = target.to_string_lossy().into_owned();
     let versions = if runner.dry_run() {
@@ -284,6 +440,17 @@ pub fn install(
             if boot.removable {
                 args.push("--no-variables");
             }
+            if let Some(key) = signing {
+                // Into `systemd-boot<arch>.efi.signed`, which bootctl
+                // installs in its place.
+                sign_boot_files(
+                    runner,
+                    target,
+                    key,
+                    Loader::SystemdBoot,
+                    None
+                )?;
+            }
             in_target(runner, zoi, target, "bootctl", &args)?;
             let esp_dir = target.join(esp.trim_start_matches('/'));
             let boot_dir = layout.xbootldr.as_ref().map_or_else(
@@ -295,12 +462,13 @@ pub fn install(
                 &format!("default zoios-*\ntimeout {timeout}\neditor no\n"),
                 0o644
             )?;
-            if boot.uki {
+            if boot.uki || signing.is_some() {
                 write_ukis(
                     runner,
                     target,
                     kernel_params,
-                    &boot_dir.join(zoi_system::uki::UKI_DIR)
+                    &boot_dir.join(zoi_system::uki::UKI_DIR),
+                    signing
                 )?;
             } else {
                 write_entries(
@@ -341,52 +509,66 @@ pub fn install(
                 ),
                 0o644
             )?;
-            let args: Vec<String> = match (esp, &layout.boot_disk) {
-                (Some(esp), _) => {
-                    let mut args = vec![
-                        "--target=x86_64-efi".to_string(),
-                        format!("--efi-directory={esp}"),
-                        format!("--bootloader-id={}", distro.id),
-                    ];
-                    if boot.removable {
-                        args.push("--removable".to_string());
-                    }
-                    args
-                }
-                (None, Some(disk)) => {
-                    // A RAID set's other disks boot too.
-                    for extra in &layout.extra_boot_disks {
-                        in_target(
-                            runner,
-                            zoi,
-                            target,
-                            "grub-install",
-                            &["--target=i386-pc", extra]
-                        )?;
-                    }
-                    vec!["--target=i386-pc".to_string(), disk.clone()]
-                }
-                (None, None) => {
-                    anyhow::bail!(
-                        "found neither an EFI system partition nor the disk \
-                         to install GRUB to"
-                    )
-                }
-            };
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            in_target(runner, zoi, target, "grub-install", &args)?;
-            // The menu is Zoi's: its entries and the script listing them,
-            // which kernel updates keep current; GRUB's own 10_linux would
-            // list every kernel a second time.
             let entries_dir = target.join("boot/loader/entries");
-            write_entries(
-                runner,
-                target,
-                distro,
-                kernel_params,
-                &SystemdBoot::new(&entries_dir),
-                &entries_dir
-            )?;
+            if let (Some(key), Some(esp)) = (signing, esp) {
+                install_signed_grub(
+                    runner,
+                    zoi,
+                    target,
+                    boot,
+                    layout,
+                    distro,
+                    kernel_params,
+                    key,
+                    esp
+                )?;
+            } else {
+                let args: Vec<String> = match (esp, &layout.boot_disk) {
+                    (Some(esp), _) => {
+                        let mut args = vec![
+                            "--target=x86_64-efi".to_string(),
+                            format!("--efi-directory={esp}"),
+                            format!("--bootloader-id={}", distro.id),
+                        ];
+                        if boot.removable {
+                            args.push("--removable".to_string());
+                        }
+                        args
+                    }
+                    (None, Some(disk)) => {
+                        // A RAID set's other disks boot too.
+                        for extra in &layout.extra_boot_disks {
+                            in_target(
+                                runner,
+                                zoi,
+                                target,
+                                "grub-install",
+                                &["--target=i386-pc", extra]
+                            )?;
+                        }
+                        vec!["--target=i386-pc".to_string(), disk.clone()]
+                    }
+                    (None, None) => {
+                        anyhow::bail!(
+                            "found neither an EFI system partition nor the \
+                             disk to install GRUB to"
+                        )
+                    }
+                };
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                in_target(runner, zoi, target, "grub-install", &args)?;
+                // The menu is Zoi's: its entries and the script listing
+                // them, which kernel updates keep current; GRUB's own
+                // 10_linux would list every kernel a second time.
+                write_entries(
+                    runner,
+                    target,
+                    distro,
+                    kernel_params,
+                    &SystemdBoot::new(&entries_dir),
+                    &entries_dir
+                )?;
+            }
             let grub_d = target.join("etc/grub.d");
             runner.write(
                 &grub_d.join(zoi_system::boot::GRUB_SCRIPT_NAME),
@@ -445,34 +627,13 @@ pub fn install(
                     &boot_dir.join(dir).join("BOOTX64.EFI")
                 )?;
                 if !boot.removable {
-                    let (disk, number) = match &layout.fat_partition {
-                        Some(part) if !runner.dry_run() => {
-                            disk_and_number(part).ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "cannot tell which disk and partition \
-                                     {part} is"
-                                )
-                            })?
-                        }
-                        _ => ("<disk>".to_string(), 1)
-                    };
-                    let number = number.to_string();
-                    in_target(
+                    efi_boot_entry(
                         runner,
                         zoi,
                         target,
-                        "efibootmgr",
-                        &[
-                            "--create",
-                            "--disk",
-                            &disk,
-                            "--part",
-                            &number,
-                            "--label",
-                            &distro.name,
-                            "--loader",
-                            "\\EFI\\limine\\BOOTX64.EFI"
-                        ]
+                        layout,
+                        &distro.name,
+                        "\\EFI\\limine\\BOOTX64.EFI"
                     )?;
                 }
                 boot_dir.join(dir).join("limine.conf")
@@ -506,12 +667,26 @@ pub fn install(
                 )?;
                 boot_dir.join("limine/limine.conf")
             };
+            if let Some(key) = signing {
+                runner.note(&format!(
+                    "the paths in {} carry their BLAKE2B hash, and the file's \
+                     hash is enrolled into Limine (limine enroll-config), \
+                     signed with {}",
+                    config.display(),
+                    key.key.display()
+                ));
+                if uefi {
+                    sign_boot_files(runner, target, key, Loader::Limine, None)?;
+                }
+            }
             write_entries(
                 runner,
                 target,
                 distro,
                 kernel_params,
-                &Limine::new(&config, Some(timeout)),
+                &Limine::new(&config, Some(timeout))
+                    .with_root(target)
+                    .with_signing(signing.cloned()),
                 &config
             )?;
         }
@@ -610,7 +785,8 @@ mod tests {
             &layout,
             &distro,
             "rw",
-            true
+            true,
+            None
         )
         .expect("systemd-boot");
         let log = std::fs::read_to_string(dir.path().join("sd/install.log"))
@@ -635,7 +811,8 @@ mod tests {
             &layout,
             &distro,
             "rw",
-            true
+            true,
+            None
         )
         .expect("grub");
         let log = std::fs::read_to_string(dir.path().join("grub/install.log"))

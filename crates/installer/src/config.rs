@@ -94,7 +94,38 @@ pub struct InstallConfig {
     /// path, or `LABEL=<label>[/<subdirectory>]` (see
     /// [`crate::offline`]). Unset downloads from the registries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offline_packages: Option<String>
+    pub offline_packages: Option<String>,
+    /// Set up UEFI Secure Boot with the owner's own keys (see
+    /// [`crate::secureboot`]). Unset leaves it as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure_boot: Option<SecureBootSetup>,
+    /// Enforce `AppArmor`. Unset: on when the distribution has the
+    /// `apparmor` feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apparmor: Option<bool>
+}
+
+/// How Secure Boot is set up (`"secure_boot": {...}` in the configuration).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecureBootSetup {
+    /// Enroll the new keys into the firmware when it is in setup mode
+    /// (`sbctl enroll-keys`); otherwise they are only created, and the
+    /// boot chain signed, ready to be enrolled later.
+    #[serde(default = "yes")]
+    pub enroll: bool,
+    /// Enroll Microsoft's certificates too (`--microsoft`): option ROMs
+    /// (graphics cards, network boot) and Windows need them.
+    #[serde(default = "yes")]
+    pub microsoft: bool
+}
+
+impl Default for SecureBootSetup {
+    fn default() -> Self {
+        Self {
+            enroll: true,
+            microsoft: true
+        }
+    }
 }
 
 /// The current configuration version.
@@ -805,8 +836,18 @@ impl InstallConfig {
             registries: Vec::new(),
             snapshots: None,
             custom_commands: Vec::new(),
-            offline_packages: None
+            offline_packages: None,
+            secure_boot: None,
+            apparmor: None
         }
+    }
+
+    /// Whether the installed system enforces `AppArmor`: as configured,
+    /// else when `distro` has the `apparmor` feature.
+    #[must_use]
+    pub fn apparmor_enabled(&self, distro: &Distro) -> bool {
+        self.apparmor
+            .unwrap_or_else(|| distro.features.contains_key("apparmor"))
     }
 
     /// The size of the swap file in GiB on a machine with `memory_kib` of
@@ -948,6 +989,29 @@ impl InstallConfig {
                 );
             }
             Some(_) => {}
+        }
+        if self.secure_boot.is_some() {
+            if !uefi {
+                problems.push(
+                    "Secure Boot needs a machine started with UEFI".to_string()
+                );
+            }
+            if !distro.features.contains_key("secureboot") {
+                problems.push(format!(
+                    "{} does not support Secure Boot (its definition has no \
+                     'secureboot' feature)",
+                    distro.name
+                ));
+            }
+        }
+        if self.apparmor == Some(true)
+            && !distro.features.contains_key("apparmor")
+        {
+            problems.push(format!(
+                "{} does not package AppArmor (its definition has no \
+                 'apparmor' feature)",
+                distro.name
+            ));
         }
         if self.swap == Swap::File && self.swap_size_gib == Some(0) {
             problems.push(
@@ -1375,6 +1439,37 @@ mod tests {
         assert_eq!(config.snapshots, None);
         let text = serde_json::to_string(&config).expect("json");
         assert!(!text.contains("snapshots"), "{text}");
+    }
+
+    #[test]
+    fn secure_boot_and_apparmor_are_read_and_checked() {
+        let mut distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        assert_eq!(config.secure_boot, None);
+        assert!(config.apparmor_enabled(&distro), "Parlex enforces AppArmor");
+        let read: InstallConfig = serde_json::from_str(
+            r#"{"hostname": "h", "timezone": "UTC", "locale": "C.UTF-8",
+                "keymap": "us", "profile": "minimal",
+                "secure_boot": {"microsoft": false}, "apparmor": false}"#
+        )
+        .expect("parses");
+        assert_eq!(
+            read.secure_boot,
+            Some(SecureBootSetup {
+                enroll: true,
+                microsoft: false
+            })
+        );
+        assert!(!read.apparmor_enabled(&distro));
+        config.secure_boot = Some(SecureBootSetup::default());
+        let all = config.problems(&credentials, &distro, false).join("\n");
+        assert!(all.contains("Secure Boot needs a machine started"), "{all}");
+        distro.features.remove("secureboot");
+        distro.features.remove("apparmor");
+        config.apparmor = Some(true);
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("does not support Secure Boot"), "{all}");
+        assert!(all.contains("does not package AppArmor"), "{all}");
     }
 
     #[test]

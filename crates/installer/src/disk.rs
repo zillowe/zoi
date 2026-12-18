@@ -647,8 +647,9 @@ pub(crate) fn luks(
     ))
 }
 
-/// Enrolls `unlock` (a TPM2 or FIDO2 key) into the LUKS volume on
-/// `partition`, which `passphrase` opens.
+/// Enrolls `unlock` (a FIDO2 key) into the LUKS volume on `partition`,
+/// which `passphrase` opens. A TPM2 is enrolled later, once the boot chain
+/// it is sealed to is in place.
 pub(crate) fn enroll(
     runner: &mut Runner,
     partition: &str,
@@ -656,6 +657,15 @@ pub(crate) fn enroll(
     passphrase: &str
 ) -> Result<()> {
     if unlock == Unlock::Passphrase {
+        return Ok(());
+    }
+    if unlock == Unlock::Tpm2 {
+        // PCR 7 measures the Secure Boot keys: the volume is sealed once
+        // they are enrolled and the bootloader is installed
+        // (crate::install::seal_tpm2).
+        runner.note(&format!(
+            "{partition} is sealed to the TPM2 at the end of the installation"
+        ));
         return Ok(());
     }
     if unlock == Unlock::Fido2 {

@@ -41,7 +41,8 @@ default_kernel: linux
 
 # The packages a choice in the installer needs. Keys the installer knows:
 # ext4, btrfs, xfs, f2fs, vfat, luks, lvm, mdadm, tpm2, fido2, uki, zram, wifi,
-# networkmanager, grub, grub-efi, systemd-boot, limine, sudo, ssh.
+# networkmanager, grub, grub-efi, systemd-boot, limine, sudo, ssh, secureboot,
+# apparmor.
 features:
   ext4: ["@core/e2fsprogs"]
   btrfs: ["@core/btrfs-progs"]
@@ -66,6 +67,12 @@ features:
   limine: ["@core/limine", "@core/efibootmgr"]
   sudo: ["@core/sudo"]
   ssh: ["@core/openssh"]
+  # Secure Boot with the owner's keys: sbctl makes and enrolls them,
+  # sbsigntools signs the bootloaders (with systemd-sbsign, when systemd has
+  # it). The unified kernel images it boots need the uki feature too.
+  secureboot: ["@core/sbctl", "@core/sbsigntools"]
+  # Enforced AppArmor: the parser and apparmor.service, and the profiles.
+  apparmor: ["@core/apparmor", "@core/apparmor:profiles"]
 
 # Firmware: everything, or what the machine's devices need.
 firmware:
