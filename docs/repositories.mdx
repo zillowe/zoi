@@ -253,7 +253,7 @@ Here are the fields available in `repo.yaml`:
 | `db_hash`         | `string`              | (Optional) Digest of the `db` file as `sha512-<hex>`, `sha256-<hex>`, or bare SHA-512 hex. A downloaded database that does not match is discarded and the index is built locally.                                                                            |
 | `pgp`             | `list` of `PgpKey`    | (Optional) A list of PGP keys to import for package signature verification. The `key` can be a URL to the key file or a PGP fingerprint.                                                                                                                     |
 | `repos`           | `list` of `Repo`      | A list of the sub-repositories (or tiers) contained within the registry. `type` can be `official`, `community`, etc. `active` determines if it's enabled by default.                                                                                         |
-| `build_flags`     | `boolean` \| `table` | (Optional) Changes to the default compiler and linker flags (`CFLAGS`, `LDFLAGS`, ...) the registry's recipes are built with, or `false` for none. See [Build Flags](/docs/zds/zoi/creating-packages#build-flags).                                         |
+| `build_flags`     | `boolean` \| `table`  | (Optional) Changes to the default compiler and linker flags (`CFLAGS`, `LDFLAGS`, ...) the registry's recipes are built with, or `false` for none. See [Build Flags](/docs/zds/zoi/creating-packages#build-flags).                                           |
 
 ## Snapshot Registries (`.zrepo`)
 

@@ -79,13 +79,13 @@ Zoi is packed with features designed to make package management and environment 
 
   The lookup reads only the synced registries, so it answers at once and offline. Hooks for bash, zsh, fish, PowerShell and elvish are installed in `/usr/share/zoi/`; ZoiOS distributions such as Parlex Linux load them for bash and zsh, and fish loads its own from `vendor_functions.d`. Elsewhere, source the one for your shell:
 
-  | Shell      | Add to                         | Line                                              |
-  | ---------- | ------------------------------ | ------------------------------------------------- |
-  | bash       | `~/.bashrc`                    | `. /usr/share/zoi/command-not-found.bash`         |
-  | zsh        | `~/.zshrc`                     | `. /usr/share/zoi/command-not-found.zsh`          |
-  | fish       | (loaded by itself)             |                                                   |
-  | PowerShell | `$PROFILE`                     | `. /usr/share/zoi/command-not-found.ps1`          |
-  | elvish     | `~/.config/elvish/rc.elv`      | `use zoi-command-not-found`                       |
+  | Shell      | Add to                    | Line                                      |
+  | ---------- | ------------------------- | ----------------------------------------- |
+  | bash       | `~/.bashrc`               | `. /usr/share/zoi/command-not-found.bash` |
+  | zsh        | `~/.zshrc`                | `. /usr/share/zoi/command-not-found.zsh`  |
+  | fish       | (loaded by itself)        |                                           |
+  | PowerShell | `$PROFILE`                | `. /usr/share/zoi/command-not-found.ps1`  |
+  | elvish     | `~/.config/elvish/rc.elv` | `use zoi-command-not-found`               |
 
   Elvish has no handler for missing commands: its hook names the package after Elvish reports the error, and the command is run again by hand once installed. `ZOI_COMMAND_NOT_FOUND=list` only names the package, `=off` turns the handler off.
 

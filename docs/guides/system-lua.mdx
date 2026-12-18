@@ -53,13 +53,13 @@ Files that administrators also edit keep their own content: in `/etc/hosts` and 
 
 Configures the system bootloader.
 
-| Field     | Type     | Description                                                                                                                        |
-| :-------- | :------- | :--------------------------------------------------------------------------------------------------------------------------------- |
-| `type`    | `string` | `"systemd-boot"`, `"grub2"` or `"limine"`. Optional: when unset the bootloader is detected.                                        |
-| `efi_dir` | `string` | Where the EFI system partition (or Limine's FAT `/boot`) is mounted, e.g. `"/boot"` or `"/boot/efi"`. Optional: probed when unset. |
-| `timeout` | `number` | Boot menu timeout in seconds. Optional: when unset the bootloader's own setting is kept.                                           |
-| `uki`     | `boolean`| Boot unified kernel images instead of separate kernel and initramfs entries (`systemd-boot` only). Optional: `false` when unset.     |
-| `xbootldr_dir` | `string` | Where an extended boot loader partition (XBOOTLDR) is mounted, e.g. `"/boot"` (`systemd-boot` only). Optional.             |
+| Field          | Type      | Description                                                                                                                        |
+| :------------- | :-------- | :--------------------------------------------------------------------------------------------------------------------------------- |
+| `type`         | `string`  | `"systemd-boot"`, `"grub2"` or `"limine"`. Optional: when unset the bootloader is detected.                                        |
+| `efi_dir`      | `string`  | Where the EFI system partition (or Limine's FAT `/boot`) is mounted, e.g. `"/boot"` or `"/boot/efi"`. Optional: probed when unset. |
+| `timeout`      | `number`  | Boot menu timeout in seconds. Optional: when unset the bootloader's own setting is kept.                                           |
+| `uki`          | `boolean` | Boot unified kernel images instead of separate kernel and initramfs entries (`systemd-boot` only). Optional: `false` when unset.   |
+| `xbootldr_dir` | `string`  | Where an extended boot loader partition (XBOOTLDR) is mounted, e.g. `"/boot"` (`systemd-boot` only). Optional.                     |
 
 ```lua
 bootloader({
