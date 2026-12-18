@@ -213,8 +213,6 @@ impl Runner {
         contents: &str,
         mode: u32
     ) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
         let verb = if self.dry_run { "would write" } else { "write" };
         println!("   {} {} ({mode:o})", verb.dimmed(), path.display());
         self.log(&format!("write {} ({mode:o})", path.display()));
@@ -226,7 +224,16 @@ impl Runner {
         }
         std::fs::write(path, contents)
             .with_context(|| format!("writing {}", path.display()))?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        // The installer runs on Linux; elsewhere (it is built for every
+        // platform with the workspace) the mode is only logged.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                path,
+                std::fs::Permissions::from_mode(mode)
+            )?;
+        }
         Ok(())
     }
 

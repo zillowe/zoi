@@ -1073,20 +1073,22 @@ impl InstallConfig {
     }
 }
 
-/// Writes `contents` to `path`, readable and writable by its owner only.
+/// Writes `contents` to `path`, readable and writable by its owner only
+/// (on Unix: elsewhere the file gets the directory's default permissions).
 ///
 /// # Errors
 ///
 /// Returns an error if the file cannot be written.
 pub fn write_private(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
         .open(path)
         .with_context(|| format!("writing {}", path.display()))?;
     file.write_all(contents.as_bytes())?;
@@ -1277,6 +1279,8 @@ mod tests {
         assert!(all.contains("unified kernel images need systemd-boot"));
     }
 
+    // It checks the credentials' Unix permissions too.
+    #[cfg(unix)]
     #[test]
     fn configuration_round_trips_through_json() {
         use std::os::unix::fs::PermissionsExt;
