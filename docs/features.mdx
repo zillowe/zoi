@@ -227,6 +227,7 @@ These options can be used with any command:
 - `--root <DIR>`: Operate on a different root directory (sysroot).
 - `--offline`: Do not attempt to connect to the network.
 - `--pkg-dir <DIR>`: Additional directory to search for `.zpa` archives.
+- `--archives <DIR>`: Install offline from an [offline package set](/docs/zds/zoi/zoios#offline-installation) (or a folder of `.zpa` archives): implies `--offline`, uses the set's verified registries as the package database, and lists every missing package before installing anything.
 
 ---
 
@@ -299,21 +300,27 @@ Enter a development shell for the current project. This command reads `zoi.lua`,
 
 ---
 
-### `zoi download <package>`
+### `zoi download <packages>...`
 
 (alias: `dl`)
 
-Downloads the binary archive (`.zpa`) or source bundle (`.zsa`) for a package without installing it. By default the file is saved to Zoi's archive cache.
+Downloads the binary archive (`.zpa`) or source bundle (`.zsa`) of packages without installing them. By default each file is saved to Zoi's archive cache.
 
 **Arguments:**
 
-- `<package>`: Package name, `@repo/name`, local `.pkg.lua` path, or URL.
+- `<packages>...`: Package names, `@repo/name`, local `.pkg.lua` paths, or URLs.
 
 **Options:**
 
 - `--archive`: Download the binary archive (`.zpa`). This is the default.
-- `--source`: Download the source bundle (`.zsa`). Cannot be combined with `--archive`.
-- `-o`, `--output-dir <DIR>`: Directory to save the downloaded file to instead of the archive cache.
+- `--source`: Download the source bundle (`.zsa`). Cannot be combined with `--archive` or `--deps`.
+- `-o`, `--output-dir <DIR>`: Directory to save the downloaded files to instead of the archive cache.
+- `--deps`: Download everything installing the packages needs: their whole dependency closure, resolved as `zoi install` resolves it (sub-packages, version constraints, recommends unless `--no-recommends`), each archive downloaded and verified (hash and signature) as an install does, then copied with its `.sig` into the output directory (default: the current directory). A package with no pre-built archive is reported as an error, since it could not be installed offline.
+- `--for <parlex|zoios>`: With `--deps`, resolve for a fresh ZoiOS system instead of this machine: in an empty root that identifies as ZoiOS, as `zoi system distro build` resolves, so this machine's libraries (host compatibility) and installed packages satisfy nothing, in the system scope.
+- `--distro <parlex|FILE>`: With `--deps`, also download what an installation of the distribution may need: base packages, kernels, the profile (`--profile <NAME>`, repeatable; default its default one), every installer choice's packages (filesystems, bootloaders, encryption, LVM, RAID, networking) and all firmware. Implies `--for`; packages may then be omitted.
+- `--platform <PLATFORM>`: Only this machine's platform is supported for now.
+- `--scope <user|system>`: The scope to resolve for.
+- `--db <DIR>`: Resolve with the [offline package set](/docs/zds/zoi/zoios#offline-installation) at `DIR`, download into its `archives/` directory, and record the archives in its manifest.
 
 Without `-o`, an archive already in the cache is not downloaded again.
 
@@ -937,6 +944,7 @@ Indexing is incremental: a recipe that has not changed since the last sync is le
 - `--local`: Sync registries to the project's local `.zoi/pkgs/db/` using revisions from `zoi.lua`. A registry in a local directory is cloned (or, if it is not a Git repository, copied) into the project, so checking out the project's revision never moves your own checkout.
 - `--frozen`: Sync using revisions from `zoi.lock` instead of `zoi.lua`. Requires `--local`.
 - `--scope <user|system>`: The scope to sync the registries to. Cannot be combined with `--local`.
+- `--output <DIR>`: Sync into an [offline package set](/docs/zds/zoi/zoios#offline-installation) at `DIR` instead of this machine's database, which stays untouched, as do its keyring and configuration: the registries go to `DIR/db` (each `.zrepo` snapshot with its verified signature, or its Git clone), their keys to `DIR/keys`, and the manifest to `DIR/zoi-offline.json`. Cannot be combined with `--local`, `--scope` or `--force`.
 
 **Subcommands:**
 

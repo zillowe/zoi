@@ -77,6 +77,17 @@ These options may appear before any command.
 *--pkg-dir*=_DIR_::
   Additional directory to search for .zpa archives. Repeatable.
 
+*--archives*=_DIR_::
+  Install offline from _DIR_: an offline package set (made with
+  *zoi sync --output* and *zoi download --deps*), whose registries are
+  verified against the keys this machine trusts them by and then used as
+  the package database, or a plain folder of .zpa archives. Implies
+  *--offline*; archives are looked for there first, each verified by its
+  signature (embedded, or the .sig beside it) as online. Missing packages
+  are listed all at once before anything is installed. Also taken by
+  *zoi system distro build*, which seeds the target's database from the
+  set.
+
 *--no-recommends*::
   Leave out recommended packages (*recommends*) and supplements. Also set
   by *ZOI_NO_RECOMMENDS=1*.
@@ -229,12 +240,32 @@ updates (requires *--all*).
   Remove packages that were installed as dependencies and are no longer
   needed.
 
-*download*, *dl* _PACKAGE_ [_OPTIONS_]::
-  Download a package archive or source bundle without installing it.
+*download*, *dl* _PACKAGES_... [_OPTIONS_]::
+  Download package archives or source bundles without installing them.
 +
 *--archive*:: Download the .zpa archive (default). *--source*:: Download
 the .zsa source bundle instead. *-o*, *--output-dir*=_DIR_:: Directory to
-write the download to.
+write the downloads to.
+*--deps*:: Download everything installing the packages needs: the whole
+dependency closure, resolved as *zoi install* resolves it (sub-packages,
+version constraints, recommends unless *--no-recommends*), every archive
+downloaded and verified as an install verifies it, then copied with its
+signature into the output directory (default: the current directory).
+Packages with no pre-built archive are listed as an error.
+*--for* _DISTRO_:: Resolve for a fresh system of a ZoiOS distribution
+(*parlex*, *zoios*) instead of this machine: in an empty root that
+identifies as ZoiOS, as *zoi system distro build* resolves, so neither this
+machine's libraries (host compatibility) nor its installed packages
+satisfy anything, in the system scope, with no other package manager.
+*--distro* _parlex_|_FILE_:: Also download what an installation of the
+distribution may need: its base packages, kernels, profile (*--profile*,
+repeatable; default its default one), every installer feature's packages
+(filesystems, bootloaders, encryption, LVM, RAID, networking) and all
+firmware. Implies *--for*. Packages may then be omitted.
+*--platform* _PLATFORM_:: Only this machine's platform is supported.
+*--scope* _user_|_system_:: The scope to resolve for.
+*--db* _DIR_:: Resolve with the offline package set at _DIR_ (verified
+first), download into its _archives/_ and record them in its manifest.
 
 *clone* _PACKAGE_ [_LOCATION_]::
   Clone the upstream git repository of a package, optionally into
@@ -435,6 +466,11 @@ back to other mirrors (or from a snapshot to the Git repository) if the
 default one fails, for this sync only. *--no-pm*:: Skip detecting the
 installed package managers (recorded in the cache, never in the
 configuration).
+*--output*=_DIR_:: Sync into the offline package set _DIR_ instead of
+this machine's database, which is left untouched, as are its keyring and
+configuration: the registries into _DIR/db_ (each .zrepo snapshot with
+its verified signature, or the Git clone), their keys into _DIR/keys_, and
+_DIR/zoi-offline.json_. Not with *--local*, *--scope*, *--force*.
 *--force*:: Force a fresh clone. *--full-history*:: Clone registries
 with their full Git history (and deepen shallow clones) instead of only
 the latest commit; `--pure` builds use it to find a package's last
