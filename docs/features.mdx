@@ -562,7 +562,7 @@ The argument is a package (`zoi man @core/acl`, `zoi man 7zip`) or a page, with 
 
 - **Installed packages:** the pages come from the package's installed files; compressed pages (`.gz`, `.zst`) are read too.
 - **Viewing:** pages are opened with `man`; pages that only exist as the registry's rendered HTML are laid out as `man` lays out pages, bold and underlined text included, in the pager `man` uses (`$MANPAGER`, `$PAGER`, else `less`).
-- **Packages that are not installed:** the registry says which package ships a page (its `man-index.json`, synced with it), and the page comes from the registry: the rendered pages its CI publishes next to each archive (`<archive>.zpa.man.json.gz`, the same ones the website's man page viewer shows), or, for archives built before those were published, the archive itself. This needs the network.
+- **Packages that are not installed:** the registry says which package ships a page (its `man-index.json`, synced with it), and the page comes from the registry: the rendered pages its CI publishes next to each archive (`<archive>.zpa.man.json.gz`, the same ones the website's [man page viewer](/zds/zoidberg/man) shows), or, for archives built before those were published, the archive itself. This needs the network.
 
 **Options:**
 
