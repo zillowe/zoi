@@ -26,6 +26,8 @@ pub mod hardware;
 pub mod install;
 /// Partitioning by hand in cfdisk, and giving the partitions a use.
 pub mod manual;
+/// Installing offline, from a package set on a volume.
+pub mod offline;
 /// GPT partition types.
 pub mod parttype;
 /// What an installation will do, and the checks before it starts.

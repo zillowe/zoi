@@ -458,14 +458,27 @@ pub fn install(
         distro.name
     ));
 
-    runner.stage("Syncing the package registries");
-    for url in distro.registries.iter().chain(config.registries.iter()) {
-        // Already added is fine.
-        if let Err(e) = runner.run(zoi, &["sync", "add", url]) {
-            runner.note(&format!("{e}"));
+    // Offline, the package set brings the registries (verified by Zoi when
+    // the build opens it) and the archives: the network is never used.
+    let offline = if let Some(spec) = &config.offline_packages {
+        runner.stage("Using the offline package set");
+        let dir = crate::offline::resolve(runner, spec)?;
+        runner.note(&format!(
+            "installing offline from {}; the network is not used",
+            dir.display()
+        ));
+        Some(dir.to_string_lossy().into_owned())
+    } else {
+        runner.stage("Syncing the package registries");
+        for url in distro.registries.iter().chain(config.registries.iter()) {
+            // Already added is fine.
+            if let Err(e) = runner.run(zoi, &["sync", "add", url]) {
+                runner.note(&format!("{e}"));
+            }
         }
-    }
-    runner.run(zoi, &["sync"])?;
+        runner.run(zoi, &["sync"])?;
+        None
+    };
 
     if !runner.dry_run() {
         std::fs::create_dir_all(&target)?;
@@ -499,19 +512,21 @@ pub fn install(
     }
 
     runner.stage(&format!("Installing {}", distro.name));
-    runner.run(
-        zoi,
-        &[
-            "--yes",
-            "system",
-            "distro",
-            "build",
-            "--target",
-            &target_str,
-            "--config",
-            &system_lua.to_string_lossy()
-        ]
-    )?;
+    let system_lua_str = system_lua.to_string_lossy();
+    let mut build = vec!["--yes"];
+    if let Some(dir) = &offline {
+        build.extend(["--archives", dir.as_str()]);
+    }
+    build.extend([
+        "system",
+        "distro",
+        "build",
+        "--target",
+        &target_str,
+        "--config",
+        &system_lua_str
+    ]);
+    runner.run(zoi, &build)?;
 
     if let Some(conf) = &layout.md_conf {
         // After the build: mdadm's package brings a commented example.
@@ -711,6 +726,62 @@ mod tests {
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
+    }
+
+    /// Offline, nothing is synced and the build installs from the set.
+    #[test]
+    fn a_dry_run_installs_offline_from_a_package_set() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
+            device: "/dev/vdz".to_string(),
+            filesystem: crate::config::Filesystem::Ext4,
+            separate_home: false,
+            root_size_gib: 40,
+            encrypt: false,
+            compress: true,
+            lvm: false,
+            unlock: crate::config::Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
+        }));
+        config.bootloader = Some(crate::config::BootloaderConfig {
+            kind: crate::config::Bootloader::Grub,
+            removable: false,
+            timeout: None,
+            uki: false
+        });
+        config.offline_packages = Some("LABEL=PARLEX-PKGS/set".to_string());
+        let credentials = Credentials {
+            root_password_hash: Some("$y$x".to_string()),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(&dir.path().join("log")));
+        install(
+            &mut runner,
+            &distro,
+            &config,
+            &credentials,
+            &Options {
+                target: dir.path().join("mnt"),
+                zoi: "zoi".to_string(),
+                uefi: false
+            }
+        )
+        .expect("dry run");
+        let log = std::fs::read_to_string(dir.path().join("log/install.log"))
+            .expect("log");
+        for step in [
+            "Using the offline package set",
+            "would mount the volume labelled PARLEX-PKGS",
+            "$ zoi --yes --archives /run/zoios-installer/pkgs/PARLEX-PKGS/set \
+             system distro build --target"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        assert!(!log.contains("$ zoi sync"), "no network\n{log}");
     }
 
     /// LVM on LUKS: one physical volume in the LUKS volume, and the root

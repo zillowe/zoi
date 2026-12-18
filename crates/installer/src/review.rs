@@ -353,6 +353,9 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
         },
         None => {}
     }
+    if let Some(spec) = &config.offline_packages {
+        found.extend(offline_findings(spec));
+    }
     // systemd-boot on BIOS is one of the configuration's problems
     // (InstallConfig::problems), checked before these.
     if let Some(boot) = bootloader
@@ -368,6 +371,37 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
         ));
     }
     found
+}
+
+/// What is wrong with installing offline from `spec` (see
+/// [`crate::offline`]).
+fn offline_findings(spec: &str) -> Vec<Finding> {
+    if spec.starts_with("LABEL=") {
+        return vec![Finding::warning(format!(
+            "the packages are on the volume {spec}, mounted when installing: \
+             keep it plugged in"
+        ))];
+    }
+    match crate::offline::inspect(Path::new(spec)) {
+        None => vec![Finding::error(format!(
+            "{spec} holds neither an offline package set nor package \
+             archives: choose another folder"
+        ))],
+        Some(candidate) => {
+            let platform = zoi_core::utils::get_platform().unwrap_or_default();
+            let mut found = Vec::new();
+            if let Err(e) = crate::offline::check(&candidate, &platform) {
+                found.push(Finding::error(format!("{e:#}")));
+            }
+            if candidate.manifest.is_none() {
+                found.push(Finding::warning(format!(
+                    "{spec} has archives but no database: the live system's \
+                     synced registries must have their versions"
+                )));
+            }
+            found
+        }
+    }
 }
 
 /// Checks that `device` is a disk the installation can erase, adding
@@ -1011,6 +1045,15 @@ pub fn review(
     );
     let mut software = vec![
         format!("Distribution: {}", distro.name),
+        match &config.offline_packages {
+            Some(spec) => format!(
+                "Packages: OFFLINE, from {spec} (verified registries and \
+                 archives there; the network is not used)"
+            ),
+            None => "Packages: downloaded from the registries (needs the \
+                     network)"
+                .to_string()
+        },
         format!("Profile: {profile}"),
         format!("Additional packages: {}", list_or_none(&config.packages)),
     ];
@@ -1467,6 +1510,36 @@ mod tests {
         ] {
             assert!(text.contains(wanted), "{wanted}\n{text}");
         }
+    }
+
+    #[test]
+    fn an_offline_install_is_checked_and_shown() {
+        let (distro, mut config, machine) = setup();
+        let set = tempfile::tempdir().expect("tempdir");
+        config.offline_packages =
+            Some(set.path().to_string_lossy().into_owned());
+        let found = preflight(&config, &machine);
+        assert!(
+            found.iter().any(|f| f.text.contains("neither an offline")),
+            "{found:?}"
+        );
+        std::fs::write(set.path().join("a-1-1.zpa"), "x").expect("archive");
+        let found = preflight(&config, &machine);
+        assert!(!has_errors(&found), "{found:?}");
+        assert!(found.iter().any(|f| f.text.contains("no database")));
+        let text =
+            review(&config, &Credentials::default(), &distro, &machine).text();
+        assert!(text.contains("Packages: OFFLINE, from"), "{text}");
+        config.offline_packages = Some("LABEL=PARLEX-PKGS".to_string());
+        assert!(
+            preflight(&config, &machine)
+                .iter()
+                .any(|f| f.text.contains("keep it plugged in"))
+        );
+        config.offline_packages = None;
+        let text =
+            review(&config, &Credentials::default(), &distro, &machine).text();
+        assert!(text.contains("downloaded from the registries"), "{text}");
     }
 
     #[test]

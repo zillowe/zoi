@@ -89,7 +89,12 @@ pub struct InstallConfig {
     /// Shell commands run inside the new system once it is installed, in
     /// order (archinstall's `custom_commands`).
     #[serde(default)]
-    pub custom_commands: Vec<String>
+    pub custom_commands: Vec<String>,
+    /// Install offline from this package set (or folder of archives): a
+    /// path, or `LABEL=<label>[/<subdirectory>]` (see
+    /// [`crate::offline`]). Unset downloads from the registries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_packages: Option<String>
 }
 
 /// The current configuration version.
@@ -799,7 +804,8 @@ impl InstallConfig {
             services: Vec::new(),
             registries: Vec::new(),
             snapshots: None,
-            custom_commands: Vec::new()
+            custom_commands: Vec::new(),
+            offline_packages: None
         }
     }
 
@@ -992,6 +998,14 @@ impl InstallConfig {
             && distro.profile(&self.profile).is_none()
         {
             problems.push(format!("there is no profile '{}'", self.profile));
+        }
+        if let Some(spec) = &self.offline_packages
+            && !crate::offline::valid_spec(spec)
+        {
+            problems.push(format!(
+                "'{spec}' names no package folder: give an absolute path, or \
+                 LABEL=<label>[/<folder>]"
+            ));
         }
         if let Some(kernel) = &self.kernel
             && distro.kernel(kernel).is_none()

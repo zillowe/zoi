@@ -152,7 +152,9 @@ fails, the target is left mounted to look at.
   *snapshots* (optional: *upgrades*, *auto*, *apply-only* or *off*, written
   as the *snapshots* setting of the new system's _/etc/zoi/config.yaml_ when
   _/_ is btrfs with _/.snapshots_; unset keeps Zoi's default) and
-  *custom_commands* (shell command lines run in order inside the new system,
+  *offline_packages* (optional: install offline from this package set, an
+  absolute path or `LABEL=<label>[/<folder>]`, see *Offline
+  installation*), *custom_commands* (shell command lines run in order inside the new system,
   as root, after the bootloader is installed; the first that fails stops the
   installation).
 +
@@ -217,6 +219,22 @@ once the packages' hooks have run; others are created.
 
 An installation needs a disk setup, a bootloader, and a root password or a
 user who may use sudo.
+
+== Offline installation
+
+The *Packages from* choice installs from an offline package set instead
+of the network: a folder made on any machine with Zoi by *zoi sync
+--output* and *zoi download --deps --db* (see *zoi*(1)), for example on a
+USB stick next to the ISO. The installer lists the sets (a folder with
+_zoi-offline.json_) and folders of archives it finds on mounted volumes,
+and on volumes labelled *PARLEX-PKGS*, which it mounts read-only under
+_/run/zoios-installer/pkgs_ to look. The chosen folder is passed to *zoi
+system distro build --archives*: no registry is synced and the network is
+never waited for; Zoi verifies the set's registries against the keys built
+into it (or configured), installs only from its archives, and lists every
+missing package before installing anything. The review says the install is
+offline and from where. In *zoios-install.json* it is *offline_packages*, a
+path or `LABEL=PARLEX-PKGS/<folder>` (mounted when installing).
 
 == Partitioning manually
 

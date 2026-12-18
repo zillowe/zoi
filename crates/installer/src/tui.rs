@@ -600,6 +600,8 @@ enum Item {
     Network,
     /// Extra packages.
     Packages,
+    /// Where the packages come from: the network, or an offline set.
+    PackageSource,
     /// Time zone.
     Timezone,
     /// NTP.
@@ -770,6 +772,7 @@ impl Guided<'_> {
             Item::Profile,
             Item::Network,
             Item::Packages,
+            Item::PackageSource,
             Item::Timezone,
             Item::Ntp,
             Item::Firmware,
@@ -933,6 +936,13 @@ impl Guided<'_> {
                 } else {
                     c.packages.join(" ")
                 }
+            ),
+            Item::PackageSource => (
+                "Packages from",
+                c.offline_packages.as_ref().map_or_else(
+                    || "the network (the registries)".to_string(),
+                    |spec| format!("offline: {spec}")
+                )
             ),
             Item::Timezone => ("Timezone", c.timezone.clone()),
             Item::Ntp => (
@@ -1280,6 +1290,7 @@ impl Guided<'_> {
                         list.split_whitespace().map(String::from).collect();
                 }
             }
+            Item::PackageSource => self.edit_package_source(screen)?,
             Item::Timezone => {
                 let options = timezones();
                 let current = options
@@ -2162,6 +2173,68 @@ impl Guided<'_> {
         Ok(select(screen, "Unlocking at boot", "", &options, 0)?
             .and_then(|i| kinds.get(i).copied())
             .unwrap_or(Unlock::Passphrase))
+    }
+
+    /// Chooses where the packages come from: the registries over the
+    /// network, or an offline package set found on a volume (or named).
+    fn edit_package_source(&mut self, screen: &mut Screen) -> Result<()> {
+        let candidates = crate::offline::detect(&self.target);
+        let mut options =
+            vec!["The network: download from the registries".to_string()];
+        options.extend(
+            candidates
+                .iter()
+                .map(|c| format!("Offline: {}", c.describe()))
+        );
+        options.push(
+            "Offline: another folder, or LABEL=<volume label>[/<folder>]"
+                .to_string()
+        );
+        let help = format!(
+            "Offline install (packages from a folder or USB stick): a package \
+             set made with 'zoi sync --output' and 'zoi download --deps --db' \
+             on any machine with Zoi. Volumes labelled {} are looked at too.",
+            crate::offline::LABEL
+        );
+        let Some(i) = select(screen, "Packages from", &help, &options, 0)?
+        else {
+            return Ok(());
+        };
+        if i == 0 {
+            self.config.offline_packages = None;
+            return Ok(());
+        }
+        let spec = if let Some(candidate) = candidates.get(i - 1) {
+            let platform = zoi_core::utils::get_platform().unwrap_or_default();
+            if let Err(e) = crate::offline::check(candidate, &platform) {
+                message(screen, "Packages from", &format!("{e:#}"))?;
+                return Ok(());
+            }
+            candidate.path.to_string_lossy().into_owned()
+        } else {
+            let Some(typed) = input(
+                screen,
+                "Package folder",
+                "An absolute path, or LABEL=<label>[/<folder>] for a volume \
+                 mounted when installing.",
+                self.config.offline_packages.as_deref().unwrap_or_default(),
+                false
+            )?
+            else {
+                return Ok(());
+            };
+            typed.trim().to_string()
+        };
+        if !crate::offline::valid_spec(&spec) {
+            message(
+                screen,
+                "Packages from",
+                &format!("'{spec}' is neither an absolute path nor LABEL=...")
+            )?;
+            return Ok(());
+        }
+        self.config.offline_packages = Some(spec);
+        Ok(())
     }
 
     /// Adds and removes the commands run in the new system after installing.
