@@ -4994,6 +4994,7 @@ version = "1.37.2"
 dependencies = [
  "anyhow",
  "colored",
+ "flate2",
  "git2",
  "indicatif",
  "rayon",

@@ -329,7 +329,31 @@ pub fn locate_file_lists(
 ///
 /// Returns an error if they cannot be fetched or read, or do not match.
 fn read_file_lists(location: &FileListsLocation) -> Result<FileLists> {
-    let limit = location.size.min(MAX_FILELISTS_BYTES);
+    let bytes = fetch_verified(location, MAX_FILELISTS_BYTES)?;
+    decode_file_lists(&bytes)
+}
+
+/// Reads the file at `location` (a URL or a local path, see
+/// [`locate_file_lists`]), at most `max` bytes, checking its size and
+/// SHA-512 against what the registry tree gives. Used for every file a
+/// registry publishes outside its tree and names from it: file lists, the
+/// `AppStream` catalog and its icons.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be fetched or read, or does not match.
+pub(crate) fn fetch_verified(
+    location: &FileListsLocation,
+    max: u64
+) -> Result<Vec<u8>> {
+    if location.size > max {
+        return Err(anyhow!(
+            "{} is {} bytes, more than the {max} accepted",
+            location.location,
+            location.size
+        ));
+    }
+    let limit = location.size;
     let bytes = if location.location.starts_with("http://")
         || location.location.starts_with("https://")
     {
@@ -360,11 +384,11 @@ fn read_file_lists(location: &FileListsLocation) -> Result<FileLists> {
         || !zoi_core::hash::bytes_match_digest(&bytes, &digest)
     {
         return Err(anyhow!(
-            "{} does not match the digest the registry index gives",
+            "{} does not match the digest the registry gives",
             location.location
         ));
     }
-    decode_file_lists(&bytes)
+    Ok(bytes)
 }
 
 /// Decompresses and parses a file-lists file.

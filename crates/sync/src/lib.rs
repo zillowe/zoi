@@ -25,6 +25,7 @@ use zoi_db as db;
 use zoi_install::util as install_util;
 use zoi_lua::parser as lua_parser;
 
+pub mod appstream;
 pub mod index;
 pub mod offline_set;
 pub mod zrepo;
@@ -2911,6 +2912,15 @@ pub fn run(
 
     let mut user_config = config::read_user_config()?;
     let mut needs_config_update = false;
+    // Every registry configured, by handle, and those synced now: the
+    // AppStream catalogs of the first are kept, those of the second
+    // installed.
+    let configured_handles: Vec<String> = registries_to_sync
+        .iter()
+        .map(|(reg, _)| reg.handle.clone())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let mut synced_handles: Vec<String> = Vec::new();
 
     if !registries_to_sync.is_empty() {
         println!("{} Syncing registries...", "::".bold().blue());
@@ -2937,6 +2947,7 @@ pub fn run(
 
         for res in results {
             let (reg, changed, is_default) = res?;
+            synced_handles.push(reg.handle.clone());
             if !changed {
                 continue;
             }
@@ -3002,6 +3013,15 @@ pub fn run(
     if needs_config_update {
         config::write_user_config(&user_config)?;
     }
+
+    // What software centers show about the registries' applications.
+    appstream::sync_catalogs(
+        &db_root,
+        &synced_handles,
+        &configured_handles,
+        effective_scope,
+        verbose
+    );
 
     let _ = config::sync_remote_policy();
 

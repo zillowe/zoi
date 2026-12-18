@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<components version="1.0" origin="zoidberg">
+  <component type="desktop-application">
+    <id>org.gnome.TextEditor</id>
+    <name>Text Editor</name>
+    <summary>Edit text files</summary>
+    <project_license>GPL-3.0-or-later</project_license>
+    <categories>
+      <category>Utility</category>
+      <category>TextEditor</category>
+    </categories>
+    <launchable type="desktop-id">org.gnome.TextEditor.desktop</launchable>
+    <icon type="cached" width="64" height="64">org.gnome.TextEditor.png</icon>
+    <icon type="cached" width="128" height="128">org.gnome.TextEditor.png</icon>
+    <pkgname>gnome-text-editor</pkgname>
+  </component>
+  <component type="addon">
+    <id>org.linux_audit.Plugins</id>
+    <extends>org.linux_audit.Audit</extends>
+    <name>Audit dispatcher plugins</name>
+    <summary>Plugins for the audit event dispatcher</summary>
+    <pkgname>audit:plugins</pkgname>
+  </component>
+</components>

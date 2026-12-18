@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 colored.workspace = true
+flate2.workspace = true
 git2.workspace = true
 indicatif.workspace = true
 rayon.workspace = true

@@ -598,3 +598,43 @@ A client syncing a registry with an index for its platform:
 - downloads the file lists only when a command needs them (`zoi provides`, `zoi search --files`, `zoi man`), checking them against the digest in the index.
 
 Registries without an index, and clients that do not know it, work as before. See the [format](/docs/zds/zoi/specs#7-indexplatformjsonl-published-index).
+
+## Publishing an AppStream Catalog
+
+GNOME Software, KDE Discover and other software centers do not show packages: they show AppStream catalog data (names, summaries, icons, screenshots and categories of applications, and fonts, codecs and add-ons), whose components name the package that installs them (`<pkgname>`). They install that package through PackageKit, which on ZoiOS is `zoid`. A registry publishes a catalog for them the way it publishes its file lists: a pointer in its tree names the files, which are stored anywhere.
+
+`appstream/catalog.json` (or `appstream/<platform>.json`, preferred by clients of that platform):
+
+```json
+{
+  "format": 1,
+  "origin": "zoidberg",
+  "platform": "linux-amd64",
+  "generator": "appstreamcli 1.1.3",
+  "catalog": {
+    "url": "https://example.com/appstream/zoidberg-84b1e8b5c0da92f6.xml.gz",
+    "sha512": "84b1e8b5…",
+    "size": 1048576
+  },
+  "icons": {
+    "url": "https://example.com/appstream/zoidberg-icons-00b6fbcd90d1da80.tar.gz",
+    "sha512": "00b6fbcd…",
+    "size": 4194304
+  }
+}
+```
+
+- `catalog` is AppStream catalog XML, gzip-compressed, whose root element is `<components origin="…">`. `icons` is optional: a gzip-compressed tarball of the cached icons the catalog names, `<size>/<file>.png` (`64x64/org.gnome.TextEditor.png`, `128x128@2/…`) and nothing else. Either can be a `path` in the tree instead of a `url`.
+- `origin` must be the registry's handle, in the pointer and in the catalog. AppStream finds a component's cached icons under `icons/<origin>/`, so this keeps one registry's icons from replacing another's.
+- `<pkgname>` must be the package as Zoi's PackageKit backend names it: the package name (`gnome-text-editor`), or `name:sub` for files a sub-package installs (`audit:plugins`). That is what the software center resolves and installs, and how it tells that the application is installed.
+- Other keys are ignored by clients; generators can keep their own state there (Zoidberg records which archive each package's components came from, to compose only what changed).
+
+Compose the catalog with `appstreamcli compose` (AppStream's compose add-on) on the unpacked files of each archive that ships MetaInfo (`usr/share/metainfo/*.metainfo.xml`), with `--origin <handle>`, then set each component's `<pkgname>` and merge them. Zoidberg does this in CI, after its index is updated: see `scripts/appstream-catalog.sh` and the `appstream-catalog` job in its `.gitlab-ci.yml`. Commit the pointer like `index/`, so the commit or snapshot signature covers it.
+
+On `zoi sync`, run as root (or by `zoid`, or into a sysroot), each registry's catalog is:
+
+- downloaded only when the pointer changed, and checked against its size and SHA-512; a catalog whose origin is not the registry's handle is refused, and so is an icons tarball holding anything but `<size>/<file>.png`;
+- installed as `/var/lib/swcatalog/xml/zoi-<handle>.xml.gz`, with its icons in `/var/lib/swcatalog/icons/<handle>/`, where AppStream looks for catalog data downloaded at run time;
+- removed when the registry stops publishing one or is removed (`zoi sync remove`).
+
+AppStream's cache is then refreshed (`appstreamcli refresh-cache --force`) when `appstreamcli` is installed. A failure is reported as a warning and leaves the installed catalog as it was; it never fails the sync. AppStream reads no per-user catalog location, so a user-scope sync installs none.

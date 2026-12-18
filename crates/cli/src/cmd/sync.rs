@@ -245,9 +245,34 @@ pub fn add_registry(handle_or_url: &str) -> Result<()> {
 ///
 /// Returns an error if the registry cannot be removed from the configuration.
 pub fn remove_registry(handle: &str) -> Result<()> {
+    // The handle of the registry named by handle or URL, for its AppStream
+    // catalog.
+    let removed_handle = pkg::config::read_config().ok().and_then(|config| {
+        config
+            .added_registries
+            .into_iter()
+            .find(|r| r.handle == handle || r.url == handle)
+            .map(|r| r.handle)
+            .filter(|h| !h.is_empty())
+    });
     pkg::config::remove_added_registry(handle)?;
     let handle_cyan = handle.cyan();
     println!("Registry '{handle_cyan}' removed.");
+    if let Some(removed) = removed_handle
+        && zoi_sync::appstream::applies(pkg::utils::default_db_scope())
+    {
+        match zoi_sync::appstream::remove_catalog(
+            &zoi_sync::appstream::system_root(),
+            &removed
+        ) {
+            Ok(true) => zoi_sync::appstream::refresh_cache(false),
+            Ok(false) => {}
+            Err(e) => eprintln!(
+                "{} Could not remove its AppStream catalog: {e:#}",
+                "Warning:".yellow()
+            )
+        }
+    }
     Ok(())
 }
 
