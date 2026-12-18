@@ -15,6 +15,26 @@ mod common;
 use openpgp::cert::CertBuilder;
 use openpgp::serialize::SerializeInto;
 
+/// Zoi's keyring in `dir` for one test, back to the default when dropped.
+/// Run as root (as on CI), Zoi keeps its keyring in the system data
+/// directory, which `XDG_DATA_HOME` does not move: without this the tests'
+/// keys, stored under the same names, would meet there.
+struct KeyringGuard;
+
+impl KeyringGuard {
+    /// Points the keyring at `dir`.
+    fn new(dir: &Path) -> Self {
+        pgp::set_pgp_dir_override(Some(dir.to_path_buf()));
+        Self
+    }
+}
+
+impl Drop for KeyringGuard {
+    fn drop(&mut self) {
+        pgp::set_pgp_dir_override(None);
+    }
+}
+
 /// A registry tree with one recipe.
 fn registry_tree(root: &Path, version: &str) {
     fs::create_dir_all(root.join("main/hello")).expect("tree");
@@ -109,6 +129,7 @@ fn write_set(
 fn a_signed_set_opens_into_a_working_database() {
     let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("tempdir");
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
     ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
     ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
     let tree = tmp.path().join("tree");
@@ -142,6 +163,7 @@ fn a_signed_set_opens_into_a_working_database() {
 fn a_set_signed_by_another_key_is_refused() {
     let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("tempdir");
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
     ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
     ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
     let tree = tmp.path().join("tree");
@@ -158,6 +180,7 @@ fn a_set_signed_by_another_key_is_refused() {
 fn a_swapped_snapshot_or_index_is_refused() {
     let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("tempdir");
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
     ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
     ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
     let key = signer(tmp.path(), "testreg-signer");
@@ -207,6 +230,7 @@ fn a_swapped_snapshot_or_index_is_refused() {
 fn an_unsigned_snapshot_of_a_registry_with_authorities_is_refused() {
     let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("tempdir");
+    let _keyring = KeyringGuard::new(&tmp.path().join("pgps"));
     ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
     ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
     let key = signer(tmp.path(), "testreg-signer");
