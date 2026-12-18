@@ -916,16 +916,18 @@ metadata({
     tags = {
       linux = "saas-linux-medium-amd64",
       macos = "saas-macos-medium-amd64",
-    }
+    },
+    timeout = "4h",
   }
 })
 ```
 
 ### Fields
 
-| Field  | Type    | Description                                                                         |
-| ------ | ------- | ----------------------------------------------------------------------------------- |
-| `tags` | `table` | A map of OS names to CI runner tags (e.g. `{ linux = "saas-linux-medium-amd64" }`). |
+| Field     | Type     | Description                                                                                                                                                       |
+| --------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tags`    | `table`  | A map of OS names to CI runner tags (e.g. `{ linux = "saas-linux-medium-amd64" }`).                                                                               |
+| `timeout` | `string` | How long a build job may run, in GitLab's duration syntax (`"4h"`, `"90m"`), for packages that build longer than the default. The runner's maximum still applies. |
 
 ### Cross-Compilation with `ci:` Platform Prefix
 

@@ -54,6 +54,7 @@ LOCATION = {}
 
 ---@class CiConfig
 ---@field tags table<string, string>? Runner tags per OS (e.g. { linux = "saas-linux-medium-amd64" }).
+---@field timeout string? How long a build job may run (e.g. "4h"), when longer than the pipeline's default.
 
 ---@class AlternativeEntry
 ---@field name string Name of the alternative group (e.g. "awk").

@@ -1764,7 +1764,12 @@ pub struct SandboxConfig {
 pub struct CiConfig {
     /// Tags for selecting appropriate CI runners.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tags: Option<HashMap<String, String>>
+    pub tags: Option<HashMap<String, String>>,
+    /// How long a build job may run, in GitLab's duration syntax (`4h`,
+    /// `90m`), for packages that take longer than the pipeline's default.
+    /// The runner's own maximum still applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>
 }
 
 /// The record of an actual package installation on disk.
