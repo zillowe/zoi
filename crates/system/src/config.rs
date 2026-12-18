@@ -76,6 +76,56 @@ pub struct BootloaderConfig {
     pub xbootldr_dir: Option<String>
 }
 
+/// Kernel lockdown (`security({ lockdown = ... })`).
+#[derive(
+    Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Lockdown {
+    /// `integrity` when Secure Boot is on, else none.
+    #[default]
+    Auto,
+    /// No `lockdown=` on the command line.
+    Off,
+    /// `lockdown=integrity`: nothing may modify the running kernel.
+    Integrity,
+    /// `lockdown=confidentiality`: nor read kernel memory.
+    Confidentiality
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+/// The `security({...})` block.
+pub struct SecurityConfig {
+    /// Enforce `AppArmor` (the LSM on the command line, `apparmor.service`
+    /// enabled). Unset: on for Parlex Linux, off elsewhere (see
+    /// [`crate::security::apparmor_default`]).
+    #[serde(default)]
+    pub apparmor: Option<bool>,
+    /// Kernel lockdown. Unset is [`Lockdown::Auto`].
+    #[serde(default)]
+    pub lockdown: Option<Lockdown>
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+/// The `secure_boot({...})` block: see [`crate::secure_boot`].
+pub struct SecureBootConfig {
+    /// Sign the boot chain: `true` requires it (a missing key or a failed
+    /// signature is an error), `false` never signs. Unset signs when a key
+    /// is present, and requires it when the firmware enforces Secure Boot.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Where the db key and certificate are: `"sbctl"` (the default,
+    /// `/var/lib/sbctl/keys/db/db.{key,pem}`) or a directory holding
+    /// `db.key` and `db.pem` (or `db.crt`).
+    #[serde(default)]
+    pub keys: Option<String>,
+    /// Enroll Microsoft's certificates beside the owner's (for option ROMs
+    /// and other systems). Used when the keys are enrolled
+    /// (`sbctl enroll-keys --microsoft`); defaults to true.
+    #[serde(default)]
+    pub microsoft: Option<bool>
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 /// One entry of the `users({...})` block.
 pub struct UserConfig {
@@ -136,6 +186,12 @@ pub struct SystemConfig {
     pub services: HashMap<String, ServiceConfig>,
     /// The `filesystems({...})` block.
     pub filesystems: Vec<FilesystemConfig>,
+    /// The `security({...})` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityConfig>,
+    /// The `secure_boot({...})` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure_boot: Option<SecureBootConfig>,
     /// The Lua source the configuration was read from, kept with each
     /// system generation. `None` for a configuration built in code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +407,46 @@ pub fn load_system_lua<P: AsRef<Path>>(path: P) -> Result<SystemConfig> {
         .set("filesystems", filesystems_fn)
         .map_err(|e| anyhow!(e.to_string()))?;
 
+    let security_data = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let security_state = security_data.clone();
+    let security_fn = lua
+        .create_function(move |lua, table: Table| {
+            let mut data = security_state.lock().map_err(|_| {
+                mlua::Error::runtime(
+                    "system.lua configuration state is poisoned"
+                )
+            })?;
+            *data = Some(
+                lua.from_value::<SecurityConfig>(Value::Table(table))
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
+            );
+            Ok(())
+        })
+        .map_err(|e| anyhow!(e.to_string()))?;
+    lua.globals()
+        .set("security", security_fn)
+        .map_err(|e| anyhow!(e.to_string()))?;
+
+    let secure_boot_data = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let secure_boot_state = secure_boot_data.clone();
+    let secure_boot_fn = lua
+        .create_function(move |lua, table: Table| {
+            let mut data = secure_boot_state.lock().map_err(|_| {
+                mlua::Error::runtime(
+                    "system.lua configuration state is poisoned"
+                )
+            })?;
+            *data = Some(
+                lua.from_value::<SecureBootConfig>(Value::Table(table))
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
+            );
+            Ok(())
+        })
+        .map_err(|e| anyhow!(e.to_string()))?;
+    lua.globals()
+        .set("secure_boot", secure_boot_fn)
+        .map_err(|e| anyhow!(e.to_string()))?;
+
     lua.load(&content)
         .exec()
         .map_err(|e| anyhow!("Failed to execute system.lua: {e}"))?;
@@ -385,6 +481,14 @@ pub fn load_system_lua<P: AsRef<Path>>(path: P) -> Result<SystemConfig> {
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
             .clone(),
         filesystems: filesystems_data
+            .lock()
+            .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
+            .clone(),
+        security: security_data
+            .lock()
+            .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
+            .clone(),
+        secure_boot: secure_boot_data
             .lock()
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
             .clone(),

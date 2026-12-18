@@ -14,8 +14,10 @@
 //!
 //! `ukify` runs inside the system's root, as dracut does, so it reads that
 //! system's `/etc/os-release` (the menu title and sort key) and its own
-//! stub. A Secure Boot key in `/etc/zoi/secure-boot` (as
-//! [`crate::kernel::sign_for_secure_boot`] uses) signs the image.
+//! stub. When the boot chain is signed for Secure Boot
+//! ([`crate::secure_boot::Policy`]) the owner's key signs the image, and
+//! systemd-boot and GRUB boot only these images then (GRUB chainloads
+//! them, so the firmware verifies them).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,14 +49,7 @@ pub fn guest_path(root: &Path, host: &Path) -> PathBuf {
     )
 }
 
-/// A Secure Boot key and certificate, as paths inside the system.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SigningKey {
-    /// The private key.
-    pub key: PathBuf,
-    /// The certificate.
-    pub cert: PathBuf
-}
+pub use crate::secure_boot::SigningKey;
 
 /// The `ukify` arguments building the image of `version` from `kernel` and
 /// `initrd` with `cmdline` into `output` (all paths inside the system),
@@ -92,19 +87,9 @@ pub fn ukify_args(
     args
 }
 
-/// The Secure Boot key of the system under `root`, if it has one.
-fn signing_key(root: &Path) -> Option<SigningKey> {
-    let key = crate::kernel::secure_boot_key(root)?;
-    let cert = root.join("etc/zoi/secure-boot.crt");
-    cert.is_file().then(|| SigningKey {
-        key: guest_path(root, &key),
-        cert: guest_path(root, &cert)
-    })
-}
-
 /// Builds the image of each of `kernels` (with `cmdline`) into `dir` (a
-/// host path under `root`), replacing older ones. Returns the versions
-/// built.
+/// host path under `root`), replacing older ones, signed with `signing`
+/// (paths inside the system) when given. Returns the versions built.
 ///
 /// # Errors
 ///
@@ -114,7 +99,8 @@ pub fn build_ukis(
     root: &Path,
     kernels: &[KernelImage],
     cmdline: &str,
-    dir: &Path
+    dir: &Path,
+    signing: Option<&SigningKey>
 ) -> Result<Vec<String>> {
     if !crate::kernel::has_binary(root, "ukify") {
         bail!(
@@ -126,7 +112,6 @@ pub fn build_ukis(
     fs::create_dir_all(dir).with_context(|| {
         format!("creating {}. Is the ESP mounted?", dir.display())
     })?;
-    let signing = signing_key(root);
     let mut built = Vec::new();
     for kernel in kernels {
         let Some(initrd) = &kernel.initrd else {
@@ -140,7 +125,7 @@ pub fn build_ukis(
             cmdline,
             &kernel.version,
             &guest_path(root, &partial),
-            signing.as_ref()
+            signing
         );
         println!(
             "{} Building the unified kernel image of {}...",

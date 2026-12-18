@@ -32,6 +32,8 @@ pub mod mount;
 pub mod protocol;
 /// Machine-local secret handling.
 pub mod secret;
+pub mod secure_boot;
+pub mod security;
 /// Enabling and disabling system services.
 pub mod service;
 /// Hostname, time zone, locales, keyboard, clock sync, networking and

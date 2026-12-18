@@ -113,6 +113,21 @@ pub trait BootloaderManager {
         None
     }
 
+    /// Lists the unified kernel images of `versions` (built into
+    /// [`BootloaderManager::uki_dir`]) in the menu in place of their
+    /// kernels' entries. By default each kernel's entry is removed: the
+    /// bootloader finds the images by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bootloader configuration cannot be written.
+    fn install_uki_entries(&self, versions: &[String]) -> Result<()> {
+        for version in versions {
+            self.remove_entry(version)?;
+        }
+        Ok(())
+    }
+
     /// Replaces the snapshot entries with `entries` (none removes them
     /// all). They are listed after the kernels, never as the default.
     ///
@@ -240,6 +255,36 @@ impl SystemdBoot {
             .map(|esp| in_root(root, esp).join("loader/entries"))
             .find(|entries| entries.is_dir())
             .map(|entries| Self::new(entries).with_root(root))
+    }
+
+    /// Writes an entry per `(version, image)` booting the EFI executable
+    /// `image` (a host path: a unified kernel image) rather than a kernel
+    /// and initramfs, as GRUB's script reads them ([`grub_script`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an entry cannot be written.
+    pub fn install_efi_entries(
+        &self,
+        images: &[(String, PathBuf)]
+    ) -> Result<()> {
+        fs::create_dir_all(&self.entries_dir).with_context(|| {
+            format!("Failed to create {}", self.entries_dir.display())
+        })?;
+        for (version, image) in images {
+            let content = format!(
+                "title ZoiOS_{version}\nsort-key {KERNEL_SORT_KEY}\nversion \
+                 {version}\nefi {}\n",
+                path_on_its_filesystem_in(&self.root, image).display()
+            );
+            write_if_changed(
+                &self
+                    .entries_dir
+                    .join(format!("{ENTRY_PREFIX}{version}.conf")),
+                &content
+            )?;
+        }
+        Ok(())
     }
 
     /// Sets `timeout` in `loader.conf` next to the entries directory,
@@ -494,6 +539,18 @@ pub fn grub_script() -> String {
         "    kernel=$(sed -n 's/^linux //p' \"$entry\" | head -n 1)",
         "    initrd=$(sed -n 's/^initrd //p' \"$entry\" | head -n 1)",
         "    options=$(sed -n 's/^options //p' \"$entry\" | head -n 1)",
+        "    efi=$(sed -n 's/^efi //p' \"$entry\" | head -n 1)",
+        "    if [ -n \"$efi\" ]; then",
+        "        # A unified kernel image, chainloaded so the firmware \
+         verifies",
+        "        # it under Secure Boot.",
+        "        echo \"menuentry '$name $version' --class gnu-linux --class \
+         gnu --class os --class zoios {\"",
+        "        echo \"    search --no-floppy --set=root --file $efi\"",
+        "        echo \"    chainloader $efi\"",
+        "        echo \"}\"",
+        "        continue",
+        "    fi",
         "    [ -n \"$kernel\" ] || continue",
         "    echo \"menuentry '$name $version' --class gnu-linux --class gnu \
          --class os --class zoios {\"",
@@ -580,7 +637,14 @@ pub struct Grub2 {
     /// Path `grub-mkconfig` writes to, inside `root`.
     config_path: PathBuf,
     /// Menu timeout to write as `GRUB_TIMEOUT`, when configured.
-    timeout: Option<u32>
+    timeout: Option<u32>,
+    /// The ESP (a host path), when it is known: unified kernel images go
+    /// to its `EFI/Linux`, chainloaded by the menu.
+    efi_dir: Option<PathBuf>,
+    /// The Secure Boot key, when the boot chain is signed: GRUB's image is
+    /// then built with its menu inside it and signed
+    /// ([`crate::secure_boot::build_grub`]).
+    signing: Option<crate::secure_boot::SigningKey>
 }
 
 impl Grub2 {
@@ -597,8 +661,54 @@ impl Grub2 {
             root: PathBuf::from("/"),
             grub_d_dir: grub_d_dir.into(),
             config_path: config_path.into(),
-            timeout: None
+            timeout: None,
+            efi_dir: None,
+            signing: None
         }
+    }
+
+    /// The same manager, building and signing GRUB's image with `signing`
+    /// (see [`Grub2::signing`]).
+    #[must_use]
+    pub fn with_signing(
+        mut self,
+        signing: Option<crate::secure_boot::SigningKey>
+    ) -> Self {
+        self.signing = signing;
+        self
+    }
+
+    /// Builds GRUB's signed image(s) on the ESP with a menu of the images
+    /// of `versions` (in `dir`, a host path), newest first.
+    fn build_signed_images(
+        &self,
+        versions: &[String],
+        dir: &Path
+    ) -> Result<()> {
+        let (Some(key), Some(esp)) = (&self.signing, &self.efi_dir) else {
+            return Ok(());
+        };
+        let entries = grub_image_entries(&self.root, versions, dir);
+        let config = crate::secure_boot::grub_config(
+            &entries,
+            self.timeout.unwrap_or(3)
+        );
+        let images = crate::secure_boot::grub_images(esp);
+        if images.is_empty() {
+            bail!(
+                "no GRUB EFI image on {} to build: install GRUB first",
+                esp.display()
+            );
+        }
+        crate::secure_boot::build_grub(&self.root, key, &images, &config)?;
+        Ok(())
+    }
+
+    /// The same manager, with the ESP mounted at `efi_dir` (a host path).
+    #[must_use]
+    pub fn with_efi_dir(mut self, efi_dir: Option<PathBuf>) -> Self {
+        self.efi_dir = efi_dir;
+        self
     }
 
     /// The same manager for the system under `root`.
@@ -732,6 +842,27 @@ impl BootloaderManager for Grub2 {
         "grub2"
     }
 
+    fn uki_dir(&self) -> Option<PathBuf> {
+        self.efi_dir
+            .as_ref()
+            .map(|esp| esp.join(crate::uki::UKI_DIR))
+    }
+
+    fn install_uki_entries(&self, versions: &[String]) -> Result<()> {
+        // GRUB chainloads the images: the firmware verifies each one, which
+        // is what makes GRUB boot a verified chain under Secure Boot.
+        let Some(dir) = self.uki_dir() else {
+            bail!("GRUB has no EFI system partition to boot images from");
+        };
+        let images: Vec<(String, PathBuf)> = versions
+            .iter()
+            .map(|v| (v.clone(), dir.join(crate::uki::uki_name(v))))
+            .collect();
+        self.entries().install_efi_entries(&images)?;
+        self.regenerate()?;
+        self.build_signed_images(versions, &dir)
+    }
+
     fn install_entries(&self, entries: &[BootEntry]) -> Result<Vec<String>> {
         // GRUB reads the systemd-boot style files, so they become the
         // interchange format between the two backends. That way a machine can
@@ -773,7 +904,12 @@ pub struct Limine {
     config_path: PathBuf,
     /// Seconds the menu waits. When set it replaces the file's `timeout:`;
     /// when unset the file's own is kept.
-    timeout: Option<u32>
+    timeout: Option<u32>,
+    /// The Secure Boot key, when the boot chain is signed: every path then
+    /// carries its file's BLAKE2B hash, and each write enrolls the file's
+    /// hash into Limine's executables and signs them
+    /// ([`crate::secure_boot::enroll_limine`]).
+    signing: Option<crate::secure_boot::SigningKey>
 }
 
 impl Limine {
@@ -798,8 +934,69 @@ impl Limine {
         Self {
             root: PathBuf::from("/"),
             config_path: config_path.into(),
-            timeout
+            timeout,
+            signing: None
         }
+    }
+
+    /// The same manager, hashing its paths and enrolling its configuration
+    /// with `signing` (see [`Limine::signing`]).
+    #[must_use]
+    pub fn with_signing(
+        mut self,
+        signing: Option<crate::secure_boot::SigningKey>
+    ) -> Self {
+        self.signing = signing;
+        self
+    }
+
+    /// The `limine.conf` it writes (a host path).
+    #[must_use]
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    /// The root (a host path) of the partition holding `limine.conf`,
+    /// which Limine's `boot():` paths start from.
+    fn partition_root(&self) -> PathBuf {
+        let inside = path_on_its_filesystem_in(&self.root, &self.config_path);
+        let depth = inside
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        self.config_path
+            .ancestors()
+            .nth(depth)
+            .map_or_else(|| self.root.clone(), Path::to_path_buf)
+    }
+
+    /// `path` (a host path) as Limine names it: from its partition's root,
+    /// followed by `#<BLAKE2B hash>` when the configuration is signed.
+    fn limine_path(&self, path: &Path) -> Result<String> {
+        let shown = path_on_its_filesystem_in(&self.root, path)
+            .display()
+            .to_string();
+        if self.signing.is_none() {
+            return Ok(shown);
+        }
+        Ok(format!(
+            "{shown}#{}",
+            crate::secure_boot::blake2b_hex(path)?
+        ))
+    }
+
+    /// Enrolls the written configuration into Limine's executables and
+    /// signs them, when the boot chain is signed.
+    fn enroll(&self) -> Result<()> {
+        if let Some(key) = &self.signing {
+            crate::secure_boot::enroll_limine(
+                &self.root,
+                key,
+                &self.config_path,
+                &self.partition_root()
+            )?;
+        }
+        Ok(())
     }
 
     /// The same manager for the system under `root` (`config_path` is
@@ -911,8 +1108,8 @@ impl Limine {
                 config,
                 "\n/{label}\n    protocol: linux\n    path: boot():{}\n    \
                  module_path: boot():{}\n",
-                path_on_its_filesystem_in(&self.root, &entry.kernel).display(),
-                path_on_its_filesystem_in(&self.root, &entry.initrd).display()
+                self.limine_path(&entry.kernel)?,
+                self.limine_path(&entry.initrd)?
             );
             let cmdline = entry.cmdline.trim();
             if cmdline.is_empty() {
@@ -929,7 +1126,8 @@ impl Limine {
         if let Some(parent) = self.config_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_if_changed(&self.config_path, &config)
+        write_if_changed(&self.config_path, &config)?;
+        self.enroll()
     }
 }
 
@@ -977,23 +1175,29 @@ fn split_limine_config(
 }
 
 /// The Limine snapshot block for `entries`: a collapsed `ZoiOS snapshots`
-/// directory with one sub-entry per snapshot.
-fn limine_snapshot_block(entries: &[SnapshotBootEntry]) -> String {
+/// directory with one sub-entry per snapshot. `hash` gives the suffix of a
+/// path (as Limine names it): `#<hash>` when the configuration is signed.
+fn limine_snapshot_block(
+    entries: &[SnapshotBootEntry],
+    hash: impl Fn(&Path) -> Result<String>
+) -> Result<String> {
     use std::fmt::Write as _;
 
     let mut block = String::from("\n/ZoiOS snapshots\n");
     for entry in entries {
         let _ = write!(
             block,
-            "//{}\n    protocol: linux\n    path: boot():{}\n    module_path: \
-             boot():{}\n    cmdline: {}\n",
+            "//{}\n    protocol: linux\n    path: boot():{}{}\n    \
+             module_path: boot():{}{}\n    cmdline: {}\n",
             entry.label,
             entry.kernel.display(),
+            hash(&entry.kernel)?,
             entry.initrd.display(),
+            hash(&entry.initrd)?,
             entry.cmdline.trim()
         );
     }
-    block
+    Ok(block)
 }
 
 impl BootloaderManager for Limine {
@@ -1051,12 +1255,21 @@ impl BootloaderManager for Limine {
             }
             config.push_str(SNAPSHOT_MARKER);
             config.push('\n');
-            config.push_str(&limine_snapshot_block(entries));
+            let partition = self.partition_root();
+            config.push_str(&limine_snapshot_block(entries, |path| {
+                if self.signing.is_none() {
+                    return Ok(String::new());
+                }
+                let host =
+                    partition.join(path.strip_prefix("/").unwrap_or(path));
+                Ok(format!("#{}", crate::secure_boot::blake2b_hex(&host)?))
+            })?);
         }
         if let Some(parent) = self.config_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_if_changed(&self.config_path, &config)
+        write_if_changed(&self.config_path, &config)?;
+        self.enroll()
     }
 }
 
@@ -1128,8 +1341,11 @@ fn read_limine_entries(config_path: &Path) -> Vec<BootEntry> {
             continue;
         };
         let value = value.trim();
-        let path =
-            || PathBuf::from(value.strip_prefix("boot():").unwrap_or(value));
+        // A path may end in `#<hash>` (a signed configuration).
+        let path = || {
+            let path = value.strip_prefix("boot():").unwrap_or(value);
+            PathBuf::from(path.split_once('#').map_or(path, |(p, _)| p))
+        };
         match key.trim().to_ascii_lowercase().as_str() {
             "path" | "kernel_path" => entry.kernel = path(),
             "module_path" => entry.initrd = path(),
@@ -1170,6 +1386,60 @@ fn read_limine_entries(config_path: &Path) -> Vec<BootEntry> {
 /// `boot` free of a dependency on the discovery module's internals.
 const KERNEL_PREFIXES: &[&str] =
     &["vmlinuz-", "bzImage-", "vmlinux-", "Image-"];
+
+/// The menu entries of GRUB's signed image for the unified kernel images
+/// of `versions` in `dir` (a host path) of the system under `root`: newest
+/// first, titled with the system's name.
+#[must_use]
+pub fn grub_image_entries(
+    root: &Path,
+    versions: &[String],
+    dir: &Path
+) -> Vec<crate::secure_boot::GrubImageEntry> {
+    let name = os_name(root);
+    let mut sorted = versions.to_vec();
+    sorted.sort_by(|a, b| crate::kernel::compare_kernel_versions(b, a));
+    sorted
+        .iter()
+        .map(|version| crate::secure_boot::GrubImageEntry {
+            title: format!("{name} {version}"),
+            path: path_on_its_filesystem_in(
+                root,
+                &dir.join(crate::uki::uki_name(version))
+            )
+            .display()
+            .to_string()
+        })
+        .collect()
+}
+
+/// The name of the system under `root` (`NAME` in its `os-release`), for
+/// menu titles.
+fn os_name(root: &Path) -> String {
+    ["etc/os-release", "usr/lib/os-release"]
+        .iter()
+        .find_map(|path| fs::read_to_string(root.join(path)).ok())
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                line.strip_prefix("NAME=")
+                    .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+            })
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "ZoiOS".to_string())
+}
+
+/// The key the bootloader of the system under `root` signs its own files
+/// with (Limine's configuration, GRUB's image): its Secure Boot policy's
+/// ([`crate::secure_boot::Policy`]), when it signs.
+fn configured_signing(root: &Path) -> Option<crate::secure_boot::SigningKey> {
+    let boot = crate::kernel::configured_boot(root);
+    crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref())
+        .signing_key()
+        .ok()
+        .flatten()
+        .cloned()
+}
 
 /// Detects the bootloader in use, honouring an explicit preference.
 ///
@@ -1239,8 +1509,13 @@ pub fn detect_bootloader_in(
             )),
             "grub2" | "grub" => Grub2::installed_in(root)
                 .map(|m| {
-                    Box::new(m.with_timeout(timeout))
-                        as Box<dyn BootloaderManager>
+                    Box::new(
+                        m.with_timeout(timeout)
+                            .with_efi_dir(crate::secure_boot::esp_dir(
+                                root, efi_dir
+                            ))
+                            .with_signing(configured_signing(root))
+                    ) as Box<dyn BootloaderManager>
                 })
                 .ok_or_else(|| {
                     anyhow!(
@@ -1263,6 +1538,7 @@ pub fn detect_bootloader_in(
                         .with_root(root)
                     })
                     .with_timeout(timeout)
+                    .with_signing(configured_signing(root))
             )),
             other => bail!(
                 "Unsupported bootloader '{other}' in system.lua. Supported: \
@@ -1280,11 +1556,19 @@ pub fn detect_bootloader_in(
     }
 
     if let Some(grub) = Grub2::detect_in(root) {
-        return Ok(Box::new(grub.with_timeout(timeout)));
+        return Ok(Box::new(
+            grub.with_timeout(timeout)
+                .with_efi_dir(crate::secure_boot::esp_dir(root, efi_dir))
+                .with_signing(configured_signing(root))
+        ));
     }
 
     if let Some(limine) = Limine::detect_in(root, efi_dir) {
-        return Ok(Box::new(limine.with_timeout(timeout)));
+        return Ok(Box::new(
+            limine
+                .with_timeout(timeout)
+                .with_signing(configured_signing(root))
+        ));
     }
 
     bail!(
@@ -1480,6 +1764,79 @@ mod tests {
         assert_eq!(first.version, "6.11.1");
         assert_eq!(second.version, "6.10.0");
         assert_eq!(first.cmdline, "quiet rw");
+    }
+
+    #[test]
+    fn signed_limine_paths_carry_their_hash() {
+        let dir = temp_dir();
+        let root = dir.path();
+        let boot = root.join("boot");
+        fs::create_dir_all(&boot).expect("mkdir");
+        fs::write(boot.join("vmlinuz-6.12.1"), "kernel").expect("write");
+        fs::write(boot.join("initramfs-6.12.1.img"), "").expect("write");
+        let config = boot.join("limine/limine.conf");
+        // A BIOS layout: no EFI executable to enroll, the paths are hashed.
+        let mgr =
+            Limine::new(&config, None)
+                .with_root(root)
+                .with_signing(Some(crate::secure_boot::SigningKey {
+                    key: "/k/db.key".into(),
+                    cert: "/k/db.pem".into()
+                }));
+        let entry = BootEntry {
+            version: "6.12.1".to_string(),
+            kernel: boot.join("vmlinuz-6.12.1"),
+            initrd: boot.join("initramfs-6.12.1.img"),
+            cmdline: "rw".to_string(),
+            label: None
+        };
+        mgr.install_entries(&[entry]).expect("install");
+        let content = fs::read_to_string(&config).expect("config");
+        let empty =
+            crate::secure_boot::blake2b_hex(&boot.join("initramfs-6.12.1.img"))
+                .expect("hash");
+        assert!(
+            content.contains(&format!(
+                "module_path: boot():/boot/initramfs-6.12.1.img#{empty}\n"
+            )),
+            "{content}"
+        );
+        assert!(content.contains("path: boot():/boot/vmlinuz-6.12.1#"));
+        // Read back without the hashes, as Zoi wrote the paths.
+        let parsed = read_limine_entries(&config);
+        let first = parsed.first().expect("entry");
+        assert_eq!(first.kernel, Path::new("/boot/vmlinuz-6.12.1"));
+        assert_eq!(first.version, "6.12.1");
+    }
+
+    #[test]
+    fn grub_chainloads_unified_kernel_images() {
+        let dir = temp_dir();
+        let root = dir.path();
+        fs::create_dir_all(root.join("etc/grub.d")).expect("mkdir");
+        let grub = Grub2::new(root.join("etc/grub.d"), "/boot/grub/grub.cfg")
+            .with_root(root)
+            .with_efi_dir(Some(root.join("boot/efi")));
+        assert_eq!(grub.uki_dir(), Some(root.join("boot/efi/EFI/Linux")));
+        grub.install_uki_entries(&["6.12.1".to_string()])
+            .expect("entries");
+        let entry = fs::read_to_string(
+            root.join("boot/loader/entries/zoios-6.12.1.conf")
+        )
+        .expect("entry");
+        assert!(
+            entry.contains("efi /boot/efi/EFI/Linux/zoios-6.12.1.efi\n"),
+            "{entry}"
+        );
+        assert!(!entry.contains("linux "), "{entry}");
+        let script = grub_script();
+        assert!(script.contains("chainloader $efi"), "{script}");
+        assert!(script.contains("search --no-floppy --set=root --file $efi"));
+        // Without an ESP, GRUB has nowhere to boot images from.
+        let bios = Grub2::new(root.join("etc/grub.d"), "/boot/grub/grub.cfg")
+            .with_root(root);
+        assert!(bios.uki_dir().is_none());
+        assert!(bios.install_uki_entries(&["1".to_string()]).is_err());
     }
 
     #[test]

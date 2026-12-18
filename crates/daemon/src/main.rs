@@ -655,8 +655,7 @@ fn rollback_generation(
             problems.extend(outcome.problems());
             match zoi_system::kernel::regenerate_all_in(
                 &root,
-                config.system.kernel_params.as_deref().unwrap_or(""),
-                config.bootloader.as_ref()
+                &zoi_system::kernel::BootSettings::for_config(&root, &config)
             ) {
                 Ok(report) => {
                     report.print();
@@ -837,11 +836,9 @@ fn apply_system_config(
     // to produce a bootable system on its own, and because the hooks ran
     // before this configuration's kernel parameters and bootloader were
     // recorded.
-    let cmdline = config.system.kernel_params.as_deref().unwrap_or("");
     match zoi_system::kernel::regenerate_all_in(
         root,
-        cmdline,
-        config.bootloader.as_ref()
+        &zoi_system::kernel::BootSettings::for_config(root, config)
     ) {
         Ok(report) => {
             report.print();

@@ -238,12 +238,52 @@ pub fn apply_settings(
              or \"none\""
         )))
     }
+    apparmor_service(&mut w, config, &mut services);
     for (name, service) in &config.services {
         services.insert(name.clone(), service.enable);
     }
     report.services = services;
     report.errors = errors;
     report
+}
+
+/// Adds `apparmor.service` to `services` as `security({...})` asks (see
+/// [`crate::security`]): enabled when `AppArmor` is on, so its profiles are
+/// loaded at boot, and disabled when it is turned off. `AppArmor` on
+/// without the service installed is a warning naming the package.
+fn apparmor_service(
+    w: &mut Writer,
+    config: &SystemConfig,
+    services: &mut BTreeMap<String, bool>
+) {
+    let security = config.security.as_ref();
+    let installed = [
+        "usr/lib/systemd/system",
+        "etc/systemd/system",
+        "lib/systemd/system"
+    ]
+    .iter()
+    .any(|dir| {
+        w.root
+            .join(dir)
+            .join(crate::security::APPARMOR_SERVICE)
+            .is_file()
+    });
+    if crate::security::apparmor_enabled(w.root, security) {
+        if installed {
+            services
+                .insert(crate::security::APPARMOR_SERVICE.to_string(), true);
+        } else {
+            w.warn(
+                "AppArmor is on (security({...})), but apparmor.service is \
+                 not installed: add the apparmor package to packages({...}) \
+                 so its profiles are loaded"
+                    .to_string()
+            );
+        }
+    } else if installed && security.and_then(|s| s.apparmor) == Some(false) {
+        services.insert(crate::security::APPARMOR_SERVICE.to_string(), false);
+    }
 }
 
 /// Undoes settings that are no longer in `system.lua`: removes each of
