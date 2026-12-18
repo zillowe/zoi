@@ -14,6 +14,7 @@ Zoidberg is dedicated to providing high-quality free and open-source software.
 ### 1.1. Tier Scope
 
 - **`core` and `main` tiers**: These tiers **MUST** follow all guidelines in this document without exception. Software in these tiers **MUST** be Free Software (FOSS).
+- **Dependencies between tiers**: `core` and `main` packages **MAY** depend on each other, at build time and at run time. They **MUST NOT** depend on `extra` (only optional dependencies may name an `extra` package). `extra` packages may depend on any tier.
 - **`extra` tier**: Guidelines in this tier are relaxed. It is intended for niche, specialized, or less stable packages where strict adherence to all FHS or bundling policies is not always practical. It is the only tier that **MAY** repackage upstream's pre-built binaries (see [3.4](#34-repackaged-upstream-binaries-extra-only)). The source and verification rules in [section 5](#5-upstream-sources) still apply.
 
 ### 1.2. Free Software Requirement
