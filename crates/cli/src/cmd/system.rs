@@ -1371,13 +1371,25 @@ fn host_resolv_conf_copy(
 ///
 /// Returns an error if the host has no synced registry, or copying fails.
 pub(crate) fn seed_target_registries() -> Result<()> {
+    // From an offline package set (`--archives`), its verified registries
+    // are the only source: the target gets them in its own database, which
+    // then serves the build as usual, and its keyring the keys they are
+    // verified by.
+    let set = crate::cmd::offline_set::active();
+    if let Some(set) = set {
+        zoi_core::utils::set_db_dir_override(None);
+        zoi_sync::offline_set::import_keys(&set.root, &set.manifest)?;
+    }
     let target = zoi_resolver::resolve::get_db_root()?;
-    let mut hosts = vec![
-        zoi_core::utils::get_host_system_data_dir()
-            .join("pkgs")
-            .join("db"),
-        zoi_resolver::resolve::get_host_db_root()?,
-    ];
+    let mut hosts = match set {
+        Some(set) => vec![set.db_root.clone()],
+        None => vec![
+            zoi_core::utils::get_host_system_data_dir()
+                .join("pkgs")
+                .join("db"),
+            zoi_resolver::resolve::get_host_db_root()?,
+        ]
+    };
     hosts.retain(|host| host != &target);
     hosts.dedup();
 

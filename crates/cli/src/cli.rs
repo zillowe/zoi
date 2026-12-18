@@ -211,7 +211,20 @@ pub struct Cli {
         value_hint = ValueHint::DirPath
     )]
     /// Additional directory to search for .zpa archives.
-    pub pkg_dirs: Vec<std::path::PathBuf>
+    pub pkg_dirs: Vec<std::path::PathBuf>,
+
+    /// Install offline from an offline package set (or a folder of
+    /// archives).
+    #[arg(
+        long = "archives",
+        value_name = "DIR",
+        help = "Install offline from DIR: an offline package set (zoi sync \
+                --output, zoi download --deps), whose verified database is \
+                used, or a folder of .zpa archives",
+        global = true,
+        value_hint = ValueHint::DirPath
+    )]
+    pub archives: Option<std::path::PathBuf>
 }
 
 /// The target scope for system-level operations.
@@ -1385,6 +1398,11 @@ pub fn run() -> anyhow::Result<()> {
             "Warning".yellow(),
             e
         );
+    }
+
+    // After the builtin keys: the set is verified against them.
+    if let Some(dir) = &cli.archives {
+        cmd::offline_set::activate(dir)?;
     }
 
     // Store directories are named after the full version since builds

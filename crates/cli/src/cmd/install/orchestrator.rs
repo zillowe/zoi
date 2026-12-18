@@ -1355,6 +1355,23 @@ impl<'a> Orchestrator<'a> {
             options.build
         )?;
 
+        // Offline, everything has to be here already (an offline package
+        // set's archives, or the cache): say what is not, all at once,
+        // before anything is installed.
+        if zoi_core::offline::is_offline() {
+            let missing =
+                zoi_install::plan::missing_offline(&graph.nodes, &install_plan);
+            if !missing.is_empty() {
+                return Err(anyhow!(
+                    "Zoi is offline, and these packages are not available \
+                     here (not in --archives, a --pkg-dir or the cache):\n  \
+                     {}\nAdd them to the package set with 'zoi download \
+                     --deps' on a machine that is online.",
+                    missing.join("\n  ")
+                ));
+            }
+        }
+
         // The index can offer a version whose archive CI has not uploaded
         // yet; say so now instead of failing at the download after the
         // user confirmed.

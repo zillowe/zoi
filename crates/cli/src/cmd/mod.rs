@@ -57,6 +57,8 @@ pub mod man;
 pub mod mark;
 /// The `migrate` command.
 pub mod migrate;
+/// Installing from an offline package set (`--archives`).
+pub mod offline_set;
 /// The `owner` command.
 pub mod owner;
 /// The `package` command.
