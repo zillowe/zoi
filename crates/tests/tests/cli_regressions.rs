@@ -119,6 +119,24 @@ fn root_is_refused_for_daemon_backed_system_commands() {
 }
 
 #[test]
+fn secure_boot_commands_run_locally_and_take_a_root() {
+    use zoi::cmd::system::SecureBootSubcommands;
+
+    let root = Some(Path::new("/mnt/target"));
+    for command in [
+        SystemSubcommands::SecureBoot {
+            command: SecureBootSubcommands::Status
+        },
+        SystemSubcommands::SecureBoot {
+            command: SecureBootSubcommands::Sign
+        }
+    ] {
+        assert!(!zoi::cmd::system::is_daemon_command(&command));
+        assert!(check_root_supported(&command, root).is_ok());
+    }
+}
+
+#[test]
 fn update_of_failing_packages_exits_with_an_error() {
     let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("Failed to create temp dir");

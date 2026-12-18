@@ -74,7 +74,25 @@ pub enum SystemSubcommands {
         /// Distro subcommands.
         #[command(subcommand)]
         command: DistroSubcommands
+    },
+    /// Show or sign the boot chain for UEFI Secure Boot
+    #[command(name = "secure-boot")]
+    SecureBoot {
+        /// Secure Boot subcommands.
+        #[command(subcommand)]
+        command: SecureBootSubcommands
     }
+}
+
+/// Commands for UEFI Secure Boot.
+#[derive(Subcommand, Debug)]
+pub enum SecureBootSubcommands {
+    /// Show the firmware's Secure Boot state, the signing key, and which
+    /// boot files are signed
+    Status,
+    /// Sign the boot chain again: rebuild the unified kernel images and
+    /// sign the bootloader's files with the machine's key
+    Sign
 }
 
 /// Commands for the btrfs snapshots of `/`.
@@ -767,6 +785,25 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 ));
             }
         },
+        SystemSubcommands::SecureBoot { command } => match command {
+            SecureBootSubcommands::Status => print_secure_boot_status(),
+            SecureBootSubcommands::Sign => {
+                if !zoi_core::utils::is_effective_root() {
+                    return Err(anyhow!("signing the boot chain needs root"));
+                }
+                let root = zoi_system::kernel::system_root();
+                let report = zoi_system::kernel::resign_all_in(&root)?;
+                report.print();
+                if !report.errors.is_empty() {
+                    return Err(anyhow!(
+                        "{} step(s) failed: the boot chain may not boot under \
+                         Secure Boot",
+                        report.errors.len()
+                    ));
+                }
+                println!("{} The boot chain is signed.", "Success:".green());
+            }
+        },
         SystemSubcommands::Apply { file } => {
             #[cfg(unix)]
             {
@@ -1246,6 +1283,92 @@ fn print_build_summary(
         }
     }
     println!("{pkg_list}\n");
+}
+
+/// Prints `zoi system secure-boot status`: the firmware's state, the
+/// signing policy and key, the LSMs running, and each boot file that has
+/// to be signed under Secure Boot.
+fn print_secure_boot_status() {
+    use zoi_system::secure_boot::{self, Loader, Policy, Signature};
+
+    let root = zoi_system::kernel::system_root();
+    let boot = zoi_system::kernel::configured_boot(&root);
+    let policy = Policy::for_root(&root, boot.secure_boot.as_ref());
+    println!("{} {}", "Secure Boot:".bold(), policy.state.label());
+    let signing = match (policy.required, policy.sign) {
+        (true, _) => "required (every boot file must be signed)".green(),
+        (false, true) => "on (a key is present)".green(),
+        (false, false) => "off".normal()
+    };
+    println!("{} {signing}", "Signing:".bold());
+    match &policy.key {
+        Some(key) => println!(
+            "{} {} (certificate {})",
+            "Key:".bold(),
+            key.key.display(),
+            key.cert.display()
+        ),
+        None => println!(
+            "{} none in {}{}",
+            "Key:".bold(),
+            policy.source.label(),
+            if policy.state == secure_boot::SecureBootState::SetupMode {
+                ": the firmware is in setup mode, so `sbctl create-keys` and \
+                 `sbctl enroll-keys --microsoft` can enroll one"
+            } else {
+                ""
+            }
+        )
+    }
+    if let Ok(lsm) = std::fs::read_to_string("/sys/kernel/security/lsm") {
+        println!("{} {}", "Running LSMs:".bold(), lsm.trim());
+    }
+    if let Ok(lockdown) =
+        std::fs::read_to_string("/sys/kernel/security/lockdown")
+    {
+        println!("{} {}", "Lockdown:".bold(), lockdown.trim());
+    }
+    println!("{} {}", "Kernel command line:".bold(), boot.cmdline);
+
+    let bootloader =
+        zoi_system::boot::detect_bootloader_in(&root, boot.bootloader.as_ref())
+            .ok();
+    let loader = bootloader
+        .as_ref()
+        .map_or(Loader::Other, |b| Loader::from_name(b.name()));
+    println!(
+        "{} {}",
+        "Bootloader:".bold(),
+        bootloader.as_ref().map_or("none found", |b| b.name())
+    );
+    let efi_dir = boot.bootloader.as_ref().and_then(|b| b.efi_dir.as_deref());
+    let esp = secure_boot::esp_dir(&root, efi_dir);
+    let uki_dirs: Vec<std::path::PathBuf> = bootloader
+        .as_ref()
+        .and_then(|b| b.uki_dir())
+        .into_iter()
+        .collect();
+    let files =
+        secure_boot::boot_files(&root, loader, esp.as_deref(), &uki_dirs);
+    if files.is_empty() {
+        println!("No boot files to sign were found.");
+        return;
+    }
+    println!("{}", "Boot files:".bold());
+    for file in files {
+        let state = match file.signature {
+            Signature::Signed => file.signature.label().green(),
+            Signature::Unsigned | Signature::Missing => {
+                file.signature.label().red()
+            }
+            Signature::NotPe => file.signature.label().yellow()
+        };
+        println!(
+            "  {state:<10} {} ({})",
+            file.path.display(),
+            file.what.dimmed()
+        );
+    }
 }
 
 /// Runs a `zoi system snapshot` subcommand through `zoid`.
