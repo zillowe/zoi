@@ -4,6 +4,19 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.36.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.36.1) - 2026-12-18
+
+### ✨ Features
+
+- [`444e9421`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/444e9421d8dc8a56a996b00a17453455a54f936f) *(installer)* Install offline from a package set on a USB stick
+- [`5587bfe1`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5587bfe1529abb570cf90838fb2235307283cffc) *(install)* Install offline from a package set with --archives
+- [`c1337b05`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/c1337b05310e7c201dcb73961121e137f6709704) *(cli)* Download a package set's whole dependency closure
+- [`8cc12f15`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/8cc12f159f48a78082facecc8dfd05887f204671) *(sync)* Write the synced registries into an offline package set
+
+### 🩹 Bug Fixes
+
+- [`bc4c13d3`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/bc4c13d3ddb01e6a86fb9e32ee3b95e0331b9c62) *(install)* Only warn about missing libraries of packages that are installed
+
 ## [Prod. Release 1.36.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.36.0) - 2026-12-17
 
 ### ✨ Features
