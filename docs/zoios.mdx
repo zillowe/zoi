@@ -160,11 +160,24 @@ Manage sensitive information like passwords, API keys, and ZoiSEC master keys.
   `ZOISEC` strings.
 </Callout>
 
+### `zoi system secure-boot`
+
+UEFI Secure Boot with the machine owner's keys (see [Secure Boot](#secure-boot)).
+
+- **`zoi system secure-boot status`**: the firmware's state (enabled, disabled, setup mode, or not supported), whether the boot chain is signed and whether that is required, the key, the running LSMs and lockdown, the kernel command line, and each boot file that has to be signed (the bootloader's, the unified kernel images, fwupd's) with its signature: signed, unsigned or missing.
+- **`zoi system secure-boot sign`**: runs the kernel pipeline and signs everything again: the unified kernel images are rebuilt and signed, and the bootloader's files are signed. Use it after enrolling keys on an installed system. Needs root.
+
+```sh
+zoi system secure-boot status
+sudo sbctl create-keys && sudo sbctl enroll-keys --microsoft   # in setup mode
+sudo zoi system secure-boot sign
+```
+
 ---
 
 ## Installing with `zoios-installer`
 
-`zoios-installer` is the guided installer of the live system, like archinstall: a menu of every choice (keyboard layout, locale, disk layout and encryption, swap, bootloader, hostname, root password, users, profile, network, extra packages, time zone, firmware), and nothing is written to a disk until **Install** is confirmed.
+`zoios-installer` is the guided installer of the live system, like archinstall: a menu of every choice (keyboard layout, locale, disk layout and encryption, swap, bootloader, Secure Boot, AppArmor, hostname, root password, users, profile, network, extra packages, time zone, firmware), and nothing is written to a disk until **Install** is confirmed.
 
 **Install** checks the machine first (the disk exists, is big enough, and is neither the live medium nor in use; the EFI variables are there for a boot entry), then shows a review of exactly what will happen: the disk erased, every partition with its size, filesystem, encryption and mount point, the bootloader, accounts and software. Erasing a disk is confirmed by typing its name (`sda`, `nvme0n1`), and a 5 second countdown follows that any key cancels. `--silent` prints the review and the checks, stops on a failed check, and counts down too (Ctrl-C stops it). Once installed, a menu offers to reboot, power off, open a shell inside the new system, or exit. Passwords show their strength as they are typed, and a weak one is only taken after asking. On Parlex Linux it is also available as `parlex-installer`, `parlexinstall` and `zoiosinstall`.
 
@@ -195,8 +208,12 @@ What it does (with the default target, `/mnt`):
 1. Partitions a whole disk, or (UEFI, GPT) installs beside the systems already on one: into its largest free space, sharing its EFI system partition (with a 1 GiB XBOOTLDR `/boot` when the ESP is small, as Windows makes them), never formatting, moving or resizing their partitions, and listing their boot loaders in the new boot menu. A whole disk gets a GPT (an EFI system partition, or a BIOS boot partition for GRUB on BIOS, then `/`, and `/home` if separate), optionally as LUKS2 volumes or (with `--advanced`) as LVM logical volumes in the volume group `zoios`, also inside LUKS, across several disks as mdadm RAID1, RAID0 or RAID10 or as btrfs RAID1, optionally with `/home` on a disk of its own, and creates ext4, btrfs (with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`, zstd compression unless turned off, and the [snapshot](#snapshots) policy you choose written to the new system's `/etc/zoi/config.yaml`), XFS or F2FS filesystems. Or you partition by hand: **Partition manually (cfdisk)** says exactly which partitions to make for your machine and choices (ESP or BIOS boot, root, optional home and swap, an XBOOTLDR `/boot` beside a small ESP, and what to leave alone beside another system), runs cfdisk, reads the table again, guesses each partition's use from its type, checks the layout, and lists in the review which partitions are formatted and which are kept (plain filesystems, with optional LUKS on `/`). Or it uses filesystems you partitioned and mounted at `/mnt` yourself.
 2. Writes the new system's `/etc/zoi/system.lua` from your answers (each user's groups: `wheel` for sudo, and any others you list, such as `video` or `docker`), with `kernel_params` naming the root filesystem (and the LUKS volumes to unlock), and the files packages do not provide: sudoers for `wheel`, zram swap (or a swap file: `/swapfile`, or on btrfs `/swap/swapfile` in an `@swap` subvolume that snapshots leave out), network files, and the Wi-Fi networks iwd knows on the live system.
 3. Runs `zoi system distro build` into `/mnt`.
-4. Generates the initramfs and installs the bootloader from inside the new system (with systemd-boot, optionally booting [unified kernel images](/docs/zds/zoi/guides/system-lua) that Zoi rebuilds on every update): systemd-boot (UEFI; the ESP is `/boot`), GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) or Limine (BIOS or UEFI; `/boot` is a FAT partition: the ESP, or on BIOS a FAT boot partition beside the BIOS boot partition Limine's `bios-install` uses).
-5. Runs the configuration's `custom_commands`, if any, inside the new system (`--advanced` offers them in the menu).
+4. With Secure Boot chosen, makes the new system's keys with sbctl (`sbctl create-keys`) and, when the firmware is in setup mode, enrolls them (`sbctl enroll-keys`, with Microsoft's certificates unless turned off).
+5. Generates the initramfs and installs the bootloader from inside the new system (with systemd-boot, optionally booting [unified kernel images](/docs/zds/zoi/guides/system-lua) that Zoi rebuilds on every update): systemd-boot (UEFI; the ESP is `/boot`), GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) or Limine (BIOS or UEFI; `/boot` is a FAT partition: the ESP, or on BIOS a FAT boot partition beside the BIOS boot partition Limine's `bios-install` uses). With Secure Boot everything is signed before it is installed: systemd-boot boots signed unified kernel images, GRUB is built standalone with a menu chainloading them, and Limine's configuration is hashed and enrolled (see [Secure Boot](#secure-boot)).
+6. Seals the LUKS volumes to the TPM2, when chosen: last, because PCR 7 measures the Secure Boot keys. When keys were just enrolled, PCR 7 only measures them from the next boot, so the seal is made at the first boot with Secure Boot on, by `zoios-tpm2-enroll.service` with a one-time key kept on the encrypted root and removed afterwards; until then the passphrase unlocks the disk.
+7. Runs the configuration's `custom_commands`, if any, inside the new system (`--advanced` offers them in the menu).
+
+The **Secure Boot** step shows the firmware's state. In setup mode (its keys cleared in the firmware settings) it offers to make this machine's keys and enroll them, with Microsoft's (so graphics card option ROMs and Windows keep starting) or without; the system is then verified from the first boot (turn Secure Boot on in the firmware if it does not turn on by itself). With Secure Boot already on with the manufacturer's keys, the installer cannot sign for them: it can still make keys and sign the system, but the system only starts once Secure Boot is turned off, or the firmware is put in setup mode and `sbctl enroll-keys --microsoft` is run in the installed system. **AppArmor** is enforced by default on distributions that package it (the `apparmor` feature), with kernel lockdown when Secure Boot is on.
 
 An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. When the distribution definition declares `tpm2` or `fido2` features, the disk can also be unlocked by the machine's TPM2 (sealed to PCR 7) or a FIDO2 key, enrolled with `systemd-cryptenroll`; the passphrase stays as a fallback. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only, and optionally encrypted with a password: Argon2id and AES-256-GCM, as archinstall offers), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
 
@@ -355,9 +372,10 @@ paths:
 - Rebuild the kernel module dependency index with `depmod`.
 - Regenerate the initramfs with whichever generator is installed: `dracut`,
   `mkinitcpio` or `booster`.
-- Sign the kernel, initramfs and modules with `sbsign` when the firmware is
-  enforcing UEFI Secure Boot and a key is present under `/etc/zoi/secure-boot`.
-- Write one boot entry per kernel, so several are selectable at the next boot.
+- Write one boot entry per kernel, so several are selectable at the next boot
+  (or one signed unified kernel image per kernel, under Secure Boot).
+- Sign the boot chain for UEFI Secure Boot, when there is a key or the firmware
+  enforces it (see [Secure Boot](#secure-boot)).
 
 The bootloader is taken from `bootloader.type` in `system.lua`, or detected from
 the filesystem when unset:
@@ -378,14 +396,43 @@ How many are kept is controlled by the [`kernel_retention`](/docs/zds/zoi/config
 
 </Callout>
 
-Secure Boot signing needs a private key in `/etc/zoi/secure-boot/` (the first of
-`DB.key`, `db.key`, `MOK.key` and `mok.key`) and its certificate at
-`/etc/zoi/secure-boot.crt`. Signing only runs when the firmware is actually
-enforcing Secure Boot, so a machine without it is unaffected.
-
 All of this happens inside the system being changed: building into another root
 (`zoi system distro build`, or `--root`) finds, writes and runs the bootloader
 of that root, never the host's.
+
+### Secure Boot
+
+ZoiOS boots under UEFI Secure Boot with the machine owner's own keys, made and
+enrolled with sbctl (`sbctl create-keys`, then `sbctl enroll-keys --microsoft`
+with the firmware in setup mode); `zoios-installer` does it when it finds the
+firmware in setup mode. The kernel pipeline then signs with sbctl's db key
+(`/var/lib/sbctl/keys/db/db.key` and `db.pem`), or the key
+[`secure_boot({ keys = ... })`](/docs/zds/zoi/guides/system-lua) names, every
+step the firmware starts:
+
+- **systemd-boot** boots signed unified kernel images only (kernel, initramfs
+  and command line in one signed file): an entry with a separate initramfs would
+  boot it unverified. systemd-boot itself is signed into
+  `systemd-boot<arch>.efi.signed`, which `bootctl` installs, again whenever
+  systemd updates it.
+- **GRUB** is built standalone (`grub-mkstandalone`, with SBAT and without shim)
+  with its menu inside the signed image, because GRUB verifies no configuration
+  it reads from disk. The menu chainloads the signed unified kernel images on
+  the ESP, so the firmware verifies them, and the image has no `linux` command.
+  It is built again whenever the kernels change.
+- **Limine** boots the kernel and initramfs itself, so every path in
+  `limine.conf` carries its BLAKE2B hash, the file's own hash is enrolled into
+  Limine's `BOOTX64.EFI` (`limine enroll-config`), and that is signed, each time
+  the file changes.
+- **fwupd**'s EFI application is signed into `fwupd<arch>.efi.signed`.
+
+Whether to sign follows the firmware: with a key present everything is signed,
+and when the firmware enforces Secure Boot signing is required, so a missing key
+or a failed signature fails the command instead of leaving a system that does
+not start. Kernel lockdown (`lockdown=integrity`) is on whenever Secure Boot is
+([`security({...})`](/docs/zds/zoi/guides/system-lua)). Snapshot boot entries
+start a separate kernel and initramfs, so they do not boot under Secure Boot.
+`zoi system secure-boot status` shows what is signed.
 
 ## Users and Groups
 

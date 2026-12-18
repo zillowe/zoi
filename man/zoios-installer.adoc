@@ -182,7 +182,10 @@ copy it to. *home_disk* erases another disk and puts _/home_ on it (one
 partition, the same filesystem and encryption; not with *separate_home*).
 *unlock* (with *encrypt*) is *passphrase* (the default), *tpm2* or *fido2*:
 *systemd-cryptenroll* enrolls this machine's TPM2 (sealed to PCR 7, the
-Secure Boot state) or a FIDO2 key in each LUKS volume, the passphrase
+Secure Boot state: once the bootloader is installed, or, when Secure Boot
+keys were enrolled during the installation, at the first boot with Secure
+Boot on, by _zoios-tpm2-enroll.service_ with a one-time key file on the
+encrypted root) or a FIDO2 key in each LUKS volume, the passphrase
 staying as a fallback, and the kernel command line gets
 *rd.luks.options=*__UUID__**=tpm2-device=auto** (or *fido2-device=auto*).
 They are offered only when the distribution definition has a *tpm2* or
@@ -198,6 +201,25 @@ has a *uki* feature) boots unified kernel images: the installer builds one
 per kernel with *ukify* into _EFI/Linux_ on the ESP, writes `uki = true` in
 the new system's *bootloader({...})*, and Zoi rebuilds them on every kernel,
 initramfs or command line change.
+*secure_boot* is `{"enroll": true, "microsoft": true}` (absent: Secure
+Boot is left alone; offered, and chosen by default in the menu, when the
+firmware is in setup mode and the distribution has a *secureboot*
+feature): the new system's keys are made with *sbctl create-keys* and,
+when the firmware is in setup mode and *enroll* is true, enrolled with
+*sbctl enroll-keys* (*--microsoft* unless *microsoft* is false). The
+boot chain is then signed before it is installed: systemd-boot (which
+boots signed unified kernel images, *uki* is forced on), GRUB (built with
+*grub-mkstandalone* with its menu, chainloading the signed images, inside
+the signed image; no *grub-install*) or Limine (its configuration hashed
+and enrolled), and fwupd. The new system's _system.lua_ gets
+*secure_boot({...})*, with `enabled = true` when the keys were enrolled.
+With Secure Boot on with other keys (the manufacturer's) the keys are only
+made: the system starts once Secure Boot is turned off, or once the keys
+are enrolled from setup mode (*sbctl enroll-keys --microsoft*).
+*apparmor* (absent: on when the distribution has an *apparmor* feature)
+enforces AppArmor: its packages are installed and the new _system.lua_
+gets `security({ apparmor = true, lockdown = "auto" })` (kernel lockdown
+when Secure Boot is on).
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
 "interface": ..., "address": "192.168.1.15/24", "gateway": ..., "dns":
@@ -307,7 +329,8 @@ definition. Its keys:
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
   *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *mdadm*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
-  *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh*.
+  *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh*, *secureboot* (sbctl
+  and a signing tool), *apparmor* (AppArmor and its profiles).
 *firmware*::
   *all* (every firmware package), *pci_vendors* (packages by PCI vendor
   id, such as `"0x8086"`) and *cpu_vendors* (microcode by CPU vendor, such

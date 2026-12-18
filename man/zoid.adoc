@@ -113,17 +113,30 @@ bootable machine behind rather than only a changed filesystem. The pipeline is:
 - Rebuild the kernel module dependency index with `depmod`.
 - Regenerate the initramfs with whichever generator is installed: *dracut*,
   *mkinitcpio* or *booster*.
-- Sign the kernel, initramfs and modules with *sbsign* when the firmware is
-  enforcing UEFI Secure Boot and a key is present: `DB.key`, `db.key`,
-  `MOK.key` or `mok.key` in `/etc/zoi/secure-boot/`, with its certificate at
-  `/etc/zoi/secure-boot.crt`.
 - Write a boot entry per installed and retained kernel to *systemd-boot*,
   *grub2* or *limine*, as configured by the `bootloader({...})` block
   (`type`, `efi_dir`, `timeout`) of the configuration last applied (or of
-  `/etc/zoi/system.lua`), or detected from the filesystem. With `uki = true`
-  and *systemd-boot*, build a unified kernel image per kernel with *ukify*
-  instead, into `EFI/Linux/zoios-<version>.efi` on the ESP, and delete the
-  images of kernels that are gone.
+  `/etc/zoi/system.lua`), or detected from the filesystem, with the kernel
+  command line of `kernel_params` and `security({...})` (*lsm=* with
+  AppArmor or *apparmor=0*, and *lockdown=*). With `uki = true` (with
+  *systemd-boot*, or GRUB on UEFI), build a unified kernel image per kernel
+  with *ukify* instead, into `EFI/Linux/zoios-<version>.efi` on the ESP, and
+  delete the images of kernels that are gone.
+- Sign the boot chain for UEFI Secure Boot (the `secure_boot({...})` block):
+  when a key is present (sbctl's `/var/lib/sbctl/keys/db/db.key` and
+  `db.pem`, a directory given as `keys`, or the older
+  `/etc/zoi/secure-boot/DB.key` with `/etc/zoi/secure-boot.crt`), and
+  necessarily when the firmware enforces Secure Boot. *systemd-boot* and
+  GRUB then boot signed unified kernel images only; systemd-boot is signed
+  into `systemd-boot<arch>.efi.signed` (installed by *bootctl update*),
+  GRUB's EFI image is built with *grub-mkstandalone* with its menu inside
+  and signed, Limine's paths carry BLAKE2B hashes and its configuration is
+  enrolled with *limine enroll-config* and signed, and fwupd's EFI
+  application is signed into `fwupd<arch>.efi.signed`. Signing uses
+  *systemd-sbsign*, *sbctl sign* or *sbsign*. Files signed by their vendor
+  are left as they are. When Secure Boot is enforced every signing failure
+  is an error. A transaction that only replaces systemd-boot, fwupd or
+  Limine signs them again.
 
 For a system in another root (`zoi --root`, `zoi system distro build`) every
 step, the bootloader included, works inside that root; the host's bootloader

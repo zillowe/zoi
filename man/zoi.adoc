@@ -854,6 +854,14 @@ logins.
 *secret decrypt* _SECRET_:: Decrypt a machine-local secret.
 *secret export-key*:: Export the master key (base64).
 *secret import-key* _KEY_:: Import a master key.
+*secure-boot status*:: Show the firmware's Secure Boot state (enabled,
+disabled, setup mode, not supported), whether the boot chain is signed and
+whether that is required, the signing key (sbctl's
+/var/lib/sbctl/keys/db/db.key by default), the running LSMs and lockdown,
+and each boot file that has to be signed, with its signature.
+*secure-boot sign*:: Sign the boot chain again (as root): rebuild the
+unified kernel images, signed, and sign the bootloader's files (see
+*zoid*(8)). These two run locally and accept *--root*.
 *distro build* (*-t*, *--target*=_DEV|IMG_ and *-c*, *--config*=_LUA_
 required) [*--dry-run*]:: Build a ZoiOS image or install to disk: install the
 configured packages into the target, then apply its accounts, `system({...})`

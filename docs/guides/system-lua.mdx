@@ -58,7 +58,7 @@ Configures the system bootloader.
 | `type`         | `string`  | `"systemd-boot"`, `"grub2"` or `"limine"`. Optional: when unset the bootloader is detected.                                        |
 | `efi_dir`      | `string`  | Where the EFI system partition (or Limine's FAT `/boot`) is mounted, e.g. `"/boot"` or `"/boot/efi"`. Optional: probed when unset. |
 | `timeout`      | `number`  | Boot menu timeout in seconds. Optional: when unset the bootloader's own setting is kept.                                           |
-| `uki`          | `boolean` | Boot unified kernel images instead of separate kernel and initramfs entries (`systemd-boot` only). Optional: `false` when unset.   |
+| `uki`          | `boolean` | Boot unified kernel images instead of separate kernel and initramfs entries (`systemd-boot`, or GRUB on UEFI). Optional: `false` when unset, but always on under Secure Boot (see [`secure_boot`](#secure_boottable)). |
 | `xbootldr_dir` | `string`  | Where an extended boot loader partition (XBOOTLDR) is mounted, e.g. `"/boot"` (`systemd-boot` only). Optional.                     |
 
 ```lua
@@ -98,18 +98,21 @@ One boot entry is written per kernel, including kernels preserved as fallbacks b
 [`kernel_retention`](/docs/zds/zoi/config), so several remain selectable after an
 update.
 
-With `uki = true` (and `systemd-boot`), each of those kernels becomes a unified
-kernel image instead: one EFI executable holding the kernel, its initramfs and
-the command line (`kernel_params`), built with systemd's `ukify` (on Parlex,
-`@core/systemd:ukify`) inside the system's root, and written to
-`<efi_dir>/EFI/Linux/zoios-<version>.efi`, where `systemd-boot` lists it by
-itself. The images are rebuilt on every kernel, initramfs or `kernel_params`
-change, the images of removed kernels are deleted, and the kernels' `.conf`
-entries are removed so each is listed once (snapshot entries stay). A Secure
-Boot key in `/etc/zoi/secure-boot/` signs them. Turning `uki` off again deletes
-Zoi's images and writes `.conf` entries. If `ukify` fails, the `.conf` entries
-are written instead, so the system stays bootable, and the command reports the
-error.
+With `uki = true`, each of those kernels becomes a unified kernel image
+instead: one EFI executable holding the kernel, its initramfs and the command
+line (`kernel_params`, with the parameters of [`security`](#securitytable)),
+built with systemd's `ukify` (on Parlex, `@core/systemd:ukify`) inside the
+system's root, and written to `<efi_dir>/EFI/Linux/zoios-<version>.efi`. With
+`systemd-boot` that is where it lists them by itself; GRUB (on UEFI) gets an
+entry per image that chainloads it. The images are rebuilt on every kernel,
+initramfs or command line change, the images of removed kernels are deleted, and
+the kernels' `.conf` entries are removed (or, for GRUB, rewritten to point at
+the images) so each is listed once (snapshot entries stay). When the boot chain
+is signed for Secure Boot the owner's key signs them. Turning `uki` off again
+deletes Zoi's images and writes `.conf` entries. If `ukify` fails, the `.conf`
+entries are written instead, so the system stays bootable, and the command
+reports the error (under Secure Boot those entries would not boot, so the error
+says so).
 
 ```lua
 bootloader({
@@ -117,6 +120,104 @@ bootloader({
     uki = true,
 })
 ```
+
+---
+
+### `security(table)`
+
+Mandatory access control and kernel lockdown.
+
+| Field      | Type      | Description                                                                                                                                                       |
+| :--------- | :-------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apparmor` | `boolean` | Enforce AppArmor. Optional: on for Parlex Linux (`ID=parlex` in `os-release`), off elsewhere.                                                                      |
+| `lockdown` | `string`  | `"auto"` (the default): `lockdown=integrity` when Secure Boot is enforced, nothing otherwise. `"off"`, `"integrity"` or `"confidentiality"` set it explicitly. |
+
+```lua
+security({
+    apparmor = true,
+    lockdown = "auto",
+})
+```
+
+With AppArmor on, the kernel command line gets
+`lsm=landlock,lockdown,yama,integrity,apparmor,bpf` and `apparmor.service`
+(which loads the profiles at boot) is enabled; the profiles come from packages
+(on Parlex, `@core/apparmor` and `@core/apparmor:profiles`), and applying a
+configuration with AppArmor on but without `apparmor.service` installed warns.
+The `lsm=` list is given explicitly rather than relying on the kernel's built-in
+`CONFIG_LSM`, so AppArmor is active with any kernel that has it built in (Arch's
+configuration, for one, does not list it); names a kernel does not know are
+skipped. With AppArmor off the command line gets `apparmor=0` and the service is
+disabled.
+
+Lockdown keeps root from changing the running kernel (`integrity`: no unsigned
+modules, no `/dev/mem`, no kexec of unsigned kernels, no hibernation) or also
+from reading its memory (`confidentiality`). It is only worth it with Secure
+Boot, which keeps the kernel and its command line from being replaced, so
+`"auto"` turns it on exactly when Secure Boot is enforced (see below).
+Hibernation does not work under lockdown.
+
+Parameters already in `kernel_params` win: an `lsm=`, `apparmor=` or
+`lockdown=` there is never doubled or overridden.
+
+---
+
+### `secure_boot(table)`
+
+UEFI Secure Boot with the machine owner's own keys.
+
+| Field       | Type      | Description                                                                                                                                                                                                                                        |
+| :---------- | :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`   | `boolean` | `true`: Secure Boot is enforced, so the boot chain must be signed (a missing key or a failed signature is an error on the running system). `false`: never sign. Optional: sign when a key is present, and require it when the firmware enforces Secure Boot. |
+| `keys`      | `string`  | `"sbctl"` (the default): sbctl's db key, `/var/lib/sbctl/keys/db/db.key` and `db.pem`. Otherwise a directory holding `db.key` and `db.pem` (or `db.crt`).                                                                                         |
+| `microsoft` | `boolean` | Enroll Microsoft's certificates beside the owner's (graphics card option ROMs and Windows need them). Used when the keys are enrolled; `true` when unset.                                                                                          |
+
+```lua
+secure_boot({
+    enabled = true,
+    keys = "sbctl",
+    microsoft = true,
+})
+```
+
+The keys are made and enrolled with sbctl, with the firmware in setup mode (its
+own keys cleared in its settings): `sbctl create-keys`, then
+`sbctl enroll-keys --microsoft`. `zoios-installer` does this when it finds the
+firmware in setup mode. A key in the older `/etc/zoi/secure-boot/` (`DB.key`
+with `/etc/zoi/secure-boot.crt`) is still used when nothing else is there.
+
+What the kernel pipeline then signs, so the firmware verifies every step:
+
+- **The kernels**, as signed unified kernel images (see `uki` above). With
+  `systemd-boot` and GRUB this is forced under Secure Boot: an entry with a
+  separate kernel and initramfs would boot an unverified initramfs and command
+  line.
+- **systemd-boot**, into `/usr/lib/systemd/boot/efi/systemd-boot<arch>.efi.signed`,
+  which `bootctl install` and `bootctl update` install in its place, and its
+  copies on the ESP. It is signed again whenever systemd updates it.
+- **GRUB**: its EFI image is built with `grub-mkstandalone`, with its menu
+  inside it (GRUB verifies no configuration it reads from disk), and signed.
+  The menu only chainloads the signed images, so the firmware verifies them;
+  the image has no `linux` command to boot anything else, and its editor and
+  shell are locked. It is built again whenever the images change.
+- **Limine**: every path in `limine.conf` carries its file's BLAKE2B hash, and
+  each time the file is written its hash is enrolled into Limine's
+  `BOOTX64.EFI` (`limine enroll-config`, from a fresh copy of
+  `/usr/share/limine`), which is then signed.
+- **fwupd**'s EFI application, into `fwupd<arch>.efi.signed`, which fwupd
+  prefers.
+
+A file that already carries a signature it did not get from Zoi (one the
+distribution signed) is never signed again. Signing uses
+`/usr/lib/systemd/systemd-sbsign` when systemd has it, else `sbctl sign` (with
+sbctl's keys), else `sbsign` (sbsigntools).
+
+Snapshot boot entries boot a separate kernel and initramfs, so they do not boot
+under Secure Boot.
+
+`zoi system secure-boot status` shows the firmware's state, the key, and which
+boot files are signed; `zoi system secure-boot sign` rebuilds and signs them
+all, for example after enrolling keys on an installed system.
 
 ---
 
