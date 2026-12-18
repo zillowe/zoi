@@ -1,0 +1,623 @@
+//! Offline package sets: a registry database and package archives in one
+//! folder, prepared on any machine with Zoi and installed from later
+//! without a network.
+//!
+//! A set is a directory laid out as:
+//!
+//! ```text
+//! <set>/
+//!   zoi-offline.json   the manifest (Manifest): its registries and archives
+//!   db/                a Zoi database: per registry its tree (<handle>/), its
+//!                      index (<handle>.db) and, for a .zrepo registry, the
+//!                      snapshot (<handle>.zrepo) with its signature
+//!                      (<handle>.zrepo.sig)
+//!   keys/              the registries' public keys (<name>.asc)
+//!   archives/          package archives (.zpa) with their .sig sidecars
+//! ```
+//!
+//! `zoi sync --output <set>` writes `db/`, `keys/` and the manifest
+//! ([`crate::sync_to_dir`]) without touching the machine's own databases,
+//! keyring or configuration; `zoi download --deps --db <set>` adds
+//! `archives/`. Opening a set ([`open`]), as `--archives <set>` does, never
+//! trusts what is on the stick as such: each registry's snapshot is checked
+//! against the signature of its authorities (the ones this machine has
+//! configured for it, which for Zoidberg are built into Zoi), or its Git
+//! tree's signed head is, and only then is it copied, with its index, into
+//! a working database of this machine. The index must belong to the
+//! snapshot verified. Each archive is then verified by its signature as an
+//! online install verifies it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use colored::Colorize;
+use serde::{Deserialize, Serialize};
+use zoi_core::{config, pgp, types, utils as core_utils};
+use zoi_db as db;
+
+use crate::zrepo;
+
+/// The manifest's file name.
+pub const MANIFEST_FILE: &str = "zoi-offline.json";
+
+/// The database directory inside a set.
+pub const DB_DIR: &str = "db";
+
+/// The keyring directory inside a set.
+pub const KEYS_DIR: &str = "keys";
+
+/// The archives directory inside a set.
+pub const ARCHIVES_DIR: &str = "archives";
+
+/// The manifest format this Zoi writes and reads.
+pub const FORMAT: u32 = 1;
+
+/// How a registry in a set was synced, so how it is verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// A `.zrepo` snapshot with its detached signature.
+    Zrepo,
+    /// A Git clone, whose head commit is signed.
+    Git,
+    /// A local directory: nothing to verify.
+    Local
+}
+
+/// A registry in a set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetRegistry {
+    /// Its handle (`zoidberg`).
+    pub handle: String,
+    /// Its URL, as configured where the set was made.
+    pub url: String,
+    /// It was the default registry there.
+    #[serde(default)]
+    pub default: bool,
+    /// How it was synced.
+    pub transport: Transport,
+    /// Its authorities there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorities: Option<Vec<String>>,
+    /// Its signing keys pinned there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_keys: Option<Vec<String>>,
+    /// The SHA-512 of its `.zrepo` snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_sha512: Option<String>
+}
+
+/// What a set holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    /// The manifest format ([`FORMAT`]).
+    pub format: u32,
+    /// The Zoi version that made it.
+    #[serde(default)]
+    pub zoi_version: String,
+    /// The platform its archives are for (`linux-amd64`).
+    #[serde(default)]
+    pub platform: String,
+    /// The registries in `db/`.
+    #[serde(default)]
+    pub registries: Vec<SetRegistry>,
+    /// What `zoi download` was asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+    /// The archive files in `archives/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archives: Vec<String>
+}
+
+impl Manifest {
+    /// An empty manifest for this Zoi and platform.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            format: FORMAT,
+            zoi_version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: core_utils::get_platform().unwrap_or_default(),
+            registries: Vec::new(),
+            packages: Vec::new(),
+            archives: Vec::new()
+        }
+    }
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether `dir` is a package set (it has a manifest).
+#[must_use]
+pub fn is_set(dir: &Path) -> bool {
+    dir.join(MANIFEST_FILE).is_file()
+}
+
+/// The directory archives are looked for in: `<dir>/archives` when `dir` is
+/// a set (or has one), else `dir` itself, a plain folder of archives.
+#[must_use]
+pub fn archives_dir(dir: &Path) -> PathBuf {
+    let inside = dir.join(ARCHIVES_DIR);
+    if is_set(dir) || inside.is_dir() {
+        inside
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// Reads the manifest of the set at `dir`.
+///
+/// # Errors
+///
+/// Returns an error if it is missing, unreadable, or from a newer Zoi.
+pub fn read_manifest(dir: &Path) -> Result<Manifest> {
+    let path = dir.join(MANIFEST_FILE);
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let manifest: Manifest = serde_json::from_str(&text)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    if manifest.format > FORMAT {
+        bail!(
+            "{} was made by a newer Zoi (format {}; this one reads {FORMAT}): \
+             update Zoi, or make the set again with this one",
+            path.display(),
+            manifest.format
+        );
+    }
+    Ok(manifest)
+}
+
+/// Writes `manifest` into the set at `dir`.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be written.
+pub fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(MANIFEST_FILE);
+    fs::write(&path, serde_json::to_string_pretty(manifest)? + "\n")
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// How registry `handle` was synced into `db_root`, as a set records it.
+#[must_use]
+pub fn transport_of(db_root: &Path, handle: &str) -> Transport {
+    let tree = db_root.join(handle);
+    if zrepo::base_artifact_path(db_root, handle).is_file() {
+        Transport::Zrepo
+    } else if tree.join(".git").exists() {
+        Transport::Git
+    } else {
+        Transport::Local
+    }
+}
+
+/// A set opened for use: its verified database copied into this machine.
+#[derive(Debug, Clone)]
+pub struct OpenedSet {
+    /// The set's directory.
+    pub root: PathBuf,
+    /// The working database: verified copies of the set's registries.
+    pub db_root: PathBuf,
+    /// Where its archives are.
+    pub archives: PathBuf,
+    /// Its manifest.
+    pub manifest: Manifest
+}
+
+/// The trust this machine gives a registry of a set: the authorities and
+/// signing keys it has configured for it, else (a registry it does not
+/// have) the ones the set recorded, which is only as trustworthy as the
+/// set itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trust {
+    /// Keys the registry's snapshot or commits must be signed by.
+    pub authorities: Vec<String>,
+    /// Keys its archives may also be signed by.
+    pub signing_keys: Vec<String>,
+    /// Whether this machine has the registry configured.
+    pub configured: bool
+}
+
+/// The trust `config` gives `registry` of a set (see [`Trust`]).
+#[must_use]
+pub fn trust_for(config: &types::Config, registry: &SetRegistry) -> Trust {
+    let configured = config
+        .default_registry
+        .iter()
+        .chain(config.added_registries.iter())
+        .find(|r| r.url == registry.url || r.handle == registry.handle);
+    match configured {
+        Some(reg) => Trust {
+            authorities: reg.authorities.clone().unwrap_or_default(),
+            signing_keys: reg
+                .signing_keys
+                .clone()
+                .or_else(|| registry.signing_keys.clone())
+                .unwrap_or_default(),
+            configured: true
+        },
+        None => Trust {
+            authorities: registry.authorities.clone().unwrap_or_default(),
+            signing_keys: registry.signing_keys.clone().unwrap_or_default(),
+            configured: false
+        }
+    }
+}
+
+/// Whether the key whose primary fingerprint is `fingerprint` is one of
+/// `identifiers` (fingerprints; names are never matched, as a file on the
+/// stick can be named anything).
+#[must_use]
+pub fn is_trusted_fingerprint(
+    fingerprint: &str,
+    identifiers: &[String]
+) -> bool {
+    identifiers.iter().any(|id| {
+        pgp::normalize_full_fingerprint(id)
+            .is_some_and(|f| f.eq_ignore_ascii_case(fingerprint))
+    })
+}
+
+/// Imports the keys of the set at `dir` whose fingerprints `trust` lists
+/// into this machine's keyring. Returns the names imported.
+fn import_trusted_keys(dir: &Path, trust: &Trust) -> Vec<String> {
+    let identifiers: Vec<String> = trust
+        .authorities
+        .iter()
+        .chain(trust.signing_keys.iter())
+        .cloned()
+        .collect();
+    let mut imported = Vec::new();
+    let Ok(entries) = fs::read_dir(dir.join(KEYS_DIR)) else {
+        return imported;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "asc") {
+            continue;
+        }
+        let Some(name) =
+            path.file_stem().map(|s| s.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(cert) = <pgp::sequoia_openpgp::Cert as pgp::sequoia_openpgp::parse::Parse<_>>::from_bytes(&bytes) else {
+            continue;
+        };
+        if !is_trusted_fingerprint(&cert.fingerprint().to_hex(), &identifiers) {
+            continue;
+        }
+        match pgp::add_key_from_bytes(&bytes, &name, true) {
+            Ok(()) => imported.push(name),
+            Err(e) => eprintln!(
+                "{} Key '{name}' of the package set was not imported: {e}",
+                "Warning:".yellow()
+            )
+        }
+    }
+    imported
+}
+
+/// Imports into the current keyring the keys of the set at `dir` that this
+/// machine trusts its registries by (see [`trust_for`]): again into a
+/// target's keyring, once a sysroot is set. Returns the names imported.
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be read.
+pub fn import_keys(dir: &Path, manifest: &Manifest) -> Result<Vec<String>> {
+    let config = config::read_config()?;
+    Ok(manifest
+        .registries
+        .iter()
+        .flat_map(|registry| {
+            import_trusted_keys(dir, &trust_for(&config, registry))
+        })
+        .collect())
+}
+
+/// The working database a set at `dir` is opened into.
+fn working_root(dir: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let id = zoi_core::hash::calculate_string_hash(
+        &canonical.to_string_lossy(),
+        zoi_core::hash::DEFAULT_ALGORITHM
+    );
+    Ok(zoi_core::cache::get_cache_root()?
+        .join("offline-sets")
+        .join(id.get(..16).unwrap_or(&id)))
+}
+
+/// Copies registry `handle`'s index (and its SQLite journal) from `from`
+/// into `to`.
+fn copy_index(from: &Path, to: &Path, handle: &str) -> Result<()> {
+    for suffix in ["db", "db-wal"] {
+        let source = from.join(format!("{handle}.{suffix}"));
+        if source.is_file() {
+            fs::copy(&source, to.join(format!("{handle}.{suffix}")))
+                .with_context(|| format!("copying {}", source.display()))?;
+        }
+    }
+    if !to.join(format!("{handle}.db")).is_file() {
+        bail!("the package set has no index for registry '{handle}'");
+    }
+    Ok(())
+}
+
+/// Verifies and copies registry `registry` of the set at `dir` into the
+/// working database `work`, with `trust`.
+fn open_registry(
+    dir: &Path,
+    work: &Path,
+    registry: &SetRegistry,
+    trust: &Trust,
+    verbose: bool
+) -> Result<()> {
+    let handle = &registry.handle;
+    core_utils::validate_registry_handle(handle)
+        .map_err(|e| anyhow!("Registry '{handle}' of the package set: {e}"))?;
+    let set_db = dir.join(DB_DIR);
+    let tree = work.join(handle);
+    match registry.transport {
+        Transport::Zrepo => {
+            let snapshot = zrepo::base_artifact_path(&set_db, handle);
+            let bytes = fs::read(&snapshot)
+                .with_context(|| format!("reading {}", snapshot.display()))?;
+            if trust.authorities.is_empty() {
+                eprintln!(
+                    "{} Registry '{handle}' has no authorities: its snapshot \
+                     in the package set is used unverified.",
+                    "Warning:".yellow()
+                );
+            } else {
+                let signature = zrepo::signature_path(&snapshot);
+                if !signature.is_file() {
+                    bail!(
+                        "The snapshot of registry '{handle}' in the package \
+                         set has no signature ({}); make the set again with \
+                         'zoi sync --output'",
+                        signature.display()
+                    );
+                }
+                let certs =
+                    pgp::get_certs_by_name_or_fingerprint(&trust.authorities)?;
+                pgp::verify_trusted_signature(&snapshot, &signature, certs)
+                    .map_err(|e| {
+                        anyhow!(
+                            "The snapshot of registry '{handle}' in the \
+                             package set does not verify against its \
+                             authorities: {e}"
+                        )
+                    })?;
+                if verbose {
+                    println!("Snapshot of '{handle}' verified.");
+                }
+            }
+            let hash = zrepo::hash_bytes(&bytes);
+            if registry
+                .snapshot_sha512
+                .as_deref()
+                .is_some_and(|recorded| !recorded.eq_ignore_ascii_case(&hash))
+            {
+                bail!(
+                    "The snapshot of registry '{handle}' is not the one the \
+                     package set's manifest records"
+                );
+            }
+            let tar =
+                zbsdiff::zdelta::zstd_decompress(&bytes).map_err(|e| {
+                    anyhow!(
+                        "The snapshot of registry '{handle}' is damaged: {e}"
+                    )
+                })?;
+            zrepo::extract_tar(&tar, &tree)?;
+            fs::copy(&snapshot, zrepo::base_artifact_path(work, handle))?;
+            copy_index(&set_db, work, handle)?;
+            // The index must be the one built from this snapshot.
+            let conn = db::open_connection_in(work, handle)?;
+            let indexed = db::get_meta(&conn, zrepo::ZREPO_HASH_META_KEY)
+                .ok()
+                .flatten();
+            drop(conn);
+            db::close_cached_connections();
+            if indexed.as_deref() != Some(hash.as_str()) {
+                bail!(
+                    "The index of registry '{handle}' in the package set was \
+                     not built from its snapshot; make the set again with \
+                     'zoi sync --output'"
+                );
+            }
+        }
+        Transport::Git => {
+            core_utils::copy_dir_all(&set_db.join(handle), &tree)?;
+            if trust.authorities.is_empty() {
+                eprintln!(
+                    "{} Registry '{handle}' has no authorities: its tree in \
+                     the package set is used unverified.",
+                    "Warning:".yellow()
+                );
+            } else {
+                crate::verify_registry_signature(
+                    &tree,
+                    &trust.authorities,
+                    verbose
+                )
+                .map_err(|e| {
+                    anyhow!(
+                        "Registry '{handle}' in the package set does not \
+                         verify: {e}"
+                    )
+                })?;
+            }
+            copy_index(&set_db, work, handle)?;
+        }
+        Transport::Local => {
+            eprintln!(
+                "{} Registry '{handle}' of the package set is a local \
+                 directory: it is used unverified.",
+                "Warning:".yellow()
+            );
+            core_utils::copy_dir_all(&set_db.join(handle), &tree)?;
+            copy_index(&set_db, work, handle)?;
+        }
+    }
+    Ok(())
+}
+
+/// Opens the set at `dir`: imports the keys this machine trusts its
+/// registries' signatures by, verifies each registry and copies it into a
+/// working database (see the module documentation).
+///
+/// # Errors
+///
+/// Returns an error if the set cannot be read or a registry does not
+/// verify.
+pub fn open(dir: &Path, verbose: bool) -> Result<OpenedSet> {
+    let manifest = read_manifest(dir)?;
+    let platform = core_utils::get_platform().unwrap_or_default();
+    if !manifest.platform.is_empty() && manifest.platform != platform {
+        bail!(
+            "The package set at {} is for {}, and this machine is {platform}",
+            dir.display(),
+            manifest.platform
+        );
+    }
+    let work = working_root(dir)?;
+    if work.exists() {
+        db::close_cached_connections();
+        fs::remove_dir_all(&work)
+            .with_context(|| format!("clearing {}", work.display()))?;
+    }
+    fs::create_dir_all(&work)?;
+    let config = config::read_config()?;
+    for registry in &manifest.registries {
+        let trust = trust_for(&config, registry);
+        if !trust.configured {
+            eprintln!(
+                "{} Registry '{}' ({}) of the package set is not configured \
+                 here: the keys the set recorded for it are trusted.",
+                "Warning:".yellow(),
+                registry.handle,
+                registry.url
+            );
+        }
+        let imported = import_trusted_keys(dir, &trust);
+        if verbose && !imported.is_empty() {
+            println!("Imported keys: {}", imported.join(", "));
+        }
+        open_registry(dir, &work, registry, &trust, verbose)?;
+    }
+    Ok(OpenedSet {
+        root: dir.to_path_buf(),
+        db_root: work,
+        archives: archives_dir(dir),
+        manifest
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A registry as a set records it.
+    fn set_registry(url: &str) -> SetRegistry {
+        SetRegistry {
+            handle: "zoidberg".to_string(),
+            url: url.to_string(),
+            default: true,
+            transport: Transport::Zrepo,
+            authorities: Some(vec!["FROM-THE-SET".to_string()]),
+            signing_keys: Some(vec!["SET-SIGNER".to_string()]),
+            snapshot_sha512: None
+        }
+    }
+
+    #[test]
+    fn a_configured_registry_keeps_this_machines_authorities() {
+        let config = types::Config {
+            default_registry: Some(types::Registry {
+                handle: "zoidberg".to_string(),
+                url: "https://example.invalid/repo.yaml".to_string(),
+                authorities: Some(vec!["BUILT-IN".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let trust = trust_for(
+            &config,
+            &set_registry("https://example.invalid/repo.yaml")
+        );
+        assert!(trust.configured);
+        assert_eq!(trust.authorities, ["BUILT-IN"]);
+        // No signing keys pinned here: the set's are taken.
+        assert_eq!(trust.signing_keys, ["SET-SIGNER"]);
+        let unknown = trust_for(
+            &types::Config::default(),
+            &set_registry("https://other.invalid/repo.yaml")
+        );
+        assert!(!unknown.configured);
+        assert_eq!(unknown.authorities, ["FROM-THE-SET"]);
+    }
+
+    #[test]
+    fn keys_are_matched_by_fingerprint_only() {
+        let fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567";
+        assert!(is_trusted_fingerprint(
+            fingerprint,
+            &[
+                "0123 4567 89AB CDEF 0123  4567 89AB CDEF 0123 4567"
+                    .to_string()
+            ]
+        ));
+        assert!(is_trusted_fingerprint(
+            fingerprint,
+            &[fingerprint.to_lowercase()]
+        ));
+        assert!(!is_trusted_fingerprint(
+            fingerprint,
+            &["Zillowe".to_string()]
+        ));
+    }
+
+    #[test]
+    fn manifests_round_trip_and_newer_ones_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut manifest = Manifest::new();
+        manifest.registries.push(set_registry("u"));
+        manifest
+            .archives
+            .push("a-1.0-1-linux-amd64.zpa".to_string());
+        write_manifest(dir.path(), &manifest).expect("write");
+        assert!(is_set(dir.path()));
+        assert_eq!(read_manifest(dir.path()).expect("read"), manifest);
+        assert_eq!(archives_dir(dir.path()), dir.path().join(ARCHIVES_DIR));
+        manifest.format = FORMAT + 1;
+        write_manifest(dir.path(), &manifest).expect("write");
+        let error = read_manifest(dir.path()).expect_err("newer");
+        assert!(error.to_string().contains("newer Zoi"), "{error}");
+        // A plain folder of archives is its own archives directory.
+        let plain = tempfile::tempdir().expect("tempdir");
+        assert_eq!(archives_dir(plain.path()), plain.path());
+    }
+
+    #[test]
+    fn transports_are_told_apart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir_all(root.join("a/.git")).expect("git");
+        fs::create_dir_all(root.join("b")).expect("tree");
+        fs::write(root.join("b.zrepo"), "x").expect("snapshot");
+        fs::create_dir_all(root.join("c")).expect("local");
+        assert_eq!(transport_of(root, "a"), Transport::Git);
+        assert_eq!(transport_of(root, "b"), Transport::Zrepo);
+        assert_eq!(transport_of(root, "c"), Transport::Local);
+    }
+}

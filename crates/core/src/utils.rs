@@ -956,14 +956,52 @@ pub fn default_db_scope() -> crate::types::Scope {
     }
 }
 
+/// The database root set in this process (an offline package set's, see
+/// [`set_db_dir_override`]).
+fn db_dir_override_store() -> &'static std::sync::RwLock<Option<PathBuf>> {
+    static STORE: std::sync::OnceLock<std::sync::RwLock<Option<PathBuf>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// Makes `dir` the package database every resolution and sync in this
+/// process uses, as `ZOI_DB_DIR` does, but exclusively: no other database
+/// is fallen back to (see [`db_dir_is_exclusive`]). `None` clears it.
+pub fn set_db_dir_override(dir: Option<PathBuf>) {
+    if let Ok(mut guard) = db_dir_override_store().write() {
+        *guard = dir;
+    }
+}
+
+/// Whether the database root was set in this process
+/// ([`set_db_dir_override`]): resolution then finds registries there only.
+#[must_use]
+pub fn db_dir_is_exclusive() -> bool {
+    db_dir_override_store().read().is_ok_and(|g| g.is_some())
+}
+
+/// The database root that overrides the scope's: the one set in this
+/// process, else `ZOI_DB_DIR` when it is set and not empty.
+#[must_use]
+pub fn db_dir_override() -> Option<PathBuf> {
+    if let Some(dir) =
+        db_dir_override_store().read().ok().and_then(|g| g.clone())
+    {
+        return Some(dir);
+    }
+    std::env::var_os("ZOI_DB_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Returns the root directory for the package database.
 ///
 /// # Errors
 ///
 /// Returns an error if the home directory cannot be determined.
 pub fn get_db_root() -> Result<std::path::PathBuf> {
-    if let Ok(path) = std::env::var("ZOI_DB_DIR") {
-        return Ok(std::path::PathBuf::from(path));
+    if let Some(path) = db_dir_override() {
+        return Ok(path);
     }
     get_db_base_dir(default_db_scope())
 }

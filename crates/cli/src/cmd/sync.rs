@@ -42,6 +42,34 @@ pub fn run(
     Ok(())
 }
 
+/// Syncs the configured registries into the offline package set at `dir`
+/// (`zoi sync --output`), leaving this machine's databases as they are.
+///
+/// # Errors
+///
+/// Returns an error if a registry cannot be synced or the set written.
+pub fn run_to_dir(
+    dir: &std::path::Path,
+    verbose: bool,
+    fallback: bool
+) -> Result<()> {
+    let manifest = zoi_sync::sync_to_dir(dir, verbose, fallback)?;
+    println!(
+        "{} Wrote {} registr{} to {}. Add packages with: zoi download --deps \
+         --db {} <packages>",
+        "::".bold().green(),
+        manifest.registries.len(),
+        if manifest.registries.len() == 1 {
+            "y"
+        } else {
+            "ies"
+        },
+        dir.display(),
+        dir.display()
+    );
+    Ok(())
+}
+
 /// Run a project-local sync command.
 ///
 /// # Errors

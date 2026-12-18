@@ -85,6 +85,29 @@ pub fn base_artifact_path(db_root: &Path, handle: &str) -> PathBuf {
     db_root.join(format!("{handle}.zrepo"))
 }
 
+/// Where the signature of the snapshot at `base_artifact` is kept
+/// (`<handle>.zrepo.sig`), so the snapshot can be verified again later,
+/// offline (see [`crate::offline_set`]).
+#[must_use]
+pub fn signature_path(base_artifact: &Path) -> PathBuf {
+    let mut name = base_artifact.as_os_str().to_os_string();
+    name.push(".sig");
+    PathBuf::from(name)
+}
+
+/// Keeps the signature `try_link` verified (in `work_dir`) next to the
+/// snapshot now installed at `base_artifact`, or removes a stale one when
+/// none was verified (a registry without authorities).
+fn keep_signature(work_dir: &Path, base_artifact: &Path) {
+    let verified = work_dir.join("zrepo.sig");
+    let kept = signature_path(base_artifact);
+    if verified.is_file() {
+        let _ = fs::copy(&verified, &kept);
+    } else {
+        let _ = fs::remove_file(&kept);
+    }
+}
+
 /// Outcome of building a `.zrepo` snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct ZrepoStats {
@@ -368,7 +391,7 @@ fn write_sidecars(
 }
 
 /// Hashes a byte buffer with SHA-512, returning the lowercase hex digest.
-fn hash_bytes(data: &[u8]) -> String {
+pub(crate) fn hash_bytes(data: &[u8]) -> String {
     zoi_core::hash::calculate_reader_hash(
         &mut Cursor::new(data),
         zoi_core::hash::DEFAULT_ALGORITHM
@@ -483,7 +506,7 @@ fn verify_hash(
 /// # Errors
 ///
 /// Returns an error if the archive is malformed or contains an unsafe path.
-fn extract_tar(tar_bytes: &[u8], dest: &Path) -> Result<()> {
+pub(crate) fn extract_tar(tar_bytes: &[u8], dest: &Path) -> Result<()> {
     fs::create_dir_all(dest)?;
     let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
     archive.set_overwrite(true);
@@ -684,6 +707,8 @@ pub fn sync_zrepo(
     let mut last_error: Option<anyhow::Error> = None;
 
     for link in links {
+        // A signature left by a link that failed is not this one's.
+        let _ = fs::remove_file(work_path.join("zrepo.sig"));
         match try_link(
             link,
             &base_artifact,
@@ -693,7 +718,10 @@ pub fn sync_zrepo(
             pb,
             verbose
         ) {
-            Ok(hash) => return Ok(hash),
+            Ok(hash) => {
+                keep_signature(&work_path, &base_artifact);
+                return Ok(hash);
+            }
             Err(e) => {
                 let msg =
                     format!("Sync with {} failed: {e}", link.url.yellow());

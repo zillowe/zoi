@@ -396,7 +396,18 @@ enum Commands {
 
         /// Do not list the installed packages that have updates afterwards
         #[arg(long, conflicts_with = "local")]
-        no_outdated: bool
+        no_outdated: bool,
+
+        /// Write the synced registries (database, snapshots and their
+        /// signatures, keys) into DIR, an offline package set, instead of
+        /// this machine's database, which is left untouched
+        #[arg(
+            long,
+            value_name = "DIR",
+            value_hint = ValueHint::DirPath,
+            conflicts_with_all = ["local", "scope", "force", "frozen"]
+        )]
+        output: Option<PathBuf>
     },
 
     /// Lists installed or all available packages
@@ -1445,9 +1456,13 @@ pub fn run() -> anyhow::Result<()> {
                 local,
                 frozen,
                 scope,
-                no_outdated
+                no_outdated,
+                output
             } => {
-                if let Some(cmd) = command {
+                if let Some(dir) = output {
+                    crate::pkg::sync::set_full_history(full_history);
+                    cmd::sync::run_to_dir(&dir, verbose, fallback)
+                } else if let Some(cmd) = command {
                     match cmd {
                         SyncCommands::Add { url } => {
                             cmd::sync::add_registry(&url)

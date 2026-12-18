@@ -26,6 +26,7 @@ use zoi_install::util as install_util;
 use zoi_lua::parser as lua_parser;
 
 pub mod index;
+pub mod offline_set;
 pub mod zrepo;
 
 /// Whether registries are cloned with their full Git history; see
@@ -854,7 +855,7 @@ fn verify_db_digest(path: &Path, expected: &str) -> Result<()> {
 ///
 /// This ensures that the registry state hasn't been tampered with on the
 /// server. If verification fails, the sync is aborted for security reasons.
-fn verify_registry_signature(
+pub(crate) fn verify_registry_signature(
     repo_path: &Path,
     authorities: &[String],
     verbose: bool
@@ -2693,14 +2694,115 @@ impl Drop for RunCacheReset {
 /// Returns an error if the database directory cannot be determined.
 pub fn global_db_root(scope: Option<types::Scope>) -> Result<PathBuf> {
     if scope.is_none()
-        && let Some(dir) =
-            std::env::var_os("ZOI_DB_DIR").filter(|d| !d.is_empty())
+        && let Some(dir) = core_utils::db_dir_override()
     {
-        return Ok(PathBuf::from(dir));
+        return Ok(dir);
     }
     core_utils::get_db_base_dir(
         scope.unwrap_or_else(core_utils::default_db_scope)
     )
+}
+
+/// Clears the keyring set for `zoi sync --output` when dropped, however the
+/// sync ends.
+struct KeyringOverride;
+
+impl KeyringOverride {
+    /// Makes `dir` the keyring until the guard is dropped.
+    fn set(dir: PathBuf) -> Self {
+        pgp::set_pgp_dir_override(Some(dir));
+        Self
+    }
+}
+
+impl Drop for KeyringOverride {
+    fn drop(&mut self) {
+        pgp::set_pgp_dir_override(None);
+    }
+}
+
+/// Syncs every configured registry into the package set at `dir` instead
+/// of this machine's database: the registries into `<dir>/db`, their keys
+/// into `<dir>/keys`, and the manifest (see [`offline_set`]). Nothing of
+/// the machine's own is changed: its databases, keyring and configuration
+/// (keys a registry would get pinned are recorded in the manifest). A
+/// registry that is a local directory is copied, not linked. The archives
+/// and packages a set already lists are kept.
+///
+/// # Errors
+///
+/// Returns an error if a registry cannot be synced or the set written.
+pub fn sync_to_dir(
+    dir: &Path,
+    verbose: bool,
+    fallback: bool
+) -> Result<offline_set::Manifest> {
+    let _caches = RunCacheReset::new();
+    let merged_config = config::read_config()?;
+    let db_root = dir.join(offline_set::DB_DIR);
+    fs::create_dir_all(&db_root)?;
+    let keys = dir.join(offline_set::KEYS_DIR);
+    fs::create_dir_all(&keys)?;
+    let _keyring = KeyringOverride::set(keys);
+    // The authorities' keys, which verify the registries, go with the set.
+    pgp::ensure_builtin_keys()?;
+
+    let mut manifest = if offline_set::is_set(dir) {
+        offline_set::read_manifest(dir)?
+    } else {
+        offline_set::Manifest::new()
+    };
+    manifest.registries.clear();
+    manifest.platform = core_utils::get_platform().unwrap_or_default();
+    manifest.zoi_version = env!("CARGO_PKG_VERSION").to_string();
+
+    let mut registries = Vec::new();
+    if let Some(default_reg) = &merged_config.default_registry {
+        registries.push((default_reg.clone(), true));
+    }
+    for reg in &merged_config.added_registries {
+        registries.push((reg.clone(), false));
+    }
+    println!(
+        "{} Syncing registries into {}...",
+        "::".bold().blue(),
+        db_root.display()
+    );
+    let m = if verbose {
+        None
+    } else {
+        Some(MultiProgress::new())
+    };
+    for (reg, is_default) in registries {
+        let (synced, _) =
+            sync_registry(reg, &db_root, verbose, fallback, m.as_ref())?;
+        let handle = synced.handle.clone();
+        let tree = db_root.join(&handle);
+        if tree.is_symlink() {
+            // A link into this machine would be dangling elsewhere.
+            let source = fs::canonicalize(&tree)?;
+            fs::remove_file(&tree)?;
+            core_utils::copy_dir_all(&source, &tree)?;
+        }
+        let transport = offline_set::transport_of(&db_root, &handle);
+        let snapshot_sha512 = (transport == offline_set::Transport::Zrepo)
+            .then(|| fs::read(zrepo::base_artifact_path(&db_root, &handle)))
+            .transpose()?
+            .map(|bytes| zrepo::hash_bytes(&bytes));
+        manifest.registries.push(offline_set::SetRegistry {
+            handle,
+            url: synced.url.clone(),
+            default: is_default,
+            transport,
+            authorities: synced.authorities.clone(),
+            signing_keys: synced.signing_keys.clone(),
+            snapshot_sha512
+        });
+    }
+    // Their journals are folded into the indexes, so the set is whole.
+    db::close_cached_connections();
+    offline_set::write_manifest(dir, &manifest)?;
+    Ok(manifest)
 }
 
 /// Copies what a sync learned about `synced` (its handle, its pinned

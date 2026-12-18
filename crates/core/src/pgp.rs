@@ -110,8 +110,30 @@ pub fn validate_cert(cert: &Cert) -> Result<()> {
     }
 }
 
+/// The keyring directory set in this process ([`set_pgp_dir_override`]).
+fn pgp_dir_override_store() -> &'static std::sync::RwLock<Option<PathBuf>> {
+    static STORE: std::sync::OnceLock<std::sync::RwLock<Option<PathBuf>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// Makes `dir` the keyring for the rest of the process (or until cleared
+/// with `None`): `zoi sync --output` keeps the registries' keys with the
+/// package set it writes instead of in the machine's keyring.
+pub fn set_pgp_dir_override(dir: Option<PathBuf>) {
+    if let Ok(mut guard) = pgp_dir_override_store().write() {
+        *guard = dir;
+    }
+}
+
+/// The keyring directory set in this process, if one is.
+fn pgp_dir_override() -> Option<PathBuf> {
+    pgp_dir_override_store().read().ok().and_then(|g| g.clone())
+}
+
 /// Returns the path to the local PGP keyring directory.
 ///
+/// A keyring set with [`set_pgp_dir_override`] comes first.
 /// For regular users this resides in Zoi's user data directory under `pgps/`.
 /// When the process runs with an effective UID of 0 (e.g. under `sudo`), the
 /// system data directory (`/var/lib/zoi/pgps` on Linux) is used instead, so a
@@ -123,7 +145,9 @@ pub fn validate_cert(cert: &Cert) -> Result<()> {
 /// Returns an error if the home directory cannot be found or the PGP directory
 /// cannot be created.
 pub fn get_pgp_dir() -> Result<PathBuf> {
-    let pgp_dir = if crate::utils::is_effective_root() {
+    let pgp_dir = if let Some(dir) = pgp_dir_override() {
+        dir
+    } else if crate::utils::is_effective_root() {
         crate::utils::get_system_data_dir().join("pgps")
     } else {
         crate::utils::get_user_data_dir()?.join("pgps")

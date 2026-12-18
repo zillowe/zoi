@@ -313,8 +313,8 @@ fn get_git_head_sha(repo_path: &Path) -> Option<String> {
 ///
 /// Returns an error if the current directory cannot be retrieved.
 pub fn get_db_root() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("ZOI_DB_DIR") {
-        return Ok(PathBuf::from(path));
+    if let Some(path) = zoi_core::utils::db_dir_override() {
+        return Ok(path);
     }
 
     let local_db = std::env::current_dir()?
@@ -337,8 +337,8 @@ pub fn get_db_root() -> Result<PathBuf> {
 ///
 /// Returns an error if the database directory cannot be determined.
 pub fn global_db_root() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("ZOI_DB_DIR") {
-        return Ok(PathBuf::from(path));
+    if let Some(path) = zoi_core::utils::db_dir_override() {
+        return Ok(path);
     }
     zoi_core::utils::get_db_base_dir(zoi_core::utils::default_db_scope())
 }
@@ -387,14 +387,18 @@ pub fn registry_dir(handle: &str) -> Result<PathBuf> {
 }
 
 /// Whether resolution may fall back to the invoking user's synced registry
-/// (`get_host_db_root`) when the default one has none.
+/// (`get_host_db_root`) when the default one has none. Never with a
+/// database set in-process ([`zoi_core::utils::set_db_dir_override`]).
 ///
 /// True on a sysroot, whose own database may still be empty, and when
 /// running as root: the default database is then the system one, but the
 /// registry may have been synced as the user who ran `sudo` (for example
 /// before `sudo zoi system distro build`).
 fn host_registry_fallback() -> bool {
-    zoi_core::sysroot::get_sysroot().is_some() || zoi_core::utils::is_admin()
+    // An offline package set's database is the only one that counts.
+    !zoi_core::utils::db_dir_is_exclusive()
+        && (zoi_core::sysroot::get_sysroot().is_some()
+            || zoi_core::utils::is_admin())
 }
 
 /// The host's databases a sysroot (or root) falls back to, ignoring any

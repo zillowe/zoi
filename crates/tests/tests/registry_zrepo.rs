@@ -670,3 +670,65 @@ fn a_registry_cannot_be_added_twice() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn a_verified_snapshot_keeps_its_signature_beside_it() {
+    use zoi_core::pgp::sequoia_openpgp::cert::CertBuilder;
+    use zoi_core::pgp::sequoia_openpgp::serialize::SerializeInto;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
+    let serve_root = tmp.path().join("serve");
+    let tree = tmp.path().join("registry");
+    fs::create_dir_all(&serve_root).expect("serve dir");
+    make_registry_tree(&tree, "metadata({name=\"ripgrep\",version=\"1\"})", 1)
+        .expect("tree");
+    let snapshot = serve_root.join("testreg.zrepo");
+    zrepo::create_zrepo(&tree, &snapshot, None).expect("snapshot");
+    let (cert, _) = CertBuilder::general_purpose(["<signer@test>"])
+        .generate()
+        .expect("certificate");
+    let secret = tmp.path().join("signer.asc");
+    fs::write(&secret, cert.as_tsk().armored().to_vec().expect("tsk"))
+        .expect("secret");
+    zoi_core::pgp::add_key_from_bytes(
+        &cert.armored().to_vec().expect("public"),
+        "signer",
+        true
+    )
+    .expect("keyring");
+    zoi_core::pgp::sign_detached(
+        &snapshot,
+        &serve_root.join("testreg.zrepo.sig"),
+        &secret.to_string_lossy()
+    )
+    .expect("signature");
+
+    let (base, _served) = serve(serve_root);
+    let mut link = served_link(&base);
+    link.pgp = Some(format!("{base}/testreg.zrepo.sig"));
+    let db_root = tmp.path().join("db");
+    zrepo::sync_zrepo(
+        &[&link],
+        &db_root,
+        "testreg",
+        &db_root.join("testreg"),
+        &[cert.fingerprint().to_hex()],
+        None,
+        false
+    )
+    .expect("a signed snapshot syncs");
+    let kept =
+        zrepo::signature_path(&zrepo::base_artifact_path(&db_root, "testreg"));
+    assert_eq!(
+        kept,
+        db_root.join("testreg.zrepo.sig"),
+        "kept as <handle>.zrepo.sig"
+    );
+    assert_eq!(
+        fs::read(&kept).expect("kept signature"),
+        fs::read(tmp.path().join("serve/testreg.zrepo.sig"))
+            .expect("served signature")
+    );
+}
