@@ -689,233 +689,244 @@ pub fn resolve_dependency_graph(
     let mut auto: HashMap<(String, String), String> = HashMap::new();
 
     let provider = request.provider(&Relaxation::default(), None)?;
-    match solve(provider) {
-        Ok((provider, solution)) => {
-            // The node ID of each solved package. It is built from the
-            // resolved recipe (its real name and version), which for an
-            // archive or a local recipe is not the name the request was
-            // parsed into, so edges must be looked up here rather than
-            // rebuilt from the solver's names.
-            let mut node_ids: HashMap<PkgName, String> = HashMap::new();
-            for (name, version) in solution.iter() {
-                if name.is_root() || name.is_virtual() {
-                    continue;
-                }
+    // Warnings about libraries no known package provides, with the node of
+    // the package that needs them: printed once host-provided packages
+    // are left out, for those that are installed only.
+    let unknown_provider_warnings: Vec<(Option<String>, String)> =
+        match solve(provider) {
+            Ok((provider, solution)) => {
+                // The node ID of each solved package. It is built from the
+                // resolved recipe (its real name and version), which for an
+                // archive or a local recipe is not the name the request was
+                // parsed into, so edges must be looked up here rather than
+                // rebuilt from the solver's names.
+                let mut node_ids: HashMap<PkgName, String> = HashMap::new();
+                for (name, version) in solution.iter() {
+                    if name.is_root() || name.is_virtual() {
+                        continue;
+                    }
 
-                let source =
-                    name.explicit_source.clone().unwrap_or_else(|| {
-                        match root_specs.get(name) {
-                            Some(spec) if pin_names_version(spec, version) => {
-                                format!("{name}@{spec}")
+                    let source =
+                        name.explicit_source.clone().unwrap_or_else(|| {
+                            match root_specs.get(name) {
+                                Some(spec)
+                                    if pin_names_version(spec, version) =>
+                                {
+                                    format!("{name}@{spec}")
+                                }
+                                _ => format!("{name}@{version}")
                             }
-                            _ => format!("{name}@{version}")
-                        }
-                    });
-                let (
-                    pkg,
-                    version_str,
-                    _,
-                    pkg_lua_path,
-                    handle,
-                    repo_type,
-                    git_sha
-                ) = resolve::resolve_package_and_version(
-                    &source,
-                    scope_override,
-                    quiet,
-                    yes
-                )?;
+                        });
+                    let (
+                        pkg,
+                        version_str,
+                        _,
+                        pkg_lua_path,
+                        handle,
+                        repo_type,
+                        git_sha
+                    ) = resolve::resolve_package_and_version(
+                        &source,
+                        scope_override,
+                        quiet,
+                        yes
+                    )?;
 
-                let mut pkg = pkg;
-                if let Some(s) = scope_override {
-                    pkg.scope = s;
-                }
-                // A sub-package can declare its own binaries and provides.
-                pkg.apply_sub_package(name.sub_package.as_deref());
-                // What its archive provides and needs, recorded in its
-                // manifest for later solves and ABI checks.
-                if pkg.detected_deps.is_none() {
-                    pkg.detected_deps =
-                        provider.detected_deps_for(name, &version.to_string());
-                }
-                // A local archive says itself.
-                if pkg.detected_deps.is_none()
-                    && let Some(source) = &name.explicit_source
-                {
-                    pkg.detected_deps = crate::installer::archive_detected_deps(
-                        std::path::Path::new(source),
-                        name.sub_package.as_deref()
-                    );
-                }
-
-                let pkg_id = if let Some(sub) = &name.sub_package {
-                    format!("{}@{}:{}", pkg.name, version_str, sub)
-                } else {
-                    format!("{}@{}", pkg.name, version_str)
-                };
-
-                let cache_key = (name.clone(), version.clone());
-                let (chosen_options, chosen_optionals, all_req_deps) = provider
-                    .chosen_cache
-                    .borrow()
-                    .get(&cache_key)
-                    .cloned()
-                    .unwrap_or_default();
-
-                for dep_str in &all_req_deps {
-                    if let Ok(dep_req) =
-                        zoi_deps::parse_dependency_string(dep_str)
-                        && dep_req.manager != "zoi"
+                    let mut pkg = pkg;
+                    if let Some(s) = scope_override {
+                        pkg.scope = s;
+                    }
+                    // A sub-package can declare its own binaries and provides.
+                    pkg.apply_sub_package(name.sub_package.as_deref());
+                    // What its archive provides and needs, recorded in its
+                    // manifest for later solves and ABI checks.
+                    if pkg.detected_deps.is_none() {
+                        pkg.detected_deps = provider
+                            .detected_deps_for(name, &version.to_string());
+                    }
+                    // A local archive says itself.
+                    if pkg.detected_deps.is_none()
+                        && let Some(source) = &name.explicit_source
                     {
-                        non_zoi_deps.push(dep_str.clone());
-                    }
-                }
-
-                let node = InstallNode {
-                    description: pkg.description.clone(),
-                    repo_type: repo_type
-                        .unwrap_or_else(|| "unofficial".to_string()),
-                    pkg: pkg.clone(),
-                    version: version_str,
-                    revision: pkg.revision.clone(),
-                    sub_package: name.sub_package.clone(),
-                    reason: InstallReason::Direct,
-                    source: pkg_lua_path.to_string_lossy().to_string(),
-                    registry_handle: handle
-                        .unwrap_or_else(|| "zoidberg".to_string()),
-                    chosen_options,
-                    chosen_optionals,
-                    dependencies: all_req_deps,
-                    git_sha
-                };
-                node_ids.insert(name.clone(), pkg_id.clone());
-                final_nodes.insert(pkg_id, node);
-            }
-
-            // Other managers' packages that the chosen alternatives of `or`
-            // dependencies need, by the node that depends on them.
-            let mut chosen_external: HashMap<String, Vec<String>> =
-                HashMap::new();
-            for (name, version) in solution.iter() {
-                if name.is_virtual() {
-                    continue;
-                }
-                let from_id = if name.is_root() {
-                    "$root".to_string()
-                } else {
-                    solved_node_id(&node_ids, name, version)
-                };
-
-                if let Ok(pubgrub::Dependencies::Available(deps)) =
-                    provider.get_dependencies(name, version)
-                {
-                    for (dep_name, _) in deps {
-                        let weak = provider.is_weak(name, &dep_name);
-                        let capability =
-                            provider.auto_capability(name, &dep_name);
-                        // A supplement hangs off the package it
-                        // supplements, not the request.
-                        let parent_id = if name.is_root() {
-                            provider
-                                .supplement_parents
-                                .get(&dep_name)
-                                .cloned()
-                                .flatten()
-                                .and_then(|p| {
-                                    solution.get(&p).map(|v| {
-                                        solved_node_id(&node_ids, &p, v)
-                                    })
-                                })
-                                .unwrap_or_else(|| from_id.clone())
-                        } else {
-                            from_id.clone()
-                        };
-                        let mut externals = Vec::new();
-                        for (target, target_version) in solved_targets(
-                            &provider,
-                            &solution,
-                            &dep_name,
-                            &mut externals
-                        ) {
-                            let to_id = solved_node_id(
-                                &node_ids,
-                                &target,
-                                &target_version
+                        pkg.detected_deps =
+                            crate::installer::archive_detected_deps(
+                                std::path::Path::new(source),
+                                name.sub_package.as_deref()
                             );
-                            if weak {
-                                recommended
-                                    .insert((parent_id.clone(), to_id.clone()));
-                            }
-                            if let Some(capability) = &capability {
-                                auto.insert(
-                                    (parent_id.clone(), to_id.clone()),
-                                    capability.clone()
+                    }
+
+                    let pkg_id = if let Some(sub) = &name.sub_package {
+                        format!("{}@{}:{}", pkg.name, version_str, sub)
+                    } else {
+                        format!("{}@{}", pkg.name, version_str)
+                    };
+
+                    let cache_key = (name.clone(), version.clone());
+                    let (chosen_options, chosen_optionals, all_req_deps) =
+                        provider
+                            .chosen_cache
+                            .borrow()
+                            .get(&cache_key)
+                            .cloned()
+                            .unwrap_or_default();
+
+                    for dep_str in &all_req_deps {
+                        if let Ok(dep_req) =
+                            zoi_deps::parse_dependency_string(dep_str)
+                            && dep_req.manager != "zoi"
+                        {
+                            non_zoi_deps.push(dep_str.clone());
+                        }
+                    }
+
+                    let node = InstallNode {
+                        description: pkg.description.clone(),
+                        repo_type: repo_type
+                            .unwrap_or_else(|| "unofficial".to_string()),
+                        pkg: pkg.clone(),
+                        version: version_str,
+                        revision: pkg.revision.clone(),
+                        sub_package: name.sub_package.clone(),
+                        reason: InstallReason::Direct,
+                        source: pkg_lua_path.to_string_lossy().to_string(),
+                        registry_handle: handle
+                            .unwrap_or_else(|| "zoidberg".to_string()),
+                        chosen_options,
+                        chosen_optionals,
+                        dependencies: all_req_deps,
+                        git_sha
+                    };
+                    node_ids.insert(name.clone(), pkg_id.clone());
+                    final_nodes.insert(pkg_id, node);
+                }
+
+                // Other managers' packages that the chosen alternatives of `or`
+                // dependencies need, by the node that depends on them.
+                let mut chosen_external: HashMap<String, Vec<String>> =
+                    HashMap::new();
+                for (name, version) in solution.iter() {
+                    if name.is_virtual() {
+                        continue;
+                    }
+                    let from_id = if name.is_root() {
+                        "$root".to_string()
+                    } else {
+                        solved_node_id(&node_ids, name, version)
+                    };
+
+                    if let Ok(pubgrub::Dependencies::Available(deps)) =
+                        provider.get_dependencies(name, version)
+                    {
+                        for (dep_name, _) in deps {
+                            let weak = provider.is_weak(name, &dep_name);
+                            let capability =
+                                provider.auto_capability(name, &dep_name);
+                            // A supplement hangs off the package it
+                            // supplements, not the request.
+                            let parent_id = if name.is_root() {
+                                provider
+                                    .supplement_parents
+                                    .get(&dep_name)
+                                    .cloned()
+                                    .flatten()
+                                    .and_then(|p| {
+                                        solution.get(&p).map(|v| {
+                                            solved_node_id(&node_ids, &p, v)
+                                        })
+                                    })
+                                    .unwrap_or_else(|| from_id.clone())
+                            } else {
+                                from_id.clone()
+                            };
+                            let mut externals = Vec::new();
+                            for (target, target_version) in solved_targets(
+                                &provider,
+                                &solution,
+                                &dep_name,
+                                &mut externals
+                            ) {
+                                let to_id = solved_node_id(
+                                    &node_ids,
+                                    &target,
+                                    &target_version
                                 );
+                                if weak {
+                                    recommended.insert((
+                                        parent_id.clone(),
+                                        to_id.clone()
+                                    ));
+                                }
+                                if let Some(capability) = &capability {
+                                    auto.insert(
+                                        (parent_id.clone(), to_id.clone()),
+                                        capability.clone()
+                                    );
+                                }
+                                final_adj
+                                    .entry(parent_id.clone())
+                                    .or_default()
+                                    .insert(to_id);
                             }
-                            final_adj
-                                .entry(parent_id.clone())
-                                .or_default()
-                                .insert(to_id);
-                        }
-                        if !externals.is_empty() {
-                            chosen_external
-                                .entry(from_id.clone())
-                                .or_default()
-                                .extend(externals);
+                            if !externals.is_empty() {
+                                chosen_external
+                                    .entry(from_id.clone())
+                                    .or_default()
+                                    .extend(externals);
+                            }
                         }
                     }
                 }
-            }
-            for (node_id, externals) in chosen_external {
-                if let Some(node) = final_nodes.get_mut(&node_id) {
-                    for dep in externals {
-                        if !node.dependencies.contains(&dep) {
-                            non_zoi_deps.push(dep.clone());
-                            node.dependencies.push(dep);
+                for (node_id, externals) in chosen_external {
+                    if let Some(node) = final_nodes.get_mut(&node_id) {
+                        for dep in externals {
+                            if !node.dependencies.contains(&dep) {
+                                non_zoi_deps.push(dep.clone());
+                                node.dependencies.push(dep);
+                            }
                         }
                     }
                 }
-            }
-            let mut direct_ids = HashSet::new();
-            if let Some(root_children) = final_adj.get("$root") {
-                direct_ids.clone_from(root_children);
-            }
+                let mut direct_ids = HashSet::new();
+                if let Some(root_children) = final_adj.get("$root") {
+                    direct_ids.clone_from(root_children);
+                }
 
-            // Every parent of a node is tracked, not just the first one seen.
-            // The reason stores one of them (the smallest, so the choice is
-            // deterministic) for display; each parent records its own
-            // dependent link at install time (`installer::link_dependents`).
-            let mut parent_map: HashMap<String, BTreeSet<String>> =
-                HashMap::new();
-            for (from, to_set) in &final_adj {
-                if from != "$root"
-                    && let Some(parent_node) = final_nodes.get(from)
-                {
-                    let parent_id = crate::installer::dependent_id(
-                        &parent_node.registry_handle,
-                        &parent_node.pkg.repo,
-                        &parent_node.pkg.name,
-                        parent_node.sub_package.as_deref(),
-                        &parent_node.version
-                    );
-                    for to in to_set {
-                        parent_map
-                            .entry(to.clone())
-                            .or_default()
-                            .insert(parent_id.clone());
+                // Every parent of a node is tracked, not just the first one
+                // seen. The reason stores one of them (the smallest, so the
+                // choice is deterministic) for display; each parent records its
+                // own dependent link at install time
+                // (`installer::link_dependents`).
+                let mut parent_map: HashMap<String, BTreeSet<String>> =
+                    HashMap::new();
+                for (from, to_set) in &final_adj {
+                    if from != "$root"
+                        && let Some(parent_node) = final_nodes.get(from)
+                    {
+                        let parent_id = crate::installer::dependent_id(
+                            &parent_node.registry_handle,
+                            &parent_node.pkg.repo,
+                            &parent_node.pkg.name,
+                            parent_node.sub_package.as_deref(),
+                            &parent_node.version
+                        );
+                        for to in to_set {
+                            parent_map
+                                .entry(to.clone())
+                                .or_default()
+                                .insert(parent_id.clone());
+                        }
                     }
                 }
-            }
 
-            let resolved_child_sources: HashMap<String, Vec<String>> =
-                final_adj
-                    .iter()
-                    .map(|(pkg_id, children)| {
-                        let deps = children
-                            .iter()
-                            .filter_map(|child| {
-                                final_nodes.get(child).map(|child_node| {
-                                    format!(
+                let resolved_child_sources: HashMap<String, Vec<String>> =
+                    final_adj
+                        .iter()
+                        .map(|(pkg_id, children)| {
+                            let deps = children
+                                .iter()
+                                .filter_map(|child| {
+                                    final_nodes.get(child).map(|child_node| {
+                                        format!(
                                     "zoi:{}",
                                     zoi_resolver::local::package_source_string(
                                         &child_node.registry_handle,
@@ -925,62 +936,73 @@ pub fn resolve_dependency_graph(
                                         &child_node.version,
                                     )
                                 )
+                                    })
                                 })
-                            })
-                            .collect::<Vec<_>>();
-                        (pkg_id.clone(), deps)
-                    })
-                    .collect();
+                                .collect::<Vec<_>>();
+                            (pkg_id.clone(), deps)
+                        })
+                        .collect();
 
-            for (pkg_id, node) in &mut final_nodes {
-                let child_sources = resolved_child_sources
-                    .get(pkg_id)
-                    .cloned()
-                    .unwrap_or_default();
-
-                if direct_ids.contains(pkg_id) {
-                    node.reason = InstallReason::Direct;
-                } else {
-                    let parent_id = parent_map
+                for (pkg_id, node) in &mut final_nodes {
+                    let child_sources = resolved_child_sources
                         .get(pkg_id)
-                        .and_then(|parents| parents.iter().next().cloned())
-                        .unwrap_or_else(|| "unknown".to_string());
-                    node.reason =
-                        InstallReason::Dependency { parent: parent_id };
+                        .cloned()
+                        .unwrap_or_default();
+
+                    if direct_ids.contains(pkg_id) {
+                        node.reason = InstallReason::Direct;
+                    } else {
+                        let parent_id = parent_map
+                            .get(pkg_id)
+                            .and_then(|parents| parents.iter().next().cloned())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        node.reason =
+                            InstallReason::Dependency { parent: parent_id };
+                    }
+
+                    let mut resolved_deps = child_sources;
+                    for dep_str in &node.dependencies {
+                        if let Ok(dep_req) =
+                            zoi_deps::parse_dependency_string(dep_str)
+                            && dep_req.manager != "zoi"
+                        {
+                            resolved_deps.push(dep_str.clone());
+                        }
+                    }
+                    node.dependencies = resolved_deps;
                 }
 
-                let mut resolved_deps = child_sources;
-                for dep_str in &node.dependencies {
-                    if let Ok(dep_req) =
-                        zoi_deps::parse_dependency_string(dep_str)
-                        && dep_req.manager != "zoi"
-                    {
-                        resolved_deps.push(dep_str.clone());
+                provider
+                    .take_unknown_provider_warnings()
+                    .into_iter()
+                    .map(|(name, message)| {
+                        (node_ids.get(&name).cloned(), message)
+                    })
+                    .collect()
+            }
+            Err(SolveFailure::Error(e)) => return Err(e),
+            Err(SolveFailure::NoSolution(failure)) => {
+                let (provider, tree) = *failure;
+                for (_, message) in provider.take_unknown_provider_warnings() {
+                    eprintln!("{message}");
+                }
+                let mut message = explain_failure(&provider, &tree);
+                let fixes = suggest_fixes(&request, &provider, &tree);
+                if !fixes.is_empty() {
+                    message.push_str("\n\nPossible solutions:");
+                    for (i, (what, command)) in fixes.iter().enumerate() {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut message,
+                            format_args!(
+                                "\n  {}. {what}:\n       {command}",
+                                i + 1
+                            )
+                        );
                     }
                 }
-                node.dependencies = resolved_deps;
+                return Err(anyhow!("Dependency resolution failed: {message}"));
             }
-        }
-        Err(SolveFailure::Error(e)) => return Err(e),
-        Err(SolveFailure::NoSolution(failure)) => {
-            let (provider, tree) = *failure;
-            let mut message = explain_failure(&provider, &tree);
-            let fixes = suggest_fixes(&request, &provider, &tree);
-            if !fixes.is_empty() {
-                message.push_str("\n\nPossible solutions:");
-                for (i, (what, command)) in fixes.iter().enumerate() {
-                    let _ = std::fmt::Write::write_fmt(
-                        &mut message,
-                        format_args!(
-                            "\n  {}. {what}:\n       {command}",
-                            i + 1
-                        )
-                    );
-                }
-            }
-            return Err(anyhow!("Dependency resolution failed: {message}"));
-        }
-    }
+        };
 
     let mut graph = DependencyGraph {
         nodes: final_nodes,
@@ -996,6 +1018,13 @@ pub fn resolve_dependency_graph(
     // dependencies, rollbacks) can install them by mistake.
     graph.host_provided = crate::compat::prune_host_provided(&mut graph);
     graph.private = crate::compat::mark_private(&mut graph);
+    // A package the host provides is not installed: what it would need
+    // does not matter here.
+    for (node, message) in unknown_provider_warnings {
+        if node.is_none_or(|id| graph.nodes.contains_key(&id)) {
+            eprintln!("{message}");
+        }
+    }
     Ok((graph, non_zoi_deps))
 }
 

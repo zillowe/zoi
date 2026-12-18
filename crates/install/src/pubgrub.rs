@@ -654,7 +654,13 @@ pub struct ZoiDependencyProvider {
     pub strict_auto_deps: bool,
     /// The detected requirements already warned about, so a solve that
     /// runs again does not repeat them.
-    warned_requirements: RefCell<FxHashSet<String>>
+    warned_requirements: RefCell<FxHashSet<String>>,
+    /// The warnings about requirements no known package provides, by the
+    /// package that has them, held until the resolution is done: a
+    /// package the host turns out to provide itself is not installed, so
+    /// its warnings are dropped (see
+    /// [`ZoiDependencyProvider::take_unknown_provider_warnings`]).
+    unknown_provider_warnings: RefCell<Vec<(PkgName, String)>>
 }
 
 /// Whether a detected requirement that no known package provides fails
@@ -996,7 +1002,8 @@ impl ZoiDependencyProvider {
             capability_providers: RefCell::new(FxHashMap::default()),
             installed_capabilities: std::cell::OnceCell::new(),
             strict_auto_deps: strict_auto_deps(),
-            warned_requirements: RefCell::new(FxHashSet::default())
+            warned_requirements: RefCell::new(FxHashSet::default()),
+            unknown_provider_warnings: RefCell::new(Vec::new())
         })
     }
 
@@ -2125,12 +2132,22 @@ impl ZoiDependencyProvider {
             Some(file) => format!("{package} ({file})"),
             None => package.to_string()
         };
-        eprintln!(
-            "{} {who} needs {}, which no known package provides; continuing \
-             because its declared dependencies are used",
-            "Warning:".yellow().bold(),
-            req.describe()
-        );
+        self.unknown_provider_warnings.borrow_mut().push((
+            package.clone(),
+            format!(
+                "{} {who} needs {}, which no known package provides; \
+                 continuing because its declared dependencies are used",
+                "Warning:".yellow().bold(),
+                req.describe()
+            )
+        ));
+    }
+
+    /// The warnings about requirements no known package provides, each
+    /// with the package that has them, taken out to be printed once the
+    /// resolution knows which packages are installed.
+    pub fn take_unknown_provider_warnings(&self) -> Vec<(PkgName, String)> {
+        std::mem::take(&mut *self.unknown_provider_warnings.borrow_mut())
     }
 
     /// Whether the installed packages provide every capability `req`
