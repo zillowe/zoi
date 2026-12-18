@@ -282,6 +282,53 @@ fn find_installed_manifest(
     ))
 }
 
+/// One sub-package of a split package, as `zoi show` lists it.
+#[derive(Debug, PartialEq, Eq)]
+struct SubPackage {
+    /// Its name (`dev` in `foo:dev`).
+    name: String,
+    /// Installed when the package is asked for without a sub-package.
+    default: bool,
+    /// The commands it ships.
+    bins: Vec<String>
+}
+
+/// The sub-packages of `pkg`: those it declares, in order, and the `debug`
+/// one its build splits off (`debug = { sub_package = true }`). The default
+/// ones are its `main_subs`, or `main` when it declares none, as the
+/// installer picks them.
+fn sub_packages(pkg: &types::Package) -> Vec<SubPackage> {
+    let mut names: Vec<String> = pkg.sub_packages.clone().unwrap_or_default();
+    let splits_debug = pkg
+        .debug
+        .as_ref()
+        .is_some_and(|d| d.sub_package && d.strip != types::StripMode::None);
+    if splits_debug && !names.iter().any(|n| n == types::DEBUG_SUB_PACKAGE) {
+        names.push(types::DEBUG_SUB_PACKAGE.to_string());
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let defaults = pkg
+        .main_subs
+        .clone()
+        .filter(|subs| !subs.is_empty())
+        .unwrap_or_else(|| vec!["main".to_string()]);
+    names
+        .into_iter()
+        .map(|name| SubPackage {
+            default: defaults.contains(&name),
+            bins: pkg
+                .sub_bins
+                .as_ref()
+                .and_then(|b| b.get(&name))
+                .cloned()
+                .unwrap_or_default(),
+            name
+        })
+        .collect()
+}
+
 /// Prints the package information in a beautiful format.
 fn print_beautiful(
     pkg: &crate::pkg::types::Package,
@@ -319,14 +366,34 @@ fn print_beautiful(
     }
     println!("{}", pkg.description);
 
-    if let Some(subs) = &pkg.sub_packages {
-        println!("{}: {}", "Sub-packages".bold(), subs.join(", "));
-        if let Some(main_subs) = &pkg.main_subs {
-            println!(
-                "{}: {}",
-                "Main sub-packages".bold(),
-                main_subs.join(", ")
-            );
+    let subs = sub_packages(pkg);
+    if !subs.is_empty() {
+        println!(
+            "{} (installed with `{}`: {}):",
+            "Sub-packages".bold(),
+            pkg.name,
+            subs.iter()
+                .filter(|s| s.default)
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let width = subs.iter().map(|s| s.name.len()).max().unwrap_or(0);
+        for sub in &subs {
+            let mut line =
+                format!("  {}:{:<width$}", pkg.name, sub.name.cyan());
+            let tag = if sub.default {
+                "default".green().to_string()
+            } else {
+                " ".repeat("default".len())
+            };
+            let _ = write!(line, "  {tag}");
+            if !sub.bins.is_empty() {
+                let _ = write!(line, "  {}", sub.bins.join(", "));
+            } else if sub.name == types::DEBUG_SUB_PACKAGE {
+                let _ = write!(line, "  {}", "debug information".dimmed());
+            }
+            println!("{}", line.trim_end());
         }
     }
 
@@ -437,6 +504,58 @@ fn print_beautiful(
 #[cfg(test)]
 mod tests {
     use super::{dependency_counts, types};
+
+    /// Sub-packages are listed in order with the commands they ship, the
+    /// defaults marked, and the debug sub-package a build splits off added.
+    #[test]
+    fn sub_packages_mark_the_defaults_and_add_debug() {
+        let pkg = types::Package {
+            name: "dbus".into(),
+            sub_packages: Some(vec!["main".into(), "x11".into()]),
+            sub_bins: Some(
+                [("x11".to_string(), vec!["dbus-launch".to_string()])]
+                    .into_iter()
+                    .collect()
+            ),
+            debug: Some(types::DebugConfig {
+                sub_package: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let subs = super::sub_packages(&pkg);
+        let names: Vec<_> = subs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["main", "x11", "debug"]);
+        assert!(subs.first().is_some_and(|s| s.default));
+        assert!(subs.iter().skip(1).all(|s| !s.default));
+        assert_eq!(
+            subs.get(1).map(|s| s.bins.clone()),
+            Some(vec!["dbus-launch".to_string()])
+        );
+    }
+
+    /// `main_subs` picks the defaults; a package without sub-packages and
+    /// no debug split has none to list.
+    #[test]
+    fn main_subs_are_the_defaults() {
+        let pkg = types::Package {
+            name: "apparmor".into(),
+            sub_packages: Some(vec![
+                "main".into(),
+                "profiles".into(),
+                "dev".into(),
+            ]),
+            main_subs: Some(vec!["main".into(), "profiles".into()]),
+            ..Default::default()
+        };
+        let defaults: Vec<_> = super::sub_packages(&pkg)
+            .into_iter()
+            .filter(|s| s.default)
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(defaults, ["main", "profiles"]);
+        assert_eq!(super::sub_packages(&types::Package::default()), Vec::new());
+    }
 
     /// A package declaring `dependencies` (as JSON).
     fn package(dependencies: serde_json::Value) -> types::Package {
