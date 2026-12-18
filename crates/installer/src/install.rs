@@ -501,6 +501,54 @@ fn set_up_disks(
     }
 }
 
+/// When `AppArmor` is on only by default (the distribution's `apparmor`
+/// feature, not asked for in the configuration), checks that its packages
+/// can be installed: from the synced registries, or the offline package
+/// set. If one cannot (a registry that does not carry it yet), returns a
+/// copy of `config` with `AppArmor` off, after a note; `None` otherwise. An
+/// installation never fails over a default.
+fn defaulted_apparmor_checked(
+    runner: &mut Runner,
+    distro: &Distro,
+    config: &InstallConfig,
+    zoi: &str,
+    offline: Option<&str>
+) -> Option<InstallConfig> {
+    if config.apparmor.is_some() || runner.dry_run() {
+        return None;
+    }
+    let packages = distro.feature("apparmor");
+    let missing = packages
+        .iter()
+        .find(|p| !package_available(zoi, p, offline))?;
+    runner.note(&format!(
+        "AppArmor is left off: {missing} is not in the package registries; \
+         turn it on later with security({{ apparmor = true }}) in \
+         /etc/zoi/system.lua"
+    ));
+    let mut off = config.clone();
+    off.apparmor = Some(false);
+    Some(off)
+}
+
+/// Whether `package` (`@repo/name`, or `@repo/name:sub`) can be installed:
+/// `zoi show` finds it in the synced registries, or, with `offline` (a
+/// package set's directory), the set has an archive of it.
+fn package_available(zoi: &str, package: &str, offline: Option<&str>) -> bool {
+    let Some(dir) = offline else {
+        return Runner::query(zoi, &["show", package]).is_ok();
+    };
+    let name = package.rsplit('/').next().unwrap_or(package);
+    let prefix = format!("{}-", name.split(':').next().unwrap_or(name));
+    ["archives", ""].iter().any(|sub| {
+        std::fs::read_dir(Path::new(dir).join(sub))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+    })
+}
+
 /// Installs the system `config` describes.
 ///
 /// # Errors
@@ -573,6 +621,14 @@ pub fn install(
         runner.run(zoi, &["sync"])?;
         None
     };
+    let checked = defaulted_apparmor_checked(
+        runner,
+        distro,
+        config,
+        zoi,
+        offline.as_deref()
+    );
+    let config = checked.as_ref().unwrap_or(config);
 
     if !runner.dry_run() {
         std::fs::create_dir_all(&target)?;
@@ -684,6 +740,23 @@ pub fn install(
 mod tests {
     use super::*;
     use crate::config::StaticNetwork;
+
+    #[test]
+    fn an_offline_set_has_a_package_when_it_has_its_archive() {
+        let set = tempfile::tempdir().expect("temporary directory");
+        let archives = set.path().join("archives");
+        std::fs::create_dir(&archives).expect("archives directory");
+        std::fs::write(archives.join("apparmor-5.0.2-1-linux-amd64.zpa"), b"")
+            .expect("archive");
+        let dir = set.path().to_string_lossy().into_owned();
+        assert!(package_available("zoi", "@core/apparmor", Some(&dir)));
+        assert!(package_available(
+            "zoi",
+            "@core/apparmor:profiles",
+            Some(&dir)
+        ));
+        assert!(!package_available("zoi", "@core/sbctl", Some(&dir)));
+    }
 
     #[test]
     fn a_fixed_address_becomes_a_networkd_file() {
