@@ -17,6 +17,7 @@ use std::{fs, io};
 
 use anyhow::{Result, anyhow};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::pkg::types::{self};
@@ -778,21 +779,17 @@ struct RenderedPages {
 ///
 /// Returns an error when offline, or when no published pages have it.
 fn show_published(page: &str, owners: &[Owner], raw: bool) -> Result<()> {
-    if crate::pkg::offline::is_offline() {
-        return Err(anyhow!(
-            "'{page}' is not installed, and Zoi is offline: its registry's \
-             pages cannot be fetched."
-        ));
-    }
+    let offline = crate::pkg::offline::is_offline();
     if !raw {
         eprintln!("Not installed; showing {page} from the registry...");
     }
     // `--raw` prints roff, as it does for an installed page: a page the
     // registry only has rendered is taken from the archive first, and
-    // printed as text only when that fails.
+    // printed as text only when that fails. Offline, only pages fetched
+    // before (and still current) are shown.
     let mut rendered_pages = Vec::new();
     for owner in owners {
-        let Ok(Some(rendered)) = fetch_rendered(owner) else {
+        let Ok(Some(rendered)) = fetch_rendered(owner, offline) else {
             continue;
         };
         let key = rendered.aliases.get(page).map_or(page, String::as_str);
@@ -813,12 +810,18 @@ fn show_published(page: &str, owners: &[Owner], raw: bool) -> Result<()> {
     // Archives built before the registry rendered pages: the page is taken
     // out of the archive itself.
     for owner in owners {
-        if let Ok(Some(content)) = page_from_archive(owner, page) {
+        if let Ok(Some(content)) = page_from_archive(owner, page, offline) {
             return show_roff(page, &content, raw);
         }
     }
     if let Some(html) = rendered_pages.first() {
         return show_text(&html_to_text(html, false, terminal_width()));
+    }
+    if offline {
+        return Err(anyhow!(
+            "'{page}' is not installed, and Zoi is offline: its registry's \
+             pages cannot be fetched."
+        ));
     }
     Err(anyhow!(
         "'{page}' is listed in the registry, but neither its published pages \
@@ -843,16 +846,79 @@ fn archive_info(owner: &Owner) -> Result<Option<types::PrebuiltInfo>> {
     )
 }
 
-/// `page` taken out of `owner`'s published archive, downloaded for it.
-/// `None` when the archive has no such page.
+/// Pages fetched from a registry are kept in Zoi's cache, one directory per
+/// package, keyed by the archive's URL: it names the full version, so a new
+/// version of the package is fetched again, and the old one's files are
+/// dropped then.
+fn man_cache_dir(owner: &Owner) -> Option<PathBuf> {
+    let id = format!(
+        "{}\0{}\0{}\0{}",
+        owner.handle, owner.repo, owner.name, owner.sub
+    );
+    let root = zoi_core::cache::get_cache_root().ok()?;
+    Some(
+        root.join("man")
+            .join(hex::encode(Sha256::digest(id.as_bytes())))
+    )
+}
+
+/// The prefix of the cache files for what was fetched from `url`.
+fn cache_key(url: &str) -> String {
+    hex::encode(Sha256::digest(url.as_bytes()))
+}
+
+/// The cached `what` (e.g. `rendered`) of the archive at `url`, if any.
+fn read_cached(owner: &Owner, url: &str, what: &str) -> Option<Vec<u8>> {
+    let dir = man_cache_dir(owner)?;
+    fs::read(dir.join(format!("{}-{what}", cache_key(url)))).ok()
+}
+
+/// Caches `what` of the archive at `url`, dropping what was cached for other
+/// versions of the package. A failure only means it is fetched again.
+fn write_cached(owner: &Owner, url: &str, what: &str, data: &[u8]) {
+    let Some(dir) = man_cache_dir(owner) else {
+        return;
+    };
+    let key = cache_key(url);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with(&key) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("{key}-{what}"));
+    let tmp = dir.join(format!(".{key}-{what}.tmp"));
+    if fs::write(&tmp, data).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// `page` taken out of `owner`'s published archive, downloaded for it, or
+/// from the cache when it was taken out of this archive before. `None` when
+/// the archive has no such page (or, `offline`, when it is not cached).
 ///
 /// # Errors
 ///
 /// Returns an error if the archive cannot be downloaded or read.
-fn page_from_archive(owner: &Owner, page: &str) -> Result<Option<String>> {
+fn page_from_archive(
+    owner: &Owner,
+    page: &str,
+    offline: bool
+) -> Result<Option<String>> {
     let Some(info) = archive_info(owner)? else {
         return Ok(None);
     };
+    let what = format!("page-{}", sanitize_filename(page).display());
+    if let Some(cached) = read_cached(owner, &info.final_url, &what) {
+        return Ok(Some(String::from_utf8_lossy(&cached).into_owned()));
+    }
+    if offline {
+        return Ok(None);
+    }
     let client = crate::pkg::utils::get_http_client()?;
     let size = info
         .size_url
@@ -898,6 +964,12 @@ fn page_from_archive(owner: &Owner, page: &str) -> Result<Option<String>> {
                     continue;
                 };
                 if let Some(content) = read_page(&path) {
+                    write_cached(
+                        owner,
+                        &info.final_url,
+                        &what,
+                        content.as_bytes()
+                    );
                     return Ok(Some(content));
                 }
             }
@@ -925,27 +997,44 @@ fn read_extracted_manifest(
 }
 
 /// The pages published next to `owner`'s archive, or `None` when there are
-/// none (archives built before the registry rendered pages).
+/// none (archives built before the registry rendered pages). They are
+/// cached for the archive's version (see [`man_cache_dir`]), so showing
+/// another of its pages, or the same one again, fetches nothing; `offline`,
+/// only the cache is used.
 ///
 /// # Errors
 ///
 /// Returns an error if the package cannot be resolved.
-fn fetch_rendered(owner: &Owner) -> Result<Option<RenderedPages>> {
+fn fetch_rendered(
+    owner: &Owner,
+    offline: bool
+) -> Result<Option<RenderedPages>> {
     let Some(info) = archive_info(owner)? else {
         return Ok(None);
     };
     let url = format!("{}{RENDERED_SUFFIX}", info.final_url);
-    let response = crate::pkg::utils::get_http_client()?.get(&url).send()?;
-    if !response.status().is_success() {
-        return Ok(None);
-    }
-    let bytes = response.bytes()?;
+    let bytes =
+        if let Some(cached) = read_cached(owner, &info.final_url, "rendered") {
+            cached
+        } else {
+            if offline {
+                return Ok(None);
+            }
+            let response =
+                crate::pkg::utils::get_http_client()?.get(&url).send()?;
+            if !response.status().is_success() {
+                return Ok(None);
+            }
+            let bytes = response.bytes()?.to_vec();
+            write_cached(owner, &info.final_url, "rendered", &bytes);
+            bytes
+        };
     let json = if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
-        flate2::read::GzDecoder::new(bytes.as_ref()).read_to_end(&mut out)?;
+        flate2::read::GzDecoder::new(bytes.as_slice()).read_to_end(&mut out)?;
         out
     } else {
-        bytes.to_vec()
+        bytes
     };
     Ok(serde_json::from_slice(&json).ok())
 }
