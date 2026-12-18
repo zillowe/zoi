@@ -59,8 +59,12 @@ installed packages depend on unless `allow_deps` is set, in which case those
 are removed too; `autoremove` also removes the dependencies nothing needs any
 more. `Cancel` is accepted until *zoi* starts changing the system (the
 transaction then finishes as cancelled without running it); after that it is
-refused and the transaction reports its real outcome. Package ids keep their
-version and repository, so the package a frontend picked is the one
+refused and the transaction reports its real outcome. Package ids have the
+four fields of PackageKit 1 (`name;version;arch;data`): the name is the
+package's, or `name:sub` for a sub-package, as the AppStream catalogs
+registries publish name them (`<pkgname>`), and `data` is the repository
+(`main/gnome`), or `installed:<repo>` for an installed package. Ids keep
+their version and repository, so the package a frontend picked is the one
 installed. The `installed` and `~installed` filters are honoured by
 GetPackages, SearchNames, SearchDetails, Resolve, GetUpdates, WhatProvides,
 DependsOn and RequiredBy. GetOldTransactions answers with no transactions

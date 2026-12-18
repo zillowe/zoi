@@ -4719,6 +4719,7 @@ dependencies = [
  "colored",
  "nix",
  "serde",
+ "serde_json",
  "zbus",
  "zoi-core",
  "zoi-db",

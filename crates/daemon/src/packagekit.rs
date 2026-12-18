@@ -860,13 +860,100 @@ type UpdateDetail = (
     String
 );
 
-/// Builds a `PackageKit` package id from a Zoi package name and version.
+/// The `PackageKit` name of a Zoi package: its name, or `name:sub` for a
+/// sub-package (Zoi's own spelling, as in `zoi install gcc:libgcc`).
 ///
-/// Format is fixed by the specification: `name;version;arch;origin;data`.
-/// `arch` is reported as `noarch` because a Zoi package definition does not
-/// carry a per-package architecture; the binary it installs does.
-fn package_id(name: &str, version: &str, repo: &str) -> String {
-    format!("{name};{version};noarch;{repo};")
+/// The `AppStream` catalog a registry publishes names packages the same way
+/// (`<pkgname>`): GNOME Software and Discover resolve a component's
+/// `pkgname` and match the ids this backend returns by their name, so the
+/// two must agree exactly for an app to show as installable or installed.
+fn pk_name(name: &str, sub: Option<&str>) -> String {
+    match sub {
+        Some(sub) if !sub.is_empty() => format!("{name}:{sub}"),
+        _ => name.to_string()
+    }
+}
+
+/// The `data` of the id of an installed package from `repo`, as `PackageKit`
+/// backends write it (`installed:<repo>`): frontends show the repository
+/// after the prefix as the package's origin.
+fn installed_data(repo: &str) -> String {
+    format!("installed:{repo}")
+}
+
+/// Builds a `PackageKit` package id.
+///
+/// Format is fixed by `PackageKit` 1.x, which the frontends on the system
+/// link against: `name;version;arch;data`, exactly four fields
+/// (`pk_package_id_split` rejects any other count, so a frontend drops the
+/// whole package). `data` is the repository an available package comes
+/// from, or [`installed_data`] for an installed one. `arch` is `noarch`
+/// because a Zoi package definition does not carry a per-package
+/// architecture; the binary it installs does.
+fn package_id(
+    name: &str,
+    sub: Option<&str>,
+    version: &str,
+    data: &str
+) -> String {
+    format!("{};{version};noarch;{data}", pk_name(name, sub))
+}
+
+/// The id of an installed package.
+fn installed_id(manifest: &zoi_core::types::InstallManifest) -> String {
+    package_id(
+        &manifest.name,
+        manifest.sub_package.as_deref(),
+        &manifest.version,
+        &installed_data(&manifest.repo)
+    )
+}
+
+/// The id of a registry package (or sub-package) at `version`.
+fn available_id(pkg: &zoi_core::types::Package, version: &str) -> String {
+    package_id(&pkg.name, pkg.sub_package.as_deref(), version, &pkg.repo)
+}
+
+/// Whether `repo` (`main`, or a nested `main/gnome`) is one of the
+/// `active` repositories or inside one.
+fn repo_is_active(repo: &str, active: &[String]) -> bool {
+    active.iter().any(|a| {
+        repo == a
+            || repo
+                .strip_prefix(a.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// The packages the default registry offers in its active repositories,
+/// as the last sync indexed them: one entry per package, and one per
+/// sub-package of a split package (with `sub_package` set).
+///
+/// Read from the registry's index rather than by evaluating every recipe,
+/// so a frontend resolving hundreds of catalog components at start-up is
+/// answered quickly, and with the repository as the registry names it
+/// (`main/gnome`), which is what a source like `@main/gnome/name` needs.
+fn available_packages() -> Vec<zoi_core::types::Package> {
+    let Ok(config) = zoi_core::config::read_config() else {
+        return Vec::new();
+    };
+    let Some(handle) = config
+        .default_registry
+        .as_ref()
+        .map(|r| r.handle.clone())
+        .filter(|h| !h.is_empty())
+    else {
+        return Vec::new();
+    };
+    zoi_db::list_all_packages(&handle)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| repo_is_active(&p.repo, &config.repos))
+        .map(|mut p| {
+            p.registry_handle.get_or_insert_with(|| handle.clone());
+            p
+        })
+        .collect()
 }
 
 /// Returns a registry package's version, falling back when it is unresolved.
@@ -880,11 +967,16 @@ fn package_version(pkg: &zoi_core::types::Package) -> Option<&str> {
 }
 
 /// A package named by a client: a `PackageKit` id
-/// (`name;version;arch;repo;data`) or a bare name, with the parts it gave.
+/// (`name;version;arch;data`, or the five-field
+/// `name;version;arch;origin;data` of `PackageKit` 2) or a bare name, with
+/// the parts it gave. The name may be `name:sub` for a sub-package (see
+/// [`pk_name`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PkId {
-    /// Package name.
+    /// Package name, without the sub-package.
     name: String,
+    /// Sub-package, when the name has one (`gcc:libgcc`).
+    sub: Option<String>,
     /// Version, when the id has one.
     version: Option<String>,
     /// Repository (`core`, `main`, ...), when the id has one.
@@ -892,12 +984,20 @@ struct PkId {
 }
 
 impl PkId {
-    /// Parses what a client sent. A repository-qualified Zoi source
-    /// (`@core/name`) is kept whole as the name.
+    /// Parses what a client sent. A Zoi source (`@core/name`,
+    /// `#handle@core/name`) is kept whole as the name.
     fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
+        if trimmed.starts_with('@') {
+            return Self {
+                name: trimmed.to_string(),
+                sub: None,
+                version: None,
+                repo: None
+            };
+        }
         let mut parts = trimmed.split(';');
-        let name = parts.next().unwrap_or(trimmed).trim().to_string();
+        let full_name = parts.next().unwrap_or(trimmed).trim();
         let part = |value: Option<&str>| {
             value
                 .map(str::trim)
@@ -906,32 +1006,49 @@ impl PkId {
         };
         let version = part(parts.next());
         let _arch = parts.next();
-        // `installed` and `local` are origins PackageKit uses for installed
-        // packages, not repositories.
+        // The fourth field is `data` in a PackageKit 1 id and `origin` in a
+        // PackageKit 2 one: either way the repository, written
+        // `installed:<repo>` for an installed package. Bare `installed` and
+        // `local` name no repository.
         let repo = part(parts.next())
-            .filter(|r| !matches!(r.as_str(), "installed" | "local"));
-        if trimmed.starts_with('@') {
-            return Self {
-                name: trimmed.to_string(),
-                version: None,
-                repo: None
-            };
-        }
+            .map(|r| {
+                if let Some(repo) = r.strip_prefix("installed:") {
+                    repo.to_string()
+                } else {
+                    r
+                }
+            })
+            .filter(|r| {
+                !r.is_empty() && !matches!(r.as_str(), "installed" | "local")
+            });
+        // `name:sub`, unless the name is a Zoi source, whose own syntax
+        // the resolver reads.
+        let is_source = full_name.contains(['@', '/', '#']);
+        let (name, sub) = match full_name.rsplit_once(':') {
+            Some((name, sub))
+                if !is_source && !name.is_empty() && !sub.is_empty() =>
+            {
+                (name.to_string(), Some(sub.to_string()))
+            }
+            _ => (full_name.to_string(), None)
+        };
         Self {
             name,
+            sub,
             version,
             repo
         }
     }
 
     /// The Zoi source installing (or removing) exactly this package:
-    /// `@repo/name@version` with the parts the id has.
+    /// `@repo/name:sub@version` with the parts the id has.
     fn source(&self) -> String {
+        let name = pk_name(&self.name, self.sub.as_deref());
         let mut source = match &self.repo {
             Some(repo) if !self.name.starts_with('@') => {
-                format!("@{repo}/{}", self.name)
+                format!("@{repo}/{name}")
             }
-            _ => self.name.clone()
+            _ => name
         };
         if let Some(version) = &self.version {
             source.push('@');
@@ -940,21 +1057,40 @@ impl PkId {
         source
     }
 
-    /// Whether an installed package is the one this id names.
+    /// Whether an installed package is the one this id names. A name
+    /// without a sub-package matches every installed sub-package of it.
     fn matches(&self, manifest: &zoi_core::types::InstallManifest) -> bool {
         manifest.name == self.name
+            && self
+                .sub
+                .as_ref()
+                .is_none_or(|s| manifest.sub_package.as_ref() == Some(s))
             && self.version.as_ref().is_none_or(|v| *v == manifest.version)
             && self.repo.as_ref().is_none_or(|r| *r == manifest.repo)
     }
 
-    /// Whether a registry package is the one this id names.
+    /// Whether a registry package (or sub-package, see
+    /// [`available_packages`]) is the one this id names.
     fn matches_available(&self, pkg: &zoi_core::types::Package) -> bool {
         pkg.name == self.name
+            && pkg.sub_package == self.sub
             && self.repo.as_ref().is_none_or(|r| *r == pkg.repo)
             && self
                 .version
                 .as_ref()
                 .is_none_or(|v| package_version(pkg) == Some(v.as_str()))
+    }
+
+    /// Whether `manifest` is installed at the version of `pkg` (the same
+    /// package and sub-package), so `pkg` is not "available".
+    fn installed_as(
+        manifest: &zoi_core::types::InstallManifest,
+        pkg: &zoi_core::types::Package,
+        version: &str
+    ) -> bool {
+        manifest.name == pkg.name
+            && manifest.sub_package == pkg.sub_package
+            && manifest.version == version
     }
 }
 
@@ -1053,7 +1189,7 @@ fn installed_entry(
 ) -> (u32, String, String) {
     (
         info::INSTALLED,
-        package_id(&manifest.name, &manifest.version, &manifest.repo),
+        installed_id(manifest),
         manifest.description.clone()
     )
 }
@@ -1511,7 +1647,7 @@ fn removing_entry(
 ) -> (u32, String, String) {
     (
         info::REMOVING,
-        package_id(&manifest.name, &manifest.version, &manifest.repo),
+        installed_id(manifest),
         manifest.description.clone()
     )
 }
@@ -1564,7 +1700,12 @@ fn simulate_install(sources: &[String], reporter: &Reporter) -> Result<()> {
         };
         entries.push((
             info,
-            package_id(&node.pkg.name, &node.version, &node.pkg.repo),
+            package_id(
+                &node.pkg.name,
+                node.sub_package.as_deref(),
+                &node.version,
+                &node.pkg.repo
+            ),
             node.pkg.description.clone()
         ));
     }
@@ -1589,6 +1730,9 @@ fn simulate_update(ids: &[String], reporter: &Reporter) -> Result<()> {
             wanted.is_empty()
                 || wanted.iter().any(|w| {
                     w.name == candidate.name
+                        && w.sub
+                            .as_ref()
+                            .is_none_or(|s| candidate.sub.as_ref() == Some(s))
                         && w.repo.as_ref().is_none_or(|r| {
                             candidate.repo.as_ref().is_none_or(|c| c == r)
                         })
@@ -1670,36 +1814,30 @@ fn do_get_packages(filter: u64, reporter: &Reporter) -> Result<()> {
 
     // Available-but-not-installed packages come from the registry metadata.
     if all || want_available {
-        let installed_names: HashMap<String, String> = installed
-            .iter()
-            .map(|m| (m.name.clone(), m.version.clone()))
-            .collect();
+        let mut entries = Vec::new();
+        for pkg in available_packages() {
+            // An unresolved version cannot produce a usable id.
+            let Some(version) = package_version(&pkg) else {
+                continue;
+            };
 
-        if let Ok(available) = zoi_resolver::local::get_all_available_packages()
-        {
-            let mut entries = Vec::new();
-            for pkg in available {
-                // An unresolved version cannot produce a usable id.
-                let Some(version) = package_version(&pkg) else {
-                    continue;
-                };
-
-                // Skip anything already installed at the same version; a
-                // frontend showing "install firefox" for an installed Firefox
-                // is confusing.
-                if installed_names.get(&pkg.name).is_some_and(|v| v == version)
-                {
-                    continue;
-                }
-
-                entries.push((
-                    info::AVAILABLE,
-                    package_id(&pkg.name, version, &pkg.repo),
-                    pkg.description.clone()
-                ));
+            // Skip anything already installed at the same version; a
+            // frontend showing "install firefox" for an installed Firefox
+            // is confusing.
+            if installed
+                .iter()
+                .any(|m| PkId::installed_as(m, &pkg, version))
+            {
+                continue;
             }
-            reporter.packages(entries);
+
+            entries.push((
+                info::AVAILABLE,
+                available_id(&pkg, version),
+                pkg.description.clone()
+            ));
         }
+        reporter.packages(entries);
     }
 
     Ok(())
@@ -1736,7 +1874,7 @@ fn do_search(
         let mut hits = Vec::new();
         for manifest in &installed {
             if matches_terms(
-                &manifest.name,
+                &pk_name(&manifest.name, manifest.sub_package.as_deref()),
                 &manifest.description,
                 &terms,
                 detail
@@ -1747,26 +1885,27 @@ fn do_search(
         reporter.packages(hits);
     }
 
-    if filter_allows(filter, false)
-        && let Ok(available) = zoi_resolver::local::get_all_available_packages()
-    {
-        let installed_names: HashMap<&String, &String> =
-            installed.iter().map(|m| (&m.name, &m.version)).collect();
+    if filter_allows(filter, false) {
         let mut hits = Vec::new();
-        for pkg in available {
+        for pkg in available_packages() {
             let Some(version) = package_version(&pkg) else {
                 continue;
             };
-            if installed_names
-                .get(&pkg.name)
-                .is_some_and(|v| *v == version)
+            if installed
+                .iter()
+                .any(|m| PkId::installed_as(m, &pkg, version))
             {
                 continue;
             }
-            if matches_terms(&pkg.name, &pkg.description, &terms, detail) {
+            if matches_terms(
+                &pk_name(&pkg.name, pkg.sub_package.as_deref()),
+                &pkg.description,
+                &terms,
+                detail
+            ) {
                 hits.push((
                     info::AVAILABLE,
-                    package_id(&pkg.name, version, &pkg.repo),
+                    available_id(&pkg, version),
                     pkg.description.clone()
                 ));
             }
@@ -1798,66 +1937,87 @@ fn matches_terms(
 
 /// Answers `Resolve`: turns names (or ids) into package ids, honouring
 /// the version and repository an id names and the installed filters.
+///
+/// Names are matched exactly first, installed packages before the
+/// registry's: GNOME Software and Discover resolve the `pkgname` of every
+/// `AppStream` component and match the answers by name, so an exact name
+/// must never be answered with another package that merely starts with
+/// it.
 fn do_resolve(
     names: &[String],
     filter: u64,
     reporter: &Reporter
 ) -> Result<()> {
     reporter.set_status(status::QUERY);
+    let entries = resolve_entries(
+        names,
+        filter,
+        &zoi_resolver::local::get_installed_packages().unwrap_or_default(),
+        &if filter_allows(filter, false) {
+            available_packages()
+        } else {
+            Vec::new()
+        }
+    );
+    reporter.packages(entries);
+    Ok(())
+}
 
-    let installed =
-        zoi_resolver::local::get_installed_packages().unwrap_or_default();
-    let available = if filter_allows(filter, false) {
-        zoi_resolver::local::get_all_available_packages().unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+/// The `Packages` entries answering `Resolve(names)` against `installed`
+/// and `available` (see [`do_resolve`]).
+fn resolve_entries(
+    names: &[String],
+    filter: u64,
+    installed: &[zoi_core::types::InstallManifest],
+    available: &[zoi_core::types::Package]
+) -> Vec<(u32, String, String)> {
     let mut entries = Vec::new();
 
     for requested in names {
         let wanted = PkId::parse(requested);
 
-        if filter_allows(filter, true) {
-            // An exact match first.
-            if let Some(manifest) = installed.iter().find(|m| wanted.matches(m))
-            {
-                entries.push(installed_entry(manifest));
-                continue;
-            }
-
-            // Then a prefix match, which is how `Resolve("fire")` finds
-            // firefox. Only for a bare name: an id names one package.
-            if wanted.version.is_none()
-                && wanted.repo.is_none()
-                && let Some(manifest) =
-                    installed.iter().find(|m| m.name.starts_with(&wanted.name))
-            {
-                entries.push(installed_entry(manifest));
-                continue;
-            }
+        // An exact match first.
+        if filter_allows(filter, true)
+            && let Some(manifest) = installed.iter().find(|m| wanted.matches(m))
+        {
+            entries.push(installed_entry(manifest));
+            continue;
         }
 
-        // Finally the registry.
+        // Then the registry.
         if let Some(pkg) =
             available.iter().find(|p| wanted.matches_available(p))
             && let Some(version) = package_version(pkg)
         {
             // Installed at that version is not "available".
-            let is_installed = installed
+            if !installed
                 .iter()
-                .any(|m| m.name == pkg.name && m.version == version);
-            if !is_installed {
+                .any(|m| PkId::installed_as(m, pkg, version))
+            {
                 entries.push((
                     info::AVAILABLE,
-                    package_id(&pkg.name, version, &pkg.repo),
+                    available_id(pkg, version),
                     pkg.description.clone()
                 ));
             }
+            continue;
+        }
+
+        // Finally a prefix match among installed packages, which is how
+        // `Resolve("fire")` finds firefox. Only for a bare name: an id
+        // names one package.
+        if filter_allows(filter, true)
+            && wanted.version.is_none()
+            && wanted.repo.is_none()
+            && wanted.sub.is_none()
+            && let Some(manifest) =
+                installed.iter().find(|m| m.name.starts_with(&wanted.name))
+        {
+            entries.push(installed_entry(manifest));
         }
     }
 
-    reporter.packages(entries);
-    Ok(())
+    entries
 }
 
 /// Answers `GetUpdates`.
@@ -1904,7 +2064,7 @@ fn update_candidates() -> Vec<(u32, String, String)> {
         {
             blocked.push((
                 info::BLOCKED,
-                package_id(&manifest.name, &manifest.version, &manifest.repo),
+                installed_id(manifest),
                 "Pinned to this version; run 'zoi unpin' to receive updates."
                     .to_string()
             ));
@@ -1953,7 +2113,12 @@ fn update_candidates() -> Vec<(u32, String, String)> {
 
         entries.push((
             info,
-            package_id(&manifest.name, &new_version, &manifest.repo),
+            package_id(
+                &manifest.name,
+                manifest.sub_package.as_deref(),
+                &new_version,
+                &manifest.repo
+            ),
             manifest.description.clone()
         ));
     }
@@ -1974,6 +2139,7 @@ fn do_get_details(package_ids: &[String], reporter: &Reporter) -> Result<()> {
 
     let installed =
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
+    let available = available_packages();
 
     for raw in package_ids {
         let wanted = PkId::parse(raw);
@@ -1998,21 +2164,39 @@ fn do_get_details(package_ids: &[String], reporter: &Reporter) -> Result<()> {
         // `InstallManifest` records neither, and a licence-compliance
         // frontend needs the licence to be right rather than merely
         // present.
-        let registry_entry = zoi_resolver::local::get_all_available_packages()
-            .ok()
-            .and_then(|available| {
-                available.into_iter().find(|p| wanted.matches_available(p))
-            });
+        // The index lists no homepage: the recipe as the sync evaluated it
+        // has it.
+        let registry_entry = available
+            .iter()
+            .find(|p| {
+                PkId {
+                    version: None,
+                    ..wanted.clone()
+                }
+                .matches_available(p)
+            })
+            .cloned();
 
         if let Some(entry) = &registry_entry {
             put("license", owned_str(&entry.license));
-            put("url", owned_str(entry.website.as_deref().unwrap_or("")));
+            let website = entry
+                .registry_handle
+                .as_deref()
+                .and_then(|handle| {
+                    zoi_db::get_indexed_package(
+                        handle,
+                        &entry.repo,
+                        &entry.name
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .and_then(|recipe| recipe.website);
+            put("url", owned_str(website.as_deref().unwrap_or("")));
         }
 
         if let Some(manifest) = installed.iter().find(|m| wanted.matches(m)) {
-            let id =
-                package_id(&manifest.name, &manifest.version, &manifest.repo);
-            put("package_id", owned_str(&id));
+            put("package_id", owned_str(&installed_id(manifest)));
             put("summary", owned_str(&manifest.description));
             put("detail", owned_str(&manifest.description));
             put(
@@ -2022,8 +2206,7 @@ fn do_get_details(package_ids: &[String], reporter: &Reporter) -> Result<()> {
         } else if let Some(pkg) = registry_entry
             && let Some(version) = package_version(&pkg)
         {
-            let id = package_id(&pkg.name, version, &pkg.repo);
-            put("package_id", owned_str(&id));
+            put("package_id", owned_str(&available_id(&pkg, version)));
             put("summary", owned_str(&pkg.description));
             put("detail", owned_str(&pkg.description));
         }
@@ -2045,10 +2228,7 @@ fn do_get_files(package_ids: &[String], reporter: &Reporter) -> Result<()> {
         let wanted = PkId::parse(raw);
         let manifest = installed.iter().find(|m| wanted.matches(m));
 
-        let id = manifest.map_or_else(
-            || raw.trim().to_string(),
-            |m| package_id(&m.name, &m.version, &m.repo)
-        );
+        let id = manifest.map_or_else(|| raw.trim().to_string(), installed_id);
 
         // Manifest paths carry Zoi's `${usrroot}` style placeholders, which
         // mean nothing to a client. They are stripped so a frontend can
@@ -3758,37 +3938,208 @@ mod tests {
         assert_eq!(error_code::PACKAGE_FAILED_TO_REMOVE, 59);
     }
 
+    /// An installed manifest of `name` (`sub`) from `repo` at `version`.
+    fn manifest(
+        name: &str,
+        sub: Option<&str>,
+        repo: &str,
+        version: &str
+    ) -> zoi_core::types::InstallManifest {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "version": version,
+            "sub_package": sub,
+            "repo": repo,
+            "repo_type": "official",
+            "registry_handle": "zoidberg",
+            "package_type": "package",
+            "description": format!("{name} description"),
+            "reason": "Direct",
+            "scope": "system",
+            "installed_files": []
+        }))
+        .expect("manifest")
+    }
+
+    /// A registry package row of `name` (`sub`) in `repo` at `version`.
+    fn available(
+        name: &str,
+        sub: Option<&str>,
+        repo: &str,
+        version: &str
+    ) -> zoi_core::types::Package {
+        zoi_core::types::Package {
+            name: name.to_string(),
+            sub_package: sub.map(str::to_string),
+            repo: repo.to_string(),
+            version: Some(version.to_string()),
+            description: format!("{name} description"),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn package_ids_use_the_specified_format() {
-        // name;version;arch;origin;data
+    fn package_ids_use_the_packagekit_1_format() {
+        // name;version;arch;data: libpackagekit-glib2 1.x rejects any other
+        // number of fields.
+        let id = package_id("firefox", None, "141.0", "core");
+        assert_eq!(id, "firefox;141.0;noarch;core");
+        assert_eq!(id.split(';').count(), 4);
         assert_eq!(
-            package_id("firefox", "141.0", "core"),
-            "firefox;141.0;noarch;core;"
+            package_id("gcc", Some("libgcc"), "14.2", "installed:core"),
+            "gcc:libgcc;14.2;noarch;installed:core"
+        );
+    }
+
+    #[test]
+    fn installed_and_available_ids_differ_in_their_data() {
+        let m = manifest("gnome-text-editor", None, "main/gnome", "48.1");
+        assert_eq!(
+            installed_id(&m),
+            "gnome-text-editor;48.1;noarch;installed:main/gnome"
+        );
+        let p = available("gnome-text-editor", None, "main/gnome", "48.2");
+        assert_eq!(
+            available_id(&p, "48.2"),
+            "gnome-text-editor;48.2;noarch;main/gnome"
+        );
+        let sub = available("audit", Some("plugins"), "core", "4.2.2");
+        assert_eq!(
+            available_id(&sub, "4.2.2"),
+            "audit:plugins;4.2.2;noarch;core"
         );
     }
 
     #[test]
     fn package_names_are_extracted_from_full_ids() {
-        assert_eq!(PkId::parse("firefox;141.0;noarch;core;").name, "firefox");
+        assert_eq!(PkId::parse("firefox;141.0;noarch;core").name, "firefox");
         assert_eq!(PkId::parse("firefox").name, "firefox");
         // Whitespace from a hand-built id must not leak through.
         assert_eq!(PkId::parse("  vim;9.1  ").name, "vim");
+        let sub = PkId::parse("gcc:libgcc;14.2;noarch;core");
+        assert_eq!(sub.name, "gcc");
+        assert_eq!(sub.sub.as_deref(), Some("libgcc"));
     }
 
     #[test]
     fn full_ids_keep_their_version_and_repository() {
         // The package a frontend picked, not whatever is newest elsewhere.
         assert_eq!(
+            PkId::parse("firefox;141.0;noarch;core").source(),
+            "@core/firefox@141.0"
+        );
+        // The five-field ids of PackageKit 2 still work.
+        assert_eq!(
             PkId::parse("firefox;141.0;noarch;core;").source(),
             "@core/firefox@141.0"
         );
         assert_eq!(PkId::parse("firefox").source(), "firefox");
-        assert_eq!(PkId::parse("vim;9.1;noarch;;").source(), "vim@9.1");
-        // `installed` is PackageKit's origin for installed packages.
+        assert_eq!(PkId::parse("vim;9.1;noarch;").source(), "vim@9.1");
+        // `installed` is PackageKit's origin for installed packages, and
+        // `installed:<repo>` names the repository.
+        assert_eq!(PkId::parse("vim;9.1;noarch;installed").source(), "vim@9.1");
         assert_eq!(
-            PkId::parse("vim;9.1;noarch;installed;").source(),
-            "vim@9.1"
+            PkId::parse("vim;9.1;noarch;installed:core").source(),
+            "@core/vim@9.1"
         );
+        assert_eq!(
+            PkId::parse("gnome-text-editor;48.2;noarch;main/gnome").source(),
+            "@main/gnome/gnome-text-editor@48.2"
+        );
+        assert_eq!(
+            PkId::parse("audit:plugins;4.2.2;noarch;core").source(),
+            "@core/audit:plugins@4.2.2"
+        );
+        assert_eq!(PkId::parse("audit:plugins").source(), "audit:plugins");
+    }
+
+    #[test]
+    fn ids_round_trip_through_parse() {
+        let m = manifest("audit", Some("main"), "core", "4.2.2");
+        let id = installed_id(&m);
+        let parsed = PkId::parse(&id);
+        assert!(parsed.matches(&m), "{id}");
+        assert_eq!(pk_name(&parsed.name, parsed.sub.as_deref()), "audit:main");
+
+        let p = available("gnome-text-editor", None, "main/gnome", "48.2");
+        assert!(PkId::parse(&available_id(&p, "48.2")).matches_available(&p));
+    }
+
+    #[test]
+    fn catalog_pkgnames_resolve_to_ids_with_the_same_name() {
+        // What GNOME Software and Discover do with a component's
+        // <pkgname>: Resolve it, then match the answers by name.
+        let installed = vec![
+            manifest("htop", None, "main", "3.5.3"),
+            manifest("audit", Some("main"), "core", "4.2.2"),
+        ];
+        let available = vec![
+            available("htop", None, "main", "3.5.3"),
+            available("htop-extras", None, "main", "1.0"),
+            available("audit", None, "core", "4.2.2"),
+            available("audit", Some("main"), "core", "4.2.2"),
+            available("audit", Some("plugins"), "core", "4.2.2"),
+            available("gnome-text-editor", None, "main/gnome", "48.2"),
+        ];
+        let names: Vec<String> = [
+            "htop",
+            "audit:main",
+            "audit:plugins",
+            "gnome-text-editor",
+            "missing"
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let entries =
+            resolve_entries(&names, filter::NONE, &installed, &available);
+        let got: Vec<(u32, &str)> =
+            entries.iter().map(|(i, id, _)| (*i, id.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (info::INSTALLED, "htop;3.5.3;noarch;installed:main"),
+                (info::INSTALLED, "audit:main;4.2.2;noarch;installed:core"),
+                (info::AVAILABLE, "audit:plugins;4.2.2;noarch;core"),
+                (info::AVAILABLE, "gnome-text-editor;48.2;noarch;main/gnome"),
+            ]
+        );
+        for ((_, id, _), name) in entries.iter().zip(&names) {
+            assert_eq!(id.split(';').next(), Some(name.as_str()));
+        }
+    }
+
+    #[test]
+    fn an_exact_name_is_never_answered_with_a_prefix_match() {
+        let installed = vec![manifest("htop-extras", None, "main", "1.0")];
+        let available = vec![available("htop", None, "main", "3.5.3")];
+        let entries = resolve_entries(
+            &["htop".to_string()],
+            filter::NONE,
+            &installed,
+            &available
+        );
+        assert_eq!(
+            entries.first().map(|(i, id, _)| (*i, id.as_str())),
+            Some((info::AVAILABLE, "htop;3.5.3;noarch;main"))
+        );
+        // With nothing named exactly so, the prefix still finds it.
+        let entries = resolve_entries(
+            &["htop-ex".to_string()],
+            filter::NONE,
+            &installed,
+            &available
+        );
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn nested_repositories_count_as_active() {
+        let active = vec!["core".to_string(), "main".to_string()];
+        assert!(repo_is_active("main", &active));
+        assert!(repo_is_active("main/gnome", &active));
+        assert!(!repo_is_active("mainline", &active));
+        assert!(!repo_is_active("extra", &active));
     }
 
     #[test]
