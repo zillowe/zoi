@@ -105,6 +105,30 @@ just build
 sudo just install
 ```
 
+### The graphical installer (not packaged yet)
+
+`crates/installer-gui` builds `zoios-installer-gui`, a graphical front end to
+the ZoiOS installer (GPUI, through gpui-kit). It is unfinished: **do not
+package it.** Releases do not build or ship it, `--with-bin=all` and the
+release build scripts leave it out, `cargo publish` skips it (`publish =
+false`), and the workspace-wide checks (`just check`, `just lint`, `just
+test`, and CI's clippy and test jobs) exclude it.
+
+To build and try it from a checkout, it needs the development files of
+Wayland, xkbcommon (with its X11 part), xcb, fontconfig and freetype, which
+`./configure --with-bin=zoios-installer-gui` checks for; at run time it uses
+the system's Vulkan driver.
+
+```sh
+just gui                 # build it (debug) into dist/bin
+just gui-run             # run it as a dry run, which changes nothing
+sudo -E just gui-run --target /mnt
+                         # a real installation (as root; -E keeps the
+                         # Wayland session's variables), on a live system
+just gui-lint            # clippy on it alone
+just gui-test            # its headless window tests (they save screenshots)
+```
+
 ### Building .deb and .rpm Packages
 
 Zoi supports generating `.deb` and `.rpm` packages for Linux distributions

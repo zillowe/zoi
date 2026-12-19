@@ -140,6 +140,29 @@ CI links its test, lint and Linux release builds with mold too, and its lint and
   just dev
   ```
 
+- **`check`, `lint`, `test`**: `cargo check`, clippy and the tests over the
+  workspace, as CI runs them. They leave out the graphical installer (below).
+
+### The graphical installer
+
+`crates/installer-gui` (`zoios-installer-gui`) is an unfinished graphical
+front end to the ZoiOS installer, built on GPUI (gpui-kit). It is a workspace
+member but not a default one, and it is kept out of the workspace-wide
+checks (`--exclude zoios-installer-gui` in the Justfile and CI) and of
+releases, so its large dependency tree does not slow down everyday work.
+Work on it with its own recipes; it needs the development files listed in
+[PACKAGING.md](./PACKAGING.md#the-graphical-installer-not-packaged-yet):
+
+```sh
+just gui          # build it (debug) into dist/bin
+just gui-run      # run it as a dry run, which changes nothing
+just gui-lint     # clippy on it alone
+just gui-test     # its headless window tests; they also save screenshots
+```
+
+Building GPUI takes a lot of memory: avoid running another large cargo build
+at the same time.
+
 ## Crash Reports
 
 Zoi has a built-in crash reporter that saves crash reports to disk.
