@@ -177,8 +177,10 @@ pub fn groups(distro: &Distro, facts: &Facts, advanced: bool) -> Vec<Group> {
 #[must_use]
 pub fn locale_label(locale: &str) -> String {
     let (language, region) = crate::lang::split(locale);
-    let name = crate::lang::language_name(language)
-        .map_or_else(|| language.to_string(), |(english, _)| english.to_string());
+    let name = crate::lang::language_name(language).map_or_else(
+        || language.to_string(),
+        |(english, _)| english.to_string()
+    );
     match region.and_then(crate::lang::region_name) {
         Some(region) => format!("{name} ({region}) · {locale}"),
         None => format!("{name} · {locale}")
@@ -253,9 +255,8 @@ pub fn value(
                 }
             }
         ),
-        Page::Kernel => distro
-            .chosen_kernel(config.kernel.as_deref())
-            .map_or_else(
+        Page::Kernel => {
+            distro.chosen_kernel(config.kernel.as_deref()).map_or_else(
                 || "The base packages' kernel".to_string(),
                 |k| {
                     if k.description.is_empty() {
@@ -264,7 +265,8 @@ pub fn value(
                         format!("{} ({})", k.name, k.description)
                     }
                 }
-            ),
+            )
+        }
         Page::Packages => list(&config.packages),
         Page::Source => config.offline_packages.as_ref().map_or_else(
             || "Network · the registries".to_string(),
@@ -334,7 +336,8 @@ pub fn value(
             match &config.network {
                 Network::Networkd => "systemd-networkd".to_string(),
                 Network::NetworkManager => "NetworkManager".to_string(),
-                Network::Static(n) => format!("{} on {}", n.address, n.interface),
+                Network::Static(n) =>
+                    format!("{} on {}", n.address, n.interface),
                 Network::None => "no network".to_string()
             }
         ),
@@ -383,7 +386,9 @@ fn destination(config: &InstallConfig, facts: &Facts) -> String {
     };
     match &config.disk {
         None => "No disk selected".to_string(),
-        Some(DiskConfig::PreMounted) => "Filesystems already mounted".to_string(),
+        Some(DiskConfig::PreMounted) => {
+            "Filesystems already mounted".to_string()
+        }
         Some(DiskConfig::Manual(m)) => {
             format!("{} · partitioned by hand", name(&m.device))
         }
@@ -399,7 +404,11 @@ fn destination(config: &InstallConfig, facts: &Facts) -> String {
             text
         }
         Some(DiskConfig::Beside(d)) => {
-            format!("Beside the systems on {} · {}", name(&d.device), d.filesystem.name())
+            format!(
+                "Beside the systems on {} · {}",
+                name(&d.device),
+                d.filesystem.name()
+            )
         }
     }
 }
@@ -447,7 +456,9 @@ pub fn required(
             credentials.root_password_hash.is_none()
                 && !config.users.iter().any(|u| u.sudo)
         }
-        Page::Network => !zoios_installer::config::valid_hostname(&config.hostname),
+        Page::Network => {
+            !zoios_installer::config::valid_hostname(&config.hostname)
+        }
         _ => false
     }
 }

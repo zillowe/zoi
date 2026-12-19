@@ -10,17 +10,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::IndexPath;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, img,
-    prelude::*, px
+    StatefulInteractiveElement, Styled, Subscription, TestSupportExt as _,
+    Window, div, img, px
 };
 use zoios_installer::config::{Credentials, InstallConfig};
 use zoios_installer::distro::Distro;
@@ -293,7 +293,12 @@ impl Installer {
     }
 
     /// Asks for the password of the sealed credentials file `source`.
-    pub fn ask_credentials_password(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn ask_credentials_password(
+        &mut self,
+        source: String,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         self.dialog_form = Form::default();
         self.dialog_input("creds-password", "", "Password", true, window, cx);
         self.dialog = Some(Dialog::CredentialsPassword {
@@ -354,7 +359,15 @@ impl Installer {
         cx: &mut Context<Self>
     ) {
         let mut form = std::mem::take(&mut self.form);
-        Self::make_input(&mut form, key, value, placeholder, masked, window, cx);
+        Self::make_input(
+            &mut form,
+            key,
+            value,
+            placeholder,
+            masked,
+            window,
+            cx
+        );
         self.form = form;
     }
 
@@ -369,7 +382,15 @@ impl Installer {
         cx: &mut Context<Self>
     ) {
         let mut form = std::mem::take(&mut self.dialog_form);
-        Self::make_input(&mut form, key, value, placeholder, masked, window, cx);
+        Self::make_input(
+            &mut form,
+            key,
+            value,
+            placeholder,
+            masked,
+            window,
+            cx
+        );
         self.dialog_form = form;
     }
 
@@ -403,14 +424,20 @@ impl Installer {
         let subscription = cx.subscribe_in(
             &state,
             window,
-            move |this, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+            move |this,
+                  _,
+                  event: &SelectEvent<SearchableVec<SharedString>>,
+                  window,
+                  cx| {
                 let SelectEvent::Confirm(Some(label)) = event else {
                     return;
                 };
-                let value = this.form.selects.get(&owned).and_then(|(state, values)| {
-                    let index = state.read(cx).selected_index(cx)?;
-                    values.get(index.row).cloned()
-                });
+                let value = this.form.selects.get(&owned).and_then(
+                    |(state, values)| {
+                        let index = state.read(cx).selected_index(cx)?;
+                        values.get(index.row).cloned()
+                    }
+                );
                 let _ = label;
                 if let Some(value) = value {
                     this.on_choice(&owned, &value, window, cx);
@@ -434,7 +461,13 @@ impl Installer {
     }
 
     /// Sets the text of input `key`.
-    pub fn set_value(&self, key: &str, value: &str, window: &mut Window, cx: &mut App) {
+    pub fn set_value(
+        &self,
+        key: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut App
+    ) {
         if let Some(state) = self.form.inputs.get(key) {
             let value = value.to_string();
             state.update(cx, |state, cx| state.set_value(value, window, cx));
@@ -488,7 +521,12 @@ impl Installer {
     }
 
     /// Called when input `key` changes.
-    fn on_input(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_input(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         let _ = window;
         if key == "search" {
             cx.notify();
@@ -505,7 +543,12 @@ impl Installer {
     }
 
     /// Called when Enter is pressed in input `key`.
-    fn on_enter(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_enter(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         match key {
             "confirm-disk" => self.confirm_review(window, cx),
             "creds-password" => self.submit_credentials_password(window, cx),
@@ -515,7 +558,13 @@ impl Installer {
     }
 
     /// Called when `value` is chosen in select `key`.
-    fn on_choice(&mut self, key: &str, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_choice(
+        &mut self,
+        key: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         match self.screen {
             Screen::Welcome if key == "keymap" => {
                 self.config.keymap = value.to_string();
@@ -523,7 +572,9 @@ impl Installer {
                     crate::system::load_keymap(value);
                 }
             }
-            Screen::Detail(page) => self.on_page_choice(page, key, value, window, cx),
+            Screen::Detail(page) => {
+                self.on_page_choice(page, key, value, window, cx)
+            }
             _ => {}
         }
         cx.notify();
@@ -532,15 +583,27 @@ impl Installer {
     // MARK: navigation
 
     /// Shows the welcome screen.
-    pub fn open_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_welcome(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         self.form = Form::default();
         self.draft = None;
         self.screen = Screen::Welcome;
-        self.welcome_language = crate::lang::split(&self.config.locale).0.to_string();
+        self.welcome_language =
+            crate::lang::split(&self.config.locale).0.to_string();
         self.setup_language_form(window, cx);
         let keymap = self.config.keymap.clone();
         self.keymap_choice(&keymap, window, cx);
-        self.input("try", "", "Type here to test the layout", false, window, cx);
+        self.input(
+            "try",
+            "",
+            "Type here to test the layout",
+            false,
+            window,
+            cx
+        );
         cx.notify();
     }
 
@@ -555,7 +618,12 @@ impl Installer {
     }
 
     /// Opens the detail page `page` on a copy of the configuration.
-    pub fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_page(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         self.form = Form::default();
         self.notice = None;
         let language = crate::lang::split(&self.config.locale).0.to_string();
@@ -662,14 +730,19 @@ impl Installer {
                     if done {
                         n.bg(theme::secondary())
                             .border_color(theme::secondary())
-                            .child(icon(IconName::Check, 13., theme::foreground()))
+                            .child(icon(
+                                IconName::Check,
+                                13.,
+                                theme::foreground()
+                            ))
                     } else if active {
                         n.bg(theme::primary())
                             .border_color(theme::primary())
                             .text_color(theme::white())
                             .child(format!("{}", i + 1))
                     } else {
-                        n.border_color(theme::border()).child(format!("{}", i + 1))
+                        n.border_color(theme::border())
+                            .child(format!("{}", i + 1))
                     }
                 });
             div()
@@ -694,7 +767,11 @@ impl Installer {
                 .child(*name)
         });
         let distro = self.distro();
-        let brand = match distro.logo.as_deref().filter(|p| std::path::Path::new(p).is_file()) {
+        let brand = match distro
+            .logo
+            .as_deref()
+            .filter(|p| std::path::Path::new(p).is_file())
+        {
             Some(path) => div()
                 .h(px(27.))
                 .child(img(PathBuf::from(path)).h(px(27.)).max_w(px(200.)))
@@ -735,7 +812,10 @@ impl Installer {
                             .pl(px(2.))
                             .text_size(px(12.))
                             .text_color(theme::muted_foreground())
-                            .child(format!("Installer · {}", self.facts.release))
+                            .child(format!(
+                                "Installer · {}",
+                                self.facts.release
+                            ))
                     )
             )
             .child(column().gap(px(2.)).children(steps))
@@ -752,7 +832,10 @@ impl Installer {
                     .child(foot_line(
                         IconName::Keyboard,
                         crate::lang::keymap_name(&self.config.keymap)
-                            .map_or_else(|| self.config.keymap.clone(), str::to_string)
+                            .map_or_else(
+                                || self.config.keymap.clone(),
+                                str::to_string
+                            )
                     ))
                     .child(foot_line(
                         if self.status.online {
@@ -791,7 +874,11 @@ impl Installer {
     }
 
     /// A footer message with an icon.
-    pub fn footer_note(name: IconName, color: gpui_kit::Hsla, text: impl Into<SharedString>) -> AnyElement {
+    pub fn footer_note(
+        name: IconName,
+        color: gpui_kit::Hsla,
+        text: impl Into<SharedString>
+    ) -> AnyElement {
         let text = text.into();
         div()
             .id("footer-note")
@@ -809,7 +896,10 @@ impl Installer {
     }
 
     /// A page heading with its subtitle.
-    pub fn heading(title: impl Into<SharedString>, subtitle: impl IntoElement) -> AnyElement {
+    pub fn heading(
+        title: impl Into<SharedString>,
+        subtitle: impl IntoElement
+    ) -> AnyElement {
         column()
             .child(
                 div()
@@ -845,9 +935,15 @@ impl Installer {
                     .gap(px(6.))
                     .cursor_pointer()
                     .hover(|s| s.text_color(theme::foreground()))
-                    .child(icon(IconName::ArrowLeft, 14., theme::muted_foreground()))
+                    .child(icon(
+                        IconName::ArrowLeft,
+                        14.,
+                        theme::muted_foreground()
+                    ))
                     .child("Installation summary")
-                    .on_click(cx.listener(|this, _, _, cx| this.page_cancel(cx)))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.page_cancel(cx))
+                    )
             )
             .child(icon(IconName::ChevronRight, 13., theme::muted_foreground()))
             .child(title.to_string())
@@ -855,7 +951,11 @@ impl Installer {
     }
 
     /// The content of the current screen and its footer.
-    fn render_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+    fn render_screen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) -> (AnyElement, AnyElement) {
         match self.screen {
             Screen::NotRoot => self.render_not_root(cx),
             Screen::Welcome => self.render_welcome(window, cx),
@@ -863,10 +963,16 @@ impl Installer {
             Screen::Detail(page) => {
                 let content = self.render_page(page, window, cx);
                 let left = match &self.notice {
-                    Some(text) => Self::footer_note(IconName::CircleAlert, theme::error_text(), text.clone()),
+                    Some(text) => Self::footer_note(
+                        IconName::CircleAlert,
+                        theme::error_text(),
+                        text.clone()
+                    ),
                     None => self.page_footer_note(page, cx)
                 };
-                let done_label = if page == Page::Destination && self.destination_goes_manual() {
+                let done_label = if page == Page::Destination
+                    && self.destination_goes_manual()
+                {
                     "Continue"
                 } else {
                     "Done"
@@ -874,12 +980,15 @@ impl Installer {
                 let footer = Self::footer(
                     left,
                     vec![
-                        any(button("cancel", "Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| this.page_cancel(cx)))),
+                        any(button("cancel", "Cancel").on_click(
+                            cx.listener(|this, _, _, cx| this.page_cancel(cx))
+                        )),
                         any(button("done", done_label)
                             .primary()
                             .icon(IconName::Check)
-                            .on_click(cx.listener(|this, _, window, cx| this.page_done(window, cx)))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.page_done(window, cx)
+                            }))),
                     ]
                 );
                 let crumb = self.crumb(
@@ -890,7 +999,10 @@ impl Installer {
                     },
                     cx
                 );
-                (column().child(crumb).child(content).into_any_element(), footer)
+                (
+                    column().child(crumb).child(content).into_any_element(),
+                    footer
+                )
             }
             Screen::Review => self.render_review(window, cx),
             Screen::Install => self.render_progress(cx),
@@ -899,13 +1011,24 @@ impl Installer {
     }
 
     /// The screen shown when the installer is not root.
-    fn render_not_root(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+    fn render_not_root(
+        &self,
+        cx: &mut Context<Self>
+    ) -> (AnyElement, AnyElement) {
         let content = column()
             .size_full()
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .child(widgets::icon_well(IconName::LockKeyhole, 64., theme::warning_tint(0.14), theme::warning()).rounded_full())
+            .child(
+                widgets::icon_well(
+                    IconName::LockKeyhole,
+                    64.,
+                    theme::warning_tint(0.14),
+                    theme::warning()
+                )
+                .rounded_full()
+            )
             .child(
                 div()
                     .id("not-root")
@@ -924,7 +1047,9 @@ impl Installer {
                     .text_size(px(13.5))
                     .text_color(theme::muted_foreground())
                     .child(format!(
-                        "It partitions disks and installs {}, so it runs as root, as Anaconda and Calamares do. Start it again with:",
+                        "It partitions disks and installs {}, so it runs as \
+                         root, as Anaconda and Calamares do. Start it again \
+                         with:",
                         self.distro().name
                     ))
             )
@@ -943,12 +1068,16 @@ impl Installer {
                     .text_center()
                     .text_size(px(12.5))
                     .text_color(theme::muted_foreground())
-                    .child("To look around without changing anything, start it with --dry-run.")
+                    .child(
+                        "To look around without changing anything, start it \
+                         with --dry-run."
+                    )
             )
             .into_any_element();
         let footer = Self::footer(
             div().into_any_element(),
-            vec![any(button("quit", "Quit").on_click(cx.listener(|_, _, _, cx| cx.quit())))]
+            vec![any(button("quit", "Quit")
+                .on_click(cx.listener(|_, _, _, cx| cx.quit())))]
         );
         (content, footer)
     }
@@ -959,37 +1088,76 @@ impl Installer {
         let card = match dialog {
             Dialog::Message { title, text } => self.dialog_card(
                 &title,
-                column().gap(px(8.)).children(text.lines().map(|l| {
-                    div().text_size(px(13.)).text_color(theme::muted_foreground()).child(l.to_string())
-                })).into_any_element(),
-                vec![any(button("dialog-ok", "OK").primary().on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))))]
+                column()
+                    .gap(px(8.))
+                    .children(text.lines().map(|l| {
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::muted_foreground())
+                            .child(l.to_string())
+                    }))
+                    .into_any_element(),
+                vec![any(button("dialog-ok", "OK").primary().on_click(
+                    cx.listener(|this, _, _, cx| this.close_dialog(cx))
+                ))]
             ),
             Dialog::ConfirmQuit => self.dialog_card(
                 "Leave without installing?",
-                div().text_size(px(13.)).text_color(theme::muted_foreground())
-                    .child("Nothing has been changed on this machine.").into_any_element(),
-                vec![
-                    any(button("dialog-stay", "Stay").on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))),
-                    any(button("dialog-leave", "Leave").primary().on_click(cx.listener(|_, _, _, cx| cx.quit()))),
-                ]
-            ),
-            Dialog::Save { encrypt, result } => self.render_save_dialog(encrypt, result, cx),
-            Dialog::Countdown { what, tenths, destructive } => self.render_countdown(&what, tenths, destructive, cx),
-            Dialog::CredentialsPassword { source, wrong, .. } => self.dialog_card(
-                "Credentials file password",
-                column()
-                    .gap(px(10.))
-                    .child(div().text_size(px(13.)).text_color(theme::muted_foreground()).child(format!(
-                        "{}{source} is encrypted. Type the password it was saved with.",
-                        if wrong { "Wrong password. " } else { "" }
-                    )))
-                    .child(self.text_field("creds-password"))
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::muted_foreground())
+                    .child("Nothing has been changed on this machine.")
                     .into_any_element(),
                 vec![
-                    any(button("dialog-skip", "Start without it").on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))),
-                    any(button("dialog-open", "Open").primary().on_click(cx.listener(|this, _, window, cx| this.submit_credentials_password(window, cx)))),
+                    any(button("dialog-stay", "Stay").on_click(
+                        cx.listener(|this, _, _, cx| this.close_dialog(cx))
+                    )),
+                    any(button("dialog-leave", "Leave")
+                        .primary()
+                        .on_click(cx.listener(|_, _, _, cx| cx.quit()))),
                 ]
-            )
+            ),
+            Dialog::Save { encrypt, result } => {
+                self.render_save_dialog(encrypt, result, cx)
+            }
+            Dialog::Countdown {
+                what,
+                tenths,
+                destructive
+            } => self.render_countdown(&what, tenths, destructive, cx),
+            Dialog::CredentialsPassword { source, wrong, .. } => self
+                .dialog_card(
+                    "Credentials file password",
+                    column()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme::muted_foreground())
+                                .child(format!(
+                                    "{}{source} is encrypted. Type the \
+                                     password it was saved with.",
+                                    if wrong {
+                                        "Wrong password. "
+                                    } else {
+                                        ""
+                                    }
+                                ))
+                        )
+                        .child(self.text_field("creds-password"))
+                        .into_any_element(),
+                    vec![
+                        any(button("dialog-skip", "Start without it")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_dialog(cx)
+                            }))),
+                        any(button("dialog-open", "Open").primary().on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.submit_credentials_password(window, cx)
+                            })
+                        )),
+                    ]
+                )
         };
         Some(
             div()
@@ -998,7 +1166,12 @@ impl Installer {
                 .top_0()
                 .left_0()
                 .size_full()
-                .bg(gpui_kit::Hsla { h: 0.64, s: 0.2, l: 0.05, a: 0.6 })
+                .bg(gpui_kit::Hsla {
+                    h: 0.64,
+                    s: 0.2,
+                    l: 0.05,
+                    a: 0.6
+                })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1009,14 +1182,24 @@ impl Installer {
     }
 
     /// A dialog's card: a title, its body and buttons.
-    pub fn dialog_card(&self, title: &str, body: AnyElement, buttons: Vec<AnyElement>) -> AnyElement {
+    pub fn dialog_card(
+        &self,
+        title: &str,
+        body: AnyElement,
+        buttons: Vec<AnyElement>
+    ) -> AnyElement {
         column()
             .id("dialog")
             .w(px(460.))
             .bg(theme::popover())
             .rounded(px(12.))
             .border_1()
-            .border_color(gpui_kit::Hsla { h: 0., s: 0., l: 1., a: 0.08 })
+            .border_color(gpui_kit::Hsla {
+                h: 0.,
+                s: 0.,
+                l: 1.,
+                a: 0.08
+            })
             .shadow_lg()
             .p(px(22.))
             .gap(px(12.))
@@ -1028,18 +1211,34 @@ impl Installer {
                     .child(title.to_string())
             )
             .child(body)
-            .child(row().mt(px(6.)).justify_end().gap(px(10.)).children(buttons))
+            .child(
+                row()
+                    .mt(px(6.))
+                    .justify_end()
+                    .gap(px(10.))
+                    .children(buttons)
+            )
             .into_any_element()
     }
 
     /// Opens a sealed credentials file with the password typed.
-    fn submit_credentials_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Dialog::CredentialsPassword { source, tries, .. }) = self.dialog.clone() else {
+    fn submit_credentials_password(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let Some(Dialog::CredentialsPassword { source, tries, .. }) =
+            self.dialog.clone()
+        else {
             return;
         };
         let password = self.value("creds-password", cx);
         let mut given = Some(password);
-        let opened = zoios_installer::config::read_credentials(&source, None, &mut |_| Ok(given.take()));
+        let opened = zoios_installer::config::read_credentials(
+            &source,
+            None,
+            &mut |_| Ok(given.take())
+        );
         match opened {
             Ok(credentials) => {
                 self.credentials = credentials;
@@ -1062,7 +1261,13 @@ impl Installer {
     }
 
     /// Sets the text of dialog input `key`.
-    pub fn set_dialog_value(&self, key: &str, value: &str, window: &mut Window, cx: &mut App) {
+    pub fn set_dialog_value(
+        &self,
+        key: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut App
+    ) {
         if let Some(state) = self.dialog_form.inputs.get(key) {
             let value = value.to_string();
             state.update(cx, |state, cx| state.set_value(value, window, cx));
@@ -1077,8 +1282,14 @@ impl Focusable for Installer {
 }
 
 impl Render for Installer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.reread_pending) && self.screen == Screen::Detail(Page::Manual) {
+    fn render(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) -> impl IntoElement {
+        if std::mem::take(&mut self.reread_pending)
+            && self.screen == Screen::Detail(Page::Manual)
+        {
             self.reread_manual(window, cx);
         }
         let (content, footer) = self.render_screen(window, cx);

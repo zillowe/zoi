@@ -4,11 +4,12 @@
 
 use std::fmt::Write as _;
 
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Hsla, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::*, px, relative
+    StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px,
+    relative
 };
 use zoi_core::types::SnapshotPolicy;
 use zoios_installer::beside::DiskDetails;
@@ -24,8 +25,8 @@ use crate::pages::{grid, section};
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
-    self, check_row, column, field, hint, icon, icon_well, info_box,
-    label, meter, panel, radio_card, row, switch
+    self, check_row, column, field, hint, icon, icon_well, info_box, label,
+    meter, panel, radio_card, row, switch
 };
 
 /// How the disk is used.
@@ -186,10 +187,19 @@ fn mib(size: u64) -> String {
 
 /// The snapshot policies, as the TUI offers them.
 const SNAPSHOTS: [(SnapshotPolicy, &str); 4] = [
-    (SnapshotPolicy::Upgrades, "Before system changes and updates"),
-    (SnapshotPolicy::Auto, "Before every system install, update and removal too"),
+    (
+        SnapshotPolicy::Upgrades,
+        "Before system changes and updates"
+    ),
+    (
+        SnapshotPolicy::Auto,
+        "Before every system install, update and removal too"
+    ),
     (SnapshotPolicy::ApplyOnly, "Only before zoi system apply"),
-    (SnapshotPolicy::Off, "Never automatically (zoi system snapshot create)")
+    (
+        SnapshotPolicy::Off,
+        "Never automatically (zoi system snapshot create)"
+    )
 ];
 
 impl Installer {
@@ -197,7 +207,10 @@ impl Installer {
     fn unlock_kinds(&self) -> Vec<Unlock> {
         let mut kinds = vec![Unlock::Passphrase];
         for kind in [Unlock::Tpm2, Unlock::Fido2] {
-            if kind.feature().is_some_and(|f| self.distro().features.contains_key(f)) {
+            if kind
+                .feature()
+                .is_some_and(|f| self.distro().features.contains_key(f))
+            {
                 kinds.push(kind);
             }
         }
@@ -205,7 +218,12 @@ impl Installer {
     }
 
     /// Adds the passphrase inputs and the unlock select.
-    fn setup_passphrase(&mut self, unlock: Unlock, window: &mut Window, cx: &mut Context<Self>) {
+    fn setup_passphrase(
+        &mut self,
+        unlock: Unlock,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         self.input("pass1", "", "Passphrase", true, window, cx);
         self.input("pass2", "", "Repeat it", true, window, cx);
         let options = self
@@ -215,19 +233,38 @@ impl Installer {
                 (
                     format!("{k:?}"),
                     match k {
-                        Unlock::Passphrase => "Type the passphrase at every boot",
-                        Unlock::Tpm2 => "Unlock with this machine's TPM2 (the passphrase still can)",
-                        Unlock::Fido2 => "Unlock with a FIDO2 security key (the passphrase still can)"
+                        Unlock::Passphrase => {
+                            "Type the passphrase at every boot"
+                        }
+                        Unlock::Tpm2 => {
+                            "Unlock with this machine's TPM2 (the passphrase \
+                             still can)"
+                        }
+                        Unlock::Fido2 => {
+                            "Unlock with a FIDO2 security key (the passphrase \
+                             still can)"
+                        }
                     }
                     .to_string()
                 )
             })
             .collect();
-        self.choice("unlock", options, &format!("{unlock:?}"), false, window, cx);
+        self.choice(
+            "unlock",
+            options,
+            &format!("{unlock:?}"),
+            false,
+            window,
+            cx
+        );
     }
 
     /// Sets up the destination page.
-    pub fn setup_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn setup_destination(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         let ui = DiskUi::from_config(self.config.disk.as_ref());
         let filesystems = Filesystem::ALL
             .iter()
@@ -235,16 +272,28 @@ impl Installer {
                 (
                     f.name().to_string(),
                     match f {
-                        Filesystem::Btrfs => "btrfs (subvolumes, compression, snapshots)".to_string(),
+                        Filesystem::Btrfs => "btrfs (subvolumes, compression, \
+                                              snapshots)"
+                            .to_string(),
                         other => other.name().to_string()
                     }
                 )
             })
             .collect();
-        self.choice("filesystem", filesystems, ui.filesystem.name(), false, window, cx);
+        self.choice(
+            "filesystem",
+            filesystems,
+            ui.filesystem.name(),
+            false,
+            window,
+            cx
+        );
         self.choice(
             "compression",
-            vec![("zstd".to_string(), "zstd".to_string()), ("none".to_string(), "None".to_string())],
+            vec![
+                ("zstd".to_string(), "zstd".to_string()),
+                ("none".to_string(), "None".to_string()),
+            ],
             if ui.compress { "zstd" } else { "none" },
             false,
             window,
@@ -254,7 +303,8 @@ impl Installer {
             .iter()
             .map(|(p, l)| (format!("{p:?}"), (*l).to_string()))
             .collect();
-        let current = format!("{:?}", self.config.snapshots.unwrap_or_default());
+        let current =
+            format!("{:?}", self.config.snapshots.unwrap_or_default());
         self.choice("snapshots", snapshots, &current, false, window, cx);
         let root_size = self
             .config
@@ -262,7 +312,14 @@ impl Installer {
             .as_ref()
             .and_then(DiskConfig::layout)
             .map_or(40, |d| d.root_size_gib);
-        self.input("root-size", &root_size.to_string(), "40", false, window, cx);
+        self.input(
+            "root-size",
+            &root_size.to_string(),
+            "40",
+            false,
+            window,
+            cx
+        );
         self.setup_passphrase(ui.unlock, window, cx);
         let others: Vec<(String, String)> = self
             .facts
@@ -298,7 +355,11 @@ impl Installer {
     }
 
     /// Sets up the encryption page.
-    pub fn setup_encryption(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn setup_encryption(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         let ui = DiskUi::from_config(self.config.disk.as_ref());
         self.setup_passphrase(ui.unlock, window, cx);
         if let Some(draft) = &mut self.draft {
@@ -307,12 +368,19 @@ impl Installer {
     }
 
     /// Called when a select of the destination or encryption page changes.
-    pub fn destination_choice(&mut self, key: &str, value: &str, cx: &mut Context<Self>) {
+    pub fn destination_choice(
+        &mut self,
+        key: &str,
+        value: &str,
+        cx: &mut Context<Self>
+    ) {
         let Some(draft) = &mut self.draft else { return };
         let ui = &mut draft.disk;
         match key {
             "filesystem" => {
-                if let Some(f) = Filesystem::ALL.iter().find(|f| f.name() == value) {
+                if let Some(f) =
+                    Filesystem::ALL.iter().find(|f| f.name() == value)
+                {
                     ui.filesystem = *f;
                     if *f == Filesystem::Btrfs {
                         ui.separate_home = false;
@@ -323,16 +391,19 @@ impl Installer {
             }
             "compression" => ui.compress = value == "zstd",
             "unlock" => {
-                if let Some(u) = [Unlock::Passphrase, Unlock::Tpm2, Unlock::Fido2]
-                    .into_iter()
-                    .find(|u| format!("{u:?}") == value)
+                if let Some(u) =
+                    [Unlock::Passphrase, Unlock::Tpm2, Unlock::Fido2]
+                        .into_iter()
+                        .find(|u| format!("{u:?}") == value)
                 {
                     ui.unlock = u;
                 }
             }
             "home-disk" => ui.home_disk = Some(value.to_string()),
             "raid-level" => {
-                ui.raid = RaidLevel::ALL.into_iter().find(|l| format!("{l:?}") == value);
+                ui.raid = RaidLevel::ALL
+                    .into_iter()
+                    .find(|l| format!("{l:?}") == value);
             }
             "snapshots" => {
                 draft.config.snapshots = SNAPSHOTS
@@ -349,7 +420,9 @@ impl Installer {
     /// hand.
     #[must_use]
     pub fn destination_goes_manual(&self) -> bool {
-        self.draft.as_ref().is_some_and(|d| d.disk.mode == DiskMode::Manual)
+        self.draft
+            .as_ref()
+            .is_some_and(|d| d.disk.mode == DiskMode::Manual)
     }
 
     /// The name of the disk `device` (its model, else its path).
@@ -373,21 +446,31 @@ impl Installer {
             (DiskMode::Whole, Some(device)) => {
                 let mut disks = vec![self.disk_name(device)];
                 if ui.more == More::Raid {
-                    disks.extend(ui.raid_disks.iter().map(|d| self.disk_name(d)));
+                    disks.extend(
+                        ui.raid_disks.iter().map(|d| self.disk_name(d))
+                    );
                 }
-                if ui.more == More::Home && let Some(home) = &ui.home_disk {
+                if ui.more == More::Home
+                    && let Some(home) = &ui.home_disk
+                {
                     disks.push(self.disk_name(home));
                 }
                 Self::footer_note(
                     IconName::CircleAlert,
                     theme::warning_text(),
-                    format!("Everything on {} will be erased.", disks.join(" and "))
+                    format!(
+                        "Everything on {} will be erased.",
+                        disks.join(" and ")
+                    )
                 )
             }
             (DiskMode::Beside, Some(device)) => Self::footer_note(
                 IconName::Info,
                 theme::muted_foreground(),
-                format!("Partitions are added to {}; the systems on it are kept.", self.disk_name(device))
+                format!(
+                    "Partitions are added to {}; the systems on it are kept.",
+                    self.disk_name(device)
+                )
             ),
             (DiskMode::Manual, Some(_)) => Self::footer_note(
                 IconName::Info,
@@ -397,24 +480,45 @@ impl Installer {
             (DiskMode::PreMounted, _) => Self::footer_note(
                 IconName::Info,
                 theme::muted_foreground(),
-                format!("The installer writes /etc/fstab from what is mounted at {}.", self.options.target.display())
+                format!(
+                    "The installer writes /etc/fstab from what is mounted at \
+                     {}.",
+                    self.options.target.display()
+                )
             ),
-            (_, None) => Self::footer_note(IconName::Info, theme::muted_foreground(), "Choose a disk.")
+            (_, None) => Self::footer_note(
+                IconName::Info,
+                theme::muted_foreground(),
+                "Choose a disk."
+            )
         }
     }
 
     /// Changes the destination page's choices with `change`.
-    fn change_disk(&mut self, change: impl FnOnce(&mut DiskUi), cx: &mut Context<Self>) {
-        let before = self.draft.as_ref().map(|d| (d.disk.mode, d.disk.device.clone()));
+    fn change_disk(
+        &mut self,
+        change: impl FnOnce(&mut DiskUi),
+        cx: &mut Context<Self>
+    ) {
+        let before = self
+            .draft
+            .as_ref()
+            .map(|d| (d.disk.mode, d.disk.device.clone()));
         if let Some(draft) = &mut self.draft {
             change(&mut draft.disk);
         }
-        let after = self.draft.as_ref().map(|d| (d.disk.mode, d.disk.device.clone()));
+        let after = self
+            .draft
+            .as_ref()
+            .map(|d| (d.disk.mode, d.disk.device.clone()));
         if before != after
             && let Some(draft) = &mut self.draft
         {
             draft.disk.details = None;
-            draft.disk.raid_disks.retain(|d| Some(d) != draft.disk.device.as_ref());
+            draft
+                .disk
+                .raid_disks
+                .retain(|d| Some(d) != draft.disk.device.as_ref());
             if draft.disk.home_disk == draft.disk.device {
                 draft.disk.home_disk = None;
             }
@@ -427,14 +531,23 @@ impl Installer {
 
     /// The passphrase panel: the switch, two passphrase inputs, their
     /// strength and what else unlocks.
-    fn passphrase_panel(&self, title: &str, description: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn passphrase_panel(
+        &self,
+        title: &str,
+        description: &str,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let Some(draft) = &self.draft else {
             return div().into_any_element();
         };
         let ui = &draft.disk;
         let first = self.value("pass1", cx);
         let second = self.value("pass2", cx);
-        let existing = draft.credentials.encryption_password.as_deref().is_some_and(|p| !p.is_empty());
+        let existing = draft
+            .credentials
+            .encryption_password
+            .as_deref()
+            .is_some_and(|p| !p.is_empty());
         let strength_line = if first.is_empty() {
             div().w(px(64.)).into_any_element()
         } else {
@@ -460,12 +573,19 @@ impl Installer {
                     .items_center()
                     .child(
                         column()
-                            .child(div().text_size(px(13.5)).font_weight(theme::semibold()).child(title.to_string()))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(theme::semibold())
+                                    .child(title.to_string())
+                            )
                             .child(hint(description.to_string()))
                     )
-                    .child(switch("encrypt", title, encrypt).on_click(cx.listener(|this, _, _, cx| {
-                        this.change_disk(|ui| ui.encrypt = !ui.encrypt, cx);
-                    })))
+                    .child(switch("encrypt", title, encrypt).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.change_disk(|ui| ui.encrypt = !ui.encrypt, cx);
+                        })
+                    ))
             )
             .when(encrypt, |c| {
                 c.child(
@@ -477,12 +597,19 @@ impl Installer {
                         .child(strength_line)
                 )
                 .when(!second.is_empty() && first != second, |c| {
-                    c.child(widgets::error_line("pass-mismatch", "The two passphrases differ."))
+                    c.child(widgets::error_line(
+                        "pass-mismatch",
+                        "The two passphrases differ."
+                    ))
                 })
                 .when(existing && first.is_empty(), |c| {
-                    c.child(hint("A passphrase is set; leave these empty to keep it."))
+                    c.child(hint(
+                        "A passphrase is set; leave these empty to keep it."
+                    ))
                 })
-                .when(self.unlock_kinds().len() > 1, |c| c.child(self.select_field("unlock")))
+                .when(self.unlock_kinds().len() > 1, |c| {
+                    c.child(self.select_field("unlock"))
+                })
             })
             .into_any_element()
     }
@@ -503,7 +630,8 @@ impl Installer {
                 let selected = ui.device.as_deref() == Some(d.path.as_str());
                 let usb = d.removable || d.transport == "usb";
                 let path = d.path.clone();
-                let mut second = format!("{} · {}", d.path, disk::human_size(d.size));
+                let mut second =
+                    format!("{} · {}", d.path, disk::human_size(d.size));
                 if !d.transport.is_empty() {
                     let _ = write!(second, " · {}", d.transport.to_uppercase());
                 }
@@ -514,9 +642,16 @@ impl Installer {
                 } else {
                     "Empty".to_string()
                 };
-                let title = if d.model.is_empty() { d.path.clone() } else { d.model.clone() };
+                let title = if d.model.is_empty() {
+                    d.path.clone()
+                } else {
+                    d.model.clone()
+                };
                 div()
-                    .id(SharedString::from(format!("disk-{}", d.path.trim_start_matches("/dev/"))))
+                    .id(SharedString::from(format!(
+                        "disk-{}",
+                        d.path.trim_start_matches("/dev/")
+                    )))
                     .role(gpui_kit::Role::RadioButton)
                     .aria_label(SharedString::from(title.clone()))
                     .px(px(14.))
@@ -530,22 +665,54 @@ impl Installer {
                     .cursor_pointer()
                     .map(|c| {
                         if selected {
-                            c.bg(theme::primary_tint(0.08)).border(px(1.5)).border_color(theme::primary())
+                            c.bg(theme::primary_tint(0.08))
+                                .border(px(1.5))
+                                .border_color(theme::primary())
                         } else {
-                            c.bg(theme::card()).border_1().border_color(theme::outline())
+                            c.bg(theme::card())
+                                .border_1()
+                                .border_color(theme::outline())
                         }
                     })
                     .child(if selected {
-                        icon_well(if usb { IconName::Usb } else { IconName::HardDrive }, 38., theme::primary(), theme::white())
+                        icon_well(
+                            if usb {
+                                IconName::Usb
+                            } else {
+                                IconName::HardDrive
+                            },
+                            38.,
+                            theme::primary(),
+                            theme::white()
+                        )
                     } else {
-                        icon_well(if usb { IconName::Usb } else { IconName::HardDrive }, 38., theme::secondary(), theme::icon_tint())
+                        icon_well(
+                            if usb {
+                                IconName::Usb
+                            } else {
+                                IconName::HardDrive
+                            },
+                            38.,
+                            theme::secondary(),
+                            theme::icon_tint()
+                        )
                     })
                     .child(
                         column()
                             .min_w_0()
-                            .child(div().text_size(px(13.5)).font_weight(theme::semibold()).truncate().child(title))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(theme::semibold())
+                                    .truncate()
+                                    .child(title)
+                            )
                             .child(hint(second).truncate())
-                            .child(hint(third).text_color(theme::faint()).truncate())
+                            .child(
+                                hint(third)
+                                    .text_color(theme::faint())
+                                    .truncate()
+                            )
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let path = path.clone();
@@ -556,31 +723,55 @@ impl Installer {
             })
             .collect();
         let disk_section = if disks.is_empty() {
-            info_box("No free disk was found (disks with something mounted are not offered).").into_any_element()
+            info_box(
+                "No free disk was found (disks with something mounted are not \
+                 offered)."
+            )
+            .into_any_element()
         } else {
             grid(3, 8., disks)
         };
-        let mode_card = |id: &'static str, mode: DiskMode, title: String, description: String, cx: &mut Context<Self>| {
+        let mode_card = |id: &'static str,
+                         mode: DiskMode,
+                         title: String,
+                         description: String,
+                         cx: &mut Context<Self>| {
             radio_card(id, title, description, ui.mode == mode)
-                .on_click(cx.listener(move |this, _, _, cx| this.change_disk(|ui| ui.mode = mode, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_disk(|ui| ui.mode = mode, cx)
+                }))
                 .into_any_element()
         };
         let systems = ui
             .details
             .as_ref()
             .and_then(|d| d.as_ref().ok())
-            .map(|d| zoios_installer::beside::other_loaders(&d.esp_files, &self.distro().id))
+            .map(|d| {
+                zoios_installer::beside::other_loaders(
+                    &d.esp_files,
+                    &self.distro().id
+                )
+            })
             .unwrap_or_default();
         let keeps = if systems.is_empty() {
             "Keeps the systems on it".to_string()
         } else {
-            format!("Keeps {}", systems.iter().map(|o| o.title.clone()).collect::<Vec<_>>().join(", "))
+            format!(
+                "Keeps {}",
+                systems
+                    .iter()
+                    .map(|o| o.title.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         };
         let mut modes = vec![mode_card(
             "mode-whole",
             DiskMode::Whole,
             "Use the whole disk".to_string(),
-            format!("Erases everything on the disk and lays it out for {name}."),
+            format!(
+                "Erases everything on the disk and lays it out for {name}."
+            ),
             cx
         )];
         if self.facts.uefi {
@@ -596,20 +787,26 @@ impl Installer {
             "mode-manual",
             DiskMode::Manual,
             "Partition manually".to_string(),
-            "Create and choose partitions yourself in the partition editor.".to_string(),
+            "Create and choose partitions yourself in the partition editor."
+                .to_string(),
             cx
         ));
         modes.push(mode_card(
             "mode-mounted",
             DiskMode::PreMounted,
             "Use filesystems already mounted".to_string(),
-            format!("For layouts you set up yourself at {}.", self.options.target.display()),
+            format!(
+                "For layouts you set up yourself at {}.",
+                self.options.target.display()
+            ),
             cx
         ));
         let mut content = column()
             .child(Self::heading(
                 "Installation destination",
-                format!("Where {name} is installed, and how the disk is laid out.")
+                format!(
+                    "Where {name} is installed, and how the disk is laid out."
+                )
             ))
             .child(section("Disk", disk_section))
             .child(section("How to use it", grid(2, 8., modes)));
@@ -619,21 +816,34 @@ impl Installer {
             }
             DiskMode::Manual => {
                 content = content.child(div().mt(px(12.)).child(info_box(
-                    "Continue opens the partition editor (cfdisk) on the disk, then lets you choose what each partition is for. Nothing changes on the disk until you write the table in cfdisk."
+                    "Continue opens the partition editor (cfdisk) on the \
+                     disk, then lets you choose what each partition is for. \
+                     Nothing changes on the disk until you write the table in \
+                     cfdisk."
                 )));
             }
             DiskMode::PreMounted => {
-                content = content.child(div().mt(px(12.)).child(info_box(format!(
-                    "Partition with cfdisk, gdisk or parted, create the filesystems, open any LUKS volumes, and mount the new / at {0} with the others under it (an EFI system partition at {0}/boot for systemd-boot, or {0}/boot/efi for GRUB). The installer writes /etc/fstab from what is mounted.",
-                    self.options.target.display()
-                ))));
+                content =
+                    content.child(div().mt(px(12.)).child(info_box(format!(
+                        "Partition with cfdisk, gdisk or parted, create the \
+                         filesystems, open any LUKS volumes, and mount the \
+                         new / at {0} with the others under it (an EFI system \
+                         partition at {0}/boot for systemd-boot, or \
+                         {0}/boot/efi for GRUB). The installer writes \
+                         /etc/fstab from what is mounted.",
+                        self.options.target.display()
+                    ))));
             }
         }
         content.into_any_element()
     }
 
     /// The filesystem, encryption, other disks and layout preview.
-    fn render_layout_options(&self, ui: &DiskUi, cx: &mut Context<Self>) -> AnyElement {
+    fn render_layout_options(
+        &self,
+        ui: &DiskUi,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let btrfs = ui.filesystem == Filesystem::Btrfs;
         let separate = ui.separate_home;
         let filesystem_panel = panel()
@@ -649,41 +859,62 @@ impl Installer {
                 p.child(
                     row()
                         .gap(px(10.))
-                        .child(div().w(px(130.)).child(field("Compression", self.select_field("compression"))))
-                        .child(div().flex_1().min_w_0().child(field("Snapshots of /", self.select_field("snapshots"))))
+                        .child(div().w(px(130.)).child(field(
+                            "Compression",
+                            self.select_field("compression")
+                        )))
+                        .child(div().flex_1().min_w_0().child(field(
+                            "Snapshots of /",
+                            self.select_field("snapshots")
+                        )))
                 )
             })
             .when(!btrfs, |p| {
                 p.child(
-                    check_row("separate-home", "A separate /home partition", "/home gets the rest of the disk.", separate)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.change_disk(|ui| {
-                                ui.separate_home = !ui.separate_home;
-                                if ui.separate_home && ui.more == More::Home {
-                                    ui.more = More::One;
-                                }
-                            }, cx);
-                        }))
+                    check_row(
+                        "separate-home",
+                        "A separate /home partition",
+                        "/home gets the rest of the disk.",
+                        separate
+                    )
+                    .on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.change_disk(
+                                |ui| {
+                                    ui.separate_home = !ui.separate_home;
+                                    if ui.separate_home && ui.more == More::Home
+                                    {
+                                        ui.more = More::One;
+                                    }
+                                },
+                                cx
+                            );
+                        }
+                    ))
                 )
-                .when(separate, |p| p.child(div().w(px(160.)).child(field("Size of / (GiB)", self.text_field("root-size")))))
+                .when(separate, |p| {
+                    p.child(div().w(px(160.)).child(field(
+                        "Size of / (GiB)",
+                        self.text_field("root-size")
+                    )))
+                })
             });
-        let encryption_panel = panel()
-            .flex_1()
-            .min_w_0()
-            .px(px(14.))
-            .py(px(12.))
-            .child(self.passphrase_panel(
-                "Encrypt the disk (LUKS2)",
-                "A passphrase is asked at every boot.",
-                cx
-            ));
+        let encryption_panel =
+            panel().flex_1().min_w_0().px(px(14.)).py(px(12.)).child(
+                self.passphrase_panel(
+                    "Encrypt the disk (LUKS2)",
+                    "A passphrase is asked at every boot.",
+                    cx
+                )
+            );
         let others = self
             .facts
             .disks
             .iter()
             .filter(|d| Some(&d.disk.path) != ui.device.as_ref())
             .count();
-        let show_more = ui.mode == DiskMode::Whole && (others > 0 || self.options.advanced);
+        let show_more =
+            ui.mode == DiskMode::Whole && (others > 0 || self.options.advanced);
         let device = ui.device.clone().unwrap_or_default();
         let link_text = if self.options.advanced {
             "Advanced layout: RAID, LVM, /home on another disk"
@@ -699,8 +930,12 @@ impl Installer {
                     .child(filesystem_panel)
                     .child(encryption_panel)
             )
-            .when(ui.mode == DiskMode::Beside, |c| c.child(div().mt(px(12.)).child(self.render_beside_info(ui))))
-            .when(show_more && ui.advanced_open, |c| c.child(self.render_more_disks(ui, cx)))
+            .when(ui.mode == DiskMode::Beside, |c| {
+                c.child(div().mt(px(12.)).child(self.render_beside_info(ui)))
+            })
+            .when(show_more && ui.advanced_open, |c| {
+                c.child(self.render_more_disks(ui, cx))
+            })
             .child(
                 div()
                     .mt(px(13.))
@@ -708,7 +943,9 @@ impl Installer {
                         row()
                             .justify_between()
                             .items_center()
-                            .child(widgets::section_title(&format!("New layout of {device}")))
+                            .child(widgets::section_title(&format!(
+                                "New layout of {device}"
+                            )))
                             .when(show_more, |r| {
                                 r.child(
                                     div()
@@ -723,13 +960,25 @@ impl Installer {
                                         .text_color(theme::link())
                                         .child(link_text)
                                         .child(icon(
-                                            if ui.advanced_open { IconName::ChevronUp } else { IconName::ChevronRight },
+                                            if ui.advanced_open {
+                                                IconName::ChevronUp
+                                            } else {
+                                                IconName::ChevronRight
+                                            },
                                             13.,
                                             theme::link()
                                         ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.change_disk(|ui| ui.advanced_open = !ui.advanced_open, cx);
-                                        }))
+                                        .on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.change_disk(
+                                                    |ui| {
+                                                        ui.advanced_open =
+                                                            !ui.advanced_open
+                                                    },
+                                                    cx
+                                                );
+                                            }
+                                        ))
                                 )
                             })
                     )
@@ -739,7 +988,11 @@ impl Installer {
     }
 
     /// RAID, a `/home` disk and LVM.
-    fn render_more_disks(&self, ui: &DiskUi, cx: &mut Context<Self>) -> AnyElement {
+    fn render_more_disks(
+        &self,
+        ui: &DiskUi,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let others: Vec<_> = self
             .facts
             .disks
@@ -747,17 +1000,41 @@ impl Installer {
             .filter(|d| Some(&d.disk.path) != ui.device.as_ref())
             .cloned()
             .collect();
-        let more_card = |id: &'static str, more: More, title: &'static str, description: &'static str, cx: &mut Context<Self>| {
+        let more_card = |id: &'static str,
+                         more: More,
+                         title: &'static str,
+                         description: &'static str,
+                         cx: &mut Context<Self>| {
             radio_card(id, title, description, ui.more == more)
-                .on_click(cx.listener(move |this, _, _, cx| this.change_disk(|ui| ui.more = more, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_disk(|ui| ui.more = more, cx)
+                }))
                 .into_any_element()
         };
         let mut cards = vec![
-            more_card("more-one", More::One, "Only this disk", "The other disks are left alone.", cx),
-            more_card("more-raid", More::Raid, "RAID across this disk and others", "All of them are erased and laid out alike.", cx),
+            more_card(
+                "more-one",
+                More::One,
+                "Only this disk",
+                "The other disks are left alone.",
+                cx
+            ),
+            more_card(
+                "more-raid",
+                More::Raid,
+                "RAID across this disk and others",
+                "All of them are erased and laid out alike.",
+                cx
+            ),
         ];
         if !ui.separate_home {
-            cards.push(more_card("more-home", More::Home, "/home on another disk", "That disk is erased and holds /home.", cx));
+            cards.push(more_card(
+                "more-home",
+                More::Home,
+                "/home on another disk",
+                "That disk is erased and holds /home.",
+                cx
+            ));
         }
         let mut body = panel()
             .mt(px(12.))
@@ -774,20 +1051,26 @@ impl Installer {
                     let path = d.disk.path.clone();
                     let on = ui.raid_disks.contains(&path);
                     check_row(
-                        SharedString::from(format!("raid-{}", path.trim_start_matches("/dev/"))),
+                        SharedString::from(format!(
+                            "raid-{}",
+                            path.trim_start_matches("/dev/")
+                        )),
                         d.disk.describe(),
                         "",
                         on
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let path = path.clone();
-                        this.change_disk(|ui| {
-                            if ui.raid_disks.contains(&path) {
-                                ui.raid_disks.retain(|d| *d != path);
-                            } else {
-                                ui.raid_disks.push(path);
-                            }
-                        }, cx);
+                        this.change_disk(
+                            |ui| {
+                                if ui.raid_disks.contains(&path) {
+                                    ui.raid_disks.retain(|d| *d != path);
+                                } else {
+                                    ui.raid_disks.push(path);
+                                }
+                            },
+                            cx
+                        );
                     }))
                     .into_any_element()
                 })
@@ -795,24 +1078,34 @@ impl Installer {
             body = body
                 .child(label("The other disks of the RAID set"))
                 .children(checks)
-                .child(div().w(px(380.)).child(field("RAID level", self.select_field("raid-level"))))
+                .child(div().w(px(380.)).child(field(
+                    "RAID level",
+                    self.select_field("raid-level")
+                )))
                 .child(hint(format!(
-                    "{} disks; RAID10 takes four or more, btrfs RAID1 needs btrfs.",
+                    "{} disks; RAID10 takes four or more, btrfs RAID1 needs \
+                     btrfs.",
                     ui.raid_disks.len() + 1
                 )));
         }
         if ui.more == More::Home && !others.is_empty() {
-            body = body.child(div().w(px(380.)).child(field("The disk for /home", self.select_field("home-disk"))));
+            body = body.child(div().w(px(380.)).child(field(
+                "The disk for /home",
+                self.select_field("home-disk")
+            )));
         }
         if self.options.advanced && ui.raid != Some(RaidLevel::BtrfsRaid1) {
             body = body.child(
                 check_row(
                     "lvm",
                     "LVM",
-                    "Put / (and /home) on LVM logical volumes, to resize or add disks later.",
+                    "Put / (and /home) on LVM logical volumes, to resize or \
+                     add disks later.",
                     ui.lvm
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.change_disk(|ui| ui.lvm = !ui.lvm, cx)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.change_disk(|ui| ui.lvm = !ui.lvm, cx)
+                }))
             );
         }
         body.into_any_element()
@@ -822,24 +1115,41 @@ impl Installer {
     /// fits in its free space.
     fn render_beside_info(&self, ui: &DiskUi) -> AnyElement {
         let Some(device) = &ui.device else {
-            return info_box("Choose the disk to install beside its systems.").into_any_element();
+            return info_box("Choose the disk to install beside its systems.")
+                .into_any_element();
         };
         match &ui.details {
             None => info_box("Reading the disk…").into_any_element(),
-            Some(Err(e)) => crate::widgets::findings_box("beside-error", "This disk cannot be read", &[e.clone()], true).into_any_element(),
+            Some(Err(e)) => crate::widgets::findings_box(
+                "beside-error",
+                "This disk cannot be read",
+                &[e.clone()],
+                true
+            )
+            .into_any_element(),
             Some(Ok(details)) => {
-                let (text, fits) = beside_text(device, details, &self.distro().id);
+                let (text, fits) =
+                    beside_text(device, details, &self.distro().id);
                 match fits {
                     Ok(()) => info_box(text).into_any_element(),
-                    Err(e) => crate::widgets::findings_box("beside-error", "The new system does not fit", &[text, e], true)
-                        .into_any_element()
+                    Err(e) => crate::widgets::findings_box(
+                        "beside-error",
+                        "The new system does not fit",
+                        &[text, e],
+                        true
+                    )
+                    .into_any_element()
                 }
             }
         }
     }
 
     /// The bar showing the new layout.
-    fn render_layout_bar(&self, ui: &DiskUi, _cx: &mut Context<Self>) -> AnyElement {
+    fn render_layout_bar(
+        &self,
+        ui: &DiskUi,
+        _cx: &mut Context<Self>
+    ) -> AnyElement {
         let Some(device) = &ui.device else {
             return div()
                 .h(px(30.))
@@ -865,7 +1175,11 @@ impl Installer {
             .draft
             .as_ref()
             .and_then(|d| d.config.bootloader.as_ref().map(|b| b.kind))
-            .unwrap_or(if self.facts.uefi { Bootloader::SystemdBoot } else { Bootloader::Grub });
+            .unwrap_or(if self.facts.uefi {
+                Bootloader::SystemdBoot
+            } else {
+                Bootloader::Grub
+            });
         let whole = self.whole_disk_of(ui, 40);
         let fs = ui.filesystem.name();
         let luks = if ui.encrypt { " · LUKS2" } else { "" };
@@ -875,44 +1189,85 @@ impl Installer {
                 return div().into_any_element();
             };
             let table = &details.table;
-            let kept: u64 = table.partitions.iter().map(|p| table.bytes(p.size) >> 20).sum();
-            segments.push((format!("{} kept partitions · {}", table.partitions.len(), mib(kept)), Some(kept), false));
-            if let Ok(plan) = zoios_installer::beside::plan(table, &whole, bootloader, details.esp_free) {
+            let kept: u64 = table
+                .partitions
+                .iter()
+                .map(|p| table.bytes(p.size) >> 20)
+                .sum();
+            segments.push((
+                format!(
+                    "{} kept partitions · {}",
+                    table.partitions.len(),
+                    mib(kept)
+                ),
+                Some(kept),
+                false
+            ));
+            if let Ok(plan) = zoios_installer::beside::plan(
+                table,
+                &whole,
+                bootloader,
+                details.esp_free
+            ) {
                 for p in plan.planned(table) {
-                    segments.push((role_label(p.role, fs, luks, p.size_mib.unwrap_or(0)), p.size_mib, true));
+                    segments.push((
+                        role_label(p.role, fs, luks, p.size_mib.unwrap_or(0)),
+                        p.size_mib,
+                        true
+                    ));
                 }
             }
         } else {
-            let plan = disk::partition_plan(&whole, self.facts.uefi, bootloader);
-            let fixed: u64 = plan.partitions.iter().filter_map(|p| p.size_mib).sum();
+            let plan =
+                disk::partition_plan(&whole, self.facts.uefi, bootloader);
+            let fixed: u64 =
+                plan.partitions.iter().filter_map(|p| p.size_mib).sum();
             let rest = size_mib.saturating_sub(fixed);
             for p in &plan.partitions {
                 let size = p.size_mib.unwrap_or(rest);
-                let main = matches!(p.role, PartitionRole::Root | PartitionRole::Home | PartitionRole::Lvm);
-                segments.push((role_label(p.role, fs, luks, size), Some(size), main));
+                let main = matches!(
+                    p.role,
+                    PartitionRole::Root
+                        | PartitionRole::Home
+                        | PartitionRole::Lvm
+                );
+                segments.push((
+                    role_label(p.role, fs, luks, size),
+                    Some(size),
+                    main
+                ));
             }
         }
-        let total: u64 = segments.iter().filter_map(|s| s.1).sum::<u64>().max(1);
-        let bars = segments.into_iter().enumerate().map(|(i, (text, size, main))| {
-            #[allow(clippy::cast_precision_loss)]
-            let fraction = size.unwrap_or(0) as f32 / total as f32;
-            div()
-                .id(SharedString::from(format!("layout-{i}")))
-                .h_full()
-                .flex()
-                .items_center()
-                .px(px(8.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(11.5))
-                .font_weight(theme::semibold())
-                .bg(if main { theme::primary() } else { theme::kept_partition() })
-                .text_color(theme::white())
-                .min_w(px(74.))
-                .when(main, |d| d.flex_1())
-                .when(!main, |d| d.w(relative(fraction)))
-                .child(text)
-        });
+        let total: u64 =
+            segments.iter().filter_map(|s| s.1).sum::<u64>().max(1);
+        let bars =
+            segments
+                .into_iter()
+                .enumerate()
+                .map(|(i, (text, size, main))| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let fraction = size.unwrap_or(0) as f32 / total as f32;
+                    div()
+                        .id(SharedString::from(format!("layout-{i}")))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .px(px(8.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11.5))
+                        .font_weight(theme::semibold())
+                        .bg(if main {
+                            theme::primary()
+                        } else {
+                            theme::kept_partition()
+                        })
+                        .text_color(theme::white())
+                        .min_w(px(74.))
+                        .when(main, |d| d.flex_1())
+                        .when(!main, |d| d.w(relative(fraction)))
+                        .child(text)
+                });
         row()
             .h(px(30.))
             .rounded(px(6.))
@@ -928,13 +1283,23 @@ impl Installer {
         WholeDisk {
             device: ui.device.clone().unwrap_or_default(),
             filesystem: ui.filesystem,
-            separate_home: ui.separate_home && ui.filesystem != Filesystem::Btrfs,
+            separate_home: ui.separate_home
+                && ui.filesystem != Filesystem::Btrfs,
             root_size_gib,
             encrypt: ui.encrypt,
             compress: ui.compress,
-            lvm: ui.lvm && self.options.advanced && ui.raid != Some(RaidLevel::BtrfsRaid1),
-            unlock: if ui.encrypt { ui.unlock } else { Unlock::Passphrase },
-            raid: if ui.mode == DiskMode::Whole && ui.more == More::Raid && !ui.raid_disks.is_empty() {
+            lvm: ui.lvm
+                && self.options.advanced
+                && ui.raid != Some(RaidLevel::BtrfsRaid1),
+            unlock: if ui.encrypt {
+                ui.unlock
+            } else {
+                Unlock::Passphrase
+            },
+            raid: if ui.mode == DiskMode::Whole
+                && ui.more == More::Raid
+                && !ui.raid_disks.is_empty()
+            {
                 ui.raid
             } else {
                 None
@@ -953,7 +1318,10 @@ impl Installer {
     }
 
     /// The passphrase typed, checked: `Ok(None)` keeps the one set.
-    fn typed_passphrase(&self, cx: &mut Context<Self>) -> Result<Option<String>, String> {
+    fn typed_passphrase(
+        &self,
+        cx: &mut Context<Self>
+    ) -> Result<Option<String>, String> {
         let first = self.value("pass1", cx);
         let second = self.value("pass2", cx);
         let existing = self
@@ -975,7 +1343,10 @@ impl Installer {
     }
 
     /// Keeps the destination page.
-    pub fn commit_destination(&mut self, cx: &mut Context<Self>) -> Result<Option<Page>, String> {
+    pub fn commit_destination(
+        &mut self,
+        cx: &mut Context<Self>
+    ) -> Result<Option<Page>, String> {
         let Some(ui) = self.draft.as_ref().map(|d| d.disk.clone()) else {
             return Ok(None);
         };
@@ -993,43 +1364,59 @@ impl Installer {
             self.pending_device = Some(device);
             return Ok(Some(Page::Manual));
         }
-        let root_size = if ui.separate_home && ui.filesystem != Filesystem::Btrfs {
-            self.value("root-size", cx)
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| "The size of / must be a number of GiB.".to_string())?
-        } else {
-            40
-        };
+        let root_size =
+            if ui.separate_home && ui.filesystem != Filesystem::Btrfs {
+                self.value("root-size", cx).trim().parse::<u64>().map_err(
+                    |_| "The size of / must be a number of GiB.".to_string()
+                )?
+            } else {
+                40
+            };
         let whole = self.whole_disk_of(&ui, root_size);
         if ui.mode == DiskMode::Whole && ui.more == More::Raid {
             if whole.raid_disks.is_empty() {
-                return Err("Choose the other disks of the RAID set.".to_string());
+                return Err(
+                    "Choose the other disks of the RAID set.".to_string()
+                );
             }
             let Some(level) = whole.raid else {
                 return Err("Choose a RAID level.".to_string());
             };
             if whole.raid_disks.len() + 1 < level.min_disks() {
-                return Err(format!("{} needs {} disks or more.", level.label(), level.min_disks()));
+                return Err(format!(
+                    "{} needs {} disks or more.",
+                    level.label(),
+                    level.min_disks()
+                ));
             }
-            if level == RaidLevel::BtrfsRaid1 && whole.filesystem != Filesystem::Btrfs {
+            if level == RaidLevel::BtrfsRaid1
+                && whole.filesystem != Filesystem::Btrfs
+            {
                 return Err("btrfs RAID1 needs btrfs.".to_string());
             }
         }
-        if ui.mode == DiskMode::Whole && ui.more == More::Home && whole.home_disk.is_none() {
+        if ui.mode == DiskMode::Whole
+            && ui.more == More::Home
+            && whole.home_disk.is_none()
+        {
             return Err("Choose the disk for /home.".to_string());
         }
         if ui.mode == DiskMode::Beside {
             match &ui.details {
                 Some(Ok(details)) => {
-                    let (_, fits) = beside_text(&device, details, &self.distro().id);
+                    let (_, fits) =
+                        beside_text(&device, details, &self.distro().id);
                     fits?;
                 }
                 Some(Err(e)) => return Err(e.clone()),
                 None => return Err("The disk was not read.".to_string())
             }
         }
-        let passphrase = if whole.encrypt { self.typed_passphrase(cx)? } else { None };
+        let passphrase = if whole.encrypt {
+            self.typed_passphrase(cx)?
+        } else {
+            None
+        };
         let snapshots = self.chosen("snapshots", cx);
         let uefi = self.facts.uefi;
         let Some(draft) = &mut self.draft else {
@@ -1051,15 +1438,35 @@ impl Installer {
         }
         let beside = ui.mode == DiskMode::Beside;
         let encrypt = whole.encrypt;
-        draft.config.disk = Some(if beside { DiskConfig::Beside(whole) } else { DiskConfig::WholeDisk(whole) });
+        draft.config.disk = Some(if beside {
+            DiskConfig::Beside(whole)
+        } else {
+            DiskConfig::WholeDisk(whole)
+        });
         // Limine cannot share another system's ESP.
-        if beside && draft.config.bootloader.as_ref().is_some_and(|b| b.kind == Bootloader::Limine) {
+        if beside
+            && draft
+                .config
+                .bootloader
+                .as_ref()
+                .is_some_and(|b| b.kind == Bootloader::Limine)
+        {
             draft.config.bootloader = None;
         }
         // GRUB cannot read an encrypted /boot.
-        if encrypt && draft.config.bootloader.as_ref().is_some_and(|b| b.kind == Bootloader::Grub) {
+        if encrypt
+            && draft
+                .config
+                .bootloader
+                .as_ref()
+                .is_some_and(|b| b.kind == Bootloader::Grub)
+        {
             draft.config.bootloader = Some(BootloaderConfig {
-                kind: if uefi { Bootloader::SystemdBoot } else { Bootloader::Limine },
+                kind: if uefi {
+                    Bootloader::SystemdBoot
+                } else {
+                    Bootloader::Limine
+                },
                 removable: false,
                 timeout: Some(3),
                 uki: false
@@ -1076,7 +1483,12 @@ impl Installer {
         if let Some(draft) = &mut self.draft
             && draft.config.bootloader.is_none()
         {
-            let encrypted = draft.config.disk.as_ref().and_then(DiskConfig::layout).is_some_and(|d| d.encrypt);
+            let encrypted = draft
+                .config
+                .disk
+                .as_ref()
+                .and_then(DiskConfig::layout)
+                .is_some_and(|d| d.encrypt);
             draft.config.bootloader = Some(BootloaderConfig {
                 kind: if uefi {
                     Bootloader::SystemdBoot
@@ -1097,26 +1509,40 @@ impl Installer {
         let Some(draft) = &self.draft else {
             return div().into_any_element();
         };
-        let heading = Self::heading("Encryption", "Whether the disk is encrypted, and what unlocks it at boot.");
+        let heading = Self::heading(
+            "Encryption",
+            "Whether the disk is encrypted, and what unlocks it at boot."
+        );
         let body = match &draft.config.disk {
             Some(DiskConfig::WholeDisk(_) | DiskConfig::Beside(_)) => panel()
                 .mt(px(18.))
                 .px(px(14.))
                 .py(px(12.))
                 .max_w(px(640.))
-                .child(self.passphrase_panel("Encrypt / and /home (LUKS2)", "The passphrase is asked at every boot.", cx))
+                .child(self.passphrase_panel(
+                    "Encrypt / and /home (LUKS2)",
+                    "The passphrase is asked at every boot.",
+                    cx
+                ))
                 .into_any_element(),
             Some(DiskConfig::Manual(_)) => panel()
                 .mt(px(18.))
                 .px(px(14.))
                 .py(px(12.))
                 .max_w(px(640.))
-                .child(self.passphrase_panel("Encrypt / (LUKS2)", "It is formatted; the passphrase is asked at every boot.", cx))
+                .child(self.passphrase_panel(
+                    "Encrypt / (LUKS2)",
+                    "It is formatted; the passphrase is asked at every boot.",
+                    cx
+                ))
                 .into_any_element(),
             _ => div()
                 .mt(px(18.))
                 .child(info_box(
-                    "Encryption is set up with \"Use the whole disk\" or \"Partition manually\". For filesystems you mounted yourself, open the LUKS volumes before installing; the installer unlocks them at boot."
+                    "Encryption is set up with \"Use the whole disk\" or \
+                     \"Partition manually\". For filesystems you mounted \
+                     yourself, open the LUKS volumes before installing; the \
+                     installer unlocks them at boot."
                 ))
                 .into_any_element()
         };
@@ -1124,20 +1550,35 @@ impl Installer {
     }
 
     /// Keeps the encryption page.
-    pub fn commit_encryption(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    pub fn commit_encryption(
+        &mut self,
+        cx: &mut Context<Self>
+    ) -> Result<(), String> {
         let Some(ui) = self.draft.as_ref().map(|d| d.disk.clone()) else {
             return Ok(());
         };
-        let passphrase = if ui.encrypt { self.typed_passphrase(cx)? } else { None };
+        let passphrase = if ui.encrypt {
+            self.typed_passphrase(cx)?
+        } else {
+            None
+        };
         let uefi = self.facts.uefi;
-        let Some(draft) = &mut self.draft else { return Ok(()) };
-        let unlock = if ui.encrypt { ui.unlock } else { Unlock::Passphrase };
+        let Some(draft) = &mut self.draft else {
+            return Ok(());
+        };
+        let unlock = if ui.encrypt {
+            ui.unlock
+        } else {
+            Unlock::Passphrase
+        };
         match &mut draft.config.disk {
             Some(DiskConfig::Manual(manual)) => {
                 manual.encrypt = ui.encrypt;
                 manual.unlock = unlock;
                 if ui.encrypt
-                    && let Some(root) = manual.partitions.iter_mut().find(|p| p.mount == zoios_installer::config::ManualMount::Root)
+                    && let Some(root) = manual.partitions.iter_mut().find(|p| {
+                        p.mount == zoios_installer::config::ManualMount::Root
+                    })
                 {
                     root.format = true;
                 }
@@ -1148,9 +1589,19 @@ impl Installer {
                     disk.unlock = unlock;
                 }
                 // GRUB cannot read an encrypted /boot.
-                if ui.encrypt && draft.config.bootloader.as_ref().is_none_or(|b| b.kind == Bootloader::Grub) {
+                if ui.encrypt
+                    && draft
+                        .config
+                        .bootloader
+                        .as_ref()
+                        .is_none_or(|b| b.kind == Bootloader::Grub)
+                {
                     draft.config.bootloader = Some(BootloaderConfig {
-                        kind: if uefi { Bootloader::SystemdBoot } else { Bootloader::Limine },
+                        kind: if uefi {
+                            Bootloader::SystemdBoot
+                        } else {
+                            Bootloader::Limine
+                        },
                         removable: false,
                         timeout: Some(3),
                         uki: false
@@ -1171,7 +1622,12 @@ impl Installer {
 }
 
 /// A new partition in the layout bar.
-fn role_label(role: PartitionRole, fs: &str, luks: &str, size_mib: u64) -> String {
+fn role_label(
+    role: PartitionRole,
+    fs: &str,
+    luks: &str,
+    size_mib: u64
+) -> String {
     let size = mib(size_mib);
     match role {
         PartitionRole::BiosBoot => "BIOS boot".to_string(),
@@ -1186,19 +1642,29 @@ fn role_label(role: PartitionRole, fs: &str, luks: &str, size_mib: u64) -> Strin
 /// What is on `device` and whether the new system fits beside it: the
 /// TUI's "Install beside" message.
 #[must_use]
-pub fn beside_text(device: &str, details: &DiskDetails, own: &str) -> (String, Result<(), String>) {
+pub fn beside_text(
+    device: &str,
+    details: &DiskDetails,
+    own: &str
+) -> (String, Result<(), String>) {
     let table = &details.table;
     let free = table.largest_free().map_or(0, |r| table.bytes(r.sectors));
-    let others = zoios_installer::beside::other_loaders(&details.esp_files, own);
+    let others =
+        zoios_installer::beside::other_loaders(&details.esp_files, own);
     #[allow(clippy::cast_precision_loss)]
     let free_gib = free as f64 / f64::from(1u32 << 30);
     let mut text = format!(
-        "{device} holds {} partitions; its largest free space is {free_gib:.1} GiB. Systems found on its EFI system partition: {}.",
+        "{device} holds {} partitions; its largest free space is \
+         {free_gib:.1} GiB. Systems found on its EFI system partition: {}.",
         table.partitions.len(),
         if others.is_empty() {
             "none".to_string()
         } else {
-            others.iter().map(|o| o.title.clone()).collect::<Vec<_>>().join(", ")
+            others
+                .iter()
+                .map(|o| o.title.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     );
     let probe = WholeDisk {
@@ -1215,13 +1681,21 @@ pub fn beside_text(device: &str, details: &DiskDetails, own: &str) -> (String, R
         home_disk: None
     };
     // Checked with systemd-boot, GRUB's needs being smaller.
-    match zoios_installer::beside::plan(table, &probe, Bootloader::SystemdBoot, details.esp_free) {
+    match zoios_installer::beside::plan(
+        table,
+        &probe,
+        Bootloader::SystemdBoot,
+        details.esp_free
+    ) {
         Ok(plan) => {
             let _ = write!(
                 text,
-                " The new system goes into that free space{}. Nothing else on the disk is changed; the review before installing lists every partition.",
+                " The new system goes into that free space{}. Nothing else on \
+                 the disk is changed; the review before installing lists \
+                 every partition.",
                 if plan.xbootldr.is_some() {
-                    ", with a 1 GiB /boot of its own as the EFI system partition is small"
+                    ", with a 1 GiB /boot of its own as the EFI system \
+                     partition is small"
                 } else {
                     ""
                 }

@@ -3,25 +3,33 @@
 //! same lists.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*,
-    px
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px
 };
 
 use crate::app::{Installer, Screen};
-use crate::lang;
-use crate::theme;
 use crate::widgets::{any, button, column, field, label, list_row, panel, row};
+use crate::{lang, theme};
 
 impl Installer {
     /// Sets up the language search.
-    pub fn setup_language_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn setup_language_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         self.input("search", "", "Search languages", false, window, cx);
     }
 
     /// Adds the keyboard layout select, on `current`.
-    pub fn keymap_choice(&mut self, current: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn keymap_choice(
+        &mut self,
+        current: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         let options = self
             .facts
             .keymaps
@@ -59,7 +67,11 @@ impl Installer {
 
     /// Shows the regions of `language`, picking its first locale unless
     /// the current one is of it.
-    fn pick_language(&mut self, language: &lang::Language, cx: &mut Context<Self>) {
+    fn pick_language(
+        &mut self,
+        language: &lang::Language,
+        cx: &mut Context<Self>
+    ) {
         let code = language.code.clone();
         match (&self.screen, &mut self.draft) {
             (Screen::Detail(_), Some(draft)) => draft.language = code.clone(),
@@ -74,7 +86,11 @@ impl Installer {
     }
 
     /// The two lists: languages (searchable) and the chosen one's regions.
-    pub fn render_language_lists(&mut self, height: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_language_lists(
+        &mut self,
+        height: f32,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let languages = lang::languages(&self.facts.locales);
         let needle = self.value("search", cx).to_lowercase();
         let shown = self.shown_language();
@@ -99,7 +115,9 @@ impl Installer {
                     },
                     language.code == shown
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_language(&picked, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_language(&picked, cx)
+                }))
                 .into_any_element()
             })
             .collect();
@@ -117,7 +135,9 @@ impl Installer {
                     code.clone(),
                     code == locale
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_locale(picked.clone(), cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_locale(picked.clone(), cx)
+                }))
                 .into_any_element()
             })
             .collect();
@@ -149,7 +169,13 @@ impl Installer {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(div().pt(px(12.)).px(px(14.)).pb(px(8.)).child(label("Region and format")))
+                    .child(
+                        div()
+                            .pt(px(12.))
+                            .px(px(14.))
+                            .pb(px(8.))
+                            .child(label("Region and format"))
+                    )
                     .child(
                         div()
                             .id("regions")
@@ -163,12 +189,17 @@ impl Installer {
     }
 
     /// The welcome screen.
-    pub fn render_welcome(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+    pub fn render_welcome(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>
+    ) -> (AnyElement, AnyElement) {
         let name = self.distro().name.clone();
         let content = column()
             .child(Self::heading(
                 format!("Welcome to {name}"),
-                "Choose the language for the installation and the new system. Everything can be changed later in the summary."
+                "Choose the language for the installation and the new system. \
+                 Everything can be changed later in the summary."
             ))
             .when_some(self.options.warning.clone(), |c, warning| {
                 c.child(div().mt(px(12.)).child(crate::widgets::note_line(
@@ -177,14 +208,24 @@ impl Installer {
                     warning
                 )))
             })
-            .child(div().mt(px(20.)).child(self.render_language_lists(390., cx)))
+            .child(
+                div()
+                    .mt(px(20.))
+                    .child(self.render_language_lists(390., cx))
+            )
             .child(
                 row()
                     .mt(px(14.))
                     .gap(px(12.))
                     .items_end()
-                    .child(div().w(px(330.)).child(field("Keyboard layout", self.select_field("keymap"))))
-                    .child(div().flex_1().child(field("Try your keyboard", self.text_field("try"))))
+                    .child(div().w(px(330.)).child(field(
+                        "Keyboard layout",
+                        self.select_field("keymap")
+                    )))
+                    .child(div().flex_1().child(field(
+                        "Try your keyboard",
+                        self.text_field("try")
+                    )))
             )
             .into_any_element();
         let footer = Self::footer(
@@ -194,7 +235,8 @@ impl Installer {
                 "The live system switches to this keyboard layout right away."
             ),
             vec![
-                any(button("quit", "Quit").on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
+                any(button("quit", "Quit")
+                    .on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
                 any(button("continue", "Continue")
                     .primary()
                     .icon_after(IconName::ChevronRight)

@@ -4,11 +4,11 @@
 
 use std::time::Duration;
 
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::*, px
+    StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px
 };
 use zoios_installer::review::{self, Destruction, Review, Section, Severity};
 
@@ -61,7 +61,9 @@ fn section_look(title: &str) -> (IconName, Option<Page>) {
         "Disk" => (IconName::HardDrive, Some(Page::Destination)),
         "Boot" => (IconName::Power, Some(Page::Bootloader)),
         "System" => (IconName::Settings, Some(Page::Network)),
-        "Accounts" | "System and accounts" => (IconName::User, Some(Page::Users)),
+        "Accounts" | "System and accounts" => {
+            (IconName::User, Some(Page::Users))
+        }
         "Software" => (IconName::Package, Some(Page::Profile)),
         _ => (IconName::SquareTerminal, Some(Page::Commands))
     }
@@ -70,7 +72,9 @@ fn section_look(title: &str) -> (IconName, Option<Page>) {
 /// A line of the review.
 fn review_line(line: &str) -> AnyElement {
     for word in ["ERASE", "CHANGE", "FORMAT"] {
-        if let Some(rest) = line.strip_prefix(word).and_then(|r| r.strip_prefix(' ')) {
+        if let Some(rest) =
+            line.strip_prefix(word).and_then(|r| r.strip_prefix(' '))
+        {
             return row()
                 .items_center()
                 .gap(px(6.))
@@ -94,7 +98,13 @@ fn review_line(line: &str) -> AnyElement {
             .gap(px(10.))
             .py(px(2.))
             .text_size(px(13.))
-            .child(div().w(px(130.)).flex_shrink_0().text_color(theme::muted_foreground()).child(key.to_string()))
+            .child(
+                div()
+                    .w(px(130.))
+                    .flex_shrink_0()
+                    .text_color(theme::muted_foreground())
+                    .child(key.to_string())
+            )
             .child(div().flex_1().min_w_0().child(value.to_string()))
             .into_any_element(),
         None => div()
@@ -123,7 +133,12 @@ impl Installer {
             .filter(|f| f.severity == Severity::Warning)
             .map(|f| f.text.clone())
             .collect();
-        let review = review::review(&self.config, &self.credentials, self.distro(), &machine);
+        let review = review::review(
+            &self.config,
+            &self.credentials,
+            self.distro(),
+            &machine
+        );
         self.form = crate::app::Form::default();
         let placeholder = review
             .confirm_device()
@@ -142,7 +157,12 @@ impl Installer {
     }
 
     /// One section of the review as a card.
-    fn review_card(&self, title: &str, sections: &[&Section], cx: &mut Context<Self>) -> AnyElement {
+    fn review_card(
+        &self,
+        title: &str,
+        sections: &[&Section],
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let (name, page) = section_look(title);
         panel()
             .px(px(14.))
@@ -163,22 +183,38 @@ impl Installer {
                     .when_some(page, |r, page| {
                         r.child(
                             div()
-                                .id(SharedString::from(format!("change-{}", page.id())))
+                                .id(SharedString::from(format!(
+                                    "change-{}",
+                                    page.id()
+                                )))
                                 .ml_auto()
                                 .cursor_pointer()
                                 .text_color(theme::link())
                                 .font_weight(theme::semibold())
                                 .child("Change")
-                                .on_click(cx.listener(move |this, _, window, cx| this.open_page(page, window, cx)))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_page(page, window, cx)
+                                    }
+                                ))
                         )
                     })
             )
-            .children(sections.iter().flat_map(|s| s.lines.iter()).map(|l| review_line(l)))
+            .children(
+                sections
+                    .iter()
+                    .flat_map(|s| s.lines.iter())
+                    .map(|l| review_line(l))
+            )
             .into_any_element()
     }
 
     /// The review screen.
-    pub fn render_review(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+    pub fn render_review(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>
+    ) -> (AnyElement, AnyElement) {
         let Some(state) = self.review.clone() else {
             return (div().into_any_element(), div().into_any_element());
         };
@@ -186,37 +222,58 @@ impl Installer {
         let find = |title: &str| sections.iter().find(|s| s.title == title);
         let disk: Vec<&Section> = find("Disk").into_iter().collect();
         let boot: Vec<&Section> = find("Boot").into_iter().collect();
-        let system: Vec<&Section> = find("System").into_iter().chain(find("Accounts")).collect();
+        let system: Vec<&Section> =
+            find("System").into_iter().chain(find("Accounts")).collect();
         let rest: Vec<&Section> = sections
             .iter()
-            .filter(|s| !matches!(s.title.as_str(), "Disk" | "Boot" | "System" | "Accounts"))
+            .filter(|s| {
+                !matches!(
+                    s.title.as_str(),
+                    "Disk" | "Boot" | "System" | "Accounts"
+                )
+            })
             .collect();
         let confirm = state.review.confirm_device();
         let typed = self.value("confirm-disk", cx);
-        let confirmed = confirm.is_none_or(|(device, _)| review::confirms(&typed, device));
+        let confirmed =
+            confirm.is_none_or(|(device, _)| review::confirms(&typed, device));
         let blocked = !state.errors.is_empty();
         let mut content = column()
             .child(Self::heading(
                 "Review the installation",
-                "Nothing has been changed yet. Check everything below, then confirm."
+                "Nothing has been changed yet. Check everything below, then \
+                 confirm."
             ))
             .child(
                 row()
                     .mt(px(16.))
                     .gap(px(10.))
                     .items_start()
-                    .child(div().flex_1().min_w_0().child(self.review_card("Disk", &disk, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.review_card("Disk", &disk, cx))
+                    )
                     .child(
                         column()
                             .flex_1()
                             .min_w_0()
                             .gap(px(10.))
                             .child(self.review_card("Boot", &boot, cx))
-                            .child(self.review_card("System and accounts", &system, cx))
+                            .child(self.review_card(
+                                "System and accounts",
+                                &system,
+                                cx
+                            ))
                     )
             );
         for section in rest {
-            content = content.child(div().mt(px(10.)).child(self.review_card(&section.title, &[section], cx)));
+            content = content.child(div().mt(px(10.)).child(self.review_card(
+                &section.title,
+                &[section],
+                cx
+            )));
         }
         if blocked {
             content = content.child(div().mt(px(12.)).child(findings_box(
@@ -227,7 +284,12 @@ impl Installer {
             )));
         }
         if !state.warnings.is_empty() {
-            content = content.child(div().mt(px(12.)).child(findings_box("review-warnings", "Warnings", &state.warnings, false)));
+            content = content.child(div().mt(px(12.)).child(findings_box(
+                "review-warnings",
+                "Warnings",
+                &state.warnings,
+                false
+            )));
         }
         if let Some((device, destruction)) = confirm
             && !blocked
@@ -245,7 +307,11 @@ impl Installer {
                     .border_color(theme::destructive_tint(0.45))
                     .px(px(14.))
                     .py(px(12.))
-                    .child(icon(IconName::TriangleAlert, 20., theme::error_text()))
+                    .child(icon(
+                        IconName::TriangleAlert,
+                        20.,
+                        theme::error_text()
+                    ))
                     .child(
                         column()
                             .flex_1()
@@ -258,38 +324,70 @@ impl Installer {
                                     .font_weight(theme::heading())
                                     .child("Type")
                                     .child(kbd(word.clone()))
-                                    .child(format!("to {} and install", destruction.verb()))
+                                    .child(format!(
+                                        "to {} and install",
+                                        destruction.verb()
+                                    ))
                             )
                             .child(if state.wrong {
-                                crate::widgets::error_line("confirm-wrong", "That is not the disk's name.").into_any_element()
+                                crate::widgets::error_line(
+                                    "confirm-wrong",
+                                    "That is not the disk's name."
+                                )
+                                .into_any_element()
                             } else {
                                 div()
                                     .text_size(px(12.5))
                                     .text_color(theme::muted_foreground())
                                     .child(match destruction {
-                                        Destruction::Erase => "Everything listed above is erased; this cannot be undone.",
-                                        Destruction::AddPartitions => "The new partitions are added; the others are kept.",
-                                        Destruction::Format => "The partitions marked FORMAT are erased; this cannot be undone."
+                                        Destruction::Erase => {
+                                            "Everything listed above is \
+                                             erased; this cannot be undone."
+                                        }
+                                        Destruction::AddPartitions => {
+                                            "The new partitions are added; the \
+                                             others are kept."
+                                        }
+                                        Destruction::Format => {
+                                            "The partitions marked FORMAT are \
+                                             erased; this cannot be undone."
+                                        }
                                     })
                                     .into_any_element()
                             })
                     )
-                    .child(div().w(px(200.)).child(self.text_field("confirm-disk")))
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .child(self.text_field("confirm-disk"))
+                    )
             );
         }
         let (label, danger) = match confirm.map(|(_, d)| d) {
             Some(Destruction::Erase) => ("Erase and install", true),
-            Some(Destruction::AddPartitions) => ("Add partitions and install", true),
+            Some(Destruction::AddPartitions) => {
+                ("Add partitions and install", true)
+            }
             Some(Destruction::Format) => ("Format and install", true),
             None => ("Install", false)
         };
         let mut install = button("install", label)
             .icon(IconName::HardDriveDownload)
             .disabled(blocked || !confirmed)
-            .on_click(cx.listener(|this, _, window, cx| this.confirm_review(window, cx)));
-        install = if danger { install.danger() } else { install.primary() };
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.confirm_review(window, cx)
+            }));
+        install = if danger {
+            install.danger()
+        } else {
+            install.primary()
+        };
         let left = match &self.notice {
-            Some(text) => Self::footer_note(IconName::Info, theme::muted_foreground(), text.clone()),
+            Some(text) => Self::footer_note(
+                IconName::Info,
+                theme::muted_foreground(),
+                text.clone()
+            ),
             None if self.options.dry_run => Self::footer_note(
                 IconName::Info,
                 theme::muted_foreground(),
@@ -311,14 +409,23 @@ impl Installer {
 
     /// Install (or Enter in the disk name): checks the name typed, then
     /// counts down.
-    pub fn confirm_review(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn confirm_review(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         let typed = self.value("confirm-disk", cx);
         let distro = self.distro().name.clone();
-        let Some(state) = &mut self.review else { return };
+        let Some(state) = &mut self.review else {
+            return;
+        };
         if !state.errors.is_empty() {
             return;
         }
-        let confirm = state.review.confirm_device().map(|(d, k)| (d.to_string(), k));
+        let confirm = state
+            .review
+            .confirm_device()
+            .map(|(d, k)| (d.to_string(), k));
         if let Some((device, _)) = &confirm
             && !review::confirms(&typed, device)
         {
@@ -327,12 +434,21 @@ impl Installer {
             return;
         }
         let what = match &confirm {
-            Some((device, Destruction::Erase)) => format!("Erasing {} and installing", review::confirmation_word(device)),
+            Some((device, Destruction::Erase)) => format!(
+                "Erasing {} and installing",
+                review::confirmation_word(device)
+            ),
             Some((device, Destruction::AddPartitions)) => {
-                format!("Adding partitions to {} and installing", review::confirmation_word(device))
+                format!(
+                    "Adding partitions to {} and installing",
+                    review::confirmation_word(device)
+                )
             }
             Some((device, Destruction::Format)) => {
-                format!("Formatting partitions of {} and installing", review::confirmation_word(device))
+                format!(
+                    "Formatting partitions of {} and installing",
+                    review::confirmation_word(device)
+                )
             }
             None => format!("Installing {distro}")
         };
@@ -340,7 +456,12 @@ impl Installer {
     }
 
     /// Counts down before installing; Cancel stops it.
-    pub fn start_countdown(&mut self, what: String, destructive: bool, cx: &mut Context<Self>) {
+    pub fn start_countdown(
+        &mut self,
+        what: String,
+        destructive: bool,
+        cx: &mut Context<Self>
+    ) {
         self.dialog = Some(Dialog::Countdown {
             what,
             tenths: review::COUNTDOWN_SECS * 10,
@@ -349,8 +470,12 @@ impl Installer {
         cx.notify();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                let Ok(go_on) = this.update(cx, |this, cx| this.tick_countdown(cx)) else {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let Ok(go_on) =
+                    this.update(cx, |this, cx| this.tick_countdown(cx))
+                else {
                     break;
                 };
                 if !go_on {
@@ -384,7 +509,13 @@ impl Installer {
     }
 
     /// The countdown dialog.
-    pub fn render_countdown(&self, what: &str, tenths: u64, destructive: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_countdown(
+        &self,
+        what: &str,
+        tenths: u64,
+        destructive: bool,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let left = tenths.div_ceil(10);
         let total = review::COUNTDOWN_SECS * 10;
         #[allow(clippy::cast_precision_loss)]
@@ -400,22 +531,43 @@ impl Installer {
             .bg(theme::popover())
             .rounded(px(12.))
             .border_1()
-            .border_color(gpui_kit::Hsla { h: 0., s: 0., l: 1., a: 0.08 })
+            .border_color(gpui_kit::Hsla {
+                h: 0.,
+                s: 0.,
+                l: 1.,
+                a: 0.08
+            })
             .shadow_lg()
             .p(px(22.))
             .child(
                 row()
                     .gap(px(12.))
                     .items_center()
-                    .child(crate::widgets::icon_well(IconName::HardDrive, 40., well, color).rounded(px(10.)))
+                    .child(
+                        crate::widgets::icon_well(
+                            IconName::HardDrive,
+                            40.,
+                            well,
+                            color
+                        )
+                        .rounded(px(10.))
+                    )
                     .child(
                         column()
-                            .child(div().text_size(px(16.)).font_weight(theme::heading()).child(what.to_string()))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(theme::heading())
+                                    .child(what.to_string())
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.5))
                                     .text_color(theme::muted_foreground())
-                                    .child(format!("Starting in {left} second{}…", if left == 1 { "" } else { "s" }))
+                                    .child(format!(
+                                        "Starting in {left} second{}…",
+                                        if left == 1 { "" } else { "s" }
+                                    ))
                             )
                     )
                     .child(
@@ -432,14 +584,18 @@ impl Installer {
             )
             .child(div().mt(px(16.)).child(meter(
                 fraction,
-                if destructive { theme::destructive() } else { theme::primary() },
+                if destructive {
+                    theme::destructive()
+                } else {
+                    theme::primary()
+                },
                 8.
             )))
-            .child(
-                row().mt(px(18.)).justify_end().child(
-                    button("countdown-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| this.cancel_countdown(cx)))
+            .child(row().mt(px(18.)).justify_end().child(
+                button("countdown-cancel", "Cancel").on_click(
+                    cx.listener(|this, _, _, cx| this.cancel_countdown(cx))
                 )
-            )
+            ))
             .into_any_element()
     }
 }

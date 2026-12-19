@@ -273,10 +273,10 @@ pub fn languages(locales: &[String]) -> Vec<Language> {
         if let Some(language) = found.iter_mut().find(|l| l.code == code) {
             language.locales.push(locale.clone());
         } else {
-            let (english, native) = language_name(code)
-                .map_or_else(|| (code.to_string(), code.to_string()), |(e, n)| {
-                    (e.to_string(), n.to_string())
-                });
+            let (english, native) = language_name(code).map_or_else(
+                || (code.to_string(), code.to_string()),
+                |(e, n)| (e.to_string(), n.to_string())
+            );
             found.push(Language {
                 code: code.to_string(),
                 english,
@@ -291,7 +291,11 @@ pub fn languages(locales: &[String]) -> Vec<Language> {
         let own = language.code.to_uppercase();
         language.locales.sort_by_key(|l| {
             let region = split(l).1.unwrap_or_default().to_string();
-            (region != own && region != "US", region_name(&region).is_none(), l.clone())
+            (
+                region != own && region != "US",
+                region_name(&region).is_none(),
+                l.clone()
+            )
         });
     }
     found.sort_by(|a, b| {
@@ -306,8 +310,8 @@ pub fn languages(locales: &[String]) -> Vec<Language> {
 #[must_use]
 pub fn region_label(locale: &str) -> String {
     let (code, region) = split(locale);
-    let language =
-        language_name(code).map_or_else(|| code.to_string(), |(e, _)| e.to_string());
+    let language = language_name(code)
+        .map_or_else(|| code.to_string(), |(e, _)| e.to_string());
     match region {
         Some(region) => match region_name(region) {
             Some(name) => format!("{language} ({name})"),
@@ -323,12 +327,18 @@ mod tests {
 
     #[test]
     fn locales_group_into_languages() {
-        let locales: Vec<String> =
-            ["de_AT.UTF-8", "en_GB.UTF-8", "de_DE.UTF-8", "en_US.UTF-8", "xx_YY.UTF-8"]
-                .map(String::from)
-                .to_vec();
+        let locales: Vec<String> = [
+            "de_AT.UTF-8",
+            "en_GB.UTF-8",
+            "de_DE.UTF-8",
+            "en_US.UTF-8",
+            "xx_YY.UTF-8"
+        ]
+        .map(String::from)
+        .to_vec();
         let languages = languages(&locales);
-        let codes: Vec<&str> = languages.iter().map(|l| l.code.as_str()).collect();
+        let codes: Vec<&str> =
+            languages.iter().map(|l| l.code.as_str()).collect();
         assert_eq!(codes, ["en", "de", "xx"]);
         assert_eq!(
             languages.first().map(|l| l.locales.clone()),

@@ -49,15 +49,26 @@ impl Progress for Sink {
                 let _ = self.0.send(Message::Stage(stage.to_string()));
                 Message::Line(LineKind::Stage, format!(":: {stage}"))
             }
-            Event::Note(note) => Message::Line(LineKind::Note, format!("   {note}")),
+            Event::Note(note) => {
+                Message::Line(LineKind::Note, format!("   {note}"))
+            }
             Event::Command(line) => Message::Line(
                 LineKind::Command,
-                format!("   {} {line}", if dry_run { "would run" } else { "$" })
+                format!(
+                    "   {} {line}",
+                    if dry_run { "would run" } else { "$" }
+                )
             ),
-            Event::Input(line) => Message::Line(LineKind::Note, format!("     {line}")),
+            Event::Input(line) => {
+                Message::Line(LineKind::Note, format!("     {line}"))
+            }
             Event::Write(path, mode) => Message::Line(
                 LineKind::Command,
-                format!("   {} {} ({mode:o})", if dry_run { "would write" } else { "write" }, path.display())
+                format!(
+                    "   {} {} ({mode:o})",
+                    if dry_run { "would write" } else { "write" },
+                    path.display()
+                )
             ),
             Event::Copy(from, to) => Message::Line(
                 LineKind::Command,
@@ -68,7 +79,9 @@ impl Progress for Sink {
                     to.display()
                 )
             ),
-            Event::Output(line) => Message::Line(LineKind::Output, format!("   {line}"))
+            Event::Output(line) => {
+                Message::Line(LineKind::Output, format!("   {line}"))
+            }
         };
         let _ = self.0.send(message);
     }
@@ -111,8 +124,15 @@ pub struct Job {
 #[must_use]
 pub fn expected_stages(job: &Job) -> Vec<String> {
     let (sender, stages) = mpsc::channel();
-    let mut runner = Runner::new(true, None).with_progress(Box::new(Stages(sender)));
-    let _ = install::install(&mut runner, &job.distro, &job.config, &job.credentials, &job.options);
+    let mut runner =
+        Runner::new(true, None).with_progress(Box::new(Stages(sender)));
+    let _ = install::install(
+        &mut runner,
+        &job.distro,
+        &job.config,
+        &job.credentials,
+        &job.options
+    );
     drop(runner);
     stages.into_iter().collect()
 }
@@ -129,12 +149,19 @@ pub fn start(job: Job) -> Receiver<Message> {
         } else {
             std::env::temp_dir().join("zoios-installer")
         };
-        let mut runner = Runner::new(job.dry_run, Some(&log_dir)).with_progress(Box::new(Sink(sender.clone())));
+        let mut runner = Runner::new(job.dry_run, Some(&log_dir))
+            .with_progress(Box::new(Sink(sender.clone())));
         if let Some(path) = &job.distro_source {
             runner.log(&format!("distribution definition: {}", path.display()));
         }
-        let result = install::install(&mut runner, &job.distro, &job.config, &job.credentials, &job.options)
-            .map_err(|e| format!("{e:#}"));
+        let result = install::install(
+            &mut runner,
+            &job.distro,
+            &job.config,
+            &job.credentials,
+            &job.options
+        )
+        .map_err(|e| format!("{e:#}"));
         let log = runner.log_path().map(std::path::Path::to_path_buf);
         let _ = sender.send(Message::Done(log, result));
     });

@@ -1,11 +1,10 @@
 //! The installation summary: every choice as a tile, grouped as Anaconda's
 //! hub groups them, with the ones still needed marked Required.
 
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px
+    StatefulInteractiveElement, Styled, TestSupportExt as _, div, px
 };
 
 use crate::app::Installer;
@@ -41,44 +40,77 @@ fn page_icon(page: Page) -> IconName {
 
 impl Installer {
     /// The summary.
-    pub fn render_hub(&mut self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+    pub fn render_hub(
+        &mut self,
+        cx: &mut Context<Self>
+    ) -> (AnyElement, AnyElement) {
         let name = self.distro().name.clone();
-        let groups = summary::groups(self.distro(), &self.facts, self.options.advanced);
+        let groups =
+            summary::groups(self.distro(), &self.facts, self.options.advanced);
         let mut any_required = false;
         let mut content = column().child(Self::heading(
             "Installation summary",
             format!(
-                "Choose how {name} is installed. Items marked “Required” need your attention before you can continue."
+                "Choose how {name} is installed. Items marked “Required” need \
+                 your attention before you can continue."
             )
         ));
         if let Some(warning) = self.options.warning.clone() {
-            content = content.child(div().mt(px(10.)).child(crate::widgets::note_line(
-                IconName::TriangleAlert,
-                theme::warning_text(),
-                warning
-            )));
+            content = content.child(div().mt(px(10.)).child(
+                crate::widgets::note_line(
+                    IconName::TriangleAlert,
+                    theme::warning_text(),
+                    warning
+                )
+            ));
         }
         for group in groups {
             let tiles: Vec<AnyElement> = group
                 .pages
                 .iter()
                 .map(|&page| {
-                    let required = summary::required(page, &self.config, &self.credentials);
+                    let required = summary::required(
+                        page,
+                        &self.config,
+                        &self.credentials
+                    );
                     any_required |= required;
-                    let value = summary::value(page, &self.config, &self.credentials, self.distro(), &self.facts);
-                    tile(page.id(), page_icon(page), page.title(), value, required)
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_page(page, window, cx)))
-                        .test_support()
-                        .into_any_element()
+                    let value = summary::value(
+                        page,
+                        &self.config,
+                        &self.credentials,
+                        self.distro(),
+                        &self.facts
+                    );
+                    tile(
+                        page.id(),
+                        page_icon(page),
+                        page.title(),
+                        value,
+                        required
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_page(page, window, cx)
+                    }))
+                    .test_support()
+                    .into_any_element()
                 })
                 .collect();
             content = content.child(section(group.title, grid(3, 8., tiles)));
         }
         let problems = self.problems();
         let left = if problems.is_empty() {
-            Self::footer_note(IconName::CircleCheck, theme::success(), "Ready: review the installation before it starts.")
+            Self::footer_note(
+                IconName::CircleCheck,
+                theme::success(),
+                "Ready: review the installation before it starts."
+            )
         } else if any_required {
-            Self::footer_note(IconName::CircleAlert, theme::warning_text(), "Complete the items marked Required to continue.")
+            Self::footer_note(
+                IconName::CircleAlert,
+                theme::warning_text(),
+                "Complete the items marked Required to continue."
+            )
         } else {
             Self::footer_note(
                 IconName::CircleAlert,
@@ -92,13 +124,18 @@ impl Installer {
                 any(button("save", "Save configuration")
                     .ghost()
                     .icon(IconName::Save)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_save(window, cx)))),
-                any(button("quit", "Quit").on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_save(window, cx)
+                    }))),
+                any(button("quit", "Quit")
+                    .on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
                 any(button("review", "Review installation")
                     .primary()
                     .icon_after(IconName::ChevronRight)
                     .disabled(!problems.is_empty())
-                    .on_click(cx.listener(|this, _, window, cx| this.open_review(window, cx)))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_review(window, cx)
+                    }))),
             ]
         );
         (content.into_any_element(), footer)

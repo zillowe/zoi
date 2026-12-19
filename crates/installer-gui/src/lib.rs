@@ -41,58 +41,58 @@ use crate::facts::Facts;
 mod icons {
     #![allow(missing_docs, clippy::missing_docs_in_private_items)]
     gpui_kit::assets::icon_assets!(
-    pub InstallerIcons,
-    [
-        ArrowLeft,
-        BatteryFull,
-        BatteryMedium,
-        Boxes,
-        Check,
-        ChevronDown,
-        ChevronRight,
-        ChevronUp,
-        ChevronsUpDown,
-        CircleAlert,
-        CircleCheck,
-        CircleX,
-        Clock,
-        Cpu,
-        Download,
-        HardDrive,
-        HardDriveDownload,
-        Info,
-        KeyRound,
-        Keyboard,
-        Languages,
-        Layers,
-        LayoutDashboard,
-        LoaderCircle,
-        Lock,
-        LockKeyhole,
-        LogOut,
-        MemoryStick,
-        Network,
-        Package,
-        Plus,
-        Power,
-        RotateCcw,
-        Save,
-        Search,
-        Settings,
-        Shield,
-        ShieldCheck,
-        SquareTerminal,
-        Terminal,
-        Trash,
-        TriangleAlert,
-        Usb,
-        User,
-        UserPlus,
-        Wifi,
-        WifiOff,
-        X
-    ]
-);
+        pub InstallerIcons,
+        [
+            ArrowLeft,
+            BatteryFull,
+            BatteryMedium,
+            Boxes,
+            Check,
+            ChevronDown,
+            ChevronRight,
+            ChevronUp,
+            ChevronsUpDown,
+            CircleAlert,
+            CircleCheck,
+            CircleX,
+            Clock,
+            Cpu,
+            Download,
+            HardDrive,
+            HardDriveDownload,
+            Info,
+            KeyRound,
+            Keyboard,
+            Languages,
+            Layers,
+            LayoutDashboard,
+            LoaderCircle,
+            Lock,
+            LockKeyhole,
+            LogOut,
+            MemoryStick,
+            Network,
+            Package,
+            Plus,
+            Power,
+            RotateCcw,
+            Save,
+            Search,
+            Settings,
+            Shield,
+            ShieldCheck,
+            SquareTerminal,
+            Terminal,
+            Trash,
+            TriangleAlert,
+            Usb,
+            User,
+            UserPlus,
+            Wifi,
+            WifiOff,
+            X
+        ]
+    );
 }
 
 pub use icons::InstallerIcons;
@@ -102,7 +102,10 @@ pub use icons::InstallerIcons;
 pub struct Assets;
 
 impl AssetSource for Assets {
-    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+    fn load(
+        &self,
+        path: &str
+    ) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         if let Some(bytes) = InstallerIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -169,7 +172,9 @@ pub struct Args {
 ///
 /// Returns an error if the distribution or a configuration file cannot be
 /// read.
-pub fn prepare(args: &Args) -> Result<(Options, InstallConfig, Credentials, Option<String>)> {
+pub fn prepare(
+    args: &Args
+) -> Result<(Options, InstallConfig, Credentials, Option<String>)> {
     let (distro, source) = Distro::load(args.distro.as_deref())?;
     let config = match &args.config {
         Some(source) => read_json::<InstallConfig>(source)?,
@@ -199,12 +204,13 @@ pub fn prepare(args: &Args) -> Result<(Options, InstallConfig, Credentials, Opti
         }
         None => Credentials::default()
     };
-    let warning = (!config.distro.is_empty() && config.distro != distro.id).then(|| {
-        format!(
-            "This configuration was made for '{}', not {} ('{}').",
-            config.distro, distro.name, distro.id
-        )
-    });
+    let warning = (!config.distro.is_empty() && config.distro != distro.id)
+        .then(|| {
+            format!(
+                "This configuration was made for '{}', not {} ('{}').",
+                config.distro, distro.name, distro.id
+            )
+        });
     let save_dir = args
         .save_dir
         .clone()
@@ -241,9 +247,11 @@ pub fn run(args: &Args) -> Result<()> {
     if config.secure_boot.is_none()
         && facts.uefi
         && options.distro.features.contains_key("secureboot")
-        && facts.secure_boot == zoi_system::secure_boot::SecureBootState::SetupMode
+        && facts.secure_boot
+            == zoi_system::secure_boot::SecureBootState::SetupMode
     {
-        config.secure_boot = Some(zoios_installer::config::SecureBootSetup::default());
+        config.secure_boot =
+            Some(zoios_installer::config::SecureBootSetup::default());
     }
     let title = format!("Install {}", options.distro.name);
     gpui_kit::application().with_assets(Assets).run(move |cx| {
@@ -263,7 +271,14 @@ pub fn run(args: &Args) -> Result<()> {
         };
         gpui_kit::open_window(window, cx, move |window, cx| {
             cx.new(|cx| {
-                let mut installer = Installer::new(options, facts, config, credentials, window, cx);
+                let mut installer = Installer::new(
+                    options,
+                    facts,
+                    config,
+                    credentials,
+                    window,
+                    cx
+                );
                 if let Some(source) = sealed {
                     installer.ask_credentials_password(source, window, cx);
                 }

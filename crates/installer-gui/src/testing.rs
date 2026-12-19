@@ -125,7 +125,9 @@ pub fn machine() -> Machine {
 /// The made-up machine's facts.
 #[must_use]
 pub fn facts() -> Facts {
-    let strings = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let strings = |items: &[&str]| {
+        items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+    };
     Facts {
         uefi: true,
         root: true,
@@ -133,13 +135,27 @@ pub fn facts() -> Facts {
             .into_iter()
             .map(|disk| DiskInfo {
                 holds: match disk.path.as_str() {
-                    "/dev/nvme0n1" => "Windows 11, ntfs Windows, vfat SYSTEM".to_string(),
+                    "/dev/nvme0n1" => {
+                        "Windows 11, ntfs Windows, vfat SYSTEM".to_string()
+                    }
                     _ => String::new()
                 },
                 disk
             })
             .collect(),
-        keymaps: strings(&["ar", "de", "de-latin1", "dvorak", "es", "fr", "it", "ru", "trq", "uk", "us"]),
+        keymaps: strings(&[
+            "ar",
+            "de",
+            "de-latin1",
+            "dvorak",
+            "es",
+            "fr",
+            "it",
+            "ru",
+            "trq",
+            "uk",
+            "us"
+        ]),
         locales: strings(&[
             "ar_JO.UTF-8",
             "ar_SA.UTF-8",
@@ -162,9 +178,16 @@ pub fn facts() -> Facts {
             "pt_PT.UTF-8",
             "ru_RU.UTF-8",
             "tr_TR.UTF-8",
-            "zh_CN.UTF-8",
+            "zh_CN.UTF-8"
         ]),
-        timezones: strings(&["Africa/Cairo", "America/New_York", "Asia/Amman", "Asia/Tokyo", "Europe/Berlin", "UTC"]),
+        timezones: strings(&[
+            "Africa/Cairo",
+            "America/New_York",
+            "Asia/Amman",
+            "Asia/Tokyo",
+            "Europe/Berlin",
+            "UTC"
+        ]),
         interfaces: strings(&["enp5s0", "wlan0"]),
         firmware: strings(&["@core/intel-ucode", "@core/linux-firmware:intel"]),
         memory_kib: 16 << 20,
@@ -174,8 +197,12 @@ pub fn facts() -> Facts {
         machine: Arc::new(|config| {
             let mut machine = machine();
             if let Some(device) = match &config.disk {
-                Some(zoios_installer::config::DiskConfig::Beside(b)) => Some(b.device.clone()),
-                Some(zoios_installer::config::DiskConfig::Manual(m)) => Some(m.device.clone()),
+                Some(zoios_installer::config::DiskConfig::Beside(b)) => {
+                    Some(b.device.clone())
+                }
+                Some(zoios_installer::config::DiskConfig::Manual(m)) => {
+                    Some(m.device.clone())
+                }
                 _ => None
             } {
                 machine.details = Some(inspect(&device));

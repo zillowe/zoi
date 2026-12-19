@@ -2,9 +2,10 @@
 //! partition is for, checked as the TUI checks it ([`manual::validate`]).
 
 use gpui_kit::assets::IconName;
+use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::*, px
+    StatefulInteractiveElement, Styled, Window, div, px
 };
 use zoios_installer::beside::{DiskDetails, TablePartition};
 use zoios_installer::config::{
@@ -17,8 +18,8 @@ use zoios_installer::review::Severity;
 use crate::app::Installer;
 use crate::theme;
 use crate::widgets::{
-    Tone, button, check_row, column, field, findings_box, note_line,
-    panel, row, tag
+    Tone, button, check_row, column, field, findings_box, note_line, panel,
+    row, tag
 };
 
 /// `bytes` in GiB or MiB.
@@ -43,12 +44,20 @@ impl Installer {
         self.draft
             .as_ref()
             .and_then(|d| d.config.bootloader.as_ref().map(|b| b.kind))
-            .unwrap_or(if self.facts.uefi { Bootloader::SystemdBoot } else { Bootloader::Grub })
+            .unwrap_or(if self.facts.uefi {
+                Bootloader::SystemdBoot
+            } else {
+                Bootloader::Grub
+            })
     }
 
     /// Sets up the manual page: reads the disk and gives its partitions
     /// the uses their types suggest, keeping earlier choices.
-    pub fn setup_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn setup_manual(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         let previous = match &self.config.disk {
             Some(DiskConfig::Manual(m)) => Some(m.clone()),
             _ => None
@@ -65,10 +74,15 @@ impl Installer {
             draft.disk.device = Some(device.clone());
             draft.disk.manual = previous.filter(|m| m.device == device);
         }
-        let first = self.draft.as_ref().is_some_and(|d| d.disk.manual.is_none());
+        let first =
+            self.draft.as_ref().is_some_and(|d| d.disk.manual.is_none());
         self.reread_manual(window, cx);
         if first {
-            let details = self.draft.as_ref().and_then(|d| d.disk.details.clone()).and_then(Result::ok);
+            let details = self
+                .draft
+                .as_ref()
+                .and_then(|d| d.disk.details.clone())
+                .and_then(Result::ok);
             let text = manual::instructions(&manual::Situation {
                 device: &device,
                 uefi: self.facts.uefi,
@@ -82,11 +96,17 @@ impl Installer {
     }
 
     /// Reads the disk again and rebuilds the uses and their selects.
-    pub fn reread_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reread_manual(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         let bootloader = self.manual_bootloader();
         let inspect = self.facts.inspect.clone();
         let Some(draft) = &mut self.draft else { return };
-        let Some(device) = draft.disk.device.clone() else { return };
+        let Some(device) = draft.disk.device.clone() else {
+            return;
+        };
         let details = inspect(&device);
         if let Ok(details) = &details {
             // Earlier choices stay for the partitions still there.
@@ -97,7 +117,9 @@ impl Installer {
                 current.compress = old.compress;
                 for part in &old.partitions {
                     if manual::find(details, &part.partition).is_some() {
-                        current.partitions.retain(|p| p.partition != part.partition);
+                        current
+                            .partitions
+                            .retain(|p| p.partition != part.partition);
                         current.partitions.push(part.clone());
                     }
                 }
@@ -111,48 +133,97 @@ impl Installer {
     }
 
     /// The selects of the partitions' uses.
-    fn rebuild_manual_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn rebuild_manual_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         self.form = crate::app::Form::default();
         let Some(draft) = &self.draft else { return };
-        let Some(Ok(details)) = draft.disk.details.clone() else { return };
+        let Some(Ok(details)) = draft.disk.details.clone() else {
+            return;
+        };
         let layout = draft.disk.manual.clone();
         for (i, part) in details.table.partitions.iter().enumerate() {
-            let mut options: Vec<(String, String)> =
-                ManualMount::ALL.iter().map(|m| (m.path().to_string(), m.path().to_string())).collect();
+            let mut options: Vec<(String, String)> = ManualMount::ALL
+                .iter()
+                .map(|m| (m.path().to_string(), m.path().to_string()))
+                .collect();
             options.push(("none".to_string(), "not used".to_string()));
-            let current = layout.as_ref().and_then(|l| Self::use_of(l, &details, part)).map(|p| p.mount);
-            self.choice(&format!("use-{i}"), options, &use_value(current), false, window, cx);
+            let current = layout
+                .as_ref()
+                .and_then(|l| Self::use_of(l, &details, part))
+                .map(|p| p.mount);
+            self.choice(
+                &format!("use-{i}"),
+                options,
+                &use_value(current),
+                false,
+                window,
+                cx
+            );
         }
-        let fs_options = Filesystem::ALL.iter().map(|f| (f.name().to_string(), f.name().to_string())).collect();
+        let fs_options = Filesystem::ALL
+            .iter()
+            .map(|f| (f.name().to_string(), f.name().to_string()))
+            .collect();
         self.choice("part-fs", fs_options, "", false, window, cx);
     }
 
     /// The use `layout` gives `part`.
-    fn use_of<'a>(layout: &'a ManualLayout, details: &DiskDetails, part: &TablePartition) -> Option<&'a ManualPartition> {
-        layout
-            .partitions
-            .iter()
-            .find(|p| manual::find(details, &p.partition).is_some_and(|t| t.node == part.node))
+    fn use_of<'a>(
+        layout: &'a ManualLayout,
+        details: &DiskDetails,
+        part: &TablePartition
+    ) -> Option<&'a ManualPartition> {
+        layout.partitions.iter().find(|p| {
+            manual::find(details, &p.partition)
+                .is_some_and(|t| t.node == part.node)
+        })
     }
 
     /// Called when a select of the manual page changes.
-    pub fn manual_choice(&mut self, key: &str, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn manual_choice(
+        &mut self,
+        key: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         let own = self.options.distro.id.clone();
         let Some(draft) = &mut self.draft else { return };
-        let Some(Ok(details)) = draft.disk.details.clone() else { return };
-        let Some(layout) = &mut draft.disk.manual else { return };
-        if let Some(index) = key.strip_prefix("use-").and_then(|i| i.parse::<usize>().ok()) {
-            let Some(part) = details.table.partitions.get(index) else { return };
-            layout.partitions.retain(|p| manual::find(&details, &p.partition).is_none_or(|t| t.node != part.node));
+        let Some(Ok(details)) = draft.disk.details.clone() else {
+            return;
+        };
+        let Some(layout) = &mut draft.disk.manual else {
+            return;
+        };
+        if let Some(index) = key
+            .strip_prefix("use-")
+            .and_then(|i| i.parse::<usize>().ok())
+        {
+            let Some(part) = details.table.partitions.get(index) else {
+                return;
+            };
+            layout.partitions.retain(|p| {
+                manual::find(&details, &p.partition)
+                    .is_none_or(|t| t.node != part.node)
+            });
             draft.disk.selected = Some(index);
-            if let Some(mount) = ManualMount::ALL.into_iter().find(|m| m.path() == value) {
+            if let Some(mount) =
+                ManualMount::ALL.into_iter().find(|m| m.path() == value)
+            {
                 let (fstype, _) = manual::filesystem_of(&details, part);
                 let filesystem = mount.takes_filesystem().then(|| {
-                    Filesystem::ALL.into_iter().find(|f| f.name() == fstype).unwrap_or(Filesystem::Ext4)
+                    Filesystem::ALL
+                        .into_iter()
+                        .find(|f| f.name() == fstype)
+                        .unwrap_or(Filesystem::Ext4)
                 });
                 // Formatting is chosen below; a partition without a
                 // filesystem has to be.
-                let format = fstype.is_empty() || (mount == ManualMount::Root && layout.encrypt);
+                let format = fstype.is_empty()
+                    || (mount == ManualMount::Root && layout.encrypt);
                 let _ = own;
                 layout.partitions.push(ManualPartition {
                     partition: manual::reference(part),
@@ -163,10 +234,16 @@ impl Installer {
                 });
                 if let Some(fs) = filesystem {
                     let name = fs.name().to_string();
-                    if let Some((state, values)) = self.form.selects.get("part-fs") {
+                    if let Some((state, values)) =
+                        self.form.selects.get("part-fs")
+                    {
                         let index = values.iter().position(|v| *v == name);
                         state.update(cx, |state, cx| {
-                            state.set_selected_index(index.map(gpui_kit::component::IndexPath::new), window, cx);
+                            state.set_selected_index(
+                                index.map(gpui_kit::component::IndexPath::new),
+                                window,
+                                cx
+                            );
                         });
                     }
                 }
@@ -174,18 +251,23 @@ impl Installer {
         } else if key == "part-fs"
             && let Some(index) = draft.disk.selected
             && let Some(part) = details.table.partitions.get(index)
-            && let Some(entry) = layout
-                .partitions
-                .iter_mut()
-                .find(|p| manual::find(&details, &p.partition).is_some_and(|t| t.node == part.node))
+            && let Some(entry) = layout.partitions.iter_mut().find(|p| {
+                manual::find(&details, &p.partition)
+                    .is_some_and(|t| t.node == part.node)
+            })
         {
-            entry.filesystem = Filesystem::ALL.into_iter().find(|f| f.name() == value);
+            entry.filesystem =
+                Filesystem::ALL.into_iter().find(|f| f.name() == value);
         }
         cx.notify();
     }
 
     /// Changes the layout with `change`.
-    fn change_manual(&mut self, change: impl FnOnce(&mut ManualLayout, &DiskDetails, Option<usize>), cx: &mut Context<Self>) {
+    fn change_manual(
+        &mut self,
+        change: impl FnOnce(&mut ManualLayout, &DiskDetails, Option<usize>),
+        cx: &mut Context<Self>
+    ) {
         if let Some(draft) = &mut self.draft
             && let Some(Ok(details)) = draft.disk.details.clone()
             && let Some(layout) = &mut draft.disk.manual
@@ -196,20 +278,32 @@ impl Installer {
     }
 
     /// Selects partition `index` (its details show below the table).
-    fn select_partition(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_partition(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         let mut filesystem = None;
         if let Some(draft) = &mut self.draft {
             draft.disk.selected = Some(index);
-            if let (Some(Ok(details)), Some(layout)) = (&draft.disk.details, &draft.disk.manual)
+            if let (Some(Ok(details)), Some(layout)) =
+                (&draft.disk.details, &draft.disk.manual)
                 && let Some(part) = details.table.partitions.get(index)
             {
-                filesystem = Self::use_of(layout, details, part).and_then(|p| p.filesystem);
+                filesystem = Self::use_of(layout, details, part)
+                    .and_then(|p| p.filesystem);
             }
         }
         if let Some((state, values)) = self.form.selects.get("part-fs") {
-            let index = filesystem.and_then(|f| values.iter().position(|v| v == f.name()));
+            let index = filesystem
+                .and_then(|f| values.iter().position(|v| v == f.name()));
             state.update(cx, |state, cx| {
-                state.set_selected_index(index.map(gpui_kit::component::IndexPath::new), window, cx);
+                state.set_selected_index(
+                    index.map(gpui_kit::component::IndexPath::new),
+                    window,
+                    cx
+                );
             });
         }
         cx.notify();
@@ -218,12 +312,18 @@ impl Installer {
     /// Opens cfdisk on the disk in a terminal window, and reads the table
     /// again when it closes.
     fn open_cfdisk(&mut self, cx: &mut Context<Self>) {
-        let Some(device) = self.draft.as_ref().and_then(|d| d.disk.device.clone()) else { return };
+        let Some(device) =
+            self.draft.as_ref().and_then(|d| d.disk.device.clone())
+        else {
+            return;
+        };
         if zoios_installer::tui::find_program("cfdisk").is_none() {
             self.message(
                 "cfdisk is missing",
                 &format!(
-                    "cfdisk is not on this live system. Partition {device} with fdisk, gdisk or parted in a terminal, then read the table again."
+                    "cfdisk is not on this live system. Partition {device} \
+                     with fdisk, gdisk or parted in a terminal, then read the \
+                     table again."
                 ),
                 cx
             );
@@ -232,10 +332,14 @@ impl Installer {
         self.terminal_open = true;
         cx.notify();
         let task = cx.background_executor().spawn(async move {
-            let result = crate::system::run_in_terminal("cfdisk", &[device.as_str()]);
+            let result =
+                crate::system::run_in_terminal("cfdisk", &[device.as_str()]);
             // The kernel learns of the new partitions, whatever cfdisk did.
-            let _ = std::process::Command::new("partprobe").arg(&device).status();
-            let _ = std::process::Command::new("udevadm").arg("settle").status();
+            let _ = std::process::Command::new("partprobe")
+                .arg(&device)
+                .status();
+            let _ =
+                std::process::Command::new("udevadm").arg("settle").status();
             result
         });
         cx.spawn(async move |this, cx| {
@@ -261,7 +365,10 @@ impl Installer {
         let selected = draft.disk.selected;
         let heading = Self::heading(
             "Partition manually",
-            format!("Choose what each partition of {device} is for. The partition table is not changed here.")
+            format!(
+                "Choose what each partition of {device} is for. The partition \
+                 table is not changed here."
+            )
         );
         let actions = row()
             .mt(px(14.))
@@ -270,19 +377,25 @@ impl Installer {
                 button("cfdisk", format!("Open cfdisk on {device}"))
                     .icon(IconName::SquareTerminal)
                     .disabled(self.terminal_open)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_cfdisk(cx)))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.open_cfdisk(cx))
+                    )
             )
             .child(
                 button("reread", "Read the table again")
                     .ghost()
                     .icon(IconName::RotateCcw)
-                    .on_click(cx.listener(|this, _, window, cx| this.reread_manual(window, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.reread_manual(window, cx)
+                    }))
             )
             .child(
                 button("how", "How to partition")
                     .ghost()
                     .icon(IconName::Info)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_manual_instructions(cx)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_manual_instructions(cx)
+                    }))
             );
         let details = match &draft.disk.details {
             Some(Ok(details)) => details.clone(),
@@ -293,20 +406,29 @@ impl Installer {
                     .child(div().mt(px(12.)).child(findings_box(
                         "manual-error",
                         &format!("Cannot read the partition table of {device}"),
-                        &[e.clone(), "Open cfdisk and write a GPT.".to_string()],
+                        &[
+                            e.clone(),
+                            "Open cfdisk and write a GPT.".to_string()
+                        ],
                         true
                     )))
                     .into_any_element();
             }
-            None => return column().child(heading).child(actions).into_any_element()
+            None => {
+                return column()
+                    .child(heading)
+                    .child(actions)
+                    .into_any_element();
+            }
         };
-        let layout = draft.disk.manual.clone().unwrap_or_else(|| ManualLayout {
-            device: device.clone(),
-            partitions: Vec::new(),
-            encrypt: false,
-            unlock: zoios_installer::config::Unlock::Passphrase,
-            compress: true
-        });
+        let layout =
+            draft.disk.manual.clone().unwrap_or_else(|| ManualLayout {
+                device: device.clone(),
+                partitions: Vec::new(),
+                encrypt: false,
+                unlock: zoios_installer::config::Unlock::Passphrase,
+                compress: true
+            });
         let header = row()
             .px(px(12.))
             .py(px(9.))
@@ -333,7 +455,9 @@ impl Installer {
                     if p.format {
                         let fs = match p.mount {
                             ManualMount::Swap => "swap",
-                            m if m.takes_filesystem() => p.filesystem.map_or("", Filesystem::name),
+                            m if m.takes_filesystem() => {
+                                p.filesystem.map_or("", Filesystem::name)
+                            }
                             _ => "vfat"
                         };
                         tag(format!("FORMAT {fs}"), Tone::Danger)
@@ -350,54 +474,125 @@ impl Installer {
                     .border_b_1()
                     .border_color(theme::separator())
                     .cursor_pointer()
-                    .when(selected == Some(i), |r| r.bg(theme::primary_tint(0.12)))
-                    .child(div().w(px(136.)).font_family("monospace").text_size(px(12.5)).child(part.node.trim_start_matches("/dev/").to_string()))
-                    .child(div().w(px(110.)).child(size(details.table.bytes(part.size))))
-                    .child(div().flex_1().min_w_0().truncate().child(manual::type_name(&part.kind)))
+                    .when(selected == Some(i), |r| {
+                        r.bg(theme::primary_tint(0.12))
+                    })
+                    .child(
+                        div()
+                            .w(px(136.))
+                            .font_family("monospace")
+                            .text_size(px(12.5))
+                            .child(
+                                part.node
+                                    .trim_start_matches("/dev/")
+                                    .to_string()
+                            )
+                    )
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .child(size(details.table.bytes(part.size)))
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(manual::type_name(&part.kind))
+                    )
                     .child(
                         div()
                             .w(px(150.))
                             .truncate()
                             .text_size(px(12.5))
                             .text_color(theme::muted_foreground())
-                            .child(format!("{fstype} {label}").trim().to_string())
+                            .child(
+                                format!("{fstype} {label}").trim().to_string()
+                            )
                     )
-                    .child(div().w(px(150.)).pr(px(12.)).child(self.select_field(&format!("use-{i}"))))
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .pr(px(12.))
+                            .child(self.select_field(&format!("use-{i}")))
+                    )
                     .child(div().w(px(130.)).flex().children(state))
-                    .on_click(cx.listener(move |this, _, window, cx| this.select_partition(i, window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_partition(i, window, cx)
+                    }))
                     .into_any_element()
             })
             .collect();
-        let table = panel().mt(px(12.)).overflow_hidden().child(header).children(rows);
-        let findings = manual::validate(&layout, &details, self.facts.uefi, self.manual_bootloader(), &self.options.distro.id);
-        let errors: Vec<String> = findings.iter().filter(|f| f.severity == Severity::Error).map(|f| f.text.clone()).collect();
-        let warnings: Vec<String> = findings.iter().filter(|f| f.severity == Severity::Warning).map(|f| f.text.clone()).collect();
+        let table = panel()
+            .mt(px(12.))
+            .overflow_hidden()
+            .child(header)
+            .children(rows);
+        let findings = manual::validate(
+            &layout,
+            &details,
+            self.facts.uefi,
+            self.manual_bootloader(),
+            &self.options.distro.id
+        );
+        let errors: Vec<String> = findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .map(|f| f.text.clone())
+            .collect();
+        let warnings: Vec<String> = findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+            .map(|f| f.text.clone())
+            .collect();
         let mut content = column().child(heading).child(actions).child(table);
         if let Some(index) = selected
             && let Some(part) = details.table.partitions.get(index)
             && let Some(used) = Self::use_of(&layout, &details, part)
         {
-            content = content.child(self.render_partition_panel(&details, part, used, layout.encrypt, cx));
+            content = content.child(self.render_partition_panel(
+                &details,
+                part,
+                used,
+                layout.encrypt,
+                cx
+            ));
         }
-        if layout.partitions.iter().any(|p| p.mount == ManualMount::Root) && selected.is_none() {
+        if layout
+            .partitions
+            .iter()
+            .any(|p| p.mount == ManualMount::Root)
+            && selected.is_none()
+        {
             content = content.child(
                 panel().mt(px(12.)).px(px(14.)).py(px(12.)).child(
                     check_row(
                         "manual-encrypt",
                         "Encrypt / (LUKS2)",
-                        "It is formatted; the passphrase is set under Encryption.",
+                        "It is formatted; the passphrase is set under \
+                         Encryption.",
                         layout.encrypt
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.change_manual(|layout, _, _| {
-                            layout.encrypt = !layout.encrypt;
-                            if layout.encrypt
-                                && let Some(root) = layout.partitions.iter_mut().find(|p| p.mount == ManualMount::Root)
-                            {
-                                root.format = true;
-                            }
-                        }, cx);
-                    }))
+                    .on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.change_manual(
+                                |layout, _, _| {
+                                    layout.encrypt = !layout.encrypt;
+                                    if layout.encrypt
+                                        && let Some(root) = layout
+                                            .partitions
+                                            .iter_mut()
+                                            .find(|p| {
+                                                p.mount == ManualMount::Root
+                                            })
+                                    {
+                                        root.format = true;
+                                    }
+                                },
+                                cx
+                            );
+                        }
+                    ))
                 )
             );
         }
@@ -405,10 +600,28 @@ impl Installer {
             column()
                 .mt(px(12.))
                 .gap(px(8.))
-                .when(!errors.is_empty(), |c| c.child(findings_box("manual-errors", "Fix these first", &errors, true)))
-                .when(!warnings.is_empty(), |c| c.child(findings_box("manual-warnings", "Before you go on", &warnings, false)))
+                .when(!errors.is_empty(), |c| {
+                    c.child(findings_box(
+                        "manual-errors",
+                        "Fix these first",
+                        &errors,
+                        true
+                    ))
+                })
+                .when(!warnings.is_empty(), |c| {
+                    c.child(findings_box(
+                        "manual-warnings",
+                        "Before you go on",
+                        &warnings,
+                        false
+                    ))
+                })
                 .when(errors.is_empty() && warnings.is_empty(), |c| {
-                    c.child(note_line(IconName::CircleCheck, theme::success(), "Every partition has a use that works."))
+                    c.child(note_line(
+                        IconName::CircleCheck,
+                        theme::success(),
+                        "Every partition has a use that works."
+                    ))
                 })
         );
         content.into_any_element()
@@ -433,12 +646,24 @@ impl Installer {
         } else if forced {
             "Encrypting / formats it.".to_string()
         } else if label.is_empty() {
-            format!("It holds {fstype}, which formatting erases; else it is kept as it is.")
+            format!(
+                "It holds {fstype}, which formatting erases; else it is kept \
+                 as it is."
+            )
         } else {
-            format!("It holds {fstype} \"{label}\", which formatting erases; else it is kept as it is.")
+            format!(
+                "It holds {fstype} \"{label}\", which formatting erases; else \
+                 it is kept as it is."
+            )
         };
-        let loaders = zoios_installer::beside::other_loaders(&details.esp_files, &self.options.distro.id);
-        let esp = zoios_installer::parttype::is(&part.kind, zoios_installer::parttype::ESP);
+        let loaders = zoios_installer::beside::other_loaders(
+            &details.esp_files,
+            &self.options.distro.id
+        );
+        let esp = zoios_installer::parttype::is(
+            &part.kind,
+            zoios_installer::parttype::ESP
+        );
         let show_anyway = used.format && esp && !loaders.is_empty();
         let format = used.format;
         panel()
@@ -450,28 +675,46 @@ impl Installer {
             .gap(px(20.))
             .items_center()
             .when(used.mount.takes_filesystem(), |p| {
-                p.child(div().w(px(200.)).child(field(format!("Filesystem for {}", used.mount.path()), self.select_field("part-fs"))))
+                p.child(div().w(px(200.)).child(field(
+                    format!("Filesystem for {}", used.mount.path()),
+                    self.select_field("part-fs")
+                )))
             })
             .child(
                 div().flex_1().child(
-                    check_row("part-format", format!("Format {node}"), description, format).on_click(cx.listener(move |this, _, _, cx| {
-                        if forced {
-                            return;
-                        }
-                        this.change_manual(|layout, details, selected| {
-                            if let Some(part) = selected.and_then(|i| details.table.partitions.get(i))
-                                && let Some(entry) = layout
-                                    .partitions
-                                    .iter_mut()
-                                    .find(|p| manual::find(details, &p.partition).is_some_and(|t| t.node == part.node))
-                            {
-                                entry.format = !entry.format;
-                                if !entry.format {
-                                    entry.format_anyway = false;
-                                }
+                    check_row(
+                        "part-format",
+                        format!("Format {node}"),
+                        description,
+                        format
+                    )
+                    .on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if forced {
+                                return;
                             }
-                        }, cx);
-                    }))
+                            this.change_manual(
+                                |layout, details, selected| {
+                                    if let Some(part) = selected.and_then(|i| {
+                                        details.table.partitions.get(i)
+                                    }) && let Some(entry) =
+                                        layout.partitions.iter_mut().find(|p| {
+                                            manual::find(details, &p.partition)
+                                                .is_some_and(|t| {
+                                                    t.node == part.node
+                                                })
+                                        })
+                                    {
+                                        entry.format = !entry.format;
+                                        if !entry.format {
+                                            entry.format_anyway = false;
+                                        }
+                                    }
+                                },
+                                cx
+                            );
+                        }
+                    ))
                 )
             )
             .when(show_anyway, |p| {
@@ -481,41 +724,77 @@ impl Installer {
                             "part-format-anyway",
                             "Format it anyway",
                             format!(
-                                "It holds the boot loaders of {}: formatting it makes them unbootable.",
-                                loaders.iter().map(|l| l.title.as_str()).collect::<Vec<_>>().join(", ")
+                                "It holds the boot loaders of {}: formatting \
+                                 it makes them unbootable.",
+                                loaders
+                                    .iter()
+                                    .map(|l| l.title.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
                             ),
                             used.format_anyway
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.change_manual(|layout, details, selected| {
-                                if let Some(part) = selected.and_then(|i| details.table.partitions.get(i))
-                                    && let Some(entry) = layout
-                                        .partitions
-                                        .iter_mut()
-                                        .find(|p| manual::find(details, &p.partition).is_some_and(|t| t.node == part.node))
-                                {
-                                    entry.format_anyway = !entry.format_anyway;
-                                }
-                            }, cx);
-                        }))
+                        .on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.change_manual(
+                                    |layout, details, selected| {
+                                        if let Some(part) =
+                                            selected.and_then(|i| {
+                                                details.table.partitions.get(i)
+                                            })
+                                            && let Some(entry) = layout
+                                                .partitions
+                                                .iter_mut()
+                                                .find(|p| {
+                                                    manual::find(
+                                                        details,
+                                                        &p.partition
+                                                    )
+                                                    .is_some_and(|t| {
+                                                        t.node == part.node
+                                                    })
+                                                })
+                                        {
+                                            entry.format_anyway =
+                                                !entry.format_anyway;
+                                        }
+                                    },
+                                    cx
+                                );
+                            }
+                        ))
                     )
                 )
             })
             .when(used.mount == ManualMount::Root, |p| {
                 p.child(
                     div().flex_1().child(
-                        check_row("manual-encrypt", "Encrypt / (LUKS2)", "Formats it; set up under Encryption.", encrypt).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.change_manual(|layout, _, _| {
-                                    layout.encrypt = !layout.encrypt;
-                                    if layout.encrypt
-                                        && let Some(root) = layout.partitions.iter_mut().find(|p| p.mount == ManualMount::Root)
-                                    {
-                                        root.format = true;
-                                    }
-                                }, cx);
-                            })
+                        check_row(
+                            "manual-encrypt",
+                            "Encrypt / (LUKS2)",
+                            "Formats it; set up under Encryption.",
+                            encrypt
                         )
+                        .on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.change_manual(
+                                    |layout, _, _| {
+                                        layout.encrypt = !layout.encrypt;
+                                        if layout.encrypt
+                                            && let Some(root) = layout
+                                                .partitions
+                                                .iter_mut()
+                                                .find(|p| {
+                                                    p.mount == ManualMount::Root
+                                                })
+                                        {
+                                            root.format = true;
+                                        }
+                                    },
+                                    cx
+                                );
+                            }
+                        ))
                     )
                 )
             })
@@ -525,7 +804,9 @@ impl Installer {
     /// Shows how to partition the disk.
     fn show_manual_instructions(&mut self, cx: &mut Context<Self>) {
         let Some(draft) = &self.draft else { return };
-        let Some(device) = draft.disk.device.clone() else { return };
+        let Some(device) = draft.disk.device.clone() else {
+            return;
+        };
         let details = draft.disk.details.clone().and_then(Result::ok);
         let encrypt = draft.disk.manual.as_ref().is_some_and(|m| m.encrypt);
         let text = manual::instructions(&manual::Situation {
@@ -540,23 +821,29 @@ impl Installer {
     }
 
     /// Keeps the manual page.
-    pub fn commit_manual(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    pub fn commit_manual(
+        &mut self,
+        cx: &mut Context<Self>
+    ) -> Result<(), String> {
         let _ = cx;
         let bootloader = self.manual_bootloader();
         let uefi = self.facts.uefi;
         let own = self.options.distro.id.clone();
-        let Some(draft) = &mut self.draft else { return Ok(()) };
+        let Some(draft) = &mut self.draft else {
+            return Ok(());
+        };
         let Some(Ok(details)) = &draft.disk.details else {
             return Err("The partition table was not read.".to_string());
         };
         let Some(layout) = draft.disk.manual.clone() else {
             return Err("The partition table was not read.".to_string());
         };
-        let errors: Vec<String> = manual::validate(&layout, details, uefi, bootloader, &own)
-            .into_iter()
-            .filter(|f| f.severity == Severity::Error)
-            .map(|f| f.text)
-            .collect();
+        let errors: Vec<String> =
+            manual::validate(&layout, details, uefi, bootloader, &own)
+                .into_iter()
+                .filter(|f| f.severity == Severity::Error)
+                .map(|f| f.text)
+                .collect();
         if let Some(first) = errors.first() {
             return Err(format!("Fix these first: {first}"));
         }

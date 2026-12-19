@@ -27,9 +27,16 @@ use crate::theme;
 
 impl Installer {
     /// Sets up the inputs of `page`.
-    pub fn setup_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn setup_page(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         match page {
-            Page::Keyboard | Page::Language | Page::Time => self.setup_local(page, window, cx),
+            Page::Keyboard | Page::Language | Page::Time => {
+                self.setup_local(page, window, cx)
+            }
             Page::Profile
             | Page::Kernel
             | Page::Packages
@@ -39,17 +46,30 @@ impl Installer {
             Page::Destination => self.setup_destination(window, cx),
             Page::Manual => self.setup_manual(window, cx),
             Page::Encryption => self.setup_encryption(window, cx),
-            Page::Swap | Page::Bootloader | Page::SecureBoot | Page::AppArmor | Page::Network => {
+            Page::Swap
+            | Page::Bootloader
+            | Page::SecureBoot
+            | Page::AppArmor
+            | Page::Network => {
                 self.setup_system(page, window, cx);
             }
-            Page::Root | Page::Users | Page::Commands => self.setup_users(page, window, cx)
+            Page::Root | Page::Users | Page::Commands => {
+                self.setup_users(page, window, cx)
+            }
         }
     }
 
     /// Draws `page`.
-    pub fn render_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_page(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         match page {
-            Page::Keyboard | Page::Language | Page::Time => self.render_local(page, window, cx),
+            Page::Keyboard | Page::Language | Page::Time => {
+                self.render_local(page, window, cx)
+            }
             Page::Profile
             | Page::Kernel
             | Page::Packages
@@ -59,10 +79,14 @@ impl Installer {
             Page::Destination => self.render_destination(cx),
             Page::Manual => self.render_manual(cx),
             Page::Encryption => self.render_encryption(cx),
-            Page::Swap | Page::Bootloader | Page::SecureBoot | Page::AppArmor | Page::Network => {
-                self.render_system(page, cx)
+            Page::Swap
+            | Page::Bootloader
+            | Page::SecureBoot
+            | Page::AppArmor
+            | Page::Network => self.render_system(page, cx),
+            Page::Root | Page::Users | Page::Commands => {
+                self.render_users(page, cx)
             }
-            Page::Root | Page::Users | Page::Commands => self.render_users(page, cx)
         }
     }
 
@@ -76,7 +100,9 @@ impl Installer {
         cx: &mut Context<Self>
     ) -> Result<Option<Page>, String> {
         match page {
-            Page::Keyboard | Page::Language | Page::Time => self.commit_local(page, cx).map(|()| None),
+            Page::Keyboard | Page::Language | Page::Time => {
+                self.commit_local(page, cx).map(|()| None)
+            }
             Page::Profile
             | Page::Kernel
             | Page::Packages
@@ -86,10 +112,14 @@ impl Installer {
             Page::Destination => self.commit_destination(cx),
             Page::Manual => self.commit_manual(cx).map(|()| None),
             Page::Encryption => self.commit_encryption(cx).map(|()| None),
-            Page::Swap | Page::Bootloader | Page::SecureBoot | Page::AppArmor | Page::Network => {
-                self.commit_system(page, cx).map(|()| None)
+            Page::Swap
+            | Page::Bootloader
+            | Page::SecureBoot
+            | Page::AppArmor
+            | Page::Network => self.commit_system(page, cx).map(|()| None),
+            Page::Root | Page::Users | Page::Commands => {
+                self.commit_users(page, window, cx).map(|()| None)
             }
-            Page::Root | Page::Users | Page::Commands => self.commit_users(page, window, cx).map(|()| None)
         }
     }
 
@@ -116,7 +146,9 @@ impl Installer {
                     draft.config.timezone = value.to_string();
                 }
             }
-            Page::Destination | Page::Encryption => self.destination_choice(key, value, cx),
+            Page::Destination | Page::Encryption => {
+                self.destination_choice(key, value, cx)
+            }
             Page::Manual => self.manual_choice(key, value, window, cx),
             Page::Network => self.network_choice(key, value),
             _ => {}
@@ -124,7 +156,11 @@ impl Installer {
     }
 
     /// The footer message of `page` (what Done will do).
-    pub fn page_footer_note(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+    pub fn page_footer_note(
+        &self,
+        page: Page,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         match page {
             Page::Destination => self.destination_note(cx),
             Page::Keyboard => Self::footer_note(

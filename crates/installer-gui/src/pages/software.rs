@@ -1,9 +1,10 @@
 //! Software: the profile, kernel, additional packages, where the packages
 //! come from, additional registries and firmware.
 
+use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::*, px
+    StatefulInteractiveElement, Styled, Window, div, px
 };
 use zoios_installer::config::{Firmware, Network};
 
@@ -14,15 +15,34 @@ use crate::widgets::{column, field, hint, info_box, radio_card};
 
 impl Installer {
     /// Sets up a software page.
-    pub fn setup_software(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn setup_software(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         match page {
             Page::Packages => {
                 let list = self.config.packages.join(" ");
-                self.input("packages", &list, "@main/htop @core/rsync", false, window, cx);
+                self.input(
+                    "packages",
+                    &list,
+                    "@main/htop @core/rsync",
+                    false,
+                    window,
+                    cx
+                );
             }
             Page::Registries => {
                 let list = self.config.registries.join(" ");
-                self.input("registries", &list, "https://example.org/registry.git", false, window, cx);
+                self.input(
+                    "registries",
+                    &list,
+                    "https://example.org/registry.git",
+                    false,
+                    window,
+                    cx
+                );
             }
             Page::Source => {
                 let candidates = (self.facts.offline)();
@@ -43,14 +63,26 @@ impl Installer {
                     draft.candidates = candidates;
                     draft.option = option;
                 }
-                self.input("folder", &typed, "/run/media/PARLEX-PKGS/parlex-set or LABEL=PARLEX-PKGS/parlex-set", false, window, cx);
+                self.input(
+                    "folder",
+                    &typed,
+                    "/run/media/PARLEX-PKGS/parlex-set or \
+                     LABEL=PARLEX-PKGS/parlex-set",
+                    false,
+                    window,
+                    cx
+                );
             }
             _ => {}
         }
     }
 
     /// Draws a software page.
-    pub fn render_software(&mut self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_software(
+        &mut self,
+        page: Page,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let Some(draft) = &self.draft else {
             return div().into_any_element();
         };
@@ -64,8 +96,15 @@ impl Installer {
                         let name = p.name.clone();
                         let mut description = p.description.clone();
                         if !p.services.is_empty() {
-                            description.push_str(&format!(" · starts {}", p.services.len()));
-                            description.push_str(if p.services.len() == 1 { " service" } else { " services" });
+                            description.push_str(&format!(
+                                " · starts {}",
+                                p.services.len()
+                            ));
+                            description.push_str(if p.services.len() == 1 {
+                                " service"
+                            } else {
+                                " services"
+                            });
                         }
                         radio_card(
                             SharedString::from(format!("profile-{name}")),
@@ -78,10 +117,12 @@ impl Installer {
                                 // A profile's network (a desktop's
                                 // NetworkManager) replaces the current
                                 // choice; Network still changes it.
-                                if let Some(profile) = this.options.distro.profile(&name)
+                                if let Some(profile) =
+                                    this.options.distro.profile(&name)
                                     && let Some(network) = profile.network
                                 {
-                                    draft.config.network = Network::from(network);
+                                    draft.config.network =
+                                        Network::from(network);
                                 }
                                 draft.config.profile.clone_from(&name);
                             }
@@ -91,7 +132,11 @@ impl Installer {
                     })
                     .collect();
                 column()
-                    .child(Self::heading("Profile", "What kind of system to install: its packages and the services it starts."))
+                    .child(Self::heading(
+                        "Profile",
+                        "What kind of system to install: its packages and the \
+                         services it starts."
+                    ))
                     .child(div().mt(px(18.)).child(grid(2, 8., cards)))
                     .into_any_element()
             }
@@ -122,29 +167,47 @@ impl Installer {
                     })
                     .collect();
                 column()
-                    .child(Self::heading("Kernel", "The Linux kernel the new system boots."))
+                    .child(Self::heading(
+                        "Kernel",
+                        "The Linux kernel the new system boots."
+                    ))
                     .child(div().mt(px(18.)).child(grid(2, 8., cards)))
                     .into_any_element()
             }
             Page::Packages => column()
-                .child(Self::heading("Additional packages", "Installed beside the profile's packages."))
+                .child(Self::heading(
+                    "Additional packages",
+                    "Installed beside the profile's packages."
+                ))
                 .child(
                     column()
                         .mt(px(18.))
                         .gap(px(6.))
                         .child(field("Packages", self.text_field("packages")))
-                        .child(hint("Space-separated, as zoi install takes them: @main/htop @core/rsync"))
+                        .child(hint(
+                            "Space-separated, as zoi install takes them: \
+                             @main/htop @core/rsync"
+                        ))
                 )
                 .into_any_element(),
             Page::Registries => column()
-                .child(Self::heading("Registries", "Package registries the new system uses beside the official one."))
+                .child(Self::heading(
+                    "Registries",
+                    "Package registries the new system uses beside the \
+                     official one."
+                ))
                 .child(
                     column()
                         .mt(px(18.))
                         .gap(px(6.))
-                        .child(field("Additional registries", self.text_field("registries")))
+                        .child(field(
+                            "Additional registries",
+                            self.text_field("registries")
+                        ))
                         .child(hint(
-                            "Space-separated registry URLs (zoi sync add takes them). Their signing keys are pinned on the first sync."
+                            "Space-separated registry URLs (zoi sync add \
+                             takes them). Their signing keys are pinned on \
+                             the first sync."
                         ))
                 )
                 .into_any_element(),
@@ -155,18 +218,31 @@ impl Installer {
                 } else {
                     self.facts.firmware.join(" ")
                 };
-                let card = |id: &'static str, title: String, description: &'static str, value: Firmware, cx: &mut Context<Self>| {
-                    radio_card(id, title, description, draft.config.firmware == value)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(draft) = &mut this.draft {
-                                draft.config.firmware = value;
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
+                let card = |id: &'static str,
+                            title: String,
+                            description: &'static str,
+                            value: Firmware,
+                            cx: &mut Context<Self>| {
+                    radio_card(
+                        id,
+                        title,
+                        description,
+                        draft.config.firmware == value
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(draft) = &mut this.draft {
+                            draft.config.firmware = value;
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
                 };
                 column()
-                    .child(Self::heading("Firmware", "Firmware for the machine's devices, and microcode for its processor."))
+                    .child(Self::heading(
+                        "Firmware",
+                        "Firmware for the machine's devices, and microcode \
+                         for its processor."
+                    ))
                     .child(
                         column()
                             .mt(px(18.))
@@ -185,7 +261,13 @@ impl Installer {
                                 Firmware::All,
                                 cx
                             ))
-                            .child(card("firmware-none", "None".to_string(), "A virtual machine.", Firmware::None, cx))
+                            .child(card(
+                                "firmware-none",
+                                "None".to_string(),
+                                "A virtual machine.",
+                                Firmware::None,
+                                cx
+                            ))
                     )
                     .into_any_element()
             }
@@ -217,7 +299,9 @@ impl Installer {
                     candidate.describe(),
                     option == i + 1
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_option(i + 1, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_option(i + 1, cx)
+                }))
                 .into_any_element()
             );
         }
@@ -225,21 +309,35 @@ impl Installer {
             radio_card(
                 "source-folder",
                 "Offline: another folder",
-                "Or LABEL=<volume label>[/<folder>], for a volume mounted when installing.",
+                "Or LABEL=<volume label>[/<folder>], for a volume mounted \
+                 when installing.",
                 option == other
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.pick_option(other, cx)))
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.pick_option(other, cx))
+            )
             .into_any_element()
         );
         column()
-            .child(Self::heading("Installation source", "Where the packages come from."))
+            .child(Self::heading(
+                "Installation source",
+                "Where the packages come from."
+            ))
             .child(div().mt(px(14.)).child(info_box(format!(
-                "Offline install (packages from a folder or USB stick): a package set made with 'zoi sync --output' and 'zoi download --deps --db' on any machine with Zoi. Volumes labelled {} are looked at too.",
+                "Offline install (packages from a folder or USB stick): a \
+                 package set made with 'zoi sync --output' and 'zoi download \
+                 --deps --db' on any machine with Zoi. Volumes labelled {} \
+                 are looked at too.",
                 zoios_installer::offline::LABEL
             ))))
             .child(column().mt(px(14.)).gap(px(8.)).children(cards))
             .when(option == other, |c| {
-                c.child(div().mt(px(12.)).child(field("Package folder", self.text_field("folder"))))
+                c.child(
+                    div().mt(px(12.)).child(field(
+                        "Package folder",
+                        self.text_field("folder")
+                    ))
+                )
             })
             .into_any_element()
     }
@@ -253,7 +351,11 @@ impl Installer {
     }
 
     /// Keeps a software page.
-    pub fn commit_software(&mut self, page: Page, cx: &mut Context<Self>) -> Result<(), String> {
+    pub fn commit_software(
+        &mut self,
+        page: Page,
+        cx: &mut Context<Self>
+    ) -> Result<(), String> {
         let packages = self.value("packages", cx);
         let registries = self.value("registries", cx);
         let folder = self.value("folder", cx);
@@ -262,22 +364,31 @@ impl Installer {
         };
         match page {
             Page::Packages => {
-                draft.config.packages = packages.split_whitespace().map(String::from).collect();
+                draft.config.packages =
+                    packages.split_whitespace().map(String::from).collect();
             }
             Page::Registries => {
-                draft.config.registries = registries.split_whitespace().map(String::from).collect();
+                draft.config.registries =
+                    registries.split_whitespace().map(String::from).collect();
             }
             Page::Source => {
                 let spec = if draft.option == 0 {
                     None
-                } else if let Some(candidate) = draft.candidates.get(draft.option - 1) {
-                    let platform = zoi_core::utils::get_platform().unwrap_or_default();
-                    zoios_installer::offline::check(candidate, &platform).map_err(|e| format!("{e:#}"))?;
+                } else if let Some(candidate) =
+                    draft.candidates.get(draft.option - 1)
+                {
+                    let platform =
+                        zoi_core::utils::get_platform().unwrap_or_default();
+                    zoios_installer::offline::check(candidate, &platform)
+                        .map_err(|e| format!("{e:#}"))?;
                     Some(candidate.path.to_string_lossy().into_owned())
                 } else {
                     let spec = folder.trim().to_string();
                     if !zoios_installer::offline::valid_spec(&spec) {
-                        return Err(format!("'{spec}' is neither an absolute path nor LABEL=..."));
+                        return Err(format!(
+                            "'{spec}' is neither an absolute path nor \
+                             LABEL=..."
+                        ));
                     }
                     Some(spec)
                 };

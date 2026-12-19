@@ -33,10 +33,14 @@ pub fn terminal() -> Option<(std::path::PathBuf, &'static [&'static str])> {
 pub fn run_in_terminal(program: &str, args: &[&str]) -> Result<(), String> {
     let Some((terminal, prefix)) = terminal() else {
         return Err(format!(
-            "No terminal emulator was found (konsole, kgx, gnome-terminal, foot or xterm) to run {program} in."
+            "No terminal emulator was found (konsole, kgx, gnome-terminal, \
+             foot or xterm) to run {program} in."
         ));
     };
-    let program = find_program(program).map_or_else(|| program.to_string(), |p| p.to_string_lossy().into_owned());
+    let program = find_program(program).map_or_else(
+        || program.to_string(),
+        |p| p.to_string_lossy().into_owned()
+    );
     Command::new(&terminal)
         .args(prefix)
         .arg(&program)
@@ -50,7 +54,10 @@ pub fn run_in_terminal(program: &str, args: &[&str]) -> Result<(), String> {
 /// Switches the live system to the console keymap `keymap`, as the TUI
 /// does, and the graphical session's layout where systemd can.
 pub fn load_keymap(keymap: &str) {
-    for (program, args) in [("loadkeys", vec![keymap]), ("localectl", vec!["set-keymap", keymap])] {
+    for (program, args) in [
+        ("loadkeys", vec![keymap]),
+        ("localectl", vec!["set-keymap", keymap])
+    ] {
         let _ = Command::new(program)
             .args(args)
             .stdout(Stdio::null())
@@ -73,7 +80,8 @@ pub fn unmount_and(target: &str, action: &str) -> Result<(), String> {
         .is_ok_and(|s| s.success());
     if !unmounted {
         return Err(format!(
-            "Could not unmount {target}; see what still uses it (fuser -vm {target})."
+            "Could not unmount {target}; see what still uses it (fuser -vm \
+             {target})."
         ));
     }
     match Command::new("systemctl").arg(action).status() {

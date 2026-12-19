@@ -6,14 +6,14 @@
 //! has an element id (tests click it by id) and an accessible role and
 //! label.
 
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, Hsla, InteractiveElement,
     IntoElement, ParentElement, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Toggled, Window, div, prelude::*, px,
-    relative
+    StatefulInteractiveElement, Styled, TestSupportExt as _, Toggled, Window,
+    div, px, relative
 };
 
 use crate::theme;
@@ -206,9 +206,7 @@ impl RenderOnce for Button {
             })
             .when_some(self.icon, |b, name| b.child(icon(name, 15., fg)))
             .child(self.label)
-            .when_some(self.icon_after, |b, name| {
-                b.child(icon(name, 16., fg))
-            });
+            .when_some(self.icon_after, |b, name| b.child(icon(name, 16., fg)));
         if let Some(handler) = self.on_click.filter(|_| !disabled) {
             element = element.on_click(handler);
         }
@@ -358,7 +356,11 @@ pub fn check_box(checked: bool) -> Div {
 }
 
 /// A switch.
-pub fn switch(id: impl Into<ElementId>, label: &str, on: bool) -> Stateful<Div> {
+pub fn switch(
+    id: impl Into<ElementId>,
+    label: &str,
+    on: bool
+) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Switch)
@@ -369,7 +371,11 @@ pub fn switch(id: impl Into<ElementId>, label: &str, on: bool) -> Stateful<Div> 
         .flex_shrink_0()
         .rounded_full()
         .cursor_pointer()
-        .bg(if on { theme::primary() } else { theme::secondary() })
+        .bg(if on {
+            theme::primary()
+        } else {
+            theme::secondary()
+        })
         .relative()
         .child(
             div()
@@ -428,7 +434,10 @@ pub fn field(text: impl Into<SharedString>, control: impl IntoElement) -> Div {
 }
 
 /// An error line, with an icon.
-pub fn error_line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
+pub fn error_line(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>
+) -> impl IntoElement {
     let text = text.into();
     div()
         .id(id)
@@ -440,7 +449,11 @@ pub fn error_line(id: impl Into<ElementId>, text: impl Into<SharedString>) -> im
         .gap(px(6.))
         .text_size(px(12.5))
         .text_color(theme::error_text())
-        .child(div().mt(px(1.)).child(icon(IconName::CircleX, 14., theme::error_text())))
+        .child(div().mt(px(1.)).child(icon(
+            IconName::CircleX,
+            14.,
+            theme::error_text()
+        )))
         .child(div().flex_1().child(text))
         .test_support()
 }
@@ -477,13 +490,16 @@ impl Tone {
     /// The background and text colours.
     fn colors(self) -> (Hsla, Hsla) {
         match self {
-            Self::Neutral => (theme::secondary(), theme::secondary_foreground()),
+            Self::Neutral => {
+                (theme::secondary(), theme::secondary_foreground())
+            }
             Self::Warning => (theme::warning_tint(0.16), theme::warning_text()),
-            Self::Danger => (theme::destructive_tint(0.18), theme::error_text()),
-            Self::New => (
-                theme::primary_tint(0.2),
-                gpui_kit::rgb(0x00b4_b2ff).into()
-            )
+            Self::Danger => {
+                (theme::destructive_tint(0.18), theme::error_text())
+            }
+            Self::New => {
+                (theme::primary_tint(0.2), gpui_kit::rgb(0x00b4_b2ff).into())
+            }
         }
     }
 }

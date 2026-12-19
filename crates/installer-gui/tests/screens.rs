@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Window,
-    px, size
+    AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Window, px,
+    size
 };
 use zoi_core::types::SnapshotPolicy;
 use zoios_installer::config::{
@@ -33,7 +33,7 @@ fn ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
         .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
     {
         std::task::Poll::Ready(output) => output,
-        std::task::Poll::Pending => panic!("the task has not finished"),
+        std::task::Poll::Pending => panic!("the task has not finished")
     }
 }
 
@@ -56,16 +56,22 @@ fn options(distro: Distro) -> Options {
 /// image is not installed here.
 fn distro() -> Distro {
     let mut distro = Distro::builtin().expect("the built-in distribution");
-    let installed = distro.logo.as_deref().is_some_and(|p| Path::new(p).is_file());
+    let installed = distro
+        .logo
+        .as_deref()
+        .is_some_and(|p| Path::new(p).is_file());
     if !installed {
         let candidates = [
             std::env::var("ZOIOS_LOGO").unwrap_or_default(),
             format!(
-                "{}/../../../zoidberg/core/filesystem/files/parlexlinux-logo-text-dark.svg",
+                "{}/../../../zoidberg/core/filesystem/files/\
+                 parlexlinux-logo-text-dark.svg",
                 env!("CARGO_MANIFEST_DIR")
-            ),
+            )
         ];
-        distro.logo = candidates.into_iter().find(|p| !p.is_empty() && Path::new(p).is_file());
+        distro.logo = candidates
+            .into_iter()
+            .find(|p| !p.is_empty() && Path::new(p).is_file());
     }
     distro
 }
@@ -111,7 +117,9 @@ fn complete(distro: &Distro) -> (InstallConfig, Credentials) {
         encryption_password: Some("correct horse battery".to_string()),
         ..Default::default()
     };
-    credentials.users.insert("zaid".to_string(), "$y$fake".to_string());
+    credentials
+        .users
+        .insert("zaid".to_string(), "$y$fake".to_string());
     (config, credentials)
 }
 
@@ -132,27 +140,43 @@ impl Shots {
         options: Options,
         config: InstallConfig,
         credentials: Credentials,
-        drive: impl FnOnce(&mut Installer, &mut Window, &mut gpui_kit::Context<Installer>) + 'static
+        drive: impl FnOnce(
+            &mut Installer,
+            &mut Window,
+            &mut gpui_kit::Context<Installer>
+        ) + 'static
     ) {
         let opening = self.cx.update(|cx| {
             gpui_kit::open_window(
                 gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
-                        origin: Default::default(),
-                        size: size(px(1280.), px(762.))
-                    })),
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(
+                        gpui_kit::Bounds {
+                            origin: Default::default(),
+                            size: size(px(1280.), px(762.))
+                        }
+                    )),
                     focus: true,
                     show: false,
                     ..Default::default()
                 },
                 cx,
                 move |window, cx| {
-                    cx.new(|cx| Installer::new(options, testing::facts(), config, credentials, window, cx))
+                    cx.new(|cx| {
+                        Installer::new(
+                            options,
+                            testing::facts(),
+                            config,
+                            credentials,
+                            window,
+                            cx
+                        )
+                    })
                 }
             )
         });
         self.cx.run_until_parked();
-        let (handle, view): (AnyWindowHandle, Entity<Installer>) = ready(opening).expect("the window opens");
+        let (handle, view): (AnyWindowHandle, Entity<Installer>) =
+            ready(opening).expect("the window opens");
         self.cx
             .update_window(handle, |_, window, cx| {
                 view.update(cx, |installer, cx| drive(installer, window, cx));
@@ -163,7 +187,10 @@ impl Shots {
         self.cx
             .update_window(handle, |_, window, cx| window.render_frame(cx))
             .expect("the window renders");
-        let image = self.cx.capture_screenshot(handle).expect("offscreen rendering must be available");
+        let image = self
+            .cx
+            .capture_screenshot(handle)
+            .expect("offscreen rendering must be available");
         let path = self.dir.join(format!("{name}.png"));
         image.save(&path).expect("the screenshot is written");
         println!("wrote {}", path.display());
@@ -192,37 +219,87 @@ fn run(dir: PathBuf) {
     let (config, credentials) = complete(&distro);
     let none = Credentials::default();
 
-    shots.shot("01-welcome", options(distro.clone()), fresh.clone(), none.clone(), |_, _, _| {});
-    shots.shot("02-hub", options(distro.clone()), fresh.clone(), none.clone(), |i, _, cx| i.open_hub(cx));
-    shots.shot("02b-hub-ready", options(distro.clone()), config.clone(), credentials.clone(), |i, _, cx| i.open_hub(cx));
-    shots.shot("03-destination", options(distro.clone()), config.clone(), credentials.clone(), |i, window, cx| {
-        i.open_page(Page::Destination, window, cx);
-        i.set_value("pass1", "correct horse battery", window, cx);
-        i.set_value("pass2", "correct horse battery", window, cx);
-    });
-    shots.shot("03b-destination-empty", options(distro.clone()), fresh.clone(), none.clone(), |i, window, cx| {
-        i.open_page(Page::Destination, window, cx);
-    });
-    shots.shot("04-users", options(distro.clone()), config.clone(), credentials.clone(), |i, window, cx| {
-        i.open_page(Page::Users, window, cx);
-        i.set_value("user-pass1", "zaid2026", window, cx);
-        i.set_value("user-pass2", "zaid20", window, cx);
-    });
-    shots.shot("05-review", options(distro.clone()), config.clone(), credentials.clone(), |i, window, cx| {
-        i.open_review(window, cx);
-        i.set_value("confirm-disk", "nvme0n1", window, cx);
-    });
-    shots.shot("06-countdown", options(distro.clone()), config.clone(), credentials.clone(), |i, window, cx| {
-        i.open_review(window, cx);
-        i.set_value("confirm-disk", "nvme0n1", window, cx);
-        i.dialog = Some(Dialog::Countdown {
-            what: "Erasing nvme0n1 and installing".to_string(),
-            tenths: 34,
-            destructive: true
-        });
-    });
+    shots.shot(
+        "01-welcome",
+        options(distro.clone()),
+        fresh.clone(),
+        none.clone(),
+        |_, _, _| {}
+    );
+    shots.shot(
+        "02-hub",
+        options(distro.clone()),
+        fresh.clone(),
+        none.clone(),
+        |i, _, cx| i.open_hub(cx)
+    );
+    shots.shot(
+        "02b-hub-ready",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, _, cx| i.open_hub(cx)
+    );
+    shots.shot(
+        "03-destination",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Destination, window, cx);
+            i.set_value("pass1", "correct horse battery", window, cx);
+            i.set_value("pass2", "correct horse battery", window, cx);
+        }
+    );
+    shots.shot(
+        "03b-destination-empty",
+        options(distro.clone()),
+        fresh.clone(),
+        none.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Destination, window, cx);
+        }
+    );
+    shots.shot(
+        "04-users",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Users, window, cx);
+            i.set_value("user-pass1", "zaid2026", window, cx);
+            i.set_value("user-pass2", "zaid20", window, cx);
+        }
+    );
+    shots.shot(
+        "05-review",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_review(window, cx);
+            i.set_value("confirm-disk", "nvme0n1", window, cx);
+        }
+    );
+    shots.shot(
+        "06-countdown",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_review(window, cx);
+            i.set_value("confirm-disk", "nvme0n1", window, cx);
+            i.dialog = Some(Dialog::Countdown {
+                what: "Erasing nvme0n1 and installing".to_string(),
+                tenths: 34,
+                destructive: true
+            });
+        }
+    );
     let progress = |failed: bool| {
-        move |i: &mut Installer, _: &mut Window, _: &mut gpui_kit::Context<Installer>| {
+        move |i: &mut Installer,
+              _: &mut Window,
+              _: &mut gpui_kit::Context<Installer>| {
             let mut progress = Progress::new(None);
             let stages = [
                 "Syncing the package registries",
@@ -235,51 +312,110 @@ fn run(dir: PathBuf) {
                 "Setting up Secure Boot",
                 "Generating the initramfs",
                 "Installing systemd-boot",
-                "Sealing the encrypted volumes to the TPM2",
+                "Sealing the encrypted volumes to the TPM2"
             ];
-            progress.apply(Message::Expected(stages.iter().map(|s| (*s).to_string()).collect()));
+            progress.apply(Message::Expected(
+                stages.iter().map(|s| (*s).to_string()).collect()
+            ));
             for stage in stages.iter().take(6) {
                 progress.apply(Message::Stage((*stage).to_string()));
-                progress.apply(Message::Line(LineKind::Stage, format!(":: {stage}")));
+                progress.apply(Message::Line(
+                    LineKind::Stage,
+                    format!(":: {stage}")
+                ));
             }
             for (kind, line) in [
-                (LineKind::Command, "   $ zoi --yes system distro build --target /mnt --config /mnt/etc/zoi/system.lua"),
+                (
+                    LineKind::Command,
+                    "   $ zoi --yes system distro build --target /mnt \
+                     --config /mnt/etc/zoi/system.lua"
+                ),
                 (LineKind::Output, "   :: Resolving 1,412 packages…"),
-                (LineKind::Output, "   :: Downloading  812 / 1,412  (2.1 GiB of 3.4 GiB)"),
-                (LineKind::Output, "      kf6-kio-6.33.0-1             4.1 MiB  verified"),
-                (LineKind::Output, "      plasma-workspace-6.8.4-1    21.7 MiB  verified"),
-                (LineKind::Output, "      qt6-webengine-6.12.1-1      94.3 MiB  downloading…"),
+                (
+                    LineKind::Output,
+                    "   :: Downloading  812 / 1,412  (2.1 GiB of 3.4 GiB)"
+                ),
+                (
+                    LineKind::Output,
+                    "      kf6-kio-6.33.0-1             4.1 MiB  verified"
+                ),
+                (
+                    LineKind::Output,
+                    "      plasma-workspace-6.8.4-1    21.7 MiB  verified"
+                ),
+                (
+                    LineKind::Output,
+                    "      qt6-webengine-6.12.1-1      94.3 MiB  downloading…"
+                )
             ] {
                 progress.apply(Message::Line(kind, line.to_string()));
             }
             if failed {
                 progress.apply(Message::Done(
                     Some(PathBuf::from("/var/log/zoios-installer/install.log")),
-                    Err("`zoi --yes system distro build --target /mnt` failed (exit status: 1)".to_string())
+                    Err("`zoi --yes system distro build --target /mnt` \
+                         failed (exit status: 1)"
+                        .to_string())
                 ));
             }
             i.progress = Some(progress);
             i.screen = Screen::Install;
         }
     };
-    shots.shot("07-progress", options(distro.clone()), config.clone(), credentials.clone(), progress(false));
-    shots.shot("07b-progress-failed", options(distro.clone()), config.clone(), credentials.clone(), progress(true));
-    shots.shot("08-finish", options(distro.clone()), config.clone(), credentials.clone(), |i, _, _| {
-        i.screen = Screen::Finish;
-    });
+    shots.shot(
+        "07-progress",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        progress(false)
+    );
+    shots.shot(
+        "07b-progress-failed",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        progress(true)
+    );
+    shots.shot(
+        "08-finish",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, _, _| {
+            i.screen = Screen::Finish;
+        }
+    );
     let mut manual = config.clone();
     manual.disk = None;
-    shots.shot("09-manual", options(distro.clone()), manual, credentials.clone(), |i, window, cx| {
-        i.pending_device = Some("/dev/nvme0n1".to_string());
-        i.open_page(Page::Manual, window, cx);
-        i.close_dialog(cx);
-    });
-    shots.shot("10-network", options(distro.clone()), config.clone(), credentials.clone(), |i, window, cx| {
-        i.open_page(Page::Network, window, cx);
-    });
-    shots.shot("11-secureboot", options(distro.clone()), config.clone(), credentials.clone(), |i, window, cx| {
-        i.open_page(Page::SecureBoot, window, cx);
-    });
+    shots.shot(
+        "09-manual",
+        options(distro.clone()),
+        manual,
+        credentials.clone(),
+        |i, window, cx| {
+            i.pending_device = Some("/dev/nvme0n1".to_string());
+            i.open_page(Page::Manual, window, cx);
+            i.close_dialog(cx);
+        }
+    );
+    shots.shot(
+        "10-network",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Network, window, cx);
+        }
+    );
+    shots.shot(
+        "11-secureboot",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::SecureBoot, window, cx);
+        }
+    );
     let pages = [
         ("12-keyboard", Page::Keyboard),
         ("13-language", Page::Language),
@@ -292,39 +428,81 @@ fn run(dir: PathBuf) {
         ("20-swap", Page::Swap),
         ("21-bootloader", Page::Bootloader),
         ("22-apparmor", Page::AppArmor),
-        ("23-root", Page::Root),
+        ("23-root", Page::Root)
     ];
     for (name, page) in pages {
-        shots.shot(name, options(distro.clone()), config.clone(), credentials.clone(), move |i, window, cx| {
-            i.open_page(page, window, cx);
-        });
+        shots.shot(
+            name,
+            options(distro.clone()),
+            config.clone(),
+            credentials.clone(),
+            move |i, window, cx| {
+                i.open_page(page, window, cx);
+            }
+        );
     }
     let mut advanced = options(distro.clone());
     advanced.advanced = true;
-    shots.shot("24-hub-advanced", advanced.clone(), config.clone(), credentials.clone(), |i, _, cx| i.open_hub(cx));
-    shots.shot("25-commands", advanced.clone(), config.clone(), credentials.clone(), |i, window, cx| {
-        i.open_page(Page::Commands, window, cx);
-    });
-    shots.shot("26-registries", advanced.clone(), config.clone(), credentials.clone(), |i, window, cx| {
-        i.open_page(Page::Registries, window, cx);
-    });
-    shots.shot("27-save", options(distro.clone()), config.clone(), credentials.clone(), |i, window, cx| {
-        i.open_hub(cx);
-        i.open_save(window, cx);
-    });
+    shots.shot(
+        "24-hub-advanced",
+        advanced.clone(),
+        config.clone(),
+        credentials.clone(),
+        |i, _, cx| i.open_hub(cx)
+    );
+    shots.shot(
+        "25-commands",
+        advanced.clone(),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Commands, window, cx);
+        }
+    );
+    shots.shot(
+        "26-registries",
+        advanced.clone(),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Registries, window, cx);
+        }
+    );
+    shots.shot(
+        "27-save",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_hub(cx);
+            i.open_save(window, cx);
+        }
+    );
     let mut beside = config.clone();
     if let Some(DiskConfig::WholeDisk(whole)) = beside.disk.clone() {
         beside.disk = Some(DiskConfig::Beside(whole));
     }
-    shots.shot("28-destination-beside", options(distro.clone()), beside, credentials.clone(), |i, window, cx| {
-        i.open_page(Page::Destination, window, cx);
-    });
+    shots.shot(
+        "28-destination-beside",
+        options(distro.clone()),
+        beside,
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Destination, window, cx);
+        }
+    );
     let mut not_root = options(distro.clone());
     not_root.dry_run = false;
-    shots.shot("29-not-root", not_root, fresh.clone(), none.clone(), |i, _, cx| {
-        i.screen = Screen::NotRoot;
-        cx.notify();
-    });
+    shots.shot(
+        "29-not-root",
+        not_root,
+        fresh.clone(),
+        none.clone(),
+        |i, _, cx| {
+            i.screen = Screen::NotRoot;
+            cx.notify();
+        }
+    );
     shots.shot("30-quit", options(distro), fresh, none, |i, _, cx| {
         i.open_hub(cx);
         i.ask_quit(cx);
@@ -333,8 +511,12 @@ fn run(dir: PathBuf) {
 
 /// Renders every screen into `$ZOIOS_SCREENS_DIR`.
 fn main() {
-    let Some(dir) = std::env::var_os("ZOIOS_SCREENS_DIR").map(PathBuf::from) else {
-        println!("screens: skipped; set ZOIOS_SCREENS_DIR to render every screen there");
+    let Some(dir) = std::env::var_os("ZOIOS_SCREENS_DIR").map(PathBuf::from)
+    else {
+        println!(
+            "screens: skipped; set ZOIOS_SCREENS_DIR to render every screen \
+             there"
+        );
         return;
     };
     std::fs::create_dir_all(&dir).expect("the screenshots' directory");
