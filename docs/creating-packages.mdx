@@ -209,8 +209,8 @@ Each entry takes:
 | `path`             | `string`              | A file or directory beside the recipe, relative to its directory (`${pkgluadir}`). Absolute paths, `..` and symlinks leading out of the recipe's directory are refused.                                                                                                                                                                                                                                            |
 | `name`             | `string`              | The file name it is saved as (also `filename`). Defaults to the last component of the first URL, or of `path`.                                                                                                                                                                                                                                                                                                     |
 | `sha512`, `sha256` | `string`              | The expected digest, as hex. **Required for `url` sources** (there is no `SKIP`); optional for `path` files, which ship with the recipe; not allowed for directories. With both, both are checked. A mismatch fails the build, naming the expected and actual digest.                                                                                                                                              |
-| `sig`              | `string` \| `list`    | A detached signature (`.sig`, `.asc`, `.sign`): a URL, a path beside the recipe, or a suffix such as `".sig"` appended to every `url` (or to `path`). With several, the first that verifies counts.                                                                                                                                                                                                                |
-| `keys`             | `list`                | The keys a good signature may come from (one is enough): a full fingerprint, looked up beside the recipe as `keys/pgp/<FINGERPRINT>.asc` (or `keys/<FINGERPRINT>.asc`, which must hold that key), then in Zoi's keyring and built-in keys; a key file beside the recipe (`keys/upstream.asc`); an inline armored key; a URL (trusted on first use, so `doctor` warns); or a keyring key name. Required with `sig`. |
+| `sig`              | `string` \| `list`    | A detached signature (`.sig`, `.asc`, `.sign`, `.minisig`): a URL, a path beside the recipe, or a suffix such as `".sig"` appended to every `url` (or to `path`). With several, the first that verifies counts. OpenPGP and Minisign signatures are told apart by their content.                                                                                                                                                                                                                |
+| `keys`             | `list`                | The keys a good signature may come from (one is enough): a full fingerprint, looked up beside the recipe as `keys/pgp/<FINGERPRINT>.asc` (or `keys/<FINGERPRINT>.asc`, which must hold that key), then in Zoi's keyring and built-in keys; a key file beside the recipe (`keys/upstream.asc`); an inline armored key; a URL (trusted on first use, so `doctor` warns); or a keyring key name. A Minisign public key is written `minisign:<base64>` (the second line of upstream's `minisign.pub`) or names a `.pub` file beside the recipe. Required with `sig`. |
 | `sig_decompressed` | `boolean`             | The signature covers the decompressed file (kernel.org signs `linux-x.tar`, not `linux-x.tar.xz`). `.gz`, `.xz`, `.bz2` and `.zst` are decompressed while verifying, never written out.                                                                                                                                                                                                                            |
 | `extract`          | `boolean` \| `string` | Tarballs (`.tar`, `.tar.gz`/`.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`) and `.zip` files are unpacked into `BUILD_DIR` by default, as `tar -xf` would. `false` keeps the file as it is; a string unpacks into that subdirectory of `BUILD_DIR`.                                                                                                                                                                     |
 | `keep`             | `boolean`             | Also keep an unpacked archive's file in `BUILD_DIR` (it is not kept by default, so source bundles do not carry it twice).                                                                                                                                                                                                                                                                                          |
@@ -219,18 +219,29 @@ Each entry takes:
 
 Unknown fields are an error, so a misspelt `sig` or `sha512` never silently skips a check.
 
+A release signed with Minisign (as ccache and minisign itself are) takes its key inline:
+
+```lua
+{
+  url = "https://example.org/dl/foo-" .. version .. ".tar.gz",
+  sha512 = "...",
+  sig = ".minisig",
+  keys = { "minisign:RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3" },
+},
+```
+
 What happens on `zoi package build` (and `zoi package bundle`):
 
 1. Before `prepare()`, each source that applies to the platform and build type is fetched and its progress shown (`downloading`, `cached`, `verified`, `good signature`). URL sources go to the source cache, `~/.cache/zoi/archives/sources/<algo>-<hex>`, keyed by digest, so rebuilds (and other recipes with the same tarball) do not download them again, and an interrupted download resumes. With `--offline`, sources must be in that cache.
 2. Every digest is checked; a mismatch is a hard error and nothing is cached.
-3. A signature is verified with Sequoia under its standard policy, which Zoi never relaxes. A key bound only with SHA-1 self-signatures, which Sequoia rejects, makes every signature fail with a message saying so: drop `sig` and `keys` and rely on the pinned digest, verifying the release once by other means. `zoi package doctor` reports such keys before you build.
+3. An OpenPGP signature is verified with Sequoia under its standard policy, which Zoi never relaxes. A Minisign signature (one that starts with `untrusted comment:`) is verified against the Minisign keys in `keys`; prehashed signatures (Minisign's default since 0.8) are checked as the file streams, legacy ones over files up to 1 GiB. OpenBSD signify signatures are not supported: pin those sources by digest. A key bound only with SHA-1 self-signatures, which Sequoia rejects, makes every signature fail with a message saying so: drop `sig` and `keys` and rely on the pinned digest, verifying the release once by other means. `zoi package doctor` reports such keys before you build.
 4. Archives are unpacked into `BUILD_DIR` (or copied there), then `prepare()` runs: it is left for patching and other setup, and can be omitted.
 
 The `SOURCES` table maps each source's name to where it went: the file in `BUILD_DIR`, or the directory an archive was unpacked into (`SOURCES["fix.patch"]`, `SOURCES["acl-2.4.0.tar.xz"]`).
 
 The source bundle (`.zsa`) holds the unpacked (and prepared) sources, so building from a bundle downloads nothing. `path` sources are bundled with the recipe's directory anyway.
 
-`zoi package doctor`, `zoi helper validate` and `zoi package lint --recipe` check `sources` without downloading anything: a `url` or `path` on each, a well-formed digest on every URL source, supported URL schemes, paths inside the recipe's directory, `sig` and `keys` together, keys that resolve and that Sequoia's policy accepts, unique names and a valid `extract`.
+`zoi package doctor`, `zoi helper validate` and `zoi package lint --recipe` check `sources` without downloading anything: a `url` or `path` on each, a well-formed digest on every URL source, supported URL schemes, paths inside the recipe's directory, `sig` and `keys` together, OpenPGP keys that resolve and that Sequoia's policy accepts, well-formed Minisign keys, unique names and a valid `extract`.
 
 Recipes that fetch in `prepare()` keep working unchanged; both styles can be mixed.
 

@@ -9,8 +9,9 @@
 //!    an interrupted download resumes;
 //! 2. checks every pinned digest, failing hard with the expected and actual
 //!    values on a mismatch;
-//! 3. checks the detached signature, when there is one, against the listed keys
-//!    with Sequoia's standard policy (never relaxed);
+//! 3. checks the detached signature, when there is one, against the listed
+//!    keys: `OpenPGP` with Sequoia's standard policy (never relaxed), or
+//!    Minisign;
 //! 4. unpacks archives into the build directory (or copies the file there) and
 //!    exposes where each one went to the recipe as `SOURCES[name]`.
 //!
@@ -457,14 +458,41 @@ fn verify_signature(
     if file.is_dir() {
         return Err(anyhow!("a directory cannot carry a signature"));
     }
-    let certs = load_keys(&source.keys, store, opts)?;
-    let check = |signature: &[u8]| -> Result<()> {
-        let data: Box<dyn std::io::Read + Send> = if source.sig_decompressed {
+    let (minisign_specs, pgp_specs): (Vec<String>, Vec<String>) = source
+        .keys
+        .iter()
+        .cloned()
+        .partition(|spec| is_minisign_key(spec));
+    let certs = load_keys(&pgp_specs, store, opts)?;
+    let minisign_keys = minisign_specs
+        .iter()
+        .map(|spec| {
+            load_minisign_key(spec, opts.pkg_lua_dir)
+                .with_context(|| format!("key '{spec}'"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let open_data = || -> Result<Box<dyn std::io::Read + Send>> {
+        Ok(if source.sig_decompressed {
             zoi_lua::api::archive::decompressed_reader(file, name)?
         } else {
             Box::new(fs::File::open(file)?)
-        };
-        zoi_core::pgp::verify_detached_reader(data, signature, &certs)
+        })
+    };
+    let check = |signature: &[u8]| -> Result<()> {
+        if is_minisign_signature(signature) {
+            if minisign_keys.is_empty() {
+                return Err(anyhow!(
+                    "a Minisign signature, but `keys` lists no Minisign key"
+                ));
+            }
+            return verify_minisign(&open_data, signature, &minisign_keys);
+        }
+        if certs.is_empty() {
+            return Err(anyhow!(
+                "an OpenPGP signature, but `keys` lists no OpenPGP key"
+            ));
+        }
+        zoi_core::pgp::verify_detached_reader(open_data()?, signature, &certs)
     };
     let report = |origin: &str| {
         if !opts.quiet {
@@ -554,6 +582,117 @@ fn fetch_small(url: &str, store: &SourceStore) -> Result<Vec<u8>> {
         None
     )?;
     Ok(fs::read(temp.path())?)
+}
+
+/// The largest file a legacy (not prehashed) Minisign signature is checked
+/// over: such a signature signs the whole file, which has to be read into
+/// memory. Minisign has signed a hash of the file by default since 0.8.
+const MINISIGN_LEGACY_LIMIT: u64 = 1 << 30;
+
+/// Whether a `keys` entry is a Minisign public key: `minisign:<base64>`, or
+/// a key file beside the recipe ending in `.pub` (as `minisign -G` writes
+/// it).
+fn is_minisign_key(spec: &str) -> bool {
+    let spec = spec.trim();
+    spec.starts_with("minisign:")
+        || (!spec.contains("://")
+            && spec.to_ascii_lowercase().ends_with(".pub"))
+}
+
+/// Loads the Minisign public key one `keys` entry names.
+///
+/// # Errors
+///
+/// Returns an error if the key file is outside the recipe's directory or
+/// missing, or the key is malformed.
+fn load_minisign_key(
+    spec: &str,
+    pkg_lua_dir: &Path
+) -> Result<minisign_verify::PublicKey> {
+    let spec = spec.trim();
+    if let Some(encoded) = spec.strip_prefix("minisign:") {
+        return minisign_verify::PublicKey::from_base64(encoded.trim())
+            .map_err(|e| anyhow!("not a Minisign public key: {e}"));
+    }
+    let file = resolve_local(pkg_lua_dir, spec)?;
+    minisign_verify::PublicKey::decode(&fs::read_to_string(file)?)
+        .map_err(|e| anyhow!("not a Minisign public key file: {e}"))
+}
+
+/// Whether a signature is in Minisign's format (its first line is an
+/// untrusted comment) rather than `OpenPGP`'s.
+fn is_minisign_signature(signature: &[u8]) -> bool {
+    signature.starts_with(b"untrusted comment:")
+}
+
+/// Opens the data a signature covers, once per attempt.
+type DataOpener<'a> = dyn Fn() -> Result<Box<dyn std::io::Read + Send>> + 'a;
+
+/// Checks a Minisign `signature` over the data `open` reads: one good
+/// signature from any of `keys` is enough.
+///
+/// # Errors
+///
+/// Returns an error if the signature is malformed, or no key verifies it.
+fn verify_minisign(
+    open: &DataOpener<'_>,
+    signature: &[u8],
+    keys: &[minisign_verify::PublicKey]
+) -> Result<()> {
+    let text = std::str::from_utf8(signature)
+        .map_err(|_| anyhow!("the Minisign signature is not text"))?;
+    let signature = minisign_verify::Signature::decode(text)
+        .map_err(|e| anyhow!("malformed Minisign signature: {e}"))?;
+    let mut failures = Vec::new();
+    for key in keys {
+        match verify_minisign_with(open, &signature, key) {
+            Ok(()) => return Ok(()),
+            Err(e) => failures.push(format!("{e:#}"))
+        }
+    }
+    Err(anyhow!("bad Minisign signature: {}", failures.join("; ")))
+}
+
+/// Checks a Minisign `signature` over the data `open` reads with one `key`:
+/// streamed for a prehashed signature, read whole for a legacy one.
+fn verify_minisign_with(
+    open: &DataOpener<'_>,
+    signature: &minisign_verify::Signature,
+    key: &minisign_verify::PublicKey
+) -> Result<()> {
+    use std::io::Read;
+
+    match key.verify_stream(signature) {
+        Ok(mut verifier) => {
+            let mut reader = open()?;
+            let mut buf = vec![0_u8; 1 << 16];
+            loop {
+                let read = reader.read(&mut buf)?;
+                if read == 0 {
+                    break;
+                }
+                verifier.update(buf.get(..read).unwrap_or_default());
+            }
+            verifier.finalize().map_err(|e| anyhow!("{e}"))
+        }
+        Err(minisign_verify::Error::UnsupportedLegacyMode) => {
+            let mut data = Vec::new();
+            open()?
+                .take(MINISIGN_LEGACY_LIMIT.saturating_add(1))
+                .read_to_end(&mut data)?;
+            if u64::try_from(data.len()).unwrap_or(u64::MAX)
+                > MINISIGN_LEGACY_LIMIT
+            {
+                return Err(anyhow!(
+                    "a legacy Minisign signature over more than 1 GiB, which \
+                     would have to be read into memory"
+                ));
+            }
+            key.verify(&data, signature, true)
+                .map_err(|e| anyhow!("{e}"))
+        }
+        Err(e) => Err(anyhow!("{e}"))
+    }
 }
 
 /// Parses every certificate in `bytes`.
@@ -863,6 +1002,12 @@ pub fn check(pkg: &Package, pkg_lua_dir: &Path) -> Vec<SourceIssue> {
             ));
         }
         for spec in &source.keys {
+            if is_minisign_key(spec) {
+                if let Err(e) = load_minisign_key(spec, pkg_lua_dir) {
+                    error(format!("sources: '{name}': key '{spec}': {e:#}"));
+                }
+                continue;
+            }
             if spec.starts_with("http://") || spec.starts_with("https://") {
                 warnings.push(format!(
                     "sources: '{name}': key {spec} is fetched by URL (trusted \
@@ -928,9 +1073,62 @@ pub fn check(pkg: &Package, pkg_lua_dir: &Path) -> Vec<SourceIssue> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Placement, SigLocation, Source, SourceExtract, placement,
-        sig_locations, source_name
+        Placement, SigLocation, Source, SourceExtract, is_minisign_key,
+        is_minisign_signature, load_minisign_key, placement, sig_locations,
+        source_name, verify_minisign
     };
+
+    /// The public key of minisign-verify's own test vectors.
+    const MINISIGN_KEY: &str =
+        "minisign:RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+
+    /// A prehashed Minisign signature of `test` by [`MINISIGN_KEY`].
+    const PREHASHED_SIG: &str =
+        "untrusted comment: signature from minisign secret \
+         key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/\
+         z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: \
+         timestamp:1556193335\tfile:test\ny/rUw2y8/hOUYjZU71eHp/\
+         Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==\n";
+
+    /// A legacy Minisign signature of `test` by [`MINISIGN_KEY`].
+    const LEGACY_SIG: &str = "untrusted comment: signature from minisign \
+                              secret key\n\
+RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\n\
+trusted comment: timestamp:1555779966\tfile:test\n\
+QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==\n";
+
+    /// Checks `signature` over `data` with [`MINISIGN_KEY`].
+    fn minisign_check(data: &'static [u8], signature: &str) -> bool {
+        let dir = std::path::Path::new("/");
+        let key = load_minisign_key(MINISIGN_KEY, dir).expect("key");
+        let open = || -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+            Ok(Box::new(data))
+        };
+        verify_minisign(&open, signature.as_bytes(), &[key]).is_ok()
+    }
+
+    #[test]
+    fn minisign_signatures_verify() {
+        assert!(minisign_check(b"test", PREHASHED_SIG));
+        assert!(minisign_check(b"test", LEGACY_SIG));
+        assert!(!minisign_check(b"Test", PREHASHED_SIG));
+        assert!(!minisign_check(b"Test", LEGACY_SIG));
+    }
+
+    #[test]
+    fn minisign_keys_and_signatures_are_told_apart() {
+        assert!(is_minisign_key(MINISIGN_KEY));
+        assert!(is_minisign_key("keys/minisign.pub"));
+        assert!(!is_minisign_key("https://example.org/minisign.pub"));
+        assert!(!is_minisign_key("259B3792B3D6D319212CC4DCD5BF9FEB0313653A"));
+        assert!(!is_minisign_key("keys/upstream.asc"));
+        assert!(is_minisign_signature(PREHASHED_SIG.as_bytes()));
+        assert!(!is_minisign_signature(b"-----BEGIN PGP SIGNATURE-----"));
+        assert!(
+            load_minisign_key("minisign:not-a-key", std::path::Path::new("/"))
+                .is_err()
+        );
+    }
 
     #[test]
     fn names_come_from_name_url_or_path() {

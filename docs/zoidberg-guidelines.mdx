@@ -192,6 +192,7 @@ For packages in the `core` tier, maintainers **MUST** verify OpenPGP signatures 
 - **Committed Keys:** The upstream signing key **MUST** be committed to the package directory as `keys/pgp/<FINGERPRINT>.asc` (the full fingerprint, uppercase, no spaces). It is reviewed once when added, never downloaded at build time, and travels with the source bundle.
 - **Key Source:** The committed key **MUST** be obtained from upstream's own published location (project website, release announcement, or keyring) and its fingerprint checked against one published by upstream.
 - **Method:** Download the detached signature next to the archive and pass the committed key file to `verifySignature()`. It verifies against that key alone and does not modify any keyring. `verifySignature()` returns `false` on a bad signature, so the recipe **MUST** raise an error in that case.
+- **Minisign:** An upstream that signs only with Minisign (such as ccache) is verified the same way: its public key is listed in the source's `keys` as `minisign:<base64>`, checked against the key upstream publishes, and the `.minisig` signature in `sig`. OpenBSD signify signatures cannot be verified; such sources are pinned by hash only.
 - **No Keyring Changes:** Recipes **MUST NOT** call `addPgpKey()` to verify sources. It imports the key into the Zoi keyring of whoever builds the package, which is a side effect a build must not have.
 
 ```lua

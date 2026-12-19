@@ -152,6 +152,9 @@ indicatif = { version = "0.18.6", default-features = false, features = [
 junction = { version = "2.1.0", default-features = false, features = [
     "unstable_admin",
 ] }
+# No `default-features = false`: the crate has no features (and no
+# dependencies).
+minisign-verify = "0.2.5"
 mlua = { version = "0.12.3", default-features = false, features = [
     "luau",
     "serde",

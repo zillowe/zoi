@@ -226,7 +226,9 @@ suffix such as `".sig"` appended to every URL), and *keys* the keys one of
 them must be made with: full fingerprints (looked up beside the recipe as
 `keys/pgp/<FINGERPRINT>.asc` or `keys/<FINGERPRINT>.asc`, then in Zoi's
 keyring and built-in keys), key files beside the recipe, inline armored
-keys, URLs, or keyring key names. *sig_decompressed* says the signature
+keys, URLs, or keyring key names; or Minisign public keys, written
+`minisign:<base64>` or as a `.pub` file beside the recipe.
+*sig_decompressed* says the signature
 covers the decompressed file (`.gz`, `.xz`, `.bz2`, `.zst`). *extract*
 (default: `true` for tarballs and `.zip` files) unpacks into the build
 directory, `false` keeps the file, a string unpacks into that
@@ -238,9 +240,10 @@ Before *prepare*() runs, Zoi downloads URL sources into
 `~/.cache/zoi/archives/sources/<algo>-<hex>` (reused by later builds and
 required with *--offline*; interrupted downloads resume), checks every
 digest (a mismatch fails the build, naming the expected and actual
-digest), verifies signatures with Sequoia's standard policy (never
-relaxed: a key bound with SHA-1 never verifies, and the recipe should
-drop *sig* and *keys* and rely on the digest), and unpacks or copies each
+digest), verifies OpenPGP signatures with Sequoia's standard policy
+(never relaxed: a key bound with SHA-1 never verifies, and the recipe
+should drop *sig* and *keys* and rely on the digest) and Minisign
+signatures against the Minisign keys, and unpacks or copies each
 source into the build directory. The *SOURCES* table maps each name to
 where it went. *zoi package doctor*, *zoi helper validate* and *zoi
 package lint --recipe* check the field without downloading.

@@ -46,9 +46,11 @@ pub struct Source {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub sig: Vec<String>,
-    /// The keys a signature may be made with: fingerprints, key files beside
-    /// the recipe, URLs, inline armored keys or names of keys in Zoi's
-    /// keyring. One good signature from any of them is enough.
+    /// The keys a signature may be made with: `OpenPGP` fingerprints, key
+    /// files beside the recipe, URLs, inline armored keys or names of keys in
+    /// Zoi's keyring, or Minisign public keys (`minisign:<base64>`, or a
+    /// `.pub` file beside the recipe). One good signature from any of them
+    /// is enough.
     #[serde(
         default,
         deserialize_with = "one_or_many",

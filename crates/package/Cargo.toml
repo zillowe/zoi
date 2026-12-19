@@ -30,6 +30,7 @@ glob.workspace = true
 colored.workspace = true
 goblin.workspace = true
 ignore.workspace = true
+minisign-verify.workspace = true
 mlua.workspace = true
 regex.workspace = true
 spdx.workspace = true
