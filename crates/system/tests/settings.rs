@@ -278,6 +278,50 @@ fn settings_removed_from_system_lua_are_undone() {
 }
 
 #[test]
+fn the_resolved_stub_stays_while_networkmanager_uses_it() {
+    let root = fake_root();
+    let r = root.path();
+    fs::create_dir_all(r.join("etc")).expect("etc");
+    std::os::unix::fs::symlink(
+        "/run/systemd/resolve/stub-resolv.conf",
+        r.join("etc/resolv.conf")
+    )
+    .expect("stub link");
+    // NetworkManager enabled on the system (by a package's preset, say).
+    let wants = r.join("etc/systemd/system/multi-user.target.wants");
+    fs::create_dir_all(&wants).expect("wants");
+    std::os::unix::fs::symlink(
+        "/usr/lib/systemd/system/NetworkManager.service",
+        wants.join("NetworkManager.service")
+    )
+    .expect("enabled");
+
+    let mut report = zoi_system::settings::SettingsReport::default();
+    assert!(zoi_system::settings::resolver_in_use(r, &report.services));
+    zoi_system::settings::unmanage(
+        r,
+        &["/etc/resolv.conf".to_string()],
+        false,
+        &mut report
+    );
+    assert!(fs::read_link(r.join("etc/resolv.conf")).is_ok());
+    assert_eq!(report.removed, Vec::<String>::new());
+
+    // system.lua turning NetworkManager off lets the link go.
+    report
+        .services
+        .insert("NetworkManager.service".to_string(), false);
+    assert!(!zoi_system::settings::resolver_in_use(r, &report.services));
+    zoi_system::settings::unmanage(
+        r,
+        &["/etc/resolv.conf".to_string()],
+        false,
+        &mut report
+    );
+    assert!(fs::symlink_metadata(r.join("etc/resolv.conf")).is_err());
+}
+
+#[test]
 fn a_resolv_conf_not_pointing_at_resolved_is_kept() {
     let root = fake_root();
     let r = root.path();

@@ -234,8 +234,14 @@ pub fn apply_configuration(
     // Zoi disabled is left disabled: what it was before is not known.
     let mut services = settings_report.services.clone();
     let mut undone = Vec::new();
+    // systemd-resolved stays while NetworkManager resolves through it (a
+    // desktop that once had network = "networkd").
+    let keep_resolver = settings::resolver_in_use(root, &services);
     for (name, enabled) in &previous.services {
-        if *enabled && !services.contains_key(name) {
+        if *enabled
+            && !services.contains_key(name)
+            && !(keep_resolver && name == settings::RESOLVED_SERVICE)
+        {
             services.insert(name.clone(), false);
             undone.push(name.clone());
         }

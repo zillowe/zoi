@@ -48,7 +48,7 @@ const LOCALE_VARS: &[&str] = &[
 const NETWORKD_SERVICES: &[&str] =
     &["systemd-networkd.service", "systemd-resolved.service"];
 
-/// The service `ntp = true` needs.
+/// The service `ntp = true` means when no other NTP service is installed.
 const NTP_SERVICE: &str = "systemd-timesyncd.service";
 
 /// The file systemd-networkd's DHCP configuration is written to.
@@ -223,7 +223,7 @@ pub fn apply_settings(
 
     let mut services = BTreeMap::new();
     if let Some(ntp) = system.ntp {
-        services.insert(NTP_SERVICE.to_string(), ntp);
+        ntp_services(w.root, ntp, &mut services);
     }
     match system.network.as_deref() {
         None | Some("none") => {}
@@ -245,6 +245,73 @@ pub fn apply_settings(
     report.services = services;
     report.errors = errors;
     report
+}
+
+/// Where NTP services list themselves, as `timedatectl set-ntp` reads them
+/// (systemd's `ntp-units.d`, one unit per line, files in name order).
+const NTP_UNITS_DIRS: &[&str] =
+    &["etc/systemd/ntp-units.d", "usr/lib/systemd/ntp-units.d"];
+
+/// The directories a unit file is installed in.
+const UNIT_DIRS: &[&str] = &[
+    "etc/systemd/system",
+    "usr/lib/systemd/system",
+    "lib/systemd/system"
+];
+
+/// Adds the NTP services `ntp = true` (or `false`) means to `services`, as
+/// `timedatectl set-ntp` chooses them: the first unit the `ntp-units.d`
+/// lists name that is installed under `root` is enabled, and every other
+/// listed one (systemd-timesyncd among them) is disabled, so two time
+/// services never run at once. With `ntp = false` all of them are disabled.
+/// Without any list, systemd-timesyncd is the service.
+fn ntp_services(root: &Path, ntp: bool, services: &mut BTreeMap<String, bool>) {
+    let installed = |unit: &str| {
+        UNIT_DIRS
+            .iter()
+            .any(|dir| root.join(dir).join(unit).is_file())
+    };
+    let mut lists: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for dir in NTP_UNITS_DIRS {
+        let Ok(entries) = fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // A file in /etc overrides the one of the same name in /usr.
+            // systemd reads `*.list` only, case-sensitively.
+            let list =
+                Path::new(&name).extension().is_some_and(|e| e == "list");
+            if list && !lists.contains_key(&name) {
+                lists.insert(name, entry.path());
+            }
+        }
+    }
+    let mut units: Vec<String> = Vec::new();
+    for path in lists.values() {
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        for unit in text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            if !units.iter().any(|u| u == unit) && installed(unit) {
+                units.push(unit.to_string());
+            }
+        }
+    }
+    if units.is_empty() {
+        services.insert(NTP_SERVICE.to_string(), ntp);
+        return;
+    }
+    if !units.iter().any(|u| u == NTP_SERVICE) && installed(NTP_SERVICE) {
+        units.push(NTP_SERVICE.to_string());
+    }
+    for (i, unit) in units.into_iter().enumerate() {
+        services.insert(unit, ntp && i == 0);
+    }
 }
 
 /// Adds `apparmor.service` to `services` as `security({...})` asks (see
@@ -335,7 +402,8 @@ fn unmanage_one(
         return Ok(());
     };
     if path == "/etc/resolv.conf"
-        && !fs::read_link(&host).is_ok_and(|t| t == Path::new(RESOLVED_STUB))
+        && (!fs::read_link(&host).is_ok_and(|t| t == Path::new(RESOLVED_STUB))
+            || resolver_in_use(root, &report.services))
     {
         return Ok(());
     }
@@ -347,6 +415,40 @@ fn unmanage_one(
     }
     report.removed.push(path.to_string());
     Ok(())
+}
+
+/// The service that answers on systemd-resolved's stub.
+pub const RESOLVED_SERVICE: &str = "systemd-resolved.service";
+
+/// The service whose DNS goes through systemd-resolved when
+/// `/etc/resolv.conf` is the stub, as on Fedora's desktops.
+const NETWORKMANAGER_SERVICE: &str = "NetworkManager.service";
+
+/// Whether systemd-resolved and its stub `/etc/resolv.conf` are still
+/// needed once `network = "networkd"` is gone: `NetworkManager` resolves
+/// through them, so they stay while it is enabled, by `services` (what
+/// `system.lua` asks for) or on the system under `root` (a package's preset,
+/// or by hand). Dropping them would leave the machine without DNS.
+#[must_use]
+pub fn resolver_in_use(root: &Path, services: &BTreeMap<String, bool>) -> bool {
+    resolver_wanted(root, services.get(NETWORKMANAGER_SERVICE).copied())
+}
+
+/// Whether `NetworkManager` is enabled: as `asked` says when `system.lua`
+/// says anything, else as the system under `root` has it (a link in an
+/// `/etc/systemd/system/*.wants` directory).
+fn resolver_wanted(root: &Path, asked: Option<bool>) -> bool {
+    if let Some(enabled) = asked {
+        return enabled;
+    }
+    let Ok(dirs) = fs::read_dir(root.join("etc/systemd/system")) else {
+        return false;
+    };
+    dirs.flatten().any(|dir| {
+        dir.file_name().to_string_lossy().ends_with(".wants")
+            && fs::symlink_metadata(dir.path().join(NETWORKMANAGER_SERVICE))
+                .is_ok()
+    })
 }
 
 /// Writes files under the root, recording what changed.
@@ -793,4 +895,57 @@ fn apply_networkd(w: &mut Writer) -> Result<()> {
     .join("\n");
     w.write(NETWORKD_FILE, &network)?;
     w.symlink("/etc/resolv.conf", RESOLVED_STUB)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Installs a unit file and, when `list` is set, its `ntp-units.d`
+    /// entry under `root`.
+    fn install(root: &Path, unit: &str, list: Option<&str>) {
+        let units = root.join("usr/lib/systemd/system");
+        fs::create_dir_all(&units).expect("unit dir");
+        fs::write(units.join(unit), "").expect("unit");
+        if let Some(list) = list {
+            let dir = root.join("usr/lib/systemd/ntp-units.d");
+            fs::create_dir_all(&dir).expect("list dir");
+            fs::write(dir.join(list), format!("{unit}\n")).expect("list");
+        }
+    }
+
+    #[test]
+    fn ntp_prefers_the_first_listed_installed_service() {
+        let root = tempfile::tempdir().expect("root");
+        install(root.path(), NTP_SERVICE, Some("80-systemd-timesync.list"));
+        install(root.path(), "chronyd.service", Some("50-chrony.list"));
+        let mut on = BTreeMap::new();
+        ntp_services(root.path(), true, &mut on);
+        assert_eq!(on.get("chronyd.service"), Some(&true));
+        assert_eq!(on.get(NTP_SERVICE), Some(&false));
+
+        let mut off = BTreeMap::new();
+        ntp_services(root.path(), false, &mut off);
+        assert_eq!(off.get("chronyd.service"), Some(&false));
+        assert_eq!(off.get(NTP_SERVICE), Some(&false));
+    }
+
+    #[test]
+    fn ntp_falls_back_to_timesyncd() {
+        let root = tempfile::tempdir().expect("root");
+        let mut services = BTreeMap::new();
+        ntp_services(root.path(), true, &mut services);
+        assert_eq!(services.len(), 1);
+        assert_eq!(services.get(NTP_SERVICE), Some(&true));
+
+        // A listed service that is not installed is not used.
+        let dir = root.path().join("usr/lib/systemd/ntp-units.d");
+        fs::create_dir_all(&dir).expect("list dir");
+        fs::write(dir.join("50-chrony.list"), "chronyd.service\n")
+            .expect("list");
+        let mut services = BTreeMap::new();
+        ntp_services(root.path(), true, &mut services);
+        assert_eq!(services.get(NTP_SERVICE), Some(&true));
+        assert!(!services.contains_key("chronyd.service"));
+    }
 }
