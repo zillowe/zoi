@@ -745,6 +745,18 @@ pub enum Network {
     None
 }
 
+impl From<crate::distro::ProfileNetwork> for Network {
+    fn from(network: crate::distro::ProfileNetwork) -> Self {
+        match network {
+            crate::distro::ProfileNetwork::Networkd => Self::Networkd,
+            crate::distro::ProfileNetwork::Networkmanager => {
+                Self::NetworkManager
+            }
+            crate::distro::ProfileNetwork::None => Self::None
+        }
+    }
+}
+
 /// A fixed network configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StaticNetwork {
@@ -823,7 +835,14 @@ impl InstallConfig {
             kernel: None,
             swap: Swap::default(),
             swap_size_gib: None,
-            network: Network::default(),
+            network: distro
+                .default_profile
+                .as_deref()
+                .and_then(|name| distro.profile(name))
+                .or_else(|| distro.profiles.first())
+                .and_then(|p| p.network)
+                .map(Network::from)
+                .unwrap_or_default(),
             profile: distro
                 .default_profile
                 .clone()

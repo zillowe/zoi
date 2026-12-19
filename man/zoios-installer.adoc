@@ -312,6 +312,10 @@ definition. Its keys:
 *id*::
   A short identifier (letters, digits, `-`, `_`), used for the EFI
   directory and boot menu entries.
+*logo*::
+  An image file (SVG or PNG) on the live system: the distribution's logo,
+  for a graphical installer to show (optional; the name is shown
+  without it).
 *base_packages*::
   Packages every installation gets.
 *registries*::

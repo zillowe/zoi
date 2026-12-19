@@ -70,7 +70,8 @@ impl Screen {
 }
 
 /// Where `program` is on `PATH`, as `command -v` finds it.
-fn find_program(program: &str) -> Option<PathBuf> {
+#[must_use]
+pub fn find_program(program: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?
         .to_string_lossy()
         .split(':')
@@ -521,7 +522,8 @@ fn names_under(dir: &Path, suffixes: &[&str]) -> Vec<String> {
 }
 
 /// The console keymaps available.
-fn keymaps() -> Vec<String> {
+#[must_use]
+pub fn keymaps() -> Vec<String> {
     let found =
         names_under(Path::new("/usr/share/kbd/keymaps"), &[".map.gz", ".map"]);
     if found.is_empty() {
@@ -534,7 +536,8 @@ fn keymaps() -> Vec<String> {
 }
 
 /// The locales glibc supports.
-fn locales() -> Vec<String> {
+#[must_use]
+pub fn locales() -> Vec<String> {
     let found: Vec<String> =
         std::fs::read_to_string("/usr/share/i18n/SUPPORTED")
             .unwrap_or_default()
@@ -551,7 +554,8 @@ fn locales() -> Vec<String> {
 }
 
 /// The time zones.
-fn timezones() -> Vec<String> {
+#[must_use]
+pub fn timezones() -> Vec<String> {
     let root = Path::new("/usr/share/zoneinfo");
     let mut zones = vec!["UTC".to_string()];
     for region in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -1298,6 +1302,11 @@ impl Guided<'_> {
                     && let Some(profile) = profiles.get(i)
                 {
                     self.config.profile.clone_from(&profile.name);
+                    // A profile's network (a desktop's NetworkManager)
+                    // replaces the current choice; Network still changes it.
+                    if let Some(network) = profile.network {
+                        self.config.network = Network::from(network);
+                    }
                 }
             }
             Item::Network => {
@@ -1307,7 +1316,13 @@ impl Guided<'_> {
                     "A fixed address".to_string(),
                     "None: set it up after booting".to_string()
                 ];
-                match select(screen, "Network", "", &options, 0)? {
+                let current = match self.config.network {
+                    Network::Networkd => 0,
+                    Network::NetworkManager => 1,
+                    Network::Static(_) => 2,
+                    Network::None => 3
+                };
+                match select(screen, "Network", "", &options, current)? {
                     Some(0) => self.config.network = Network::Networkd,
                     Some(1) => self.config.network = Network::NetworkManager,
                     Some(2) => self.edit_static(screen)?,

@@ -5,6 +5,8 @@
 name: Parlex Linux
 # Used for the bootloader's EFI directory and boot menu entries.
 id: parlex
+# The logo the graphical installer shows (light text, for its dark theme).
+logo: /usr/share/pixmaps/parlex-logo-text-dark.svg
 
 # Always installed.
 base_packages:
@@ -30,6 +32,48 @@ profiles:
     packages:
       - "@core/base:dev"
       - "@core/git"
+  # The desktops, as Fedora's KDE Plasma and Workstation editions install
+  # them (Wayland only). They are networked with NetworkManager, which the
+  # network choice enables, resolving names through systemd-resolved;
+  # chrony keeps the clock (with NTS), kmscon runs on the virtual consoles,
+  # Avahi resolves .local names, and firewalld guards them with the
+  # parlex-desktop zone (Fedora Workstation's rules).
+  - name: plasma
+    description: The KDE Plasma desktop, with LibreOffice and KDE's applications
+    network: networkmanager
+    packages:
+      - "@main/parlex-desktop:plasma"
+    services:
+      - plasmalogin.service
+      # Plasma Setup on the first boot: language, keyboard and time zone
+      # (it skips creating an account when there is one).
+      - plasma-setup.service
+      - chronyd.service
+      - cronie.service
+      - avahi-daemon.service
+      - systemd-resolved.service
+      - firewalld.service
+      - bluetooth.service
+      - cups.socket
+      - power-profiles-daemon.service
+      - kmsconvt@.service
+  - name: gnome
+    description: The GNOME desktop, with LibreOffice and GNOME's applications
+    network: networkmanager
+    packages:
+      - "@main/parlex-desktop:gnome"
+    services:
+      # GDM runs GNOME's first-boot setup itself on a system without users.
+      - gdm.service
+      - chronyd.service
+      - cronie.service
+      - avahi-daemon.service
+      - systemd-resolved.service
+      - firewalld.service
+      - bluetooth.service
+      - cups.socket
+      - power-profiles-daemon.service
+      - kmsconvt@.service
 default_profile: minimal
 
 # The kernels to choose from; the installer asks when there are several.

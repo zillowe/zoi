@@ -29,6 +29,10 @@ pub struct Distro {
     pub name: String,
     /// A short identifier: the bootloader's EFI directory and menu entries.
     pub id: String,
+    /// Its logo, an image file (SVG or PNG) on the live system, for the
+    /// graphical installer; without one, the name is shown instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
     /// Packages every installation gets.
     #[serde(default)]
     pub base_packages: Vec<String>,
@@ -72,7 +76,24 @@ pub struct Profile {
     pub packages: Vec<String>,
     /// systemd units it enables.
     #[serde(default)]
-    pub services: Vec<String>
+    pub services: Vec<String>,
+    /// The network the installed system gets unless the user picks another
+    /// (unset: the installer's default, systemd-networkd).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<ProfileNetwork>
+}
+
+/// How a profile's systems are networked by default.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileNetwork {
+    /// systemd-networkd with DHCP, and iwd for Wi-Fi.
+    Networkd,
+    /// `NetworkManager`, as desktops use it.
+    #[serde(alias = "network_manager")]
+    Networkmanager,
+    /// No network set up.
+    None
 }
 
 /// A kernel the distribution offers.
@@ -308,6 +329,27 @@ mod tests {
         assert_ne!(distro.feature("luks"), [] as [std::string::String; 0]);
         let kernel = distro.chosen_kernel(None).expect("a kernel");
         assert_eq!(kernel.packages, ["@core/linux"]);
+    }
+
+    #[test]
+    fn desktop_profiles_are_networked_with_networkmanager() {
+        let distro = Distro::builtin().expect("distro");
+        for name in ["plasma", "gnome"] {
+            let profile = distro.profile(name).expect("a desktop profile");
+            assert_eq!(profile.network, Some(ProfileNetwork::Networkmanager));
+        }
+        let minimal = distro.profile("minimal").expect("minimal");
+        assert_eq!(minimal.network, None);
+        let config = crate::config::InstallConfig::defaults(&distro);
+        assert_eq!(config.network, crate::config::Network::Networkd);
+
+        let yaml = "name: X\nid: x\nprofiles:\n  - name: desk\n    network: \
+                    networkmanager\ndefault_profile: desk\n";
+        let desk = Distro::parse(yaml).expect("parses");
+        let config = crate::config::InstallConfig::defaults(&desk);
+        assert_eq!(config.network, crate::config::Network::NetworkManager);
+        let bad = "name: X\nid: x\nprofiles:\n  - name: d\n    network: wifi\n";
+        assert!(Distro::parse(bad).is_err());
     }
 
     #[test]
