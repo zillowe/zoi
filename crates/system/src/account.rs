@@ -73,6 +73,16 @@ const SHADOW_MODE: u32 = 0o640;
 /// Permission bits for `/etc/gshadow`.
 const GSHADOW_MODE: u32 = 0o640;
 
+/// Permission bits for `/etc/subuid` and `/etc/subgid`, world-readable as
+/// shadow's tools create them.
+const SUBID_MODE: u32 = 0o644;
+
+/// First subordinate ID handed out (`SUB_UID_MIN` in shadow's `login.defs`).
+const SUB_ID_MIN: u64 = 100_000;
+
+/// Number of subordinate IDs per user (`SUB_UID_COUNT` in `login.defs`).
+const SUB_ID_COUNT: u64 = 65_536;
+
 /// Records what actually changed so the caller can report it.
 #[derive(Debug, Default)]
 pub struct AccountReport {
@@ -1130,9 +1140,88 @@ pub fn apply_accounts_in<S: std::hash::BuildHasher>(
 
     if !dry_run {
         db.save(root)?;
+
+        // Subordinate ID ranges, as `useradd` gives every normal account.
+        // Without them rootless containers (podman, toolbox) cannot map
+        // any IDs besides the user's own.
+        for name in sorted_users.keys() {
+            let Some(entry) = db.find_passwd(name) else {
+                continue;
+            };
+            if entry.uid < FIRST_USER_UID {
+                continue;
+            }
+            let uid_range = ensure_subid(root, "etc/subuid", name)?;
+            let gid_range = ensure_subid(root, "etc/subgid", name)?;
+            if (uid_range || gid_range)
+                && !report.created_users.iter().any(|u| u == *name)
+            {
+                push_unique(&mut report.updated_users, name);
+            }
+        }
     }
 
     Ok(report)
+}
+
+/// Gives `name` a subordinate ID range in `file` (`etc/subuid` or
+/// `etc/subgid` under `root`) when it has none yet.
+///
+/// Follows `useradd`'s defaults from shadow's `login.defs`: the first range
+/// starts at `SUB_ID_MIN`, each range holds `SUB_ID_COUNT` IDs, and a new
+/// range starts after the highest one already handed out. Existing lines are
+/// kept as they are, comments included. Returns whether a range was added.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or written.
+fn ensure_subid(root: &Path, file: &str, name: &str) -> Result<bool> {
+    let path = root.join(file);
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to read {}", path.display()));
+        }
+    };
+
+    let mut next = SUB_ID_MIN;
+    for line in content.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let owner = fields.next().unwrap_or_default();
+        if owner == name {
+            return Ok(false);
+        }
+        let start = fields.next().and_then(|s| s.parse::<u64>().ok());
+        let count = fields.next().and_then(|s| s.parse::<u64>().ok());
+        if let (Some(start), Some(count)) = (start, count) {
+            next = next.max(start.saturating_add(count));
+        }
+    }
+
+    // IDs are 32-bit, and `u32::MAX` itself is the invalid ID (-1).
+    if next.saturating_add(SUB_ID_COUNT) > u64::from(u32::MAX) {
+        return Ok(false);
+    }
+
+    let mut updated = content;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    let updated = format!("{updated}{name}:{next}:{SUB_ID_COUNT}\n");
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create {}", parent.display())
+        })?;
+    }
+    write_file(&path, &updated)?;
+    set_mode(&path, SUBID_MODE)?;
+    Ok(true)
 }
 
 /// Applies only the `users` and `groups` sections of a parsed `system.lua`.
@@ -1390,6 +1479,43 @@ mod tests {
         assert!(
             second.is_empty(),
             "second apply should be a no-op: {second:?}"
+        );
+    }
+
+    #[test]
+    fn apply_gives_users_subordinate_id_ranges() {
+        let root = temp_root();
+        let etc = root.path().join("etc");
+        fs::create_dir_all(&etc).expect("etc");
+        // An existing range: the next one starts after it.
+        fs::write(etc.join("subuid"), "# comment\nbob:100000:65536")
+            .expect("subuid");
+
+        let users = HashMap::from([
+            ("alice".to_string(), cfg(None, None, None)),
+            ("carol".to_string(), cfg(None, None, None))
+        ]);
+        apply_accounts_in(root.path(), &HashMap::new(), &users, false)
+            .expect("apply");
+
+        let subuid = fs::read_to_string(etc.join("subuid")).expect("subuid");
+        assert_eq!(
+            subuid,
+            "# comment\nbob:100000:65536\nalice:165536:65536\ncarol:231072:\
+             65536\n"
+        );
+        let gid_ranges =
+            fs::read_to_string(etc.join("subgid")).expect("subgid");
+        assert_eq!(gid_ranges, "alice:100000:65536\ncarol:165536:65536\n");
+
+        // A second apply leaves the ranges alone.
+        let second =
+            apply_accounts_in(root.path(), &HashMap::new(), &users, false)
+                .expect("second apply");
+        assert!(second.is_empty(), "second apply: {second:?}");
+        assert_eq!(
+            fs::read_to_string(etc.join("subuid")).expect("subuid"),
+            subuid
         );
     }
 
