@@ -158,7 +158,7 @@ junction = { version = "2.1.0", default-features = false, features = [
 ] }
 # No `default-features = false`: the crate has no features (and no
 # dependencies).
-minisign-verify = "0.2.5"
+minisign-verify = "0.3.2"
 mlua = { version = "0.12.3", default-features = false, features = [
     "luau",
     "serde",
@@ -169,7 +169,7 @@ nix = { version = "0.32.0", default-features = false, features = [
     "signal",
     "process",
 ] }
-openssl = { version = "0.10.82", default-features = false, features = [
+openssl = { version = "0.10.83", default-features = false, features = [
     "vendored",
 ] }
 ratatui = { version = "0.30.2", default-features = false, features = [
@@ -213,7 +213,7 @@ zbus = { version = "6.7.0", default-features = false, features = [
     "default-rt",
     "service",
 ] }
-async-io = { version = "2.6.0", default-features = false }
+async-io = { version = "2.7.0", default-features = false }
 zfvm = { version = "0.1.0", default-features = false }
 spdx = { version = "0.13.8", default-features = false }
 tar = { version = "0.4.47", default-features = false, features = ["xattr"] }
