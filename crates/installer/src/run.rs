@@ -5,17 +5,89 @@
 //! [`Runner`], so a dry run lists exactly what an installation would do, and
 //! the log (`/var/log/zoios-installer/install.log`, copied into the installed
 //! system) records it. Secrets passed on standard input are never logged.
+//!
+//! What a runner shows goes to a [`Progress`] sink: by default [`Terminal`],
+//! which prints to standard output (and lets commands write to the
+//! terminal); the graphical installer gives one of its own, which also
+//! receives the commands' output ([`Progress::captures_output`]).
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
 
 /// The directory the installation log is written to on the live system.
 pub const LOG_DIR: &str = "/var/log/zoios-installer";
+
+/// Something an installation shows while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event<'a> {
+    /// A stage begins ([`Runner::stage`]).
+    Stage(&'a str),
+    /// A note about the current stage ([`Runner::note`]).
+    Note(&'a str),
+    /// A command is about to run (or, in a dry run, would): its line.
+    Command(&'a str),
+    /// A line of the (not secret) standard input a command is given.
+    Input(&'a str),
+    /// A file is written (or would be), with its permission bits.
+    Write(&'a Path, u32),
+    /// A file is copied (or would be).
+    Copy(&'a Path, &'a Path),
+    /// A line a command printed, when the sink captures output.
+    Output(&'a str)
+}
+
+/// Where a [`Runner`] shows what it does.
+pub trait Progress: Send {
+    /// Shows `event`; `dry_run` is whether nothing is carried out.
+    fn event(&mut self, event: Event<'_>, dry_run: bool);
+
+    /// Whether commands' output is read and passed on as
+    /// [`Event::Output`] (else it goes to the installer's own standard
+    /// output and error, as on a terminal).
+    fn captures_output(&self) -> bool {
+        false
+    }
+}
+
+/// The terminal: prints each event to standard output.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Terminal;
+
+impl Progress for Terminal {
+    fn event(&mut self, event: Event<'_>, dry_run: bool) {
+        match event {
+            Event::Stage(message) => {
+                println!("{} {message}", "::".bold().blue());
+            }
+            Event::Note(message) => println!("   {message}"),
+            Event::Command(line) => {
+                let prefix = if dry_run { "would run" } else { "$" };
+                println!("   {} {line}", prefix.dimmed());
+            }
+            Event::Input(line) => println!("     {}", line.dimmed()),
+            Event::Write(path, mode) => {
+                let verb = if dry_run { "would write" } else { "write" };
+                println!("   {} {} ({mode:o})", verb.dimmed(), path.display());
+            }
+            Event::Copy(from, to) => {
+                let verb = if dry_run { "would copy" } else { "copy" };
+                println!(
+                    "   {} {} -> {}",
+                    verb.dimmed(),
+                    from.display(),
+                    to.display()
+                );
+            }
+            Event::Output(line) => println!("{line}")
+        }
+    }
+}
 
 /// Runs, or with `dry_run` only shows, the installation's steps.
 pub struct Runner {
@@ -24,7 +96,9 @@ pub struct Runner {
     /// The log file, when one could be opened.
     log: Option<File>,
     /// Where the log is.
-    log_path: Option<PathBuf>
+    log_path: Option<PathBuf>,
+    /// Where what it does is shown.
+    progress: Box<dyn Progress>
 }
 
 /// Quotes `arg` for display, as a shell would need it.
@@ -62,8 +136,17 @@ impl Runner {
         Self {
             dry_run,
             log_path: log.as_ref().and(log_path),
-            log
+            log,
+            progress: Box::new(Terminal)
         }
+    }
+
+    /// This runner, showing what it does on `progress` instead of the
+    /// terminal.
+    #[must_use]
+    pub fn with_progress(mut self, progress: Box<dyn Progress>) -> Self {
+        self.progress = progress;
+        self
     }
 
     /// Whether this is a dry run.
@@ -87,20 +170,19 @@ impl Runner {
 
     /// Announces a stage of the installation.
     pub fn stage(&mut self, message: &str) {
-        println!("{} {message}", "::".bold().blue());
+        self.progress.event(Event::Stage(message), self.dry_run);
         self.log(&format!(":: {message}"));
     }
 
     /// Prints and logs a note.
     pub fn note(&mut self, message: &str) {
-        println!("   {message}");
+        self.progress.event(Event::Note(message), self.dry_run);
         self.log(&format!("   {message}"));
     }
 
     /// Prints and logs the step about to run.
     fn announce(&mut self, line: &str) {
-        let prefix = if self.dry_run { "would run" } else { "$" };
-        println!("   {} {line}", prefix.dimmed());
+        self.progress.event(Event::Command(line), self.dry_run);
         self.log(&format!("$ {line}"));
     }
 
@@ -142,7 +224,7 @@ impl Runner {
         input: &str
     ) -> Result<()> {
         for line in input.lines() {
-            println!("     {}", line.dimmed());
+            self.progress.event(Event::Input(line), self.dry_run);
             self.log(&format!("   < {line}"));
         }
         self.run_inner(program, args, Some(input))
@@ -165,11 +247,27 @@ impl Runner {
         if stdin.is_some() {
             command.stdin(Stdio::piped());
         }
+        let capture = self.progress.captures_output();
+        if capture {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
         let mut child = command
             .spawn()
             .with_context(|| format!("starting {program}"))?;
+        // Read before writing standard input, so a command printing much
+        // first cannot block on a full pipe.
+        let lines = capture.then(|| {
+            let (sender, lines) = mpsc::channel();
+            forward_lines(child.stdout.take(), &sender);
+            forward_lines(child.stderr.take(), &sender);
+            lines
+        });
         if let (Some(secret), Some(mut pipe)) = (stdin, child.stdin.take()) {
             pipe.write_all(secret.as_bytes())?;
+        }
+        // Until both pipes close.
+        for line in lines.into_iter().flatten() {
+            self.progress.event(Event::Output(&line), self.dry_run);
         }
         let status = child.wait()?;
         if status.success() {
@@ -213,8 +311,7 @@ impl Runner {
         contents: &str,
         mode: u32
     ) -> Result<()> {
-        let verb = if self.dry_run { "would write" } else { "write" };
-        println!("   {} {} ({mode:o})", verb.dimmed(), path.display());
+        self.progress.event(Event::Write(path, mode), self.dry_run);
         self.log(&format!("write {} ({mode:o})", path.display()));
         if self.dry_run {
             return Ok(());
@@ -243,13 +340,7 @@ impl Runner {
     ///
     /// Returns an error if it cannot be copied.
     pub fn copy(&mut self, from: &Path, to: &Path) -> Result<()> {
-        let verb = if self.dry_run { "would copy" } else { "copy" };
-        println!(
-            "   {} {} -> {}",
-            verb.dimmed(),
-            from.display(),
-            to.display()
-        );
+        self.progress.event(Event::Copy(from, to), self.dry_run);
         self.log(&format!("copy {} -> {}", from.display(), to.display()));
         if self.dry_run {
             return Ok(());
@@ -261,6 +352,38 @@ impl Runner {
             .with_context(|| format!("copying {}", from.display()))?;
         Ok(())
     }
+}
+
+/// Sends each line `pipe` gives to `sender`, from a thread of its own
+/// (carriage returns, as progress bars print, also end a line).
+fn forward_lines(
+    pipe: Option<impl Read + Send + 'static>,
+    sender: &mpsc::Sender<String>
+) {
+    let Some(pipe) = pipe else {
+        return;
+    };
+    let sender = sender.clone();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&line);
+                    for part in text.split(['\r', '\n']) {
+                        if !part.trim().is_empty()
+                            && sender.send(part.to_string()).is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -305,5 +428,36 @@ mod tests {
             .expect("log");
         assert!(!log.contains("hunter2"), "{log}");
         assert!(runner.run("false", &[]).is_err());
+    }
+
+    /// Records what it is shown.
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Progress for Recorder {
+        fn event(&mut self, event: Event<'_>, dry_run: bool) {
+            if let Ok(mut seen) = self.0.lock() {
+                seen.push(format!("{event:?} {dry_run}"));
+            }
+        }
+
+        fn captures_output(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_progress_sink_sees_stages_commands_and_output() {
+        let seen = std::sync::Arc::default();
+        let mut runner = Runner::new(false, None)
+            .with_progress(Box::new(Recorder(std::sync::Arc::clone(&seen))));
+        runner.stage("Testing");
+        runner
+            .run("sh", &["-c", "echo out; echo err >&2"])
+            .expect("runs");
+        let seen = seen.lock().map(|s| s.join("\n")).unwrap_or_default();
+        assert!(seen.contains("Stage(\"Testing\") false"), "{seen}");
+        assert!(seen.contains("Command(\"sh -c 'echo out; echo err >&2'\")"));
+        assert!(seen.contains("Output(\"out\")"), "{seen}");
+        assert!(seen.contains("Output(\"err\")"), "{seen}");
     }
 }
