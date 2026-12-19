@@ -23,6 +23,9 @@ members = [
     "crates/plugins",
     "crates/daemon",
     "crates/installer",
+    # crates/installer-gui (the graphical installer) is unfinished, so it is
+    # not a member yet: add it here to build it (it needs Wayland, X11,
+    # xkbcommon, fontconfig and freetype development files).
     "crates/system",
     "crates/tests",
     "crates/zoi-rs",
@@ -276,6 +279,14 @@ yescrypt = { version = "0.1.0", default-features = false, features = [
     "getrandom",
 ] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+# The graphical installer's toolkit (GPUI with its component library and
+# Lucide icons), for Wayland and X11. Only zoios-installer-gui uses it.
+gpui-kit = { version = "1.0.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "x11",
+] }
 
 zoi-common = { path = "crates/common", version = "1.37.4" }
 zoi-core = { path = "crates/core", version = "1.37.4" }

@@ -1,0 +1,206 @@
+//! The welcome screen: the language, region and keyboard layout, as
+//! Calamares asks them first. The Language page of the summary shows the
+//! same lists.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::*,
+    px
+};
+
+use crate::app::{Installer, Screen};
+use crate::lang;
+use crate::theme;
+use crate::widgets::{any, button, column, field, label, list_row, panel, row};
+
+impl Installer {
+    /// Sets up the language search.
+    pub fn setup_language_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input("search", "", "Search languages", false, window, cx);
+    }
+
+    /// Adds the keyboard layout select, on `current`.
+    pub fn keymap_choice(&mut self, current: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self
+            .facts
+            .keymaps
+            .iter()
+            .map(|k| (k.clone(), crate::summary::keymap_label(k)))
+            .collect();
+        self.choice("keymap", options, current, true, window, cx);
+    }
+
+    /// The locale being chosen: the configuration's on the welcome screen,
+    /// the draft's on the Language page.
+    fn chosen_locale(&self) -> String {
+        match (&self.screen, &self.draft) {
+            (Screen::Detail(_), Some(draft)) => draft.config.locale.clone(),
+            _ => self.config.locale.clone()
+        }
+    }
+
+    /// The language whose regions are shown.
+    fn shown_language(&self) -> String {
+        match (&self.screen, &self.draft) {
+            (Screen::Detail(_), Some(draft)) => draft.language.clone(),
+            _ => self.welcome_language.clone()
+        }
+    }
+
+    /// Picks `locale`.
+    fn pick_locale(&mut self, locale: String, cx: &mut Context<Self>) {
+        match (&self.screen, &mut self.draft) {
+            (Screen::Detail(_), Some(draft)) => draft.config.locale = locale,
+            _ => self.config.locale = locale
+        }
+        cx.notify();
+    }
+
+    /// Shows the regions of `language`, picking its first locale unless
+    /// the current one is of it.
+    fn pick_language(&mut self, language: &lang::Language, cx: &mut Context<Self>) {
+        let code = language.code.clone();
+        match (&self.screen, &mut self.draft) {
+            (Screen::Detail(_), Some(draft)) => draft.language = code.clone(),
+            _ => self.welcome_language = code.clone()
+        }
+        if lang::split(&self.chosen_locale()).0 != code
+            && let Some(first) = language.locales.first()
+        {
+            self.pick_locale(first.clone(), cx);
+        }
+        cx.notify();
+    }
+
+    /// The two lists: languages (searchable) and the chosen one's regions.
+    pub fn render_language_lists(&mut self, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let languages = lang::languages(&self.facts.locales);
+        let needle = self.value("search", cx).to_lowercase();
+        let shown = self.shown_language();
+        let locale = self.chosen_locale();
+        let language_rows: Vec<AnyElement> = languages
+            .iter()
+            .filter(|l| {
+                needle.is_empty()
+                    || l.english.to_lowercase().contains(&needle)
+                    || l.native.to_lowercase().contains(&needle)
+                    || l.code.starts_with(&needle)
+            })
+            .map(|language| {
+                let picked = language.clone();
+                list_row(
+                    SharedString::from(format!("language-{}", language.code)),
+                    language.native.clone(),
+                    if language.native == language.english {
+                        String::new()
+                    } else {
+                        language.english.clone()
+                    },
+                    language.code == shown
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_language(&picked, cx)))
+                .into_any_element()
+            })
+            .collect();
+        let regions: Vec<AnyElement> = languages
+            .iter()
+            .find(|l| l.code == shown)
+            .map(|l| l.locales.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|code| {
+                let picked = code.clone();
+                list_row(
+                    SharedString::from(format!("locale-{code}")),
+                    lang::region_label(&code),
+                    code.clone(),
+                    code == locale
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_locale(picked.clone(), cx)))
+                .into_any_element()
+            })
+            .collect();
+        row()
+            .gap(px(12.))
+            .h(px(height))
+            .child(
+                panel()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(div().p(px(10.)).child(self.text_field("search")))
+                    .child(
+                        div()
+                            .id("languages")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(language_rows)
+                    )
+            )
+            .child(
+                panel()
+                    .flex_grow(1.15)
+                    .flex_basis(px(0.))
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(div().pt(px(12.)).px(px(14.)).pb(px(8.)).child(label("Region and format")))
+                    .child(
+                        div()
+                            .id("regions")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(regions)
+                    )
+            )
+            .into_any_element()
+    }
+
+    /// The welcome screen.
+    pub fn render_welcome(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+        let name = self.distro().name.clone();
+        let content = column()
+            .child(Self::heading(
+                format!("Welcome to {name}"),
+                "Choose the language for the installation and the new system. Everything can be changed later in the summary."
+            ))
+            .when_some(self.options.warning.clone(), |c, warning| {
+                c.child(div().mt(px(12.)).child(crate::widgets::note_line(
+                    IconName::TriangleAlert,
+                    theme::warning_text(),
+                    warning
+                )))
+            })
+            .child(div().mt(px(20.)).child(self.render_language_lists(390., cx)))
+            .child(
+                row()
+                    .mt(px(14.))
+                    .gap(px(12.))
+                    .items_end()
+                    .child(div().w(px(330.)).child(field("Keyboard layout", self.select_field("keymap"))))
+                    .child(div().flex_1().child(field("Try your keyboard", self.text_field("try"))))
+            )
+            .into_any_element();
+        let footer = Self::footer(
+            Self::footer_note(
+                IconName::Info,
+                theme::muted_foreground(),
+                "The live system switches to this keyboard layout right away."
+            ),
+            vec![
+                any(button("quit", "Quit").on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
+                any(button("continue", "Continue")
+                    .primary()
+                    .icon_after(IconName::ChevronRight)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_hub(cx)))),
+            ]
+        );
+        (content, footer)
+    }
+}

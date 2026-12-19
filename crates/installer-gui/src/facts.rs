@@ -1,0 +1,245 @@
+//! What the installer knows about the machine: its disks, keymaps,
+//! locales, firmware and so on.
+//!
+//! Everything is read once at start-up ([`Facts::detect`]), except what
+//! needs a disk chosen first (its partition table, the checks before
+//! installing), which goes through functions held here. Tests build
+//! [`Facts`] by hand ([`Facts::fake`]), so every screen can be shown
+//! without disks or root.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use zoi_system::secure_boot::SecureBootState;
+use zoios_installer::beside::DiskDetails;
+use zoios_installer::config::InstallConfig;
+use zoios_installer::disk::Disk;
+use zoios_installer::distro::Distro;
+use zoios_installer::offline::Candidate;
+use zoios_installer::review::Machine;
+
+/// Reads a disk's partition table and EFI system partition.
+pub type InspectFn = dyn Fn(&str) -> Result<DiskDetails, String> + Send + Sync;
+
+/// Looks at the machine for the checks before installing a configuration.
+pub type MachineFn = dyn Fn(&InstallConfig) -> Machine + Send + Sync;
+
+/// Finds offline package sets.
+pub type OfflineFn = dyn Fn() -> Vec<Candidate> + Send + Sync;
+
+/// Reads the live system's network and power.
+pub type StatusFn = dyn Fn() -> LiveStatus + Send + Sync;
+
+/// A disk an installation can go to, with what it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskInfo {
+    /// The disk.
+    pub disk: Disk,
+    /// What is on it, for people (`ntfs Windows, vfat SYSTEM`), or empty.
+    pub holds: String
+}
+
+/// The live system's network and power, shown at the foot of the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveStatus {
+    /// The network (`Wired · connected`).
+    pub network: String,
+    /// Whether a network is connected.
+    pub online: bool,
+    /// The power (`AC power`, `Battery 80 %`).
+    pub power: String,
+    /// Whether it runs on battery.
+    pub on_battery: bool
+}
+
+/// What the installer knows about this machine.
+#[derive(Clone)]
+pub struct Facts {
+    /// It started with UEFI.
+    pub uefi: bool,
+    /// The installer runs as root.
+    pub root: bool,
+    /// The disks an installation can go to.
+    pub disks: Vec<DiskInfo>,
+    /// The console keymaps.
+    pub keymaps: Vec<String>,
+    /// The locales.
+    pub locales: Vec<String>,
+    /// The time zones.
+    pub timezones: Vec<String>,
+    /// The network interfaces.
+    pub interfaces: Vec<String>,
+    /// The firmware packages this machine needs.
+    pub firmware: Vec<String>,
+    /// RAM in KiB.
+    pub memory_kib: u64,
+    /// The firmware's Secure Boot state.
+    pub secure_boot: SecureBootState,
+    /// The live system's release (`1.1 Beta`), from `/etc/os-release`.
+    pub release: String,
+    /// Reads a disk's partition table.
+    pub inspect: Arc<InspectFn>,
+    /// Looks at the machine for the checks before installing.
+    pub machine: Arc<MachineFn>,
+    /// Finds offline package sets.
+    pub offline: Arc<OfflineFn>,
+    /// Reads the network and power.
+    pub status: Arc<StatusFn>
+}
+
+impl std::fmt::Debug for Facts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Facts")
+            .field("uefi", &self.uefi)
+            .field("root", &self.root)
+            .field("disks", &self.disks)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the filesystems in `lsblk -J -l -o PATH,FSTYPE,LABEL` of a disk
+/// are, for people.
+fn holds(device: &str) -> String {
+    let Ok(json) = zoios_installer::run::Runner::query(
+        "lsblk",
+        &["-J", "-l", "-o", "PATH,FSTYPE,LABEL", device]
+    ) else {
+        return String::new();
+    };
+    let found = zoios_installer::beside::parse_filesystems(&json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, fstype, _)| !fstype.is_empty())
+        .map(|(_, fstype, label)| {
+            if label.is_empty() {
+                fstype
+            } else {
+                format!("{fstype} {label}")
+            }
+        })
+        .collect::<Vec<_>>();
+    found.join(", ")
+}
+
+/// The `VERSION` of `/etc/os-release` (else the installer's version).
+fn release() -> String {
+    std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                line.strip_prefix("VERSION=")
+                    .map(|v| v.trim_matches('"').to_string())
+            })
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// Reads a one-line file of `/sys`.
+fn sys(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// The network and power of the live system, from `/sys`.
+#[must_use]
+pub fn live_status() -> LiveStatus {
+    let mut wired = false;
+    let mut wireless = false;
+    for entry in std::fs::read_dir("/sys/class/net").into_iter().flatten() {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if entry.file_name() == "lo"
+            || sys(&path.join("operstate")).as_deref() != Some("up")
+        {
+            continue;
+        }
+        if path.join("wireless").exists() {
+            wireless = true;
+        } else if path.join("device").exists() {
+            wired = true;
+        }
+    }
+    let network = match (wired, wireless) {
+        (true, _) => "Wired · connected",
+        (false, true) => "Wi-Fi · connected",
+        (false, false) => "Not connected"
+    };
+    let mut on_mains = None;
+    let mut battery = None;
+    for entry in std::fs::read_dir("/sys/class/power_supply")
+        .into_iter()
+        .flatten()
+    {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        match sys(&path.join("type")).as_deref() {
+            Some("Mains") => {
+                on_mains = Some(
+                    on_mains.unwrap_or(false)
+                        || sys(&path.join("online")).as_deref() == Some("1")
+                );
+            }
+            Some("Battery") => {
+                battery = sys(&path.join("capacity"))
+                    .and_then(|c| c.parse::<u8>().ok());
+            }
+            _ => {}
+        }
+    }
+    let (power, on_battery) = match (on_mains, battery) {
+        (Some(false), Some(level)) => (format!("Battery {level} %"), true),
+        (_, Some(level)) => (format!("AC power · battery {level} %"), false),
+        _ => ("AC power".to_string(), false)
+    };
+    LiveStatus {
+        network: network.to_string(),
+        online: wired || wireless,
+        power,
+        on_battery
+    }
+}
+
+impl Facts {
+    /// Looks at this machine, for an installation of `distro` into
+    /// `target`.
+    #[must_use]
+    pub fn detect(distro: &Distro, target: &Path) -> Self {
+        let uefi = zoios_installer::hardware::uefi();
+        let disks = zoios_installer::disk::list_disks()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|disk| DiskInfo {
+                holds: holds(&disk.path),
+                disk
+            })
+            .collect();
+        let target: PathBuf = target.to_path_buf();
+        let offline_target = target.clone();
+        Self {
+            uefi,
+            root: zoi_core::utils::is_effective_root(),
+            disks,
+            keymaps: zoios_installer::tui::keymaps(),
+            locales: zoios_installer::tui::locales(),
+            timezones: zoios_installer::tui::timezones(),
+            interfaces: zoios_installer::hardware::interfaces(),
+            firmware: zoios_installer::hardware::detect_firmware(distro),
+            memory_kib: zoios_installer::hardware::memory_kib(),
+            secure_boot: zoi_system::secure_boot::firmware_state(),
+            release: release(),
+            inspect: Arc::new(|device| {
+                zoios_installer::beside::inspect(device, true)
+                    .map_err(|e| format!("{e:#}"))
+            }),
+            machine: Arc::new(move |config| {
+                Machine::detect(uefi, &target).with_disk_details(config)
+            }),
+            offline: Arc::new(move || {
+                zoios_installer::offline::detect(&offline_target)
+            }),
+            status: Arc::new(live_status)
+        }
+    }
+}

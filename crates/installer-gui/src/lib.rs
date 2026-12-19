@@ -1,0 +1,282 @@
+//! zoios-installer-gui: the graphical installer for `ZoiOS` distributions
+//! such as Parlex Linux.
+//!
+//! It asks what `zoios-installer` (the TUI) asks, laid out as Calamares and
+//! Anaconda lay it out: a sidebar of stages, a summary of every choice as
+//! tiles, a detail page per choice, a review with the disk's name typed to
+//! confirm, a countdown, the installation's progress and log, and what to
+//! do after. Everything it decides with is the installer library
+//! (`zoios-installer`): the configuration, its checks, the review and the
+//! installation itself, which runs in-process on a thread of its own.
+
+pub mod app;
+pub mod facts;
+pub mod lang;
+pub mod pages;
+pub mod summary;
+pub mod system;
+pub mod testing;
+pub mod theme;
+pub mod widgets;
+pub mod worker;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::Parser;
+use gpui_kit::{
+    AppContext, AssetSource, Bounds, SharedString, TitlebarOptions,
+    WindowBounds, WindowDecorations, WindowOptions, px, size
+};
+use zoios_installer::config::{
+    CREDS_KEY_ENV, Credentials, InstallConfig, read_credentials, read_json
+};
+use zoios_installer::distro::Distro;
+
+use crate::app::{Installer, Options};
+use crate::facts::Facts;
+
+/// The Lucide icons the installer draws, embedded (the component library
+/// embeds only its own).
+mod icons {
+    #![allow(missing_docs, clippy::missing_docs_in_private_items)]
+    gpui_kit::assets::icon_assets!(
+    pub InstallerIcons,
+    [
+        ArrowLeft,
+        BatteryFull,
+        BatteryMedium,
+        Boxes,
+        Check,
+        ChevronDown,
+        ChevronRight,
+        ChevronUp,
+        ChevronsUpDown,
+        CircleAlert,
+        CircleCheck,
+        CircleX,
+        Clock,
+        Cpu,
+        Download,
+        HardDrive,
+        HardDriveDownload,
+        Info,
+        KeyRound,
+        Keyboard,
+        Languages,
+        Layers,
+        LayoutDashboard,
+        LoaderCircle,
+        Lock,
+        LockKeyhole,
+        LogOut,
+        MemoryStick,
+        Network,
+        Package,
+        Plus,
+        Power,
+        RotateCcw,
+        Save,
+        Search,
+        Settings,
+        Shield,
+        ShieldCheck,
+        SquareTerminal,
+        Terminal,
+        Trash,
+        TriangleAlert,
+        Usb,
+        User,
+        UserPlus,
+        Wifi,
+        WifiOff,
+        X
+    ]
+);
+}
+
+pub use icons::InstallerIcons;
+
+/// The installer's assets: its icons, then the component library's.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = InstallerIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(InstallerIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+/// Install a `ZoiOS` distribution, graphically.
+#[derive(Parser, Debug, Clone)]
+#[command(name = "zoios-installer-gui", version, about, long_about = None)]
+pub struct Args {
+    /// A configuration to start from (zoios-install.json), a path or URL
+    #[arg(long, value_name = "FILE|URL")]
+    pub config: Option<String>,
+
+    /// Credentials to start from (zoios-credentials.json), a path or URL
+    #[arg(long, value_name = "FILE|URL")]
+    pub creds: Option<String>,
+
+    /// The password of an encrypted --creds file (default:
+    /// `$ZOIOS_CREDS_DECRYPTION_KEY`, else asked)
+    #[arg(long, value_name = "PASSWORD")]
+    pub creds_decryption_key: Option<String>,
+
+    /// Show every step of the installation without changing anything
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Offer choices most installations do not need
+    #[arg(long)]
+    pub advanced: bool,
+
+    /// The distribution definition to use (default:
+    /// /etc/zoios-installer/distro.yaml, /usr/share/zoios-installer/distro.
+    /// yaml, or the built-in Parlex Linux)
+    #[arg(long, value_name = "FILE")]
+    pub distro: Option<PathBuf>,
+
+    /// Where the new system is mounted while installing
+    #[arg(long, value_name = "DIR", default_value = "/mnt")]
+    pub target: PathBuf,
+
+    /// The zoi binary to run (default: $ZOI, or zoi from PATH)
+    #[arg(long, value_name = "PATH")]
+    pub zoi: Option<String>,
+
+    /// Where "Save configuration" writes by default
+    #[arg(long, value_name = "DIR")]
+    pub save_dir: Option<PathBuf>
+}
+
+/// What starting with `args` gives: the options, the configuration and
+/// credentials, and an encrypted credentials file still to open.
+///
+/// # Errors
+///
+/// Returns an error if the distribution or a configuration file cannot be
+/// read.
+pub fn prepare(args: &Args) -> Result<(Options, InstallConfig, Credentials, Option<String>)> {
+    let (distro, source) = Distro::load(args.distro.as_deref())?;
+    let config = match &args.config {
+        Some(source) => read_json::<InstallConfig>(source)?,
+        None => InstallConfig::defaults(&distro)
+    };
+    let mut sealed = None;
+    let credentials = match &args.creds {
+        Some(source) => {
+            let key = args
+                .creds_decryption_key
+                .clone()
+                .or_else(|| std::env::var(CREDS_KEY_ENV).ok());
+            let mut asked = false;
+            let read = read_credentials(source, key.as_deref(), &mut |_| {
+                asked = true;
+                Ok(None)
+            });
+            match read {
+                Ok(credentials) => credentials,
+                // Asked for in the window.
+                Err(_) if asked => {
+                    sealed = Some(source.clone());
+                    Credentials::default()
+                }
+                Err(e) => return Err(e)
+            }
+        }
+        None => Credentials::default()
+    };
+    let warning = (!config.distro.is_empty() && config.distro != distro.id).then(|| {
+        format!(
+            "This configuration was made for '{}', not {} ('{}').",
+            config.distro, distro.name, distro.id
+        )
+    });
+    let save_dir = args
+        .save_dir
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let zoi = args
+        .zoi
+        .clone()
+        .or_else(|| std::env::var("ZOI").ok())
+        .unwrap_or_else(|| "zoi".to_string());
+    let options = Options {
+        distro,
+        distro_source: source,
+        advanced: args.advanced,
+        dry_run: args.dry_run,
+        target: args.target.clone(),
+        save_dir,
+        zoi,
+        warning,
+        live: true
+    };
+    Ok((options, config, credentials, sealed))
+}
+
+/// Opens the installer window and runs until it is closed.
+///
+/// # Errors
+///
+/// Returns an error if the distribution or a configuration cannot be read.
+pub fn run(args: &Args) -> Result<()> {
+    let (options, mut config, credentials, sealed) = prepare(args)?;
+    let facts = Facts::detect(&options.distro, &options.target);
+    // Firmware in setup mode is an offer to enroll this machine's keys.
+    if config.secure_boot.is_none()
+        && facts.uefi
+        && options.distro.features.contains_key("secureboot")
+        && facts.secure_boot == zoi_system::secure_boot::SecureBootState::SetupMode
+    {
+        config.secure_boot = Some(zoios_installer::config::SecureBootSetup::default());
+    }
+    let title = format!("Install {}", options.distro.name);
+    gpui_kit::application().with_assets(Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        theme::install(cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let window = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(1100.), px(720.))),
+            window_decorations: Some(WindowDecorations::Server),
+            app_id: Some("zoios-installer-gui".to_string()),
+            ..Default::default()
+        };
+        gpui_kit::open_window(window, cx, move |window, cx| {
+            cx.new(|cx| {
+                let mut installer = Installer::new(options, facts, config, credentials, window, cx);
+                if let Some(source) = sealed {
+                    installer.ask_credentials_password(source, window, cx);
+                }
+                installer
+            })
+        })
+        .detach();
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+    });
+    Ok(())
+}

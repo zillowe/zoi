@@ -1,0 +1,40 @@
+[package]
+name = "zoios-installer-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Graphical installer for ZoiOS distributions such as Parlex Linux"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+publish = false
+
+[lib]
+name = "zoios_installer_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zoios-installer-gui"
+path = "src/main.rs"
+
+[[test]]
+name = "screens"
+path = "tests/screens.rs"
+harness = false
+
+[lints]
+workspace = true
+
+[dependencies]
+zoios-installer.workspace = true
+zoi-core.workspace = true
+zoi-system.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+gpui-kit.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

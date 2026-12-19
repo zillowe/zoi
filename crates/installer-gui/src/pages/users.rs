@@ -1,0 +1,507 @@
+//! User settings: the root account, user accounts and custom commands.
+
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::{
+    AnyElement, Context, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::*, px
+};
+use zoios_installer::config::{User, valid_username};
+use zoios_installer::strength::strength;
+
+use crate::app::{Installer, Screen};
+use crate::pages::destination::strength_look;
+use crate::summary::Page;
+use crate::theme;
+use crate::widgets::{
+    Tone, badge, button, check_row, column, error_line, field, hint, label,
+    meter, panel, radio_card, row
+};
+
+/// What the password fields say: the strength meter, a mismatch, and a
+/// weak password's warning.
+fn password_feedback(id: &str, first: &str, second: &str, account: Option<&str>) -> AnyElement {
+    if first.is_empty() && second.is_empty() {
+        return div().into_any_element();
+    }
+    let level = strength(first, account);
+    let (text, color, fill) = strength_look(level);
+    column()
+        .gap(px(8.))
+        .child(
+            row()
+                .items_center()
+                .gap(px(10.))
+                .child(div().flex_1().child(meter(fill, color, 6.)))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id}-strength")))
+                        .aria_label(text)
+                        .text_size(px(12.5))
+                        .text_color(color)
+                        .child(text)
+                        .test_support()
+                )
+        )
+        .when(!second.is_empty() && first != second, |c| {
+            c.child(error_line(SharedString::from(format!("{id}-mismatch")), "The two passwords differ."))
+        })
+        .when(level.is_weak() && !first.is_empty(), |c| {
+            c.child(hint(format!(
+                "This password is {}: it is short, common or easy to guess. You can still use it.",
+                level.label()
+            )))
+        })
+        .into_any_element()
+}
+
+/// The password typed in `first` and `second`, checked: `Ok(None)` when
+/// both are empty.
+fn typed(first: &str, second: &str) -> Result<Option<String>, String> {
+    if first.is_empty() && second.is_empty() {
+        return Ok(None);
+    }
+    if first != second {
+        return Err("The two passwords differ.".to_string());
+    }
+    Ok(Some(first.to_string()))
+}
+
+/// Hashes `password` for the shadow file.
+fn hash(password: &str) -> Result<String, String> {
+    zoi_system::secret::hash_password(password).map_err(|e| format!("{e:#}"))
+}
+
+impl Installer {
+    /// Sets up a user settings page.
+    pub fn setup_users(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        match page {
+            Page::Root | Page::Users => {
+                self.input("root1", "", "Root password", true, window, cx);
+                self.input("root2", "", "Repeat it", true, window, cx);
+                if page == Page::Users {
+                    self.input("user-name", "", "Login name", false, window, cx);
+                    self.input("user-pass1", "", "Password", true, window, cx);
+                    self.input("user-pass2", "", "Repeat it", true, window, cx);
+                    self.input("user-groups", "", "Add groups: video audio input", false, window, cx);
+                    let first = (!self.config.users.is_empty()).then_some(0);
+                    self.load_user(first, window, cx);
+                }
+            }
+            _ => self.input("command", "", "systemctl enable fstrim.timer", false, window, cx)
+        }
+    }
+
+    /// Shows user `index` (or a new one) in the editor.
+    fn load_user(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let user = index.and_then(|i| self.draft.as_ref().and_then(|d| d.config.users.get(i).cloned()));
+        let (name, groups, admin) = user
+            .map_or_else(|| (String::new(), "video audio".to_string(), true), |u| (u.name, u.groups.join(" "), u.sudo));
+        self.set_value("user-name", &name, window, cx);
+        self.set_value("user-pass1", "", window, cx);
+        self.set_value("user-pass2", "", window, cx);
+        self.set_value("user-groups", &groups, window, cx);
+        if let Some(draft) = &mut self.draft {
+            draft.user = index;
+            draft.admin = admin;
+        }
+        cx.notify();
+    }
+
+    /// Keeps the user in the editor in the draft. Nothing is kept from an
+    /// untouched new user.
+    fn apply_user(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let name = self.value("user-name", cx).trim().to_string();
+        let first = self.value("user-pass1", cx);
+        let second = self.value("user-pass2", cx);
+        let groups: Vec<String> = self.value("user-groups", cx).split_whitespace().map(String::from).collect();
+        let Some(draft) = &mut self.draft else { return Ok(()) };
+        let index = draft.user;
+        if index.is_none() && name.is_empty() && first.is_empty() && second.is_empty() {
+            return Ok(());
+        }
+        if !valid_username(&name) || name == "root" {
+            return Err(format!(
+                "'{name}' is not a user name to add: it starts with a lowercase letter or _ and holds only lowercase letters, digits, _ or -."
+            ));
+        }
+        if draft.config.users.iter().enumerate().any(|(i, u)| u.name == name && Some(i) != index) {
+            return Err(format!("There is already a user named {name}."));
+        }
+        if let Some(bad) = groups.iter().find(|g| !valid_username(g)) {
+            return Err(format!("'{bad}' is not a group name."));
+        }
+        let password = typed(&first, &second)?;
+        let old = index.and_then(|i| draft.config.users.get(i).cloned());
+        let old_hash = old.as_ref().and_then(|u| draft.credentials.users.get(&u.name).cloned());
+        let hashed = match (password, old_hash) {
+            (Some(password), _) => hash(&password)?,
+            (None, Some(hash)) => hash,
+            (None, None) => return Err(format!("Type a password for {name}, twice.")),
+        };
+        if let Some(old) = &old {
+            draft.credentials.users.remove(&old.name);
+        }
+        draft.credentials.users.insert(name.clone(), hashed);
+        let user = User {
+            name,
+            sudo: draft.admin,
+            shell: old.and_then(|u| u.shell),
+            groups
+        };
+        match index.and_then(|i| draft.config.users.get_mut(i)) {
+            Some(slot) => *slot = user,
+            None => {
+                draft.config.users.push(user);
+                draft.user = Some(draft.config.users.len() - 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Switches the editor to user `index` (or a new one), keeping the
+    /// current one first.
+    fn switch_user(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        match self.apply_user(cx) {
+            Ok(()) => {
+                self.notice = None;
+                self.load_user(index, window, cx);
+            }
+            Err(e) => {
+                self.notice = Some(e);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Removes the user in the editor.
+    fn remove_user(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = &mut self.draft
+            && let Some(index) = draft.user
+            && index < draft.config.users.len()
+        {
+            let removed = draft.config.users.remove(index);
+            draft.credentials.users.remove(&removed.name);
+        }
+        let first = self.draft.as_ref().and_then(|d| (!d.config.users.is_empty()).then_some(0));
+        self.load_user(first, window, cx);
+    }
+
+    /// The root account radios, with its password fields when it gets one.
+    fn root_choice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = &self.draft else {
+            return div().into_any_element();
+        };
+        let set = draft.root_password;
+        let has_hash = draft.credentials.root_password_hash.is_some();
+        let first = self.value("root1", cx);
+        let second = self.value("root2", cx);
+        column()
+            .gap(px(8.))
+            .child(
+                radio_card("root-lock", "Lock root", "Administer the system with sudo.", !set)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = &mut this.draft {
+                            d.root_password = false;
+                        }
+                        cx.notify();
+                    }))
+            )
+            .child(
+                radio_card("root-set", "Set a root password", "Root can log in with a password.", set)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = &mut this.draft {
+                            d.root_password = true;
+                        }
+                        cx.notify();
+                    }))
+            )
+            .when(set, |c| {
+                c.child(self.text_field("root1"))
+                    .child(self.text_field("root2"))
+                    .child(password_feedback("root", &first, &second, Some("root")))
+                    .when(has_hash && first.is_empty(), |c| c.child(hint("A password is set; leave these empty to keep it.")))
+            })
+            .into_any_element()
+    }
+
+    /// Keeps the root account's choice.
+    fn apply_root(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let first = self.value("root1", cx);
+        let second = self.value("root2", cx);
+        let Some(draft) = &mut self.draft else { return Ok(()) };
+        if !draft.root_password {
+            draft.credentials.root_password_hash = None;
+            return Ok(());
+        }
+        match typed(&first, &second)? {
+            Some(password) => draft.credentials.root_password_hash = Some(hash(&password)?),
+            None if draft.credentials.root_password_hash.is_some() => {}
+            None => return Err("Type the root password, twice.".to_string())
+        }
+        Ok(())
+    }
+
+    /// Draws a user settings page.
+    pub fn render_users(&mut self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+        match page {
+            Page::Root => column()
+                .child(Self::heading("Root account", "The system administrator's account."))
+                .child(div().mt(px(18.)).w(px(460.)).child(self.root_choice(cx)))
+                .into_any_element(),
+            Page::Users => self.render_user_page(cx),
+            _ => self.render_commands(cx)
+        }
+    }
+
+    /// The users page.
+    fn render_user_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = &self.draft else {
+            return div().into_any_element();
+        };
+        let selected = draft.user;
+        let admin = draft.admin;
+        let users: Vec<AnyElement> = draft
+            .config
+            .users
+            .iter()
+            .enumerate()
+            .map(|(i, user)| {
+                let on = selected == Some(i);
+                let initial = user.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                row()
+                    .id(SharedString::from(format!("user-{i}")))
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(theme::separator())
+                    .cursor_pointer()
+                    .when(on, |r| r.bg(theme::primary_tint(0.16)).border_l(px(3.)).border_color(theme::primary()).pl(px(9.)))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .size(px(28.))
+                                    .rounded_full()
+                                    .bg(theme::primary())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(theme::white())
+                                    .child(initial)
+                            )
+                            .child(div().text_size(px(13.5)).child(user.name.clone()))
+                    )
+                    .when(user.sudo, |r| r.child(badge("sudo", Tone::Neutral)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.switch_user(Some(i), window, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        let first = self.value("user-pass1", cx);
+        let second = self.value("user-pass2", cx);
+        let name = self.value("user-name", cx);
+        let name_ok = name.trim().is_empty() || (valid_username(name.trim()) && name.trim() != "root");
+        let left = panel()
+            .w(px(300.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(div().pt(px(12.)).px(px(14.)).pb(px(6.)).child(label("Users")))
+            .children(users)
+            .when(selected.is_none() && !name.trim().is_empty(), |p| {
+                p.child(
+                    row()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(10.))
+                        .items_center()
+                        .bg(theme::primary_tint(0.16))
+                        .text_size(px(13.5))
+                        .child(name.trim().to_string())
+                        .child(badge("new", Tone::New))
+                )
+            })
+            .child(
+                div().p(px(10.)).child(
+                    button("add-user", "Add a user")
+                        .icon(IconName::UserPlus)
+                        .full_width()
+                        .on_click(cx.listener(|this, _, window, cx| this.switch_user(None, window, cx)))
+                )
+            )
+            .child(
+                column()
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .px(px(14.))
+                    .py(px(12.))
+                    .gap(px(8.))
+                    .child(label("Root account"))
+                    .child(self.root_choice(cx))
+            );
+        let editor = panel()
+            .flex_1()
+            .min_w_0()
+            .p(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                column()
+                    .gap(px(6.))
+                    .child(field("User name", self.text_field("user-name")))
+                    .child(if name_ok {
+                        hint("Lowercase letters, digits, _ and -.").into_any_element()
+                    } else {
+                        error_line("user-name-error", format!("'{}' is not a user name to add.", name.trim())).into_any_element()
+                    })
+            )
+            .child(
+                row()
+                    .gap(px(12.))
+                    .child(div().flex_1().child(field("Password", self.text_field("user-pass1"))))
+                    .child(div().flex_1().child(field("Confirm password", self.text_field("user-pass2"))))
+            )
+            .child(password_feedback("user", &first, &second, Some(name.trim())))
+            .when(selected.is_some() && first.is_empty(), |c| c.child(hint("Leave the password empty to keep it.")))
+            .child(
+                check_row("admin", "Administrator", "May use sudo (member of wheel).", admin).on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(d) = &mut this.draft {
+                        d.admin = !d.admin;
+                    }
+                    cx.notify();
+                }))
+            )
+            .child(
+                column()
+                    .gap(px(6.))
+                    .child(field("Other groups", self.text_field("user-groups")))
+                    .child(hint("Space-separated. A group no package creates is created."))
+            )
+            .when(selected.is_some(), |c| {
+                c.child(
+                    row().child(
+                        button("remove-user", "Remove this user")
+                            .ghost()
+                            .icon(IconName::Trash)
+                            .on_click(cx.listener(|this, _, window, cx| this.remove_user(window, cx)))
+                    )
+                )
+            });
+        column()
+            .child(Self::heading(
+                "User creation",
+                "The accounts on the new system. At least one administrator (or a root password) is needed."
+            ))
+            .child(row().mt(px(18.)).gap(px(14.)).items_start().child(left).child(editor))
+            .into_any_element()
+    }
+
+    /// The custom commands page.
+    fn render_commands(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = &self.draft else {
+            return div().into_any_element();
+        };
+        let rows: Vec<AnyElement> = draft
+            .config
+            .custom_commands
+            .iter()
+            .enumerate()
+            .map(|(i, command)| {
+                row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(theme::separator())
+                    .child(div().flex_1().min_w_0().truncate().font_family("monospace").text_size(px(12.5)).child(command.clone()))
+                    .child(
+                        button(SharedString::from(format!("remove-command-{i}")), "Remove")
+                            .ghost()
+                            .icon(IconName::Trash)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(d) = &mut this.draft
+                                    && i < d.config.custom_commands.len()
+                                {
+                                    d.config.custom_commands.remove(i);
+                                }
+                                cx.notify();
+                            }))
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        column()
+            .child(Self::heading(
+                "Custom commands",
+                "Run in order inside the new system, as root, once it is installed."
+            ))
+            .child(
+                panel()
+                    .mt(px(18.))
+                    .when(rows.is_empty(), |p| {
+                        p.child(div().px(px(12.)).py(px(10.)).text_size(px(13.)).text_color(theme::muted_foreground()).child("No commands."))
+                    })
+                    .children(rows)
+            )
+            .child(
+                row()
+                    .mt(px(12.))
+                    .gap(px(10.))
+                    .items_end()
+                    .child(div().flex_1().child(field("Add a command", self.text_field("command"))))
+                    .child(
+                        button("add-command", "Add")
+                            .icon(IconName::Plus)
+                            .on_click(cx.listener(|this, _, window, cx| this.add_command(window, cx)))
+                    )
+            )
+            .child(div().mt(px(6.)).child(hint("A shell command line, such as: systemctl enable fstrim.timer")))
+            .into_any_element()
+    }
+
+    /// Adds the command typed.
+    pub fn add_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != Screen::Detail(Page::Commands) {
+            return;
+        }
+        let command = self.value("command", cx).trim().to_string();
+        if command.is_empty() {
+            return;
+        }
+        if let Some(d) = &mut self.draft {
+            d.config.custom_commands.push(command);
+        }
+        self.set_value("command", "", window, cx);
+        cx.notify();
+    }
+
+    /// Keeps a user settings page.
+    pub fn commit_users(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let _ = window;
+        match page {
+            Page::Root => self.apply_root(cx),
+            Page::Users => {
+                self.apply_user(cx)?;
+                self.apply_root(cx)
+            }
+            _ => {
+                let command = self.value("command", cx).trim().to_string();
+                if !command.is_empty()
+                    && let Some(d) = &mut self.draft
+                {
+                    d.config.custom_commands.push(command);
+                }
+                Ok(())
+            }
+        }
+    }
+}

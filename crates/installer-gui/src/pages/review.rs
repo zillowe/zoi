@@ -1,0 +1,445 @@
+//! Review: what the installation will do, part by part ([`review::review`]),
+//! the machine's checks ([`review::preflight`]), the disk's name typed to
+//! confirm, and the countdown before the disks are written.
+
+use std::time::Duration;
+
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::{
+    AnyElement, Context, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::*, px
+};
+use zoios_installer::review::{self, Destruction, Review, Section, Severity};
+
+use crate::app::{Dialog, Installer, Screen};
+use crate::summary::Page;
+use crate::theme;
+use crate::widgets::{
+    Tone, any, button, column, findings_box, icon, kbd, meter, panel, row, tag
+};
+
+/// The review shown, and what the checks found.
+#[derive(Debug, Clone)]
+pub struct ReviewState {
+    /// What the installation will do.
+    pub review: Review,
+    /// What keeps it from starting.
+    pub errors: Vec<String>,
+    /// What the user should know.
+    pub warnings: Vec<String>,
+    /// The name typed was not the disk's.
+    pub wrong: bool
+}
+
+/// Splits `line` into a key and a value at its first `": "` outside
+/// parentheses, when the key is short.
+#[must_use]
+pub fn key_value(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with(' ') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, c) in line.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 && line.get(i + 1..i + 2) == Some(" ") => {
+                let key = line.get(..i)?;
+                let value = line.get(i + 2..)?;
+                return (key.chars().count() <= 34).then_some((key, value));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The icon and the page to change of a review section.
+fn section_look(title: &str) -> (IconName, Option<Page>) {
+    match title {
+        "Disk" => (IconName::HardDrive, Some(Page::Destination)),
+        "Boot" => (IconName::Power, Some(Page::Bootloader)),
+        "System" => (IconName::Settings, Some(Page::Network)),
+        "Accounts" | "System and accounts" => (IconName::User, Some(Page::Users)),
+        "Software" => (IconName::Package, Some(Page::Profile)),
+        _ => (IconName::SquareTerminal, Some(Page::Commands))
+    }
+}
+
+/// A line of the review.
+fn review_line(line: &str) -> AnyElement {
+    for word in ["ERASE", "CHANGE", "FORMAT"] {
+        if let Some(rest) = line.strip_prefix(word).and_then(|r| r.strip_prefix(' ')) {
+            return row()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(13.))
+                .child(tag(word, Tone::Danger))
+                .child(rest.to_string())
+                .into_any_element();
+        }
+    }
+    if line.starts_with(' ') || line.starts_with("$ ") {
+        return div()
+            .font_family("monospace")
+            .text_size(px(12.))
+            .text_color(theme::foreground())
+            .whitespace_nowrap()
+            .child(line.to_string())
+            .into_any_element();
+    }
+    match key_value(line) {
+        Some((key, value)) => row()
+            .gap(px(10.))
+            .py(px(2.))
+            .text_size(px(13.))
+            .child(div().w(px(130.)).flex_shrink_0().text_color(theme::muted_foreground()).child(key.to_string()))
+            .child(div().flex_1().min_w_0().child(value.to_string()))
+            .into_any_element(),
+        None => div()
+            .text_size(px(12.5))
+            .text_color(theme::muted_foreground())
+            .child(line.to_string())
+            .into_any_element()
+    }
+}
+
+impl Installer {
+    /// Checks the machine and shows the review.
+    pub fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.problems().is_empty() {
+            return;
+        }
+        let machine = (self.facts.machine)(&self.config);
+        let findings = review::preflight(&self.config, &machine);
+        let errors = findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .map(|f| f.text.clone())
+            .collect();
+        let warnings = findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+            .map(|f| f.text.clone())
+            .collect();
+        let review = review::review(&self.config, &self.credentials, self.distro(), &machine);
+        self.form = crate::app::Form::default();
+        let placeholder = review
+            .confirm_device()
+            .map(|(d, _)| review::confirmation_word(d).to_string())
+            .unwrap_or_default();
+        self.input("confirm-disk", "", &placeholder, false, window, cx);
+        self.review = Some(ReviewState {
+            review,
+            errors,
+            warnings,
+            wrong: false
+        });
+        self.notice = None;
+        self.screen = Screen::Review;
+        cx.notify();
+    }
+
+    /// One section of the review as a card.
+    fn review_card(&self, title: &str, sections: &[&Section], cx: &mut Context<Self>) -> AnyElement {
+        let (name, page) = section_look(title);
+        panel()
+            .px(px(14.))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                row()
+                    .items_center()
+                    .gap(px(8.))
+                    .mb(px(6.))
+                    .text_size(px(12.))
+                    .font_weight(theme::heading())
+                    .text_color(theme::muted_foreground())
+                    .child(icon(name, 14., theme::muted_foreground()))
+                    .child(title.to_uppercase())
+                    .when_some(page, |r, page| {
+                        r.child(
+                            div()
+                                .id(SharedString::from(format!("change-{}", page.id())))
+                                .ml_auto()
+                                .cursor_pointer()
+                                .text_color(theme::link())
+                                .font_weight(theme::semibold())
+                                .child("Change")
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_page(page, window, cx)))
+                        )
+                    })
+            )
+            .children(sections.iter().flat_map(|s| s.lines.iter()).map(|l| review_line(l)))
+            .into_any_element()
+    }
+
+    /// The review screen.
+    pub fn render_review(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+        let Some(state) = self.review.clone() else {
+            return (div().into_any_element(), div().into_any_element());
+        };
+        let sections = &state.review.sections;
+        let find = |title: &str| sections.iter().find(|s| s.title == title);
+        let disk: Vec<&Section> = find("Disk").into_iter().collect();
+        let boot: Vec<&Section> = find("Boot").into_iter().collect();
+        let system: Vec<&Section> = find("System").into_iter().chain(find("Accounts")).collect();
+        let rest: Vec<&Section> = sections
+            .iter()
+            .filter(|s| !matches!(s.title.as_str(), "Disk" | "Boot" | "System" | "Accounts"))
+            .collect();
+        let confirm = state.review.confirm_device();
+        let typed = self.value("confirm-disk", cx);
+        let confirmed = confirm.is_none_or(|(device, _)| review::confirms(&typed, device));
+        let blocked = !state.errors.is_empty();
+        let mut content = column()
+            .child(Self::heading(
+                "Review the installation",
+                "Nothing has been changed yet. Check everything below, then confirm."
+            ))
+            .child(
+                row()
+                    .mt(px(16.))
+                    .gap(px(10.))
+                    .items_start()
+                    .child(div().flex_1().min_w_0().child(self.review_card("Disk", &disk, cx)))
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(10.))
+                            .child(self.review_card("Boot", &boot, cx))
+                            .child(self.review_card("System and accounts", &system, cx))
+                    )
+            );
+        for section in rest {
+            content = content.child(div().mt(px(10.)).child(self.review_card(&section.title, &[section], cx)));
+        }
+        if blocked {
+            content = content.child(div().mt(px(12.)).child(findings_box(
+                "review-errors",
+                "Cannot install on this machine",
+                &state.errors,
+                true
+            )));
+        }
+        if !state.warnings.is_empty() {
+            content = content.child(div().mt(px(12.)).child(findings_box("review-warnings", "Warnings", &state.warnings, false)));
+        }
+        if let Some((device, destruction)) = confirm
+            && !blocked
+        {
+            let word = review::confirmation_word(device).to_string();
+            content = content.child(
+                row()
+                    .id("confirm-box")
+                    .mt(px(12.))
+                    .gap(px(12.))
+                    .items_center()
+                    .rounded(theme::radius())
+                    .bg(theme::destructive_tint(0.08))
+                    .border_1()
+                    .border_color(theme::destructive_tint(0.45))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .child(icon(IconName::TriangleAlert, 20., theme::error_text()))
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(14.))
+                                    .font_weight(theme::heading())
+                                    .child("Type")
+                                    .child(kbd(word.clone()))
+                                    .child(format!("to {} and install", destruction.verb()))
+                            )
+                            .child(if state.wrong {
+                                crate::widgets::error_line("confirm-wrong", "That is not the disk's name.").into_any_element()
+                            } else {
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme::muted_foreground())
+                                    .child(match destruction {
+                                        Destruction::Erase => "Everything listed above is erased; this cannot be undone.",
+                                        Destruction::AddPartitions => "The new partitions are added; the others are kept.",
+                                        Destruction::Format => "The partitions marked FORMAT are erased; this cannot be undone."
+                                    })
+                                    .into_any_element()
+                            })
+                    )
+                    .child(div().w(px(200.)).child(self.text_field("confirm-disk")))
+            );
+        }
+        let (label, danger) = match confirm.map(|(_, d)| d) {
+            Some(Destruction::Erase) => ("Erase and install", true),
+            Some(Destruction::AddPartitions) => ("Add partitions and install", true),
+            Some(Destruction::Format) => ("Format and install", true),
+            None => ("Install", false)
+        };
+        let mut install = button("install", label)
+            .icon(IconName::HardDriveDownload)
+            .disabled(blocked || !confirmed)
+            .on_click(cx.listener(|this, _, window, cx| this.confirm_review(window, cx)));
+        install = if danger { install.danger() } else { install.primary() };
+        let left = match &self.notice {
+            Some(text) => Self::footer_note(IconName::Info, theme::muted_foreground(), text.clone()),
+            None if self.options.dry_run => Self::footer_note(
+                IconName::Info,
+                theme::muted_foreground(),
+                "Dry run: every step is shown, nothing is changed."
+            ),
+            None => div().into_any_element()
+        };
+        let footer = Self::footer(
+            left,
+            vec![
+                any(button("back", "Back")
+                    .icon(IconName::ArrowLeft)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_hub(cx)))),
+                any(install),
+            ]
+        );
+        (content.into_any_element(), footer)
+    }
+
+    /// Install (or Enter in the disk name): checks the name typed, then
+    /// counts down.
+    pub fn confirm_review(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.value("confirm-disk", cx);
+        let distro = self.distro().name.clone();
+        let Some(state) = &mut self.review else { return };
+        if !state.errors.is_empty() {
+            return;
+        }
+        let confirm = state.review.confirm_device().map(|(d, k)| (d.to_string(), k));
+        if let Some((device, _)) = &confirm
+            && !review::confirms(&typed, device)
+        {
+            state.wrong = true;
+            cx.notify();
+            return;
+        }
+        let what = match &confirm {
+            Some((device, Destruction::Erase)) => format!("Erasing {} and installing", review::confirmation_word(device)),
+            Some((device, Destruction::AddPartitions)) => {
+                format!("Adding partitions to {} and installing", review::confirmation_word(device))
+            }
+            Some((device, Destruction::Format)) => {
+                format!("Formatting partitions of {} and installing", review::confirmation_word(device))
+            }
+            None => format!("Installing {distro}")
+        };
+        self.start_countdown(what, confirm.is_some(), cx);
+    }
+
+    /// Counts down before installing; Cancel stops it.
+    pub fn start_countdown(&mut self, what: String, destructive: bool, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog::Countdown {
+            what,
+            tenths: review::COUNTDOWN_SECS * 10,
+            destructive
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let Ok(go_on) = this.update(cx, |this, cx| this.tick_countdown(cx)) else {
+                    break;
+                };
+                if !go_on {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One tenth of a second of the countdown; `false` when it is over.
+    pub fn tick_countdown(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(Dialog::Countdown { tenths, .. }) = &mut self.dialog else {
+            return false;
+        };
+        *tenths = tenths.saturating_sub(1);
+        if *tenths == 0 {
+            self.dialog = None;
+            self.start_install(cx);
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    /// Cancels the countdown.
+    pub fn cancel_countdown(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.notice = Some("Cancelled. Nothing was changed.".to_string());
+        cx.notify();
+    }
+
+    /// The countdown dialog.
+    pub fn render_countdown(&self, what: &str, tenths: u64, destructive: bool, cx: &mut Context<Self>) -> AnyElement {
+        let left = tenths.div_ceil(10);
+        let total = review::COUNTDOWN_SECS * 10;
+        #[allow(clippy::cast_precision_loss)]
+        let fraction = (total - tenths) as f32 / total as f32;
+        let (well, color) = if destructive {
+            (theme::destructive_tint(0.15), theme::error_text())
+        } else {
+            (theme::primary_tint(0.15), theme::link())
+        };
+        column()
+            .id("countdown")
+            .w(px(440.))
+            .bg(theme::popover())
+            .rounded(px(12.))
+            .border_1()
+            .border_color(gpui_kit::Hsla { h: 0., s: 0., l: 1., a: 0.08 })
+            .shadow_lg()
+            .p(px(22.))
+            .child(
+                row()
+                    .gap(px(12.))
+                    .items_center()
+                    .child(crate::widgets::icon_well(IconName::HardDrive, 40., well, color).rounded(px(10.)))
+                    .child(
+                        column()
+                            .child(div().text_size(px(16.)).font_weight(theme::heading()).child(what.to_string()))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme::muted_foreground())
+                                    .child(format!("Starting in {left} second{}…", if left == 1 { "" } else { "s" }))
+                            )
+                    )
+                    .child(
+                        div()
+                            .id("countdown-seconds")
+                            .aria_label(SharedString::from(left.to_string()))
+                            .ml_auto()
+                            .text_size(px(30.))
+                            .font_weight(gpui_kit::FontWeight::BOLD)
+                            .text_color(color)
+                            .child(left.to_string())
+                            .test_support()
+                    )
+            )
+            .child(div().mt(px(16.)).child(meter(
+                fraction,
+                if destructive { theme::destructive() } else { theme::primary() },
+                8.
+            )))
+            .child(
+                row().mt(px(18.)).justify_end().child(
+                    button("countdown-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| this.cancel_countdown(cx)))
+                )
+            )
+            .into_any_element()
+    }
+}
