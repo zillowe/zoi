@@ -12,10 +12,11 @@ ARCH_NAME := env("ARCH_NAME", shell("uname -m"))
 WITH_BIN := env("WITH_BIN", "zoi")
 
 # Cargo packages for WITH_BIN, a comma-separated list of binaries (or all,
-# every one). Packages are named with -p because the
+# every one but the unfinished zoios-installer-gui, which is built only when
+# named and is never part of a release). Packages are named with -p because the
 # workspace's default-members is only zoi-rs, so `--bin zoi-mini` or
 # `--bin zoid` would not be found.
-CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
+CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; zoios-installer-gui) printf " -p zoios-installer-gui" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
 
 BINDIR := env("BINDIR", PREFIX + "/bin")
 MANDIR := env("MANDIR", PREFIX + "/share/man")
@@ -27,6 +28,11 @@ NAME := "zoi"
 MINI_NAME := "zoi-mini"
 DAEMON_NAME := "zoid"
 INSTALLER_NAME := "zoios-installer"
+GUI_NAME := "zoios-installer-gui"
+# The graphical installer is a workspace member, but unfinished: the
+# workspace-wide lints and tests leave it out (as CI does), and the gui-*
+# recipes build, run, lint and test it on its own.
+NO_GUI := "--exclude " + GUI_NAME
 # The checkout's commit from git; outside a git checkout (a source tarball),
 # `ZOI_COMMIT_HASH`, else the `COMMIT` file the release tarball ships. Git
 # comes first so a stale exported variable cannot mislabel a build.
@@ -37,10 +43,12 @@ SRC_BIN := "target/" + PROFILE + "/" + NAME + EXE_EXT
 MINI_SRC_BIN := "target/" + PROFILE + "/" + MINI_NAME + EXE_EXT
 DAEMON_SRC_BIN := "target/" + PROFILE + "/" + DAEMON_NAME + EXE_EXT
 INSTALLER_SRC_BIN := "target/" + PROFILE + "/" + INSTALLER_NAME + EXE_EXT
+GUI_SRC_BIN := "target/" + PROFILE + "/" + GUI_NAME + EXE_EXT
 DEBUG_SRC_BIN := "target/debug/" + NAME + EXE_EXT
 MINI_DEBUG_SRC_BIN := "target/debug/" + MINI_NAME + EXE_EXT
 DAEMON_DEBUG_SRC_BIN := "target/debug/" + DAEMON_NAME + EXE_EXT
 INSTALLER_DEBUG_SRC_BIN := "target/debug/" + INSTALLER_NAME + EXE_EXT
+GUI_DEBUG_SRC_BIN := "target/debug/" + GUI_NAME + EXE_EXT
 
 export RUSTFLAGS := "-Dwarnings"
 export RUST_BACKTRACE := "1"
@@ -83,6 +91,10 @@ dev:
     @if [[ ",{{ WITH_BIN }}," == *",zoios-installer,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         cp -f "{{ INSTALLER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ INSTALLER_NAME }}"; \
         echo "ZoiOS installer (debug) copied to {{ DEV_BINDIR }}/{{ INSTALLER_NAME }}"; \
+    fi
+    @if [[ ",{{ WITH_BIN }}," == *",zoios-installer-gui,"* ]]; then \
+        cp -f "{{ GUI_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ GUI_NAME }}"; \
+        echo "ZoiOS graphical installer (debug) copied to {{ DEV_BINDIR }}/{{ GUI_NAME }}"; \
     fi
     @echo "Build complete for {{ OS_NAME }} ({{ ARCH_NAME }})."
 
@@ -129,6 +141,10 @@ install:
             echo "ZoiOS installer installed successfully to {{ BINDIR }}/{{ INSTALLER_NAME }}"; \
         fi; \
     fi
+    @if [[ ",{{ WITH_BIN }}," == *",zoios-installer-gui,"* ]]; then \
+        install -m 755 "{{ GUI_SRC_BIN }}" "{{ BINDIR }}/{{ GUI_NAME }}"; \
+        echo "ZoiOS graphical installer installed successfully to {{ BINDIR }}/{{ GUI_NAME }}"; \
+    fi
     @echo "Make sure '{{ BINDIR }}' is in your PATH."
 
 # Install the rendered man pages to `MANDIR`
@@ -155,6 +171,7 @@ uninstall:
     @rm -f "{{ BINDIR }}/{{ MINI_NAME }}{{ EXE_EXT }}"
     @rm -f "{{ BINDIR }}/{{ DAEMON_NAME }}{{ EXE_EXT }}"
     @rm -f "{{ BINDIR }}/{{ INSTALLER_NAME }}{{ EXE_EXT }}"
+    @rm -f "{{ BINDIR }}/{{ GUI_NAME }}{{ EXE_EXT }}"
     @if [ -f "/usr/lib/systemd/system/zoid.service" ]; then \
         sudo systemctl disable --now zoid 2>/dev/null || true; \
         sudo rm -f "/usr/lib/systemd/system/zoid.service"; \
@@ -233,19 +250,38 @@ fmt-check:
 
 # Check Rust code for error
 check:
-    @cargo check --workspace --all-targets --tests
+    @cargo check --workspace {{ NO_GUI }} --all-targets --tests
 
 # Run lints on Rust code
 lint:
-    @cargo clippy --workspace --all-targets --all-features
+    @cargo clippy --workspace {{ NO_GUI }} --all-targets --all-features
 
 # Run lints on Rust code and apply fixes where possible
 lint-fix:
-    @cargo clippy --workspace --all-targets --all-features --fix --allow-dirty --allow-staged
+    @cargo clippy --workspace {{ NO_GUI }} --all-targets --all-features --fix --allow-dirty --allow-staged
 
 # Run Zoi test suite
 test:
-    @cargo test --workspace --all-targets --all-features
+    @cargo test --workspace {{ NO_GUI }} --all-targets --all-features
+
+# Build the graphical installer (debug) into DEBUGDIR/bin
+gui:
+    @cargo build -p {{ GUI_NAME }}
+    @mkdir -p "{{ DEV_BINDIR }}"
+    @cp -f "{{ GUI_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ GUI_NAME }}"
+    @echo "ZoiOS graphical installer (debug) copied to {{ DEV_BINDIR }}/{{ GUI_NAME }}"
+
+# Run the graphical installer (debug); without args, a dry run that changes nothing
+gui-run *args:
+    @cargo run -p {{ GUI_NAME }} -- {{ if args == "" { "--dry-run" } else { args } }}
+
+# Run lints on the graphical installer
+gui-lint:
+    @cargo clippy -p {{ GUI_NAME }} --all-targets --all-features
+
+# Run the graphical installer's tests (headless windows; they also save screenshots)
+gui-test:
+    @cargo test -p {{ GUI_NAME }} --all-targets --all-features
 
 # Bump Zoi version
 bump *args:

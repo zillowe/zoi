@@ -6,7 +6,9 @@ WITH_BIN="zoi"
 
 USAGE="Usage: ./configure [--prefix=/path/to/install] [--debug-dir=dist] [--with-bin=BIN[,BIN...]]
 
-  BIN is zoi, zoi-mini, zoid, zoios-installer, or all of them (all)."
+  BIN is zoi, zoi-mini, zoid, zoios-installer, or all of them (all).
+  zoios-installer-gui (the unfinished graphical installer) is built only
+  when named: all does not include it, and releases do not ship it."
 
 # Each option takes its value as --opt=value or --opt value.
 while [ $# -gt 0 ]; do
@@ -37,9 +39,9 @@ while [ $# -gt 0 ]; do
     for bin in $(printf '%s' "${arg#--with-bin=}" | tr ',' ' '); do
       case $bin in
       all) bins="zoi zoi-mini zoid zoios-installer" ;;
-      zoi | zoi-mini | zoid | zoios-installer) bins=$bin ;;
+      zoi | zoi-mini | zoid | zoios-installer | zoios-installer-gui) bins=$bin ;;
       *)
-        echo "Error: unknown binary '$bin' in --with-bin: expected zoi, zoi-mini, zoid, zoios-installer or all, comma-separated."
+        echo "Error: unknown binary '$bin' in --with-bin: expected zoi, zoi-mini, zoid, zoios-installer, zoios-installer-gui or all, comma-separated."
         exit 1
         ;;
       esac
@@ -97,6 +99,18 @@ if ! command -v "clang" >/dev/null 2>&1; then
   fi
   MISSING_DEPS=1
 fi
+
+# The graphical installer (GPUI) links the windowing and font libraries.
+case ",$WITH_BIN," in
+*",zoios-installer-gui,"*)
+  for lib in wayland-client xkbcommon xkbcommon-x11 xcb fontconfig freetype2; do
+    if ! pkg-config --exists "$lib" 2>/dev/null; then
+      echo "Error: the development files of '$lib' are missing (zoios-installer-gui needs them)."
+      MISSING_DEPS=1
+    fi
+  done
+  ;;
+esac
 
 if [ $MISSING_DEPS -eq 1 ]; then
   echo ""

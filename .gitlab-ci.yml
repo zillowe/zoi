@@ -115,7 +115,8 @@ lint:
     - *system_libs
     - rustup component add clippy
   script:
-    - cargo clippy --workspace --all-targets --all-features
+    # The unfinished graphical installer is left out (see PACKAGING.md).
+    - cargo clippy --workspace --exclude zoios-installer-gui --all-targets --all-features
   after_script:
     - *trim_target
   rules:
@@ -148,7 +149,7 @@ test:
     - *system_libs
   script:
     # Every test binary runs, so one push shows every failure.
-    - cargo test --workspace --all-targets --all-features --no-fail-fast
+    - cargo test --workspace --exclude zoios-installer-gui --all-targets --all-features --no-fail-fast
   after_script:
     - *trim_target
   rules:

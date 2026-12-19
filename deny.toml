@@ -1,5 +1,7 @@
 [graph]
 targets = []
+# The unfinished graphical installer is not shipped (see PACKAGING.md).
+exclude = ["zoios-installer-gui"]
 all-features = false
 no-default-features = false
 

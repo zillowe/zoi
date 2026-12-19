@@ -23,9 +23,10 @@ members = [
     "crates/plugins",
     "crates/daemon",
     "crates/installer",
-    # crates/installer-gui (the graphical installer) is unfinished, so it is
-    # not a member yet: add it here to build it (it needs Wayland, X11,
-    # xkbcommon, fontconfig and freetype development files).
+    # The graphical installer: unfinished, so not a default member, left out
+    # of CI's and the Justfile's workspace-wide checks (--exclude
+    # zoios-installer-gui) and of releases. `just gui` builds it.
+    "crates/installer-gui",
     "crates/system",
     "crates/tests",
     "crates/zoi-rs",
