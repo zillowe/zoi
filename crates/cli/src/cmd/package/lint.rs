@@ -207,9 +207,13 @@ fn built_capabilities(archives: &[PathBuf]) -> HashSet<String> {
 }
 
 /// The packages that meet `req`: the archives being checked (`built`, as
-/// the recipe `name`), and those of the synced registries `handles`.
+/// the recipe `name`), and those of the synced registries `handles`. The
+/// registries' published file lists are loaded (`lists`) only when a
+/// library or pkg-config file is looked for and their databases do not
+/// have it.
 fn providers(
     handles: &[String],
+    lists: &crate::pkg::sync::index::LazyFileLists,
     built: &HashSet<String>,
     name: &str,
     req: &zoi_core::autodeps::Requirement
@@ -231,18 +235,9 @@ fn providers(
         // Packages built before builds recorded what they provide, by the
         // library file they ship.
         if rows.is_empty() {
-            if let Some(name) =
-                req.key.strip_prefix(zoi_core::autodeps::SO_PREFIX)
-            {
-                rows =
-                    crate::pkg::db::find_library_file_providers(handle, name)
-                        .unwrap_or_default();
-            } else if let Some(name) =
-                req.key.strip_prefix(zoi_core::autodeps::PKGCONFIG_PREFIX)
-            {
-                rows =
-                    crate::pkg::db::find_pkgconfig_file_providers(handle, name)
-                        .unwrap_or_default();
+            rows = file_providers(handle, &req.key);
+            if rows.is_empty() && lists.load(handle) {
+                rows = file_providers(handle, &req.key);
             }
         }
         for row in rows {
@@ -273,6 +268,25 @@ fn providers(
     out
 }
 
+/// The packages of registry `handle` that ship the library or pkg-config
+/// file the capability `key` names (`so:libz.so.1`, `pkgconfig:zlib`).
+fn file_providers(
+    handle: &str,
+    key: &str
+) -> Vec<crate::pkg::db::CapabilityProvider> {
+    if let Some(name) = key.strip_prefix(zoi_core::autodeps::SO_PREFIX) {
+        crate::pkg::db::find_library_file_providers(handle, name)
+            .unwrap_or_default()
+    } else if let Some(name) =
+        key.strip_prefix(zoi_core::autodeps::PKGCONFIG_PREFIX)
+    {
+        crate::pkg::db::find_pkgconfig_file_providers(handle, name)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
 /// The dependency findings of the archive at `archive` (see
 /// [`dependency_findings`]): none when no registry is synced to compare
 /// against.
@@ -291,17 +305,16 @@ fn dependency_report(
         return Ok(Vec::new());
     }
     // Packages built before builds recorded what they provide are found by
-    // their files.
-    for handle in &handles {
-        crate::pkg::sync::index::prepare_file_search(handle);
-    }
+    // their files: the published file lists are loaded the first time a
+    // search needs them.
+    let lists = crate::pkg::sync::index::LazyFileLists::default();
     let manifest = crate::pkg::delta::read_manifest(archive)?;
     let declared = recipe.map(|pkg| declared_deps(pkg, &manifest));
     let name = recipe.map(|pkg| pkg.name.as_str()).unwrap_or_default();
     Ok(dependency_findings(
         &manifest,
         declared.as_ref(),
-        |req| providers(&handles, built, name, req),
+        |req| providers(&handles, &lists, built, name, req),
         ignore
     ))
 }

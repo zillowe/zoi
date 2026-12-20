@@ -123,17 +123,20 @@ fn resolve_package(term: &str) -> Option<(types::Package, Option<String>)> {
         return Some((pkg, handle));
     }
     let config = crate::pkg::config::read_config().ok()?;
-    registry_handles(&config)
-        .into_iter()
-        .find_map(|handle| {
-            crate::pkg::sync::index::prepare_file_search(&handle);
-            db::find_provides(&handle, term)
-                .ok()?
-                .into_iter()
-                .find(|(pkg, _)| pkg.name == term)
-                .map(|(pkg, _)| (pkg, Some(handle)))
-        })
-        .or_else(|| installed_package(term))
+    let handles = registry_handles(&config);
+    crate::pkg::sync::index::search_file_lists(&handles, false, |handle| {
+        db::find_provides(handle, term)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(pkg, _)| pkg.name == term)
+            .map(|(pkg, _)| (pkg, Some(handle.to_string())))
+            .into_iter()
+            .collect()
+    })
+    .results
+    .into_iter()
+    .next()
+    .or_else(|| installed_package(term))
 }
 
 /// The installed package `term` names, for one installed from a local
@@ -346,16 +349,20 @@ pub fn resolve_package_for_man(
     }
 
     let config = crate::pkg::config::read_config()?;
-    for handle in registry_handles(&config) {
-        crate::pkg::sync::index::prepare_file_search(&handle);
-        if let Ok(results) = db::find_provides(&handle, term)
-            && let Some(result) = results.first()
-        {
-            return Ok((result.0.clone(), Some(handle)));
-        }
-    }
-
-    Err(anyhow!("Could not find package or binary named '{term}'."))
+    let handles = registry_handles(&config);
+    crate::pkg::sync::index::search_file_lists(&handles, false, |handle| {
+        db::find_provides(handle, term)
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .map(|(pkg, _)| (pkg, Some(handle.to_string())))
+            .into_iter()
+            .collect()
+    })
+    .results
+    .into_iter()
+    .next()
+    .ok_or_else(|| anyhow!("Could not find package or binary named '{term}'."))
 }
 
 /// Gathers a package's installed manual pages: the ones its installation

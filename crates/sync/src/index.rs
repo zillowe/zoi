@@ -10,8 +10,10 @@
 //!
 //! The file lists, which most syncs never need, are a separate file the
 //! index names with its SHA-512: in the tree, or at a URL next to the
-//! archives. They are fetched the first time a command needs them
-//! ([`ensure_file_lists`]: `zoi provides`, `zoi search --files`, `zoi man`).
+//! archives. They are fetched only when a command's search of the local
+//! database finds nothing ([`search_file_lists`]: `zoi provides`, `zoi
+//! search --files`, `zoi man`, `zoi debuginfo`, `zoi package lint`), and
+//! kept in Zoi's cache by their digest.
 //!
 //! Every part is optional. An entry is used only for the recipe it was made
 //! from (its digest must match), a package only when the recipe reads
@@ -354,20 +356,22 @@ pub(crate) fn fetch_verified(
         ));
     }
     let limit = location.size;
-    let bytes = if location.location.starts_with("http://")
-        || location.location.starts_with("https://")
-    {
+    let bytes = if is_remote(location) {
         if offline::is_offline() {
             return Err(anyhow!("Zoi is offline"));
         }
+        // Errors name the server, not the whole URL: the URL is long and
+        // says nothing the user can act on.
+        let host = reqwest::Url::parse(&location.location)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| location.location.clone());
         let client = core_utils::get_http_client()?;
-        let response = client.get(&location.location).send()?;
+        let response = client.get(&location.location).send().map_err(|e| {
+            anyhow!("could not reach {host}: {}", root_cause(&e))
+        })?;
         if !response.status().is_success() {
-            return Err(anyhow!(
-                "{} answered {}",
-                location.location,
-                response.status()
-            ));
+            return Err(anyhow!("{host} answered {}", response.status()));
         }
         let mut bytes = Vec::new();
         response.take(limit + 1).read_to_end(&mut bytes)?;
@@ -388,6 +392,139 @@ pub(crate) fn fetch_verified(
             location.location
         ));
     }
+    Ok(bytes)
+}
+
+/// Whether `location` is fetched over HTTP(S) rather than read from disk.
+fn is_remote(location: &FileListsLocation) -> bool {
+    location.location.starts_with("http://")
+        || location.location.starts_with("https://")
+}
+
+/// The innermost cause of `error`: for a failed request, what actually went
+/// wrong (`Connection refused`, a DNS failure), without the URL the
+/// outermost error repeats.
+fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = error;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    cause.to_string()
+}
+
+/// Zoi's cache directory for the file lists of registry `handle`:
+/// `<cache>/filelists/<handle>`, or a digest of the handle when it is not a
+/// plain name.
+fn file_lists_cache_dir(handle: &str) -> Option<PathBuf> {
+    let plain = !handle.is_empty()
+        && !handle.starts_with('.')
+        && handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let name = if plain {
+        handle.to_string()
+    } else {
+        let digest = zoi_core::hash::bytes_digest(handle.as_bytes());
+        let hex = digest.trim_start_matches("sha512-");
+        hex.get(..32).unwrap_or(hex).to_string()
+    };
+    let root = zoi_core::cache::get_cache_root().ok()?;
+    Some(root.join("filelists").join(name))
+}
+
+/// The cached file of the file lists at `location`, named by their SHA-512.
+fn cached_file_lists_path(
+    handle: &str,
+    location: &FileListsLocation
+) -> Option<PathBuf> {
+    // The digest names the file: it must be one, not a path.
+    if location.sha512.is_empty()
+        || !location.sha512.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(
+        file_lists_cache_dir(handle)?
+            .join(format!("{}.files.json.zst", location.sha512))
+    )
+}
+
+/// The file lists at `location` from Zoi's cache, when they were fetched
+/// before and still match their size and digest. A cached file that does
+/// not match is removed.
+fn read_cached_file_lists(
+    handle: &str,
+    location: &FileListsLocation
+) -> Option<Vec<u8>> {
+    let path = cached_file_lists_path(handle, location)?;
+    let bytes = fs::read(&path).ok()?;
+    let digest = format!("sha512-{}", location.sha512);
+    if u64::try_from(bytes.len()).ok() == Some(location.size)
+        && zoi_core::hash::bytes_match_digest(&bytes, &digest)
+    {
+        return Some(bytes);
+    }
+    let _ = fs::remove_file(&path);
+    None
+}
+
+/// Keeps the file lists fetched from `location` in Zoi's cache, removing
+/// the ones cached for registry `handle` before (other syncs' lists). A
+/// failure only means they are fetched again next time.
+fn write_cached_file_lists(
+    handle: &str,
+    location: &FileListsLocation,
+    bytes: &[u8]
+) {
+    let Some(path) = cached_file_lists_path(handle, location) else {
+        return;
+    };
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.path() != path {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, bytes).is_err() || fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// The file lists at `location` for registry `handle`: from Zoi's cache
+/// when they were fetched before, else read (fetched and cached when they
+/// are published at a URL). Offline, only the cache is used.
+///
+/// # Errors
+///
+/// Returns an error if they are neither cached nor can be fetched, or do
+/// not match their digest.
+fn file_lists_bytes(
+    handle: &str,
+    location: &FileListsLocation
+) -> Result<Vec<u8>> {
+    if !is_remote(location) {
+        return fetch_verified(location, MAX_FILELISTS_BYTES);
+    }
+    if let Some(bytes) = read_cached_file_lists(handle, location) {
+        return Ok(bytes);
+    }
+    if offline::is_offline() {
+        return Err(anyhow!("Zoi is offline and they are not cached"));
+    }
+    eprintln!(
+        "{} Fetching the file lists of registry '{handle}'...",
+        "::".bold().blue()
+    );
+    let bytes = fetch_verified(location, MAX_FILELISTS_BYTES)?;
+    write_cached_file_lists(handle, location, &bytes);
     Ok(bytes)
 }
 
@@ -439,35 +576,61 @@ pub fn record_file_lists(
     Ok(())
 }
 
+/// The published file lists the last sync of registry `handle` recorded
+/// that are not loaded into its database yet; `None` when there are none
+/// (its lists came with the sync, or they are loaded).
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be read.
+fn pending_file_lists(
+    conn: &db::Connection
+) -> Result<Option<FileListsLocation>> {
+    let Some(location) = db::get_meta(conn, FILELISTS_META_KEY)?
+        .filter(|v| !v.is_empty())
+        .and_then(|v| serde_json::from_str::<FileListsLocation>(&v).ok())
+    else {
+        return Ok(None);
+    };
+    let loaded = db::get_meta(conn, FILELISTS_LOADED_META_KEY)?;
+    if loaded.as_deref() == Some(location.sha512.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(location))
+}
+
+/// Whether registry `handle` publishes file lists its database does not
+/// have yet: a search of its database alone may miss files.
+#[must_use]
+pub fn file_lists_pending(handle: &str) -> bool {
+    db::open_connection(handle)
+        .and_then(|conn| pending_file_lists(&conn))
+        .is_ok_and(|pending| pending.is_some())
+}
+
 /// Loads the file lists the last sync of registry `handle` found in its
 /// index into its database, when they are not loaded yet. Returns whether
 /// it loaded them. A registry without published file lists is left alone:
 /// its lists came with the sync.
 ///
-/// Commands that search file lists call this first; a failure leaves them
-/// with what the database has.
+/// Lists published at a URL are kept in Zoi's cache by their SHA-512, so
+/// loading them again (after a sync rewrote the database, into another
+/// scope's database, offline) does not download them again. Offline, only
+/// the cache is used.
+///
+/// Commands search what the database has first and call this only when it
+/// does not answer them ([`search_file_lists`]).
 ///
 /// # Errors
 ///
-/// Returns an error if the lists cannot be fetched, do not match their
-/// digest, or cannot be written.
+/// Returns an error if the lists are not cached and cannot be fetched, do
+/// not match their digest, or cannot be written.
 pub fn ensure_file_lists(handle: &str) -> Result<bool> {
     let conn = db::open_connection(handle)?;
-    let Some(location) = db::get_meta(&conn, FILELISTS_META_KEY)?
-        .filter(|v| !v.is_empty())
-        .and_then(|v| serde_json::from_str::<FileListsLocation>(&v).ok())
-    else {
+    let Some(location) = pending_file_lists(&conn)? else {
         return Ok(false);
     };
-    let loaded = db::get_meta(&conn, FILELISTS_LOADED_META_KEY)?;
-    if loaded.as_deref() == Some(location.sha512.as_str()) {
-        return Ok(false);
-    }
-    eprintln!(
-        "{} Fetching the file lists of registry '{handle}'...",
-        "::".bold().blue()
-    );
-    let lists = read_file_lists(&location)?;
+    let lists = decode_file_lists(&file_lists_bytes(handle, &location)?)?;
     load_file_lists(conn, handle, &lists)?;
     let conn = db::open_connection(handle)?;
     db::set_meta(&conn, FILELISTS_LOADED_META_KEY, &location.sha512)?;
@@ -476,14 +639,102 @@ pub fn ensure_file_lists(handle: &str) -> Result<bool> {
 }
 
 /// [`ensure_file_lists`] for a command about to search the file lists of
-/// registry `handle`: a failure is reported, and the search goes on with
-/// what the database has.
-pub fn prepare_file_search(handle: &str) {
-    if let Err(e) = ensure_file_lists(handle) {
-        eprintln!(
-            "{} Could not load the file lists of registry '{handle}': {e}",
-            "Warning:".yellow()
-        );
+/// registry `handle`: a failure is reported in one line, and the search
+/// goes on with what the database has. Returns whether lists were loaded,
+/// so a search that found nothing is worth running again.
+pub fn prepare_file_search(handle: &str) -> bool {
+    match ensure_file_lists(handle) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            eprintln!(
+                "{} Could not load the file lists of registry '{handle}': {e}",
+                "Warning:".yellow()
+            );
+            false
+        }
+    }
+}
+
+/// What [`search_file_lists`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSearch<T> {
+    /// The results, in the order of the registries searched.
+    pub results: Vec<T>,
+    /// Whether they come from the local databases alone while a registry
+    /// publishes file lists they do not have: more may match there (the
+    /// command can say how to search them, e.g. `--refresh`).
+    pub partial: bool
+}
+
+/// Searches the registries `handles` with `query` (one registry's handle
+/// to its results), local first: what their databases already have (the
+/// synced packages and commands, capabilities, and any file lists loaded
+/// before or synced with them) answers when it finds anything, and nothing
+/// is fetched. Only when it finds nothing, or with `refresh`, are the
+/// published file lists loaded ([`prepare_file_search`]: from the cache,
+/// else fetched) and the search run again.
+pub fn search_file_lists<T>(
+    handles: &[String],
+    refresh: bool,
+    mut query: impl FnMut(&str) -> Vec<T>
+) -> FileSearch<T> {
+    if !refresh {
+        let local = query_all(handles, &mut query);
+        if !local.is_empty() {
+            let partial = handles.iter().any(|h| file_lists_pending(h));
+            return FileSearch {
+                results: local,
+                partial
+            };
+        }
+    }
+    let mut loaded = false;
+    for handle in handles {
+        loaded |= prepare_file_search(handle);
+    }
+    let results = if loaded || refresh {
+        query_all(handles, &mut query)
+    } else {
+        Vec::new()
+    };
+    FileSearch {
+        results,
+        partial: false
+    }
+}
+
+/// The results of `query` for each of `handles`, in order.
+fn query_all<T>(
+    handles: &[String],
+    query: &mut impl FnMut(&str) -> Vec<T>
+) -> Vec<T> {
+    let mut out = Vec::new();
+    for handle in handles {
+        out.extend(query(handle));
+    }
+    out
+}
+
+/// Loads the file lists of each registry at most once, the first time a
+/// search of its database comes up empty: for commands that run many
+/// searches (`zoi package lint`), so lists are fetched only when one needs
+/// them.
+#[derive(Debug, Default)]
+pub struct LazyFileLists {
+    /// The registries whose lists were tried already.
+    tried: std::sync::Mutex<HashSet<String>>
+}
+
+impl LazyFileLists {
+    /// Loads the file lists of registry `handle` the first time it is
+    /// asked ([`prepare_file_search`]). Returns whether they were loaded
+    /// now, so the search that came up empty is worth running again.
+    pub fn load(&self, handle: &str) -> bool {
+        let first = self
+            .tried
+            .lock()
+            .is_ok_and(|mut tried| tried.insert(handle.to_string()));
+        first && prepare_file_search(handle)
     }
 }
 

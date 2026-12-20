@@ -4,7 +4,6 @@ use anyhow::Result;
 use colored::Colorize;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, ContentArrangement, Table};
-use rayon::prelude::*;
 
 use crate::pkg::{config, db};
 
@@ -62,18 +61,15 @@ fn dedup_matches(
 
 /// Searches for packages that provide a specific file or command.
 ///
-/// This queries the configured registries to find which packages contain the
-/// given term in their file lists.
+/// The registries' databases are searched first (their packages' commands
+/// and the file lists they have); the file lists the registries publish
+/// are loaded (from Zoi's cache, else fetched) only when that finds
+/// nothing, or with `refresh`.
 ///
 /// # Errors
 ///
-/// This function will return an error if:
-/// - It fails to read the Zoi configuration.
-/// - It fails to connect to the package database or execute the query.
-/// # Errors
-///
-/// Returns an error if the provides search fails.
-pub fn run(term: &str) -> Result<()> {
+/// Returns an error if the Zoi configuration cannot be read.
+pub fn run(term: &str, refresh: bool) -> Result<()> {
     if zoi_core::autodeps::is_capability(term) {
         return run_capability(term.trim());
     }
@@ -92,15 +88,12 @@ pub fn run(term: &str) -> Result<()> {
         registries.push(reg.handle.clone());
     }
 
-    let all_results: Vec<(crate::pkg::types::Package, String)> = registries
-        .into_par_iter()
-        .filter_map(|handle| {
-            crate::pkg::sync::index::prepare_file_search(&handle);
-            db::find_provides(&handle, term).ok()
-        })
-        .flatten()
-        .collect();
-    let all_results = dedup_matches(all_results);
+    let found =
+        crate::pkg::sync::index::search_file_lists(&registries, refresh, |h| {
+            db::find_provides(h, term).unwrap_or_default()
+        });
+    let partial = found.partial;
+    let all_results = dedup_matches(found.results);
 
     if all_results.is_empty() {
         println!(
@@ -140,6 +133,13 @@ pub fn run(term: &str) -> Result<()> {
     }
 
     println!("{table}");
+    if partial {
+        println!(
+            "   {} Found without the registries' full file lists, which may \
+             have more; pass --refresh to search them too.",
+            "Hint:".cyan()
+        );
+    }
 
     Ok(())
 }

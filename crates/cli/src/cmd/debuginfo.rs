@@ -225,18 +225,18 @@ pub fn find_owners(build_id: &str) -> Result<Vec<DebugOwner>> {
         .collect();
     registries.dedup();
     let suffix = format!("/{}", debug_file_rel(build_id).to_string_lossy());
-    let mut owners = Vec::new();
-    for registry in registries {
-        zoi_sync::index::prepare_file_search(&registry);
-        let Ok(files) = zoi_db::find_files_ending_with(&registry, &suffix)
-        else {
-            continue;
-        };
-        owners.extend(files.into_iter().map(|file| DebugOwner {
-            registry: registry.clone(),
-            file
-        }));
-    }
+    let mut owners =
+        zoi_sync::index::search_file_lists(&registries, false, |registry| {
+            zoi_db::find_files_ending_with(registry, &suffix)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|file| DebugOwner {
+                    registry: registry.to_string(),
+                    file
+                })
+                .collect()
+        })
+        .results;
     owners.sort_by_key(|o| o.file.sub_package.as_deref() != Some("debug"));
     Ok(owners)
 }

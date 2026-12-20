@@ -2495,12 +2495,15 @@ pub fn search_files(
         }};
     }
 
-    if has_fts {
-        let search_query = term
-            .replace('/', " ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("* ");
+    // Each word quoted as an FTS5 string (a prefix of it), so `-`, `:` and
+    // other query syntax in a file name (`foo-bar`) are matched as text.
+    let search_query = term
+        .replace('/', " ")
+        .split_whitespace()
+        .map(|word| format!("\"{}\"*", word.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if has_fts && !search_query.is_empty() {
         let mut stmt = conn.prepare(
             "SELECT p.name, p.repo, p.version, p.description, p.package_type, \
              p.tags, p.license, p.sub_package, pf.path, p.revision, p.epoch

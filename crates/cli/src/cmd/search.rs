@@ -56,6 +56,7 @@ pub fn run(
     tags: Option<Vec<String>>,
     sort_by: &str,
     files: bool,
+    refresh: bool,
     interactive: bool,
     show_sub_packages: bool
 ) -> Result<()> {
@@ -85,7 +86,8 @@ pub fn run(
             search_term,
             registry_filter,
             repo,
-            package_type
+            package_type,
+            refresh
         );
     }
 
@@ -442,12 +444,15 @@ fn display_name(pkg: &Package) -> String {
     }
 }
 
-/// Searches for files matching the given term.
+/// Searches for files matching the given term: in the file lists the
+/// registries' databases have, and only when they match nothing (or with
+/// `refresh`) in the full file lists the registries publish.
 fn run_file_search(
     term: &str,
     registry_filter: Option<&str>,
     repo: Option<&str>,
-    package_type: Option<&str>
+    package_type: Option<&str>,
+    refresh: bool
 ) -> Result<()> {
     let config = config::read_config()?;
     let mut registries = Vec::new();
@@ -462,14 +467,6 @@ fn run_file_search(
         }
     }
 
-    let mut results = Vec::new();
-    for handle in registries {
-        crate::pkg::sync::index::prepare_file_search(&handle);
-        if let Ok(res) = crate::pkg::db::search_files(&handle, term) {
-            results.extend(res);
-        }
-    }
-
     let type_filter =
         package_type.and_then(|s| match s.to_lowercase().as_str() {
             "package" => Some(PackageType::Package),
@@ -478,20 +475,22 @@ fn run_file_search(
             "extension" => Some(PackageType::Extension),
             _ => None
         });
+    let wanted = |pkg: &Package| {
+        type_filter.is_none_or(|pt| pkg.package_type == pt)
+            && repo.is_none_or(|rf| repo_matches(&pkg.repo, rf))
+    };
 
-    results.retain(|(pkg, _)| {
-        if let Some(pt) = type_filter
-            && pkg.package_type != pt
-        {
-            return false;
-        }
-        if let Some(rf) = repo
-            && !repo_matches(&pkg.repo, rf)
-        {
-            return false;
-        }
-        true
-    });
+    // Filtered per registry, so matches the filters drop do not count as
+    // an answer and the published file lists are still searched.
+    let found =
+        crate::pkg::sync::index::search_file_lists(&registries, refresh, |h| {
+            let mut res =
+                crate::pkg::db::search_files(h, term).unwrap_or_default();
+            res.retain(|(pkg, _)| wanted(pkg));
+            res
+        });
+    let partial = found.partial;
+    let results = found.results;
 
     if results.is_empty() {
         println!("\n{}", "No files found matching your query.".yellow());
@@ -520,6 +519,12 @@ fn run_file_search(
     }
 
     println!("{table}");
+    if partial {
+        println!(
+            "Hint: Found without the registries' full file lists, which may \
+             have more; pass --refresh to search them too."
+        );
+    }
     Ok(())
 }
 

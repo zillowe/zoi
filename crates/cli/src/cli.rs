@@ -543,7 +543,11 @@ enum Commands {
     /// Find which package provides a specific command or file
     Provides {
         /// The command or file path to search for
-        term: String
+        term: String,
+        /// Also search the registries' full file lists (fetched once, then
+        /// cached), even when the synced packages answer
+        #[arg(long)]
+        refresh: bool
     },
 
     /// Name the package that provides a missing command and offer to
@@ -829,6 +833,10 @@ enum Commands {
         interactive: bool,
         /// List each sub-package of a split package (shown as `name:sub`)
         /// instead of one result per package
+        /// With --files, also search the registries' full file lists
+        /// (fetched once, then cached), even when the local database answers
+        #[arg(long, requires = "files")]
+        refresh: bool,
         #[arg(short = 's', long)]
         sub_packages: bool
     },
@@ -1612,7 +1620,9 @@ pub fn run() -> anyhow::Result<()> {
                 ),
                 None => Err(anyhow::anyhow!("Name a package to pin."))
             },
-            Commands::Provides { term } => cmd::provides::run(&term),
+            Commands::Provides { term, refresh } => {
+                cmd::provides::run(&term, refresh)
+            }
             Commands::CommandNotFound {
                 shell,
                 no_run,
@@ -1738,6 +1748,7 @@ pub fn run() -> anyhow::Result<()> {
                 package_type.as_deref(),
                 tags,
                 &sort,
+                refresh,
                 files,
                 interactive,
                 sub_packages
@@ -1748,6 +1759,7 @@ pub fn run() -> anyhow::Result<()> {
                 hook,
                 scope,
                 packages,
+                refresh,
                 run,
                 verbose
             } => {

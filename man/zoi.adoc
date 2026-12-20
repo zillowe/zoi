@@ -310,7 +310,11 @@ using the PURL specification.
 *--registry*=_HANDLE_, *--repo*=_REPO_, *--type*=_TYPE_:: Filters.
 *-t*, *--tag*=_TAGS_:: Filter by tags (comma-delimited, repeatable).
 *--sort*=_FIELD_:: Sort field (default name).
-*-f*, *--files*:: Search within provided files.
+*-f*, *--files*:: Search within provided files: the file lists the
+registries' databases have first, and only when they match nothing the
+full file lists the registries publish (see *provides*).
+*--refresh*:: With *--files*, also search the published file lists when
+the databases already match.
 *-i*, *--interactive*:: Interactive TUI picker.
 *-s*, *--sub-packages*:: List each sub-package of a split package (as
 `name:sub`) instead of one result per package.
@@ -369,10 +373,21 @@ rather than risk clobbering an existing project.
 *owner*, *owns* _PATH_::
   Find which installed package owns a file.
 
-*provides* _TERM_::
+*provides* [*--refresh*] _TERM_::
   Find which package provides a specific command or file. A _TERM_ such as
   `so:libssl.so.3` or `pkgconfig:zlib` lists the packages whose builds
   provide that shared library or pkg-config package.
++
+The synced registries' databases are searched first: their packages'
+commands, and any file lists they already have. Only when they find
+nothing are the full file lists a registry publishes next to its index
+loaded (shown as "Fetching the file lists of registry ...") and searched.
+Fetched lists are kept in _~/.cache/zoi/filelists/_ by their SHA-512, so
+loading them again (after a sync, or offline) does not download them
+again; offline, only the cache is used. *zoi search --files*, *zoi man*,
+*zoi debuginfo* and *zoi package lint* search the same way.
+*--refresh*:: Also search the published file lists when the databases
+already answer (fetching them if they are not cached).
 
 *command-not-found* [*--shell* _SHELL_] [*--no-run*] _COMMAND_ [_ARGS_...]::
   What the shells' command-not-found hooks run: names the package that

@@ -233,6 +233,24 @@ impl Env {
             .expect("files");
     }
 
+    /// Generates the index with its file lists published at the test
+    /// server, syncs it, and returns the file-lists file written.
+    fn publish_lists_at_url(&self) -> PathBuf {
+        let out = self.published();
+        self.generate(index::IndexOptions {
+            filelists_url: Some(format!("{}/{{file}}", self.server.base)),
+            filelists_out: Some(out.clone()),
+            ..Default::default()
+        });
+        sync();
+        self.server.take_hits();
+        fs::read_dir(&out)
+            .expect("pub")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.to_string_lossy().ends_with(".files.json.zst"))
+            .expect("lists written")
+    }
+
     /// Generates the index for this platform, file lists in the tree.
     fn generate(
         &self,
@@ -247,6 +265,23 @@ impl Env {
         )
         .expect("generate the index")
     }
+}
+
+/// Zoi's cache of the file lists of registry `idx`.
+fn lists_cache() -> PathBuf {
+    zoi_core::cache::get_cache_root()
+        .expect("cache root")
+        .join("filelists")
+        .join("idx")
+}
+
+/// Forgets that the file lists of `idx` are loaded, as a sync that
+/// rewrites its packages does.
+fn forget_loaded_lists() {
+    let conn = db::open_connection("idx").expect("db");
+    db::set_meta(&conn, index::FILELISTS_LOADED_META_KEY, "").expect("forget");
+    drop(conn);
+    db::close_cached_connections();
 }
 
 /// A made-up SHA-512 for `name`.
@@ -440,12 +475,7 @@ fn generating_again_only_looks_up_what_changed_or_is_unpublished() {
 #[test]
 fn file_lists_published_at_a_url_are_fetched_once_and_verified() {
     let env = Env::new();
-    let out = env.published();
-    env.generate(index::IndexOptions {
-        filelists_url: Some(format!("{}/{{file}}", env.server.base)),
-        filelists_out: Some(out.clone()),
-        ..Default::default()
-    });
+    let list = env.publish_lists_at_url();
     assert!(
         !env.registry()
             .join("index")
@@ -453,27 +483,154 @@ fn file_lists_published_at_a_url_are_fetched_once_and_verified() {
             .exists(),
         "lists published elsewhere stay out of the tree"
     );
-    sync();
-    env.server.take_hits();
 
     assert!(index::ensure_file_lists("idx").expect("fetch the lists"));
     assert_eq!(env.server.take_hits(), 1, "one request for all lists");
     assert_eq!(files("two", None).map(|l| l.len()), Some(2));
 
-    // Tampered lists are refused.
-    let lists: Vec<PathBuf> = fs::read_dir(&out)
-        .expect("pub")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.to_string_lossy().ends_with(".files.json.zst"))
-        .collect();
-    let list = lists.first().expect("lists written");
-    let mut bytes = fs::read(list).expect("read");
+    // Tampered lists are refused once the good ones are not cached.
+    let mut bytes = fs::read(&list).expect("read");
     if let Some(last) = bytes.last_mut() {
         *last ^= 0xff;
     }
-    fs::write(list, bytes).expect("tamper");
-    let conn = db::open_connection("idx").expect("db");
-    db::set_meta(&conn, index::FILELISTS_LOADED_META_KEY, "").expect("forget");
-    drop(conn);
+    fs::write(&list, bytes).expect("tamper");
+    forget_loaded_lists();
+    assert!(
+        index::ensure_file_lists("idx").expect("load from the cache"),
+        "the cached lists are loaded again"
+    );
+    assert_eq!(env.server.take_hits(), 0, "the cache answers");
+
+    fs::remove_dir_all(lists_cache()).expect("clear the cache");
+    forget_loaded_lists();
     assert!(index::ensure_file_lists("idx").is_err());
+    assert!(
+        !lists_cache().exists()
+            || fs::read_dir(lists_cache()).expect("cache").next().is_none(),
+        "lists that do not match are not cached"
+    );
+}
+
+#[test]
+fn a_cached_file_list_that_does_not_match_is_fetched_again() {
+    let env = Env::new();
+    env.publish_lists_at_url();
+    assert!(index::ensure_file_lists("idx").expect("fetch the lists"));
+    assert_eq!(env.server.take_hits(), 1);
+
+    let cached: Vec<PathBuf> = fs::read_dir(lists_cache())
+        .expect("cache")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    assert_eq!(cached.len(), 1, "the lists are cached by their digest");
+    let cached = cached.first().expect("cached lists");
+    fs::write(cached, b"not the lists").expect("corrupt the cache");
+    forget_loaded_lists();
+    assert!(index::ensure_file_lists("idx").expect("fetch again"));
+    assert_eq!(env.server.take_hits(), 1, "a bad cache entry is refetched");
+    assert_eq!(files("two", None).map(|l| l.len()), Some(2));
+}
+
+#[test]
+fn cached_file_lists_are_loaded_offline() {
+    let env = Env::new();
+    let list = env.publish_lists_at_url();
+    assert!(index::ensure_file_lists("idx").expect("fetch the lists"));
+    env.server.take_hits();
+
+    // A sync that rewrites the database forgets the loaded lists; offline,
+    // and with the published file gone, they come from the cache.
+    fs::remove_file(&list).expect("unpublish");
+    forget_loaded_lists();
+    common::TestContextGuard::set_offline(true);
+    assert!(index::ensure_file_lists("idx").expect("load from the cache"));
+    assert_eq!(env.server.take_hits(), 0, "offline makes no request");
+    assert_eq!(files("two", None).map(|l| l.len()), Some(2));
+
+    // Offline and not cached: an error, still without a request.
+    fs::remove_dir_all(lists_cache()).expect("clear the cache");
+    forget_loaded_lists();
+    let err = index::ensure_file_lists("idx").expect_err("not cached");
+    assert!(err.to_string().contains("offline"), "{err}");
+    assert_eq!(env.server.take_hits(), 0);
+    common::TestContextGuard::set_offline(false);
+}
+
+#[test]
+fn a_search_the_local_database_answers_fetches_nothing() {
+    let env = Env::new();
+    env.publish_lists_at_url();
+    let handles = vec!["idx".to_string()];
+
+    // `one` is a synced command: found without the file lists.
+    let found = index::search_file_lists(&handles, false, |h| {
+        db::find_provides(h, "one").expect("query")
+    });
+    assert!(!found.results.is_empty(), "the synced command is found");
+    assert!(found.partial, "the published lists were not searched");
+    assert_eq!(env.server.take_hits(), 0, "nothing is fetched");
+    assert_eq!(files("one", None), None, "the lists are not loaded");
+
+    // With `refresh` they are, though the database answers.
+    let found = index::search_file_lists(&handles, true, |h| {
+        db::find_provides(h, "one").expect("query")
+    });
+    assert!(!found.results.is_empty());
+    assert!(!found.partial);
+    assert_eq!(env.server.take_hits(), 1);
+}
+
+#[test]
+fn a_search_the_local_database_misses_fetches_and_searches_again() {
+    let env = Env::new();
+    env.publish_lists_at_url();
+    let handles = vec!["idx".to_string()];
+    let search = |term: &str| {
+        index::search_file_lists(&handles, false, |h| {
+            db::search_files(h, term).expect("query")
+        })
+    };
+
+    let found = search("usr/share/two");
+    assert_eq!(env.server.take_hits(), 1, "the lists are fetched");
+    assert!(
+        found.results.iter().any(|(pkg, _)| pkg.name == "two"),
+        "found in the fetched lists: {:?}",
+        found.results
+    );
+    assert!(!found.partial);
+
+    // Loaded now: a miss does not fetch them again.
+    assert!(search("usr/share/nothing-ships-this").results.is_empty());
+    assert_eq!(env.server.take_hits(), 0);
+}
+
+#[test]
+fn a_search_survives_unreachable_file_lists() {
+    let env = Env::new();
+    // Nothing listens on the discard port: fetching fails.
+    let out = env.published();
+    env.generate(index::IndexOptions {
+        filelists_url: Some("http://127.0.0.1:9/{file}".to_string()),
+        filelists_out: Some(out),
+        ..Default::default()
+    });
+    sync();
+    env.server.take_hits();
+    let handles = vec!["idx".to_string()];
+
+    let found = index::search_file_lists(&handles, false, |h| {
+        db::find_provides(h, "two").expect("query")
+    });
+    assert!(!found.results.is_empty(), "the local database answers");
+
+    let found = index::search_file_lists(&handles, false, |h| {
+        db::search_files(h, "usr/share/two").expect("query")
+    });
+    assert!(found.results.is_empty(), "the lists could not be loaded");
+    let err = index::ensure_file_lists("idx").expect_err("unreachable");
+    assert!(
+        !err.to_string().contains("http://"),
+        "the error names the server, not the URL: {err}"
+    );
 }

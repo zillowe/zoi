@@ -785,13 +785,19 @@ Manage package repositories.
 
 ---
 
-### `zoi provides <TERM>`
+### `zoi provides [--refresh] <TERM>`
 
-Find which package provides a specific command or file. This command searches through package names, explicitly defined binaries (`bins`), and the global file index (populated automatically during `zoi sync`).
+Find which package provides a specific command or file. This command searches through package names, explicitly defined binaries (`bins`), and the registries' file lists.
+
+The local databases answer first: the packages and commands `zoi sync` recorded, and any file lists they already have (from a registry without a published index, or loaded before). When they find something, nothing is downloaded. Only when they find nothing are the full file lists a registry publishes next to its index loaded and searched. Those lists are kept in Zoi's cache (`~/.cache/zoi/filelists/<registry>/`) under their SHA-512, checked against the digest the sync recorded, so loading them again (after a sync rewrote the database, or offline) does not download them again; offline, only the cache is used. If they cannot be fetched, one warning says why and the local results are shown. `zoi search --files`, `zoi man`, `zoi debuginfo` and `zoi package lint` search the same way; the shell's command-not-found handler only ever reads the local databases.
 
 **Arguments:**
 
 - `<TERM>`: The command name (e.g. `magick`) or a file path fragment (e.g. `bin/magick`).
+
+**Options:**
+
+- `--refresh`: Also search the published file lists when the local databases already answer (fetching them if they are not cached).
 
 ---
 
@@ -862,7 +868,8 @@ Searches for packages by name or description. Without `--repo`, the default regi
 - `--type <TYPE>`: Filter by package type.
 - `-t`, `--tag <TAGS>`: Filter by tags (comma-separated, or repeat `-t`).
 - `--sort <name|repo|type|version>`: Sort results by field (default: `name`). `version` lists the newest first, comparing versions as versions (`1.10` after `1.9`). Any other value is an error.
-- `-f`, `--files`: Search for files provided by packages instead of package names.
+- `-f`, `--files`: Search for files provided by packages instead of package names, local first as `zoi provides` does.
+- `--refresh`: With `--files`, also search the registries' published file lists when the local databases already match.
 - `-i`, `--interactive`: Open results in an interactive TUI.
 - `-s`, `--sub-packages`: List each sub-package of a split package as its own result (`systemd:libs`). By default a split package is one result.
 
