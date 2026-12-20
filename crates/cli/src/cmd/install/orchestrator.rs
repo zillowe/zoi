@@ -1806,6 +1806,29 @@ impl<'a> Orchestrator<'a> {
             .expect("Transaction mutex poisoned")
             .id
             .clone();
+        // A kernel package installed over an installed one (an upgrade or
+        // a reinstall) removes the kernel this machine runs: it is kept
+        // bootable first, as `zoi update` does.
+        if !options.deps_only
+            && graph.nodes.values().any(|node| {
+                node.pkg.scope == types::Scope::System
+                    && local::is_package_installed(
+                        &node.pkg.name,
+                        Some(&node.pkg.repo),
+                        node.sub_package.as_deref(),
+                        types::Scope::System
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some_and(|installed| {
+                        crate::cmd::post_transaction::updates_running_kernel(
+                            &installed
+                        )
+                    })
+            })
+        {
+            crate::cmd::post_transaction::retain_kernels_before_upgrade();
+        }
 
         let verbose = options.verbose;
         // Captured on their own: the parallel closures below cannot borrow

@@ -769,7 +769,11 @@ fn is_hook_trusted(hook: &GlobalHook, as_root: bool) -> Result<bool> {
 /// - `ZOI_HOOK_OPERATIONS`: the operations that matched (`install`, `upgrade`,
 ///   `remove`), space-separated,
 /// - `ZOI_HOOK_WHEN`: `PreTransaction` or `PostTransaction`,
-/// - `ZOI_SCOPE`: `user`, `system` or `project`.
+/// - `ZOI_SCOPE`: `user`, `system` or `project`,
+/// - `ZOI_KERNEL_PIPELINE=1` in system scope: Zoi's kernel pipeline (module
+///   index, kernel images in `/boot`, initramfs, boot entries) runs after the
+///   `PostTransaction` hooks, so a hook doing that work itself (a
+///   distribution's initramfs hook) can leave it to Zoi.
 ///
 /// # Errors
 ///
@@ -874,6 +878,9 @@ pub fn run_matching_hooks<S: std::hash::BuildHasher>(
             "ZOI_HOOK_OPERATIONS".to_string(),
             matched.operations.join(" ")
         );
+        if scope == types::Scope::System {
+            envs.insert("ZOI_KERNEL_PIPELINE".to_string(), "1".to_string());
+        }
 
         #[cfg(target_os = "linux")]
         let mut command = {

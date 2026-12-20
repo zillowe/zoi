@@ -91,6 +91,10 @@ pub fn ukify_args(
 /// host path under `root`), replacing older ones, signed with `signing`
 /// (paths inside the system) when given. Returns the versions built.
 ///
+/// With `tries` (systemd-boot's boot counting) a new or changed image is
+/// named `zoios-<version>+<tries>.efi`; an image identical to the one
+/// there keeps that one's name and so its boot counter (or its blessing).
+///
 /// # Errors
 ///
 /// Returns an error if `ukify` is missing, fails, or `dir` cannot be
@@ -100,7 +104,8 @@ pub fn build_ukis(
     kernels: &[KernelImage],
     cmdline: &str,
     dir: &Path,
-    signing: Option<&SigningKey>
+    signing: Option<&SigningKey>,
+    tries: Option<u32>
 ) -> Result<Vec<String>> {
     if !crate::kernel::has_binary(root, "ukify") {
         bail!(
@@ -138,13 +143,44 @@ pub fn build_ukis(
             let _ = fs::remove_file(&partial);
             bail!("ukify failed for kernel {}", kernel.version);
         }
-        // Replaced at once, so the menu never lists a half-written image.
-        fs::rename(&partial, dir.join(&name)).with_context(|| {
-            format!("installing {}", dir.join(&name).display())
-        })?;
+        install_image(dir, &partial, &kernel.version, tries)?;
         built.push(kernel.version.clone());
     }
     Ok(built)
+}
+
+/// Puts the image of `version` just built at `partial` in place in `dir`:
+/// see [`build_ukis`].
+fn install_image(
+    dir: &Path,
+    partial: &Path,
+    version: &str,
+    tries: Option<u32>
+) -> Result<()> {
+    let stem = format!("{UKI_PREFIX}{version}");
+    let existing = crate::boot::counted_files(dir, &stem, "efi");
+    let built = fs::read(partial)
+        .with_context(|| format!("reading {}", partial.display()))?;
+    let same = existing
+        .iter()
+        .find(|path| fs::read(path).is_ok_and(|current| current == built));
+    let remove = |path: &Path| {
+        fs::remove_file(path)
+            .with_context(|| format!("removing {}", path.display()))
+    };
+    if let Some(keep) = same {
+        for other in existing.iter().filter(|p| p != &keep) {
+            remove(other)?;
+        }
+        return remove(partial);
+    }
+    for old in &existing {
+        remove(old)?;
+    }
+    // Replaced at once, so the menu never lists a half-written image.
+    let target = dir.join(crate::boot::counted_name(&stem, tries, "efi"));
+    fs::rename(partial, &target)
+        .with_context(|| format!("installing {}", target.display()))
 }
 
 /// Deletes the images Zoi built in `dir` for kernels not in `keep`
@@ -157,7 +193,8 @@ pub fn prune_ukis(dir: &Path, keep: &[String]) -> Result<Vec<String>> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(Vec::new());
     };
-    let wanted: Vec<String> = keep.iter().map(|v| uki_name(v)).collect();
+    let wanted: Vec<String> =
+        keep.iter().map(|v| format!("{UKI_PREFIX}{v}")).collect();
     let mut removed = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -166,7 +203,11 @@ pub fn prune_ukis(dir: &Path, keep: &[String]) -> Result<Vec<String>> {
             && Path::new(name.trim_end_matches(".new"))
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("efi"));
-        if ours && !wanted.contains(&name) {
+        // Its version, without the boot counter (`+3`, `+2-1`).
+        let stem = name
+            .strip_suffix(".efi")
+            .map(crate::boot::strip_boot_counter);
+        if ours && !stem.is_some_and(|stem| wanted.iter().any(|w| w == stem)) {
             fs::remove_file(entry.path()).with_context(|| {
                 format!("removing {}", entry.path().display())
             })?;
@@ -247,5 +288,42 @@ mod tests {
             prune_ukis(&dir.path().join("missing"), &[]).expect("none"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn images_are_counted_and_keep_their_counter_while_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let new = dir.path().join("zoios-6.12.1.efi.new");
+        fs::write(&new, "image").expect("write");
+        install_image(dir.path(), &new, "6.12.1", Some(3)).expect("install");
+        assert!(dir.path().join("zoios-6.12.1+3.efi").is_file());
+
+        // systemd-boot counted a try; the same image again keeps it.
+        fs::rename(
+            dir.path().join("zoios-6.12.1+3.efi"),
+            dir.path().join("zoios-6.12.1+2-1.efi")
+        )
+        .expect("count");
+        fs::write(&new, "image").expect("write");
+        install_image(dir.path(), &new, "6.12.1", Some(3)).expect("same");
+        assert!(dir.path().join("zoios-6.12.1+2-1.efi").is_file());
+        assert!(!new.exists());
+
+        // A changed image starts counting again, in place of the old one.
+        fs::write(&new, "rebuilt").expect("write");
+        install_image(dir.path(), &new, "6.12.1", Some(3)).expect("changed");
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .expect("read")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["zoios-6.12.1+3.efi"]);
+
+        // Pruning knows the counted names.
+        fs::write(dir.path().join("zoios-6.11.0+0-3.efi"), "x").expect("old");
+        let removed =
+            prune_ukis(dir.path(), &["6.12.1".to_string()]).expect("prune");
+        assert_eq!(removed, ["zoios-6.11.0+0-3.efi"]);
+        assert!(dir.path().join("zoios-6.12.1+3.efi").is_file());
     }
 }

@@ -643,7 +643,12 @@ pub fn install(
     let extras = Extras {
         detected_firmware: hardware::detect_firmware(distro),
         wifi,
-        kernel_params: boot::kernel_params(&layout),
+        // The profile's parameters (a desktop's quiet boot with a splash)
+        // after the ones the disks need.
+        kernel_params: boot::with_profile_params(
+            &boot::kernel_params(&layout),
+            distro.profile(&config.profile)
+        ),
         secure_boot
     };
     runner.stage("Writing the system configuration");
@@ -722,7 +727,10 @@ pub fn install(
         distro,
         &cmdline,
         options.uefi,
-        signing.as_ref()
+        signing.as_ref(),
+        distro
+            .profile(&config.profile)
+            .is_some_and(crate::distro::Profile::hides_boot_menu)
     )?;
     seal_tpm2(runner, &layout, credentials, &target, secure_boot)?;
 

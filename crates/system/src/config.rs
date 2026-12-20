@@ -73,7 +73,51 @@ pub struct BootloaderConfig {
     /// (systemd-boot only): its entries, kernels and unified kernel images
     /// go there, `loader.conf` stays on the ESP (`efi_dir`).
     #[serde(default)]
-    pub xbootldr_dir: Option<String>
+    pub xbootldr_dir: Option<String>,
+    /// How the boot menu shows: [`BootMenu::Visible`] (the default) or
+    /// [`BootMenu::Hidden`], shown on a key press and after a failed boot.
+    #[serde(default)]
+    pub menu: Option<BootMenu>,
+    /// How many times systemd-boot tries a new kernel's entry before it
+    /// falls back to the previous one (Boot Loader Specification boot
+    /// counting). Unset is 3; 0 turns boot counting off.
+    #[serde(default)]
+    pub tries: Option<u32>
+}
+
+/// Default number of boot counting tries of a new systemd-boot entry.
+pub const DEFAULT_BOOT_TRIES: u32 = 3;
+
+impl BootloaderConfig {
+    /// Whether the boot menu is hidden.
+    #[must_use]
+    pub fn menu_hidden(&self) -> bool {
+        self.menu == Some(BootMenu::Hidden)
+    }
+
+    /// The boot counting tries of a new entry, `None` when it is off.
+    #[must_use]
+    pub fn boot_tries(&self) -> Option<u32> {
+        match self.tries.unwrap_or(DEFAULT_BOOT_TRIES) {
+            0 => None,
+            tries => Some(tries)
+        }
+    }
+}
+
+/// How the boot menu shows (`bootloader({ menu = ... })`).
+#[derive(
+    Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum BootMenu {
+    /// Shown for `timeout` seconds at every boot.
+    #[default]
+    Visible,
+    /// Not shown unless a key is pressed (Esc, Shift or Space while the
+    /// firmware hands over), or the previous boot failed: systemd-boot's
+    /// `timeout menu-hidden`, GRUB's `menu_auto_hide`.
+    Hidden
 }
 
 /// Kernel lockdown (`security({ lockdown = ... })`).

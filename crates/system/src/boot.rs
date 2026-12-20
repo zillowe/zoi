@@ -113,6 +113,12 @@ pub trait BootloaderManager {
         None
     }
 
+    /// The tries a new entry (or unified kernel image) gets when this
+    /// bootloader counts boots (systemd-boot), `None` when it does not.
+    fn boot_tries(&self) -> Option<u32> {
+        None
+    }
+
     /// Lists the unified kernel images of `versions` (built into
     /// [`BootloaderManager::uki_dir`]) in the menu in place of their
     /// kernels' entries. By default each kernel's entry is removed: the
@@ -171,7 +177,21 @@ pub struct SystemdBoot {
     timeout: Option<u32>,
     /// The ESP's `loader` directory (host path), when the entries are on
     /// an XBOOTLDR partition: `loader.conf` is only read from the ESP.
-    loader_dir: Option<PathBuf>
+    loader_dir: Option<PathBuf>,
+    /// Boot counting: a new or changed kernel entry is named
+    /// `zoios-<version>+<tries>.conf` (see [`counted_name`]), `None` when
+    /// it is off (GRUB's entries, which GRUB does not count).
+    tries: Option<u32>,
+    /// Hide the menu (`timeout menu-hidden` in `loader.conf`).
+    menu_hidden: bool,
+    /// Whether this manager owns `loader.conf` (systemd-boot's, not the
+    /// entries GRUB reads): `auto-firmware` and the menu's settings are
+    /// written then. A timeout given is always written.
+    owns_loader_conf: bool,
+    /// Write the kernels' paths inside the system (`/boot/vmlinuz-x`)
+    /// rather than from the root of their filesystem: for the entries GRUB's
+    /// script reads, which finds each file's filesystem itself.
+    system_paths: bool
 }
 
 impl SystemdBoot {
@@ -182,8 +202,115 @@ impl SystemdBoot {
             root: PathBuf::from("/"),
             entries_dir: entries_dir.into(),
             timeout: None,
-            loader_dir: None
+            loader_dir: None,
+            tries: None,
+            menu_hidden: false,
+            owns_loader_conf: false,
+            system_paths: false
         }
+    }
+
+    /// The entries GRUB's script ([`grub_script`]) reads, in the system
+    /// under `root`: `/boot/loader/entries`, with paths inside the system.
+    #[must_use]
+    pub fn for_grub(root: &Path) -> Self {
+        let mut entries =
+            Self::new(in_root(root, SYSTEMD_BOOT_ENTRIES)).with_root(root);
+        entries.system_paths = true;
+        entries
+    }
+
+    /// `path` (a host path) as this manager's entries name it.
+    fn entry_path(&self, path: &Path) -> PathBuf {
+        if self.system_paths {
+            crate::uki::guest_path(&self.root, path)
+        } else {
+            path_on_its_filesystem_in(&self.root, path)
+        }
+    }
+
+    /// The same manager, as systemd-boot's own: it keeps `loader.conf`'s
+    /// settings (see [`loader_conf`]) and counts boots of new entries with
+    /// `config`'s tries.
+    #[must_use]
+    pub fn as_loader(
+        mut self,
+        config: Option<&crate::config::BootloaderConfig>
+    ) -> Self {
+        self.owns_loader_conf = true;
+        self.tries = config.map_or(
+            Some(crate::config::DEFAULT_BOOT_TRIES),
+            crate::config::BootloaderConfig::boot_tries
+        );
+        self.menu_hidden =
+            config.is_some_and(crate::config::BootloaderConfig::menu_hidden);
+        self.timeout = config.and_then(|c| c.timeout);
+        self
+    }
+
+    /// The same manager, counting boots of new entries with `tries` tries
+    /// (`None`: no boot counting).
+    #[must_use]
+    pub fn with_tries(mut self, tries: Option<u32>) -> Self {
+        self.tries = tries;
+        self
+    }
+
+    /// The same manager, hiding the menu when `hidden`.
+    #[must_use]
+    pub fn with_menu_hidden(mut self, hidden: bool) -> Self {
+        self.menu_hidden = hidden;
+        self
+    }
+
+    /// Writes `content` as the entry `stem` (`zoios-<version>`): an entry
+    /// file of `stem` with that content already (whatever its boot counter
+    /// says now) is kept as it is; otherwise the old ones are replaced by
+    /// a new file, with a fresh boot counter when boot counting is on.
+    fn write_entry(&self, stem: &str, content: &str) -> Result<()> {
+        let existing = entry_files(&self.entries_dir, stem);
+        let same = existing.iter().find(|path| {
+            fs::read_to_string(path).is_ok_and(|current| current == content)
+        });
+        if let Some(keep) = same {
+            for other in existing.iter().filter(|p| p != &keep) {
+                remove_file(other)?;
+            }
+            return Ok(());
+        }
+        for old in &existing {
+            remove_file(old)?;
+        }
+        let path = self
+            .entries_dir
+            .join(counted_name(stem, self.tries, "conf"));
+        write_if_changed(&path, content)
+    }
+
+    /// Removes Zoi's kernel entries (not the snapshots') of versions not in
+    /// `keep`.
+    fn prune_kernel_entries(&self, keep: &[String]) -> Result<()> {
+        let Ok(dir) = fs::read_dir(&self.entries_dir) else {
+            return Ok(());
+        };
+        for file in dir.flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".conf") else {
+                continue;
+            };
+            if name.starts_with(SNAPSHOT_ENTRY_PREFIX) {
+                continue;
+            }
+            let Some(version) =
+                strip_boot_counter(stem).strip_prefix(ENTRY_PREFIX)
+            else {
+                continue;
+            };
+            if !keep.iter().any(|k| k == version) {
+                remove_file(&file.path())?;
+            }
+        }
+        Ok(())
     }
 
     /// The same manager, writing `loader.conf` into `loader_dir` (the
@@ -277,22 +404,22 @@ impl SystemdBoot {
                  {version}\nefi {}\n",
                 path_on_its_filesystem_in(&self.root, image).display()
             );
-            write_if_changed(
-                &self
-                    .entries_dir
-                    .join(format!("{ENTRY_PREFIX}{version}.conf")),
-                &content
-            )?;
+            self.write_entry(&format!("{ENTRY_PREFIX}{version}"), &content)?;
         }
-        Ok(())
+        let versions: Vec<String> =
+            images.iter().map(|(v, _)| v.clone()).collect();
+        self.prune_kernel_entries(&versions)
     }
 
-    /// Sets `timeout` in `loader.conf` next to the entries directory,
-    /// keeping its other settings.
-    fn write_timeout(&self) -> Result<()> {
-        let Some(timeout) = self.timeout else {
+    /// Sets Zoi's settings in `loader.conf` (next to the entries
+    /// directory, or in the ESP's `loader` directory), keeping the others:
+    /// `timeout` (`menu-hidden` when the menu is hidden) and
+    /// `auto-firmware yes`, the menu's entry rebooting into the firmware's
+    /// setup.
+    fn write_loader_conf(&self) -> Result<()> {
+        if !self.owns_loader_conf && self.timeout.is_none() {
             return Ok(());
-        };
+        }
         let Some(loader) = self
             .loader_dir
             .as_deref()
@@ -302,13 +429,102 @@ impl SystemdBoot {
         };
         let path = loader.join("loader.conf");
         let existing = fs::read_to_string(&path).unwrap_or_default();
-        let content = set_config_line(
-            &existing,
-            "timeout",
-            &format!("timeout {timeout}")
-        );
+        let content = loader_conf(&existing, self.timeout, self.menu_hidden);
         write_if_changed(&path, &content)
     }
+}
+
+/// `loader.conf` (`existing`) with Zoi's settings: `timeout` (when given,
+/// `menu-hidden` when `hidden`, systemd-boot then showing the menu only on
+/// a key press) and `auto-firmware yes`, the entry rebooting into the
+/// firmware's setup (systemd-boot's default, written so it stays).
+#[must_use]
+pub fn loader_conf(
+    existing: &str,
+    timeout: Option<u32>,
+    hidden: bool
+) -> String {
+    let mut content = existing.to_string();
+    if hidden {
+        content = set_config_line(&content, "timeout", "timeout menu-hidden");
+    } else if let Some(timeout) = timeout {
+        content =
+            set_config_line(&content, "timeout", &format!("timeout {timeout}"));
+    } else if content
+        .lines()
+        .any(|l| l.split_whitespace().eq(["timeout", "menu-hidden"]))
+    {
+        // No longer hidden: the menu shows again, for systemd-boot's
+        // default time.
+        content = set_config_line(&content, "timeout", "timeout 3");
+    }
+    set_config_line(&content, "auto-firmware", "auto-firmware yes")
+}
+
+/// `name` (a file name without its extension) without its boot counter:
+/// `zoios-6.12.1+2-1` and `zoios-6.12.1+3` are `zoios-6.12.1` (the Boot
+/// Loader Specification's `+<left>[-<done>]` suffix).
+#[must_use]
+pub fn strip_boot_counter(name: &str) -> &str {
+    let Some((stem, counter)) = name.rsplit_once('+') else {
+        return name;
+    };
+    let digits = |part: &str| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    let valid = match counter.split_once('-') {
+        Some((left, done)) => digits(left) && digits(done),
+        None => digits(counter)
+    };
+    if valid { stem } else { name }
+}
+
+/// The file name of `stem` with the extension `extension`, with a boot
+/// counter of `tries` tries when boot counting is on
+/// (`zoios-6.12.1+3.conf`).
+#[must_use]
+pub fn counted_name(stem: &str, tries: Option<u32>, extension: &str) -> String {
+    match tries {
+        Some(tries) => format!("{stem}+{tries}.{extension}"),
+        None => format!("{stem}.{extension}")
+    }
+}
+
+/// The files in `dir` named `stem` with any boot counter and the
+/// extension `.conf`, sorted.
+fn entry_files(dir: &Path, stem: &str) -> Vec<PathBuf> {
+    counted_files(dir, stem, "conf")
+}
+
+/// The files in `dir` named `stem` with any boot counter and the
+/// extension `extension` (`zoios-6.12.1+2-1.efi`), sorted.
+pub(crate) fn counted_files(
+    dir: &Path,
+    stem: &str,
+    extension: &str
+) -> Vec<PathBuf> {
+    let suffix = format!(".{extension}");
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = read
+        .flatten()
+        .filter(|file| {
+            file.file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(suffix.as_str()))
+                .is_some_and(|name| strip_boot_counter(name) == stem)
+        })
+        .map(|file| file.path())
+        .collect();
+    files.sort();
+    files
+}
+
+/// Removes the file `path`.
+fn remove_file(path: &Path) -> Result<()> {
+    fs::remove_file(path)
+        .with_context(|| format!("Failed to remove {}", path.display()))
 }
 
 /// `existing` with the line whose first word is `key` (`key value`,
@@ -376,8 +592,8 @@ impl BootloaderManager for SystemdBoot {
                 "title {title}\nsort-key {KERNEL_SORT_KEY}\nversion {}\nlinux \
                  {}\ninitrd {}\noptions{}\n",
                 entry.version,
-                path_on_its_filesystem_in(&self.root, &entry.kernel).display(),
-                path_on_its_filesystem_in(&self.root, &entry.initrd).display(),
+                self.entry_path(&entry.kernel).display(),
+                self.entry_path(&entry.initrd).display(),
                 if options.is_empty() {
                     String::new()
                 } else {
@@ -385,27 +601,30 @@ impl BootloaderManager for SystemdBoot {
                 },
             );
 
-            let path = self
-                .entries_dir
-                .join(format!("{ENTRY_PREFIX}{}.conf", entry.version));
-            write_if_changed(&path, &content)?;
+            self.write_entry(
+                &format!("{ENTRY_PREFIX}{}", entry.version),
+                &content
+            )?;
             installed.push(entry.version.clone());
         }
-        self.write_timeout()?;
+        // The entries of kernels no longer there go.
+        self.prune_kernel_entries(&installed)?;
+        self.write_loader_conf()?;
 
         Ok(installed)
     }
 
     fn remove_entry(&self, version: &str) -> Result<()> {
-        let path = self
-            .entries_dir
-            .join(format!("{ENTRY_PREFIX}{version}.conf"));
-        if path.exists() {
-            fs::remove_file(&path).with_context(|| {
-                format!("Failed to remove {}", path.display())
-            })?;
+        for path in
+            entry_files(&self.entries_dir, &format!("{ENTRY_PREFIX}{version}"))
+        {
+            remove_file(&path)?;
         }
         Ok(())
+    }
+
+    fn boot_tries(&self) -> Option<u32> {
+        self.tries
     }
 
     fn install_snapshot_entries(
@@ -511,79 +730,419 @@ fn on_its_filesystem_unix(root: &Path, path: &Path) -> Option<PathBuf> {
 /// The name of the `/etc/grub.d` script listing Zoi's boot entries.
 pub const GRUB_SCRIPT_NAME: &str = "15_zoios";
 
+/// Where Zoi records the GRUB environment file holding the boot state
+/// (see [`install_grub_boot_state`]), as shell variables: `ZOI_GRUBENV`
+/// (the file) and `ZOI_GRUB_EDITENV` (the tool writing it).
+pub const GRUB_BOOT_STATE: &str = "/etc/zoi/grub-boot-state";
+
+/// The unit marking a boot successful in GRUB's boot state.
+pub const GRUB_BOOT_SUCCESS_UNIT: &str = "zoi-grub-boot-success.service";
+
+/// The text of [`GRUB_SCRIPT_NAME`]; `@ENTRIES@`, `@SNAPSHOTS@`,
+/// `@SNAPSHOT_PREFIX@` and `@STATE@` are filled in by [`grub_script`].
+const GRUB_SCRIPT: &str = r#"#!/bin/sh
+# Generated by Zoi: a menu entry for each kernel Zoi keeps bootable, from
+# its boot entries. GRUB's own 10_linux is disabled, so kernels are not
+# listed twice. Changes here are overwritten.
+#
+# Like 10_linux, each entry finds its kernel's filesystem itself (search
+# --fs-uuid, with the partition table, RAID, LVM and filesystem modules)
+# and names the kernel as GRUB sees it there: on btrfs, inside the root
+# subvolume (/@/boot/vmlinuz-...). The kernel entries get
+# GRUB_CMDLINE_LINUX and GRUB_CMDLINE_LINUX_DEFAULT from /etc/default/grub
+# (and /etc/default/grub.d/*.cfg), the snapshots' only GRUB_CMDLINE_LINUX.
+set -e
+name=ZoiOS
+if [ -r /etc/os-release ]; then
+    name=$(. /etc/os-release && echo "${NAME:-ZoiOS}")
+fi
+
+# grub-mkconfig's helpers, as 10_linux uses them; without them (run by
+# hand) the paths are written as the entries have them.
+zoi_lib=
+if [ -n "${pkgdatadir:-}" ] && [ -r "${pkgdatadir}/grub-mkconfig_lib" ]; then
+    . "${pkgdatadir}/grub-mkconfig_lib"
+    zoi_lib=1
+fi
+
+# The file an entry names, on this system: entries name it from the root of
+# its filesystem (/vmlinuz-x when /boot is a filesystem of its own) or of
+# the system (/boot/vmlinuz-x).
+zoi_file() {
+    for f in "/boot$1" "$1"; do
+        if [ -f "$f" ]; then
+            echo "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Prints, indented by $2, what GRUB needs to read the file the entry names
+# $1 into its variable $3 (root unless given), and sets zoi_path to that
+# file as GRUB names it there.
+zoi_access() {
+    zoi_path="$1"
+    zoi_located=
+    [ -n "$zoi_lib" ] || return 0
+    zoi_found=$(zoi_file "$1") || return 0
+    zoi_dev=$("${grub_probe}" --target=device "$zoi_found" 2>/dev/null) || return 0
+    [ -n "$zoi_dev" ] || return 0
+    prepare_grub_to_access_device_with_variable "${3:-root}" $zoi_dev | sed "s/^/$2/"
+    zoi_path=$(make_system_path_relative_to_its_root "$zoi_found")
+    zoi_located=1
+}
+
+# Sets zoi_path to the file the entry names $1 as GRUB names it on its
+# filesystem (found by the last zoi_access).
+zoi_relative() {
+    zoi_path="$1"
+    [ -n "$zoi_lib" ] || return 0
+    zoi_found=$(zoi_file "$1") || return 0
+    zoi_path=$(make_system_path_relative_to_its_root "$zoi_found")
+}
+
+# Its arguments that are not empty, separated by single spaces.
+zoi_join() {
+    zoi_out=
+    for word in "$@"; do
+        [ -z "$word" ] || zoi_out="${zoi_out:+$zoi_out }$word"
+    done
+    echo "$zoi_out"
+}
+
+# Prints the lines loading the kernel ($1), its initramfs ($2) and command
+# line ($3), indented by $4.
+zoi_linux() {
+    echo "$4load_video"
+    if [ -n "${GRUB_GFXPAYLOAD_LINUX:-}" ]; then
+        echo "$4set gfxpayload=${GRUB_GFXPAYLOAD_LINUX}"
+    fi
+    echo "$4insmod gzio"
+    zoi_access "$1" "$4"
+    zoi_kernel=$zoi_path
+    echo "$4linux ${zoi_kernel}${3:+ $3}"
+    if [ -n "$2" ]; then
+        zoi_relative "$2"
+        echo "$4initrd $zoi_path"
+    fi
+}
+@STATE@
+for entry in $(ls -1 @ENTRIES@ 2>/dev/null | sort -rV); do
+    case "$entry" in */@SNAPSHOT_PREFIX@*) continue;; esac
+    version=$(sed -n 's/^version //p' "$entry" | head -n 1)
+    kernel=$(sed -n 's/^linux //p' "$entry" | head -n 1)
+    initrd=$(sed -n 's/^initrd //p' "$entry" | head -n 1)
+    options=$(sed -n 's/^options //p' "$entry" | head -n 1)
+    efi=$(sed -n 's/^efi //p' "$entry" | head -n 1)
+    if [ -n "$efi" ]; then
+        # A unified kernel image, chainloaded so the firmware verifies
+        # it under Secure Boot.
+        echo "menuentry '$name $version' --class gnu-linux --class gnu --class os --class zoios {"
+        echo "    search --no-floppy --set=root --file $efi"
+        echo "    chainloader $efi"
+        echo "}"
+        continue
+    fi
+    [ -n "$kernel" ] || continue
+    echo "menuentry '$name $version' --class gnu-linux --class gnu --class os --class zoios {"
+    zoi_linux "$kernel" "$initrd" "$(zoi_join "$options" "${GRUB_CMDLINE_LINUX:-}" "${GRUB_CMDLINE_LINUX_DEFAULT:-}")" "    "
+    echo "}"
+done
+# Snapshots of / (zoi system snapshot), newest first, in a submenu.
+snapshots=$(ls -1 @SNAPSHOTS@ 2>/dev/null | sort -rV)
+if [ -n "$snapshots" ]; then
+    echo "submenu '$name snapshots' --class zoios {"
+    for entry in $snapshots; do
+        title=$(sed -n 's/^title //p' "$entry" | head -n 1 | tr '_' ' ')
+        kernel=$(sed -n 's/^linux //p' "$entry" | head -n 1)
+        initrd=$(sed -n 's/^initrd //p' "$entry" | head -n 1)
+        options=$(sed -n 's/^options //p' "$entry" | head -n 1)
+        [ -n "$kernel" ] || continue
+        echo "    menuentry '$title' --class gnu-linux --class zoios {"
+        zoi_linux "$kernel" "$initrd" "$(zoi_join "$options" "${GRUB_CMDLINE_LINUX:-}")" "        "
+        echo "    }"
+    done
+    echo "}"
+fi
+"#;
+
+/// The part of [`GRUB_SCRIPT`] tracking whether boots succeed, as Fedora's
+/// `menu_auto_hide` does: GRUB reads `boot_success` from the environment
+/// file [`GRUB_BOOT_STATE`] names and sets it to 0 for the boot it starts;
+/// [`GRUB_BOOT_SUCCESS_UNIT`] sets it to 1 once the system is up. With
+/// `menu_auto_hide=1` in that file the menu is hidden (Esc, F4 or Shift
+/// show it) while the previous boot succeeded, and shown with its timeout
+/// after one that did not. When GRUB cannot write the file, a failed boot
+/// cannot be told apart, so the menu shows.
+const GRUB_STATE_SCRIPT: &str = r#"
+# Boot success tracking (Zoi: grub-boot-state).
+ZOI_GRUBENV=
+if [ -r @STATE_FILE@ ]; then
+    . @STATE_FILE@
+fi
+if [ -n "$ZOI_GRUBENV" ] && [ -f "$ZOI_GRUBENV" ]; then
+    zoi_access "$ZOI_GRUBENV" "" zoi_env_device
+    if [ -n "$zoi_located" ]; then
+        echo "set zoi_grubenv=\"(\${zoi_env_device})$zoi_path\""
+    else
+        echo "set zoi_grubenv=\"$zoi_path\""
+    fi
+    cat <<'GRUB'
+if [ -f "${zoi_grubenv}" ]; then
+  load_env -f "${zoi_grubenv}" boot_success boot_indeterminate menu_auto_hide
+fi
+if [ "${boot_success}" = "1" -o "${boot_indeterminate}" = "1" ]; then
+  set zoi_last_boot_ok=1
+else
+  set zoi_last_boot_ok=0
+fi
+if [ "${boot_success}" = "1" ]; then
+  set boot_indeterminate=0
+elif [ "${boot_indeterminate}" = "1" ]; then
+  set boot_indeterminate=2
+fi
+set boot_success=0
+if save_env -f "${zoi_grubenv}" boot_success boot_indeterminate; then
+  true
+else
+  set zoi_last_boot_ok=0
+fi
+if [ x$feature_timeout_style = xy -a "${menu_auto_hide}" = "1" ]; then
+  if [ "${zoi_last_boot_ok}" = "1" ]; then
+    set timeout_style=hidden
+    set timeout=1
+  else
+    set timeout_style=menu
+    if [ "${timeout}" = "0" ]; then
+      set timeout=5
+    fi
+  fi
+fi
+GRUB
+fi
+"#;
+
 /// The `/etc/grub.d` script that turns Zoi's boot entries
 /// (`/boot/loader/entries/zoios-*.conf`) into GRUB menu entries, newest kernel
 /// first, titled with the distribution's name from `/etc/os-release`.
-/// `grub-mkconfig` runs it and puts its output into `grub.cfg`.
+/// `grub-mkconfig` runs it and puts its output into `grub.cfg`, after
+/// `00_header` (which loads `/etc/default/grub`'s theme, fonts, video modes
+/// and timeout), so the boot state it reads ([`GRUB_STATE_SCRIPT`]) decides
+/// last whether the menu shows.
 #[must_use]
 pub fn grub_script() -> String {
-    let entries = format!("{SYSTEMD_BOOT_ENTRIES}/{ENTRY_PREFIX}*.conf");
-    [
-        "#!/bin/sh",
-        "# Generated by Zoi: a menu entry for each kernel Zoi keeps bootable,",
-        "# from its boot entries. GRUB's own 10_linux is disabled, so kernels \
-         are",
-        "# not listed twice. Changes here are overwritten.",
-        "set -e",
-        "name=ZoiOS",
-        "if [ -r /etc/os-release ]; then",
-        "    . /etc/os-release",
-        "    name=\"${NAME:-ZoiOS}\"",
-        "fi",
-        &format!("for entry in $(ls -1 {entries} 2>/dev/null | sort -rV); do"),
+    GRUB_SCRIPT
+        .replace(
+            "@STATE@",
+            &GRUB_STATE_SCRIPT.replace("@STATE_FILE@", GRUB_BOOT_STATE)
+        )
+        .replace(
+            "@ENTRIES@",
+            &format!("{SYSTEMD_BOOT_ENTRIES}/{ENTRY_PREFIX}*.conf")
+        )
+        .replace(
+            "@SNAPSHOTS@",
+            &format!("{SYSTEMD_BOOT_ENTRIES}/{SNAPSHOT_ENTRY_PREFIX}*.conf")
+        )
+        .replace("@SNAPSHOT_PREFIX@", SNAPSHOT_ENTRY_PREFIX)
+}
+
+/// Whether GRUB can write a file in `dir` (a host path) at boot: its
+/// `save_env` writes the file's blocks in place, which works on ext2/3/4,
+/// FAT and XFS, but not on btrfs (checksummed, maybe compressed), nor
+/// through LUKS, LVM or software RAID. Asked of `findmnt`; when that cannot
+/// tell, GRUB is assumed able to.
+fn grub_can_write(dir: &Path) -> bool {
+    let Ok(out) = Command::new("findmnt")
+        .args(["-nvo", "FSTYPE,SOURCE", "--target"])
+        .arg(dir)
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut fields = text.split_whitespace();
+    let fstype = fields.next().unwrap_or_default();
+    let source = fields.next().unwrap_or_default();
+    grub_writable_filesystem(fstype, source)
+}
+
+/// Whether GRUB writes files on a filesystem of type `fstype` from the
+/// device `source` (see [`grub_can_write`]).
+#[must_use]
+pub fn grub_writable_filesystem(fstype: &str, source: &str) -> bool {
+    matches!(fstype, "ext2" | "ext3" | "ext4" | "vfat" | "msdos" | "xfs")
+        && !["/dev/mapper/", "/dev/md", "/dev/dm-"]
+            .iter()
+            .any(|p| source.starts_with(p))
+}
+
+/// The environment file (a host path) holding GRUB's boot state, with
+/// GRUB's directory at `grub_dir` and the ESP at `esp` (host paths):
+/// GRUB's own `grubenv` where GRUB can write it, else one on the ESP
+/// (`EFI/zoi/grubenv`, FAT), else none. `can_write` tells whether GRUB
+/// can write in a directory.
+#[must_use]
+pub fn grub_state_env(
+    grub_dir: &Path,
+    esp: Option<&Path>,
+    can_write: impl Fn(&Path) -> bool
+) -> Option<PathBuf> {
+    if can_write(grub_dir) {
+        return Some(grub_dir.join("grubenv"));
+    }
+    esp.filter(|esp| esp.is_dir() && can_write(esp))
+        .map(|esp| esp.join("EFI/zoi/grubenv"))
+}
+
+/// Size of a GRUB environment block.
+const GRUBENV_SIZE: usize = 1024;
+
+/// Header of a GRUB environment block.
+const GRUBENV_HEADER: &str = "# GRUB Environment Block\n";
+
+/// The GRUB environment block `existing` with each of `changes` set (or
+/// unset when `None`), padded to its 1024 bytes as `grub-editenv` writes
+/// it. `None` when the variables do not fit.
+#[must_use]
+pub fn grubenv_with(
+    existing: &str,
+    changes: &[(&str, Option<&str>)]
+) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let mut vars: Vec<(String, String)> = existing
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    for (key, value) in changes {
+        let at = vars.iter().position(|(k, _)| k == key);
+        match (at, value) {
+            (Some(i), Some(value)) => {
+                if let Some(var) = vars.get_mut(i) {
+                    var.1 = (*value).to_string();
+                }
+            }
+            (None, Some(value)) => {
+                vars.push(((*key).to_string(), (*value).to_string()));
+            }
+            (Some(i), None) => {
+                vars.remove(i);
+            }
+            (None, None) => {}
+        }
+    }
+    let mut block = GRUBENV_HEADER.to_string();
+    for (key, value) in &vars {
+        let _ = writeln!(block, "{key}={value}");
+    }
+    let padding = GRUBENV_SIZE.checked_sub(block.len())?;
+    block.push_str(&"#".repeat(padding));
+    Some(block)
+}
+
+/// Sets up GRUB's boot state in the system under `root`, GRUB's directory
+/// being `grub_dir` and the ESP `esp` (host paths): the environment file
+/// ([`grub_state_env`]) is created, with `menu_auto_hide=1` when
+/// `menu_hidden` (removed otherwise), [`GRUB_BOOT_STATE`] names it, and
+/// [`GRUB_BOOT_SUCCESS_UNIT`] is enabled to set `boot_success=1` once the
+/// system has started. Without a file GRUB can write, the state and the
+/// unit are removed: the menu then always shows. Returns the file, a path
+/// inside the system.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be written.
+pub fn install_grub_boot_state(
+    root: &Path,
+    grub_dir: &Path,
+    esp: Option<&Path>,
+    menu_hidden: bool
+) -> Result<Option<PathBuf>> {
+    let state = in_root(root, GRUB_BOOT_STATE);
+    let units = root.join("etc/systemd/system");
+    let unit = units.join(GRUB_BOOT_SUCCESS_UNIT);
+    let wants = units
+        .join("multi-user.target.wants")
+        .join(GRUB_BOOT_SUCCESS_UNIT);
+    let Some(env) = grub_state_env(grub_dir, esp, grub_can_write) else {
+        for path in [&state, &wants, &unit] {
+            if path.symlink_metadata().is_ok() {
+                remove_file(path)?;
+            }
+        }
+        return Ok(None);
+    };
+
+    let existing = fs::read_to_string(&env).unwrap_or_default();
+    let block = grubenv_with(
+        &existing,
+        &[("menu_auto_hide", menu_hidden.then_some("1"))]
+    )
+    .ok_or_else(|| anyhow!("{} is full", env.display()))?;
+    if let Some(parent) = env.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create {}", parent.display())
+        })?;
+    }
+    write_if_changed(&env, &block)?;
+
+    let guest_env = crate::uki::guest_path(root, &env);
+    let editenv = ["grub-editenv", "grub2-editenv"]
+        .iter()
+        .map(|tool| crate::kernel::program_in_root(root, tool))
+        .find(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/grub-editenv"));
+    if let Some(parent) = state.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_if_changed(
+        &state,
         &format!(
-            "    case \"$entry\" in */{SNAPSHOT_ENTRY_PREFIX}*) continue;; \
-             esac"
-        ),
-        "    version=$(sed -n 's/^version //p' \"$entry\" | head -n 1)",
-        "    kernel=$(sed -n 's/^linux //p' \"$entry\" | head -n 1)",
-        "    initrd=$(sed -n 's/^initrd //p' \"$entry\" | head -n 1)",
-        "    options=$(sed -n 's/^options //p' \"$entry\" | head -n 1)",
-        "    efi=$(sed -n 's/^efi //p' \"$entry\" | head -n 1)",
-        "    if [ -n \"$efi\" ]; then",
-        "        # A unified kernel image, chainloaded so the firmware \
-         verifies",
-        "        # it under Secure Boot.",
-        "        echo \"menuentry '$name $version' --class gnu-linux --class \
-         gnu --class os --class zoios {\"",
-        "        echo \"    search --no-floppy --set=root --file $efi\"",
-        "        echo \"    chainloader $efi\"",
-        "        echo \"}\"",
-        "        continue",
-        "    fi",
-        "    [ -n \"$kernel\" ] || continue",
-        "    echo \"menuentry '$name $version' --class gnu-linux --class gnu \
-         --class os --class zoios {\"",
-        "    echo \"    linux $kernel $options\"",
-        "    [ -z \"$initrd\" ] || echo \"    initrd $initrd\"",
-        "    echo \"}\"",
-        "done",
-        "# Snapshots of / (zoi system snapshot), newest first, in a submenu.",
-        &format!(
-            "snapshots=$(ls -1 \
-             {SYSTEMD_BOOT_ENTRIES}/{SNAPSHOT_ENTRY_PREFIX}*.conf 2>/dev/null \
-             | sort -rV)"
-        ),
-        "if [ -n \"$snapshots\" ]; then",
-        "    echo \"submenu '$name snapshots' --class zoios {\"",
-        "    for entry in $snapshots; do",
-        "        title=$(sed -n 's/^title //p' \"$entry\" | head -n 1 | tr \
-         '_' ' ')",
-        "        kernel=$(sed -n 's/^linux //p' \"$entry\" | head -n 1)",
-        "        initrd=$(sed -n 's/^initrd //p' \"$entry\" | head -n 1)",
-        "        options=$(sed -n 's/^options //p' \"$entry\" | head -n 1)",
-        "        [ -n \"$kernel\" ] || continue",
-        "        echo \"    menuentry '$title' --class gnu-linux --class \
-         zoios {\"",
-        "        echo \"        linux $kernel $options\"",
-        "        [ -z \"$initrd\" ] || echo \"        initrd $initrd\"",
-        "        echo \"    }\"",
-        "    done",
-        "    echo \"}\"",
-        "fi",
-        ""
-    ]
-    .join("\n")
+            "# Written by Zoi: the GRUB environment file holding the boot \
+             state\n# (boot_success, boot_indeterminate, menu_auto_hide), and \
+             the tool writing it.\nZOI_GRUBENV={}\nZOI_GRUB_EDITENV={}\n",
+            guest_env.display(),
+            editenv.display()
+        )
+    )?;
+    fs::create_dir_all(units.join("multi-user.target.wants"))?;
+    write_if_changed(&unit, &grub_boot_success_unit())?;
+    if wants.symlink_metadata().is_err() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            Path::new("/etc/systemd/system").join(GRUB_BOOT_SUCCESS_UNIT),
+            &wants
+        )
+        .with_context(|| {
+            format!("Failed to enable {GRUB_BOOT_SUCCESS_UNIT}")
+        })?;
+    }
+    Ok(Some(guest_env))
+}
+
+/// The unit [`GRUB_BOOT_SUCCESS_UNIT`]: once the system has reached its
+/// default target (and passed `boot-complete.target`'s checks, when
+/// anything orders itself before it), it records the boot as successful.
+#[must_use]
+pub fn grub_boot_success_unit() -> String {
+    format!(
+        "# Written by Zoi: records a successful boot in GRUB's boot state, so \
+         the\n# next boot's menu stays hidden (bootloader({{ menu = \
+         \"hidden\" }})).\n[Unit]\nDescription=Mark the boot as successful \
+         for GRUB\nAfter=multi-user.target graphical.target \
+         boot-complete.target\nConditionPathExists={GRUB_BOOT_STATE}\n\\
+         n[Service]\nType=oneshot\nEnvironmentFile={GRUB_BOOT_STATE}\\
+         nExecStart=/usr/bin/env ${{ZOI_GRUB_EDITENV}} ${{ZOI_GRUBENV}} set \
+         boot_success=1 \
+         boot_indeterminate=0\n\n[Install]\nWantedBy=multi-user.target\n"
+    )
 }
 
 /// Stops GRUB's own `10_linux` from listing the kernels as well (Zoi's
@@ -644,7 +1203,10 @@ pub struct Grub2 {
     /// The Secure Boot key, when the boot chain is signed: GRUB's image is
     /// then built with its menu inside it and signed
     /// ([`crate::secure_boot::build_grub`]).
-    signing: Option<crate::secure_boot::SigningKey>
+    signing: Option<crate::secure_boot::SigningKey>,
+    /// Hide the menu while boots succeed (`menu_auto_hide`, see
+    /// [`install_grub_boot_state`]).
+    menu_hidden: bool
 }
 
 impl Grub2 {
@@ -663,8 +1225,17 @@ impl Grub2 {
             config_path: config_path.into(),
             timeout: None,
             efi_dir: None,
-            signing: None
+            signing: None,
+            menu_hidden: false
         }
+    }
+
+    /// The same manager, hiding the menu while boots succeed when
+    /// `hidden`.
+    #[must_use]
+    pub fn with_menu_hidden(mut self, hidden: bool) -> Self {
+        self.menu_hidden = hidden;
+        self
     }
 
     /// The same manager, building and signing GRUB's image with `signing`
@@ -787,6 +1358,16 @@ impl Grub2 {
         write_if_changed(&script_path, &script)?;
         make_executable(&script_path)?;
         disable_grub_linux_script(&self.grub_d_dir)?;
+        let config_host =
+            in_root(&self.root, &self.config_path.to_string_lossy());
+        if let Some(grub_dir) = config_host.parent() {
+            install_grub_boot_state(
+                &self.root,
+                grub_dir,
+                self.efi_dir.as_deref(),
+                self.menu_hidden
+            )?;
+        }
 
         if let Some(timeout) = self.timeout {
             let defaults = self.root.join("etc/default/grub");
@@ -805,8 +1386,6 @@ impl Grub2 {
         }
 
         let live = self.root == Path::new("/");
-        let config_host =
-            in_root(&self.root, &self.config_path.to_string_lossy());
         if !live && !config_host.exists() {
             println!(
                 "GRUB has no {} in {} yet: run grub-mkconfig there after \
@@ -832,8 +1411,7 @@ impl Grub2 {
 
     /// The `systemd-boot` style entries GRUB's script reads.
     fn entries(&self) -> SystemdBoot {
-        SystemdBoot::new(in_root(&self.root, SYSTEMD_BOOT_ENTRIES))
-            .with_root(&self.root)
+        SystemdBoot::for_grub(&self.root)
     }
 }
 
@@ -1362,14 +1940,21 @@ fn read_limine_entries(config_path: &Path) -> Vec<BootEntry> {
     }
 
     // Recover the version from the kernel filename, which is the only field
-    // Limine's schema does not carry.
+    // Limine's schema does not carry: a retained kernel's image is
+    // `zoi-retained/<version>/vmlinuz`.
     for entry in &mut entries {
-        let name = entry
-            .kernel
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
+        let file = |path: &Path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut name = file(&entry.kernel);
+        if name == "vmlinuz"
+            && let Some(dir) = entry.kernel.parent()
+        {
+            name = format!("vmlinuz-{}", file(dir));
+        }
         entry.version = KERNEL_PREFIXES
             .iter()
             .find_map(|p| name.strip_prefix(p))
@@ -1484,13 +2069,15 @@ pub fn detect_bootloader_in(
     let efi_dir = config.and_then(|c| c.efi_dir.as_deref());
     let timeout = config.and_then(|c| c.timeout);
     let xbootldr = config.and_then(|c| c.xbootldr_dir.as_deref());
+    let menu_hidden =
+        config.is_some_and(crate::config::BootloaderConfig::menu_hidden);
     // An XBOOTLDR partition is only systemd-boot's: its entries go there.
     if let Some(xbootldr) = xbootldr
         && matches!(name, "" | "systemd-boot" | "systemd_boot" | "bootctl")
     {
         return Ok(Box::new(
             SystemdBoot::with_xbootldr(root, xbootldr, efi_dir)
-                .with_timeout(timeout)
+                .as_loader(config)
         ));
     }
 
@@ -1505,12 +2092,13 @@ pub fn detect_bootloader_in(
                         )
                         .with_root(root)
                     })
-                    .with_timeout(timeout)
+                    .as_loader(config)
             )),
             "grub2" | "grub" => Grub2::installed_in(root)
                 .map(|m| {
                     Box::new(
                         m.with_timeout(timeout)
+                            .with_menu_hidden(menu_hidden)
                             .with_efi_dir(crate::secure_boot::esp_dir(
                                 root, efi_dir
                             ))
@@ -1552,12 +2140,13 @@ pub fn detect_bootloader_in(
     // systemd-boot first because `/boot/loader` existing is a strong signal and
     // systemd-boot is the most likely intent when both are present.
     if let Some(systemd_boot) = SystemdBoot::detect_in(root, efi_dir) {
-        return Ok(Box::new(systemd_boot.with_timeout(timeout)));
+        return Ok(Box::new(systemd_boot.as_loader(config)));
     }
 
     if let Some(grub) = Grub2::detect_in(root) {
         return Ok(Box::new(
             grub.with_timeout(timeout)
+                .with_menu_hidden(menu_hidden)
                 .with_efi_dir(crate::secure_boot::esp_dir(root, efi_dir))
                 .with_signing(configured_signing(root))
         ));
@@ -1625,7 +2214,10 @@ mod tests {
         };
         let entry = BootEntry::from_kernel(&kernel, "rw").expect("entry");
         manager.install_entries(&[entry]).expect("written");
-        assert!(root.join("boot/loader/entries/zoios-6.12.1.conf").is_file());
+        assert!(
+            root.join("boot/loader/entries/zoios-6.12.1+3.conf")
+                .is_file()
+        );
         let loader = fs::read_to_string(root.join("efi/loader/loader.conf"))
             .expect("loader.conf on the ESP");
         assert!(loader.contains("timeout 4"), "{loader}");
@@ -1888,7 +2480,7 @@ mod tests {
             .expect("install");
         let conf =
             fs::read_to_string(loader.join("loader.conf")).expect("read");
-        assert_eq!(conf, "default zoios-*\ntimeout 7\n");
+        assert_eq!(conf, "default zoios-*\ntimeout 7\nauto-firmware yes\n");
     }
 
     /// A system under another root gets paths from that root, and nothing
@@ -1927,7 +2519,7 @@ mod tests {
             ])
             .expect("install");
         let written = fs::read_to_string(
-            root.join("efi/loader/entries/zoios-6.11.1.conf")
+            root.join("efi/loader/entries/zoios-6.11.1+3.conf")
         )
         .expect("entry in the root");
         // Seen from the root, not from the host's `/`.
@@ -1937,7 +2529,7 @@ mod tests {
         );
         let loader = fs::read_to_string(root.join("efi/loader/loader.conf"))
             .expect("loader.conf");
-        assert_eq!(loader, "timeout 2\n");
+        assert_eq!(loader, "timeout 2\nauto-firmware yes\n");
     }
 
     #[test]
@@ -1994,6 +2586,23 @@ mod tests {
         let parsed = read_limine_entries(&config);
         let first = parsed.first().expect("one entry remains");
         assert_eq!(first.version, "6.11.1");
+    }
+
+    #[test]
+    fn limine_finds_a_retained_kernel_by_its_directory() {
+        let dir = temp_dir();
+        let config = dir.path().join("limine.conf");
+        let mgr = Limine::new(&config, None);
+        let mut retained = entry("6.10.0");
+        retained.kernel = PathBuf::from("/boot/zoi-retained/6.10.0/vmlinuz");
+        retained.initrd =
+            PathBuf::from("/boot/zoi-retained/6.10.0/initramfs.img");
+        mgr.install_entries(&[entry("6.11.1"), retained])
+            .expect("install");
+        mgr.remove_entry("6.10.0").expect("remove");
+        let parsed = read_limine_entries(&config);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.first().map(|e| e.version.as_str()), Some("6.11.1"));
     }
 
     #[test]
@@ -2225,5 +2834,371 @@ mod tests {
         let entry = BootEntry::from_kernel(&kernel, "quiet").expect("entry");
         assert_eq!(entry.cmdline, "quiet");
         assert_eq!(entry.version, "6.11.1");
+    }
+
+    /// The names of the files in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn boot_counters_are_recognised() {
+        assert_eq!(strip_boot_counter("zoios-6.12.1+3"), "zoios-6.12.1");
+        assert_eq!(strip_boot_counter("zoios-6.12.1+0-3"), "zoios-6.12.1");
+        assert_eq!(strip_boot_counter("zoios-6.12.1"), "zoios-6.12.1");
+        // A `+` that is no counter stays.
+        assert_eq!(strip_boot_counter("zoios-6.1.21-v8+"), "zoios-6.1.21-v8+");
+        assert_eq!(strip_boot_counter("zoios-6.1+rc-1"), "zoios-6.1+rc-1");
+        assert_eq!(
+            counted_name("zoios-6.12.1", Some(3), "conf"),
+            "zoios-6.12.1+3.conf"
+        );
+        assert_eq!(
+            counted_name("zoios-6.12.1", None, "efi"),
+            "zoios-6.12.1.efi"
+        );
+    }
+
+    #[test]
+    fn systemd_boot_counts_boots_of_new_entries() {
+        let dir = temp_dir();
+        let entries = dir.path().join("loader/entries");
+        let mgr = SystemdBoot::new(&entries).as_loader(None);
+        mgr.install_entries(&[entry("6.12.1")]).expect("install");
+        assert_eq!(names_in(&entries), ["zoios-6.12.1+3.conf"]);
+
+        // systemd-boot counted a try: the unchanged entry keeps its name.
+        fs::rename(
+            entries.join("zoios-6.12.1+3.conf"),
+            entries.join("zoios-6.12.1+2-1.conf")
+        )
+        .expect("count a try");
+        mgr.install_entries(&[entry("6.12.1")]).expect("again");
+        assert_eq!(names_in(&entries), ["zoios-6.12.1+2-1.conf"]);
+
+        // systemd-bless-boot blessed it: it stays blessed.
+        fs::rename(
+            entries.join("zoios-6.12.1+2-1.conf"),
+            entries.join("zoios-6.12.1.conf")
+        )
+        .expect("bless");
+        mgr.install_entries(&[entry("6.12.1"), entry("6.13.0")])
+            .expect("a new kernel");
+        assert_eq!(
+            names_in(&entries),
+            ["zoios-6.12.1.conf", "zoios-6.13.0+3.conf"]
+        );
+
+        // A changed entry (another command line) is tried afresh.
+        let mut changed = entry("6.12.1");
+        changed.cmdline = "quiet splash rw".to_string();
+        mgr.install_entries(&[changed, entry("6.13.0")])
+            .expect("changed");
+        assert_eq!(
+            names_in(&entries),
+            ["zoios-6.12.1+3.conf", "zoios-6.13.0+3.conf"]
+        );
+
+        // Removing one finds it whatever its counter.
+        mgr.remove_entry("6.13.0").expect("remove");
+        assert_eq!(names_in(&entries), ["zoios-6.12.1+3.conf"]);
+        let loader = fs::read_to_string(dir.path().join("loader/loader.conf"))
+            .expect("loader.conf");
+        assert_eq!(loader, "auto-firmware yes\n");
+    }
+
+    #[test]
+    fn entries_of_kernels_that_are_gone_are_pruned() {
+        let dir = temp_dir();
+        let mgr = SystemdBoot::new(dir.path()).as_loader(None);
+        fs::write(dir.path().join("custom.conf"), "foreign\n").expect("own");
+        fs::write(dir.path().join("zoios-snapshot-4.conf"), "s\n")
+            .expect("snapshot");
+        mgr.install_entries(&[entry("6.11.1"), entry("6.12.1")])
+            .expect("two kernels");
+        fs::rename(
+            dir.path().join("zoios-6.11.1+3.conf"),
+            dir.path().join("zoios-6.11.1+0-3.conf")
+        )
+        .expect("given up");
+        mgr.install_entries(&[entry("6.12.1")]).expect("one left");
+        assert_eq!(
+            names_in(dir.path()),
+            [
+                "custom.conf",
+                "zoios-6.12.1+3.conf",
+                "zoios-snapshot-4.conf"
+            ]
+        );
+    }
+
+    #[test]
+    fn loader_conf_hides_the_menu_and_keeps_the_firmware_entry() {
+        assert_eq!(
+            loader_conf(
+                "default zoios-*\ntimeout 3\neditor no\n",
+                Some(3),
+                true
+            ),
+            "default zoios-*\ntimeout menu-hidden\neditor no\nauto-firmware \
+             yes\n"
+        );
+        // Shown again: back to a timeout.
+        assert_eq!(
+            loader_conf(
+                "timeout menu-hidden\nauto-firmware yes\n",
+                None,
+                false
+            ),
+            "timeout 3\nauto-firmware yes\n"
+        );
+        assert_eq!(
+            loader_conf("auto-firmware no\n", Some(5), false),
+            "auto-firmware yes\ntimeout 5\n"
+        );
+        let config = crate::config::BootloaderConfig {
+            menu: Some(crate::config::BootMenu::Hidden),
+            tries: Some(0),
+            ..Default::default()
+        };
+        let dir = temp_dir();
+        SystemdBoot::new(dir.path().join("loader/entries"))
+            .as_loader(Some(&config))
+            .install_entries(&[entry("6.12.1")])
+            .expect("install");
+        assert_eq!(
+            names_in(&dir.path().join("loader/entries")),
+            ["zoios-6.12.1.conf"],
+            "tries = 0 turns boot counting off"
+        );
+        let loader = fs::read_to_string(dir.path().join("loader/loader.conf"))
+            .expect("loader.conf");
+        assert_eq!(loader, "timeout menu-hidden\nauto-firmware yes\n");
+    }
+
+    /// A stand-in for grub-mkconfig's helpers: the root filesystem is
+    /// btrfs, / its `@` subvolume.
+    const FAKE_MKCONFIG_LIB: &str =
+        "grub_probe=zoi_fake_probe\nzoi_fake_probe() { echo /dev/vda2; \
+         }\nprepare_grub_to_access_device_with_variable() {\n\x20   var=$1; \
+         shift\n\x20   echo \"insmod part_gpt\"\n\x20   echo \"insmod \
+         btrfs\"\n\x20   echo \"search --no-floppy --fs-uuid --set=$var \
+         b7d0-$1\"\n}\nmake_system_path_relative_to_its_root() { echo \
+         \"/@$1\"; }\n";
+
+    #[test]
+    fn grub_finds_the_kernel_in_its_subvolume_and_honours_the_defaults() {
+        let dir = temp_dir();
+        let root = dir.path();
+        let lib = root.join("lib");
+        fs::create_dir_all(&lib).expect("lib");
+        fs::write(lib.join("grub-mkconfig_lib"), FAKE_MKCONFIG_LIB)
+            .expect("lib");
+        let boot = root.join("boot");
+        fs::create_dir_all(&boot).expect("boot");
+        fs::write(boot.join("vmlinuz-6.12.1"), "k").expect("kernel");
+        fs::write(boot.join("initramfs-6.12.1.img"), "i").expect("initrd");
+        let entries = root.join("boot/loader/entries");
+        let kernel = BootEntry {
+            version: "6.12.1".to_string(),
+            kernel: boot.join("vmlinuz-6.12.1"),
+            initrd: boot.join("initramfs-6.12.1.img"),
+            cmdline: "root=UUID=b7d0 rootflags=subvol=@ rw".to_string(),
+            label: None
+        };
+        // Inside the system: under the root `/`, so the paths are the
+        // temporary ones (as /boot/vmlinuz-x would be).
+        let mgr = SystemdBoot::for_grub(Path::new("/"));
+        let mgr = SystemdBoot {
+            entries_dir: entries.clone(),
+            ..mgr
+        };
+        mgr.install_entries(&[kernel]).expect("entry");
+        let mut snapshot = snapshot_entry(7);
+        snapshot.kernel = boot.join("vmlinuz-6.12.1");
+        snapshot.initrd = boot.join("initramfs-6.12.1.img");
+        mgr.install_snapshot_entries(&[snapshot]).expect("snapshot");
+
+        // The boot state lives on the ESP (GRUB cannot write btrfs).
+        let env = root.join("esp/EFI/zoi/grubenv");
+        fs::create_dir_all(env.parent().expect("dir")).expect("esp");
+        fs::write(&env, grubenv_with("", &[]).expect("block")).expect("env");
+        let state = root.join("grub-boot-state");
+        fs::write(&state, format!("ZOI_GRUBENV={}\n", env.display()))
+            .expect("state");
+
+        let script = grub_script()
+            .replace(SYSTEMD_BOOT_ENTRIES, &entries.to_string_lossy())
+            .replace(GRUB_BOOT_STATE, &state.to_string_lossy())
+            .replace("/etc/os-release", "/nonexistent/os-release");
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("pkgdatadir", &lib)
+            .env("GRUB_CMDLINE_LINUX", "rd.luks=0")
+            .env("GRUB_CMDLINE_LINUX_DEFAULT", "quiet splash")
+            .env("GRUB_GFXPAYLOAD_LINUX", "keep")
+            .output()
+            .expect("sh runs");
+        let menu = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{menu}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let kernel = format!(
+            "menuentry 'ZoiOS 6.12.1' --class gnu-linux --class gnu --class \
+             os --class zoios {{\n    load_video\n    set gfxpayload=keep\n    \
+             insmod gzio\n    insmod part_gpt\n    insmod btrfs\n    search \
+             --no-floppy --fs-uuid --set=root b7d0-/dev/vda2\n    linux \
+             /@{boot}/vmlinuz-6.12.1 root=UUID=b7d0 rootflags=subvol=@ rw \
+             rd.luks=0 quiet splash\n    initrd \
+             /@{boot}/initramfs-6.12.1.img\n}}\n",
+            boot = boot.display()
+        );
+        assert!(menu.contains(&kernel), "{menu}");
+        // The snapshot gets GRUB_CMDLINE_LINUX, not the _DEFAULT ones.
+        assert!(
+            menu.contains(&format!(
+                "        linux /@{}/vmlinuz-6.12.1 \
+                 rootflags=subvol=@snapshots/7/snapshot ro rd.luks=0\n",
+                boot.display()
+            )),
+            "{menu}"
+        );
+        // The boot state, found on its filesystem, before the entries.
+        let state_at = menu
+            .find(&format!(
+                "set zoi_grubenv=\"(${{zoi_env_device}})/@{}\"",
+                env.display()
+            ))
+            .expect("boot state");
+        assert!(menu.contains("--set=zoi_env_device"), "{menu}");
+        assert!(state_at < menu.find("menuentry").expect("entries"));
+        for line in [
+            "save_env -f \"${zoi_grubenv}\" boot_success boot_indeterminate",
+            "set timeout_style=hidden",
+            "load_env -f \"${zoi_grubenv}\" boot_success boot_indeterminate \
+             menu_auto_hide"
+        ] {
+            assert!(menu.contains(line), "{line}\n{menu}");
+        }
+        assert_eq!(menu.matches('{').count(), menu.matches('}').count());
+    }
+
+    #[test]
+    fn grub_environment_blocks_are_edited_in_place() {
+        let block =
+            grubenv_with("", &[("menu_auto_hide", Some("1"))]).expect("fits");
+        assert_eq!(block.len(), 1024);
+        assert!(
+            block
+                .starts_with("# GRUB Environment Block\nmenu_auto_hide=1\n###")
+        );
+        let block = grubenv_with(
+            &block.replace(
+                "menu_auto_hide=1\n",
+                "saved_entry=x\nmenu_auto_hide=1\n"
+            ),
+            &[("menu_auto_hide", None), ("boot_success", Some("1"))]
+        )
+        .expect("fits");
+        assert!(block.starts_with(
+            "# GRUB Environment Block\nsaved_entry=x\nboot_success=1\n#"
+        ));
+        assert!(grubenv_with("", &[("x", Some(&"y".repeat(1024)))]).is_none());
+    }
+
+    #[test]
+    fn grub_keeps_its_boot_state_where_it_can_write() {
+        assert!(grub_writable_filesystem("ext4", "/dev/vda2"));
+        assert!(grub_writable_filesystem("vfat", "/dev/nvme0n1p1"));
+        assert!(!grub_writable_filesystem("btrfs", "/dev/vda2"));
+        assert!(!grub_writable_filesystem("ext4", "/dev/mapper/root"));
+        assert!(!grub_writable_filesystem("xfs", "/dev/md127"));
+
+        let dir = temp_dir();
+        let grub = dir.path().join("boot/grub");
+        let esp = dir.path().join("boot/efi");
+        fs::create_dir_all(&esp).expect("esp");
+        assert_eq!(
+            grub_state_env(&grub, Some(&esp), |_| true),
+            Some(grub.join("grubenv"))
+        );
+        assert_eq!(
+            grub_state_env(&grub, Some(&esp), |d| d == esp.as_path()),
+            Some(esp.join("EFI/zoi/grubenv"))
+        );
+        assert_eq!(grub_state_env(&grub, None, |d| d == esp.as_path()), None);
+    }
+
+    #[test]
+    fn grub_boot_state_is_set_up_and_marked_by_a_unit() {
+        let dir = temp_dir();
+        let root = dir.path();
+        let grub = root.join("boot/grub");
+        fs::create_dir_all(&grub).expect("grub");
+        // The temporary directory is a filesystem GRUB writes (tmpfs or a
+        // disk), or not; either way the state goes where it can.
+        let Some(env) =
+            install_grub_boot_state(root, &grub, None, true).expect("set up")
+        else {
+            return;
+        };
+        let host_env = root.join(env.strip_prefix("/").expect("absolute"));
+        let block = fs::read_to_string(&host_env).expect("grubenv");
+        assert!(block.contains("\nmenu_auto_hide=1\n"), "{block}");
+        assert_eq!(block.len(), 1024);
+        let state =
+            fs::read_to_string(in_root(root, GRUB_BOOT_STATE)).expect("state");
+        assert!(state.contains(&format!("ZOI_GRUBENV={}\n", env.display())));
+        let unit = root.join("etc/systemd/system").join(GRUB_BOOT_SUCCESS_UNIT);
+        let text = fs::read_to_string(&unit).expect("unit");
+        assert!(text.contains(
+            "ExecStart=/usr/bin/env ${ZOI_GRUB_EDITENV} ${ZOI_GRUBENV} set \
+             boot_success=1 boot_indeterminate=0\n"
+        ));
+        assert!(
+            root.join("etc/systemd/system/multi-user.target.wants")
+                .join(GRUB_BOOT_SUCCESS_UNIT)
+                .is_symlink()
+        );
+        // Shown again: the variable goes, the rest of the block stays.
+        install_grub_boot_state(root, &grub, None, false).expect("visible");
+        let block = fs::read_to_string(&host_env).expect("grubenv");
+        assert!(!block.contains("menu_auto_hide"), "{block}");
+    }
+
+    #[test]
+    fn grubs_firmware_setup_entry_stays_enabled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir();
+        for script in ["00_header", "10_linux", "30_uefi-firmware", "41_custom"]
+        {
+            let path = dir.path().join(script);
+            fs::write(&path, "#!/bin/sh\n").expect("script");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        disable_grub_linux_script(dir.path()).expect("disable");
+        for (script, executable) in [
+            ("00_header", true),
+            ("10_linux", false),
+            ("30_uefi-firmware", true),
+            ("41_custom", true)
+        ] {
+            let mode = fs::metadata(dir.path().join(script))
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111 != 0, executable, "{script}");
+        }
     }
 }

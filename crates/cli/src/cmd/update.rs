@@ -1524,8 +1524,11 @@ fn perform_transaction(
     // Preserve the current kernel before any file is removed. Must precede the
     // install loop: upgrading the kernel package deletes the previous version,
     // and with it the last copy of the kernel this machine booted from.
-    if targets.iter().any(updates_running_kernel) {
-        retain_kernels_before_upgrade();
+    if targets
+        .iter()
+        .any(crate::cmd::post_transaction::updates_running_kernel)
+    {
+        crate::cmd::post_transaction::retain_kernels_before_upgrade();
     }
     // Hooks that must see the old version before it is replaced.
     crate::cmd::post_transaction::run_pre_transaction_hooks(
@@ -2118,8 +2121,11 @@ fn run_update_all_logic(
         // to happen before the first package is installed, because upgrading
         // the kernel package deletes the previous version's files, and with
         // them the only copy of the kernel this machine is currently running.
-        if targets.iter().any(updates_running_kernel) {
-            retain_kernels_before_upgrade();
+        if targets
+            .iter()
+            .any(crate::cmd::post_transaction::updates_running_kernel)
+        {
+            crate::cmd::post_transaction::retain_kernels_before_upgrade();
         }
 
         match install_upgrade_graph(
@@ -2245,57 +2251,6 @@ fn advisory_counts(
         .filter(|adv| affects(&adv.affected_range, new))
         .count();
     Ok((old_count, new_count))
-}
-
-/// Whether updating the package `manifest` records can replace the kernel
-/// this machine runs, so the current one must be kept bootable first: a
-/// system-scope kernel package (one that installs modules) on `ZoiOS` itself.
-/// Another distribution's kernel is not Zoi's, and a sysroot is not the
-/// running system.
-fn updates_running_kernel(manifest: &types::InstallManifest) -> bool {
-    manifest.scope == types::Scope::System
-        && zoi_core::utils::is_zoios()
-        && zoi_core::sysroot::get_sysroot().is_none()
-        && manifest
-            .installed_files
-            .iter()
-            .any(|file| file.contains("/usr/lib/modules/"))
-}
-
-/// Snapshots the installed kernels so an upgrade cannot leave the machine
-/// without a bootable fallback.
-///
-/// Retention is configured through `kernel_retention` and defaults to three
-/// kernels, matching Fedora's behaviour of keeping previous kernels selectable
-/// in the boot menu.
-///
-/// Called from both the single-package and the `update --all` paths, before any
-/// file is removed. Failures are warnings rather than errors: refusing to
-/// update a package because a kernel snapshot could not be taken would be worse
-/// than proceeding, and the user is told what was not preserved.
-fn retain_kernels_before_upgrade() {
-    let limit =
-        zoi_core::config::read_config().map_or(3, |c| c.kernel_retention);
-
-    if limit == 0 {
-        return;
-    }
-
-    match zoi_system::kernel::retain_current_kernels(limit) {
-        Ok(retained) if !retained.is_empty() => {
-            println!(
-                "{} Retaining kernel(s) as boot fallback: {}",
-                "::".bold().blue(),
-                retained.join(", ")
-            );
-        }
-        Ok(_) => {}
-        Err(e) => eprintln!(
-            "{}: Failed to retain the current kernel: {e}. The previous \
-             kernel may not be bootable after this update.",
-            "Warning".yellow().bold()
-        )
-    }
 }
 
 /// Removes store directories for versions of a package that are no longer

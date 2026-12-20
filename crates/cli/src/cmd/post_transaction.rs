@@ -397,3 +397,55 @@ pub fn failure(what: &str, problems: &[String]) -> anyhow::Error {
         problems.join("\n  ")
     )
 }
+
+/// Whether updating the package `manifest` records can replace the kernel
+/// this machine runs, so the current one must be kept bootable first: a
+/// system-scope kernel package (one that installs modules) on `ZoiOS` itself.
+/// Another distribution's kernel is not Zoi's, and a sysroot is not the
+/// running system.
+pub fn updates_running_kernel(manifest: &types::InstallManifest) -> bool {
+    manifest.scope == types::Scope::System
+        && zoi_core::utils::is_zoios()
+        && zoi_core::sysroot::get_sysroot().is_none()
+        && manifest
+            .installed_files
+            .iter()
+            .any(|file| file.contains("/usr/lib/modules/"))
+}
+
+/// Snapshots the installed kernels so an upgrade cannot leave the machine
+/// without a bootable fallback.
+///
+/// Retention is configured through `kernel_retention` and defaults to three
+/// kernels, matching Fedora's behaviour of keeping previous kernels selectable
+/// in the boot menu.
+///
+/// Called by `zoi update` (one package or `--all`) and `zoi install` (a
+/// kernel package installed again or upgraded), before any file is
+/// removed. Failures are warnings rather than errors: refusing to update a
+/// package because a kernel snapshot could not be taken would be worse than
+/// proceeding, and the user is told what was not preserved.
+pub fn retain_kernels_before_upgrade() {
+    let limit =
+        zoi_core::config::read_config().map_or(3, |c| c.kernel_retention);
+
+    if limit == 0 {
+        return;
+    }
+
+    match zoi_system::kernel::retain_current_kernels(limit) {
+        Ok(retained) if !retained.is_empty() => {
+            println!(
+                "{} Retaining kernel(s) as boot fallback: {}",
+                "::".bold().blue(),
+                retained.join(", ")
+            );
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "{}: Failed to retain the current kernel: {e}. The previous \
+             kernel may not be bootable after this update.",
+            "Warning".yellow().bold()
+        )
+    }
+}

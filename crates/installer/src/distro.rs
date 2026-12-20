@@ -80,7 +80,25 @@ pub struct Profile {
     /// The network the installed system gets unless the user picks another
     /// (unset: the installer's default, systemd-networkd).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network: Option<ProfileNetwork>
+    pub network: Option<ProfileNetwork>,
+    /// Kernel command line parameters its systems boot with, after the
+    /// installer's own (the root filesystem, LUKS): `system.lua`'s
+    /// `kernel_params`, for every bootloader.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_params: Vec<String>,
+    /// How its systems' boot menu shows (unset: visible, for `timeout`
+    /// seconds). `hidden` shows it on a key press, and after a boot that
+    /// failed: `bootloader({ menu = "hidden" })`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_menu: Option<zoi_system::config::BootMenu>
+}
+
+impl Profile {
+    /// Whether its systems hide the boot menu.
+    #[must_use]
+    pub fn hides_boot_menu(&self) -> bool {
+        self.boot_menu == Some(zoi_system::config::BootMenu::Hidden)
+    }
 }
 
 /// How a profile's systems are networked by default.
@@ -349,6 +367,43 @@ mod tests {
         let config = crate::config::InstallConfig::defaults(&desk);
         assert_eq!(config.network, crate::config::Network::NetworkManager);
         let bad = "name: X\nid: x\nprofiles:\n  - name: d\n    network: wifi\n";
+        assert!(Distro::parse(bad).is_err());
+    }
+
+    #[test]
+    fn desktops_boot_quietly_with_a_hidden_menu() {
+        let distro = Distro::builtin().expect("distro");
+        for name in ["plasma", "gnome"] {
+            let profile = distro.profile(name).expect("a desktop profile");
+            assert_eq!(
+                profile.kernel_params,
+                [
+                    "quiet",
+                    "splash",
+                    "loglevel=3",
+                    "rd.udev.log_level=3",
+                    "systemd.show_status=auto",
+                    "vt.global_cursor_default=0"
+                ]
+            );
+            assert!(profile.hides_boot_menu(), "{name}");
+        }
+        for name in ["minimal", "server", "development"] {
+            let profile = distro.profile(name).expect("profile");
+            assert!(profile.kernel_params.is_empty(), "{name}");
+            assert!(!profile.hides_boot_menu(), "{name}");
+        }
+        let params = crate::boot::with_profile_params(
+            "root=UUID=x quiet rw",
+            distro.profile("gnome")
+        );
+        assert_eq!(
+            params,
+            "root=UUID=x quiet rw splash loglevel=3 rd.udev.log_level=3 \
+             systemd.show_status=auto vt.global_cursor_default=0"
+        );
+        let bad = "name: X\nid: x\nprofiles:\n  - name: d\n    boot_menu: \
+                   sometimes\n";
         assert!(Distro::parse(bad).is_err());
     }
 

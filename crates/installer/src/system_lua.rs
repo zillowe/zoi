@@ -242,6 +242,14 @@ pub fn render(
         if let Some(timeout) = boot.timeout {
             let _ = writeln!(lua, "\ttimeout = {timeout},");
         }
+        // A desktop profile's menu shows on a key press, or after a boot
+        // that failed.
+        if distro
+            .profile(&config.profile)
+            .is_some_and(crate::distro::Profile::hides_boot_menu)
+        {
+            lua.push_str("\tmenu = \"hidden\",\n");
+        }
         // Signed for Secure Boot, systemd-boot and GRUB boot the images.
         let secure_uki = extras.secure_boot.signs()
             && matches!(boot.kind, Bootloader::SystemdBoot | Bootloader::Grub)
@@ -466,6 +474,7 @@ mod tests {
         assert_eq!(boot.boot_type, "systemd-boot");
         assert_eq!(boot.efi_dir.as_deref(), Some("/boot"));
         assert!(boot.uki);
+        assert!(!boot.menu_hidden(), "a server's menu shows");
         for wanted in [
             "@core/parlex",
             "@core/linux",
@@ -507,5 +516,14 @@ mod tests {
         let secure_boot = read.secure_boot.expect("secure_boot");
         assert_eq!(secure_boot.enabled, Some(true));
         assert_eq!(secure_boot.keys.as_deref(), Some("sbctl"));
+
+        // A desktop's menu is hidden.
+        config.profile = "plasma".to_string();
+        let lua = render(&config, &credentials, &distro, &layout(), &extras);
+        std::fs::write(&path, &lua).expect("write");
+        let read = zoi_system::config::load_system_lua(&path)
+            .unwrap_or_else(|e| panic!("{e}\n{lua}"));
+        let boot = read.bootloader.expect("bootloader");
+        assert!(boot.menu_hidden(), "{lua}");
     }
 }

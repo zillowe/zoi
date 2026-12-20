@@ -101,6 +101,7 @@ Environment variables:
 - `ZOI_HOOK_WHEN`: `PreTransaction` or `PostTransaction`.
 - `ZOI_HOOK_PATH_COUNT`: How many paths are on standard input.
 - `ZOI_HOOK_OPERATIONS`: The operations whose packages matched (`install`, `upgrade`, `remove`), separated by spaces.
+- `ZOI_KERNEL_PIPELINE`: `1` in system scope. Zoi's kernel pipeline runs after the `PostTransaction` hooks: it copies kernel images into `/boot`, rebuilds the module index and every kernel's initramfs, and writes the boot entries. A distribution hook that would do the same (an initramfs hook) exits when it is set, so the initramfs is built once.
 
 This allows hooks to perform scope-specific actions, such as reloading a user-space daemon versus a system-wide service.
 

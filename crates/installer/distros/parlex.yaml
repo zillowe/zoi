@@ -33,7 +33,14 @@ profiles:
       - "@core/base:dev"
       - "@core/git"
   # The desktops, as Fedora's KDE Plasma and Workstation editions install
-  # them (Wayland only). They are networked with NetworkManager, which the
+  # them (Wayland only). They boot quietly behind Plymouth's splash, which
+  # only shows with `splash`: Fedora's flicker-free boot (`rhgb quiet`,
+  # with which Fedora's kernel logs errors only, level 3, and systemd shows
+  # its status only when a unit is slow or fails), spelled out because
+  # Parlex's kernel has another quiet level; udev's messages stay off the
+  # splash and the console cursor is hidden until the desktop takes over.
+  # Their boot menu is hidden: a key (Esc, Shift) shows it, and so does a
+  # boot that failed. They are networked with NetworkManager, which the
   # network choice enables, resolving names through systemd-resolved;
   # chrony keeps the clock (with NTS), kmscon runs on the virtual consoles,
   # Avahi resolves .local names, and firewalld guards them with the
@@ -41,6 +48,8 @@ profiles:
   - name: plasma
     description: The KDE Plasma desktop, with LibreOffice and KDE's applications
     network: networkmanager
+    kernel_params: [quiet, splash, loglevel=3, rd.udev.log_level=3, systemd.show_status=auto, vt.global_cursor_default=0]
+    boot_menu: hidden
     packages:
       - "@main/parlex-desktop:plasma"
     services:
@@ -60,6 +69,8 @@ profiles:
   - name: gnome
     description: The GNOME desktop, with LibreOffice and GNOME's applications
     network: networkmanager
+    kernel_params: [quiet, splash, loglevel=3, rd.udev.log_level=3, systemd.show_status=auto, vt.global_cursor_default=0]
+    boot_menu: hidden
     packages:
       - "@main/parlex-desktop:gnome"
     services:
