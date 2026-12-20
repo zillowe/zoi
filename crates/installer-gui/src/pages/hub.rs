@@ -90,7 +90,7 @@ impl Installer {
                         required
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_page(page, window, cx)
+                        this.open_page(page, window, cx);
                     }))
                     .test_support()
                     .into_any_element()
@@ -125,7 +125,7 @@ impl Installer {
                     .ghost()
                     .icon(IconName::Save)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_save(window, cx)
+                        this.open_save(window, cx);
                     }))),
                 any(button("quit", "Quit")
                     .on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
@@ -134,7 +134,7 @@ impl Installer {
                     .icon_after(IconName::ChevronRight)
                     .disabled(!problems.is_empty())
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_review(window, cx)
+                        this.open_review(window, cx);
                     }))),
             ]
         );

@@ -1,8 +1,7 @@
 //! Localization: the keyboard layout, the language and the time.
 
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px
+    AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px
 };
 
 use crate::app::Installer;
@@ -142,6 +141,10 @@ impl Installer {
     }
 
     /// Keeps a localization page.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the page's values, for its footer.
     pub fn commit_local(
         &mut self,
         page: Page,

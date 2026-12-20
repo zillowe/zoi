@@ -6,9 +6,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use zoi_core::types::SnapshotPolicy;
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::beside::{DiskDetails, parse_filesystems, parse_sfdisk};
+use zoios_installer::config::{
+    Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
+    InstallConfig, Network, SecureBootSetup, Unlock, User, WholeDisk
+};
 use zoios_installer::disk::{Disk, DiskUse};
+use zoios_installer::distro::Distro;
 use zoios_installer::review::Machine;
 
 use crate::facts::{DiskInfo, Facts, LiveStatus};
@@ -192,7 +198,7 @@ pub fn facts() -> Facts {
         firmware: strings(&["@core/intel-ucode", "@core/linux-firmware:intel"]),
         memory_kib: 16 << 20,
         secure_boot: SecureBootState::SetupMode,
-        release: "1.1 Beta".to_string(),
+        release: "1.0 Beta".to_string(),
         inspect: Arc::new(inspect),
         machine: Arc::new(|config| {
             let mut machine = machine();
@@ -217,4 +223,53 @@ pub fn facts() -> Facts {
             on_battery: false
         })
     }
+}
+
+/// A complete configuration: btrfs on the first disk, encrypted with TPM2
+/// unlocking, systemd-boot, the Plasma profile, one administrator: every
+/// item done, ready for the review.
+#[must_use]
+pub fn complete(distro: &Distro) -> (InstallConfig, Credentials) {
+    let mut config = InstallConfig::defaults(distro);
+    config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
+        device: "/dev/nvme0n1".to_string(),
+        filesystem: Filesystem::Btrfs,
+        separate_home: false,
+        root_size_gib: 40,
+        encrypt: true,
+        compress: true,
+        lvm: false,
+        unlock: Unlock::Tpm2,
+        raid: None,
+        raid_disks: Vec::new(),
+        home_disk: None
+    }));
+    config.bootloader = Some(BootloaderConfig {
+        kind: Bootloader::SystemdBoot,
+        removable: false,
+        timeout: Some(3),
+        uki: true
+    });
+    config.snapshots = Some(SnapshotPolicy::Upgrades);
+    config.secure_boot = Some(SecureBootSetup::default());
+    if distro.profile("plasma").is_some() {
+        config.profile = "plasma".to_string();
+        config.network = Network::NetworkManager;
+    }
+    config.hostname = "parlex".to_string();
+    config.timezone = "Europe/Berlin".to_string();
+    config.users.push(User {
+        name: "alex".to_string(),
+        sudo: true,
+        shell: None,
+        groups: vec!["video".to_string(), "audio".to_string()]
+    });
+    let mut credentials = Credentials {
+        encryption_password: Some("correct horse battery".to_string()),
+        ..Default::default()
+    };
+    credentials
+        .users
+        .insert("alex".to_string(), "$y$fake".to_string());
+    (config, credentials)
 }

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Install @DISTRO_NAME@
+GenericName=System Installer
+Comment=Install @DISTRO_NAME@ on this computer
+Exec=zoios-installer-gui-launch
+Icon=@ICON@
+Terminal=false
+Categories=System;
+Keywords=install;installer;setup;partition;disk;
+StartupNotify=true
+StartupWMClass=org.zillowe.ZoiosInstaller

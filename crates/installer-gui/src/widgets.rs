@@ -216,63 +216,108 @@ impl RenderOnce for Button {
 
 /// A radio card: a dot, a title and a description, outlined in the
 /// primary colour when `selected`.
+#[derive(IntoElement)]
+pub struct RadioCard {
+    /// Its element id.
+    id: ElementId,
+    /// Its title.
+    title: SharedString,
+    /// What choosing it means.
+    description: SharedString,
+    /// It is the one chosen.
+    selected: bool,
+    /// What a click does.
+    on_click: Option<OnClick>
+}
+
+/// A radio card `id` with `title` and `description`.
 pub fn radio_card(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     selected: bool
-) -> Stateful<Div> {
-    let title = title.into();
-    let description: SharedString = description.into();
-    div()
-        .id(id)
-        .role(Role::RadioButton)
-        .aria_label(title.clone())
-        .aria_toggled(if selected {
-            Toggled::True
-        } else {
-            Toggled::False
-        })
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap(px(12.))
-        .px(px(14.))
-        .py(px(10.))
-        .rounded(theme::radius())
-        .cursor_pointer()
-        .when(selected, |c| {
-            c.bg(theme::primary_tint(0.08))
-                .border(px(1.5))
-                .border_color(theme::primary())
-        })
-        .when(!selected, |c| {
-            c.bg(theme::card())
-                .border_1()
-                .border_color(theme::outline())
-                .hover(|s| s.border_color(theme::outline_hover()))
-        })
-        .child(radio_dot(selected))
-        .child(
-            column()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(theme::semibold())
-                        .child(title)
-                )
-                .when(!description.is_empty(), |c| {
-                    c.child(
+) -> RadioCard {
+    RadioCard {
+        id: id.into(),
+        title: title.into(),
+        description: description.into(),
+        selected,
+        on_click: None
+    }
+}
+
+impl RadioCard {
+    /// Runs `handler` when the card is clicked.
+    #[must_use]
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for RadioCard {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let title = self.title;
+        let description = self.description;
+        let selected = self.selected;
+        let card = div()
+            .id(self.id)
+            .role(Role::RadioButton)
+            .aria_label(title.clone())
+            .aria_toggled(if selected {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(12.))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(theme::radius())
+            .cursor_pointer()
+            .when(selected, |c| {
+                c.bg(theme::primary_tint(0.08))
+                    .border(px(1.5))
+                    .border_color(theme::primary())
+            })
+            .when(!selected, |c| {
+                c.bg(theme::card())
+                    .border_1()
+                    .border_color(theme::outline())
+                    .hover(|s| s.border_color(theme::outline_hover()))
+            })
+            .child(radio_dot(selected))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
                         div()
-                            .mt(px(2.))
-                            .text_size(px(12.5))
-                            .text_color(theme::muted_foreground())
-                            .child(description)
+                            .text_size(px(13.5))
+                            .font_weight(theme::semibold())
+                            .child(title)
                     )
-                })
-        )
+                    .when(!description.is_empty(), |c| {
+                        c.child(
+                            div()
+                                .mt(px(2.))
+                                .text_size(px(12.5))
+                                .text_color(theme::muted_foreground())
+                                .child(description)
+                        )
+                    })
+            );
+        let card = match self.on_click {
+            Some(handler) => card.on_click(handler),
+            None => card
+        };
+        card.test_support()
+    }
 }
 
 /// The dot of a radio button.
@@ -543,7 +588,7 @@ pub fn kbd(text: impl Into<SharedString>) -> Div {
         .bg(theme::secondary())
         .text_color(theme::secondary_foreground())
         .text_size(px(12.))
-        .font_family("monospace")
+        .font_family(theme::mono())
         .child(text.into())
 }
 

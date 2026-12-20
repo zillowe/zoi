@@ -4,8 +4,7 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px
+    AnyElement, Context, IntoElement, ParentElement, Styled, div, px
 };
 
 use crate::app::{Dialog, Installer};
@@ -32,7 +31,7 @@ impl Installer {
                             .text_size(px(13.))
                             .text_color(theme::muted_foreground())
                             .when(l.starts_with("  "), |d| {
-                                d.font_family("monospace")
+                                d.font_family(theme::mono())
                                     .text_color(theme::foreground())
                             })
                             .child(l.to_string())

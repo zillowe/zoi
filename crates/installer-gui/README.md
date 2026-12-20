@@ -17,14 +17,16 @@ with [GPUI Kit](https://gpui-kit.com) and runs on Wayland and X11.
 ## Running it
 
 The installer partitions disks, so it runs as root, as Anaconda and
-Calamares do. From the live system's desktop session:
+Calamares do. From the live system's desktop session, start it with the
+launcher, which the desktop entry runs too:
 
 ```sh
-pkexec zoios-installer-gui
-# or, keeping the session's display variables (WAYLAND_DISPLAY,
-# XDG_RUNTIME_DIR, DISPLAY):
-sudo -E zoios-installer-gui
+zoios-installer-gui-launch
 ```
+
+It uses `sudo` when that needs no password, else `pkexec`, and passes the
+session's display variables (`WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`,
+`XDG_RUNTIME_DIR`) on; neither keeps them by itself.
 
 Started as another user it shows a screen saying so, and quits. To look
 around without changing anything, it runs as any user with `--dry-run`: the
@@ -55,6 +57,17 @@ Partitioning by hand opens `cfdisk` in a terminal window (Konsole, GNOME
 Console, GNOME Terminal, foot or xterm, the first found), then reads the
 partition table again; "Open the log" and "Open a shell in the new system"
 use the same terminal.
+
+## Files
+
+`data/` holds what distributions install beside the binary: the launcher,
+the desktop entry template (`@DISTRO_NAME@`, `@ICON@`), named after the
+window's application ID `org.zillowe.ZoiosInstaller`, and the AppStream
+metainfo. The man page is `man/zoios-installer-gui.adoc`. See
+[PACKAGING.md](../../PACKAGING.md#the-graphical-installer).
+
+The interface is drawn in Zeno (Zeno Sans UI, Zeno Mono Code), Parlex's
+typeface, else the desktop's sans-serif and monospace fonts.
 
 ## Developing
 

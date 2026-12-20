@@ -1,0 +1,48 @@
+#!/bin/bash
+# Starts zoios-installer-gui as root from a desktop session, the way the
+# desktop entry (org.zillowe.ZoiosInstaller.desktop) does: the installer
+# partitions disks, so it runs as root, drawing on the session's Wayland or
+# X11 display. Arguments are passed on (for example --dry-run).
+#
+# sudo is used when it needs no password (live systems usually allow that),
+# else pkexec, which asks through the desktop's polkit agent. Neither keeps
+# the session's environment, so the display variables are passed on
+# explicitly, and only those: root keeps its own HOME, so nothing is written
+# to the user's home.
+#
+# ZOIOS_INSTALLER_GUI names the binary (default: zoios-installer-gui on PATH).
+set -euo pipefail
+
+gui=${ZOIOS_INSTALLER_GUI:-$(command -v zoios-installer-gui || echo /usr/bin/zoios-installer-gui)}
+
+if [ "$(id -u)" -eq 0 ]; then
+    exec "$gui" "$@"
+fi
+
+# A relative WAYLAND_DISPLAY is a socket in XDG_RUNTIME_DIR: an absolute
+# path finds it whatever runtime directory root ends up with.
+if [ -n "${WAYLAND_DISPLAY:-}" ] && [ "${WAYLAND_DISPLAY#/}" = "$WAYLAND_DISPLAY" ] &&
+    [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+fi
+
+vars=()
+for name in WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_RUNTIME_DIR \
+    XDG_SESSION_TYPE XDG_CURRENT_DESKTOP LANG LC_ALL; do
+    if [ -n "${!name:-}" ]; then
+        vars+=("$name=${!name}")
+    fi
+done
+# X11 clients of another user need the session's cookie.
+if [ -n "${DISPLAY:-}" ] && [ -z "${XAUTHORITY:-}" ] && [ -f "$HOME/.Xauthority" ]; then
+    vars+=("XAUTHORITY=$HOME/.Xauthority")
+fi
+
+if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    exec sudo -n env "${vars[@]}" "$gui" "$@"
+fi
+if command -v pkexec >/dev/null 2>&1; then
+    exec pkexec env "${vars[@]}" "$gui" "$@"
+fi
+echo "zoios-installer-gui-launch: neither passwordless sudo nor pkexec is available; run it as root." >&2
+exit 1

@@ -209,7 +209,7 @@ impl Installer {
                             cx: &mut Context<Self>| {
                     radio_card(id, title, description, swap == kind)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_draft(|d| d.config.swap = kind, cx)
+                            this.change_draft(|d| d.config.swap = kind, cx);
                         }))
                         .into_any_element()
                 };
@@ -293,7 +293,7 @@ impl Installer {
                             option == i
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.pick_option(i, cx)
+                            this.pick_option(i, cx);
                         }))
                         .into_any_element()
                     })
@@ -344,7 +344,7 @@ impl Installer {
                                         this.change_draft(
                                             |d| d.config.apparmor = Some(true),
                                             cx
-                                        )
+                                        );
                                     })
                                 )
                             )
@@ -360,7 +360,7 @@ impl Installer {
                                         this.change_draft(
                                             |d| d.config.apparmor = Some(false),
                                             cx
-                                        )
+                                        );
                                     })
                                 )
                             )
@@ -523,7 +523,7 @@ impl Installer {
                     cx: &mut Context<Self>| {
             radio_card(id, title, description, option == index)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick_option(index, cx)
+                    this.pick_option(index, cx);
                 }))
                 .into_any_element()
         };
@@ -625,6 +625,10 @@ impl Installer {
     }
 
     /// Keeps a system page.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the page's values, for its footer.
     pub fn commit_system(
         &mut self,
         page: Page,

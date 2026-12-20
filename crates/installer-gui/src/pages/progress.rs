@@ -81,12 +81,11 @@ impl Progress {
         let mut list: Vec<String> = self.expected.clone();
         let mut at = 0;
         for stage in &self.seen {
-            match list.iter().skip(at).position(|s| s == stage) {
-                Some(i) => at += i + 1,
-                None => {
-                    list.insert(at.min(list.len()), stage.clone());
-                    at += 1;
-                }
+            if let Some(i) = list.iter().skip(at).position(|s| s == stage) {
+                at += i + 1;
+            } else {
+                list.insert(at.min(list.len()), stage.clone());
+                at += 1;
             }
         }
         list.retain(|s| !s.ends_with(" is installed"));
@@ -97,14 +96,13 @@ impl Progress {
     #[must_use]
     pub fn finished(&self) -> usize {
         let stages = self.stages();
-        match &self.result {
-            Some(Ok(())) => stages.len(),
-            _ => {
-                let current = self.seen.last();
-                current
-                    .and_then(|c| stages.iter().position(|s| s == c))
-                    .unwrap_or(0)
-            }
+        if let Some(Ok(())) = &self.result {
+            stages.len()
+        } else {
+            let current = self.seen.last();
+            current
+                .and_then(|c| stages.iter().position(|s| s == c))
+                .unwrap_or(0)
         }
     }
 }
@@ -134,8 +132,8 @@ impl Installer {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                let Ok(running) =
-                    this.update(cx, |this, cx| this.drain_progress(cx))
+                let Ok(running) = this
+                    .update(cx, super::super::app::Installer::drain_progress)
                 else {
                     break;
                 };
@@ -393,7 +391,7 @@ impl Installer {
                                     .border_color(theme::outline())
                                     .px(px(12.))
                                     .py(px(10.))
-                                    .font_family("monospace")
+                                    .font_family(theme::mono())
                                     .text_size(px(11.5))
                                     .line_height(px(18.))
                                     .children(log_lines)

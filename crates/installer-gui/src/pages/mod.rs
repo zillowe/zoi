@@ -35,7 +35,7 @@ impl Installer {
     ) {
         match page {
             Page::Keyboard | Page::Language | Page::Time => {
-                self.setup_local(page, window, cx)
+                self.setup_local(page, window, cx);
             }
             Page::Profile
             | Page::Kernel
@@ -54,7 +54,7 @@ impl Installer {
                 self.setup_system(page, window, cx);
             }
             Page::Root | Page::Users | Page::Commands => {
-                self.setup_users(page, window, cx)
+                self.setup_users(page, window, cx);
             }
         }
     }
@@ -93,6 +93,10 @@ impl Installer {
     /// Checks the draft of `page` on Done. `Ok(None)` keeps it and goes
     /// back to the summary; `Ok(Some(next))` keeps it and opens `next`;
     /// `Err` says why not.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the page's values, for its footer.
     pub fn commit_page(
         &mut self,
         page: Page,
@@ -147,7 +151,7 @@ impl Installer {
                 }
             }
             Page::Destination | Page::Encryption => {
-                self.destination_choice(key, value, cx)
+                self.destination_choice(key, value, cx);
             }
             Page::Manual => self.manual_choice(key, value, window, cx),
             Page::Network => self.network_choice(key, value),

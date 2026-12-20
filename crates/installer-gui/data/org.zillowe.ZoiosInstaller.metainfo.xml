@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.zillowe.ZoiosInstaller</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>ZoiOS Installer</name>
+  <summary>Install a ZoiOS distribution such as Parlex Linux</summary>
+  <description>
+    <p>
+      The graphical installer of ZoiOS distributions. It asks for the
+      keyboard, language and time zone, the software profile and kernel,
+      the disk and its layout (erase a disk, install beside another system,
+      or partition by hand), encryption, the bootloader and Secure Boot, and
+      the users, then shows everything for review before a single disk is
+      changed.
+    </p>
+    <p>
+      The installation itself is the one of zoios-installer, the text
+      installer: the same configuration and credentials files, which can be
+      saved and installed again unattended.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.zillowe.ZoiosInstaller.desktop</launchable>
+  <url type="homepage">https://zillowe.qzz.io/zds/zoi</url>
+  <url type="vcs-browser">https://gitlab.com/zillowe/zillwen/zusty/zoi</url>
+  <developer id="org.zillowe">
+    <name>Zillowe Foundation</name>
+  </developer>
+  <categories>
+    <category>System</category>
+  </categories>
+  <keywords>
+    <keyword>install</keyword>
+    <keyword>installer</keyword>
+    <keyword>partition</keyword>
+  </keywords>
+  <provides>
+    <binary>zoios-installer-gui</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <content_rating type="oars-1.1"/>
+</component>

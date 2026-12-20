@@ -75,7 +75,8 @@ pub struct Facts {
     pub memory_kib: u64,
     /// The firmware's Secure Boot state.
     pub secure_boot: SecureBootState,
-    /// The live system's release (`1.1 Beta`), from `/etc/os-release`.
+    /// The live system's release (`1.0 Beta`), from `/etc/os-release`;
+    /// empty when it names none.
     pub release: String,
     /// Reads a disk's partition table.
     pub inspect: Arc<InspectFn>,
@@ -121,7 +122,8 @@ fn holds(device: &str) -> String {
     found.join(", ")
 }
 
-/// The `VERSION` of `/etc/os-release` (else the installer's version).
+/// The `VERSION` of the live system's `/etc/os-release` (`1.0 Beta`),
+/// empty when it has none: the release is never built in.
 fn release() -> String {
     std::fs::read_to_string("/etc/os-release")
         .ok()
@@ -131,8 +133,7 @@ fn release() -> String {
                     .map(|v| v.trim_matches('"').to_string())
             })
         })
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+        .unwrap_or_default()
 }
 
 /// Reads a one-line file of `/sys`.

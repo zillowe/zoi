@@ -492,10 +492,13 @@ impl Installer {
         else {
             return div().into_any_element();
         };
-        Input::new(state)
+        let input = Input::new(state)
             .id(SharedString::from(key.to_string()))
-            .aria_label(SharedString::from(key.to_string()))
-            .h(px(36.))
+            .aria_label(SharedString::from(key.to_string()));
+        // `Input::h` sizes multi-line inputs only; the style's height is
+        // the single-line one.
+        Styled::h(input, px(36.))
+            .px(px(11.))
             .bg(theme::sidebar())
             .border_color(theme::border())
             .rounded(theme::radius())
@@ -573,7 +576,7 @@ impl Installer {
                 }
             }
             Screen::Detail(page) => {
-                self.on_page_choice(page, key, value, window, cx)
+                self.on_page_choice(page, key, value, window, cx);
             }
             _ => {}
         }
@@ -812,10 +815,11 @@ impl Installer {
                             .pl(px(2.))
                             .text_size(px(12.))
                             .text_color(theme::muted_foreground())
-                            .child(format!(
-                                "Installer · {}",
-                                self.facts.release
-                            ))
+                            .child(if self.facts.release.is_empty() {
+                                "Installer".to_string()
+                            } else {
+                                format!("Installer · {}", self.facts.release)
+                            })
                     )
             )
             .child(column().gap(px(2.)).children(steps))
@@ -903,6 +907,9 @@ impl Installer {
         column()
             .child(
                 div()
+                    .when_some(theme::display(), |d, family| {
+                        d.font_family(family)
+                    })
                     .text_size(px(23.))
                     .font_weight(theme::heading())
                     .text_color(theme::white())
@@ -987,7 +994,7 @@ impl Installer {
                             .primary()
                             .icon(IconName::Check)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.page_done(window, cx)
+                                this.page_done(window, cx);
                             }))),
                     ]
                 );
@@ -1058,8 +1065,7 @@ impl Installer {
                     .mt(px(10.))
                     .gap(px(6.))
                     .items_center()
-                    .child(widgets::kbd("pkexec zoios-installer-gui"))
-                    .child(widgets::kbd("sudo -E zoios-installer-gui"))
+                    .child(widgets::kbd("zoios-installer-gui-launch"))
             )
             .child(
                 div()
@@ -1149,11 +1155,11 @@ impl Installer {
                     vec![
                         any(button("dialog-skip", "Start without it")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_dialog(cx)
+                                this.close_dialog(cx);
                             }))),
                         any(button("dialog-open", "Open").primary().on_click(
                             cx.listener(|this, _, window, cx| {
-                                this.submit_credentials_password(window, cx)
+                                this.submit_credentials_password(window, cx);
                             })
                         )),
                     ]
@@ -1304,6 +1310,7 @@ impl Render for Installer {
             .bg(theme::background())
             .text_color(theme::foreground())
             .text_size(px(14.))
+            .line_height(gpui_kit::relative(1.45))
             .child(self.render_sidebar())
             .child(
                 column()
@@ -1320,6 +1327,7 @@ impl Render for Installer {
                             .px(px(32.))
                             .pb(px(14.))
                             .child(content)
+                            .test_support()
                     )
                     .child(footer)
             )

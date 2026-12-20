@@ -12,11 +12,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Window, px,
     size
 };
-use zoi_core::types::SnapshotPolicy;
-use zoios_installer::config::{
-    Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
-    InstallConfig, Network, SecureBootSetup, Unlock, User, WholeDisk
-};
+use zoios_installer::config::{Credentials, DiskConfig, InstallConfig};
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
 use zoios_installer_gui::pages::progress::Progress;
@@ -76,53 +72,6 @@ fn distro() -> Distro {
     distro
 }
 
-/// A complete configuration: btrfs on the first disk, encrypted with TPM2
-/// unlocking, systemd-boot, the Plasma profile, one administrator.
-fn complete(distro: &Distro) -> (InstallConfig, Credentials) {
-    let mut config = InstallConfig::defaults(distro);
-    config.disk = Some(DiskConfig::WholeDisk(WholeDisk {
-        device: "/dev/nvme0n1".to_string(),
-        filesystem: Filesystem::Btrfs,
-        separate_home: false,
-        root_size_gib: 40,
-        encrypt: true,
-        compress: true,
-        lvm: false,
-        unlock: Unlock::Tpm2,
-        raid: None,
-        raid_disks: Vec::new(),
-        home_disk: None
-    }));
-    config.bootloader = Some(BootloaderConfig {
-        kind: Bootloader::SystemdBoot,
-        removable: false,
-        timeout: Some(3),
-        uki: true
-    });
-    config.snapshots = Some(SnapshotPolicy::Upgrades);
-    config.secure_boot = Some(SecureBootSetup::default());
-    if distro.profile("plasma").is_some() {
-        config.profile = "plasma".to_string();
-        config.network = Network::NetworkManager;
-    }
-    config.hostname = "parlex".to_string();
-    config.timezone = "Asia/Amman".to_string();
-    config.users.push(User {
-        name: "zaid".to_string(),
-        sudo: true,
-        shell: None,
-        groups: vec!["video".to_string(), "audio".to_string()]
-    });
-    let mut credentials = Credentials {
-        encryption_password: Some("correct horse battery".to_string()),
-        ..Default::default()
-    };
-    credentials
-        .users
-        .insert("zaid".to_string(), "$y$fake".to_string());
-    (config, credentials)
-}
-
 /// The screenshots' context: a headless app with the real renderer.
 struct Shots {
     /// The app.
@@ -151,7 +100,7 @@ impl Shots {
                 gpui_kit::WindowOptions {
                     window_bounds: Some(gpui_kit::WindowBounds::Windowed(
                         gpui_kit::Bounds {
-                            origin: Default::default(),
+                            origin: gpui_kit::Point::default(),
                             size: size(px(1280.), px(762.))
                         }
                     )),
@@ -216,7 +165,7 @@ fn run(dir: PathBuf) {
     let mut shots = Shots { cx, dir };
     let distro = distro();
     let fresh = InstallConfig::defaults(&distro);
-    let (config, credentials) = complete(&distro);
+    let (config, credentials) = testing::complete(&distro);
     let none = Credentials::default();
 
     shots.shot(
@@ -267,8 +216,8 @@ fn run(dir: PathBuf) {
         credentials.clone(),
         |i, window, cx| {
             i.open_page(Page::Users, window, cx);
-            i.set_value("user-pass1", "zaid2026", window, cx);
-            i.set_value("user-pass2", "zaid20", window, cx);
+            i.set_value("user-pass1", "alex2026", window, cx);
+            i.set_value("user-pass2", "alex20", window, cx);
         }
     );
     shots.shot(

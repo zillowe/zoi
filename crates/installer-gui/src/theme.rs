@@ -277,4 +277,65 @@ pub fn install(cx: &mut App) {
         Theme::global_mut(cx).dark_theme = dark;
     }
     Theme::change(ThemeMode::Dark, None, cx);
+    if let Some(family) = ui_font() {
+        Theme::global_mut(cx).font_family = family.into();
+        Theme::sync_base(cx);
+    }
+}
+
+/// The interface's typeface: Zeno, Parlex's own.
+pub const UI_FAMILY: &str = "Zeno Sans UI";
+
+/// The monospace face of Zeno, for the log, partition tables and commands.
+pub const MONO_FAMILY: &str = "Zeno Mono Code";
+
+/// Zeno's face for large headings.
+pub const DISPLAY_FAMILY: &str = "Zeno Sans Display";
+
+/// The family of page headings: Zeno Sans Display when it is installed,
+/// else `None` (the interface family).
+pub fn display() -> Option<gpui_kit::SharedString> {
+    static DISPLAY: std::sync::OnceLock<Option<String>> =
+        std::sync::OnceLock::new();
+    DISPLAY
+        .get_or_init(|| installed(DISPLAY_FAMILY))
+        .clone()
+        .map(Into::into)
+}
+
+/// The monospace family: Zeno Mono Code, else the desktop's monospace
+/// family (`Noto Sans Mono`).
+pub fn mono() -> gpui_kit::SharedString {
+    static MONO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MONO.get_or_init(|| {
+        installed(MONO_FAMILY)
+            .or_else(|| fc_match("monospace"))
+            .unwrap_or_else(|| "DejaVu Sans Mono".to_string())
+    })
+    .clone()
+    .into()
+}
+
+/// The interface family: Zeno Sans UI, else the desktop's sans-serif
+/// family as fontconfig names it (`Noto Sans`). GPUI's own default family
+/// is often not installed, and its fallback lacks the semibold faces
+/// headings use.
+fn ui_font() -> Option<String> {
+    installed(UI_FAMILY).or_else(|| fc_match("sans-serif"))
+}
+
+/// `family`, when fontconfig has it (it substitutes another otherwise).
+fn installed(family: &str) -> Option<String> {
+    fc_match(family).filter(|found| found == family)
+}
+
+/// The family fontconfig gives `pattern`.
+fn fc_match(pattern: &str) -> Option<String> {
+    let output = std::process::Command::new("fc-match")
+        .args(["-f", "%{family[0]}", pattern])
+        .output()
+        .ok()?;
+    let family = String::from_utf8(output.stdout).ok()?;
+    let family = family.trim();
+    (output.status.success() && !family.is_empty()).then(|| family.to_string())
 }

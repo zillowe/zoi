@@ -235,6 +235,10 @@ pub fn prepare(
     Ok((options, config, credentials, sealed))
 }
 
+/// The window's application ID (Wayland `app_id`, X11 `WM_CLASS`): the
+/// name of the desktop entry and `AppStream` metainfo in `data/`.
+pub const APP_ID: &str = "org.zillowe.ZoiosInstaller";
+
 /// Opens the installer window and runs until it is closed.
 ///
 /// # Errors
@@ -266,7 +270,7 @@ pub fn run(args: &Args) -> Result<()> {
             }),
             window_min_size: Some(size(px(1100.), px(720.))),
             window_decorations: Some(WindowDecorations::Server),
-            app_id: Some("zoios-installer-gui".to_string()),
+            app_id: Some(APP_ID.to_string()),
             ..Default::default()
         };
         gpui_kit::open_window(window, cx, move |window, cx| {

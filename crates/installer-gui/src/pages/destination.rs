@@ -175,7 +175,7 @@ fn mib(size: u64) -> String {
     if size >= 1024 {
         #[allow(clippy::cast_precision_loss)]
         let gib = size as f64 / 1024.;
-        if size % 1024 == 0 {
+        if size.is_multiple_of(1024) {
             format!("{} GiB", size / 1024)
         } else {
             format!("{gib:.1} GiB")
@@ -738,7 +738,7 @@ impl Installer {
                          cx: &mut Context<Self>| {
             radio_card(id, title, description, ui.mode == mode)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change_disk(|ui| ui.mode = mode, cx)
+                    this.change_disk(|ui| ui.mode = mode, cx);
                 }))
                 .into_any_element()
         };
@@ -973,7 +973,7 @@ impl Installer {
                                                 this.change_disk(
                                                     |ui| {
                                                         ui.advanced_open =
-                                                            !ui.advanced_open
+                                                            !ui.advanced_open;
                                                     },
                                                     cx
                                                 );
@@ -1007,7 +1007,7 @@ impl Installer {
                          cx: &mut Context<Self>| {
             radio_card(id, title, description, ui.more == more)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change_disk(|ui| ui.more = more, cx)
+                    this.change_disk(|ui| ui.more = more, cx);
                 }))
                 .into_any_element()
         };
@@ -1104,7 +1104,7 @@ impl Installer {
                     ui.lvm
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.change_disk(|ui| ui.lvm = !ui.lvm, cx)
+                    this.change_disk(|ui| ui.lvm = !ui.lvm, cx);
                 }))
             );
         }
@@ -1123,7 +1123,7 @@ impl Installer {
             Some(Err(e)) => crate::widgets::findings_box(
                 "beside-error",
                 "This disk cannot be read",
-                &[e.clone()],
+                std::slice::from_ref(e),
                 true
             )
             .into_any_element(),
@@ -1264,7 +1264,7 @@ impl Installer {
                         })
                         .text_color(theme::white())
                         .min_w(px(74.))
-                        .when(main, |d| d.flex_1())
+                        .when(main, gpui_kit::Styled::flex_1)
                         .when(!main, |d| d.w(relative(fraction)))
                         .child(text)
                 });
@@ -1343,6 +1343,10 @@ impl Installer {
     }
 
     /// Keeps the destination page.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the page's values, for its footer.
     pub fn commit_destination(
         &mut self,
         cx: &mut Context<Self>
@@ -1550,6 +1554,10 @@ impl Installer {
     }
 
     /// Keeps the encryption page.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the page's values, for its footer.
     pub fn commit_encryption(
         &mut self,
         cx: &mut Context<Self>
@@ -1641,7 +1649,6 @@ fn role_label(
 
 /// What is on `device` and whether the new system fits beside it: the
 /// TUI's "Install beside" message.
-#[must_use]
 pub fn beside_text(
     device: &str,
     details: &DiskDetails,

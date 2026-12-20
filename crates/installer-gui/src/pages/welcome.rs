@@ -74,8 +74,10 @@ impl Installer {
     ) {
         let code = language.code.clone();
         match (&self.screen, &mut self.draft) {
-            (Screen::Detail(_), Some(draft)) => draft.language = code.clone(),
-            _ => self.welcome_language = code.clone()
+            (Screen::Detail(_), Some(draft)) => {
+                draft.language.clone_from(&code);
+            }
+            _ => self.welcome_language.clone_from(&code)
         }
         if lang::split(&self.chosen_locale()).0 != code
             && let Some(first) = language.locales.first()
@@ -116,7 +118,7 @@ impl Installer {
                     language.code == shown
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick_language(&picked, cx)
+                    this.pick_language(&picked, cx);
                 }))
                 .into_any_element()
             })
@@ -136,7 +138,7 @@ impl Installer {
                     code == locale
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick_locale(picked.clone(), cx)
+                    this.pick_locale(picked.clone(), cx);
                 }))
                 .into_any_element()
             })

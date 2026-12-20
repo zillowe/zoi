@@ -300,7 +300,13 @@ pub fn value(
             Swap::None => "None".to_string()
         },
         Page::Bootloader => config.bootloader.as_ref().map_or_else(
-            || "Not chosen".to_string(),
+            || {
+                if config.disk.is_none() {
+                    "Chosen with the disk".to_string()
+                } else {
+                    "Not chosen".to_string()
+                }
+            },
             |b| {
                 let mut text = b.kind.label().to_string();
                 if b.uki {
@@ -446,7 +452,11 @@ pub fn required(
         .is_none_or(str::is_empty);
     match page {
         Page::Destination => config.disk.is_none(),
-        Page::Bootloader => config.bootloader.is_none(),
+        // Choosing the disk chooses a bootloader (as in the TUI), so it
+        // is only wanted once there is a disk.
+        Page::Bootloader => {
+            config.disk.is_some() && config.bootloader.is_none()
+        }
         Page::Encryption => match &config.disk {
             Some(DiskConfig::Manual(m)) => m.encrypt && no_passphrase,
             Some(d) => d.layout().is_some_and(|w| w.encrypt) && no_passphrase,

@@ -35,7 +35,7 @@ pub struct ReviewState {
 /// Splits `line` into a key and a value at its first `": "` outside
 /// parentheses, when the key is short.
 #[must_use]
-pub fn key_value(line: &str) -> Option<(&str, &str)> {
+pub fn key_value(line: &str) -> Option<(String, String)> {
     if line.starts_with(' ') {
         return None;
     }
@@ -47,7 +47,18 @@ pub fn key_value(line: &str) -> Option<(&str, &str)> {
             ':' if depth == 0 && line.get(i + 1..i + 2) == Some(" ") => {
                 let key = line.get(..i)?;
                 let value = line.get(i + 2..)?;
-                return (key.chars().count() <= 34).then_some((key, value));
+                // `Secure Boot (firmware: ...)`: the aside goes after the
+                // value, so the key stays short.
+                if let Some((short, aside)) = key.split_once(" (")
+                    && let Some(aside) = aside.strip_suffix(')')
+                {
+                    return Some((
+                        short.to_string(),
+                        format!("{value} ({aside})")
+                    ));
+                }
+                return (key.chars().count() <= 24)
+                    .then(|| (key.to_string(), value.to_string()));
             }
             _ => {}
         }
@@ -86,10 +97,11 @@ fn review_line(line: &str) -> AnyElement {
     }
     if line.starts_with(' ') || line.starts_with("$ ") {
         return div()
-            .font_family("monospace")
+            .font_family(theme::mono())
             .text_size(px(12.))
             .text_color(theme::foreground())
-            .whitespace_nowrap()
+            .w_full()
+            .min_w_0()
             .child(line.to_string())
             .into_any_element();
     }
@@ -100,12 +112,12 @@ fn review_line(line: &str) -> AnyElement {
             .text_size(px(13.))
             .child(
                 div()
-                    .w(px(130.))
+                    .w(px(120.))
                     .flex_shrink_0()
                     .text_color(theme::muted_foreground())
-                    .child(key.to_string())
+                    .child(key)
             )
-            .child(div().flex_1().min_w_0().child(value.to_string()))
+            .child(div().flex_1().min_w_0().child(value))
             .into_any_element(),
         None => div()
             .text_size(px(12.5))
@@ -158,7 +170,6 @@ impl Installer {
 
     /// One section of the review as a card.
     fn review_card(
-        &self,
         title: &str,
         sections: &[&Section],
         cx: &mut Context<Self>
@@ -194,18 +205,24 @@ impl Installer {
                                 .child("Change")
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        this.open_page(page, window, cx)
+                                        this.open_page(page, window, cx);
                                     }
                                 ))
                         )
                     })
             )
-            .children(
-                sections
+            .map(|card| {
+                let lines = sections
                     .iter()
                     .flat_map(|s| s.lines.iter())
-                    .map(|l| review_line(l))
-            )
+                    .map(|l| review_line(l));
+                // A long section of short lines goes in two columns.
+                if title == "Software" {
+                    card.child(crate::pages::grid(2, 0., lines.collect()))
+                } else {
+                    card.children(lines)
+                }
+            })
             .into_any_element()
     }
 
@@ -253,15 +270,15 @@ impl Installer {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.review_card("Disk", &disk, cx))
+                            .child(Self::review_card("Disk", &disk, cx))
                     )
                     .child(
                         column()
                             .flex_1()
                             .min_w_0()
                             .gap(px(10.))
-                            .child(self.review_card("Boot", &boot, cx))
-                            .child(self.review_card(
+                            .child(Self::review_card("Boot", &boot, cx))
+                            .child(Self::review_card(
                                 "System and accounts",
                                 &system,
                                 cx
@@ -269,11 +286,12 @@ impl Installer {
                     )
             );
         for section in rest {
-            content = content.child(div().mt(px(10.)).child(self.review_card(
-                &section.title,
-                &[section],
-                cx
-            )));
+            content =
+                content.child(div().mt(px(10.)).child(Self::review_card(
+                    &section.title,
+                    &[section],
+                    cx
+                )));
         }
         if blocked {
             content = content.child(div().mt(px(12.)).child(findings_box(
@@ -375,7 +393,7 @@ impl Installer {
             .icon(IconName::HardDriveDownload)
             .disabled(blocked || !confirmed)
             .on_click(cx.listener(|this, _, window, cx| {
-                this.confirm_review(window, cx)
+                this.confirm_review(window, cx);
             }));
         install = if danger {
             install.danger()
@@ -473,8 +491,8 @@ impl Installer {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                let Ok(go_on) =
-                    this.update(cx, |this, cx| this.tick_countdown(cx))
+                let Ok(go_on) = this
+                    .update(cx, super::super::app::Installer::tick_countdown)
                 else {
                     break;
                 };

@@ -1,0 +1,142 @@
+= zoios-installer-gui(8)
+:doctype: manpage
+:manmanual: Zoi Manual
+:mansource: zoios-installer-gui
+
+== Name
+
+zoios-installer-gui - install a ZoiOS distribution from its live desktop
+
+== Synopsis
+
+*zoios-installer-gui* [_OPTIONS_]
+
+*zoios-installer-gui-launch* [_OPTIONS_]
+
+== Description
+
+*zoios-installer-gui* is the graphical installer of a ZoiOS live system
+(Parlex Linux unless another distribution is configured). It asks what
+*zoios-installer*(8) asks and installs the same way, with the same library:
+the configuration, its checks, the review and the installation itself are
+the text installer's.
+
+A sidebar shows the stages (Welcome, Configure, Review, Install, Finish)
+and the live system's keyboard layout, network and power. The summary shows
+every choice as a tile, grouped as Localization (keyboard, language, time
+and date), Software (profile, kernel, additional packages, installation
+source, firmware), System (installation destination and its encryption,
+swap, bootloader, Secure Boot, AppArmor, network and host name) and User
+settings (root account, user creation). A tile still needed is marked
+*Required*, and *Review* stays disabled until
+none is. Each tile opens a page whose changes are kept with *Done* and
+dropped with *Cancel*.
+
+Nothing is written to a disk before the review: it lists everything the
+installation does, with a *Change* link per section, the checks of the
+machine (errors stop the installation, warnings do not), and for a disk
+that is erased, a box where its name (_sda_, _nvme0n1_) must be typed.
+*Install* then starts a 5 second countdown that *Cancel* stops. The
+installation's stages, its overall progress and its log are shown while it
+runs; afterwards the new system can be rebooted into, the machine powered
+off (both unmount the target first), a shell opened inside the new system,
+or the live system kept.
+
+Partitioning by hand opens *cfdisk*(8) in a terminal window (Konsole, GNOME
+Console, GNOME Terminal, foot or xterm, the first found), then reads the
+partition table again to choose each partition's use.
+
+*Save configuration* writes the same _zoios-install.json_ and
+_zoios-credentials.json_ as the text installer, which
+*zoios-installer --config* ... *--creds* ... *--silent* installs again.
+
+The installer partitions disks, so it runs as root. Started as another user
+without *--dry-run*, it shows a screen saying so. From a desktop session,
+*zoios-installer-gui-launch* starts it as root: with *sudo* when it needs no
+password, else with *pkexec*(1) (asking through the desktop's polkit agent),
+passing on the session's display variables (*WAYLAND_DISPLAY*, *DISPLAY*,
+*XAUTHORITY*, *XDG_RUNTIME_DIR*) and its arguments. The desktop entry,
+_org.zillowe.ZoiosInstaller.desktop_, runs it.
+
+The window draws with Vulkan, on Wayland or X11. Its typeface is Zeno
+(*Zeno Sans UI*, and *Zeno Mono Code* for logs and commands); without it the
+desktop's sans-serif and monospace fonts are used.
+
+== Options
+
+*--config* _FILE|URL_::
+  A configuration to start from (_zoios-install.json_).
+*--creds* _FILE|URL_::
+  Credentials to start from (_zoios-credentials.json_). An encrypted one
+  asks for its password.
+*--creds-decryption-key* _PASSWORD_::
+  The password of an encrypted *--creds* file (default:
+  *ZOIOS_CREDS_DECRYPTION_KEY*, else asked).
+*--dry-run*::
+  Show every step of the installation without changing anything. Needs no
+  root.
+*--advanced*::
+  Also offer LVM, the removable-media fallback path, extra registries and
+  custom commands.
+*--distro* _FILE_::
+  The distribution definition (see *zoios-installer*(8)). Its *name* titles
+  the window and its *logo* is shown in the sidebar.
+*--target* _DIR_::
+  Where the new system is mounted while installing (default _/mnt_).
+*--zoi* _PATH_::
+  The *zoi* binary to run (default: *ZOI*, else *zoi* from *PATH*).
+*--save-dir* _DIR_::
+  Where *Save configuration* writes by default.
+
+== Environment
+
+*ZOI*::
+  The *zoi* binary to run when *--zoi* is not given.
+*ZOIOS_CREDS_DECRYPTION_KEY*::
+  The password of an encrypted *--creds* file.
+*ZOIOS_INSTALLER_GUI*::
+  The binary *zoios-installer-gui-launch* starts (default:
+  *zoios-installer-gui* from *PATH*).
+
+== Files
+
+_/var/log/zoios-installer/install.log_::
+  The installation log, copied into the new system at the same path.
+
+_/etc/zoios-installer/distro.yaml_, _/usr/share/zoios-installer/distro.yaml_::
+  Distribution definitions.
+
+_/etc/os-release_::
+  The live system's *VERSION* (such as _1.0 Beta_), shown under the logo.
+
+== Exit status
+
+*0* when the window was closed, *1* on error (such as a configuration that
+cannot be read).
+
+== Examples
+
+Start it from a desktop session, as the desktop entry does:
+
+  zoios-installer-gui-launch
+
+Look around without changing anything:
+
+  zoios-installer-gui --dry-run
+
+Start from a saved installation:
+
+  zoios-installer-gui-launch --config zoios-install.json --creds zoios-credentials.json
+
+== See also
+
+*zoios-installer*(8), *zoi*(1), *cfdisk*(8), *pkexec*(1)
+
+Full online documentation: https://zillowe.qzz.io/docs/zds/zoi/zoios
+
+Project repository and issue tracker:
+https://gitlab.com/zillowe/zillwen/zusty/zoi
+
+== Copying
+
+Copyright (C) Zillowe Foundation. Licensed under Apache-2.0.

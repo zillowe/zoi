@@ -1,0 +1,373 @@
+//! The installer driven through its window, on the made-up machine of
+//! `testing`: what clicking and typing on each screen keeps, and what it
+//! refuses.
+
+use std::path::PathBuf;
+
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AppContext as _, Context, Entity, ScrollDelta, TestAppContext, Window,
+    WindowHandle, point, px, size
+};
+use zoios_installer::config::{Credentials, InstallConfig, Network};
+use zoios_installer::distro::Distro;
+use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
+use zoios_installer_gui::facts::Facts;
+use zoios_installer_gui::summary::{self, Page};
+use zoios_installer_gui::{testing, theme};
+
+/// The built-in distribution (Parlex Linux).
+fn distro() -> Distro {
+    Distro::builtin().expect("the built-in distribution")
+}
+
+/// How the installer is started: a real installation, not a dry run.
+fn options(dry_run: bool) -> Options {
+    Options {
+        distro: distro(),
+        distro_source: None,
+        advanced: false,
+        dry_run,
+        target: PathBuf::from("/mnt"),
+        save_dir: PathBuf::from("/root"),
+        zoi: "zoi".to_string(),
+        warning: None,
+        live: false
+    }
+}
+
+/// An open installer window.
+struct Opened {
+    /// The window.
+    window: WindowHandle<Root>,
+    /// The installer in it.
+    installer: Entity<Installer>
+}
+
+impl Opened {
+    /// Runs `f` on the installer, then draws a frame.
+    fn update<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut Installer, &mut Window, &mut Context<Installer>) -> R
+    ) -> R {
+        let installer = self.installer.clone();
+        let result = cx
+            .update_window(self.window.into(), |_, window, cx| {
+                let result = installer.update(cx, |i, cx| f(i, window, cx));
+                window.render_frame(cx);
+                result
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        result
+    }
+
+    /// Runs `f` on the window (clicks, typing), after a fresh frame.
+    fn window<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut Window, &mut gpui_kit::App) -> R
+    ) -> R {
+        let result = cx
+            .update_window(self.window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                f(window, cx)
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        result
+    }
+
+    /// Clicks `id`.
+    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+        self.window(cx, |window, cx| window.click(id, cx));
+    }
+
+    /// Clicks the text field `id` and types `text` into it.
+    fn type_into(&self, cx: &mut TestAppContext, id: &'static str, text: &str) {
+        self.window(cx, |window, cx| {
+            window.click(id, cx);
+            window.input(text, cx);
+        });
+    }
+
+    /// Scrolls the page to its end, as far as it goes.
+    fn scroll_to_end(&self, cx: &mut TestAppContext) {
+        self.window(cx, |window, cx| {
+            window.scroll(
+                "content",
+                ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+                cx
+            );
+        });
+    }
+
+    /// What the installer holds.
+    fn read<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&Installer) -> R
+    ) -> R {
+        self.installer.read_with(cx, |i, _| f(i))
+    }
+}
+
+/// Opens the installer on `facts` with `config` and `credentials`.
+fn open(
+    cx: &mut TestAppContext,
+    options: Options,
+    facts: Facts,
+    config: InstallConfig,
+    credentials: Credentials
+) -> Opened {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        theme::install(cx);
+    });
+    let mut built = None;
+    let window = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+        let installer = cx.new(|cx| {
+            Installer::new(options, facts, config, credentials, window, cx)
+        });
+        built = Some(installer.clone());
+        Root::new(installer, window, cx)
+    });
+    let installer = built.expect("the window ran its builder");
+    cx.run_until_parked();
+    Opened { window, installer }
+}
+
+/// Opens the installer as root on a fresh configuration.
+fn open_fresh(cx: &mut TestAppContext) -> Opened {
+    let distro = distro();
+    open(
+        cx,
+        options(false),
+        testing::facts(),
+        InstallConfig::defaults(&distro),
+        Credentials::default()
+    )
+}
+
+/// Opens the installer as root with every item done.
+fn open_complete(cx: &mut TestAppContext) -> Opened {
+    let (config, credentials) = testing::complete(&distro());
+    open(cx, options(false), testing::facts(), config, credentials)
+}
+
+#[gpui_kit::test]
+fn required_items_keep_the_review_closed(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, _, cx| i.open_hub(cx));
+    let config = opened.read(cx, |i| i.config.clone());
+    let credentials = opened.read(cx, |i| i.credentials.clone());
+    assert!(summary::required(Page::Destination, &config, &credentials));
+    // The bootloader comes with the disk: not wanted before there is one.
+    assert!(!summary::required(Page::Bootloader, &config, &credentials));
+
+    opened.click(cx, "review");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+    assert!(opened.read(cx, |i| i.review.is_none()));
+
+    let (done, done_credentials) = testing::complete(&distro());
+    opened.update(cx, |i, _, cx| {
+        i.config = done;
+        i.credentials = done_credentials;
+        cx.notify();
+    });
+    opened.click(cx, "review");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Review);
+}
+
+#[gpui_kit::test]
+fn differing_passwords_are_refused_and_rated(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Users, window, cx));
+    opened.type_into(cx, "user-name", "alex");
+    opened.type_into(cx, "user-pass1", "alex2026");
+    opened.type_into(cx, "user-pass2", "alex20");
+
+    opened.window(cx, |window, _| {
+        let strength = window.find("user-strength");
+        assert!(
+            strength.label().is_some_and(|l| !l.is_empty()),
+            "the strength is named: {:?}",
+            strength.label()
+        );
+        assert_eq!(
+            window.find("user-mismatch").label(),
+            Some("The two passwords differ.")
+        );
+    });
+
+    let before = opened.read(cx, |i| i.config.clone());
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Users));
+    assert_eq!(
+        opened.read(cx, |i| i.notice.clone()).as_deref(),
+        Some("The two passwords differ.")
+    );
+    assert_eq!(opened.read(cx, |i| i.config.clone()), before);
+
+    // Cancel drops what was typed.
+    opened.click(cx, "cancel");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+    assert_eq!(opened.read(cx, |i| i.config.clone()), before);
+}
+
+#[gpui_kit::test]
+fn matching_passwords_add_the_user(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Users, window, cx));
+    opened.type_into(cx, "user-name", "alex");
+    opened.type_into(cx, "user-pass1", "a long and unusual passphrase");
+    opened.type_into(cx, "user-pass2", "a long and unusual passphrase");
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("user-mismatch").is_none());
+    });
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+    let (users, hashed) = opened.read(cx, |i| {
+        (
+            i.config
+                .users
+                .iter()
+                .map(|u| (u.name.clone(), u.sudo))
+                .collect::<Vec<_>>(),
+            i.credentials.users.contains_key("alex")
+        )
+    });
+    assert_eq!(users, vec![("alex".to_string(), true)]);
+    assert!(hashed);
+}
+
+#[gpui_kit::test]
+fn the_wrong_disk_name_does_not_start_the_countdown(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    opened.update(cx, zoios_installer_gui::app::Installer::open_review);
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Review);
+
+    // The disk's name is typed below the review, at the end of the page.
+    opened.scroll_to_end(cx);
+    opened.type_into(cx, "confirm-disk", "sda");
+    opened.window(cx, |window, cx| window.press("enter", cx));
+    assert!(opened.read(cx, |i| i.dialog.is_none()));
+    opened.window(cx, |window, _| {
+        assert_eq!(
+            window.find("confirm-wrong").label(),
+            Some("That is not the disk's name.")
+        );
+    });
+    // Install stays disabled: clicking it does nothing.
+    opened.click(cx, "install");
+    assert!(opened.read(cx, |i| i.dialog.is_none()));
+}
+
+#[gpui_kit::test]
+fn the_right_disk_name_counts_down_and_cancel_changes_nothing(
+    cx: &mut TestAppContext
+) {
+    let opened = open_complete(cx);
+    opened.update(cx, zoios_installer_gui::app::Installer::open_review);
+    let before = opened.read(cx, |i| (i.config.clone(), i.credentials.clone()));
+
+    opened.scroll_to_end(cx);
+    opened.type_into(cx, "confirm-disk", "nvme0n1");
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("confirm-wrong").is_none());
+    });
+    opened.click(cx, "install");
+    let counting = opened.read(cx, |i| i.dialog.clone());
+    assert!(
+        matches!(
+            counting,
+            Some(Dialog::Countdown {
+                destructive: true,
+                ..
+            })
+        ),
+        "the countdown starts: {counting:?}"
+    );
+
+    opened.click(cx, "countdown-cancel");
+    assert!(opened.read(cx, |i| i.dialog.is_none()));
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Review);
+    assert!(opened.read(cx, |i| i.progress.is_none()));
+    assert_eq!(
+        opened.read(cx, |i| i.notice.clone()).as_deref(),
+        Some("Cancelled. Nothing was changed.")
+    );
+    assert_eq!(
+        opened.read(cx, |i| (i.config.clone(), i.credentials.clone())),
+        before
+    );
+}
+
+#[gpui_kit::test]
+fn a_desktop_profile_brings_its_network(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    let network = opened.read(cx, |i| i.config.network.clone());
+    assert_ne!(network, Network::NetworkManager);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Profile, window, cx));
+    opened.click(cx, "profile-plasma");
+    // Nothing is kept before Done.
+    assert_eq!(opened.read(cx, |i| i.config.profile.clone()), "minimal");
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.config.profile.clone()), "plasma");
+    assert_eq!(
+        opened.read(cx, |i| i.config.network.clone()),
+        Network::NetworkManager
+    );
+}
+
+#[gpui_kit::test]
+fn quitting_asks_first(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, _, cx| i.open_hub(cx));
+    opened.click(cx, "quit");
+    assert_eq!(
+        opened.read(cx, |i| i.dialog.clone()),
+        Some(Dialog::ConfirmQuit)
+    );
+    opened.click(cx, "dialog-stay");
+    assert!(opened.read(cx, |i| i.dialog.is_none()));
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+}
+
+#[gpui_kit::test]
+fn without_root_it_says_so(cx: &mut TestAppContext) {
+    let mut facts = testing::facts();
+    facts.root = false;
+    let distro = distro();
+    let opened = open(
+        cx,
+        options(false),
+        facts,
+        InstallConfig::defaults(&distro),
+        Credentials::default()
+    );
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::NotRoot);
+    opened.window(cx, |window, _| {
+        assert_eq!(
+            window.find("not-root").label(),
+            Some("The installer needs root")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_dry_run_needs_no_root(cx: &mut TestAppContext) {
+    let mut facts = testing::facts();
+    facts.root = false;
+    let distro = distro();
+    let opened = open(
+        cx,
+        options(true),
+        facts,
+        InstallConfig::defaults(&distro),
+        Credentials::default()
+    );
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Welcome);
+}

@@ -1,10 +1,12 @@
 //! Software: the profile, kernel, additional packages, where the packages
 //! come from, additional registries and firmware.
 
+use std::fmt::Write as _;
+
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
+    Window, div, px
 };
 use zoios_installer::config::{Firmware, Network};
 
@@ -96,10 +98,11 @@ impl Installer {
                         let name = p.name.clone();
                         let mut description = p.description.clone();
                         if !p.services.is_empty() {
-                            description.push_str(&format!(
+                            let _ = write!(
+                                description,
                                 " · starts {}",
                                 p.services.len()
-                            ));
+                            );
                             description.push_str(if p.services.len() == 1 {
                                 " service"
                             } else {
@@ -300,7 +303,7 @@ impl Installer {
                     option == i + 1
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick_option(i + 1, cx)
+                    this.pick_option(i + 1, cx);
                 }))
                 .into_any_element()
             );
@@ -351,6 +354,10 @@ impl Installer {
     }
 
     /// Keeps a software page.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the page's values, for its footer.
     pub fn commit_software(
         &mut self,
         page: Page,

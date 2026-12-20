@@ -386,7 +386,7 @@ impl Installer {
                     .ghost()
                     .icon(IconName::RotateCcw)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.reread_manual(window, cx)
+                        this.reread_manual(window, cx);
                     }))
             )
             .child(
@@ -394,7 +394,7 @@ impl Installer {
                     .ghost()
                     .icon(IconName::Info)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_manual_instructions(cx)
+                        this.show_manual_instructions(cx);
                     }))
             );
         let details = match &draft.disk.details {
@@ -480,7 +480,7 @@ impl Installer {
                     .child(
                         div()
                             .w(px(136.))
-                            .font_family("monospace")
+                            .font_family(theme::mono())
                             .text_size(px(12.5))
                             .child(
                                 part.node
@@ -518,7 +518,7 @@ impl Installer {
                     )
                     .child(div().w(px(130.)).flex().children(state))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_partition(i, window, cx)
+                        this.select_partition(i, window, cx);
                     }))
                     .into_any_element()
             })
@@ -821,6 +821,10 @@ impl Installer {
     }
 
     /// Keeps the manual page.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the page's values, for its footer.
     pub fn commit_manual(
         &mut self,
         cx: &mut Context<Self>

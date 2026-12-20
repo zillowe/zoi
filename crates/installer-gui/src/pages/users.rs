@@ -217,12 +217,11 @@ impl Installer {
             shell: old.and_then(|u| u.shell),
             groups
         };
-        match index.and_then(|i| draft.config.users.get_mut(i)) {
-            Some(slot) => *slot = user,
-            None => {
-                draft.config.users.push(user);
-                draft.user = Some(draft.config.users.len() - 1);
-            }
+        if let Some(slot) = index.and_then(|i| draft.config.users.get_mut(i)) {
+            *slot = user;
+        } else {
+            draft.config.users.push(user);
+            draft.user = Some(draft.config.users.len() - 1);
         }
         Ok(())
     }
@@ -333,7 +332,7 @@ impl Installer {
         }
         match typed(&first, &second)? {
             Some(password) => {
-                draft.credentials.root_password_hash = Some(hash(&password)?)
+                draft.credentials.root_password_hash = Some(hash(&password)?);
             }
             None if draft.credentials.root_password_hash.is_some() => {}
             None => return Err("Type the root password, twice.".to_string())
@@ -422,7 +421,7 @@ impl Installer {
                     )
                     .when(user.sudo, |r| r.child(badge("sudo", Tone::Neutral)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_user(Some(i), window, cx)
+                        this.switch_user(Some(i), window, cx);
                     }))
                     .into_any_element()
             })
@@ -464,7 +463,7 @@ impl Installer {
                         .icon(IconName::UserPlus)
                         .full_width()
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_user(None, window, cx)
+                            this.switch_user(None, window, cx);
                         }))
                 )
             )
@@ -557,7 +556,7 @@ impl Installer {
                             .ghost()
                             .icon(IconName::Trash)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.remove_user(window, cx)
+                                this.remove_user(window, cx);
                             }))
                     )
                 )
@@ -603,7 +602,7 @@ impl Installer {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family("monospace")
+                            .font_family(theme::mono())
                             .text_size(px(12.5))
                             .child(command.clone())
                     )
@@ -662,7 +661,7 @@ impl Installer {
                         button("add-command", "Add")
                             .icon(IconName::Plus)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_command(window, cx)
+                                this.add_command(window, cx);
                             }))
                     )
             )
@@ -689,6 +688,10 @@ impl Installer {
     }
 
     /// Keeps a user settings page.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with the page's values, for its footer.
     pub fn commit_users(
         &mut self,
         page: Page,
