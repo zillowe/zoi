@@ -142,7 +142,7 @@ flate2 = { version = "1.1.11", default-features = false, features = [
     "runtime_detection",
 ] }
 fs2 = { version = "0.4.3", default-features = false }
-git2 = { version = "0.21.0", default-features = false, features = [
+git2 = { version = "0.22.0", default-features = false, features = [
     "https",
     "vendored-libgit2",
     "vendored-openssl",
