@@ -198,7 +198,7 @@ pub fn facts() -> Facts {
         firmware: strings(&["@core/intel-ucode", "@core/linux-firmware:intel"]),
         memory_kib: 16 << 20,
         secure_boot: SecureBootState::SetupMode,
-        release: "1.0 Beta".to_string(),
+        release: "2026.12.19".to_string(),
         inspect: Arc::new(inspect),
         machine: Arc::new(|config| {
             let mut machine = machine();

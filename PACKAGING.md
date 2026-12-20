@@ -159,15 +159,13 @@ At run time it needs:
 - `cfdisk` (util-linux) and a terminal (Konsole, GNOME Console, GNOME
   Terminal, foot or xterm) for partitioning by hand,
 - recommended: the Zeno fonts (`@main/fonts/zeno`): the interface is drawn
-  in Zeno Sans UI and logs in Zeno Mono Code, and falls back to the
-  desktop's fonts without them. GPUI draws only the default (Regular)
-  instance of a variable font, so with variable Zeno files headings and
-  labels are drawn Regular; static SemiBold and Bold files of Zeno Sans UI
-  (and Zeno Sans Display) beside them give the intended weights.
+  in Zeno Sans UI (headings in Zeno Sans Display) and logs in Zeno Mono
+  Code, in one weight, and falls back to the desktop's fonts without them.
 
-The live system's `/etc/os-release` `VERSION` (such as `1.0 Beta`) is shown
-under the logo; the distribution's name and logo come from its definition
-(`name`, `logo`), never from the binary.
+The live system's `/etc/os-release` `VERSION` (such as `1.0 Beta`), or else
+its `IMAGE_VERSION` (such as `2026.12.19`), is shown under the logo; the
+distribution's name and logo come from its definition (`name`, `logo`),
+never from the binary.
 
 From a checkout:
 

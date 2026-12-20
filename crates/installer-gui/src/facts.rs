@@ -75,7 +75,7 @@ pub struct Facts {
     pub memory_kib: u64,
     /// The firmware's Secure Boot state.
     pub secure_boot: SecureBootState,
-    /// The live system's release (`1.0 Beta`), from `/etc/os-release`;
+    /// The live system's release (`2026.12.19`), from `/etc/os-release`;
     /// empty when it names none.
     pub release: String,
     /// Reads a disk's partition table.
@@ -122,17 +122,28 @@ fn holds(device: &str) -> String {
     found.join(", ")
 }
 
-/// The `VERSION` of the live system's `/etc/os-release` (`1.0 Beta`),
-/// empty when it has none: the release is never built in.
+/// The release of the live system, from its `/etc/os-release`: `VERSION`,
+/// else the image's `IMAGE_VERSION` (a rolling distribution's live image
+/// names only its build, `2026.12.19`); empty when it has neither. The
+/// release is never built in.
 fn release() -> String {
     std::fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                line.strip_prefix("VERSION=")
-                    .map(|v| v.trim_matches('"').to_string())
-            })
+        .map(|text| os_release_version(&text))
+        .unwrap_or_default()
+}
+
+/// `VERSION`, else `IMAGE_VERSION`, of an os-release file's text.
+fn os_release_version(text: &str) -> String {
+    let field = |key: &str| {
+        text.lines().find_map(|line| {
+            line.strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(|v| v.trim_matches('"').to_string())
+                .filter(|v| !v.is_empty())
         })
+    };
+    field("VERSION")
+        .or_else(|| field("IMAGE_VERSION"))
         .unwrap_or_default()
 }
 
@@ -242,5 +253,25 @@ impl Facts {
             }),
             status: Arc::new(live_status)
         }
+    }
+}
+
+/// Reading the live system's release.
+#[cfg(test)]
+mod tests {
+    use super::os_release_version;
+
+    /// `VERSION` wins; a rolling live image falls back to `IMAGE_VERSION`.
+    #[test]
+    fn release_from_os_release() {
+        assert_eq!(
+            os_release_version("NAME=\"A\"\nVERSION=\"1.0 Beta\"\n"),
+            "1.0 Beta"
+        );
+        assert_eq!(
+            os_release_version("NAME=Parlex\nIMAGE_VERSION=2026.12.19\n"),
+            "2026.12.19"
+        );
+        assert_eq!(os_release_version("NAME=x\n"), "");
     }
 }

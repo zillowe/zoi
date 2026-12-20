@@ -107,7 +107,8 @@ _/etc/zoios-installer/distro.yaml_, _/usr/share/zoios-installer/distro.yaml_::
   Distribution definitions.
 
 _/etc/os-release_::
-  The live system's *VERSION* (such as _1.0 Beta_), shown under the logo.
+  The live system's *VERSION* (such as _1.0 Beta_), or else its
+  *IMAGE_VERSION* (such as _2026.12.19_), shown under the logo.
 
 == Exit status
 
