@@ -141,23 +141,29 @@ CI links its test, lint and Linux release builds with mold too, and its lint and
   ```
 
 - **`check`, `lint`, `test`**: `cargo check`, clippy and the tests over the
-  workspace, as CI runs them. They leave out the graphical installer (below).
+  workspace, as CI runs them, the graphical installer (below) included.
 
 ### The graphical installer
 
-`crates/installer-gui` (`zoios-installer-gui`) is an unfinished graphical
-front end to the ZoiOS installer, built on GPUI (gpui-kit). It is a workspace
-member but not a default one, and it is kept out of the workspace-wide
-checks (`--exclude zoios-installer-gui` in the Justfile and CI) and of
-releases, so its large dependency tree does not slow down everyday work.
-Work on it with its own recipes; it needs the development files listed in
-[PACKAGING.md](./PACKAGING.md#the-graphical-installer-not-packaged-yet):
+`crates/installer-gui` (`zoios-installer-gui`) is the graphical installer of
+ZoiOS live systems, built on GPUI (gpui-kit). It is a workspace member but
+not a default one, and Zoi's releases leave it out: distributions package
+it (see [PACKAGING.md](./PACKAGING.md#the-graphical-installer), which also
+lists the development files it needs). CI lints and tests it with the rest
+of the workspace. Its own recipes:
 
 ```sh
 just gui          # build it (debug) into dist/bin
 just gui-run      # run it as a dry run, which changes nothing
 just gui-lint     # clippy on it alone
-just gui-test     # its headless window tests; they also save screenshots
+just gui-test     # its tests (headless windows)
+```
+
+To look at every screen, `tests/screens.rs` renders them offscreen to PNG
+files (it needs a Vulkan driver, such as Mesa's lavapipe):
+
+```sh
+ZOIOS_SCREENS_DIR=/tmp/screens cargo test -p zoios-installer-gui --test screens
 ```
 
 Building GPUI takes a lot of memory: avoid running another large cargo build

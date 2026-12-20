@@ -275,6 +275,22 @@ parlex-set/
 
 **Limits.** A set is for the platform it was made on (`linux-amd64`). Packages without a pre-built archive cannot be installed offline, and `zoi download` says so. A folder of archives without a database works too, with the installing machine's own synced registries.
 
+### The graphical installer
+
+The desktop live images (Parlex Linux 1.0 Beta onwards) also have `zoios-installer-gui`, **Install Parlex Linux** in the application menu. It asks what `zoios-installer` asks and installs the same way, with the same library, laid out like Anaconda and Calamares: a sidebar of stages (Welcome, Configure, Review, Install, Finish) with the live system's keyboard layout, network and power, and a summary of every choice as tiles, grouped as Localization, Software, System and User settings. Tiles still needed are marked **Required**, and **Review** stays disabled until none is; each tile opens a page whose changes are kept with **Done** and dropped with **Cancel**.
+
+The review lists everything the installation does, with a **Change** link per section, the machine's checks, and for a disk that is erased a box where its name must be typed. **Install** then counts down 5 seconds (**Cancel** stops it), the installation shows its stages, overall progress and log, and afterwards it offers to reboot, power off, open a shell in the new system, or stay in the live system. Partitioning by hand opens `cfdisk` in a terminal window and reads the partition table again. **Save configuration** writes the same `zoios-install.json` and `zoios-credentials.json` as the text installer.
+
+It runs as root: the desktop entry starts it with `zoios-installer-gui-launch`, which uses `sudo` when that needs no password and otherwise `pkexec` (asking through the desktop's password prompt). It takes the text installer's options except `--silent` and `--list-disks`:
+
+```sh
+zoios-installer-gui-launch                 # as the desktop entry starts it
+zoios-installer-gui --dry-run              # look around as any user, change nothing
+zoios-installer-gui-launch --config zoios-install.json --creds zoios-credentials.json
+```
+
+Zoi's own releases do not ship it; distributions package it (see `PACKAGING.md`), and the man page is `zoios-installer-gui(8)`.
+
 ### Other ZoiOS distributions
 
 What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles, the kernels to choose from, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, and default answers. `zoios-installer` reads `--distro`, `/etc/zoios-installer/distro.yaml` or `/usr/share/zoios-installer/distro.yaml`, and otherwise uses the built-in Parlex Linux definition ([`crates/installer/distros/parlex.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/installer/distros/parlex.yaml)) as an example to start from.

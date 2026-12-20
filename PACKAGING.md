@@ -105,28 +105,77 @@ just build
 sudo just install
 ```
 
-### The graphical installer (not packaged yet)
+### The graphical installer
 
-`crates/installer-gui` builds `zoios-installer-gui`, a graphical front end to
-the ZoiOS installer (GPUI, through gpui-kit). It is unfinished: **do not
-package it.** Releases do not build or ship it, `--with-bin=all` and the
-release build scripts leave it out, `cargo publish` skips it (`publish =
-false`), and the workspace-wide checks (`just check`, `just lint`, `just
-test`, and CI's clippy and test jobs) exclude it.
+`crates/installer-gui` builds `zoios-installer-gui`, the graphical installer
+of ZoiOS live systems (GPUI, through gpui-kit). **Zoi's releases do not ship
+it**: the release build scripts and `--with-bin=all` leave it out, and
+`cargo publish` skips it (`publish = false`). Distributions that want it on
+their live images package it themselves from Zoi's source tarball (Parlex
+Linux's comes from Zoidberg).
 
-To build and try it from a checkout, it needs the development files of
-Wayland, xkbcommon (with its X11 part), xcb, fontconfig and freetype, which
-`./configure --with-bin=zoios-installer-gui` checks for; at run time it uses
-the system's Vulkan driver.
+Building it needs the development files of Wayland, xkbcommon (with its X11
+part), xcb, fontconfig and freetype, which `./configure
+--with-bin=zoios-installer-gui` checks for:
+
+```sh
+cargo build -p zoios-installer-gui --release
+```
+
+The installation itself is linked in (it is `zoios-installer`'s library),
+so it runs the same programs as `zoios-installer` (`zoi` on `PATH`,
+partitioning and filesystem tools). Install:
+
+| File | Installed as |
+| --- | --- |
+| `target/release/zoios-installer-gui` | `/usr/bin/zoios-installer-gui` |
+| `crates/installer-gui/data/zoios-installer-gui-launch` | `/usr/bin/zoios-installer-gui-launch` (mode 755) |
+| `crates/installer-gui/data/org.zillowe.ZoiosInstaller.desktop.in` | `/usr/share/applications/org.zillowe.ZoiosInstaller.desktop`, with `@DISTRO_NAME@` and `@ICON@` replaced |
+| `crates/installer-gui/data/org.zillowe.ZoiosInstaller.metainfo.xml` | `/usr/share/metainfo/org.zillowe.ZoiosInstaller.metainfo.xml` |
+| `man/zoios-installer-gui.adoc`, rendered by `scripts/man.sh` | `/usr/share/man/man8/zoios-installer-gui.8` |
+
+The desktop entry is a template, so it is never named after a distribution
+it is not: fill it from the distribution's definition, for example
+
+```sh
+sed -e 's/@DISTRO_NAME@/Parlex Linux/' \
+    -e 's|@ICON@|/usr/share/pixmaps/parlex-logo-text-dark.svg|' \
+    crates/installer-gui/data/org.zillowe.ZoiosInstaller.desktop.in \
+    > org.zillowe.ZoiosInstaller.desktop
+```
+
+Its `Exec` is `zoios-installer-gui-launch`, which starts the installer as
+root (with `sudo` when that needs no password, else `pkexec`, through the
+desktop's polkit agent) and passes the session's display variables on. The
+window's application ID is `org.zillowe.ZoiosInstaller`, so the desktop
+entry must keep that name.
+
+At run time it needs:
+
+- a Vulkan driver and loader (Mesa's drivers, with lavapipe as the
+  software fallback in virtual machines),
+- fontconfig and freetype, and a Wayland or X11 session,
+- `sudo` or `pkexec` (polkit, with the desktop's agent) for the launcher,
+- `cfdisk` (util-linux) and a terminal (Konsole, GNOME Console, GNOME
+  Terminal, foot or xterm) for partitioning by hand,
+- recommended: the Zeno fonts (`@main/fonts/zeno`): the interface is drawn
+  in Zeno Sans UI and logs in Zeno Mono Code, and falls back to the
+  desktop's fonts without them. GPUI draws only the default (Regular)
+  instance of a variable font, so with variable Zeno files headings and
+  labels are drawn Regular; static SemiBold and Bold files of Zeno Sans UI
+  (and Zeno Sans Display) beside them give the intended weights.
+
+The live system's `/etc/os-release` `VERSION` (such as `1.0 Beta`) is shown
+under the logo; the distribution's name and logo come from its definition
+(`name`, `logo`), never from the binary.
+
+From a checkout:
 
 ```sh
 just gui                 # build it (debug) into dist/bin
 just gui-run             # run it as a dry run, which changes nothing
-sudo -E just gui-run --target /mnt
-                         # a real installation (as root; -E keeps the
-                         # Wayland session's variables), on a live system
 just gui-lint            # clippy on it alone
-just gui-test            # its headless window tests (they save screenshots)
+just gui-test            # its tests (headless windows)
 ```
 
 ### Building .deb and .rpm Packages
