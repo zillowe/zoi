@@ -12,8 +12,8 @@ ARCH_NAME := env("ARCH_NAME", shell("uname -m"))
 WITH_BIN := env("WITH_BIN", "zoi")
 
 # Cargo packages for WITH_BIN, a comma-separated list of binaries (or all,
-# every one but the unfinished zoios-installer-gui, which is built only when
-# named and is never part of a release). Packages are named with -p because the
+# every one but zoios-installer-gui, which is built only when named and is
+# never part of a Zoi release). Packages are named with -p because the
 # workspace's default-members is only zoi-rs, so `--bin zoi-mini` or
 # `--bin zoid` would not be found.
 CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; zoios-installer-gui) printf " -p zoios-installer-gui" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
@@ -29,10 +29,9 @@ MINI_NAME := "zoi-mini"
 DAEMON_NAME := "zoid"
 INSTALLER_NAME := "zoios-installer"
 GUI_NAME := "zoios-installer-gui"
-# The graphical installer is a workspace member, but unfinished: the
-# workspace-wide lints and tests leave it out (as CI does), and the gui-*
-# recipes build, run, lint and test it on its own.
-NO_GUI := "--exclude " + GUI_NAME
+# The graphical installer is checked, linted and tested with the workspace,
+# but is not a Zoi release binary (distributions package it themselves): `all`
+# leaves it out, and the gui-* recipes build, run, lint and test it alone.
 # The checkout's commit from git; outside a git checkout (a source tarball),
 # `ZOI_COMMIT_HASH`, else the `COMMIT` file the release tarball ships. Git
 # comes first so a stale exported variable cannot mislabel a build.
@@ -250,19 +249,19 @@ fmt-check:
 
 # Check Rust code for error
 check:
-    @cargo check --workspace {{ NO_GUI }} --all-targets --tests
+    @cargo check --workspace --all-targets --tests
 
 # Run lints on Rust code
 lint:
-    @cargo clippy --workspace {{ NO_GUI }} --all-targets --all-features
+    @cargo clippy --workspace --all-targets --all-features
 
 # Run lints on Rust code and apply fixes where possible
 lint-fix:
-    @cargo clippy --workspace {{ NO_GUI }} --all-targets --all-features --fix --allow-dirty --allow-staged
+    @cargo clippy --workspace --all-targets --all-features --fix --allow-dirty --allow-staged
 
 # Run Zoi test suite
 test:
-    @cargo test --workspace {{ NO_GUI }} --all-targets --all-features
+    @cargo test --workspace --all-targets --all-features
 
 # Build the graphical installer (debug) into DEBUGDIR/bin
 gui:

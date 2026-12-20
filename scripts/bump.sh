@@ -190,7 +190,7 @@ if [ "${ZOI_BUMP_SKIP_LOCK:-}" = "1" ]; then
     echo ":: Skipping Cargo.lock update (ZOI_BUMP_SKIP_LOCK=1)."
 else
     echo ":: Running cargo check to update Cargo.lock..."
-    cargo check --workspace --exclude zoios-installer-gui --quiet
+    cargo check --workspace --quiet
 fi
 
 echo ":: Successfully bumped to $VERSION_INPUT!"

@@ -31,6 +31,8 @@ stages:
 # ships 1.9.0.
 .system_libs: &system_libs
   - apt-get install -y libsqlite3-dev
+  # The graphical installer (GPUI): windowing, keyboard and font libraries.
+  - apt-get install -y libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev
 
 .system_libs_vars: &system_libs_vars
   OPENSSL_NO_VENDOR: "1"
@@ -115,8 +117,7 @@ lint:
     - *system_libs
     - rustup component add clippy
   script:
-    # The unfinished graphical installer is left out (see PACKAGING.md).
-    - cargo clippy --workspace --exclude zoios-installer-gui --all-targets --all-features
+    - cargo clippy --workspace --all-targets --all-features
   after_script:
     - *trim_target
   rules:
@@ -149,7 +150,7 @@ test:
     - *system_libs
   script:
     # Every test binary runs, so one push shows every failure.
-    - cargo test --workspace --exclude zoios-installer-gui --all-targets --all-features --no-fail-fast
+    - cargo test --workspace --all-targets --all-features --no-fail-fast
   after_script:
     - *trim_target
   rules:

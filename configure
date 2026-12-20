@@ -7,7 +7,7 @@ WITH_BIN="zoi"
 USAGE="Usage: ./configure [--prefix=/path/to/install] [--debug-dir=dist] [--with-bin=BIN[,BIN...]]
 
   BIN is zoi, zoi-mini, zoid, zoios-installer, or all of them (all).
-  zoios-installer-gui (the unfinished graphical installer) is built only
+  zoios-installer-gui (the graphical installer) is built only
   when named: all does not include it, and releases do not ship it."
 
 # Each option takes its value as --opt=value or --opt value.

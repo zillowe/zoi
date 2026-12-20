@@ -317,6 +317,11 @@ if [ -d "$MAN_DIR" ]; then
     echo -e "${CYAN}  -> Processing man pages...${NC}"
     for man_path in "$MAN_DIR"/*; do
         [ -f "$man_path" ] || continue
+        # The graphical installer is not a Zoi release binary: distributions
+        # build and package it (and its man page) themselves.
+        case "$(basename "$man_path")" in
+        zoios-installer-gui.*) continue ;;
+        esac
         publish_asset "$man_path"
     done
 else
