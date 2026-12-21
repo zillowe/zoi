@@ -212,7 +212,11 @@ the kernel or the initramfs's contents ends with the kernel pipeline; when
 it fails, the transaction is kept, marked *boot failed*, and the command
 fails telling to run *zoi system boot regenerate* or *zoi transaction undo*.
 Afterwards Zoi says whether a reboot (or *systemctl soft-reboot*) is needed
-and, as root, writes /run/reboot-required and /run/reboot-required.pkgs.
+and, as root, writes /run/reboot-required and /run/reboot-required.pkgs. On
+ZoiOS it also says when the update brought a new version of the
+distribution (os-release's *VERSION_ID*, last seen in
+/var/lib/zoi/os-version), with os-release's *ZOIOS_RELEASE_NOTES_URL* (else
+*HOME_URL*).
 
 *downgrade*, *dg* _PACKAGE_::
   Interactively choose and install an older version of an installed package

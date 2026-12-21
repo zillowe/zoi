@@ -35,6 +35,9 @@ pub mod offline;
 pub mod protocol;
 /// Whether changed packages need a reboot, and `/run/reboot-required`.
 pub mod reboot;
+/// Announcing a new version of the distribution (os-release's
+/// `VERSION_ID`) after the update that brought it.
+pub mod release;
 /// Machine-local secret handling.
 pub mod secret;
 pub mod secure_boot;

@@ -417,6 +417,17 @@ firmware and kernel. As root on the running system it also writes
 Debian does, for scripts and monitoring. `zoid` tells PackageKit frontends the
 same with `RequireRestart`, so a desktop offers the restart.
 
+**New versions of the distribution.** A ZoiOS distribution rolls: its packages
+follow the registry, and its version (`VERSION_ID` in os-release, which one of
+its packages installs) is a milestone every installation reaches by updating,
+with no separate upgrade command. When a system transaction changes it, Zoi
+says so once: `Parlex Linux is now 1.1 Beta (was 1.0 Beta). What is new:
+<url>`, the URL being os-release's `ZOIOS_RELEASE_NOTES_URL`, else its
+`HOME_URL`. The version last seen is kept in `/var/lib/zoi/os-version`; the
+first check only records it, and a distribution without a `VERSION_ID`
+(rolling, before its first version) announces its first one. A change that
+needs migrating ships as the packages' own upgrade hooks.
+
 ### Offline updates
 
 A desktop can install updates at the next boot instead of on the running

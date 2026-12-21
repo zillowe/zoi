@@ -568,8 +568,27 @@ fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
         }
         problems.extend(refresh_boot_setup());
         announce_reboot(targets);
+        announce_os_version();
     }
     problems
+}
+
+/// On the running `ZoiOS` system, as root: says so when the transaction
+/// changed the distribution's version (os-release's `VERSION_ID`), as a
+/// rolling distribution reaches its new versions by updating
+/// ([`zoi_system::release`]).
+fn announce_os_version() {
+    if zoi_core::sysroot::get_sysroot().is_some()
+        || !zoi_core::utils::is_effective_root()
+        || !zoi_core::utils::is_zoios()
+    {
+        return;
+    }
+    match zoi_system::release::check(std::path::Path::new("/")) {
+        Ok(Some(change)) => change.print(),
+        Ok(None) => {}
+        Err(e) => eprintln!("{}: {e:#}", "Warning".yellow().bold())
+    }
 }
 
 /// On the running system, as root: regenerates the boot files once when
