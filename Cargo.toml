@@ -238,7 +238,7 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 zstd = { version = "0.14.5", default-features = false }
 zync-rs = { version = "0.1.2", default-features = false }
 ar = { version = "0.9.0", default-features = false }
-sevenz-rust2 = { version = "0.28.0", default-features = false, features = [
+sevenz-rust2 = { version = "0.29.0", default-features = false, features = [
     "aes256",
     "bzip2",
     "ppmd",
@@ -282,7 +282,7 @@ yescrypt = { version = "0.1.0", default-features = false, features = [
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # The graphical installer's toolkit (GPUI with its component library and
 # Lucide icons), for Wayland and X11. Only zoios-installer-gui uses it.
-gpui-kit = { version = "1.0.0", default-features = false, features = [
+gpui-kit = { version = "1.1.0", default-features = false, features = [
     "gpui-pre",
     "component",
     "assets",
