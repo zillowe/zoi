@@ -57,13 +57,6 @@ const FIRST_USER_UID: u32 = 1000;
 /// First GID handed out to a normal group. Matches `FIRST_USER_UID`.
 const FIRST_USER_GID: u32 = 1000;
 
-/// Group every new user joins so they can administer the machine.
-///
-/// Without this a user created by `system.lua` would land in group `users` on
-/// some distros and no group at all on others, which silently breaks every
-/// `sudo` rule the distro ships.
-const DEFAULT_USER_GROUPS: &[&str] = &["wheel"];
-
 /// GID that owns group-readable shadow entries on a stock system.
 const SHADOW_GROUP_GID: u32 = 42;
 
@@ -785,19 +778,11 @@ fn ensure_user(
     };
 
     // --- Supplementary groups ---
-    // Union of the declared groups, the distro default, and whatever the
-    // account already has, so removing a group from system.lua does not strip
-    // a membership some package added on purpose.
-    let mut wanted_groups: Vec<String> = cfg.groups.clone().unwrap_or_default();
-    // Only inject the distro default groups when they actually exist. Adding a
-    // membership for a group that no package created would emit a warning on
-    // every single apply, which trains the administrator to ignore warnings.
-    for g in DEFAULT_USER_GROUPS {
-        let exists = db.find_group(g).is_some();
-        if exists && !wanted_groups.iter().any(|existing| existing == g) {
-            wanted_groups.push((*g).to_string());
-        }
-    }
+    // Union of the declared groups and whatever the account already has, so
+    // removing a group from system.lua does not strip a membership some
+    // package added on purpose. Nothing is implied: `wheel` (sudo) only when
+    // declared, so a user who may not administer the machine cannot.
+    let wanted_groups: Vec<String> = cfg.groups.clone().unwrap_or_default();
 
     let home = cfg
         .home
@@ -1573,20 +1558,20 @@ mod tests {
             "unexpected docker line: {docker}"
         );
 
-        // `wheel` exists and was not declared, so it is joined by default.
+        // `wheel` exists but was not declared: it is not joined, so alice
+        // gets no sudo.
         let wheel = group_db
             .lines()
             .find(|l| l.starts_with("wheel:"))
             .expect("wheel line");
-        assert!(wheel.ends_with(":alice"), "unexpected wheel line: {wheel}");
+        assert!(wheel.ends_with(':'), "alice must not join wheel: {wheel}");
     }
 
     #[test]
     fn missing_default_group_does_not_warn() {
         let root = temp_root();
 
-        // No `wheel` group exists anywhere. Injecting the membership anyway
-        // would emit a warning on every apply.
+        // No `wheel` group exists anywhere, and none is invented.
         let users =
             HashMap::from([("alice".to_string(), cfg(None, None, None))]);
         apply_accounts_in(root.path(), &HashMap::new(), &users, false)
