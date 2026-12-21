@@ -58,6 +58,9 @@ pub struct Distro {
     /// Firmware and microcode packages.
     #[serde(default)]
     pub firmware: FirmwareMap,
+    /// Graphics drivers, installed for the display controllers they match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drivers: Vec<GpuDriver>,
     /// Default answers.
     #[serde(default)]
     pub defaults: Defaults
@@ -145,6 +148,19 @@ pub struct FirmwareMap {
     /// Microcode by CPU vendor (`AuthenticAMD`).
     #[serde(default)]
     pub cpu_vendors: BTreeMap<String, Vec<String>>
+}
+
+/// A graphics driver, for a vendor's display controllers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GpuDriver {
+    /// The PCI vendor ID (`0x10de`).
+    pub vendor: String,
+    /// The lowest PCI device ID it supports (`0x1e00`), when the vendor's
+    /// older devices need another driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_device: Option<String>,
+    /// The packages installing it.
+    pub packages: Vec<String>
 }
 
 /// The answers the installer starts with.

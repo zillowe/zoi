@@ -26,6 +26,76 @@ pub fn pci_vendors(pci_root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// A PCI device: its vendor, device and class IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciDevice {
+    /// The vendor ID (`0x10de`).
+    pub vendor: u32,
+    /// The device ID (`0x2684`).
+    pub device: u32,
+    /// The class code (`0x030000`: a VGA display controller).
+    pub class: u32
+}
+
+/// A hexadecimal ID as sysfs and the distribution file write it (`0x10DE`).
+fn hex_id(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// The PCI devices under `pci_root` (`/sys/bus/pci/devices`).
+#[must_use]
+pub fn pci_devices(pci_root: &Path) -> Vec<PciDevice> {
+    std::fs::read_dir(pci_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|dev| {
+            let read = |file: &str| {
+                std::fs::read_to_string(dev.path().join(file))
+                    .ok()
+                    .and_then(|text| hex_id(&text))
+            };
+            Some(PciDevice {
+                vendor: read("vendor")?,
+                device: read("device")?,
+                class: read("class")?
+            })
+        })
+        .collect()
+}
+
+/// The driver packages `distro` lists for the display controllers among
+/// `devices` (PCI class `0x03`).
+#[must_use]
+pub fn drivers_for(distro: &Distro, devices: &[PciDevice]) -> Vec<String> {
+    let mut packages = BTreeSet::new();
+    for device in devices.iter().filter(|d| d.class >> 16 == 0x03) {
+        for driver in &distro.drivers {
+            let vendor = hex_id(&driver.vendor) == Some(device.vendor);
+            let new_enough = driver
+                .min_device
+                .as_deref()
+                .and_then(hex_id)
+                .is_none_or(|min| device.device >= min);
+            if vendor && new_enough {
+                packages.extend(driver.packages.iter().cloned());
+            }
+        }
+    }
+    packages.into_iter().collect()
+}
+
+/// The drivers this machine's graphics need, by `distro`'s list.
+#[must_use]
+pub fn detect_drivers(distro: &Distro) -> Vec<String> {
+    drivers_for(distro, &pci_devices(Path::new("/sys/bus/pci/devices")))
+}
+
 /// The CPU vendor (`GenuineIntel`, `AuthenticAMD`) in `cpuinfo` text.
 #[must_use]
 pub fn cpu_vendor(cpuinfo: &str) -> Option<String> {
@@ -117,6 +187,57 @@ pub fn interfaces() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A display controller from `vendor`, numbered `device`.
+    fn gpu(vendor: u32, device: u32) -> PciDevice {
+        PciDevice {
+            vendor,
+            device,
+            class: 0x03_0000
+        }
+    }
+
+    #[test]
+    fn nvidia_driver_only_for_gpus_the_open_modules_support() {
+        let distro = Distro::builtin().expect("distro");
+        let nvidia = [
+            "@core/linux:nvidia-open".to_string(),
+            "@extra/nvidia-utils".to_string()
+        ];
+        // An RTX 4090 (Ada) and a GTX 1650 (Turing): the open modules.
+        assert_eq!(drivers_for(&distro, &[gpu(0x10de, 0x2684)]), nvidia);
+        assert_eq!(drivers_for(&distro, &[gpu(0x10de, 0x1f82)]), nvidia);
+        let none: Vec<String> = Vec::new();
+        // A GTX 1080 (Pascal) is too old: it keeps nouveau.
+        assert_eq!(drivers_for(&distro, &[gpu(0x10de, 0x1b80)]), none);
+        // NVIDIA's HDMI audio function is no display controller.
+        let audio = PciDevice {
+            vendor: 0x10de,
+            device: 0x22ba,
+            class: 0x04_0300
+        };
+        assert_eq!(drivers_for(&distro, &[audio]), none);
+        // Intel and AMD graphics need nothing beyond Mesa.
+        assert_eq!(
+            drivers_for(&distro, &[gpu(0x8086, 0x46a6), gpu(0x1002, 0x744c)]),
+            none
+        );
+    }
+
+    #[test]
+    fn pci_devices_are_read_from_sysfs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dev = dir.path().join("0000:01:00.0");
+        std::fs::create_dir_all(&dev).expect("dir");
+        for (file, value) in [
+            ("vendor", "0x10DE\n"),
+            ("device", "0x2684\n"),
+            ("class", "0x030000\n")
+        ] {
+            std::fs::write(dev.join(file), value).expect("write");
+        }
+        assert_eq!(pci_devices(dir.path()), vec![gpu(0x10de, 0x2684)]);
+    }
 
     #[test]
     fn memory_is_read_from_meminfo() {

@@ -67,6 +67,22 @@ pub fn with_profile_params(
     words.join(" ")
 }
 
+/// `params` (the kernel command line) with what `swap` needs: with zram,
+/// zswap off. The kernel turns zswap on by default, and in front of zram it
+/// only compresses pages a second time, as zram is compressed RAM already
+/// (Fedora's kernel leaves zswap off for its zram swap).
+#[must_use]
+pub fn with_swap_params(params: &str, swap: crate::config::Swap) -> String {
+    let off = "zswap.enabled=0";
+    if swap == crate::config::Swap::Zram
+        && !params.split_whitespace().any(|word| word == off)
+    {
+        format!("{params} {off}").trim_start().to_string()
+    } else {
+        params.to_string()
+    }
+}
+
 /// Runs `program` with `args` inside the new system at `target`. The chroot
 /// takes a shell command line, so every word is quoted: a value from a
 /// configuration file (a disk, a mount point, a name) stays one argument.
@@ -767,6 +783,22 @@ mod tests {
     use super::*;
     use crate::config::Bootloader;
     use crate::disk::LuksVolume;
+
+    #[test]
+    fn zram_swap_turns_zswap_off() {
+        use crate::config::Swap;
+        assert_eq!(
+            with_swap_params("root=UUID=abcd rw", Swap::Zram),
+            "root=UUID=abcd rw zswap.enabled=0"
+        );
+        assert_eq!(
+            with_swap_params("rw zswap.enabled=0", Swap::Zram),
+            "rw zswap.enabled=0"
+        );
+        // zswap stays on in front of a swap file, where it saves disk I/O.
+        assert_eq!(with_swap_params("rw", Swap::File), "rw");
+        assert_eq!(with_swap_params("rw", Swap::None), "rw");
+    }
 
     #[test]
     fn kernel_parameters_name_root_and_luks() {

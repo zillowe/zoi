@@ -71,6 +71,13 @@ profiles:
       - cups.socket
       - power-profiles-daemon.service
       - kmsconvt@.service
+      # Fedora's maintenance timers: TRIM weekly, firmware metadata
+      # (fwupd's LVFS) daily; printers shared on the network as queues;
+      # thermald on Intel CPUs (it skips other machines).
+      - fstrim.timer
+      - fwupd-refresh.timer
+      - cups-browsed.service
+      - thermald.service
   - name: gnome
     description: The GNOME desktop, with LibreOffice and GNOME's applications
     network: networkmanager
@@ -91,7 +98,24 @@ profiles:
       - cups.socket
       - power-profiles-daemon.service
       - kmsconvt@.service
+      # Fedora's maintenance timers: TRIM weekly, firmware metadata
+      # (fwupd's LVFS) daily; printers shared on the network as queues;
+      # thermald on Intel CPUs (it skips other machines).
+      - fstrim.timer
+      - fwupd-refresh.timer
+      - cups-browsed.service
+      - thermald.service
 default_profile: minimal
+
+# Graphics drivers, installed for the display controllers they match,
+# whatever the firmware choice. NVIDIA's driver: the open kernel modules
+# (built with the kernel) and the user-space driver. The open modules
+# support Turing (GTX 16, RTX 20) and later, device IDs from 0x1e00; older
+# NVIDIA cards keep nouveau and Mesa.
+drivers:
+  - vendor: "0x10de"
+    min_device: "0x1e00"
+    packages: ["@core/linux:nvidia-open", "@extra/nvidia-utils"]
 
 # The kernels to choose from; the installer asks when there are several.
 kernels:

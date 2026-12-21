@@ -642,12 +642,16 @@ pub fn install(
     let wifi = hardware::has_wifi();
     let extras = Extras {
         detected_firmware: hardware::detect_firmware(distro),
+        detected_drivers: hardware::detect_drivers(distro),
         wifi,
         // The profile's parameters (a desktop's quiet boot with a splash)
-        // after the ones the disks need.
-        kernel_params: boot::with_profile_params(
-            &boot::kernel_params(&layout),
-            distro.profile(&config.profile)
+        // after the ones the disks need, then the swap's.
+        kernel_params: boot::with_swap_params(
+            &boot::with_profile_params(
+                &boot::kernel_params(&layout),
+                distro.profile(&config.profile)
+            ),
+            config.swap
         ),
         secure_boot
     };

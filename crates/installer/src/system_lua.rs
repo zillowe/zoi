@@ -19,6 +19,8 @@ use crate::distro::Distro;
 pub struct Extras {
     /// Firmware detected on this machine (with [`Firmware::Detect`]).
     pub detected_firmware: Vec<String>,
+    /// Graphics drivers this machine's display controllers need.
+    pub detected_drivers: Vec<String>,
     /// The machine has Wi-Fi.
     pub wifi: bool,
     /// The kernel command line.
@@ -142,6 +144,14 @@ pub fn packages(
         }
         Firmware::None => {}
     }
+    add_all(&mut list, extras.detected_drivers.iter().cloned());
+    // The SSH server a profile or the user enables.
+    if services(config, distro, layout, extras)
+        .iter()
+        .any(|unit| unit == "sshd.service")
+    {
+        add_all(&mut list, distro.feature("ssh"));
+    }
     add_all(&mut list, config.packages.iter().cloned());
     list
 }
@@ -151,11 +161,17 @@ pub fn packages(
 pub fn services(
     config: &InstallConfig,
     distro: &Distro,
+    layout: &Layout,
     extras: &Extras
 ) -> Vec<String> {
     let mut list = Vec::new();
     if let Some(profile) = distro.profile(&config.profile) {
         add_all(&mut list, profile.services.iter().cloned());
+    }
+    // A monthly scrub of a btrfs root (`-` is `/`, escaped), which finds
+    // corrupted data while a good copy may still exist.
+    if layout.root_fstype == "btrfs" {
+        add_all(&mut list, ["btrfs-scrub@-.timer".to_string()]);
     }
     match &config.network {
         Network::Networkd | Network::Static(_) if extras.wifi => {
@@ -311,7 +327,7 @@ pub fn render(
         lua.push_str("})\n\n");
     }
 
-    let services = services(config, distro, extras);
+    let services = services(config, distro, layout, extras);
     if !services.is_empty() {
         lua.push_str("services({\n");
         for unit in services {
@@ -452,6 +468,7 @@ mod tests {
             .insert("zaid".to_string(), "$y$j9T$zaid".to_string());
         let extras = Extras {
             detected_firmware: vec!["@core/linux-firmware:intel".to_string()],
+            detected_drivers: vec!["@extra/nvidia-utils".to_string()],
             wifi: true,
             kernel_params: "rd.luks.name=1234=root root=/dev/mapper/root rw"
                 .to_string(),
@@ -486,6 +503,9 @@ mod tests {
             "@core/iwd",
             "@core/sudo",
             "@core/linux-firmware:intel",
+            "@extra/nvidia-utils",
+            // The server profile enables sshd.service.
+            "@core/openssh",
             "@main/tmux"
         ] {
             assert!(
@@ -502,6 +522,12 @@ mod tests {
         assert!(read.users.contains_key("root"));
         assert!(read.groups.contains_key("wheel"));
         assert!(read.services.get("sshd.service").is_some_and(|s| s.enable));
+        assert!(
+            read.services
+                .get("btrfs-scrub@-.timer")
+                .is_some_and(|s| s.enable),
+            "a btrfs root is scrubbed\n{lua}"
+        );
         assert!(read.services.get("iwd.service").is_some_and(|s| s.enable));
         assert_eq!(read.filesystems.len(), 2);
         // Parlex enforces AppArmor, and the keys were enrolled.

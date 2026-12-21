@@ -341,12 +341,19 @@ definition. Its keys:
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
   *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *mdadm*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
-  *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh*, *secureboot* (sbctl
-  and a signing tool), *apparmor* (AppArmor and its profiles).
+  *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh* (installed when
+  *sshd.service* is enabled), *secureboot* (sbctl and a signing tool),
+  *apparmor* (AppArmor and its profiles).
 *firmware*::
   *all* (every firmware package), *pci_vendors* (packages by PCI vendor
   id, such as `"0x8086"`) and *cpu_vendors* (microcode by CPU vendor, such
   as `GenuineIntel`).
+*drivers*::
+  Graphics drivers: a list of `{vendor, min_device, packages}`, installed
+  for each display controller (PCI class 0x03) of that PCI *vendor* whose
+  device id is at least *min_device* (when given), whatever the firmware
+  choice. Parlex installs NVIDIA's open kernel modules and driver this way
+  for Turing and later cards (`min_device: "0x1e00"`).
 *defaults*::
   The starting answers: *hostname* (default `zoios`), *timezone* (`UTC`),
   *locale* (`en_US.UTF-8`) and *keymap* (`us`).
