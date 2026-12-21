@@ -15,6 +15,18 @@
 //! back, but it must not go unnoticed either: a kernel installed without an
 //! initramfs leaves a machine that may not boot. The problems are returned
 //! for the command to fail with once it has finished its own bookkeeping.
+//!
+//! The kernel pipeline counts as part of the transaction: when it fails
+//! ([`is_boot_problem`]), the transaction's log records it
+//! ([`types::Transaction::failed_steps`]) so it is not shown as a successful
+//! one, and the command fails saying how to finish it (`zoi system boot
+//! regenerate`) or undo it. Undoing a transaction ([`rollback`]) runs these
+//! steps again for what the undo changed, so the restored kernels get their
+//! initramfs and boot entries back.
+//!
+//! In system scope, an update that needs a reboot (a kernel, systemd, the C
+//! library, see [`zoi_system::reboot`]) prints a hint and writes
+//! `/run/reboot-required`.
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -30,7 +42,12 @@ use zoi_transaction as transaction;
 #[derive(Debug, Serialize, Deserialize)]
 struct PostTransactionInput {
     /// What changed, one entry per operation.
-    targets: Vec<HookTargets>
+    targets: Vec<HookTargets>,
+    /// Where the helper writes the problems it met (a JSON list of
+    /// strings), so the caller can tell a failed kernel pipeline from
+    /// another failure.
+    #[serde(default)]
+    output_json: Option<std::path::PathBuf>
 }
 
 /// The steps deferred while a [`Batch`] is open.
@@ -39,7 +56,45 @@ struct Deferred {
     /// What each finished transaction changed, by scope.
     targets: Vec<(Scope, HookTargets)>,
     /// The `PreTransaction` hooks that already ran.
-    pre_ran: HashSet<String>
+    pre_ran: HashSet<String>,
+    /// The transactions whose steps were deferred, to record a failed
+    /// kernel pipeline in.
+    transactions: Vec<String>
+}
+
+/// How every problem of the kernel pipeline starts (see
+/// [`is_boot_problem`]).
+const BOOT_PROBLEM: &str = "kernel pipeline";
+
+/// Whether `problem` (one of those [`run`] returns) is a failure of the
+/// kernel pipeline: the boot files (module index, initramfs, unified kernel
+/// images, boot entries) could not be regenerated, so the machine may not
+/// boot what the transaction installed.
+#[must_use]
+pub fn is_boot_problem(problem: &str) -> bool {
+    problem.starts_with(BOOT_PROBLEM)
+}
+
+/// Records the boot problems among `problems` in the logs of
+/// `transactions` (see [`types::Transaction::failed_steps`]).
+fn record_boot_failure(transactions: &[String], problems: &[String]) {
+    let boot: Vec<String> = problems
+        .iter()
+        .filter(|p| is_boot_problem(p))
+        .cloned()
+        .collect();
+    if boot.is_empty() {
+        return;
+    }
+    for id in transactions {
+        if let Err(e) = transaction::record_failed_steps(id, &boot) {
+            eprintln!(
+                "{}: could not record the failed boot update in transaction \
+                 {id}: {e}",
+                "Warning".yellow().bold()
+            );
+        }
+    }
 }
 
 /// The open batch, if any (see [`Batch`]).
@@ -109,10 +164,12 @@ impl Batch {
             }
         }
         by_scope.sort_by_key(|(scope, _)| *scope);
-        by_scope
+        let problems: Vec<String> = by_scope
             .into_iter()
             .flat_map(|(scope, targets)| run_targets(targets, scope))
-            .collect()
+            .collect();
+        record_boot_failure(&deferred.transactions, &problems);
+        problems
     }
 }
 
@@ -245,9 +302,107 @@ pub fn run(transaction_id: &str, scope: Scope) -> Vec<String> {
         deferred
             .targets
             .extend(targets.into_iter().map(|t| (scope, t)));
+        deferred.transactions.push(transaction_id.to_string());
         return problems;
     }
-    run_targets(targets, scope)
+    let problems = run_targets(targets, scope);
+    record_boot_failure(&[transaction_id.to_string()], &problems);
+    problems
+}
+
+/// Undoes `transaction_id` ([`transaction::rollback`]) and runs the
+/// post-transaction steps for what the undo changed back: hooks,
+/// alternatives and, when a kernel was involved, the kernel pipeline, so
+/// the restored kernels get their initramfs, unified kernel images and boot
+/// entries again. Returns what failed after the undo, each problem already
+/// printed (deferred like [`run`]'s inside a [`Batch`]).
+///
+/// # Errors
+///
+/// Returns an error if the transaction cannot be read or the undo itself
+/// fails.
+pub fn rollback(transaction_id: &str) -> anyhow::Result<Vec<String>> {
+    // Read before the undo: a completed rollback deletes the log.
+    let undone = transaction::read_transaction(transaction_id).ok();
+    transaction::rollback(transaction_id)?;
+    let Some(undone) = undone else {
+        return Ok(Vec::new());
+    };
+    // The system scope's steps when it touched the system at all: they are
+    // the ones that matter (the kernel pipeline), and run as root.
+    let scopes: Vec<Scope> = undone
+        .operations
+        .iter()
+        .map(|op| match op {
+            types::TransactionOperation::Install { manifest }
+            | types::TransactionOperation::Uninstall { manifest }
+            | types::TransactionOperation::Upgrade {
+                new_manifest: manifest,
+                ..
+            } => manifest.scope
+        })
+        .collect();
+    let scope = if scopes.contains(&Scope::System) {
+        Scope::System
+    } else {
+        scopes.first().copied().unwrap_or(Scope::User)
+    };
+    let targets = rollback_targets(&undone);
+    if let Some(deferred) = BATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        deferred
+            .targets
+            .extend(targets.into_iter().map(|t| (scope, t)));
+        return Ok(Vec::new());
+    }
+    Ok(run_targets(targets, scope))
+}
+
+/// What undoing `undone` changes, as hooks name it: its installs are
+/// removed, its removals installed again and its upgrades reverted.
+fn rollback_targets(undone: &types::Transaction) -> Vec<HookTargets> {
+    let mut targets: Vec<HookTargets> = Vec::new();
+    let mut add = |operation: &str, manifest: &types::InstallManifest| {
+        if !targets.iter().any(|t| t.operation == operation) {
+            targets.push(HookTargets {
+                operation: operation.to_string(),
+                ..HookTargets::default()
+            });
+        }
+        let entry = targets.iter_mut().find(|t| t.operation == operation);
+        if let Some(entry) = entry {
+            entry.files.extend(manifest.installed_files.iter().cloned());
+            if !entry.packages.contains(&manifest.name) {
+                entry.packages.push(manifest.name.clone());
+            }
+        }
+    };
+    for op in &undone.operations {
+        match op {
+            types::TransactionOperation::Install { manifest } => {
+                add("remove", manifest);
+            }
+            types::TransactionOperation::Uninstall { manifest } => {
+                add("install", manifest);
+            }
+            types::TransactionOperation::Upgrade {
+                old_manifest,
+                new_manifest
+            } => {
+                add("upgrade", new_manifest);
+                add("upgrade", old_manifest);
+            }
+        }
+    }
+    for entry in &mut targets {
+        entry.files.sort();
+        entry.files.dedup();
+        entry.packages.sort();
+    }
+    targets
 }
 
 /// Runs the post-transaction steps for `targets`, as root through the
@@ -261,31 +416,39 @@ fn run_targets(targets: Vec<HookTargets>, scope: Scope) -> Vec<String> {
         return problems;
     }
     if zoi_core::utils::system_scope_needs_escalation(scope) {
-        if let Err(e) = run_escalated(&PostTransactionInput { targets }) {
-            add(
+        match run_escalated(targets) {
+            // The helper printed them.
+            Ok(failed) => problems.extend(failed),
+            Err(e) => add(
                 &mut problems,
                 format!("the steps after the transaction, run as root: {e}")
-            );
+            )
         }
         return problems;
     }
     run_steps(&targets, scope)
 }
 
-/// Runs the post-transaction steps as root through
-/// `zoi helper post-transaction`.
+/// Runs the post-transaction steps for `targets` as root through
+/// `zoi helper post-transaction`, and returns the problems it met (printed
+/// by it).
 ///
 /// # Errors
 ///
 /// Returns an error if no escalator is found, the input cannot be written,
-/// or a step failed (the helper printed it).
-fn run_escalated(input: &PostTransactionInput) -> anyhow::Result<()> {
+/// or the helper failed without saying why.
+fn run_escalated(targets: Vec<HookTargets>) -> anyhow::Result<Vec<String>> {
     let escalator =
         zoi_core::utils::get_privilege_escalator().ok_or_else(|| {
             anyhow::anyhow!("neither 'sudo' nor 'doas' was found")
         })?;
+    let output = tempfile::NamedTempFile::new()?;
+    let input = PostTransactionInput {
+        targets,
+        output_json: Some(output.path().to_path_buf())
+    };
     let mut temp_file = tempfile::NamedTempFile::new()?;
-    temp_file.write_all(serde_json::to_string(input)?.as_bytes())?;
+    temp_file.write_all(serde_json::to_string(&input)?.as_bytes())?;
     let mut cmd = std::process::Command::new(escalator);
     cmd.arg(std::env::current_exe()?);
     if let Some(root) = zoi_core::sysroot::get_sysroot() {
@@ -295,8 +458,13 @@ fn run_escalated(input: &PostTransactionInput) -> anyhow::Result<()> {
         .arg("post-transaction")
         .arg("--input-json")
         .arg(temp_file.path());
-    if cmd.status()?.success() {
-        Ok(())
+    let status = cmd.status()?;
+    let reported: Vec<String> = std::fs::read_to_string(output.path())
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default();
+    if status.success() || !reported.is_empty() {
+        Ok(reported)
     } else {
         Err(anyhow::anyhow!("a step failed (see above)"))
     }
@@ -313,6 +481,27 @@ pub fn run_from_helper(input_json: &std::path::Path) -> anyhow::Result<()> {
     let content = crate::pkg::helper::read_temp_input(input_json)?;
     let input: PostTransactionInput = serde_json::from_str(&content)?;
     let problems = run_steps(&input.targets, Scope::System);
+    if let Some(output) = &input.output_json {
+        // The caller made the file, so writing it does not follow a link
+        // planted in its place to somewhere else.
+        if let Err(e) = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(output)
+            .and_then(|mut file| {
+                file.write_all(
+                    serde_json::to_string(&problems)
+                        .unwrap_or_default()
+                        .as_bytes()
+                )
+            })
+        {
+            eprintln!(
+                "{}: could not report the problems to the caller: {e}",
+                "Warning".yellow().bold()
+            );
+        }
+    }
     if problems.is_empty() {
         Ok(())
     } else {
@@ -377,8 +566,77 @@ fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
                 add(&mut problems, format!("kernel pipeline failed: {e}"));
             }
         }
+        problems.extend(refresh_boot_setup());
+        announce_reboot(targets);
     }
     problems
+}
+
+/// On the running system, as root: regenerates the boot files once when
+/// they were written by an older boot setup than this Zoi's
+/// ([`zoi_system::kernel::boot_setup_outdated`]), so a machine updated to a
+/// new Zoi gets its boot entries, boot counting and GRUB boot state even
+/// when the update did not touch a kernel. Returns what failed (printed),
+/// as kernel pipeline problems.
+pub fn refresh_boot_setup() -> Vec<String> {
+    let mut problems = Vec::new();
+    if zoi_core::sysroot::get_sysroot().is_some()
+        || !zoi_core::utils::is_effective_root()
+        || !zoi_core::utils::is_zoios()
+    {
+        return problems;
+    }
+    match zoi_system::kernel::refresh_boot_setup(std::path::Path::new("/")) {
+        None => {}
+        Some(Ok(report)) => {
+            report.print();
+            problems.extend(
+                report.errors.iter().map(|e| format!("{BOOT_PROBLEM}: {e}"))
+            );
+        }
+        Some(Err(e)) => {
+            add(&mut problems, format!("{BOOT_PROBLEM} failed: {e}"));
+        }
+    }
+    problems
+}
+
+/// After a system-scope transaction that installed or upgraded a package
+/// needing a reboot ([`zoi_system::reboot`]): prints the hint and, as root
+/// on the running system, writes `/run/reboot-required`.
+fn announce_reboot(targets: &[HookTargets]) {
+    // A system being built under another root is not the one running.
+    if zoi_core::sysroot::get_sysroot().is_some() {
+        return;
+    }
+    let need = reboot_need(targets);
+    if need.is_empty() {
+        return;
+    }
+    need.print();
+    if zoi_core::utils::is_effective_root()
+        && let Err(e) = zoi_system::reboot::write_marker(
+            &zoi_system::reboot::marker_dir(std::path::Path::new("/")),
+            &need
+        )
+    {
+        eprintln!("{}: {e:#}", "Warning".yellow().bold());
+    }
+}
+
+/// What needs a reboot after `targets`: the packages installed or upgraded
+/// (a removal takes nothing new into use).
+#[must_use]
+pub fn reboot_need(targets: &[HookTargets]) -> zoi_system::reboot::RebootNeed {
+    let added: Vec<&HookTargets> =
+        targets.iter().filter(|t| t.operation != "remove").collect();
+    let packages: Vec<String> = added
+        .iter()
+        .flat_map(|t| t.packages.iter().cloned())
+        .collect();
+    let files: Vec<String> =
+        added.iter().flat_map(|t| t.files.iter().cloned()).collect();
+    zoi_system::reboot::RebootNeed::of(&packages, &files)
 }
 
 /// Prints `problem` and adds it to `problems`.
@@ -389,12 +647,27 @@ fn add(problems: &mut Vec<String>, problem: String) {
 
 /// The error a command ends with when its packages are in place but steps
 /// after them failed (`problems`, from [`run`], plus a failed commit).
+///
+/// When the kernel pipeline failed, the error says so first: the
+/// transaction is incomplete, the machine may not boot it, and it names the
+/// way to finish it and the way to undo it.
 #[must_use]
 pub fn failure(what: &str, problems: &[String]) -> anyhow::Error {
-    anyhow::anyhow!(
+    let steps = format!(
         "{what}, but {} step(s) after it failed:\n  {}",
         problems.len(),
         problems.join("\n  ")
+    );
+    if !problems.iter().any(|p| is_boot_problem(p)) {
+        return anyhow::anyhow!(steps);
+    }
+    anyhow::anyhow!(
+        "{steps}\nThe transaction is incomplete: the boot files (initramfs, \
+         boot entries) could not be regenerated, so the machine may not boot \
+         the new kernel. Fix the cause above and run 'sudo zoi system boot \
+         regenerate', or undo the transaction with 'zoi transaction undo' \
+         (which regenerates the boot files of the restored kernels). Do not \
+         reboot before one of them succeeded."
     )
 }
 

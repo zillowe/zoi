@@ -2030,7 +2030,7 @@ impl<'a> Orchestrator<'a> {
             .clone();
         if !failed.is_empty() || stage_error.is_some() {
             println!("\n{} Rolling back changes...", "::".bold().yellow());
-            transaction::rollback(&transaction_id)?;
+            crate::cmd::post_transaction::rollback(&transaction_id)?;
             if failed.is_empty()
                 && let Some(e) = stage_error
             {

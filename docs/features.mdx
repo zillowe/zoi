@@ -1094,7 +1094,7 @@ Upgrades the Zoi binary to the latest version. This is for standalone installs (
 
 It downloads the release's `SHA512SUMS` and checks its signature with Zoi's built-in release keys (the post-quantum `SHA512SUMS.sig.pq` first, then `SHA512SUMS.asc`) before trusting any file it lists. Zoi 1.35.6 and earlier look for `checksums.txt`, which releases no longer publish, so they cannot upgrade to later releases by themselves: reinstall them with the install script.
 
-If the running binary belongs to an installed Zoi package, such as `@core/zoi` on ZoiOS, `zoi upgrade` stops and prints the command to use instead, for example `sudo zoi update @core/zoi @core/zoid`. Only `zoi update` keeps Zoi's records of the package (manifest, file list, database entry) in step with its files. Binaries owned by Homebrew, Scoop, Cargo or a system package manager are refused the same way, with that manager's upgrade command.
+If the running binary belongs to an installed Zoi package, such as `@core/zoi` on ZoiOS, `zoi upgrade` stops and prints the command to use instead, for example `sudo zoi update @core/zoi @core/zoid`. Only `zoi update` keeps Zoi's records of the package (manifest, file list, database entry) in step with its files. `zoi update --all` updates such a Zoi package first, in its own transaction, then continues with the new Zoi (see [Updates](/docs/zds/zoi/zoios#updates)); `zoi update --all --download-only` only downloads and verifies the updates into the archive cache, for `zoi --offline update` to install later. Binaries owned by Homebrew, Scoop, Cargo or a system package manager are refused the same way, with that manager's upgrade command.
 
 **Options:**
 

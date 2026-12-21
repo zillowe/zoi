@@ -560,6 +560,12 @@ mod action {
     /// Refreshing repository metadata.
     pub(super) const SYSTEM_SOURCES_REFRESH: &str =
         "org.freedesktop.packagekit.system-sources-refresh";
+    /// Triggering (or cancelling) a prepared offline update.
+    pub(super) const TRIGGER_OFFLINE_UPDATE: &str =
+        "org.freedesktop.packagekit.trigger-offline-update";
+    /// Clearing the results of the last offline update.
+    pub(super) const CLEAR_OFFLINE_UPDATE: &str =
+        "org.freedesktop.packagekit.clear-offline-update";
 }
 
 /// Mutable state of one transaction, shared between the D-Bus methods and the
@@ -1453,34 +1459,81 @@ fn do_install(packages: &[String], reporter: &Reporter) -> Result<()> {
         reporter.touch(pkg, info::INSTALLING);
     }
 
-    // Kernel versions are noted before the install so a new one can be spotted
-    // afterwards. Comparing the module tree is authoritative, whereas matching
-    // on a package name is not: `linux-docs` and `linux-headers` share the
-    // prefix but neither is a kernel.
-    let kernels_before = installed_kernel_versions();
-
+    // What is installed is noted first, so what the install changed (a
+    // new kernel, say) can be told apart afterwards.
+    let before = installed_system_packages();
     run_zoi(&zoi_argv("install", &[], packages), reporter)?;
-
-    // A new kernel needs a reboot before it takes effect. The signal lets a
-    // frontend offer the restart rather than rebooting on its own.
-    let kernels_after = installed_kernel_versions();
-    if let Some(newest) =
-        kernels_after.iter().find(|k| !kernels_before.contains(k))
-    {
-        reporter.require_restart(restart::SYSTEM, newest);
-    }
-
+    report_restarts(&before, reporter);
+    invalidate_offline_update();
     Ok(())
 }
 
-/// Returns the installed kernel versions, as a set.
+/// The installed system-scope packages: what [`report_restarts`] compares.
 ///
-/// Empty on any failure: the only consequence of an empty set is that no
-/// restart is suggested, which is a better outcome than a spurious reboot
-/// prompt.
-fn installed_kernel_versions() -> Vec<String> {
-    zoi_system::kernel::installed_versions(&zoi_system::kernel::system_root())
+/// Empty on any failure: the only consequence is that no restart is
+/// suggested, a better outcome than a spurious reboot prompt.
+fn installed_system_packages() -> Vec<zoi_core::types::InstallManifest> {
+    zoi_resolver::local::get_installed_packages()
         .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.scope == zoi::Scope::System)
+        .collect()
+}
+
+/// The ids of the packages of `after` that are new or changed since
+/// `before` and only take effect after a reboot
+/// ([`zoi_system::reboot::package_needs_reboot`]: a kernel, found by its
+/// module tree, firmware, microcode, systemd, the C library, D-Bus).
+fn restart_ids(
+    before: &[zoi_core::types::InstallManifest],
+    after: &[zoi_core::types::InstallManifest]
+) -> Vec<String> {
+    after
+        .iter()
+        .filter(|m| {
+            !before.iter().any(|b| {
+                b.name == m.name
+                    && b.sub_package == m.sub_package
+                    && b.repo == m.repo
+                    && b.epoch == m.epoch
+                    && b.version == m.version
+                    && b.revision == m.revision
+            })
+        })
+        .filter(|m| {
+            zoi_system::reboot::package_needs_reboot(
+                &m.name,
+                &m.installed_files
+            )
+        })
+        .map(installed_id)
+        .collect()
+}
+
+/// Emits `RequireRestart(system)` for each package the transaction
+/// installed or upgraded that needs a reboot (see [`restart_ids`]), so a
+/// frontend offers the restart rather than rebooting on its own.
+fn report_restarts(
+    before: &[zoi_core::types::InstallManifest],
+    reporter: &Reporter
+) {
+    for id in restart_ids(before, &installed_system_packages()) {
+        reporter.require_restart(restart::SYSTEM, &id);
+    }
+}
+
+/// Drops a prepared offline update after the packages changed live: it
+/// was worked out against what was installed before.
+fn invalidate_offline_update() {
+    let root = std::path::Path::new("/");
+    if zoi_system::offline::is_prepared(root) {
+        if let Err(e) = zoi_system::offline::clear_prepared(root) {
+            eprintln!(
+                "Warning: could not drop the prepared offline update: {e:#}"
+            );
+        }
+        offline_changed();
+    }
 }
 
 /// Removes the packages `ids` name and, with `allow_deps`, the packages
@@ -1530,7 +1583,68 @@ fn do_update(packages: &[String], reporter: &Reporter) -> Result<()> {
     };
 
     reporter.set_status(status::UPDATE);
-    run_zoi(&argv, reporter)
+    let before = installed_system_packages();
+    run_zoi(&argv, reporter)?;
+    report_restarts(&before, reporter);
+    invalidate_offline_update();
+    Ok(())
+}
+
+/// Prepares an offline update (`UpdatePackages` or `UpgradeSystem` with
+/// `ONLY_DOWNLOAD`): downloads and verifies the updates' archives
+/// (`zoi update --all --download-only`) and records the update as prepared
+/// ([`zoi_system::offline`]), for `Offline.Trigger` to install at the next
+/// boot. `ids` are the `PackageKit` ids the desktop asked for; empty for
+/// every update.
+fn do_prepare_offline(ids: &[String], reporter: &Reporter) -> Result<()> {
+    let sources: Vec<String> = ids
+        .iter()
+        .map(|p| {
+            PkId {
+                version: None,
+                ..PkId::parse(p)
+            }
+            .source()
+        })
+        .collect();
+    validate_package_names(&sources)?;
+    reporter.set_status(status::DOWNLOAD);
+    for id in ids {
+        reporter.touch(id, info::DOWNLOADING);
+    }
+    // Everything is downloaded even for a few ids: what they need comes
+    // along, and the cache keeps the rest for later.
+    run_zoi(
+        &zoi_argv("update", &["--all", "--download-only"], &[]),
+        reporter
+    )?;
+    let package_ids = if ids.is_empty() {
+        update_candidates()
+            .into_iter()
+            .filter(|(info, _, _)| *info != info::BLOCKED)
+            .map(|(_, id, _)| id)
+            .collect()
+    } else {
+        ids.to_vec()
+    };
+    if package_ids.is_empty() {
+        return Err(PkError {
+            code: error_code::NO_PACKAGES_TO_UPDATE,
+            message: "There are no updates to prepare.".to_string()
+        }
+        .into());
+    }
+    zoi_system::offline::write_prepared(
+        std::path::Path::new("/"),
+        &zoi_system::offline::OfflinePlan {
+            package_ids,
+            all: ids.is_empty(),
+            sources,
+            prepared_at: jiff::Timestamp::now().to_string()
+        }
+    )?;
+    offline_changed();
+    Ok(())
 }
 
 /// Refreshes registry metadata.
@@ -1747,11 +1861,14 @@ fn simulate_update(ids: &[String], reporter: &Reporter) -> Result<()> {
     Ok(())
 }
 
-/// Refuses `ONLY_DOWNLOAD`: Zoi has no separate download step. `None` when
-/// the flags are fine.
+/// Refuses `ONLY_DOWNLOAD` where Zoi has no separate download step: it
+/// has one only for updates, which prepares an offline update (see
+/// [`do_prepare_offline`]; `UpdatePackages` and `UpgradeSystem` handle the
+/// flag before this). `None` when the flags are fine.
 fn unsupported_flags(flags: u64) -> Option<String> {
     (flags & transaction_flag::ONLY_DOWNLOAD != 0).then(|| {
-        "Zoi has no separate download step (ONLY_DOWNLOAD); archives are \
+        "Zoi downloads without installing only for updates (ONLY_DOWNLOAD with \
+         UpdatePackages, to prepare an offline update); other archives are \
          fetched and installed in one transaction."
             .to_string()
     })
@@ -2974,6 +3091,26 @@ impl PackageKitTransaction {
         }
     }
 
+    /// Prepares an offline update of `package_ids` (every update when
+    /// empty): `UpdatePackages` or `UpgradeSystem` with `ONLY_DOWNLOAD`
+    /// (see [`do_prepare_offline`]).
+    fn prepare_offline(
+        &self,
+        flags: u64,
+        package_ids: Vec<String>,
+        header: &zbus::message::Header<'_>
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            state.transaction_flags = flags;
+        }
+        self.start_authorized(
+            role::UPDATE_PACKAGES,
+            header_sender(header),
+            action::SYSTEM_UPDATE,
+            move |r| do_prepare_offline(&package_ids, r)
+        );
+    }
+
     /// Spawns mutating work that first has to be authorized.
     ///
     /// Authorization runs on the worker thread rather than in the D-Bus
@@ -3432,6 +3569,12 @@ impl PackageKitTransaction {
         package_ids: Vec<String>,
         #[zbus(header)] header: zbus::message::Header<'_>
     ) {
+        if transaction_flags & transaction_flag::SIMULATE == 0
+            && transaction_flags & transaction_flag::ONLY_DOWNLOAD != 0
+        {
+            self.prepare_offline(transaction_flags, package_ids, &header);
+            return;
+        }
         if !self.accept_flags(transaction_flags) {
             return;
         }
@@ -3534,6 +3677,12 @@ impl PackageKitTransaction {
         _upgrade_kind: u32,
         #[zbus(header)] header: zbus::message::Header<'_>
     ) {
+        if transaction_flags & transaction_flag::SIMULATE == 0
+            && transaction_flags & transaction_flag::ONLY_DOWNLOAD != 0
+        {
+            self.prepare_offline(transaction_flags, Vec::new(), &header);
+            return;
+        }
         if !self.accept_flags(transaction_flags) {
             return;
         }
@@ -3731,6 +3880,188 @@ impl PackageKitTransaction {
 }
 
 // ---------------------------------------------------------------------------
+// Offline updates: org.freedesktop.PackageKit.Offline at
+// /org/freedesktop/PackageKit
+// ---------------------------------------------------------------------------
+
+/// The offline update interface (see [`zoi_system::offline`]): what GNOME
+/// Software and Discover use to install updates at the next boot.
+///
+/// Its state lives in files, not here: `zoid offline-update` (at that boot)
+/// and frontends (watching `prepared-update`, reading the results) share
+/// them.
+struct PackageKitOffline;
+
+/// The root of the running system, whose offline update this is.
+fn system_root_path() -> &'static std::path::Path {
+    std::path::Path::new("/")
+}
+
+/// A D-Bus error for an offline update request that failed.
+fn offline_error(e: &anyhow::Error) -> zbus::fdo::Error {
+    match e.downcast_ref::<PkError>() {
+        Some(p) if p.code == error_code::NOT_AUTHORIZED => {
+            zbus::fdo::Error::AccessDenied(p.message.clone())
+        }
+        _ => zbus::fdo::Error::Failed(format!("{e:#}"))
+    }
+}
+
+/// Emits `PropertiesChanged` for the offline update interface, from a
+/// worker thread (never from inside a D-Bus method, see the module docs).
+fn offline_changed() {
+    let Ok(conn) = dbus_connection() else {
+        return;
+    };
+    let _ = async_io::block_on(async {
+        let iface = conn
+            .object_server()
+            .interface::<_, PackageKitOffline>(ROOT_PATH)
+            .await?;
+        let emitter = iface.signal_emitter();
+        let offline = iface.get().await;
+        offline.update_prepared_changed(emitter).await?;
+        offline.update_triggered_changed(emitter).await?;
+        offline.trigger_action_changed(emitter).await?;
+        Ok::<(), zbus::Error>(())
+    });
+}
+
+/// D-Bus properties and methods of the offline update interface.
+#[zbus::interface(name = "org.freedesktop.PackageKit.Offline")]
+impl PackageKitOffline {
+    /// Whether an update is prepared (downloaded, ready to trigger).
+    #[zbus(property)]
+    fn update_prepared(&self) -> bool {
+        zoi_system::offline::is_prepared(system_root_path())
+    }
+
+    /// Whether the next boot installs the prepared update.
+    #[zbus(property)]
+    fn update_triggered(&self) -> bool {
+        zoi_system::offline::is_triggered(system_root_path())
+    }
+
+    /// Whether a distribution upgrade is prepared: never, a rolling
+    /// `ZoiOS` has none.
+    #[zbus(property)]
+    fn upgrade_prepared(&self) -> bool {
+        false
+    }
+
+    /// Whether a distribution upgrade is triggered: never.
+    #[zbus(property)]
+    fn upgrade_triggered(&self) -> bool {
+        false
+    }
+
+    /// The prepared distribution upgrade (`name`, `version`): none.
+    #[zbus(property)]
+    fn prepared_upgrade(&self) -> HashMap<String, OwnedVariant> {
+        HashMap::new()
+    }
+
+    /// What happens after the triggered update: `reboot`, `power-off`, or
+    /// `unset` when nothing is triggered.
+    #[zbus(property)]
+    fn trigger_action(&self) -> String {
+        zoi_system::offline::trigger_action(system_root_path())
+            .map_or("unset", zoi_system::offline::Action::as_str)
+            .to_string()
+    }
+
+    /// Makes the next boot install the prepared update, then `action`
+    /// (`reboot` or `power-off`). The caller reboots.
+    #[zbus(name = "Trigger")]
+    async fn trigger(
+        &self,
+        action: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>
+    ) -> zbus::fdo::Result<()> {
+        let action = zoi_system::offline::Action::parse(action)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        let sender = header_sender(&header);
+        authorize_sender(
+            conn,
+            sender.as_deref(),
+            action::TRIGGER_OFFLINE_UPDATE
+        )
+        .await
+        .map_err(|e| offline_error(&e))?;
+        zoi_system::offline::trigger(system_root_path(), action)
+            .map_err(|e| offline_error(&e))?;
+        let _ = self.update_triggered_changed(&emitter).await;
+        let _ = self.trigger_action_changed(&emitter).await;
+        Ok(())
+    }
+
+    /// Triggers a distribution upgrade: not supported, a rolling `ZoiOS`
+    /// is upgraded by its updates.
+    #[zbus(name = "TriggerUpgrade")]
+    fn trigger_upgrade(&self, _action: &str) -> zbus::fdo::Result<()> {
+        Err(zbus::fdo::Error::NotSupported(
+            "ZoiOS is a rolling distribution: it has no upgrades to prepare, \
+             only updates"
+                .to_string()
+        ))
+    }
+
+    /// Stops the next boot from installing the prepared update, which stays
+    /// prepared.
+    #[zbus(name = "Cancel")]
+    async fn cancel(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>
+    ) -> zbus::fdo::Result<()> {
+        let sender = header_sender(&header);
+        authorize_sender(
+            conn,
+            sender.as_deref(),
+            action::TRIGGER_OFFLINE_UPDATE
+        )
+        .await
+        .map_err(|e| offline_error(&e))?;
+        zoi_system::offline::cancel(system_root_path())
+            .map_err(|e| offline_error(&e))?;
+        let _ = self.update_triggered_changed(&emitter).await;
+        let _ = self.trigger_action_changed(&emitter).await;
+        Ok(())
+    }
+
+    /// Forgets the results of the last offline update (after a frontend
+    /// showed them).
+    #[zbus(name = "ClearResults")]
+    async fn clear_results(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection
+    ) -> zbus::fdo::Result<()> {
+        let sender = header_sender(&header);
+        authorize_sender(conn, sender.as_deref(), action::CLEAR_OFFLINE_UPDATE)
+            .await
+            .map_err(|e| offline_error(&e))?;
+        zoi_system::offline::clear_results(system_root_path())
+            .map_err(|e| offline_error(&e))
+    }
+
+    /// The `PackageKit` ids of the prepared update.
+    #[zbus(name = "GetPrepared")]
+    fn get_prepared(&self) -> zbus::fdo::Result<Vec<String>> {
+        let ids = zoi_system::offline::prepared_ids(system_root_path());
+        if ids.is_empty() {
+            return Err(zbus::fdo::Error::FileNotFound(
+                "No offline updates have been prepared".to_string()
+            ));
+        }
+        Ok(ids)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Service wiring
 // ---------------------------------------------------------------------------
 
@@ -3774,6 +4105,7 @@ pub(crate) fn start_packagekit() -> Result<()> {
                 let conn = zbus::connection::Builder::system()
                     .name(BUS_NAME)
                     .serve_at(ROOT_PATH, PackageKitRoot::new())
+                    .serve_at(ROOT_PATH, PackageKitOffline)
                     .build()
                     .await
                     .context(

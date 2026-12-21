@@ -194,6 +194,20 @@ false*, and any version a sub-package that was not upgraded still uses.
 *--plan-json*:: Machine-readable plan (requires *--dry-run*).
 *-v*, *--verbose*:: Verbose output. *--interactive*:: Interactively pick
 updates (requires *--all*).
+*--download-only*:: Only download and verify the updates' archives into the
+archive cache, changing nothing (requires *--all*); *zoi --offline update*
+installs them later. This is how *zoid*(8) prepares offline updates.
++
+With *--all*, when the running *zoi* belongs to an installed package that
+has an update (all of its sub-packages, and *zoid*), Zoi updates that package
+first, in its own transaction, and then runs the new *zoi* with the same
+arguments to update the rest, without asking again (not for project
+packages, *--root* or *--download-only*). A system transaction that changed
+the kernel or the initramfs's contents ends with the kernel pipeline; when
+it fails, the transaction is kept, marked *boot failed*, and the command
+fails telling to run *zoi system boot regenerate* or *zoi transaction undo*.
+Afterwards Zoi says whether a reboot (or *systemctl soft-reboot*) is needed
+and, as root, writes /run/reboot-required and /run/reboot-required.pkgs.
 
 *downgrade*, *dg* _PACKAGE_::
   Interactively choose and install an older version of an installed package
@@ -459,8 +473,9 @@ to a file. *--ndjson*:: Export in NDJSON format (requires *--export*).
 *transaction*, *tx* _SUBCOMMAND_::
   Inspect recorded transactions.
 +
-*list*, *ls*:: List known transaction logs. *show* _ID_:: Show transaction
-details. *files* _ID_:: List files modified by a transaction. *commit*
+*list*, *ls*:: List known transaction logs (*boot failed* marks one whose
+kernel pipeline failed). *show* _ID_:: Show transaction details, with the
+steps that failed. *files* _ID_:: List files modified by a transaction. *commit*
 _ID_:: Keep the changes of an interrupted transaction, so it is no longer
 reported as unfinished. *undo*,
 *rollback* [_ID_] [*--yes*]:: Undo a transaction (default: the last one).
@@ -861,6 +876,15 @@ current root subvolume is snapshotted (so this can be undone), moved aside
 and replaced by a writable copy of _N_. Reboot afterwards.
 *snapshot delete* _N_:: Delete a snapshot. *snapshot pin* _N_, *snapshot
 unpin* _N_:: Keep a snapshot from being pruned, or not.
+*boot regenerate*:: Run the kernel pipeline again for every installed
+kernel (module index, initramfs, boot entries, signatures), as root; after
+a transaction whose boot step failed.
+*boot once* _ENTRY_:: Boot _ENTRY_ (a kernel version such as 6.12.1-1, or
+an entry id such as zoios-6.12.1-1) at the next boot only. GRUB gets
+*next_entry* in the environment file of its boot state (ZOI_GRUBENV in
+/etc/zoi/grub-boot-state, which GRUB can clear even when /boot is on
+btrfs), systemd-boot *bootctl set-oneshot*. Both accept *--root* (GRUB
+only).
 *secret hash* _PASSWORD_ [*-a*, *--algorithm*=*yescrypt*|*argon2*]::
 One-way password hash for system.lua. The default, *yescrypt*, is what PAM
 (through libxcrypt) checks at login; *argon2* hashes cannot be used for

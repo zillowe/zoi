@@ -1920,7 +1920,15 @@ pub struct Transaction {
     /// operation is recorded. Left in the log of a transaction that was
     /// interrupted, so recovery knows which package was half done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending: Vec<PendingOperation>
+    pub pending: Vec<PendingOperation>,
+    /// Steps after the packages that failed and leave the transaction
+    /// incomplete: the kernel pipeline (initramfs, unified kernel images,
+    /// boot entries) could not regenerate the boot files. The packages are
+    /// in place, but the machine may not boot them; rolling the
+    /// transaction back restores the previous kernels and regenerates
+    /// their boot files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_steps: Vec<String>
 }
 
 /// A package operation a transaction started and has not finished.

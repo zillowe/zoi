@@ -57,5 +57,19 @@ pub fn run(
     }
     // The installation chosen above, in its own scope: a source string
     // would be looked up in every scope again.
-    pkg::rollback::run_installed(&chosen, yes)
+    let before = pkg::transaction::get_last_transaction_id().ok().flatten();
+    pkg::rollback::run_installed(&chosen, yes)?;
+    // The rollback is a transaction of its own: its steps run as an
+    // update's do (a kernel rolled back gets its boot files again).
+    let after = pkg::transaction::get_last_transaction_id().ok().flatten();
+    if let Some(id) = after.filter(|id| before.as_ref() != Some(id)) {
+        let problems = crate::cmd::post_transaction::run(&id, chosen.scope);
+        if !problems.is_empty() {
+            return Err(crate::cmd::post_transaction::failure(
+                "The package was rolled back",
+                &problems
+            ));
+        }
+    }
+    Ok(())
 }

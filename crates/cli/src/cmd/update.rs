@@ -868,9 +868,12 @@ pub fn run_scoped(
     verbose: bool,
     interactive: bool
 ) -> Result<()> {
+    if download_only() && !all {
+        return Err(anyhow!("--download-only works with --all"));
+    }
     // Packages that were moved, renamed or retired are dealt with first, so
     // the update below sees their replacements.
-    if !plan_json {
+    if !plan_json && !download_only() {
         apply_moves_and_obsoletes(
             scope,
             (!all).then_some(package_names),
@@ -1575,7 +1578,7 @@ fn perform_transaction(
         Ok(upgrades) => upgrades,
         Err(e) => {
             eprintln!("\nError: Update failed. Rolling back...");
-            transaction::rollback(&transaction_id)?;
+            crate::cmd::post_transaction::rollback(&transaction_id)?;
             return Err(anyhow!("Update failed: {e}"));
         }
     };
@@ -1597,7 +1600,170 @@ fn perform_transaction(
     Ok(())
 }
 
+/// An installed package `zoi update --all` found an update for.
+#[derive(Clone)]
+struct UpdateCandidate {
+    /// The installed package, as a source (`#handle@repo/name[:sub]`).
+    source: String,
+    /// The registry's newer package.
+    new_pkg: types::Package,
+    /// Its version.
+    new_version: String,
+    /// What is installed.
+    old_manifest: types::InstallManifest,
+    /// Advisories affecting the installed build.
+    old_advisories: usize,
+    /// Advisories affecting the update.
+    new_advisories: usize,
+    /// Bytes to download.
+    download_size: u64,
+    /// Installed size of the update.
+    new_installed_size: u64
+}
+
+/// Set by `zoi update --download-only` (see [`set_download_only`]).
+static DOWNLOAD_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Makes `zoi update` (with `--all`) only download and verify the archives
+/// of the updates into the archive cache, changing nothing: what zoid's
+/// offline updates prepare, for `zoi --offline update` to install at the
+/// next boot.
+pub fn set_download_only(download_only: bool) {
+    DOWNLOAD_ONLY.store(download_only, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `zoi update` only downloads (see [`set_download_only`]).
+fn download_only() -> bool {
+    DOWNLOAD_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The environment variable a `zoi update --all` that updated Zoi itself
+/// first sets for the new Zoi it re-executes: the sources of the updates
+/// the user approved, one per line, to update without asking again. Its
+/// presence also keeps the new Zoi from updating itself first again.
+pub const SELF_UPDATE_ENV: &str = "ZOI_UPDATE_AFTER_SELF_UPDATE";
+
+/// The updates a parent `zoi update --all` approved before updating Zoi
+/// itself and re-executing (see [`SELF_UPDATE_ENV`]); `None` when this run
+/// was not started that way.
+fn approved_by_parent() -> Option<Vec<String>> {
+    std::env::var(SELF_UPDATE_ENV).ok().map(|list| {
+        list.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect()
+    })
+}
+
+/// The running Zoi, when it is an installed package `zoi update --all`
+/// should update first (see [`self_update_first`]).
+struct SelfPackage {
+    /// The running binary, as started: the path the new build replaces.
+    exe: std::path::PathBuf,
+    /// Its repository, scope and registry.
+    owner: types::InstallManifest
+}
+
+impl SelfPackage {
+    /// Whether `candidate` updates Zoi itself: a sub-package of the package
+    /// owning the running binary (`zoi:main`, `zoi:zoid`, ...), or the
+    /// daemon packaged on its own (`zoid`).
+    fn owns(&self, candidate: &types::InstallManifest) -> bool {
+        is_own_package(&self.owner, candidate)
+    }
+}
+
+/// Whether `candidate` is part of Zoi itself as `owner` (the installed
+/// package owning the running binary) is: the same package (any of its
+/// sub-packages), or `zoid` from the same repository and scope.
+fn is_own_package(
+    owner: &types::InstallManifest,
+    candidate: &types::InstallManifest
+) -> bool {
+    candidate.scope == owner.scope
+        && candidate
+            .registry_handle
+            .eq_ignore_ascii_case(&owner.registry_handle)
+        && candidate.repo.eq_ignore_ascii_case(&owner.repo)
+        && (candidate.name == owner.name || candidate.name == "zoid")
+}
+
+/// The running binary's path, without the ` (deleted)` Linux appends once
+/// the file was replaced.
+fn running_exe() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let text = exe.to_string_lossy();
+    Some(
+        text.strip_suffix(" (deleted)")
+            .map_or(exe.clone(), std::path::PathBuf::from)
+    )
+}
+
+/// Whether `zoi update --all` updates Zoi itself first, and which package
+/// that is: the running binary belongs to an installed package with an
+/// update among `candidates`, and this run may re-execute the new Zoi. Not
+/// when re-executed already ([`SELF_UPDATE_ENV`]), for a project's
+/// packages (Zoi is not one), when installing into another root (`--root`:
+/// the binary updated there is not the one running), or when only
+/// downloading.
+fn self_update_first(
+    scope: Option<types::Scope>,
+    candidates: &[UpdateCandidate]
+) -> Option<SelfPackage> {
+    if !cfg!(unix)
+        || approved_by_parent().is_some()
+        || download_only()
+        || scope == Some(types::Scope::Project)
+        || zoi_core::sysroot::get_sysroot().is_some()
+    {
+        return None;
+    }
+    let exe = running_exe()?;
+    let installed = local::get_installed_packages().ok()?;
+    let managed = crate::cmd::upgrade::find_managing_package(&exe, &installed)?;
+    let owner = installed.into_iter().find(|m| {
+        m.scope == managed.scope
+            && format!("@{}/{}", m.repo, m.name) == managed.source
+    })?;
+    candidates
+        .iter()
+        .any(|c| is_own_package(&owner, &c.old_manifest))
+        .then_some(SelfPackage { exe, owner })
+}
+
+/// Replaces this process with the Zoi at `exe`, run with the same
+/// arguments and [`SELF_UPDATE_ENV`] set to `approved`. Returns only when
+/// that failed, with the reason.
+#[cfg(unix)]
+fn reexec(exe: &std::path::Path, approved: &[String]) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+
+    let mut args = std::env::args_os();
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(arg0) = args.next() {
+        cmd.arg0(arg0);
+    }
+    cmd.args(args).env(SELF_UPDATE_ENV, approved.join("\n"));
+    cmd.exec()
+}
+
+/// Not on this platform: Zoi is not updated first there (see
+/// [`self_update_first`]).
+#[cfg(not(unix))]
+fn reexec(_exe: &std::path::Path, _approved: &[String]) -> std::io::Error {
+    std::io::Error::other("re-executing is not supported here")
+}
+
 /// Logic for updating all installed packages.
+///
+/// When the running Zoi is an installed package with an update
+/// ([`self_update_first`]), it is updated first, in a transaction of its
+/// own (with its sub-packages, the daemon among them), and the new Zoi is
+/// re-executed with the same arguments to update the rest: the rest of the
+/// update then runs with the new Zoi's code, keys built into it, and boot
+/// setup. The user is asked once, for everything.
 fn run_update_all_logic(
     scope: Option<types::Scope>,
     yes: bool,
@@ -1607,18 +1773,6 @@ fn run_update_all_logic(
     verbose: bool,
     interactive: bool
 ) -> Result<()> {
-    #[derive(Clone)]
-    struct UpdateCandidate {
-        source: String,
-        new_pkg: types::Package,
-        new_version: String,
-        old_manifest: types::InstallManifest,
-        old_advisories: usize,
-        new_advisories: usize,
-        download_size: u64,
-        new_installed_size: u64
-    }
-
     let installed_packages: Vec<types::InstallManifest> =
         local::get_installed_packages()?
             .into_iter()
@@ -1768,6 +1922,16 @@ fn run_update_all_logic(
         }
     }
 
+    // Re-executed after updating Zoi itself (see `self_update_first`): the
+    // updates the first run showed and the user approved, nothing else, and
+    // without asking again.
+    let approved = approved_by_parent();
+    if let Some(approved) = &approved {
+        candidates.retain(|c| approved.contains(&c.source));
+    }
+    let yes = yes || approved.is_some();
+    let interactive = interactive && approved.is_none();
+
     if candidates.is_empty() && plan_json {
         // A plan with nothing to do is still a plan.
         let plan = json!({
@@ -1797,6 +1961,20 @@ fn run_update_all_logic(
                 println!(
                     "\nAll packages that could be checked are up to date."
                 );
+            }
+        }
+        // A Zoi with a newer boot setup than the one the boot files were
+        // written with brings them up to date, update or not.
+        if !dry_run
+            && !download_only()
+            && scope.is_none_or(|s| s == types::Scope::System)
+        {
+            let problems = crate::cmd::post_transaction::refresh_boot_setup();
+            if !problems.is_empty() {
+                return Err(crate::cmd::post_transaction::failure(
+                    "All packages are up to date",
+                    &problems
+                ));
             }
         }
         return Ok(());
@@ -1980,6 +2158,10 @@ fn run_update_all_logic(
         return Ok(());
     }
 
+    if download_only() {
+        return download_upgrades(&candidates, yes);
+    }
+
     if !crate::utils::ask_for_confirmation(
         "Do you want to upgrade these packages?",
         yes
@@ -1987,6 +2169,126 @@ fn run_update_all_logic(
         return Ok(());
     }
 
+    let skipped =
+        pinned_sources.len() + skipped_sources.len() + up_to_date_sources.len();
+
+    // Zoi itself first, in a transaction of its own; then the new Zoi
+    // updates the rest (even nothing, to bring the boot setup up to date).
+    if let Some(own) = self_update_first(scope, &candidates) {
+        let (itself, rest): (Vec<UpdateCandidate>, Vec<UpdateCandidate>) =
+            candidates
+                .into_iter()
+                .partition(|c| own.owns(&c.old_manifest));
+        println!(
+            "\n{} Updating Zoi itself first, then the rest with the new Zoi.",
+            "::".bold().blue()
+        );
+        apply_upgrades(itself, yes, plan_json, skipped, true)?;
+        let sources: Vec<String> =
+            rest.iter().map(|c| c.source.clone()).collect();
+        println!(
+            "\n{} Continuing with the updated Zoi ({})...",
+            "::".bold().blue(),
+            own.exe.display()
+        );
+        let error = reexec(&own.exe, &sources);
+        eprintln!(
+            "{}: could not start the updated Zoi ({error}); this one updates \
+             the rest.",
+            "Warning".yellow().bold()
+        );
+        return apply_upgrades(rest, yes, plan_json, skipped, false);
+    }
+    // The run before the update of Zoi itself took the snapshot of `/`.
+    apply_upgrades(candidates, yes, plan_json, skipped, approved.is_none())
+}
+
+/// Downloads and verifies the archives `zoi update --all` would install
+/// for `candidates` (and the dependencies they newly need) into the archive
+/// cache, changing nothing else (`--download-only`). Packages without a
+/// pre-built archive are reported: they would be built from source.
+///
+/// # Errors
+///
+/// Returns an error if an update cannot be resolved or an archive cannot
+/// be downloaded or verified.
+fn download_upgrades(candidates: &[UpdateCandidate], yes: bool) -> Result<()> {
+    let mut downloaded = 0usize;
+    let mut from_source = Vec::new();
+    for candidate in candidates {
+        let scope = candidate.old_manifest.scope;
+        let (mut graph, _) = install::resolver::resolve_dependency_graph(
+            std::slice::from_ref(&candidate.source),
+            Some(scope),
+            true,
+            yes,
+            false,
+            None,
+            false,
+            None
+        )?;
+        drop_installed_dependencies(
+            &mut graph,
+            std::slice::from_ref(&candidate.old_manifest),
+            scope
+        )?;
+        let plan =
+            install::plan::create_install_plan(&graph.nodes, None, false)?;
+        let mut ids: Vec<&String> = plan.keys().collect();
+        ids.sort();
+        for id in ids {
+            let (Some(action), Some(node)) =
+                (plan.get(id), graph.nodes.get(id))
+            else {
+                continue;
+            };
+            match action {
+                install::plan::InstallAction::DownloadAndInstall(details) => {
+                    install::installer::download_and_cache_archive(
+                        node, details, None, false, false
+                    )?;
+                    downloaded += 1;
+                }
+                _ => from_source.push(node.pkg.name.clone())
+            }
+        }
+    }
+    println!(
+        "{} {downloaded} archive(s) downloaded and verified; nothing was \
+         installed.",
+        "::".bold().blue()
+    );
+    if !from_source.is_empty() {
+        from_source.sort();
+        from_source.dedup();
+        eprintln!(
+            "{} No pre-built archive (built from source when installed): {}",
+            "Note:".yellow(),
+            from_source.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Upgrades `candidates` in one transaction: Phase 2 of
+/// `zoi update --all`. `skipped` counts the packages left out (pinned, not
+/// checked, up to date) for the summary; with `snapshot`, a snapshot of
+/// `/` is taken first when the `snapshots` setting asks for one.
+///
+/// # Errors
+///
+/// Returns an error if a package failed to upgrade (everything is rolled
+/// back), or a step after the upgrade failed.
+fn apply_upgrades(
+    candidates: Vec<UpdateCandidate>,
+    yes: bool,
+    plan_json: bool,
+    skipped: usize,
+    snapshot: bool
+) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
     // --- Phase 2: Transactional Upgrade ---
     // The sub-packages of one package are upgraded together, in one graph,
     // so its `latest` link moves once (see `upgrade_targets`).
@@ -2013,16 +2315,17 @@ fn run_update_all_logic(
 
     // A snapshot of `/` before system packages change, when the `snapshots`
     // setting asks for one (held until the upgrade ends).
-    let _snapshot = groups
-        .iter()
-        .flatten()
-        .any(|c| c.old_manifest.scope == types::Scope::System)
-        .then(|| {
-            crate::cmd::snapshot::PreSnapshot::take(
-                zoi_system::snapshot::Trigger::Update,
-                "zoi update --all"
-            )
-        });
+    let _snapshot = (snapshot
+        && groups
+            .iter()
+            .flatten()
+            .any(|c| c.old_manifest.scope == types::Scope::System))
+    .then(|| {
+        crate::cmd::snapshot::PreSnapshot::take(
+            zoi_system::snapshot::Trigger::Update,
+            "zoi update --all"
+        )
+    });
 
     // Hooks that must see the old versions before they are replaced, once
     // for the whole upgrade (the same scope the PostTransaction run uses).
@@ -2151,7 +2454,7 @@ fn run_update_all_logic(
     // failing pre-upgrade hook) still undoes what was already upgraded.
     if let Err(e) = upgraded {
         eprintln!("\nError: The upgrade stopped. Rolling back all changes...");
-        transaction::rollback(&transaction_id)?;
+        crate::cmd::post_transaction::rollback(&transaction_id)?;
         return Err(e.context("Update failed"));
     }
 
@@ -2166,14 +2469,12 @@ fn run_update_all_logic(
         for pkg in &failed {
             eprintln!("  - {pkg}");
         }
-        transaction::rollback(&transaction_id)?;
+        crate::cmd::post_transaction::rollback(&transaction_id)?;
         ux::print_transaction_summary(&ux::TransactionSummary {
             command: "update".to_string(),
             success: 0,
             failed: failed.len(),
-            skipped: pinned_sources.len()
-                + skipped_sources.len()
-                + up_to_date_sources.len()
+            skipped
         });
         return Err(anyhow!("Update failed for some packages."));
     }
@@ -2214,9 +2515,7 @@ fn run_update_all_logic(
                 .map(|(upgrades, _)| upgrades.len())
                 .sum(),
             failed: 0,
-            skipped: pinned_sources.len()
-                + skipped_sources.len()
-                + up_to_date_sources.len()
+            skipped
         });
     }
     if !problems.is_empty() {
@@ -2376,4 +2675,36 @@ fn store_manifests(dir: &std::path::Path) -> Vec<types::InstallManifest> {
             .then(|| local::read_store_manifest(&path).ok())?
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An installed `name` from `repo` in `scope`.
+    fn manifest(name: &str, repo: &str, scope: &str) -> types::InstallManifest {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "version": "1.0.0",
+            "repo": repo,
+            "registry_handle": "zoidberg",
+            "scope": scope,
+            "reason": "Direct",
+            "package_type": "package",
+            "description": "",
+            "platform": "linux-amd64",
+            "installed_files": []
+        }))
+        .expect("test manifest should deserialize")
+    }
+
+    #[test]
+    fn zoi_and_its_daemon_are_updated_first_and_nothing_else() {
+        let owner = manifest("zoi", "core", "system");
+        assert!(is_own_package(&owner, &manifest("zoi", "core", "system")));
+        assert!(is_own_package(&owner, &manifest("zoid", "core", "system")));
+        assert!(!is_own_package(&owner, &manifest("bash", "core", "system")));
+        assert!(!is_own_package(&owner, &manifest("zoi", "extra", "system")));
+        assert!(!is_own_package(&owner, &manifest("zoi", "core", "user")));
+    }
 }

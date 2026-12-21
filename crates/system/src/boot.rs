@@ -838,14 +838,14 @@ for entry in $(ls -1 @ENTRIES@ 2>/dev/null | sort -rV); do
     if [ -n "$efi" ]; then
         # A unified kernel image, chainloaded so the firmware verifies
         # it under Secure Boot.
-        echo "menuentry '$name $version' --class gnu-linux --class gnu --class os --class zoios {"
+        echo "menuentry '$name $version' --class gnu-linux --class gnu --class os --class zoios \$menuentry_id_option '@ENTRY_PREFIX@$version' {"
         echo "    search --no-floppy --set=root --file $efi"
         echo "    chainloader $efi"
         echo "}"
         continue
     fi
     [ -n "$kernel" ] || continue
-    echo "menuentry '$name $version' --class gnu-linux --class gnu --class os --class zoios {"
+    echo "menuentry '$name $version' --class gnu-linux --class gnu --class os --class zoios \$menuentry_id_option '@ENTRY_PREFIX@$version' {"
     zoi_linux "$kernel" "$initrd" "$(zoi_join "$options" "${GRUB_CMDLINE_LINUX:-}" "${GRUB_CMDLINE_LINUX_DEFAULT:-}")" "    "
     echo "}"
 done
@@ -875,6 +875,13 @@ fi
 /// show it) while the previous boot succeeded, and shown with its timeout
 /// after one that did not. When GRUB cannot write the file, a failed boot
 /// cannot be told apart, so the menu shows.
+///
+/// The same file holds the one-shot entry: `next_entry` there is booted
+/// once and cleared, as `00_header` does with GRUB's own `grubenv`, which
+/// GRUB cannot clear on btrfs, LVM or RAID (so `grub-reboot` would boot that
+/// entry forever there). Set it with `zoi system boot once <version>`, or
+/// `grub-editenv "$ZOI_GRUBENV" set next_entry=<id>`. With
+/// `GRUB_DEFAULT=saved`, its `saved_entry` (when set) is the default.
 const GRUB_STATE_SCRIPT: &str = r#"
 # Boot success tracking (Zoi: grub-boot-state).
 ZOI_GRUBENV=
@@ -919,7 +926,29 @@ if [ x$feature_timeout_style = xy -a "${menu_auto_hide}" = "1" ]; then
     fi
   fi
 fi
+set next_entry=
+if [ -f "${zoi_grubenv}" ]; then
+  load_env -f "${zoi_grubenv}" next_entry
+fi
+if [ "${next_entry}" ]; then
+  set default="${next_entry}"
+  set next_entry=
+  save_env -f "${zoi_grubenv}" next_entry
+  set boot_once=true
+  set timeout_style=hidden
+  set timeout=0
+fi
 GRUB
+    if [ "x${GRUB_DEFAULT:-}" = xsaved ]; then
+        cat <<'GRUB'
+if [ -z "${boot_once}" -a -f "${zoi_grubenv}" ]; then
+  load_env -f "${zoi_grubenv}" saved_entry
+  if [ "${saved_entry}" ]; then
+    set default="${saved_entry}"
+  fi
+fi
+GRUB
+    fi
 fi
 "#;
 
@@ -946,6 +975,7 @@ pub fn grub_script() -> String {
             &format!("{SYSTEMD_BOOT_ENTRIES}/{SNAPSHOT_ENTRY_PREFIX}*.conf")
         )
         .replace("@SNAPSHOT_PREFIX@", SNAPSHOT_ENTRY_PREFIX)
+        .replace("@ENTRY_PREFIX@", ENTRY_PREFIX)
 }
 
 /// Whether GRUB can write a file in `dir` (a host path) at boot: its
@@ -2049,6 +2079,125 @@ pub fn detect_bootloader(
     detect_bootloader_in(Path::new("/"), config.as_ref())
 }
 
+/// The menu entry id of kernel `version` as Zoi writes it: GRUB's
+/// `--id` (`zoios-<version>`), systemd-boot's entry file name without the
+/// `.conf`/`.efi` suffix.
+#[must_use]
+pub fn entry_id(version: &str) -> String {
+    format!("{ENTRY_PREFIX}{version}")
+}
+
+/// Where a one-shot entry for GRUB goes in the system under `root`: the
+/// environment file Zoi's boot state uses ([`GRUB_BOOT_STATE`]'s
+/// `ZOI_GRUBENV`, which GRUB can write at boot to clear it), else GRUB's
+/// own `grubenv`. A host path.
+#[must_use]
+pub fn grub_oneshot_env(root: &Path) -> PathBuf {
+    let recorded = fs::read_to_string(in_root(root, GRUB_BOOT_STATE))
+        .ok()
+        .and_then(|state| {
+            state.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("ZOI_GRUBENV=")
+                    .map(|v| v.trim_matches('"').to_string())
+            })
+        })
+        .filter(|v| !v.is_empty());
+    if let Some(env) = recorded {
+        return in_root(root, &env);
+    }
+    ["boot/grub2", "boot/grub"]
+        .iter()
+        .map(|dir| root.join(dir))
+        .find(|dir| dir.is_dir())
+        .unwrap_or_else(|| root.join("boot/grub"))
+        .join("grubenv")
+}
+
+/// Whether `name` is a systemd-boot entry file (`.conf`, or a unified
+/// kernel image's `.efi`) rather than an id or a kernel version.
+fn is_entry_file(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("conf") || ext.eq_ignore_ascii_case("efi")
+    })
+}
+
+/// Makes the next boot of the system under `root` (only) start `entry`: a
+/// kernel version Zoi lists (`6.12.1-1`), or a bootloader entry id as is
+/// (anything starting with `zoios-`, or a systemd-boot entry file ending in
+/// `.conf` or `.efi`). GRUB gets
+/// `next_entry` in [`grub_oneshot_env`], cleared by the boot that uses it;
+/// systemd-boot gets `bootctl set-oneshot` (an EFI variable, so only on the
+/// running system). Returns what was done.
+///
+/// # Errors
+///
+/// Returns an error if no bootloader is found, it has no one-shot boot
+/// (Limine), or it cannot be set.
+pub fn boot_once(
+    root: &Path,
+    config: Option<&crate::config::BootloaderConfig>,
+    entry: &str
+) -> Result<String> {
+    let entry = entry.trim();
+    if entry.is_empty() || entry.contains(['\n', '\0']) {
+        bail!("'{entry}' is not a boot entry");
+    }
+    let is_id = entry.starts_with(ENTRY_PREFIX) || is_entry_file(entry);
+    let id = if is_id {
+        entry.to_string()
+    } else {
+        entry_id(entry)
+    };
+    let bootloader = detect_bootloader_in(root, config)?;
+    match bootloader.name() {
+        "grub2" => {
+            let env = grub_oneshot_env(root);
+            let existing = fs::read_to_string(&env).unwrap_or_default();
+            let block = grubenv_with(&existing, &[("next_entry", Some(&id))])
+                .ok_or_else(|| anyhow!("{} is full", env.display()))?;
+            if let Some(parent) = env.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&env, block).with_context(|| {
+                format!("Failed to write {}", env.display())
+            })?;
+            Ok(format!(
+                "The next boot starts '{id}' (next_entry in {}).",
+                crate::uki::guest_path(root, &env).display()
+            ))
+        }
+        "systemd-boot" => {
+            if root != Path::new("/") {
+                bail!(
+                    "systemd-boot's one-shot entry is an EFI variable of the \
+                     running machine, not of {}",
+                    root.display()
+                );
+            }
+            let id = if is_entry_file(&id) {
+                id
+            } else if config.is_some_and(|c| c.uki) {
+                format!("{id}.efi")
+            } else {
+                format!("{id}.conf")
+            };
+            let status = Command::new("bootctl")
+                .arg("set-oneshot")
+                .arg(&id)
+                .status()
+                .context("Failed to run bootctl")?;
+            if !status.success() {
+                bail!("bootctl set-oneshot {id} failed");
+            }
+            Ok(format!(
+                "The next boot starts '{id}' (bootctl set-oneshot)."
+            ))
+        }
+        other => bail!("{other} has no one-shot boot entry")
+    }
+}
+
 /// [`detect_bootloader`] for the system under `root`, with the whole
 /// `bootloader({...})` block: `type` (detected when empty), `efi_dir`
 /// (where to look first, and where a new configuration goes) and `timeout`.
@@ -3054,12 +3203,12 @@ mod tests {
         );
         let kernel = format!(
             "menuentry 'ZoiOS 6.12.1' --class gnu-linux --class gnu --class \
-             os --class zoios {{\n    load_video\n    set gfxpayload=keep\n    \
-             insmod gzio\n    insmod part_gpt\n    insmod btrfs\n    search \
-             --no-floppy --fs-uuid --set=root b7d0-/dev/vda2\n    linux \
-             /@{boot}/vmlinuz-6.12.1 root=UUID=b7d0 rootflags=subvol=@ rw \
-             rd.luks=0 quiet splash\n    initrd \
-             /@{boot}/initramfs-6.12.1.img\n}}\n",
+             os --class zoios $menuentry_id_option 'zoios-6.12.1' {{\n    \
+             load_video\n    set gfxpayload=keep\n    insmod gzio\n    insmod \
+             part_gpt\n    insmod btrfs\n    search --no-floppy --fs-uuid \
+             --set=root b7d0-/dev/vda2\n    linux /@{boot}/vmlinuz-6.12.1 \
+             root=UUID=b7d0 rootflags=subvol=@ rw rd.luks=0 quiet splash\n    \
+             initrd /@{boot}/initramfs-6.12.1.img\n}}\n",
             boot = boot.display()
         );
         assert!(menu.contains(&kernel), "{menu}");
@@ -3085,11 +3234,82 @@ mod tests {
             "save_env -f \"${zoi_grubenv}\" boot_success boot_indeterminate",
             "set timeout_style=hidden",
             "load_env -f \"${zoi_grubenv}\" boot_success boot_indeterminate \
-             menu_auto_hide"
+             menu_auto_hide",
+            // The one-shot entry is read from, and cleared in, the same
+            // file GRUB can write (not its own grubenv on btrfs).
+            "load_env -f \"${zoi_grubenv}\" next_entry",
+            "  set default=\"${next_entry}\"\n  set next_entry=\n  save_env \
+             -f \"${zoi_grubenv}\" next_entry"
         ] {
             assert!(menu.contains(line), "{line}\n{menu}");
         }
         assert_eq!(menu.matches('{').count(), menu.matches('}').count());
+        // The saved default comes from there too, with GRUB_DEFAULT=saved.
+        assert!(!menu.contains("saved_entry"), "{menu}");
+        let saved = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("pkgdatadir", &lib)
+            .env("GRUB_DEFAULT", "saved")
+            .output()
+            .expect("sh runs");
+        let menu = String::from_utf8_lossy(&saved.stdout);
+        assert!(
+            menu.contains("load_env -f \"${zoi_grubenv}\" saved_entry"),
+            "{menu}"
+        );
+    }
+
+    #[test]
+    fn kernel_versions_are_not_mistaken_for_entry_files() {
+        assert!(!is_entry_file("6.12.1-1"));
+        assert!(!is_entry_file("zoios-6.12.1-1"));
+        assert!(is_entry_file("zoios-6.12.1-1.conf"));
+        assert!(is_entry_file("zoios-6.12.1-1+3.EFI"));
+    }
+
+    #[test]
+    fn a_one_shot_grub_entry_goes_where_grub_can_clear_it() {
+        let dir = temp_dir();
+        let root = dir.path();
+        fs::create_dir_all(root.join("boot/grub")).expect("grub dir");
+        fs::write(root.join("boot/grub/grub.cfg"), "").expect("grub.cfg");
+        // Without Zoi's boot state: GRUB's own grubenv.
+        assert_eq!(grub_oneshot_env(root), root.join("boot/grub/grubenv"));
+
+        // With it (btrfs /boot): the ESP's.
+        let state = in_root(root, GRUB_BOOT_STATE);
+        fs::create_dir_all(state.parent().expect("parent")).expect("etc");
+        fs::write(
+            &state,
+            "# Written by Zoi\nZOI_GRUBENV=/boot/efi/EFI/zoi/grubenv\n"
+        )
+        .expect("state");
+        let env = root.join("boot/efi/EFI/zoi/grubenv");
+        assert_eq!(grub_oneshot_env(root), env);
+        fs::create_dir_all(env.parent().expect("parent")).expect("esp");
+        fs::write(
+            &env,
+            grubenv_with("", &[("boot_success", Some("1"))]).expect("env")
+        )
+        .expect("env");
+
+        let config = crate::config::BootloaderConfig {
+            boot_type: "grub2".to_string(),
+            ..Default::default()
+        };
+        let done = boot_once(root, Some(&config), "6.12.1-1").expect("once");
+        assert!(done.contains("'zoios-6.12.1-1'"), "{done}");
+        let block = fs::read_to_string(&env).expect("env");
+        assert_eq!(block.len(), 1024);
+        assert!(block.contains("\nboot_success=1\n"), "{block}");
+        assert!(block.contains("\nnext_entry=zoios-6.12.1-1\n"), "{block}");
+
+        // An id is passed as it is.
+        boot_once(root, Some(&config), "zoios-6.11.0").expect("id");
+        let block = fs::read_to_string(&env).expect("env");
+        assert!(block.contains("\nnext_entry=zoios-6.11.0\n"), "{block}");
+        assert!(boot_once(root, Some(&config), "").is_err());
     }
 
     #[test]

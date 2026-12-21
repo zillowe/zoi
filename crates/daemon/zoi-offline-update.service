@@ -1,0 +1,28 @@
+[Unit]
+Description=Install the prepared ZoiOS offline update
+Documentation=man:zoid(8)
+
+# Runs inside system-update.target, the minimal boot systemd enters when
+# /system-update exists (systemd.offline-updates(7)): nothing but sysinit and
+# the bus is up, so no user session can use what is being replaced.
+DefaultDependencies=no
+Requires=sysinit.target dbus.socket
+After=sysinit.target dbus.socket systemd-journald.socket system-update-pre.target
+Before=shutdown.target system-update.target
+
+# The trigger alone is not enough: without a prepared plan there is nothing to
+# install, and zoid would only reboot.
+ConditionPathExists=/var/lib/zoi/offline-update.json
+
+# zoid removes the trigger before installing, so if it crashes or hangs the
+# machine reboots into the normal system instead of into the update again.
+FailureAction=reboot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/zoid offline-update
+# Updates replace large files; the default 90 s would kill a slow one.
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=system-update.target

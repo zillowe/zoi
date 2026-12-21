@@ -28,7 +28,10 @@ pub struct TransactionMetadata {
     pub start_time: String,
     /// The number of distinct package operations (install, uninstall, upgrade)
     /// recorded.
-    pub operation_count: usize
+    pub operation_count: usize,
+    /// The steps after the packages that failed (see
+    /// [`types::Transaction::failed_steps`]).
+    pub failed_steps: Vec<String>
 }
 
 /// Gets the directory where transaction logs are stored.
@@ -58,26 +61,47 @@ fn get_transaction_path(id: &str) -> Result<PathBuf> {
     Ok(history_path)
 }
 
+/// The clock behind transaction ids: a UUID v7 counter that keeps ids
+/// strictly increasing within the process, even for two transactions begun
+/// in the same millisecond (which a random tail would order either way).
+/// The extra sub-millisecond precision orders ids from separate processes
+/// too, down to the clock's resolution.
+static ID_CONTEXT: std::sync::LazyLock<std::sync::Mutex<uuid::ContextV7>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(
+            uuid::ContextV7::new().with_additional_precision()
+        )
+    });
+
+/// A new transaction id: a UUID v7, greater than every id this process
+/// made before (see [`ID_CONTEXT`]).
+fn new_transaction_id() -> String {
+    let now = jiff::Timestamp::now();
+    let seconds = now.as_second().cast_unsigned();
+    let nanos = now.subsec_nanosecond().cast_unsigned();
+    let context = ID_CONTEXT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Uuid::new_v7(Timestamp::from_unix(&*context, seconds, nanos)).to_string()
+}
+
 /// Starts a new package transaction.
 ///
 /// Returns a `Transaction` object with a UUID v7 ID, which provides both
-/// uniqueness and chronological sorting. No log file is written until the
-/// first operation is recorded.
+/// uniqueness and chronological sorting: ids made by one process are
+/// strictly increasing (see [`new_transaction_id`]). No log file is written
+/// until the first operation is recorded.
 ///
 /// # Errors
 ///
 /// Returns an error if the home directory cannot be found.
 pub fn begin() -> Result<types::Transaction> {
     Ok(types::Transaction {
-        id: Uuid::new_v7(Timestamp::from_unix(
-            uuid::NoContext,
-            jiff::Timestamp::now().as_millisecond().cast_unsigned(),
-            0
-        ))
-        .to_string(),
+        id: new_transaction_id(),
         start_time: jiff::Timestamp::now().to_string(),
         operations: Vec::new(),
-        pending: Vec::new()
+        pending: Vec::new(),
+        failed_steps: Vec::new()
     })
 }
 
@@ -279,6 +303,33 @@ pub fn commit(transaction_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Records in `transaction_id`'s log (unfinished or committed) that the
+/// steps `failed` failed after its packages were in place (see
+/// [`types::Transaction::failed_steps`]). A transaction with no log (it
+/// changed nothing) is left alone.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be read or written.
+pub fn record_failed_steps(
+    transaction_id: &str,
+    failed: &[String]
+) -> Result<()> {
+    let path = get_transaction_path(transaction_id)?;
+    if !path.exists() || failed.is_empty() {
+        return Ok(());
+    }
+    let mut transaction: types::Transaction =
+        serde_json::from_str(&fs::read_to_string(&path)?)?;
+    for step in failed {
+        if !transaction.failed_steps.contains(step) {
+            transaction.failed_steps.push(step.clone());
+        }
+    }
+    let content = serde_json::to_string_pretty(&transaction)?;
+    local::write_file_atomic(&path, content.as_bytes())
+}
+
 /// Returns a list of all files modified during a transaction.
 ///
 /// # Errors
@@ -398,7 +449,8 @@ pub fn list_transactions() -> Result<Vec<TransactionMetadata>> {
         transactions.push(TransactionMetadata {
             id: transaction.id,
             start_time: transaction.start_time,
-            operation_count: transaction.operations.len()
+            operation_count: transaction.operations.len(),
+            failed_steps: transaction.failed_steps
         });
     }
 
@@ -1118,6 +1170,17 @@ mod tests {
                 _ => None
             })
             .collect()
+    }
+
+    #[test]
+    fn transaction_ids_strictly_increase() {
+        let ids: Vec<String> =
+            (0..2000).map(|_| new_transaction_id()).collect();
+        for pair in ids.windows(2) {
+            if let [a, b] = pair {
+                assert!(a < b, "{a} !< {b}");
+            }
+        }
     }
 
     #[test]

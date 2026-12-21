@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  The polkit actions zoid checks for its PackageKit interface. The ids are
+  PackageKit's, so desktop frontends and existing polkit rules keep working;
+  the defaults match PackageKit's: an active local user refreshes and
+  updates the system without a password, and installs or removes packages
+  as an administrator.
+-->
+<policyconfig>
+  <vendor>Zoi</vendor>
+  <vendor_url>https://zillowe.qzz.io/zds/zoi</vendor_url>
+  <icon_name>package-x-generic</icon_name>
+
+  <action id="org.freedesktop.packagekit.package-install">
+    <description>Install packages</description>
+    <message>Authentication is required to install packages</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.freedesktop.packagekit.package-install-untrusted">
+    <description>Install packages that are not signed</description>
+    <message>Authentication is required to install packages that are not signed</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.freedesktop.packagekit.package-remove">
+    <description>Remove packages</description>
+    <message>Authentication is required to remove packages</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.freedesktop.packagekit.system-update">
+    <description>Update the system</description>
+    <message>Authentication is required to update the system</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.freedesktop.packagekit.system-sources-refresh">
+    <description>Refresh the package registries</description>
+    <message>Authentication is required to refresh the package registries</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.freedesktop.packagekit.trigger-offline-update">
+    <description>Install updates at the next restart</description>
+    <message>Authentication is required to install updates at the next restart</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.freedesktop.packagekit.clear-offline-update">
+    <description>Clear the prepared offline update</description>
+    <message>Authentication is required to clear the prepared offline update</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

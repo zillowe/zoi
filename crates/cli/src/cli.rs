@@ -657,7 +657,12 @@ enum Commands {
         interactive: bool,
         /// Only update packages installed in this scope
         #[arg(long, value_enum)]
-        scope: Option<InstallScope>
+        scope: Option<InstallScope>,
+        /// Only download and verify the updates' archives into the archive
+        /// cache, installing nothing (for `zoi --offline update --all` later,
+        /// as offline updates do)
+        #[arg(long, requires = "all", conflicts_with = "dry_run")]
+        download_only: bool
     },
 
     /// Installs one or more packages from a name, local file, URL, or git
@@ -828,15 +833,15 @@ enum Commands {
         /// Search for files provided by packages instead of package names
         #[arg(short, long)]
         files: bool,
+        /// With --files, also search the registries' full file lists
+        /// (fetched once, then cached), even when the local database answers
+        #[arg(long, requires = "files")]
+        refresh: bool,
         /// Open results in an interactive TUI
         #[arg(short = 'i', long)]
         interactive: bool,
         /// List each sub-package of a split package (shown as `name:sub`)
         /// instead of one result per package
-        /// With --files, also search the registries' full file lists
-        /// (fetched once, then cached), even when the local database answers
-        #[arg(long, requires = "files")]
-        refresh: bool,
         #[arg(short = 's', long)]
         sub_packages: bool
     },
@@ -1656,23 +1661,27 @@ pub fn run() -> anyhow::Result<()> {
                 plan_json,
                 verbose,
                 interactive,
-                scope
-            } => cmd::update::run_scoped(
-                scope.map(|s| match s {
-                    InstallScope::User => crate::types::Scope::User,
-                    InstallScope::System => crate::types::Scope::System,
-                    InstallScope::Project => crate::types::Scope::Project
-                }),
-                all,
-                &package_names,
-                cli.yes,
-                dry_run,
-                explain,
-                plan_json,
-                verbose,
-                interactive
-            )
-            .map_err(|e| cmd::ux::with_failure_hint("update", e)),
+                scope,
+                download_only
+            } => {
+                cmd::update::set_download_only(download_only);
+                cmd::update::run_scoped(
+                    scope.map(|s| match s {
+                        InstallScope::User => crate::types::Scope::User,
+                        InstallScope::System => crate::types::Scope::System,
+                        InstallScope::Project => crate::types::Scope::Project
+                    }),
+                    all,
+                    &package_names,
+                    cli.yes,
+                    dry_run,
+                    explain,
+                    plan_json,
+                    verbose,
+                    interactive
+                )
+                .map_err(|e| cmd::ux::with_failure_hint("update", e))
+            }
             Commands::Install(args) => args
                 .run_with_plugins(cli.yes, Some(&plugin_manager))
                 .map_err(|e| cmd::ux::with_failure_hint("install", e)),
@@ -1739,6 +1748,7 @@ pub fn run() -> anyhow::Result<()> {
                 tags,
                 sort,
                 files,
+                refresh,
                 interactive,
                 sub_packages
             } => cmd::search::run(
@@ -1748,8 +1758,8 @@ pub fn run() -> anyhow::Result<()> {
                 package_type.as_deref(),
                 tags,
                 &sort,
-                refresh,
                 files,
+                refresh,
                 interactive,
                 sub_packages
             ),
@@ -1759,7 +1769,6 @@ pub fn run() -> anyhow::Result<()> {
                 hook,
                 scope,
                 packages,
-                refresh,
                 run,
                 verbose
             } => {

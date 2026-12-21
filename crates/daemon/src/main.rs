@@ -23,6 +23,7 @@ use zoi_system::client::send_request;
 use zoi_system::generation::GenerationManager;
 use zoi_system::protocol::{Request, Response};
 
+mod offline_update;
 mod packagekit;
 
 // Paths live in `zoi-system` so the daemon, the CLI client and the systemd unit
@@ -39,9 +40,12 @@ struct Cli {
     command: Commands
 }
 
-/// The two things an administrator can ask the daemon binary to do.
+/// What the daemon binary can be asked to do.
 #[derive(Subcommand)]
 enum Commands {
+    /// Install the prepared offline update, then reboot or power off (run by
+    /// zoi-offline-update.service at the boot `/system-update` triggers)
+    OfflineUpdate,
     /// Start the zoid daemon
     Start {
         /// Do not background the process
@@ -64,6 +68,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::OfflineUpdate => offline_update::run()?,
         Commands::Start {
             foreground,
             no_packagekit
@@ -640,11 +645,12 @@ fn rollback_generation(
 
     // Packages are back; the rest of the target's configuration follows.
     let mut problems = Vec::new();
-    match gen_manager.generation_config(target_id) {
+    let root = gen_manager.system_root();
+    let config = gen_manager.generation_config(target_id);
+    match &config {
         Some(config) => {
-            let root = gen_manager.system_root();
             let outcome =
-                zoi_system::apply::apply_configuration(&root, &config, false);
+                zoi_system::apply::apply_configuration(&root, config, false);
             outcome.print();
             notes.extend(
                 outcome
@@ -653,27 +659,31 @@ fn rollback_generation(
                     .filter(|l| !l.starts_with("Error: "))
             );
             problems.extend(outcome.problems());
-            match zoi_system::kernel::regenerate_all_in(
-                &root,
-                &zoi_system::kernel::BootSettings::for_config(&root, &config)
-            ) {
-                Ok(report) => {
-                    report.print();
-                    problems.extend(
-                        report
-                            .errors
-                            .iter()
-                            .map(|e| format!("Boot update failed: {e}"))
-                    );
-                    notes.extend(report.warnings);
-                }
-                Err(e) => problems.push(format!("Boot update failed: {e}"))
-            }
         }
         None => notes.push(format!(
             "generation {target_id} has no saved configuration (it predates \
-             saving one), so only its packages were restored"
+             saving one), so only its packages and boot files were restored"
         ))
+    }
+    // The boot files follow the restored kernel set whatever the
+    // generation saved: the kernels the rollback put back need their
+    // initramfs and entries, and the ones it removed lose theirs.
+    let boot = config.as_ref().map_or_else(
+        || zoi_system::kernel::configured_boot(&root),
+        |config| zoi_system::kernel::BootSettings::for_config(&root, config)
+    );
+    match zoi_system::kernel::regenerate_all_in(&root, &boot) {
+        Ok(report) => {
+            report.print();
+            problems.extend(
+                report
+                    .errors
+                    .iter()
+                    .map(|e| format!("Boot update failed: {e}"))
+            );
+            notes.extend(report.warnings);
+        }
+        Err(e) => problems.push(format!("Boot update failed: {e}"))
     }
 
     let mut message = format!(
@@ -812,6 +822,10 @@ fn apply_system_config(
         }
     }
     problems.extend(hooks.finish());
+    // A kernel pipeline that failed leaves a generation that may not boot.
+    let mut boot_failed = problems
+        .iter()
+        .any(|p| zoi::cmd::post_transaction::is_boot_problem(p));
     let transactions = zoi::cmd::system::new_transactions(&before);
 
     // --- Accounts, settings, services ---
@@ -842,6 +856,7 @@ fn apply_system_config(
     ) {
         Ok(report) => {
             report.print();
+            boot_failed |= !report.errors.is_empty();
             problems.extend(
                 report
                     .errors
@@ -859,7 +874,10 @@ fn apply_system_config(
                 ));
             }
         }
-        Err(e) => problems.push(format!("Boot update failed: {e}"))
+        Err(e) => {
+            boot_failed = true;
+            problems.push(format!("Boot update failed: {e}"));
+        }
     }
 
     // --- Generation ---
@@ -876,6 +894,20 @@ fn apply_system_config(
     };
     if let Err(e) = gen_manager.activate_generation(id) {
         problems.push(format!("Failed to activate new generation {id}: {e}"));
+    }
+    // Recorded (its transactions can be rolled back) but not as a
+    // successful one.
+    if boot_failed {
+        if let Err(e) = gen_manager.mark_boot_failed(id) {
+            notes.push(format!(
+                "could not mark generation {id} as failing to boot: {e}"
+            ));
+        }
+        problems.push(format!(
+            "Generation {id} may not boot: its boot files could not be \
+             regenerated. Fix the cause and run 'zoi system boot regenerate', \
+             or roll back with 'zoi system rollback <id>'."
+        ));
     }
     if let Some(number) = snapshot.number() {
         if let Err(e) = gen_manager.set_snapshot(id, number) {

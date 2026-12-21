@@ -460,7 +460,8 @@ pub fn run(
     if !failed_packages.is_empty() {
         eprintln!("\nError: Uninstallation failed for some packages.");
         eprintln!("\n{} Rolling back changes...", "::".bold().yellow());
-        if let Err(e) = transaction::rollback(&transaction.id) {
+        if let Err(e) = crate::cmd::post_transaction::rollback(&transaction.id)
+        {
             eprintln!("\nCRITICAL: Rollback failed: {e}");
             let transaction_path =
                 crate::pkg::utils::get_user_state_dir().map(|dir| {

@@ -34,7 +34,13 @@ pub struct Generation {
     /// The btrfs snapshot of `/` taken just before this generation was
     /// applied (see [`crate::snapshot`]): the system as the previous
     /// generation left it.
-    pub snapshot: Option<u32>
+    pub snapshot: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Set when the boot files (initramfs, unified kernel images, boot
+    /// entries) could not be regenerated for this generation: its packages
+    /// are in place, but it may not boot. Not a successful generation; a
+    /// rollback from it regenerates the boot files of the restored kernels.
+    pub boot_failed: bool
 }
 
 impl Generation {
@@ -179,7 +185,8 @@ impl GenerationManager {
             transaction_ids,
             pinned: false,
             rolled_back: false,
-            snapshot: None
+            snapshot: None,
+            boot_failed: false
         };
 
         self.write_record(&generation)?;
@@ -263,6 +270,18 @@ impl GenerationManager {
     pub fn mark_rolled_back(&self, id: u32) -> Result<()> {
         let mut generation = self.read_generation(id)?;
         generation.rolled_back = true;
+        self.write_record(&generation)
+    }
+
+    /// Marks generation `id` as one whose boot files could not be
+    /// regenerated (see [`Generation::boot_failed`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record cannot be read or rewritten.
+    pub fn mark_boot_failed(&self, id: u32) -> Result<()> {
+        let mut generation = self.read_generation(id)?;
+        generation.boot_failed = true;
         self.write_record(&generation)
     }
 

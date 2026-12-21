@@ -1561,7 +1561,84 @@ pub fn regenerate_all_in(
         sign_boot_chain_with(&root, boot, key, policy.required, &mut report);
     }
 
+    // The boot setup is this Zoi's now: a later Zoi with a newer one
+    // regenerates it once (see [`boot_setup_outdated`]).
+    if report.errors.is_empty()
+        && let Err(e) = record_boot_setup(&root)
+    {
+        report
+            .warnings
+            .push(format!("Failed to record the boot setup version: {e:#}"));
+    }
+
     Ok(report)
+}
+
+/// The version of the boot setup [`regenerate_all_in`] writes: the
+/// bootloader entries and their names (boot counting), GRUB's script and
+/// boot state (`/etc/zoi/grub-boot-state`, `zoi-grub-boot-success.service`,
+/// the `grubenv` variables), `loader.conf`. Raised whenever a Zoi release
+/// changes any of them, so a machine updated to it gets them even when the
+/// update does not touch a kernel.
+///
+/// 1: boot counting, GRUB's boot state and one-shot entry, menu ids.
+pub const BOOT_SETUP_VERSION: u32 = 1;
+
+/// The file, relative to the system root, recording the
+/// [`BOOT_SETUP_VERSION`] the boot files were last written with.
+pub const BOOT_SETUP_STAMP: &str = "var/lib/zoi/boot-setup-version";
+
+/// The [`BOOT_SETUP_VERSION`] the boot files of the system under `root`
+/// were last written with; `0` when never recorded (written by a Zoi
+/// before the stamp existed).
+#[must_use]
+pub fn recorded_boot_setup(root: &Path) -> u32 {
+    fs::read_to_string(root.join(BOOT_SETUP_STAMP))
+        .ok()
+        .and_then(|content| content.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Records that the boot files of the system under `root` are written with
+/// this Zoi's [`BOOT_SETUP_VERSION`].
+///
+/// # Errors
+///
+/// Returns an error if the stamp cannot be written.
+pub fn record_boot_setup(root: &Path) -> Result<()> {
+    let path = root.join(BOOT_SETUP_STAMP);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create {}", parent.display())
+        })?;
+    }
+    fs::write(&path, format!("{BOOT_SETUP_VERSION}\n"))
+        .with_context(|| format!("Failed to write {}", path.display()))
+}
+
+/// Whether the system under `root` has kernels whose boot files were
+/// written by an older boot setup than this Zoi's ([`BOOT_SETUP_VERSION`]):
+/// the first run of a newer Zoi then regenerates them once, kernel update
+/// or not ([`refresh_boot_setup`]).
+#[must_use]
+pub fn boot_setup_outdated(root: &Path) -> bool {
+    recorded_boot_setup(root) < BOOT_SETUP_VERSION
+        && discover_kernels(root).is_ok_and(|kernels| !kernels.is_empty())
+}
+
+/// Regenerates the boot files of the system under `root` with its
+/// configured boot settings ([`configured_boot`]) when its boot setup is
+/// outdated ([`boot_setup_outdated`]); `None` when it is current.
+#[must_use]
+pub fn refresh_boot_setup(root: &Path) -> Option<Result<SyncReport>> {
+    if !boot_setup_outdated(root) {
+        return None;
+    }
+    println!(
+        "{} Updating the boot setup to this version of Zoi...",
+        "::".bold().blue()
+    );
+    Some(regenerate_all_in(root, &configured_boot(root)))
 }
 
 /// Writes the boot menu of `menu` (the bootable kernels) into
@@ -1825,6 +1902,34 @@ mod tests {
                 .as_ref()
                 .is_some_and(|i| i.ends_with("boot/initramfs-linux.img"))
         );
+    }
+
+    #[test]
+    fn an_older_boot_setup_is_regenerated_once() {
+        // No kernel: nothing to set up (a container, a chroot).
+        let empty = temp_root();
+        assert!(!boot_setup_outdated(empty.path()));
+
+        // Written by a Zoi before the stamp: outdated.
+        let root = seeded_root("6.12.1", "vmlinuz-6.12.1");
+        assert_eq!(recorded_boot_setup(root.path()), 0);
+        assert!(boot_setup_outdated(root.path()));
+
+        // An older stamp is outdated; the current one is not.
+        let stamp = root.path().join(BOOT_SETUP_STAMP);
+        fs::create_dir_all(stamp.parent().expect("parent")).expect("dir");
+        fs::write(&stamp, format!("{}\n", BOOT_SETUP_VERSION - 1))
+            .expect("stamp");
+        assert!(boot_setup_outdated(root.path()));
+        record_boot_setup(root.path()).expect("record");
+        assert_eq!(recorded_boot_setup(root.path()), BOOT_SETUP_VERSION);
+        assert!(!boot_setup_outdated(root.path()));
+        assert!(refresh_boot_setup(root.path()).is_none());
+
+        // A newer Zoi's stamp is left alone by an older one.
+        fs::write(&stamp, format!("{}\n", BOOT_SETUP_VERSION + 1))
+            .expect("stamp");
+        assert!(!boot_setup_outdated(root.path()));
     }
 
     #[test]

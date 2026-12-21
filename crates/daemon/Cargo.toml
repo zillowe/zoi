@@ -30,6 +30,7 @@ clap.workspace = true
 zbus.workspace = true
 async-io.workspace = true
 serde.workspace = true
+jiff.workspace = true
 colored.workspace = true
 
 [dev-dependencies]

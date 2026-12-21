@@ -81,6 +81,27 @@ pub enum SystemSubcommands {
         /// Secure Boot subcommands.
         #[command(subcommand)]
         command: SecureBootSubcommands
+    },
+    /// Regenerate the boot files, or boot an entry once
+    Boot {
+        /// Boot subcommands.
+        #[command(subcommand)]
+        command: BootSubcommands
+    }
+}
+
+/// Commands for the boot files Zoi writes.
+#[derive(Subcommand, Debug)]
+pub enum BootSubcommands {
+    /// Regenerate the boot files: module index, initramfs, unified kernel
+    /// images, bootloader entries (finishes an update whose boot step
+    /// failed)
+    Regenerate,
+    /// Make the next boot (only) start an entry: a kernel version, or a
+    /// bootloader entry id
+    Once {
+        /// Kernel version (6.12.1-1) or entry id (zoios-6.12.1-1)
+        entry: String
     }
 }
 
@@ -804,6 +825,7 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 println!("{} The boot chain is signed.", "Success:".green());
             }
         },
+        SystemSubcommands::Boot { command } => run_boot(command)?,
         SystemSubcommands::Apply { file } => {
             #[cfg(unix)]
             {
@@ -1077,6 +1099,51 @@ pub fn new_transactions(
         .collect()
 }
 
+/// `zoi system boot`: regenerates the boot files, or sets a one-shot boot
+/// entry, for the running system (or `--root`).
+///
+/// # Errors
+///
+/// Returns an error if not run as root, or the boot files could not all be
+/// written.
+fn run_boot(command: BootSubcommands) -> Result<()> {
+    if !zoi_core::utils::is_effective_root() {
+        return Err(anyhow!("changing the boot files needs root"));
+    }
+    let root = zoi_system::kernel::system_root();
+    let boot = zoi_system::kernel::configured_boot(&root);
+    match command {
+        BootSubcommands::Regenerate => {
+            let report = zoi_system::kernel::regenerate_all_in(&root, &boot)?;
+            report.print();
+            if !report.errors.is_empty() {
+                return Err(anyhow!(
+                    "{} step(s) failed: the system may not boot its kernels",
+                    report.errors.len()
+                ));
+            }
+            println!(
+                "{} The boot files are up to date{}.",
+                "Success:".green(),
+                report
+                    .bootloader
+                    .as_deref()
+                    .map(|b| format!(" ({b})"))
+                    .unwrap_or_default()
+            );
+        }
+        BootSubcommands::Once { entry } => {
+            let done = zoi_system::boot::boot_once(
+                &root,
+                boot.bootloader.as_ref(),
+                &entry
+            )?;
+            println!("{} {done}", "Success:".green());
+        }
+    }
+    Ok(())
+}
+
 /// The `zoi system list` table: id, creation time, state (pinned, rolled
 /// back), the transactions behind each generation and its packages.
 #[must_use]
@@ -1097,6 +1164,9 @@ pub fn format_generations(
         }
         if generation.rolled_back {
             state.push("rolled back");
+        }
+        if generation.boot_failed {
+            state.push("boot failed");
         }
         let transactions = generation.transactions();
         let transactions = if transactions.is_empty() {

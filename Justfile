@@ -127,7 +127,13 @@ install:
             if [ -d "/usr/lib/systemd/system" ]; then \
                 sudo install -m 644 "crates/daemon/zoid.service" "/usr/lib/systemd/system/zoid.service"; \
                 sudo install -Dm 644 "crates/daemon/org.freedesktop.PackageKit.conf" "/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf"; \
-                echo "Zoid systemd service and D-Bus policy installed."; \
+                sudo install -m 644 "crates/daemon/zoi-offline-update.service" "/usr/lib/systemd/system/zoi-offline-update.service"; \
+                sudo install -d "/usr/lib/systemd/system/system-update.target.wants"; \
+                sudo ln -sf "../zoi-offline-update.service" "/usr/lib/systemd/system/system-update.target.wants/zoi-offline-update.service"; \
+                if [ ! -e "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy" ]; then \
+                    sudo install -Dm 644 "crates/daemon/org.freedesktop.packagekit.policy" "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy"; \
+                fi; \
+                echo "Zoid systemd services, D-Bus policy and polkit actions installed."; \
                 echo "Run 'sudo systemctl enable --now zoid' to start it at boot."; \
             fi; \
         fi; \
@@ -175,6 +181,11 @@ uninstall:
         sudo systemctl disable --now zoid 2>/dev/null || true; \
         sudo rm -f "/usr/lib/systemd/system/zoid.service"; \
         sudo rm -f "/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf"; \
+        sudo rm -f "/usr/lib/systemd/system/zoi-offline-update.service" \
+            "/usr/lib/systemd/system/system-update.target.wants/zoi-offline-update.service"; \
+        if grep -qs '<vendor>Zoi</vendor>' "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy"; then \
+            sudo rm -f "/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy"; \
+        fi; \
         sudo rm -rf /run/zoid; \
         echo "Zoid systemd service removed."; \
     fi

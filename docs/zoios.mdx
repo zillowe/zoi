@@ -144,6 +144,18 @@ sudo zoi system snapshot rollback 12
 sudo reboot
 ```
 
+### `zoi system boot`
+
+Works on the boot entries of the running system (or of `--root`).
+
+- **`zoi system boot regenerate`**: runs the kernel pipeline again (module index, initramfs, one boot entry per kernel, signatures) for every installed kernel, with the bootloader `system.lua` configures. Use it after a transaction whose boot step failed (see [When the boot step fails](#updates)). Needs root.
+- **`zoi system boot once <entry>`**: makes only the next boot start `<entry>`, a kernel version as `zoi system list` and `/usr/lib/modules` name it (`6.12.1-1`), or an entry id (`zoios-6.12.1-1`, or a systemd-boot file such as `zoios-6.12.1-1.conf`). The boot after it starts the default again. With GRUB it sets `next_entry` in the GRUB environment file the boot state uses (`ZOI_GRUBENV`; see [Bootloaders and Kernels](#bootloaders-and-kernels)), which the boot that uses it clears; with systemd-boot it runs `bootctl set-oneshot`. Limine has no one-shot entry.
+
+```sh
+sudo zoi system boot regenerate
+sudo zoi system boot once 6.12.1-1 && sudo reboot
+```
+
 ### `zoi system secret`
 
 Manage sensitive information like passwords, API keys, and ZoiSEC master keys.
@@ -359,6 +371,77 @@ ZoiOS uses a **Transaction-based** architecture:
 3. **Generations:** A generation is a lightweight record (e.g. `/var/lib/zoi/generations/42/`) of the system state, linked to a specific Zoi package transaction.
 4. **Traditional Management**: Unlike NixOS, ZoiOS installs files directly into the system root (`usrroot`). Rollbacks are performed by sequentially reverting package transactions, providing a traditional FHS experience with declarative safety. On btrfs, [snapshots](#snapshots) of `/` put the whole system back at once.
 
+## Updates
+
+`zoi update --all` (and a desktop's software center, through
+[PackageKit](#offline-updates)) updates a ZoiOS system in a fixed order, so a
+broken update can always be finished or undone:
+
+1. **Zoi itself first.** When the running `zoi` belongs to an installed package
+   with an update (`@core/zoi`, all its sub-packages, `zoid` among them), Zoi
+   updates that package alone, in its own transaction, and then starts the new
+   `zoi` with the same arguments to update the rest: the updates the user already
+   approved, without asking again. A new Zoi is the one that knows the new
+   packages' formats, hooks and trusted keys, which are built into the binary.
+   Not for project packages, `--root`, or `--download-only`.
+2. **The packages**, in one transaction, then the transaction's hooks.
+3. **The boot entries**, as part of that transaction: the
+   [kernel pipeline](#bootloaders-and-kernels) runs for every transaction that
+   touched a kernel or what goes into an initramfs.
+
+**When the boot step fails.** A failed initramfs or boot entry does not undo
+the packages: they are installed and the transaction is committed, marked
+`boot failed` in `zoi transaction list` and `zoi transaction show` (and the
+generation in `zoi system list`). The command then fails with what to do:
+fix the cause and run `sudo zoi system boot regenerate`, or undo the
+transaction with `sudo zoi transaction undo`. Rollbacks (`zoi transaction
+undo`, `zoi rollback`, `zoi system rollback`) run the kernel pipeline again for
+what they put back, so the boot entries follow the kernels.
+
+**Boot setup changes.** A Zoi release can change how boot entries are written
+(the GRUB boot counting, systemd-boot's entry names). The version of the setup
+last written is recorded in `/var/lib/zoi/boot-setup-version`; when a newer Zoi
+finds an older one and kernels are installed, it writes every entry again once,
+after its next system transaction (or `zoi update --all` with nothing to
+update), even when no kernel changed.
+
+**Restarting.** After a system transaction Zoi says whether a reboot is needed:
+a new kernel (found by its module tree, whatever the package is named),
+`linux-firmware`, CPU microcode, `systemd`, `glibc` or D-Bus. When only userspace
+packages that need it changed (systemd, glibc, D-Bus, not the kernel), it
+suggests `systemctl soft-reboot`, which restarts userspace without the
+firmware and kernel. As root on the running system it also writes
+`/run/reboot-required` and the packages to `/run/reboot-required.pkgs`, as
+Debian does, for scripts and monitoring. `zoid` tells PackageKit frontends the
+same with `RequireRestart`, so a desktop offers the restart.
+
+### Offline updates
+
+A desktop can install updates at the next boot instead of on the running
+system, the way GNOME Software and KDE Discover do it ("Restart & Update"),
+through `zoid`'s PackageKit interface:
+
+1. **Prepare.** The frontend asks for the updates with `ONLY_DOWNLOAD`; `zoid`
+   runs `zoi update --all --download-only`, which downloads and verifies every
+   update's archives into the cache and changes nothing, and records what it
+   prepared (`/var/lib/zoi/offline-update.json`, and PackageKit's
+   `/var/lib/PackageKit/prepared-update`).
+2. **Trigger.** "Restart & Update" calls `org.freedesktop.PackageKit.Offline`'s
+   `Trigger("reboot")` (or `"power-off"`), which creates the `/system-update`
+   link and reboots.
+3. **Install.** systemd boots into `system-update.target`
+   ([systemd.offline-updates(7)](https://www.freedesktop.org/software/systemd/man/systemd.offline-updates.html)),
+   where `zoi-offline-update.service` runs `zoid offline-update`: it removes the
+   trigger first (a failed update is not retried at every boot), runs `zoi
+   --offline update` over the cached archives, with Plymouth's update screen
+   showing the progress, records the result for the desktop to show, and
+   reboots or powers off.
+
+Updating packages live (or installing any) drops a prepared update, as it was
+worked out against what was installed then. `pkcon offline-get-prepared`,
+`pkcon offline-trigger`, `pkcon offline-cancel` and `pkcon offline-status` work
+as on other distributions.
+
 ## Snapshots
 
 When `/` is a btrfs subvolume and a snapshots subvolume is mounted at `/.snapshots` (as `zoios-installer` lays out btrfs: `@` at `/`, `@home`, `@log`, `@cache`, and `@snapshots` at `/.snapshots`), ZoiOS snapshots `/` before it changes the system, like snapper does with zypper:
@@ -450,6 +533,20 @@ profiles) hides the menu: systemd-boot gets `timeout menu-hidden` (a key held or
 pressed at start shows it; a failed entry falls back by itself), GRUB gets
 `menu_auto_hide=1` (hidden for a second while the previous boot succeeded, Esc
 or Shift showing it, and shown after a failed one). Limine has no hidden menu.
+
+**Booting a kernel once.** `sudo zoi system boot once <version>` starts that
+kernel at the next boot only (see [`zoi system boot`](#zoi-system-boot)). GRUB's
+entries have ids (`zoios-<version>`), and its one-shot entry is `next_entry` in
+the same environment file as the boot state, cleared by the boot that uses it.
+Do not use `grub-reboot` when `/boot` is on btrfs (or LVM, RAID): it writes
+`/boot/grub/grubenv`, which GRUB can read but not clear there, so every later
+boot would start that entry. Scripts (a CI booting a kernel under test, say) can
+write it themselves:
+
+```sh
+. /etc/zoi/grub-boot-state
+sudo "${ZOI_GRUB_EDITENV:-grub-editenv}" "$ZOI_GRUBENV" set next_entry=zoios-6.12.1-1
+```
 
 <Callout title="Several kernels stay bootable">
   Zoi keeps previous kernels so a bad update is recoverable. Before an upgrade

@@ -28,8 +28,13 @@ pub mod home;
 pub mod kernel;
 /// Mount point.
 pub mod mount;
+/// Offline updates (systemd's `system-update.target`): the files zoid and
+/// `zoi helper offline-update` share.
+pub mod offline;
 /// The `zoid` daemon protocol.
 pub mod protocol;
+/// Whether changed packages need a reboot, and `/run/reboot-required`.
+pub mod reboot;
 /// Machine-local secret handling.
 pub mod secret;
 pub mod secure_boot;

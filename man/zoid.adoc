@@ -13,6 +13,8 @@ zoid - the ZoiOS privileged system daemon
 
 *zoid* *stop*
 
+*zoid* *offline-update*
+
 *zoid* *--help*
 
 *zoid* *--version*
@@ -44,7 +46,8 @@ RemovePackages, UpdatePackages, UpgradeSystem, RefreshCache) is authorized
 with polkit for the calling bus client, using the upstream PackageKit action
 ids (`org.freedesktop.packagekit.package-install`,
 `package-install-untrusted`, `package-remove`, `system-update`,
-`system-sources-refresh`). Callers running as root are allowed without a
+`system-sources-refresh`, and for the Offline interface
+`trigger-offline-update` and `clear-offline-update`). Callers running as root are allowed without a
 polkit check. The PackageKit polkit policy file must be installed, otherwise
 polkit does not know these actions and every non-root request is denied.
 `CanAuthorize` reports the real answer (yes, interactive or no) instead of
@@ -53,8 +56,13 @@ always yes.
 Transaction flags are honoured: with `SIMULATE`, InstallPackages,
 RemovePackages, UpdatePackages, InstallFiles and UpgradeSystem only report
 (as `Packages` signals) what they would install, update or remove, and change
-nothing; `ONLY_DOWNLOAD` is refused with `NOT_SUPPORTED`, because Zoi has no
-separate download step. RemovePackages refuses to remove a package other
+nothing. `ONLY_DOWNLOAD` with UpdatePackages or UpgradeSystem prepares an
+offline update (see *Offline updates*); elsewhere it is refused with
+`NOT_SUPPORTED`, because Zoi downloads without installing only for updates.
+After InstallPackages, UpdatePackages and UpgradeSystem, `RequireRestart`
+(`system`) is emitted for each installed or upgraded package that takes
+effect only after a reboot: a kernel, firmware, microcode, systemd, glibc,
+D-Bus. RemovePackages refuses to remove a package other
 installed packages depend on unless `allow_deps` is set, in which case those
 are removed too; `autoremove` also removes the dependencies nothing needs any
 more. `Cancel` is accepted until *zoi* starts changing the system (the
@@ -74,7 +82,12 @@ DependsOn and RequiredBy. GetOldTransactions answers with no transactions
 `/usr/lib/systemd/system/zoid.service`. Claiming the PackageKit name also
 needs the D-Bus policy
 `/usr/share/dbus-1/system.d/org.freedesktop.PackageKit.conf` (shipped with
-*zoid*), which lets root own the name and anyone call it.
+*zoid*), which lets root own the name and anyone call it. Who may do what is
+polkit's decision, through PackageKit's action ids, which
+`/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy` (shipped with
+*zoid*) declares: an active local user refreshes the registries, updates the
+system and triggers an offline update without a password, and installs or
+removes packages as an administrator.
 
 == Options
 
@@ -102,11 +115,47 @@ needs the D-Bus policy
   non-zero status if the daemon is not running, reports an error, or cannot be
   signalled.
 
+*offline-update*::
+  Install the prepared offline update and reboot or power off, as it was
+  triggered. Run by `zoi-offline-update.service` in `system-update.target`,
+  not by hand (see *Offline updates*).
+
 *-h*, *--help*::
   Show usage and exit.
 
 *-V*, *--version*::
   Print the daemon version and exit.
+
+== Offline updates
+
+*zoid* serves `org.freedesktop.PackageKit.Offline` at
+`/org/freedesktop/PackageKit`, the interface GNOME Software and KDE Discover
+use for "Restart & Update", with the files and formats of PackageKit's own
+offline updates, so *pkcon offline-get-prepared*, *offline-trigger*,
+*offline-cancel* and *offline-status* work too.
+
+. *Prepare*: UpdatePackages or UpgradeSystem with `ONLY_DOWNLOAD` runs *zoi
+  update --all --download-only*, which downloads and verifies the archives of
+  every update into the cache and changes nothing, then records the plan in
+  `/var/lib/zoi/offline-update.json` and the package ids in
+  `/var/lib/PackageKit/prepared-update` (`UpdatePrepared`,
+  `GetPrepared`). Changing packages live afterwards drops it.
+. *Trigger*: `Trigger("reboot")` or `Trigger("power-off")` links
+  `/system-update` to the prepared update and records the action
+  (`UpdateTriggered`, `TriggerAction`); `Cancel` removes the link.
+. *Install*: at the next boot systemd enters `system-update.target`
+  (*systemd.offline-updates*(7)), where `zoi-offline-update.service` runs
+  *zoid offline-update*. It removes `/system-update` before anything else,
+  so a failed or crashed update is not retried at every boot (the unit's
+  `FailureAction=reboot` then boots the normal system), runs *zoi --offline
+  --yes update --scope system* over the cached archives, with Plymouth's
+  update screen showing the progress, writes the outcome to
+  `/var/lib/PackageKit/offline-update-competed` (PackageKit's spelling) for
+  the desktop to show (`ClearResults` removes it), and reboots or powers
+  off.
+
+System upgrades to a new release (`UpgradePrepared`, `TriggerUpgrade`) are
+not supported: ZoiOS is rolling.
 
 == Kernel and boot handling
 
@@ -286,6 +335,29 @@ from orphaning the files in a home directory.
 `/usr/lib/systemd/system/zoid.service`::
   The systemd unit.
 
+`/usr/share/polkit-1/actions/org.freedesktop.packagekit.policy`::
+  The polkit actions *zoid* checks (PackageKit's ids).
+
+`/usr/lib/systemd/system/zoi-offline-update.service`::
+  Installs a triggered offline update; enabled through
+  `system-update.target.wants`.
+
+`/var/lib/zoi/offline-update.json`::
+  The prepared offline update: package ids, sources, whether it is every
+  update, and when it was prepared.
+
+`/var/lib/PackageKit/prepared-update`, `offline-update-action`, `offline-update-competed`, `/system-update`::
+  PackageKit's offline update files: what is prepared, what to do after
+  installing it, the last outcome, and the trigger.
+
+`/var/lib/zoi/boot-setup-version`::
+  The version of the boot entry layout last written. A newer Zoi writes every
+  entry again once when it is older.
+
+`/run/reboot-required`, `/run/reboot-required.pkgs`::
+  Written after a system transaction that needs a reboot, with the packages
+  that need it.
+
 == Signals
 
 *SIGHUP*::
@@ -314,6 +386,12 @@ Stop a running daemon:
 Run without claiming the PackageKit name on a headless system:
 
   zoid start --foreground --no-packagekit
+
+Prepare, trigger and check an offline update from a terminal:
+
+  pkcon update --only-download
+  pkcon offline-trigger
+  pkcon offline-status
 
 == See also
 

@@ -400,13 +400,21 @@ fn ensure_can_write_usrroot(package: &str, scope: types::Scope) -> Result<()> {
 /// still needed because the ownership index is only populated once a package
 /// has been installed at least once, and it is also the only record for a
 /// package installed before this index existed.
+///
+/// Files inside a kernel module tree that Zoi's kernel retention restored
+/// (see [`retained_module_marker`]) are not conflicts: no package owns
+/// them, and the package installing them again is the kernel they came
+/// from. The markers of those trees are returned, for the caller to remove
+/// once the files are in place ([`release_retained_trees`]): the tree is
+/// the package's from then on.
 fn check_and_handle_file_conflicts(
     incoming: &[IncomingFile],
     owned_files: &HashSet<String>,
     package: Option<&InstallingPackage<'_>>,
     yes: bool,
     pb: Option<&indicatif::ProgressBar>
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
+    let mut retained_markers: Vec<PathBuf> = Vec::new();
     let mut stray_files = Vec::new();
     let mut owned_by_others: Vec<FileConflict> = Vec::new();
 
@@ -492,6 +500,12 @@ fn check_and_handle_file_conflicts(
             .unwrap_or_default();
 
         if owners.is_empty() {
+            if let Some(marker) = retained_module_marker(&file.path) {
+                if !retained_markers.contains(&marker) {
+                    retained_markers.push(marker);
+                }
+                continue;
+            }
             stray_files.push(file.path.clone());
         } else {
             owned_by_others.push(FileConflict {
@@ -502,7 +516,7 @@ fn check_and_handle_file_conflicts(
     }
 
     if stray_files.is_empty() && owned_by_others.is_empty() {
-        return Ok(());
+        return Ok(retained_markers);
     }
 
     // The report and the question are printed with every progress bar
@@ -563,8 +577,48 @@ fn check_and_handle_file_conflicts(
         Ok(())
     };
     match pb {
-        Some(pb) => pb.suspend(report_and_confirm),
-        None => report_and_confirm()
+        Some(pb) => pb.suspend(report_and_confirm)?,
+        None => report_and_confirm()?
+    }
+    Ok(retained_markers)
+}
+
+/// The file marking a kernel module tree as restored by Zoi's kernel
+/// retention (`zoi_system::kernel::RETAINED_MARKER`): owned by no package.
+const RETAINED_MARKER: &str = ".zoi-retained";
+
+/// The [`RETAINED_MARKER`] of the module tree `path` is in, when `path` is
+/// inside `…/lib/modules/<version>/` and that tree carries one.
+///
+/// Retention keeps a replaced kernel bootable by putting its module tree
+/// back at `/usr/lib/modules/<version>`; downgrading to exactly that kernel
+/// installs the same files there again.
+fn retained_module_marker(path: &Path) -> Option<PathBuf> {
+    let mut dir = path.parent();
+    while let Some(current) = dir {
+        if current.parent().is_some_and(|p| p.ends_with("lib/modules")) {
+            let marker = current.join(RETAINED_MARKER);
+            return marker.is_file().then_some(marker);
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+/// Removes the retention markers of the module trees an install just
+/// replaced (see [`check_and_handle_file_conflicts`]): the trees belong to
+/// the installed kernel package now, and retention must not prune them.
+fn release_retained_trees(markers: &[PathBuf]) {
+    for marker in markers {
+        if let Err(e) = fs::remove_file(marker)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "{} could not remove {}: {e}",
+                "Warning:".yellow(),
+                marker.display()
+            );
+        }
     }
 }
 
@@ -1094,7 +1148,7 @@ fn run_unpacked(
                 ensure_can_write_usrroot(&metadata.name, scope)?;
                 let root_dest =
                     zoi_core::sysroot::apply_sysroot(PathBuf::from("/"));
-                check_and_handle_file_conflicts(
+                let retained = check_and_handle_file_conflicts(
                     &incoming_files_from_dir(
                         &usrroot_src,
                         &root_dest,
@@ -1106,6 +1160,7 @@ fn run_unpacked(
                     pb
                 )?;
                 place_tree(&usrroot_src, &root_dest, &mut changes)?;
+                release_retained_trees(&retained);
                 for entry in WalkDir::new(&usrroot_src)
                     .into_iter()
                     .filter_map(std::result::Result::ok)
@@ -1129,7 +1184,8 @@ fn run_unpacked(
             if usrhome_src.exists() {
                 let home_dest = zoi_core::utils::get_target_user_home()
                     .ok_or_else(|| anyhow!("Could not find home directory"))?;
-                check_and_handle_file_conflicts(
+                // A home directory holds no kernel module tree.
+                let _ = check_and_handle_file_conflicts(
                     &incoming_files_from_dir(
                         &usrhome_src,
                         &home_dest,
@@ -2120,7 +2176,7 @@ fn extract_pooled_zpa(
     let mut all_entries = incoming.clone();
     all_entries.append(&mut links);
     check_alias_collisions(&all_entries, &metadata.name)?;
-    check_and_handle_file_conflicts(
+    let retained = check_and_handle_file_conflicts(
         &incoming,
         &owned_files,
         Some(&InstallingPackage {
@@ -2317,6 +2373,7 @@ fn extract_pooled_zpa(
         &mut installed_files
     )?;
     changes.commit();
+    release_retained_trees(&retained);
 
     if let Some(p) = pb {
         p.set_position(100);
@@ -2708,6 +2765,48 @@ fn expand_pooled_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retained_module_tree_is_replaceable_by_its_kernel() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let tree = root.path().join("usr/lib/modules/6.12.1-zoi");
+        let kernel_dir = tree.join("kernel/fs");
+        fs::create_dir_all(&kernel_dir).expect("tree");
+        let module = kernel_dir.join("ext4.ko.zst");
+        fs::write(&module, b"module").expect("module");
+        let marker = tree.join(RETAINED_MARKER);
+        fs::write(&marker, b"retained").expect("marker");
+        // Another kernel's tree, not retained: a stray file as before.
+        let other = root.path().join("usr/lib/modules/6.13.0-zoi/modules.dep");
+        fs::create_dir_all(other.parent().expect("parent")).expect("other");
+        fs::write(&other, b"dep").expect("other file");
+
+        assert_eq!(retained_module_marker(&module), Some(marker.clone()));
+        assert_eq!(retained_module_marker(&other), None);
+        assert_eq!(retained_module_marker(&root.path().join("etc/x")), None);
+
+        // Without `--yes`, a stray file would need confirmation; the
+        // retained tree's files go through without one.
+        let incoming = [IncomingFile {
+            tracked: "${usrroot}/usr/lib/modules/6.12.1-zoi/kernel/fs/ext4.ko.\
+                      zst"
+            .to_string(),
+            path: module
+        }];
+        let markers = check_and_handle_file_conflicts(
+            &incoming,
+            &HashSet::new(),
+            None,
+            false,
+            None
+        )
+        .expect("not a conflict");
+        assert_eq!(markers, vec![marker.clone()]);
+
+        release_retained_trees(&markers);
+        assert!(!marker.exists(), "the tree is the package's now");
+        assert!(tree.join("kernel/fs/ext4.ko.zst").is_file());
+    }
 
     /// A pool object holding `content`, placed at `placements`.
     fn object(content: &[u8], placements: Vec<Placement>) -> PoolObject {

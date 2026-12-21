@@ -28,13 +28,21 @@ pub fn list() -> Result<()> {
     table
         .load_style(UTF8_FULL)
         .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(vec!["ID", "Started", "Operations"]);
+        .set_header(vec!["ID", "Started", "Operations", "State"]);
 
     for entry in transactions {
+        // A transaction whose boot files could not be regenerated is not a
+        // successful one, even though its packages are in place.
+        let state = if entry.failed_steps.is_empty() {
+            "ok"
+        } else {
+            "boot failed"
+        };
         table.add_row(vec![
             entry.id,
             entry.start_time,
             entry.operation_count.to_string(),
+            state.to_string(),
         ]);
     }
 
@@ -134,6 +142,21 @@ pub fn show(transaction_id: &str) -> Result<()> {
     );
     println!("Started: {}", transaction.start_time);
     println!("Operations: {}", transaction.operations.len());
+    if !transaction.failed_steps.is_empty() {
+        println!(
+            "{} the steps after its packages failed, so the machine may not \
+             boot them:",
+            "Incomplete:".red().bold()
+        );
+        for step in &transaction.failed_steps {
+            println!("  - {step}");
+        }
+        println!(
+            "  Fix the cause and run `sudo zoi system boot regenerate`, or \
+             undo it with `zoi transaction undo {}`.",
+            transaction.id
+        );
+    }
 
     for (index, operation) in transaction.operations.iter().enumerate() {
         match operation {
@@ -195,7 +218,15 @@ pub fn undo(id: Option<&str>, yes: bool, global_yes: bool) -> Result<()> {
     };
 
     println!("Undoing transaction {transaction_id}...");
-    transaction::rollback(&transaction_id)?;
+    // Also runs the steps after it for what the undo changed back: a
+    // restored kernel gets its initramfs and boot entries again.
+    let problems = crate::cmd::post_transaction::rollback(&transaction_id)?;
+    if !problems.is_empty() {
+        return Err(crate::cmd::post_transaction::failure(
+            "The transaction was undone",
+            &problems
+        ));
+    }
     println!("{}", "Transaction undone successfully.".green());
     Ok(())
 }
