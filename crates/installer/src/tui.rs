@@ -760,10 +760,34 @@ struct Guided<'a> {
     /// Where "Save configuration" writes.
     save_dir: PathBuf,
     /// Where the new system is assembled.
-    target: PathBuf
+    target: PathBuf,
+    /// The user chose the bootloader (or the configuration loaded had
+    /// one): a change of profile or disk no longer replaces it.
+    bootloader_chosen: bool
 }
 
 impl Guided<'_> {
+    /// Sets the default bootloader for the profile and disk
+    /// ([`InstallConfig::default_bootloader`]) when there is none, or
+    /// replaces it unless the user chose it or a layout made by hand was
+    /// checked for it.
+    fn default_bootloader(&mut self) {
+        let keep = self.bootloader_chosen
+            || matches!(self.config.disk, Some(DiskConfig::Manual(_)));
+        if self.config.bootloader.is_none() || !keep {
+            self.config.bootloader =
+                Some(self.config.default_bootloader(self.distro, self.uefi));
+        }
+    }
+
+    /// [`Guided::default_bootloader`] after the profile or encryption
+    /// changed, once there is a bootloader (a disk was chosen).
+    fn refresh_bootloader(&mut self) {
+        if self.config.bootloader.is_some() {
+            self.default_bootloader();
+        }
+    }
+
     /// The menu's items, in order.
     fn items(&self) -> Vec<Item> {
         let mut items = vec![
@@ -1121,6 +1145,8 @@ impl Guided<'_> {
                                 disk.encrypt = false;
                                 disk.unlock = Unlock::Passphrase;
                             }
+                            // A desktop's GRUB, which encryption replaced.
+                            self.refresh_bootloader();
                         }
                     }
                 }
@@ -1219,6 +1245,7 @@ impl Guided<'_> {
                         timeout: Some(3),
                         uki
                     });
+                    self.bootloader_chosen = true;
                 }
             }
             Item::SecureBoot => self.edit_secure_boot(screen)?,
@@ -1307,6 +1334,8 @@ impl Guided<'_> {
                     if let Some(network) = profile.network {
                         self.config.network = Network::from(network);
                     }
+                    // So does its bootloader, unless one was chosen.
+                    self.refresh_bootloader();
                 }
             }
             Item::Network => {
@@ -1710,18 +1739,7 @@ impl Guided<'_> {
         {
             self.config.bootloader = None;
         }
-        if self.config.bootloader.is_none() {
-            self.config.bootloader = Some(BootloaderConfig {
-                kind: if self.uefi {
-                    Bootloader::SystemdBoot
-                } else {
-                    Bootloader::Grub
-                },
-                removable: false,
-                timeout: Some(3),
-                uki: false
-            });
-        }
+        self.default_bootloader();
         Ok(())
     }
 
@@ -1874,16 +1892,8 @@ impl Guided<'_> {
             return Ok(());
         };
         if self.config.bootloader.is_none() {
-            self.config.bootloader = Some(BootloaderConfig {
-                kind: if self.uefi {
-                    Bootloader::SystemdBoot
-                } else {
-                    Bootloader::Grub
-                },
-                removable: false,
-                timeout: Some(3),
-                uki: false
-            });
+            self.config.bootloader =
+                Some(self.config.default_bootloader(self.distro, self.uefi));
         }
         let previous = match &self.config.disk {
             Some(DiskConfig::Manual(m)) if m.device == device => {
@@ -2683,6 +2693,7 @@ pub fn guided(
     {
         config.secure_boot = Some(crate::config::SecureBootSetup::default());
     }
+    let bootloader_chosen = config.bootloader.is_some();
     let mut screen = Screen::open()?;
     let mut guided = Guided {
         distro,
@@ -2691,7 +2702,8 @@ pub fn guided(
         uefi,
         advanced,
         save_dir,
-        target
+        target,
+        bootloader_chosen
     };
     guided.run(&mut screen)
 }
@@ -2754,4 +2766,110 @@ pub fn after_install(distro_name: &str) -> Result<AfterInstall> {
     Ok(picked
         .and_then(|i| choices.get(i))
         .map_or(AfterInstall::Exit, |(choice, _)| *choice))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A whole disk, `encrypt`ed or not.
+    fn whole_disk(encrypt: bool) -> DiskConfig {
+        DiskConfig::WholeDisk(WholeDisk {
+            device: "/dev/vda".to_string(),
+            filesystem: Filesystem::Ext4,
+            separate_home: false,
+            root_size_gib: 40,
+            encrypt,
+            compress: true,
+            lvm: false,
+            unlock: Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None
+        })
+    }
+
+    /// The bootloader the guided installer has for `config` (with one
+    /// `chosen` by the user or not) after the profile changed to `profile`.
+    fn after_profile(
+        distro: &Distro,
+        config: &mut InstallConfig,
+        uefi: bool,
+        chosen: bool,
+        profile: &str
+    ) -> Option<Bootloader> {
+        let mut credentials = Credentials::default();
+        let mut guided = Guided {
+            distro,
+            config,
+            credentials: &mut credentials,
+            uefi,
+            advanced: false,
+            save_dir: PathBuf::new(),
+            target: PathBuf::new(),
+            bootloader_chosen: chosen
+        };
+        // The disk was chosen first: its default is set.
+        guided.default_bootloader();
+        guided.config.profile = profile.to_string();
+        guided.refresh_bootloader();
+        guided.config.bootloader.as_ref().map(|b| b.kind)
+    }
+
+    #[test]
+    fn a_profile_chosen_after_the_disk_sets_its_bootloader() {
+        let distro = Distro::builtin().expect("distro");
+        for (profile, uefi, encrypt, expected) in [
+            ("plasma", true, false, Bootloader::Grub),
+            ("plasma", false, false, Bootloader::Grub),
+            ("gnome", true, true, Bootloader::SystemdBoot),
+            ("gnome", false, true, Bootloader::Limine),
+            ("minimal", true, false, Bootloader::SystemdBoot),
+            ("minimal", false, false, Bootloader::Grub),
+            ("server", true, false, Bootloader::SystemdBoot),
+            ("server", false, false, Bootloader::Grub)
+        ] {
+            let mut config = InstallConfig::defaults(&distro);
+            config.disk = Some(whole_disk(encrypt));
+            // From a desktop back to another profile too.
+            config.profile = "gnome".to_string();
+            assert_eq!(
+                after_profile(&distro, &mut config, uefi, false, profile),
+                Some(expected),
+                "{profile} {uefi} {encrypt}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chosen_bootloader_is_kept() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.disk = Some(whole_disk(false));
+        config.bootloader = Some(BootloaderConfig {
+            kind: Bootloader::SystemdBoot,
+            removable: false,
+            timeout: Some(5),
+            uki: true
+        });
+        assert_eq!(
+            after_profile(&distro, &mut config, true, true, "gnome"),
+            Some(Bootloader::SystemdBoot)
+        );
+        assert!(config.bootloader.as_ref().is_some_and(|b| b.uki));
+        // A layout made by hand keeps the bootloader it was checked for.
+        let mut manual = InstallConfig::defaults(&distro);
+        manual.disk = Some(DiskConfig::Manual(crate::config::ManualLayout {
+            device: "/dev/vda".to_string(),
+            partitions: Vec::new(),
+            encrypt: false,
+            unlock: Unlock::Passphrase,
+            compress: true
+        }));
+        manual.bootloader = config.bootloader.clone();
+        assert_eq!(
+            after_profile(&distro, &mut manual, true, false, "plasma"),
+            Some(Bootloader::SystemdBoot)
+        );
+    }
 }

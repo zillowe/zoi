@@ -672,6 +672,32 @@ impl Bootloader {
             Self::Limine => "Limine"
         }
     }
+
+    /// The bootloader a new system gets unless one is chosen: the
+    /// profile's (`preferred`) when it can boot this machine (`uefi`) and
+    /// disk, otherwise systemd-boot on UEFI and GRUB on BIOS. GRUB cannot
+    /// read the `/boot` inside an `encrypted` disk, which gets systemd-boot
+    /// (UEFI) or Limine (BIOS) instead; Limine cannot share the ESP of the
+    /// systems a new one goes `beside`.
+    #[must_use]
+    pub fn default_for(
+        preferred: Option<Self>,
+        uefi: bool,
+        encrypted: bool,
+        beside: bool
+    ) -> Self {
+        let fits = |kind: Self| match kind {
+            Self::SystemdBoot => uefi,
+            Self::Grub => !encrypted,
+            Self::Limine => !beside
+        };
+        match preferred {
+            Some(kind) if fits(kind) => kind,
+            _ if uefi => Self::SystemdBoot,
+            _ if encrypted => Self::Limine,
+            _ => Self::Grub
+        }
+    }
 }
 
 /// The bootloader and how it is installed.
@@ -858,6 +884,34 @@ impl InstallConfig {
             offline_packages: None,
             secure_boot: None,
             apparmor: None
+        }
+    }
+
+    /// The bootloader the installers set up unless one is chosen:
+    /// [`Bootloader::default_for`] this configuration's profile and disk,
+    /// with a 3 second menu and no unified kernel images.
+    #[must_use]
+    pub fn default_bootloader(
+        &self,
+        distro: &Distro,
+        uefi: bool
+    ) -> BootloaderConfig {
+        let encrypted = match &self.disk {
+            Some(DiskConfig::WholeDisk(d) | DiskConfig::Beside(d)) => d.encrypt,
+            Some(DiskConfig::Manual(m)) => m.encrypt,
+            Some(DiskConfig::PreMounted) | None => false
+        };
+        let kind = Bootloader::default_for(
+            distro.profile(&self.profile).and_then(|p| p.bootloader),
+            uefi,
+            encrypted,
+            matches!(self.disk, Some(DiskConfig::Beside(_)))
+        );
+        BootloaderConfig {
+            kind,
+            removable: false,
+            timeout: Some(3),
+            uki: false
         }
     }
 
@@ -1601,5 +1655,79 @@ mod tests {
         assert!(valid_username("_svc"));
         assert!(!valid_username("Zaid"));
         assert!(!valid_username("1abc"));
+    }
+
+    #[test]
+    fn desktops_default_to_grub_unless_encrypted() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, _) = complete(&distro);
+        let kind = |config: &InstallConfig, uefi| {
+            config.default_bootloader(&distro, uefi).kind
+        };
+        if let Some(DiskConfig::WholeDisk(disk)) = &mut config.disk {
+            disk.encrypt = false;
+        }
+        for (profile, uefi, expected) in [
+            ("plasma", true, Bootloader::Grub),
+            ("plasma", false, Bootloader::Grub),
+            ("gnome", true, Bootloader::Grub),
+            ("gnome", false, Bootloader::Grub),
+            ("minimal", true, Bootloader::SystemdBoot),
+            ("minimal", false, Bootloader::Grub),
+            ("server", true, Bootloader::SystemdBoot),
+            ("server", false, Bootloader::Grub)
+        ] {
+            config.profile = profile.to_string();
+            assert_eq!(kind(&config, uefi), expected, "{profile} {uefi}");
+        }
+        // GRUB cannot read /boot inside an encrypted disk.
+        if let Some(DiskConfig::WholeDisk(disk)) = &mut config.disk {
+            disk.encrypt = true;
+        }
+        config.profile = "gnome".to_string();
+        assert_eq!(kind(&config, true), Bootloader::SystemdBoot);
+        assert_eq!(kind(&config, false), Bootloader::Limine);
+        let default = config.default_bootloader(&distro, true);
+        assert_eq!(default.timeout, Some(3));
+        assert!(!default.uki && !default.removable);
+    }
+
+    #[test]
+    fn a_profile_bootloader_yields_to_the_machine() {
+        // systemd-boot needs UEFI; Limine cannot share another's ESP.
+        let boot = Some(Bootloader::SystemdBoot);
+        assert_eq!(
+            Bootloader::default_for(boot, false, false, false),
+            Bootloader::Grub
+        );
+        assert_eq!(
+            Bootloader::default_for(boot, true, true, false),
+            Bootloader::SystemdBoot
+        );
+        let limine = Some(Bootloader::Limine);
+        assert_eq!(
+            Bootloader::default_for(limine, true, false, true),
+            Bootloader::SystemdBoot
+        );
+        assert_eq!(
+            Bootloader::default_for(limine, false, false, false),
+            Bootloader::Limine
+        );
+        assert_eq!(
+            Bootloader::default_for(None, true, false, true),
+            Bootloader::SystemdBoot
+        );
+    }
+
+    #[test]
+    fn a_profile_bootloader_reads_and_writes() {
+        let yaml = "name: X\nid: x\nprofiles:\n  - name: d\n    bootloader: \
+                    systemd-boot\n  - name: e\n";
+        let distro = Distro::parse(yaml).expect("parses");
+        let profile = distro.profile("d").expect("d");
+        assert_eq!(profile.bootloader, Some(Bootloader::SystemdBoot));
+        let text =
+            serde_yaml::to_string(&distro.profile("e")).expect("serializes");
+        assert!(!text.contains("bootloader"), "{text}");
     }
 }

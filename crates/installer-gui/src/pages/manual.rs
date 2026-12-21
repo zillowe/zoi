@@ -41,14 +41,16 @@ fn use_value(mount: Option<ManualMount>) -> String {
 impl Installer {
     /// The bootloader the layout is checked for.
     fn manual_bootloader(&self) -> Bootloader {
-        self.draft
-            .as_ref()
-            .and_then(|d| d.config.bootloader.as_ref().map(|b| b.kind))
-            .unwrap_or(if self.facts.uefi {
-                Bootloader::SystemdBoot
-            } else {
-                Bootloader::Grub
-            })
+        self.draft.as_ref().map_or(Bootloader::SystemdBoot, |d| {
+            d.config.bootloader.as_ref().map_or_else(
+                || {
+                    d.config
+                        .default_bootloader(self.distro(), self.facts.uefi)
+                        .kind
+                },
+                |b| b.kind
+            )
+        })
     }
 
     /// Sets up the manual page: reads the disk and gives its partitions

@@ -211,7 +211,10 @@ pub struct Installer {
     /// The disk chosen to partition by hand, for the manual page.
     pub pending_device: Option<String>,
     /// The partition table changed (cfdisk closed): read it again.
-    pub reread_pending: bool
+    pub reread_pending: bool,
+    /// The user chose the bootloader (or the configuration loaded had
+    /// one): a change of profile or disk no longer replaces it.
+    pub bootloader_chosen: bool
 }
 
 impl Installer {
@@ -231,6 +234,7 @@ impl Installer {
         };
         let status = (facts.status)();
         let language = crate::lang::split(&config.locale).0.to_string();
+        let bootloader_chosen = config.bootloader.is_some();
         let mut installer = Self {
             options: Arc::new(options),
             facts,
@@ -252,7 +256,8 @@ impl Installer {
             subscriptions: Vec::new(),
             terminal_open: false,
             pending_device: None,
-            reread_pending: false
+            reread_pending: false,
+            bootloader_chosen
         };
         if installer.screen == Screen::Welcome {
             installer.open_welcome(window, cx);
@@ -659,6 +664,9 @@ impl Installer {
                 if let Some(draft) = self.draft.take() {
                     self.config = draft.config;
                     self.credentials = draft.credentials;
+                }
+                if page == Page::Bootloader {
+                    self.bootloader_chosen = true;
                 }
                 self.open_hub(cx);
             }

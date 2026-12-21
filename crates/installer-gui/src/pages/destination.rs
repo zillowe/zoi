@@ -1171,14 +1171,22 @@ impl Installer {
             .iter()
             .find(|d| &d.disk.path == device)
             .map_or(0, |d| d.disk.size >> 20);
+        // The bootloader Done keeps or sets (see default_bootloader).
         let bootloader = self
             .draft
             .as_ref()
+            .filter(|_| self.bootloader_chosen)
             .and_then(|d| d.config.bootloader.as_ref().map(|b| b.kind))
-            .unwrap_or(if self.facts.uefi {
-                Bootloader::SystemdBoot
-            } else {
-                Bootloader::Grub
+            .unwrap_or_else(|| {
+                Bootloader::default_for(
+                    self.draft
+                        .as_ref()
+                        .and_then(|d| self.distro().profile(&d.config.profile))
+                        .and_then(|p| p.bootloader),
+                    self.facts.uefi,
+                    ui.encrypt,
+                    ui.mode == DiskMode::Beside
+                )
             });
         let whole = self.whole_disk_of(ui, 40);
         let fs = ui.filesystem.name();
@@ -1480,31 +1488,33 @@ impl Installer {
         Ok(None)
     }
 
-    /// Chooses the bootloader the TUI chooses with a disk, when none is:
-    /// systemd-boot on UEFI, GRUB on BIOS (Limine with encryption).
+    /// Sets the default bootloader for the profile and disk, as the TUI
+    /// does ([`zoios_installer::config::InstallConfig::default_bootloader`]),
+    /// when there is none, or replaces it unless the user chose it or a
+    /// layout made by hand was checked for it.
     pub fn default_bootloader(&mut self) {
         let uefi = self.facts.uefi;
-        if let Some(draft) = &mut self.draft
-            && draft.config.bootloader.is_none()
+        let chosen = self.bootloader_chosen;
+        let distro = &self.options.distro;
+        if let Some(draft) = &mut self.draft {
+            let keep = chosen
+                || matches!(draft.config.disk, Some(DiskConfig::Manual(_)));
+            if draft.config.bootloader.is_none() || !keep {
+                draft.config.bootloader =
+                    Some(draft.config.default_bootloader(distro, uefi));
+            }
+        }
+    }
+
+    /// [`Installer::default_bootloader`] after the profile or encryption
+    /// changed, once there is a bootloader (a disk was chosen).
+    pub fn refresh_bootloader(&mut self) {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.config.bootloader.is_some())
         {
-            let encrypted = draft
-                .config
-                .disk
-                .as_ref()
-                .and_then(DiskConfig::layout)
-                .is_some_and(|d| d.encrypt);
-            draft.config.bootloader = Some(BootloaderConfig {
-                kind: if uefi {
-                    Bootloader::SystemdBoot
-                } else if encrypted {
-                    Bootloader::Limine
-                } else {
-                    Bootloader::Grub
-                },
-                removable: false,
-                timeout: Some(3),
-                uki: false
-            });
+            self.default_bootloader();
         }
     }
 
@@ -1625,6 +1635,8 @@ impl Installer {
         } else {
             draft.credentials.encryption_password = None;
         }
+        // A desktop's GRUB, which encryption replaced, comes back.
+        self.refresh_bootloader();
         Ok(())
     }
 }

@@ -90,7 +90,13 @@ pub struct Profile {
     /// seconds). `hidden` shows it on a key press, and after a boot that
     /// failed: `bootloader({ menu = "hidden" })`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub boot_menu: Option<zoi_system::config::BootMenu>
+    pub boot_menu: Option<zoi_system::config::BootMenu>,
+    /// The bootloader its systems get unless the user chooses one
+    /// (`systemd-boot`, `grub` or `limine`; unset: systemd-boot on UEFI,
+    /// GRUB on BIOS). It yields when it cannot boot the machine or disk:
+    /// see [`crate::config::Bootloader::default_for`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootloader: Option<crate::config::Bootloader>
 }
 
 impl Profile {
@@ -387,11 +393,17 @@ mod tests {
                 ]
             );
             assert!(profile.hides_boot_menu(), "{name}");
+            assert_eq!(
+                profile.bootloader,
+                Some(crate::config::Bootloader::Grub),
+                "{name}"
+            );
         }
         for name in ["minimal", "server", "development"] {
             let profile = distro.profile(name).expect("profile");
             assert!(profile.kernel_params.is_empty(), "{name}");
             assert!(!profile.hides_boot_menu(), "{name}");
+            assert_eq!(profile.bootloader, None, "{name}");
         }
         let params = crate::boot::with_profile_params(
             "root=UUID=x quiet rw",

@@ -44,12 +44,17 @@ profiles:
   # network choice enables, resolving names through systemd-resolved;
   # chrony keeps the clock (with NTS), kmscon runs on the virtual consoles,
   # Avahi resolves .local names, and firewalld guards them with the
-  # parlex-desktop zone (Fedora Workstation's rules).
+  # parlex-desktop zone (Fedora Workstation's rules). They boot with GRUB,
+  # themed by parlex-desktop's Parlex GRUB theme, unless the disk is
+  # encrypted (GRUB cannot read /boot inside it): then systemd-boot on
+  # UEFI and Limine on BIOS. The other profiles use systemd-boot on UEFI
+  # and GRUB on BIOS.
   - name: plasma
     description: The KDE Plasma desktop, with LibreOffice and KDE's applications
     network: networkmanager
     kernel_params: [quiet, splash, loglevel=3, rd.udev.log_level=3, systemd.show_status=auto, vt.global_cursor_default=0]
     boot_menu: hidden
+    bootloader: grub
     packages:
       - "@main/parlex-desktop:plasma"
     services:
@@ -71,6 +76,7 @@ profiles:
     network: networkmanager
     kernel_params: [quiet, splash, loglevel=3, rd.udev.log_level=3, systemd.show_status=auto, vt.global_cursor_default=0]
     boot_menu: hidden
+    bootloader: grub
     packages:
       - "@main/parlex-desktop:gnome"
     services:

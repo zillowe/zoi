@@ -403,6 +403,10 @@ impl Installer {
             }
             _ => {}
         }
+        // A profile's bootloader (a desktop's GRUB) replaces the default.
+        if page == Page::Profile {
+            self.refresh_bootloader();
+        }
         Ok(())
     }
 }
