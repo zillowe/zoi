@@ -1389,8 +1389,7 @@ impl Guided<'_> {
             Item::Ntp => {
                 self.config.ntp = confirm(
                     screen,
-                    "Synchronise the clock over the network \
-                     (systemd-timesyncd)?"
+                    "Synchronise the clock over the network (NTP)?"
                 )?;
             }
             Item::Firmware => {
