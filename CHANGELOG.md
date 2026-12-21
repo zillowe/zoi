@@ -4,6 +4,70 @@ You can install any of these versions: `zoi upgrade --tag --force <tag>`
 
 To install Zoi: `curl -fsSL https://zillowe.pages.dev/scripts/zoi/install.sh | bash`, [more installation methods](./INSTALL.md).
 
+## [Prod. Release 1.38.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.38.0) - 2026-12-21
+
+### ✨ Features
+
+- [`e1d05d71`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e1d05d71a391debd8b002580b3ed3eaec28cb9d4) *(installer)* Desktop profiles default to GRUB
+- [`32f2c4cd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/32f2c4cdf3c7e2586e6cef52ce1dc5db1c59c685) *(update)* Reliable updates, offline updates and reboot hints
+- [`6ba10610`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6ba106108f2572dd992d90400308b6dde3cd3722) *(sync)* Search local data before fetching file lists, and cache fetched lists
+- [`b0f42997`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/b0f429974e4cae8ec9bbc09dcbebcde68c003367) *(system)* Reliable kernel fallback, boot counting and a quiet desktop boot
+- [`82378f51`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/82378f512207a3c861965dc1844ad788f838eec8) *(installer-gui)* Show the live image's build when its os-release has no VERSION
+- [`969b34aa`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/969b34aa0f311effd204b7c30feed69526e0bfbf) *(installer-gui)* Finish the graphical installer
+- [`71e11b39`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/71e11b399b5720b845afb19cb443260a7bcf1a9b) *(installer-gui)* Build, run and test it from the Justfile and configure, outside CI's checks and releases
+- [`09ee6ecd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/09ee6ecdac5c2382ad228b0ae479e9aecfbf474e) *(installer-gui)* Add a work-in-progress graphical installer, outside the workspace for now
+- [`5da2c4c9`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/5da2c4c983acb9a95b169eeef337eed15d343357) *(installer)* Add the Plasma and GNOME profiles, and let profiles choose the network
+- [`515fe919`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/515fe91931b4f13c57eab3df306afe828bdc4bd1) *(installer)* Report the installation's progress through a sink, for other front ends
+
+### 🛡️ Dependencies
+
+- [`a830fbbf`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/a830fbbf77109bc3c463f1037b1320757cd10560) Update
+
+### 🩹 Bug Fixes
+
+- [`56641b16`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/56641b16c1d2726d8c3256fbd689f562b47293fe) *(installer)* Stop naming systemd-timesyncd in the NTP question, as desktops use chrony
+- [`be8a449e`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/be8a449e31fb935770f9fb611137de0afd4e5e21) *(ci)* Accept the 0BSD license
+- [`0e3047dd`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/0e3047dd2561872fc15053639a6649bdadbb9013) *(system)* Join users to wheel only when system.lua declares it
+- [`be038e1d`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/be038e1d7b685573a421a6823e8eabf3701414ff) *(installer)* Publish zoios-installer to crates.io
+- [`953d4279`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/953d4279baab478aff1f54732db3279e33d2d996) *(system)* Title boot entries with the system's name, keeping their spaces
+- [`071cf4d6`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/071cf4d6df84781892e45885793d4917fa279abb) *(system)* Pick the installed NTP service, and keep systemd-resolved while NetworkManager uses it
+
+## [Prod. Release 1.37.4](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.37.4) - 2026-12-19
+
+### ✨ Features
+
+- [`9c74bd11`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9c74bd11f4026c59843f8e7b8d10f09d3cb6bd0f) *(package)* Verify Minisign signatures on recipe sources
+
+### 🩹 Bug Fixes
+
+- [`43f749e5`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/43f749e5d20ffd159b7a0299b81ceb2459acad91) *(system)* Give users subordinate ID ranges, so rootless podman works
+
+## [Prod. Release 1.37.3](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.37.3) - 2026-12-18
+
+### ✨ Features
+
+- [`001e1e8b`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/001e1e8b00153b9ded0f28dad364a239e865b9f0) *(sync)* Install the AppStream catalog a registry publishes, for software centers
+
+### 🩹 Bug Fixes
+
+- [`e47ebdf0`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/e47ebdf0bf9ed8daa3c74bf8c3d68f59ac8a703a) *(daemon)* Give PackageKit 1 ids that name sub-packages, so software centers match AppStream apps
+
+## [Prod. Release 1.37.2](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.37.2) - 2026-12-18
+
+### ✨ Features
+
+- [`6861c903`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/6861c9034ea3af6500e973a78fbdd2b59a72c17f) *(core)* Let a recipe ask its CI build job for a longer timeout
+
+## [Prod. Release 1.37.1](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.37.1) - 2026-12-18
+
+### ✨ Features
+
+- [`f55cc620`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/f55cc620338fb19af7878fab526fb7b8c86c6975) *(show)* List each sub-package with its commands and mark the default ones
+
+### 🩹 Bug Fixes
+
+- [`9ae9e881`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/commit/9ae9e8818fb46f0f277db3e370017a70c2ecc00d) *(installer)* Leave AppArmor off when its default packages are not in the registries
+
 ## [Prod. Release 1.37.0](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases/Prod-Release-1.37.0) - 2026-12-18
 
 ### ✨ Features
