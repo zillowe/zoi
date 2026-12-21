@@ -400,8 +400,9 @@ impl SystemdBoot {
         })?;
         for (version, image) in images {
             let content = format!(
-                "title ZoiOS_{version}\nsort-key {KERNEL_SORT_KEY}\nversion \
+                "title {} {version}\nsort-key {KERNEL_SORT_KEY}\nversion \
                  {version}\nefi {}\n",
+                os_name(&self.root),
                 path_on_its_filesystem_in(&self.root, image).display()
             );
             self.write_entry(&format!("{ENTRY_PREFIX}{version}"), &content)?;
@@ -577,11 +578,11 @@ impl BootloaderManager for SystemdBoot {
         let mut installed = Vec::new();
 
         for entry in entries {
-            let label = entry
-                .label
-                .clone()
-                .unwrap_or_else(|| format!("ZoiOS {}", entry.version));
-            let title = label.replace(' ', "_");
+            // The system's name and the kernel's version, as written
+            // (systemd-boot shows a title's spaces).
+            let title = entry.label.clone().unwrap_or_else(|| {
+                format!("{} {}", os_name(&self.root), entry.version)
+            });
 
             // `version` is required by bootctl and is what
             // `systemctl reboot --boot-loader-entry=zoios-<version>.conf`
@@ -644,7 +645,7 @@ impl BootloaderManager for SystemdBoot {
             let content = format!(
                 "title {}\nsort-key {SNAPSHOT_SORT_KEY}\nversion \
                  snapshot-{}\nlinux {}\ninitrd {}\noptions {options}\n",
-                entry.label.replace(' ', "_"),
+                entry.label,
                 entry.number,
                 entry.kernel.display(),
                 entry.initrd.display()
@@ -2331,6 +2332,40 @@ mod tests {
             initrd: PathBuf::from(format!("/boot/initramfs-{version}.img")),
             cmdline: "quiet rw".to_string(),
             label: None
+        }
+    }
+
+    /// Titles name the system (its os-release `NAME`) and keep their
+    /// spaces, labelled or not.
+    #[test]
+    fn systemd_boot_titles_name_the_system_with_spaces() {
+        let dir = temp_dir();
+        let root = dir.path();
+        fs::create_dir_all(root.join("boot/loader")).expect("esp");
+        fs::create_dir_all(root.join("etc")).expect("etc");
+        fs::write(root.join("etc/os-release"), "NAME=\"Parlex Linux\"\n")
+            .expect("os-release");
+        let config = crate::config::BootloaderConfig {
+            boot_type: "systemd-boot".to_string(),
+            ..Default::default()
+        };
+        let manager =
+            detect_bootloader_in(root, Some(&config)).expect("systemd-boot");
+        let mut labelled = entry("6.12.2");
+        labelled.label = Some("Parlex Linux 6.12.2".to_string());
+        manager
+            .install_entries(&[entry("6.12.1"), labelled])
+            .expect("written");
+        for version in ["6.12.1", "6.12.2"] {
+            let text =
+                fs::read_to_string(root.join(format!(
+                    "boot/loader/entries/zoios-{version}+3.conf"
+                )))
+                .expect("entry");
+            assert!(
+                text.starts_with(&format!("title Parlex Linux {version}\n")),
+                "{text}"
+            );
         }
     }
 
