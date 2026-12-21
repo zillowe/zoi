@@ -1537,8 +1537,9 @@ fn invalidate_offline_update() {
 }
 
 /// Removes the packages `ids` name and, with `allow_deps`, the packages
-/// depending on them (see [`removal_plan`]); with `autoremove`, also the
-/// dependencies nothing needs any more (`zoi uninstall --recursive`).
+/// depending on them (see [`removal_plan`]). The dependencies nothing needs
+/// any more go too when `autoremove` is set (`zoi uninstall --recursive`),
+/// else when the `clean_requirements_on_remove` setting is on (the default).
 fn do_remove(
     ids: &[String],
     allow_deps: bool,

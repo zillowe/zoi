@@ -2092,6 +2092,12 @@ pub struct Config {
     /// `zoi_core::autodeps`). `ZOI_STRICT_AUTO_DEPS=1` turns it on too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_auto_deps: bool,
+    /// Whether `zoi uninstall` also removes the packages installed as
+    /// dependencies that nothing installed needs any more (dnf's
+    /// `clean_requirements_on_remove`). On by default; `--keep-deps` keeps
+    /// them for one uninstall, and `zoi autoremove` removes them later.
+    #[serde(default = "default_clean_requirements_on_remove")]
+    pub clean_requirements_on_remove: bool,
     /// The list of directories where packages are stored.
     #[serde(default)]
     pub pkg_dirs: Vec<String>,
@@ -2167,6 +2173,11 @@ fn default_kernel_retention() -> u32 {
     3
 }
 
+/// Default for removing unneeded dependencies on uninstall.
+fn default_clean_requirements_on_remove() -> bool {
+    true
+}
+
 /// Default rollback enabled status.
 fn default_rollback_enabled() -> bool {
     true
@@ -2193,6 +2204,7 @@ impl Default for Config {
             max_resolution_depth: None,
             offline_mode: false,
             strict_auto_deps: false,
+            clean_requirements_on_remove: true,
             pkg_dirs: Vec::new(),
             cache_mirrors: Vec::new(),
             versions: HashMap::new(),

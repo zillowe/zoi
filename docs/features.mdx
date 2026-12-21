@@ -1037,7 +1037,10 @@ If multiple installed packages match the same name, Zoi will prompt you to choos
 With no scope flag, the scope is resolved the same way `zoi install` resolves it: a directory containing a `zoi.lua` uses the project scope, otherwise the user scope.
 
 - `--save`: Remove the package from the project's `zoi.lua`. Only applies to project-scoped uninstalls. Works with both plain entries and keyed entries such as `["@core/fzf"] = { version = "0.44.1" }`. Removing a base package also removes its sub-package entries; removing `name:sub` removes only that sub-package.
-- `-r`, `--recursive`: Recursively remove dependencies that are no longer needed: those installed as dependencies that no installed package outside the removal still needs (by its install manifest or the dependency's store links). What the registry says depends on a package does not count. Dependents are removed before their dependencies.
+By default an uninstall also removes the dependencies nothing needs any more, as dnf's `clean_requirements_on_remove` does: packages installed as dependencies that no installed package outside the removal still needs (by its install manifest or the dependency's store links), recursively. What the registry says depends on a package does not count, and packages you installed yourself are never removed this way. If `pkg1` needs `lib1` and `pkg2` needs `lib1` and `lib2`, uninstalling `pkg2` removes `lib2` and keeps `lib1`. Dependents are removed before their dependencies. Set [`clean_requirements_on_remove: false`](/docs/zds/zoi/config) to keep them unless asked, and run `zoi autoremove` to remove them later.
+
+- `-r`, `--recursive`: Remove the dependencies nothing needs any more, even when `clean_requirements_on_remove` is off.
+- `--keep-deps` (alias `--noautoremove`): Keep them this time.
 - `--explain`: Show uninstall reasoning and reverse-dependency impact.
 - `--dry-run`: Do not actually uninstall, just show what would be done.
 - `--plan-json`: Emit machine-readable uninstall plan JSON (requires `--dry-run`).

@@ -208,6 +208,14 @@ Whether a [detected dependency](/docs/zds/zoi/creating-packages#automatic-depend
 - **Default:** `false`
 - **Example:** `strict_auto_deps: true`
 
+### `clean_requirements_on_remove`
+
+Whether `zoi uninstall` also removes the packages that were installed as dependencies and that nothing installed needs any more, as dnf's setting of the same name does. Packages you installed yourself are never removed this way, and a dependency another installed package still needs stays. When off, `zoi uninstall --recursive` removes them for one uninstall and `zoi autoremove` removes them all later; when on, `--keep-deps` keeps them for one uninstall.
+
+- **Type:** `boolean`
+- **Default:** `true`
+- **Example:** `clean_requirements_on_remove: false`
+
 ### `versions`
 
 A map of binary names to their preferred global versions. This is used by Zoi's intelligent shims to resolve which version of a tool to execute when multiple versions are installed and no project-specific version is defined.

@@ -578,6 +578,17 @@ fn read_config_uncached() -> Result<Config> {
         merged_cfg.strict_auto_deps = system_cfg.strict_auto_deps;
     }
 
+    if project_val.get("clean_requirements_on_remove").is_some() {
+        merged_cfg.clean_requirements_on_remove =
+            project_cfg.clean_requirements_on_remove;
+    } else if user_val.get("clean_requirements_on_remove").is_some() {
+        merged_cfg.clean_requirements_on_remove =
+            user_cfg.clean_requirements_on_remove;
+    } else {
+        merged_cfg.clean_requirements_on_remove =
+            system_cfg.clean_requirements_on_remove;
+    }
+
     if project_val
         .get("policy")
         .and_then(|p| p.get("advisory_enforcement_unoverridable"))

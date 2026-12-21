@@ -522,3 +522,86 @@ fn test_uninstall_removes_staged_completion_links() {
         .expect("unwrap failed");
     assert!(fs::symlink_metadata(links.join("_other")).is_ok());
 }
+
+/// Stages `name` 1.0.0 in the user store, installed for `reason`, needing
+/// the packages `deps` names.
+fn stage_with_deps(
+    name: &str,
+    reason: types::InstallReason,
+    deps: &[&str],
+    root: &Path
+) {
+    let mut manifest = sample_manifest(name, "core");
+    manifest.reason = reason;
+    manifest.installed_dependencies = deps
+        .iter()
+        .map(|dep| format!("zoi:#local@core/{dep}@1.0.0"))
+        .collect();
+    local::write_manifest(&manifest).expect("unwrap failed");
+    let source = root.join(format!("{name}.pkg.lua"));
+    write_package_source(&source, name, "core", "1.0.0", None);
+    local::persist_package_source(&manifest, &source).expect("unwrap failed");
+}
+
+/// Installs `pkg1` (needing `lib1`) and `pkg2` (needing `lib1` and `lib2`),
+/// then uninstalls `pkg2` with `keep_deps`.
+fn uninstall_pkg2_beside_pkg1(keep_deps: bool) {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("unwrap failed");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", &root);
+    ctx.set_env_var("ZOI_DB_DIR", root.join("db"));
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let dependency = |parent: &str| types::InstallReason::Dependency {
+        parent: format!("#local@core/{parent}@1.0.0")
+    };
+    stage_with_deps("lib1", dependency("pkg1"), &[], &root);
+    stage_with_deps("lib2", dependency("pkg2"), &[], &root);
+    stage_with_deps("pkg1", types::InstallReason::Direct, &["lib1"], &root);
+    stage_with_deps(
+        "pkg2",
+        types::InstallReason::Direct,
+        &["lib1", "lib2"],
+        &root
+    );
+
+    cmd::uninstall::args::UninstallArgs {
+        packages: vec!["pkg2".to_string()],
+        scope: Some(InstallScope::User),
+        local: false,
+        global: false,
+        save: false,
+        recursive: false,
+        keep_deps,
+        dry_run: false,
+        explain: false,
+        plan_json: false
+    }
+    .run_with_plugins(true, None)
+    .expect("unwrap failed");
+
+    let installed = |name: &str| {
+        local::is_package_installed(name, None, None, types::Scope::User)
+            .expect("unwrap failed")
+            .is_some()
+    };
+    assert!(!installed("pkg2"), "pkg2 should be removed");
+    assert!(installed("pkg1"), "pkg1 was not asked for");
+    assert!(installed("lib1"), "pkg1 still needs lib1");
+    assert_eq!(
+        installed("lib2"),
+        keep_deps,
+        "lib2 goes with pkg2 unless --keep-deps"
+    );
+}
+
+#[test]
+fn test_uninstall_removes_dependencies_nothing_else_needs_by_default() {
+    uninstall_pkg2_beside_pkg1(false);
+}
+
+#[test]
+fn test_uninstall_keep_deps_leaves_unneeded_dependencies() {
+    uninstall_pkg2_beside_pkg1(true);
+}

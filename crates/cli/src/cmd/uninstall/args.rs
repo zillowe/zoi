@@ -32,9 +32,15 @@ pub struct UninstallArgs {
     #[arg(long)]
     pub save: bool,
 
-    /// Recursively remove dependencies that are no longer needed
+    /// Also remove the dependencies nothing else needs any more (the
+    /// default, unless `clean_requirements_on_remove` is off)
     #[arg(short, long)]
     pub recursive: bool,
+
+    /// Keep the dependencies nothing else needs any more (`zoi autoremove`
+    /// removes them later)
+    #[arg(long, alias = "noautoremove", conflicts_with = "recursive")]
+    pub keep_deps: bool,
 
     /// Do not actually uninstall, just show what would be done
     #[arg(long)]
@@ -60,6 +66,20 @@ impl Runnable for UninstallArgs {
 }
 
 impl UninstallArgs {
+    /// Whether this uninstall also removes the dependencies nothing needs
+    /// any more: `--recursive` and `--keep-deps` decide, else the
+    /// `clean_requirements_on_remove` setting (on unless the configuration
+    /// cannot be read).
+    fn removes_unneeded_deps(&self) -> bool {
+        if self.keep_deps {
+            return false;
+        }
+        self.recursive
+            || crate::pkg::config::read_config()
+                .ok()
+                .is_none_or(|c| c.clean_requirements_on_remove)
+    }
+
     /// Runs the uninstall with the plugins already loaded, so their
     /// uninstall hooks fire.
     ///
@@ -78,7 +98,7 @@ impl UninstallArgs {
             self.global,
             self.save,
             yes,
-            self.recursive,
+            self.removes_unneeded_deps(),
             plugin_manager,
             self.explain,
             self.plan_json,

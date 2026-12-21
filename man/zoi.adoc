@@ -156,8 +156,13 @@ sets `local = false`), otherwise the user scope.
 *--save*:: Also remove the package from zoi.lua. Project scope only. Handles
   plain and keyed entries alike; removing a base package also removes its
   sub-package entries, while removing _package:sub_ removes only that one.
-*-r*, *--recursive*:: Recursively remove dependencies that are no longer
-needed.
+By default the packages installed as dependencies that nothing installed
+needs any more go too, recursively (dnf's _clean_requirements_on_remove_);
+packages installed directly never do.
+*-r*, *--recursive*:: Remove those dependencies even when
+  _clean_requirements_on_remove_ is off in the configuration.
+*--keep-deps*, *--noautoremove*:: Keep them; *autoremove* removes them
+  later.
 *--dry-run*:: Show what would be done. *--explain*:: Explain dependency
 impact and safety blocks. *--plan-json*:: Machine-readable plan (requires
 *--dry-run*).
