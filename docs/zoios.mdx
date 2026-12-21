@@ -16,6 +16,8 @@ ZoiOS (and its reference implementation, Parlex Linux) features a declarative sy
 
 The `zoi system` suite is used to manage system-level generations and configuration.
 
+Apart from `distro build` and `distro chroot`, its commands talk to zoid over a socket only root can open, so even the ones that only read (`list`, `status`, `snapshot list`) need `sudo`.
+
 ### `zoi system apply [file]`
 
 Reads a `system.lua` file (default `/etc/zoi/system.lua`) and applies its state to the machine. While holding the store lock, `zoid`:
@@ -84,7 +86,7 @@ sudo zoi system distro chroot /mnt/zoios --run "grub-mkconfig -o /boot/grub/grub
 Lists all available system generations on the machine: their ID, creation date, state (`pinned`, `rolled back`), the [snapshot](#snapshots) taken just before them, the Zoi package transactions that produced them, and the packages they list.
 
 ```sh
-zoi system list
+sudo zoi system list
 ```
 
 ### `zoi system status`
@@ -92,7 +94,7 @@ zoi system list
 Shows the current system status: the active generation, the transactions that produced it, and the transaction state (`clean`, or the package transactions that were interrupted and can be finished or rolled back with `zoi transaction`).
 
 ```sh
-zoi system status
+sudo zoi system status
 ```
 
 ### `zoi system rollback <id>`
@@ -139,7 +141,7 @@ Manages the btrfs [snapshots](#snapshots) of `/`.
 - `pin <n>` / `unpin <n>`: keep one from being pruned, or not.
 
 ```sh
-zoi system snapshot list
+sudo zoi system snapshot list
 sudo zoi system snapshot rollback 12
 sudo reboot
 ```
@@ -438,9 +440,10 @@ through `zoid`'s PackageKit interface:
    reboots or powers off.
 
 Updating packages live (or installing any) drops a prepared update, as it was
-worked out against what was installed then. `pkcon offline-get-prepared`,
-`pkcon offline-trigger`, `pkcon offline-cancel` and `pkcon offline-status` work
-as on other distributions.
+worked out against what was installed then. zoid answers PackageKit's
+offline-update calls (get prepared, trigger, cancel, status) as on other
+distributions, so the software centres and any PackageKit client can drive
+it; Zoidberg doesn't package `pkcon` itself.
 
 ## Snapshots
 
