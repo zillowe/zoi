@@ -12,13 +12,19 @@ mod common;
 
 const PLATFORM: &str = "linux-amd64";
 
+/// A recipe for `tool` at `version`, revision 1.
 fn recipe(version: &str, description: &str) -> String {
+    recipe_revision(version, "1", description)
+}
+
+/// A recipe for `tool` at `version` and `revision`.
+fn recipe_revision(version: &str, revision: &str, description: &str) -> String {
     format!(
         r#"metadata({{
     name = "tool",
     repo = "core",
     version = "{version}",
-    revision = "1",
+    revision = "{revision}",
     description = "{description}",
     maintainer = {{ name = "test", email = "test@example.com" }},
     types = {{ "source" }},
@@ -79,7 +85,7 @@ fn earlier_versions_come_from_git_history_newest_first() {
 
     let recipe_path = root.join("core/tool/tool.pkg.lua");
     let versions: Vec<String> =
-        previous_versions(&recipe_path, PLATFORM, "2.0.0", 5)
+        previous_versions(&recipe_path, PLATFORM, "2.0.0-1", 5)
             .into_iter()
             .filter_map(|pkg| pkg.version)
             .collect();
@@ -87,11 +93,40 @@ fn earlier_versions_come_from_git_history_newest_first() {
 
     // The limit caps how far back it looks.
     let newest: Vec<String> =
-        previous_versions(&recipe_path, PLATFORM, "2.0.0", 1)
+        previous_versions(&recipe_path, PLATFORM, "2.0.0-1", 1)
             .into_iter()
             .filter_map(|pkg| pkg.version)
             .collect();
     assert_eq!(newest, vec!["1.1.0"]);
+}
+
+#[test]
+fn a_new_revision_finds_the_previous_revisions_build() {
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path();
+    let repo = git2::Repository::init(root).expect("git init");
+
+    commit(&repo, root, &recipe_revision("1.0.0", "1", "a"), "Add tool");
+    commit(
+        &repo,
+        root,
+        &recipe_revision("1.0.0", "2", "a"),
+        "Rebuild tool"
+    );
+    commit(
+        &repo,
+        root,
+        &recipe_revision("1.0.0", "3", "a"),
+        "Rebuild again"
+    );
+
+    let recipe_path = root.join("core/tool/tool.pkg.lua");
+    let revisions: Vec<String> =
+        previous_versions(&recipe_path, PLATFORM, "1.0.0-3", 5)
+            .into_iter()
+            .map(|pkg| pkg.revision)
+            .collect();
+    assert_eq!(revisions, vec!["2", "1"]);
 }
 
 #[test]
@@ -100,7 +135,7 @@ fn recipes_outside_git_have_no_earlier_versions() {
     let path = tmp.path().join("tool.pkg.lua");
     fs::write(&path, recipe("2.0.0", "local")).expect("write recipe");
 
-    assert!(previous_versions(&path, PLATFORM, "2.0.0", 5).is_empty());
+    assert!(previous_versions(&path, PLATFORM, "2.0.0-1", 5).is_empty());
 }
 
 /// Serves `.hash` files on a background thread: `200` for paths ending in

@@ -2,17 +2,18 @@
 //!
 //! A `--pure` build starts from an empty sysroot and installs `@core/base:dev`
 //! and the build dependencies into it from their prebuilt archives. When one
-//! of those packages gets a new version, its recipe reaches the registry
-//! before CI has built and published the archive for it, and that archive is
-//! sometimes what the very build needs: building a new Zoi, glibc or Rust
-//! needs the previous one in the sysroot. Downloading the new version's
+//! of those packages gets a new version or revision, its recipe reaches the
+//! registry before CI has built and published the archive for it, and that
+//! archive is sometimes what the very build needs: building a new Zoi, glibc or
+//! Rust needs the previous one in the sysroot. Downloading the new version's
 //! archive then fails, and the build can never start.
 //!
 //! A distribution builds such a package with its previous build installed.
 //! For registries synced as a Git clone, Zoi finds that build in the recipe's
-//! history: the versions the recipe had before, newest first, and the first of
-//! them whose archive the registry has published. Shallow clones and `.zrepo`
-//! snapshots carry no history, so they keep failing as before.
+//! history: the builds (versions and revisions) the recipe had before, newest
+//! first, and the first of them whose archive the registry has published.
+//! Shallow clones and `.zrepo` snapshots carry no history, so they keep failing
+//! as before.
 
 use std::path::Path;
 
@@ -139,9 +140,12 @@ pub fn unoffered_versions<
 }
 
 /// The packages the recipe at `recipe` described in its registry's Git
-/// history, newest first: one per earlier version other than `current`, at
-/// most `limit` of them. Empty when the recipe is not in a Git clone with
-/// history (a shallow clone, a `.zrepo` snapshot, a local file).
+/// history, newest first: one per earlier build other than `current`, at
+/// most `limit` of them. Builds are told apart by their full version,
+/// `[epoch_]version-revision` (as `current` is written), so a new revision of
+/// the same version finds the previous revision's build. Empty when the recipe
+/// is not in a Git clone with history (a shallow clone, a `.zrepo` snapshot, a
+/// local file).
 #[must_use]
 pub fn previous_versions(
     recipe: &Path,
@@ -229,11 +233,16 @@ pub fn previous_versions(
         ) else {
             continue;
         };
-        let Some(version) = pkg.version.clone() else {
+        let Some(version) = pkg.version.as_deref() else {
             continue;
         };
-        if version == current
-            || found.iter().any(|p| p.version.as_deref() == Some(&version))
+        let full = full_version(&pkg, version);
+        if full == current
+            || found.iter().any(|p| {
+                p.version
+                    .as_deref()
+                    .is_some_and(|v| full_version(p, v) == full)
+            })
         {
             continue;
         }
@@ -243,6 +252,11 @@ pub fn previous_versions(
         }
     }
     found
+}
+
+/// The full version `[epoch_]version-revision` of `pkg` at `version`.
+fn full_version(pkg: &types::Package, version: &str) -> String {
+    zoi_core::version::file_version(pkg.epoch, version, &pkg.revision)
 }
 
 /// `node` at the earlier build `old`, which the recipe's history evaluated:
@@ -366,19 +380,20 @@ pub fn last_published_fallback(
     let previous = previous_versions(
         Path::new(&node.source),
         &platform,
-        &node.version,
+        &node.store_version(),
         MAX_PREVIOUS_VERSIONS
     );
     for old in previous {
         let version = old.version.clone()?;
+        let shown = full_version(&old, &version);
         let candidate = node_for_previous(node, old);
         // Installing it without a package it needs would leave the sysroot
         // broken: an older build is tried instead.
         let unmet = unmet_dependencies(node, &candidate);
         if !unmet.is_empty() {
             eprintln!(
-                "{} {} {version} needs {}, which this install does not \
-                 provide; trying an earlier version.",
+                "{} {} {shown} needs {}, which this install does not provide; \
+                 trying an earlier version.",
                 "::".bold().yellow(),
                 node.pkg.name.cyan(),
                 unmet.join(", ")
@@ -393,11 +408,11 @@ pub fn last_published_fallback(
         }
         println!(
             "{} {} {} is not published yet; installing its last published \
-             version, {}, to build with.",
+             build, {}, to build with.",
             "::".bold().yellow(),
             node.pkg.name.cyan(),
-            node.version,
-            version.green()
+            node.store_version(),
+            shown.green()
         );
         let (download_size, installed_size) = crate::util::get_package_sizes(
             &candidate.pkg,
