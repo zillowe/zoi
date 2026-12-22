@@ -20,6 +20,11 @@ function Invoke-Checked {
 
 $env:ZOI_COMMIT_HASH = (git rev-parse --short=10 HEAD)
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
+# The runner has two slow cores: spend them on building, not on the last few
+# percent of speed. The debug information would be left in a .pdb anyway.
+$env:CARGO_PROFILE_RELEASE_LTO = "off"
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
+$env:CARGO_PROFILE_RELEASE_DEBUG = "0"
 
 Invoke-Checked "rustup" @("target", "add", $target)
 Invoke-Checked "cargo" @("build", "-p", $name, "--target", $target, "--release")

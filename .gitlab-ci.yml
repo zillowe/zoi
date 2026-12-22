@@ -369,6 +369,8 @@ software-center:macos-arm64:
 # build OpenSSL and aws-lc.
 software-center:windows-amd64:
   extends: .software_center
+  # Two slow cores: more than the project's hour.
+  timeout: 3h
   tags:
     - saas-windows-medium-amd64
   before_script:
