@@ -205,6 +205,19 @@ fn add_users_to_groups(
     Ok(())
 }
 
+/// Runs the configuration's commands for before the installation, in the
+/// live system and in order; the first that fails stops it.
+fn run_pre_commands(runner: &mut Runner, config: &InstallConfig) -> Result<()> {
+    if config.pre_commands.is_empty() {
+        return Ok(());
+    }
+    runner.stage("Running the commands for before the installation");
+    for command in &config.pre_commands {
+        runner.run("/bin/sh", &["-c", command])?;
+    }
+    Ok(())
+}
+
 /// Runs the configuration's own commands inside the new system, in order;
 /// the first that fails stops the installation.
 fn run_custom_commands(
@@ -600,6 +613,8 @@ pub fn install(
         distro.name
     ));
 
+    run_pre_commands(runner, config)?;
+
     // Offline, the package set brings the registries (verified by Zoi when
     // the build opens it) and the archives: the network is never used.
     let offline = if let Some(spec) = &config.offline_packages {
@@ -799,7 +814,8 @@ mod tests {
                 name: name.to_string(),
                 sudo: false,
                 shell: None,
-                groups: groups.map(String::from).to_vec()
+                groups: groups.map(String::from).to_vec(),
+                ..Default::default()
             });
         }
         let group = "root:x:0:\nvideo:x:985:\naudio:x:984:\n";

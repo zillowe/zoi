@@ -313,6 +313,17 @@ pub fn render(
                 let _ =
                     writeln!(lua, "\t\tpassword_hash = {},", lua_string(hash));
             }
+            if let Some(full_name) = &user.full_name {
+                let _ =
+                    writeln!(lua, "\t\tfull_name = {},", lua_string(full_name));
+            }
+            if !user.ssh_keys.is_empty() {
+                lua.push_str("\t\tssh_keys = {\n");
+                for key in &user.ssh_keys {
+                    let _ = writeln!(lua, "\t\t\t{},", lua_string(key));
+                }
+                lua.push_str("\t\t},\n");
+            }
             let groups = user_groups(user);
             if !groups.is_empty() {
                 let quoted: Vec<String> =
@@ -457,7 +468,8 @@ mod tests {
             name: "zaid".to_string(),
             sudo: true,
             shell: None,
-            groups: vec!["video".to_string(), "wheel".to_string()]
+            groups: vec!["video".to_string(), "wheel".to_string()],
+            ..Default::default()
         });
         let mut credentials = Credentials {
             root_password_hash: Some("$y$j9T$root".to_string()),
