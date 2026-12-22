@@ -1057,6 +1057,7 @@ pub fn format_and_mount(
                 reference: &root_ref,
                 compress: disk.compress,
                 swap_file,
+                replace: false,
                 home_elsewhere: home_device.is_some()
             },
             target,
@@ -1142,12 +1143,15 @@ pub(crate) struct BtrfsRoot<'a> {
     pub compress: bool,
     /// Make `@swap` for a swap file.
     pub swap_file: bool,
+    /// It holds an old system: its subvolumes are replaced, all but
+    /// `@home` and those the installer does not make.
+    pub replace: bool,
     /// `/home` is another filesystem: no `@home`.
     pub home_elsewhere: bool
 }
 
-/// Creates the subvolumes of the freshly made btrfs `root` and mounts them
-/// at `target`, adding them to `layout`.
+/// Creates the subvolumes of the freshly made btrfs `root` (or replaces an
+/// old system's) and mounts them at `target`, adding them to `layout`.
 ///
 /// # Errors
 ///
@@ -1159,12 +1163,29 @@ pub(crate) fn mount_btrfs_subvolumes(
     layout: &mut Layout
 ) -> Result<()> {
     let target_str = target.to_string_lossy().into_owned();
-    runner.run("mount", &[root.device, &target_str])?;
     let mut subvolumes = btrfs_subvolumes(root.swap_file);
+    if root.replace {
+        runner.run("mount", &["-o", "subvolid=5", root.device, &target_str])?;
+        for (subvolume, mount) in btrfs_subvolumes(true) {
+            let path = format!("{target_str}/{subvolume}");
+            if mount != "/home"
+                && (runner.dry_run() || Path::new(&path).exists())
+            {
+                // With the subvolumes in it: snapshots, and those services
+                // make under /var/lib.
+                runner.run("btrfs", &["subvolume", "delete", "-R", &path])?;
+            }
+        }
+    } else {
+        runner.run("mount", &[root.device, &target_str])?;
+    }
     if root.home_elsewhere {
         subvolumes.retain(|(_, mount)| *mount != "/home");
     }
-    for (subvolume, _) in &subvolumes {
+    for (subvolume, mount) in &subvolumes {
+        if root.replace && *mount == "/home" {
+            continue;
+        }
         runner.run(
             "btrfs",
             &["subvolume", "create", &format!("{target_str}/{subvolume}")]

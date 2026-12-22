@@ -30,6 +30,8 @@ pub mod manual;
 pub mod offline;
 /// GPT partition types.
 pub mod parttype;
+/// Installing again over an old system, keeping `/home`.
+pub mod reinstall;
 /// What an installation will do, and the checks before it starts.
 pub mod review;
 /// Running (or showing, in a dry run) the installation's steps.

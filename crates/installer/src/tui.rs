@@ -788,6 +788,8 @@ enum DiskMode {
     Beside,
     /// Partitioned by hand in cfdisk.
     Manual,
+    /// Over an old system, keeping `/home`.
+    Reinstall,
     /// Filesystems mounted at the target.
     PreMounted
 }
@@ -903,6 +905,10 @@ impl Guided<'_> {
                     Some(DiskConfig::PreMounted) => {
                         "already mounted at the target".to_string()
                     }
+                    Some(DiskConfig::Manual(m)) if m.keep_home => format!(
+                        "replace the system on {}, keep /home",
+                        m.device
+                    ),
                     Some(DiskConfig::Manual(m)) => format!(
                         "partitioned by hand on {}: {}",
                         m.device,
@@ -954,6 +960,11 @@ impl Guided<'_> {
                     },
                     Some(_) => "none".to_string(),
                     None => match &c.disk {
+                        Some(DiskConfig::Manual(m))
+                            if m.encrypt && m.keep_home =>
+                        {
+                            "kept (LUKS2)".to_string()
+                        }
                         Some(DiskConfig::Manual(m)) if m.encrypt => {
                             "LUKS2 on /".to_string()
                         }
@@ -1609,6 +1620,9 @@ impl Guided<'_> {
             Some((device, review::Destruction::Format)) => {
                 format!("Formatting partitions of {device} and installing")
             }
+            Some((device, review::Destruction::Replace)) => {
+                format!("Replacing the system on {device}")
+            }
             None => format!("Installing {}", self.distro.name)
         };
         if countdown(screen, &what, review::COUNTDOWN_SECS)? {
@@ -1632,6 +1646,13 @@ impl Guided<'_> {
             ));
         }
         modes.push((
+            DiskMode::Reinstall,
+            format!(
+                "Install {} again over the one on a disk, and keep /home",
+                self.distro.name
+            )
+        ));
+        modes.push((
             DiskMode::Manual,
             "Partition manually (cfdisk), then choose what each partition is \
              for"
@@ -1654,6 +1675,7 @@ impl Guided<'_> {
         match mode {
             DiskMode::Whole | DiskMode::Beside => {}
             DiskMode::Manual => return self.edit_manual(screen),
+            DiskMode::Reinstall => return self.edit_reinstall(screen),
             DiskMode::PreMounted => {
                 self.config.disk = Some(DiskConfig::PreMounted);
                 message(
@@ -1883,8 +1905,125 @@ impl Guided<'_> {
         }
     }
 
+    /// Chooses the disk whose system is replaced, keeping `/home`: its
+    /// passphrase when it is encrypted, then a look at the old system.
+    fn edit_reinstall(&mut self, screen: &mut Screen) -> Result<()> {
+        let title = "Install again, keeping /home";
+        let disks = disk::list_disks().unwrap_or_default();
+        if disks.is_empty() {
+            message(
+                screen,
+                title,
+                "No free disk was found (disks with something mounted are not \
+                 offered)."
+            )?;
+            return Ok(());
+        }
+        let names: Vec<String> =
+            disks.iter().map(disk::Disk::describe).collect();
+        let Some(device) = select(
+            screen,
+            "The disk with the system to replace",
+            "Its partitions stay, and /home with everything in it; the rest \
+             of the system is replaced.",
+            &names,
+            0
+        )?
+        .and_then(|i| disks.get(i))
+        .map(|d| d.path.clone()) else {
+            return Ok(());
+        };
+        let own = self.distro.id.clone();
+        let found = crate::beside::inspect(&device, true)
+            .map_err(|e| format!("{e:#}"))
+            .and_then(|details| {
+                let layout = crate::reinstall::layout(
+                    &details,
+                    Bootloader::SystemdBoot
+                )?;
+                Ok((details, layout))
+            });
+        let (details, mut layout) = match found {
+            Ok(found) => found,
+            Err(e) => return message(screen, title, &e)
+        };
+        let mut passphrase = None;
+        if layout.encrypt {
+            passphrase = input(
+                screen,
+                "The disk's passphrase",
+                "The one typed at boot. It stays the disk's passphrase.",
+                "",
+                true
+            )?;
+            if passphrase.is_none() {
+                return Ok(());
+            }
+        }
+        if let Err(e) = crate::reinstall::check(
+            &layout,
+            &details,
+            passphrase.as_deref(),
+            &own
+        ) {
+            return message(screen, title, &format!("{e:#}"));
+        }
+        if layout.encrypt {
+            layout.unlock = self.choose_unlock(screen)?;
+        }
+        self.credentials.encryption_password = passphrase;
+        // The bootloader decides where the ESP is mounted.
+        let unlock = layout.unlock;
+        self.config.disk = Some(DiskConfig::Manual(layout));
+        if !self.bootloader_chosen {
+            let mut bootloader =
+                self.config.default_bootloader(self.distro, self.uefi);
+            if let Some(kind) =
+                crate::reinstall::previous_bootloader(&details, self.uefi, &own)
+            {
+                bootloader.kind = kind;
+            }
+            self.config.bootloader = Some(bootloader);
+        }
+        let kind = self
+            .config
+            .bootloader
+            .as_ref()
+            .map_or(Bootloader::SystemdBoot, |b| b.kind);
+        if let Ok(mut layout) = crate::reinstall::layout(&details, kind) {
+            layout.unlock = unlock;
+            self.config.disk = Some(DiskConfig::Manual(layout));
+        }
+        Ok(())
+    }
+
+    /// Changes what unlocks a kept encrypted disk at boot.
+    fn edit_kept_encryption(&mut self, screen: &mut Screen) -> Result<()> {
+        let encrypted = matches!(
+            &self.config.disk,
+            Some(DiskConfig::Manual(m)) if m.encrypt
+        );
+        if !encrypted {
+            return message(
+                screen,
+                "Disk encryption",
+                "The disk keeps its volumes, which are not encrypted. To \
+                 encrypt it, use the whole disk."
+            );
+        }
+        let unlock = self.choose_unlock(screen)?;
+        if let Some(DiskConfig::Manual(manual)) = &mut self.config.disk {
+            manual.unlock = unlock;
+        }
+        Ok(())
+    }
+
     /// Turns encryption of `/` on or off in a layout made by hand.
     fn edit_manual_encryption(&mut self, screen: &mut Screen) -> Result<()> {
+        if matches!(&self.config.disk, Some(DiskConfig::Manual(m)) if m.keep_home)
+        {
+            return self.edit_kept_encryption(screen);
+        }
         let options = [
             "No encryption".to_string(),
             "Encrypt / (LUKS2; it is formatted)".to_string()
@@ -1951,7 +2090,9 @@ impl Guided<'_> {
                 Some(self.config.default_bootloader(self.distro, self.uefi));
         }
         let previous = match &self.config.disk {
-            Some(DiskConfig::Manual(m)) if m.device == device => {
+            Some(DiskConfig::Manual(m))
+                if m.device == device && !m.keep_home =>
+            {
                 Some(m.clone())
             }
             _ => None
@@ -3019,7 +3160,8 @@ mod tests {
             partitions: Vec::new(),
             encrypt: false,
             unlock: Unlock::Passphrase,
-            compress: true
+            compress: true,
+            keep_home: false
         }));
         manual.bootloader = config.bootloader.clone();
         assert_eq!(

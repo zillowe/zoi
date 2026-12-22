@@ -149,6 +149,10 @@ fn on_disk(partition: &str, disk: &str) -> bool {
     })
 }
 
+/// Why the disk cannot be unlocked with a TPM2.
+const NO_TPM2: &str = "this machine has no TPM 2.0 to unlock the disk with \
+                       (is it turned on in the firmware settings?)";
+
 /// How much a finding matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -290,11 +294,7 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                 )));
             }
             if whole.encrypt && whole.unlock == Unlock::Tpm2 && !machine.tpm2 {
-                found.push(Finding::error(
-                    "this machine has no TPM 2.0 to unlock the disk with (is \
-                     it turned on in the firmware settings?)"
-                        .to_string()
-                ));
+                found.push(Finding::error(NO_TPM2.to_string()));
             }
             if whole.encrypt && whole.unlock == Unlock::Fido2 {
                 found.push(Finding::warning(
@@ -327,6 +327,10 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
         }
         Some(DiskConfig::Manual(manual)) => {
             check_disk(&mut found, machine, &manual.device);
+            if manual.encrypt && manual.unlock == Unlock::Tpm2 && !machine.tpm2
+            {
+                found.push(Finding::error(NO_TPM2.to_string()));
+            }
             match (&machine.details, bootloader) {
                 (Some(Ok(details)), Some(boot)) => {
                     found.extend(crate::manual::validate(
@@ -491,7 +495,9 @@ pub struct Review {
     pub changes: Option<String>,
     /// The disk some of whose partitions it formats (partitioned by hand),
     /// if it does.
-    pub formats: Option<String>
+    pub formats: Option<String>,
+    /// The disk whose system it replaces, keeping `/home`, if it does.
+    pub replaces: Option<String>
 }
 
 /// What typing a disk's name confirms.
@@ -502,7 +508,9 @@ pub enum Destruction {
     /// Adding partitions beside the others.
     AddPartitions,
     /// Formatting some of its partitions.
-    Format
+    Format,
+    /// Replacing the system on it, keeping `/home`.
+    Replace
 }
 
 impl Destruction {
@@ -512,7 +520,8 @@ impl Destruction {
         match self {
             Self::Erase => "erase it",
             Self::AddPartitions => "add partitions to it",
-            Self::Format => "format the partitions listed"
+            Self::Format => "format the partitions listed",
+            Self::Replace => "replace the system on it"
         }
     }
 }
@@ -532,6 +541,9 @@ impl Review {
             })
             .or_else(|| {
                 self.formats.as_deref().map(|d| (d, Destruction::Format))
+            })
+            .or_else(|| {
+                self.replaces.as_deref().map(|d| (d, Destruction::Replace))
             })
     }
 }
@@ -706,10 +718,18 @@ fn manual_lines(
     manual: &crate::config::ManualLayout,
     machine: &Machine
 ) -> Vec<String> {
-    let mut lines = vec![format!(
-        "Partitioned by hand: {} (its partition table is not changed)",
-        manual.device
-    )];
+    let mut lines = vec![if manual.keep_home {
+        format!(
+            "Replace the system on {} and keep /home (its partition table is \
+             not changed)",
+            manual.device
+        )
+    } else {
+        format!(
+            "Partitioned by hand: {} (its partition table is not changed)",
+            manual.device
+        )
+    }];
     let Some(Ok(details)) = &machine.details else {
         lines.push("(its partitions could not be read)".to_string());
         return lines;
@@ -750,9 +770,11 @@ fn manual_lines(
                         .map_or("ext4", Filesystem::name)
                         .to_string()
                 };
-                let luks = manual.encrypt
-                    && p.mount == crate::config::ManualMount::Root;
-                if p.format || luks {
+                let root = p.mount == crate::config::ManualMount::Root;
+                let luks = manual.encrypt && root;
+                if manual.keep_home && root {
+                    ("REPLACE", format!("/, the system on it (now {current})"))
+                } else if p.format || luks {
                     (
                         "FORMAT",
                         format!(
@@ -767,13 +789,29 @@ fn manual_lines(
             }
         };
         lines.push(format!(
-            "  {action:<6} {:<16} {:>10}  {:<22} {what}",
+            "  {action:<7} {:<16} {:>10}  {:<22} {what}",
             part.node,
             gib(table.bytes(part.size)),
             crate::manual::type_name(&part.kind)
         ));
     }
-    if manual.encrypt {
+    if manual.keep_home {
+        lines.push(
+            "Kept: /home. Lost: everything else of the old system (its \
+             packages, /etc, /root, /var and /srv) and its snapshots"
+                .to_string()
+        );
+        lines.push(
+            "A user created with the same name gets their /home directory back"
+                .to_string()
+        );
+    }
+    if manual.encrypt && manual.keep_home {
+        lines.push(format!(
+            "Encryption: kept, with its passphrase; unlocked at boot by {}",
+            manual.unlock.label()
+        ));
+    } else if manual.encrypt {
         lines.push(format!(
             "Encryption: / in LUKS2, unlocked at boot by {}",
             manual.unlock.label()
@@ -1214,9 +1252,16 @@ pub fn review(
         },
         formats: match &config.disk {
             Some(DiskConfig::Manual(manual))
-                if manual.encrypt
-                    || manual.partitions.iter().any(|p| p.format) =>
+                if !manual.keep_home
+                    && (manual.encrypt
+                        || manual.partitions.iter().any(|p| p.format)) =>
             {
+                Some(manual.device.clone())
+            }
+            _ => None
+        },
+        replaces: match &config.disk {
+            Some(DiskConfig::Manual(manual)) if manual.keep_home => {
                 Some(manual.device.clone())
             }
             _ => None

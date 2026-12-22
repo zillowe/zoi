@@ -61,7 +61,7 @@ impl Installer {
         cx: &mut Context<Self>
     ) {
         let previous = match &self.config.disk {
-            Some(DiskConfig::Manual(m)) => Some(m.clone()),
+            Some(DiskConfig::Manual(m)) if !m.keep_home => Some(m.clone()),
             _ => None
         };
         let device = self
@@ -429,7 +429,8 @@ impl Installer {
                 partitions: Vec::new(),
                 encrypt: false,
                 unlock: zoios_installer::config::Unlock::Passphrase,
-                compress: true
+                compress: true,
+                keep_home: false
             });
         let header = row()
             .px(px(12.))

@@ -200,6 +200,12 @@ pub fn facts() -> Facts {
         secure_boot: SecureBootState::SetupMode,
         release: "2026.12.19".to_string(),
         inspect: Arc::new(inspect),
+        replaceable: Arc::new(|_, _, passphrase| match passphrase {
+            Some("wrong") => {
+                Err("the passphrase does not open the disk".to_string())
+            }
+            _ => Ok(())
+        }),
         machine: Arc::new(|config| {
             let mut machine = machine();
             if let Some(device) = match &config.disk {

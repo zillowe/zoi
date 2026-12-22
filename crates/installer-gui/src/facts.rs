@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::beside::DiskDetails;
-use zoios_installer::config::InstallConfig;
+use zoios_installer::config::{InstallConfig, ManualLayout};
 use zoios_installer::disk::Disk;
 use zoios_installer::distro::Distro;
 use zoios_installer::offline::Candidate;
@@ -23,6 +23,12 @@ pub type InspectFn = dyn Fn(&str) -> Result<DiskDetails, String> + Send + Sync;
 
 /// Looks at the machine for the checks before installing a configuration.
 pub type MachineFn = dyn Fn(&InstallConfig) -> Machine + Send + Sync;
+
+/// Checks that a layout keeping `/home` can replace the system on the disk
+/// described, which the passphrase opens.
+pub type ReplaceableFn = dyn Fn(&ManualLayout, &DiskDetails, Option<&str>) -> Result<(), String>
+    + Send
+    + Sync;
 
 /// Finds offline package sets.
 pub type OfflineFn = dyn Fn() -> Vec<Candidate> + Send + Sync;
@@ -80,6 +86,8 @@ pub struct Facts {
     pub release: String,
     /// Reads a disk's partition table.
     pub inspect: Arc<InspectFn>,
+    /// Checks that a system can be replaced, keeping `/home`.
+    pub replaceable: Arc<ReplaceableFn>,
     /// Looks at the machine for the checks before installing.
     pub machine: Arc<MachineFn>,
     /// Finds offline package sets.
@@ -229,6 +237,7 @@ impl Facts {
             .collect();
         let target: PathBuf = target.to_path_buf();
         let offline_target = target.clone();
+        let own = distro.id.clone();
         Self {
             uefi,
             root: zoi_core::utils::is_effective_root(),
@@ -244,6 +253,12 @@ impl Facts {
             inspect: Arc::new(|device| {
                 zoios_installer::beside::inspect(device, true)
                     .map_err(|e| format!("{e:#}"))
+            }),
+            replaceable: Arc::new(move |layout, details, passphrase| {
+                zoios_installer::reinstall::check(
+                    layout, details, passphrase, &own
+                )
+                .map_err(|e| format!("{e:#}"))
             }),
             machine: Arc::new(move |config| {
                 Machine::detect(uefi, &target).with_disk_details(config)
