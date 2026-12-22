@@ -468,15 +468,16 @@ pub mod validate {
         Ok(())
     }
 
-    /// Checks what the `repo.yaml` schema alone does not: the registry's
-    /// `name` is its handle (`#handle@repo/package`), so it must be one.
+    /// Checks what the `repo.yaml` schema alone does not: that the
+    /// registry's handle (`#handle@repo/package`), its `handle` or else its
+    /// `name`, can be one.
     ///
     /// # Errors
     ///
-    /// Returns an error if the name is not a valid registry handle.
+    /// Returns an error if it is not a valid registry handle.
     fn check_repo_config(config: &crate::pkg::types::RepoConfig) -> Result<()> {
-        zoi_core::utils::validate_registry_handle(&config.name).map_err(|e| {
-            anyhow!("Invalid repo.yaml: 'name' is the registry's handle: {e}")
-        })
+        zoi_core::utils::validate_registry_handle(config.handle()).map_err(
+            |e| anyhow!("Invalid repo.yaml: the registry's handle: {e}")
+        )
     }
 }

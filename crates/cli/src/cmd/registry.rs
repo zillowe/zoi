@@ -218,11 +218,10 @@ fn build_zrepo(
 fn default_snapshot_output(
     path: &std::path::Path
 ) -> Result<std::path::PathBuf> {
-    let handle = zoi_core::config::read_repo_config(path)?.name;
-    let handle = if handle.is_empty() {
-        "registry".to_string()
-    } else {
-        handle
+    let config = zoi_core::config::read_repo_config(path)?;
+    let handle = match config.handle() {
+        "" => "registry",
+        handle => handle
     };
     Ok(path.join(format!("{handle}.zrepo")))
 }
