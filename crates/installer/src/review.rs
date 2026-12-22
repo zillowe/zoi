@@ -1633,13 +1633,13 @@ mod tests {
         let text = review.text();
         for wanted in [
             "Partitioned by hand: /dev/vda",
-            "FORMAT /dev/vda1",
+            "FORMAT  /dev/vda1",
             "EFI System             /boot as FAT32 (now no filesystem)",
-            "FORMAT /dev/vda2",
+            "FORMAT  /dev/vda2",
             "/ as ext4 in LUKS2",
-            "keep   /dev/vda3",
+            "keep    /dev/vda3",
             "/home, ext4 \"home\" as it is",
-            "unused /dev/vda4",
+            "unused  /dev/vda4",
             "Encryption: / in LUKS2"
         ] {
             assert!(text.contains(wanted), "{wanted}\n{text}");
