@@ -104,6 +104,31 @@ fn is_interrupt(key: &event::KeyEvent) -> bool {
         && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
+/// The rows a bordered box `width` columns wide needs to show all of `text`,
+/// wrapped at words: at least `least`, borders included.
+fn box_height(text: &str, width: u16, least: u16) -> u16 {
+    let width = usize::from(width.saturating_sub(2)).max(1);
+    let mut rows = 0;
+    for line in text.lines() {
+        rows += 1;
+        let mut used = 0;
+        for word in line.split_whitespace().map(|w| w.chars().count()) {
+            if used > 0 && used + 1 + word > width {
+                rows += 1;
+                used = word;
+            } else {
+                used += word + usize::from(used > 0);
+            }
+            // A word longer than a row goes on over the next ones.
+            while used > width {
+                rows += 1;
+                used -= width;
+            }
+        }
+    }
+    u16::try_from(rows + 2).unwrap_or(u16::MAX).max(least)
+}
+
 /// Shows `options` and returns the index picked, or `None` on Esc. Typing
 /// filters the list.
 fn select(
@@ -129,9 +154,21 @@ fn select(
             state.select((!shown.is_empty()).then_some(0));
         }
         screen.terminal.draw(|f| {
+            let footer = if filter.is_empty() {
+                format!(
+                    "{help}  Type to filter, Enter to choose, Esc to go back."
+                )
+            } else {
+                format!(
+                    "Filter: {filter}  (Backspace to change, Esc to go back)"
+                )
+            };
             let rows = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(3), Constraint::Length(3)])
+                .constraints([
+                    Constraint::Min(3),
+                    Constraint::Length(box_height(&footer, f.area().width, 3))
+                ])
                 .split(f.area());
             let items: Vec<ListItem> = shown
                 .iter()
@@ -154,15 +191,6 @@ fn select(
             if let Some(area) = rows.first() {
                 f.render_stateful_widget(list, *area, &mut state);
             }
-            let footer = if filter.is_empty() {
-                format!(
-                    "{help}  Type to filter, Enter to choose, Esc to go back."
-                )
-            } else {
-                format!(
-                    "Filter: {filter}  (Backspace to change, Esc to go back)"
-                )
-            };
             if let Some(area) = rows.get(1) {
                 f.render_widget(
                     Paragraph::new(footer)
@@ -302,6 +330,29 @@ fn message(screen: &mut Screen, title: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// `text` with its lines wrapped at words to `width` columns; what goes over
+/// is indented a little more than the line it continues.
+fn wrap_indented(text: &str, width: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let indent = line.chars().take_while(|c| *c == ' ').count() + 4;
+        let mut row = String::new();
+        let mut empty = true;
+        for (i, word) in line.split(' ').enumerate() {
+            let needed = row.chars().count() + 1 + word.chars().count();
+            if !empty && needed > width {
+                out.push(std::mem::replace(&mut row, " ".repeat(indent)));
+            } else if i > 0 {
+                row.push(' ');
+            }
+            row.push_str(word);
+            empty = empty && word.is_empty();
+        }
+        out.push(row);
+    }
+    out.join("\n")
+}
+
 /// Shows `review` and `warnings` and asks to go ahead: by typing the name
 /// of the disk it erases, or with Enter when it erases none. `true` to
 /// install.
@@ -320,7 +371,6 @@ fn review_screen(
             text.push('\n');
         }
     }
-    let lines = u16::try_from(text.lines().count()).unwrap_or(u16::MAX);
     let mut scroll: u16 = 0;
     let mut typed = String::new();
     let mut wrong = false;
@@ -340,14 +390,20 @@ fn review_screen(
             None => "Enter to install, Esc to go back, Up/Down to scroll."
                 .to_string()
         };
+        let width = usize::from(screen.terminal.size()?.width);
+        let wrapped = wrap_indented(&text, width.saturating_sub(2));
+        let lines = u16::try_from(wrapped.lines().count()).unwrap_or(u16::MAX);
         screen.terminal.draw(|f| {
             let rows = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(5), Constraint::Length(4)])
+                .constraints([
+                    Constraint::Min(5),
+                    Constraint::Length(box_height(&prompt, f.area().width, 4))
+                ])
                 .split(f.area());
             if let Some(area) = rows.first() {
                 f.render_widget(
-                    Paragraph::new(text.as_str()).scroll((scroll, 0)).block(
+                    Paragraph::new(wrapped.as_str()).scroll((scroll, 0)).block(
                         Block::default()
                             .borders(Borders::ALL)
                             .title(title.to_string())
@@ -2232,19 +2288,24 @@ impl Guided<'_> {
             setup(false, true)
         ));
         choices.push(("No Secure Boot".to_string(), None));
-        let help = format!(
-            "The firmware's Secure Boot: {}. {}",
-            state.label(),
-            match state {
-                SecureBootState::SetupMode => {
-                    "No keys are enrolled, so this machine's own can be: the \
-                     system is then signed with them and verified from the \
-                     first boot, and the TPM2 seal (if chosen) is made at that \
-                     boot."
-                }
-                other => crate::secureboot::foreign_keys_advice(other)
+        let advice = match state {
+            SecureBootState::SetupMode => {
+                "No keys are enrolled, so this machine's own can be: the \
+                 system is then signed with them and verified from the first \
+                 boot, and the TPM2 seal (if chosen) is made at that boot."
+                    .to_string()
             }
-        );
+            other => {
+                // The advice is written to follow a colon elsewhere.
+                let advice = crate::secureboot::foreign_keys_advice(other);
+                let mut chars = advice.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    format!("{}{}.", first.to_uppercase(), chars.as_str())
+                })
+            }
+        };
+        let help =
+            format!("The firmware's Secure Boot: {}. {advice}", state.label());
         let names: Vec<String> = choices.iter().map(|c| c.0.clone()).collect();
         if let Some(i) = select(screen, "Secure Boot", &help, &names, 0)?
             && let Some((_, choice)) = choices.get(i)
@@ -2583,9 +2644,23 @@ impl Guided<'_> {
                     .problems(self.credentials, self.distro, self.uefi);
             let title = format!(" {} installer ", self.distro.name);
             screen.terminal.draw(|f| {
+                let status = if problems.is_empty() {
+                    "Ready to install. Enter to change a choice, Install to \
+                     start."
+                        .to_string()
+                } else {
+                    format!("Still to do: {}", problems.join("; "))
+                };
                 let rows = Layout::default()
                     .direction(Direction::Vertical)
-                    .constraints([Constraint::Min(5), Constraint::Length(4)])
+                    .constraints([
+                        Constraint::Min(5),
+                        Constraint::Length(box_height(
+                            &status,
+                            f.area().width,
+                            4
+                        ))
+                    ])
                     .split(f.area());
                 let width =
                     lines.iter().map(|(l, _)| l.len()).max().unwrap_or(0) + 2;
@@ -2617,13 +2692,6 @@ impl Guided<'_> {
                 if let Some(area) = rows.first() {
                     f.render_stateful_widget(list, *area, &mut state);
                 }
-                let status = if problems.is_empty() {
-                    "Ready to install. Enter to change a choice, Install to \
-                     start."
-                        .to_string()
-                } else {
-                    format!("Still to do: {}", problems.join("; "))
-                };
                 if let Some(area) = rows.get(1) {
                     f.render_widget(
                         Paragraph::new(status)
@@ -2770,6 +2838,29 @@ pub fn after_install(distro_name: &str) -> Result<AfterInstall> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The boxes under the lists grow with their text.
+    #[test]
+    fn a_box_is_as_high_as_its_wrapped_text() {
+        assert_eq!(box_height("short", 80, 3), 3);
+        assert_eq!(box_height("short", 80, 4), 4);
+        // Ten columns inside the borders.
+        assert_eq!(box_height("aaaa bbbbb", 12, 3), 3);
+        assert_eq!(box_height("aaaa bbbbbb", 12, 3), 4);
+        assert_eq!(box_height("one\n> two", 12, 3), 4);
+        assert_eq!(box_height("aaaaaaaaaaaaaaa", 12, 3), 4);
+    }
+
+    /// Long lines of the review go on below, indented under their start.
+    #[test]
+    fn the_reviews_long_lines_are_wrapped() {
+        assert_eq!(wrap_indented("Disk\n  a  b", 10), "Disk\n  a  b");
+        assert_eq!(
+            wrap_indented("  one two three", 11),
+            "  one two\n      three"
+        );
+        assert_eq!(wrap_indented("  abcdefgh", 5), "  abcdefgh");
+    }
 
     /// A whole disk, `encrypt`ed or not.
     fn whole_disk(encrypt: bool) -> DiskConfig {
