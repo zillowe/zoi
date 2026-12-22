@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -1500,6 +1501,8 @@ struct Placement {
     dest: PathBuf,
     /// The mode it is installed with (see [`installed_mode`]).
     mode: u32,
+    /// The modification time the archive records for it, if any.
+    mtime: Option<SystemTime>,
     /// The owner and group it is given (system scope only).
     owner: Option<(String, String)>,
     /// Whether the destination is in the package's staging directory, as
@@ -1530,8 +1533,32 @@ struct PlaceContext<'a> {
     previous_digests: &'a BTreeMap<String, String>,
     /// The progress bar notes are printed above, if any.
     pb: Option<&'a indicatif::ProgressBar>,
+    /// When this install started: the modification time of every file the
+    /// archive records none for, and the latest any file is given.
+    started: SystemTime,
     /// What is written outside the store, undone if the install fails.
     changes: &'a mut SystemChanges
+}
+
+impl PlaceContext<'_> {
+    /// The modification time the file at `placement` is given.
+    ///
+    /// Programs compare these times between a package's files: Guile, for
+    /// one, ignores a compiled module older than its source and compiles it
+    /// again. Files written in turn would get times in no meaningful order,
+    /// so those without a recorded time all get the same one.
+    fn mtime(&self, placement: &Placement) -> SystemTime {
+        placement
+            .mtime
+            .map_or(self.started, |time| time.min(self.started))
+    }
+}
+
+/// Sets the modification time of the file at `path`, if it can be set.
+fn set_mtime(path: &Path, mtime: SystemTime) {
+    if let Ok(file) = File::open(path) {
+        let _ = file.set_times(fs::FileTimes::new().set_modified(mtime));
+    }
 }
 
 /// A reader that writes everything read through it to `out` as well, so a
@@ -1772,8 +1799,9 @@ fn write_target(
 /// neither is a configuration file, otherwise a copy (which the kernel
 /// reflinks where the filesystem can): a hard link between the store and the
 /// system, or to a file the administrator edits, would let a change to one
-/// path change the other. Each copy is given its owner and mode under its
-/// temporary name and then renamed over its destination, so a destination
+/// path change the other. Each copy is given its modification time (files
+/// that share one by a hard link get the first one's), owner and mode under
+/// its temporary name and then renamed over its destination, so a destination
 /// is never seen half-written or with the wrong mode, and a symlink there is
 /// replaced, never written through.
 fn place_pool_object(
@@ -1816,6 +1844,7 @@ fn place_pool_object(
         }
     }
     let primary = primary.into_temp_path();
+    set_mtime(&primary, ctx.mtime(first));
 
     // The pristine copy kept for merges is always the package's version.
     for placement in object.placements.iter().filter(|p| p.backup) {
@@ -1845,10 +1874,13 @@ fn place_pool_object(
         } else {
             None
         };
-        let temp = match linked {
-            Some(temp) => temp,
-            None => temp_builder()
-                .make_in(&dir, |path| fs::copy(&primary, path).map(|_| ()))?
+        let temp = if let Some(temp) = linked {
+            temp
+        } else {
+            let copy = temp_builder()
+                .make_in(&dir, |path| fs::copy(&primary, path).map(|_| ()))?;
+            set_mtime(copy.path(), ctx.mtime(placement));
+            copy
         };
         others.push(temp.into_temp_path());
     }
@@ -2267,6 +2299,9 @@ fn extract_pooled_zpa(
                     tracked: tracked.clone(),
                     dest,
                     mode: installed_mode(mapped_file.mode, scope),
+                    mtime: mapped_file.mtime.and_then(|secs| {
+                        UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+                    }),
                     owner,
                     in_store: mapped_file.dest.starts_with("${pkgstore}"),
                     backup: backup_dests.contains(&mapped_file.dest)
@@ -2327,6 +2362,7 @@ fn extract_pooled_zpa(
             staging: staging_dir.path(),
             previous_digests: &previous_digests,
             pb,
+            started: SystemTime::now(),
             changes: &mut changes
         };
         match source {
@@ -2827,6 +2863,7 @@ mod tests {
             tracked: dest.to_string_lossy().to_string(),
             dest,
             mode,
+            mtime: None,
             owner: None,
             in_store,
             backup: false
@@ -2845,6 +2882,7 @@ mod tests {
             staging,
             previous_digests: &previous,
             pb: None,
+            started: SystemTime::now(),
             changes
         };
         let mut reader: &[u8] = content;
@@ -2898,6 +2936,41 @@ mod tests {
         let mode = |name: &Path| fs::metadata(name).expect("m").mode() & 0o7777;
         assert_eq!(mode(&store.join("c")), 0o755);
         assert_eq!(mode(&system.join("d")), 0o644);
+    }
+
+    #[test]
+    fn installed_files_keep_the_times_the_archive_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = |secs| Some(UNIX_EPOCH + Duration::from_secs(secs));
+        let modified = |path: &Path| {
+            fs::metadata(path)
+                .and_then(|m| m.modified())
+                .expect("modified")
+        };
+        let [first, second, plain] =
+            ["first", "second", "plain"].map(|name| dir.path().join(name));
+        let content = b"same bytes";
+        let obj = object(
+            content,
+            vec![
+                Placement {
+                    mtime: at(1_700_000_000),
+                    ..placement(first.clone(), 0o444, false)
+                },
+                Placement {
+                    mtime: at(1_700_000_005),
+                    ..placement(second.clone(), 0o644, false)
+                },
+                placement(plain.clone(), 0o644, false),
+            ]
+        );
+        let mut changes = SystemChanges::default();
+        place(dir.path(), content, &obj, &mut changes).expect("placed");
+        changes.commit();
+        assert_eq!(Some(modified(&first)), at(1_700_000_000));
+        assert_eq!(Some(modified(&second)), at(1_700_000_005));
+        // Without a recorded time: when the install started.
+        assert!(modified(&plain) > modified(&second));
     }
 
     #[test]

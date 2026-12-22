@@ -14,6 +14,7 @@ fn file(dest: &str, hash: &str, mode: u32) -> MappedFile {
         dest: dest.to_string(),
         hash: hash.to_string(),
         mode,
+        mtime: None,
         owner: None,
         group: None
     }

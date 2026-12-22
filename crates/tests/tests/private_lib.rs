@@ -193,6 +193,7 @@ fn only_shared_libraries_directly_in_usr_lib_are_installed_privately() {
         dest: dest.to_string(),
         hash: "sha512-00".to_string(),
         mode: 0o755,
+        mtime: None,
         owner: None,
         group: None
     };

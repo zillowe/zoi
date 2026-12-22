@@ -194,6 +194,11 @@ pub struct MappedFile {
     pub hash: String,
     /// The file mode (permissions).
     pub mode: u32,
+    /// When the built file was last modified, in seconds since the Unix
+    /// epoch. Kept per destination, as one pool object can stand for files
+    /// with different times. Missing in archives built before Zoi 1.38.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u64>,
     /// The owner of the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
