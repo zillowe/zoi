@@ -196,7 +196,7 @@ pub struct MappedFile {
     pub mode: u32,
     /// When the built file was last modified, in seconds since the Unix
     /// epoch. Kept per destination, as one pool object can stand for files
-    /// with different times. Missing in archives built before Zoi 1.38.1.
+    /// with different times. Missing in archives built before Zoi 1.39.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime: Option<u64>,
     /// The owner of the file.
@@ -470,6 +470,21 @@ pub struct Package {
     pub versions: Option<HashMap<String, String>>,
     /// Short summary of the package.
     pub description: String,
+    /// The name software centers show ("OBS Studio" for `obs-studio`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// What the package is and does, at length, as Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_description: Option<String>,
+    /// URL of the package's icon (PNG, SVG or WebP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Pictures of the software, the most telling one first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<PackageScreenshot>,
+    /// What the software is for, from [`PACKAGE_CATEGORIES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
     /// Project homepage URL.
     pub website: Option<String>,
     /// URL or path to the package README.
@@ -709,6 +724,64 @@ pub struct Package {
     /// build directory before `prepare()` (see [`crate::source`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<crate::source::Source>
+}
+
+/// The categories a recipe's `categories` may name, as software centers
+/// list them.
+pub const PACKAGE_CATEGORIES: [&str; 9] = [
+    "create",
+    "media",
+    "develop",
+    "internet",
+    "office",
+    "games",
+    "education",
+    "system",
+    "utilities"
+];
+
+/// A picture of a package's software.
+///
+/// Written in a recipe as `{ url = "https://...", caption = "..." }`, or as
+/// the URL alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PackageScreenshot {
+    /// Where the picture is.
+    pub url: String,
+    /// What it shows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caption: String
+}
+
+impl<'de> Deserialize<'de> for PackageScreenshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>
+    {
+        /// The accepted spellings.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            /// The URL alone.
+            Url(String),
+            /// The URL with a caption.
+            Table {
+                /// Where the picture is.
+                url: String,
+                /// What it shows.
+                #[serde(default)]
+                caption: String
+            }
+        }
+
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::Url(url) => Self {
+                url,
+                caption: String::new()
+            },
+            Raw::Table { url, caption } => Self { url, caption }
+        })
+    }
 }
 
 /// Name of the sub-package that carries split-off debug information.
@@ -2418,6 +2491,21 @@ pub struct PurlPackageIndexV2 {
     /// Upstream source repository.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub git: String,
+    /// Name to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Full description, as Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_description: Option<String>,
+    /// URL of the icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Pictures of the software.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<PackageScreenshot>,
+    /// What the software is for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
     /// Search tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,

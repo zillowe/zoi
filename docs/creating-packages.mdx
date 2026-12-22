@@ -53,6 +53,11 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `revision`         | `string`                       | The package revision (defaults to `"1"`). Increment this to trigger an update when the package definition changes but the upstream version remains the same.                                                                                                                                                                                                                                         |
 | `versions`         | `table`                        | A map of channels to versions (e.g. `{ stable = "1.2.3", beta = "1.4.0" }`). Required if `version` is not set.                                                                                                                                                                                                                                                                                       |
 | `description`      | `string`                       | **Required.** A short, one-line description of the package.                                                                                                                                                                                                                                                                                                                                          |
+| `title`            | `string`                       | The name software centers show (e.g. `OBS Studio`). See [Software Centers](#software-centers).                                                                                                                                                                                                                                                                                                       |
+| `long_description` | `string`                       | What the package is and does, at length, as Markdown. See [Software Centers](#software-centers).                                                                                                                                                                                                                                                                                                     |
+| `icon`             | `string`                       | URL of the package's icon. See [Software Centers](#software-centers).                                                                                                                                                                                                                                                                                                                                |
+| `screenshots`      | `list`                         | Pictures of the software. See [Software Centers](#software-centers).                                                                                                                                                                                                                                                                                                                                 |
+| `categories`       | `list`                         | What the software is for. See [Software Centers](#software-centers).                                                                                                                                                                                                                                                                                                                                 |
 | `website`          | `string`                       | The official website of the software.                                                                                                                                                                                                                                                                                                                                                                |
 | `git`              | `string`                       | The source code's git repository URL.                                                                                                                                                                                                                                                                                                                                                                |
 | `maintainer`       | `table`                        | **Required.** A table with `name`, `email`, and optionally `website` of the package maintainer.                                                                                                                                                                                                                                                                                                      |
@@ -96,6 +101,38 @@ This table lists all the available fields you can use inside the `metadata` bloc
 | `auto_deps`        | `boolean`                      | `false` turns off detecting the shared libraries and pkg-config packages the build provides and needs. See [Automatic Dependencies](#automatic-dependencies).                                                                                                                                                                                                                                        |
 | `provides_exclude` | `list`                         | Patterns of detected provides to leave out (globs, or regular expressions starting with `^` or ending with `$`). See [Automatic Dependencies](#automatic-dependencies).                                                                                                                                                                                                                              |
 | `requires_exclude` | `list`                         | Patterns of detected requirements to leave out. See [Automatic Dependencies](#automatic-dependencies).                                                                                                                                                                                                                                                                                               |
+
+### Software Centers
+
+Since Zoi 1.39.0, a recipe can say how Zoi's Software Center presents the package. Every field is optional:
+
+```lua
+metadata({
+  name = "btop",
+  description = "A monitor of system resources",
+  title = "btop",
+  icon = "https://raw.githubusercontent.com/aristocratos/btop/main/Img/icon.png",
+  long_description = [[
+See what your **processor, memory, disks and network** are doing.
+
+- Sort and filter processes, and end one with a key
+- Themes, mouse support and a menu for every option
+]],
+  screenshots = {
+    { url = "https://example.com/btop/overview.png", caption = "Everything at a glance" },
+    "https://example.com/btop/processes.png",
+  },
+  categories = { "system" },
+  -- ...
+})
+```
+
+- `long_description` is Markdown.
+- `screenshots` are URLs, or tables with a `url` and a `caption`. Put the most telling one first: the Software Center takes the colors of the package's page from it, and features only packages that have one.
+- `categories` are any of `create`, `media`, `develop`, `internet`, `office`, `games`, `education`, `system` and `utilities`.
+- `icon` and the screenshots must be `https://` URLs.
+
+Desktop applications rarely need them: most install a MetaInfo file that says the same, which registries publish as an [AppStream catalog](/docs/zds/zoi/repositories). What the recipe sets comes first, so set only what is missing or wrong. Terminal tools have no such file, so for them the recipe is the only source.
 
 ### Host-provided Dependencies
 
@@ -483,7 +520,7 @@ end
 
 Zoi hashes all staged files into a central `pool/` directory, naming each by its SHA-512 digest (`pool/sha512-<hex>`), and generates a mapping manifest. Archives built by Zoi 1.29.x use SHA-256 names (`sha256-<hex>`) and still install. This ensures that even if `package()` behaves differently across scopes, the archive remains compact and efficient.
 
-Installed files keep the modification times they had when they were built (since Zoi 1.38.1), so programs that compare them, such as Guile with its compiled modules, do not take a package's files for out of date. Files from archives built by older versions, which record no times, all get the time of the install.
+Installed files keep the modification times they had when they were built (since Zoi 1.39.0), so programs that compare them, such as Guile with its compiled modules, do not take a package's files for out of date. Files from archives built by older versions, which record no times, all get the time of the install.
 
 #### Packaging for ZoiOS (System Scope)
 

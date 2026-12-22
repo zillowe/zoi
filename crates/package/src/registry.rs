@@ -932,6 +932,11 @@ pub fn generate_metadata(registry_root: &Path) -> Result<()> {
                         license: pkg.license,
                         website: pkg.website,
                         git: pkg.git,
+                        title: pkg.title,
+                        long_description: pkg.long_description,
+                        icon: pkg.icon,
+                        screenshots: pkg.screenshots,
+                        categories: pkg.categories,
                         tags: pkg.tags,
                         bins: pkg.bins.unwrap_or_default(),
                         sub_bins: pkg
