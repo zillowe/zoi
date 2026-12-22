@@ -180,7 +180,14 @@ pub struct UserConfig {
     /// Login shell path.
     pub shell: Option<String>,
     /// Home directory path.
-    pub home: Option<String>
+    pub home: Option<String>,
+    /// The person's name, shown by login screens (the passwd comment).
+    #[serde(default)]
+    pub full_name: Option<String>,
+    /// SSH public keys that may log in as this user (`authorized_keys`
+    /// lines), kept in `/etc/ssh/authorized_keys.d/<user>`.
+    #[serde(default)]
+    pub ssh_keys: Option<Vec<String>>
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

@@ -70,6 +70,25 @@ const GSHADOW_MODE: u32 = 0o640;
 /// shadow's tools create them.
 const SUBID_MODE: u32 = 0o644;
 
+/// The directory holding the SSH keys declared in `system.lua`, one file per
+/// user: outside the home directories, so that a removed key is gone and a
+/// user's own `~/.ssh/authorized_keys` is never touched.
+const SSH_KEYS_DIR: &str = "etc/ssh/authorized_keys.d";
+
+/// The sshd drop-in making it read [`SSH_KEYS_DIR`] too. sshd uses the first
+/// value it finds, and the drop-ins come before `sshd_config`'s own.
+const SSHD_DROP_IN: &str = "etc/ssh/sshd_config.d/10-zoi-authorized-keys.conf";
+
+/// What [`SSHD_DROP_IN`] holds.
+const SSHD_DROP_IN_TEXT: &str =
+    "# Managed by Zoi: the ssh_keys of users({...}) in \
+     /etc/zoi/system.lua.\nAuthorizedKeysFile .ssh/authorized_keys \
+     /etc/ssh/authorized_keys.d/%u\n";
+
+/// The first line of the key files Zoi writes; others are left alone.
+const SSH_KEYS_HEADER: &str =
+    "# Managed by Zoi: edit users({...}) in /etc/zoi/system.lua instead.\n";
+
 /// First subordinate ID handed out (`SUB_UID_MIN` in shadow's `login.defs`).
 const SUB_ID_MIN: u64 = 100_000;
 
@@ -813,7 +832,28 @@ fn ensure_user(
         _ => None
     };
 
-    let gecos = name.to_string();
+    // The full name is the comment's first field; a user's other fields
+    // (office, phones), and a name set with chfn or in a desktop's settings
+    // when none is declared, are kept.
+    let old_gecos = existing_entry
+        .as_ref()
+        .map(|e| e.gecos.as_str())
+        .filter(|g| !g.is_empty());
+    let gecos = match cfg.full_name.as_deref().map(str::trim) {
+        Some(full) if !full.is_empty() => {
+            if !valid_full_name(full) {
+                bail!(
+                    "The full name of user '{name}' must not contain ':', ',' \
+                     or control characters"
+                );
+            }
+            match old_gecos.and_then(|g| g.split_once(',')) {
+                Some((_, rest)) => format!("{full},{rest}"),
+                None => full.to_string()
+            }
+        }
+        _ => old_gecos.unwrap_or(name).to_string()
+    };
 
     let new_entry = PasswdEntry {
         name: name.to_string(),
@@ -960,35 +1000,124 @@ fn create_home(
             .with_context(|| {
                 format!("Failed to chmod {}", home_path.display())
             })?;
-        chown_path(&home_path, name, db)?;
+        chown_tree(&home_path, name, db)?;
     }
 
     report.created_homes.push(home.to_string());
     Ok(())
 }
 
-/// Sets ownership on a path, resolving the name through the parsed databases.
-///
-/// Returns `Ok(false)` when the user is unknown to `/etc/passwd`, which is the
-/// normal case while bootstrapping: the account was just written but the host's
-/// NSS has no idea it exists yet.
+/// Gives a home directory just created, and the files copied into it from
+/// `/etc/skel`, to its user. Symlinks are changed themselves, not followed.
 #[cfg(unix)]
-fn chown_path(path: &Path, name: &str, db: &AccountDb) -> Result<bool> {
+fn chown_tree(path: &Path, name: &str, db: &AccountDb) -> Result<()> {
     let Some(entry) = db.find_passwd(name) else {
-        return Ok(false);
+        return Ok(());
     };
-
-    match nix::unistd::chown(
-        path,
-        Some(nix::unistd::Uid::from_raw(entry.uid)),
-        Some(nix::unistd::Gid::from_raw(entry.gid))
-    ) {
-        Ok(()) => Ok(true),
+    match std::os::unix::fs::lchown(path, Some(entry.uid), Some(entry.gid)) {
+        Ok(()) => {}
         // chown needs CAP_CHOWN. In an unprivileged container build the
         // ownership stays root, which is still a usable image.
-        Err(nix::errno::Errno::EPERM) => Ok(false),
-        Err(e) => Err(e)
-            .with_context(|| format!("Failed to chown {}", path.display()))
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("Failed to chown {}", path.display())
+            });
+        }
+    }
+    if fs::symlink_metadata(path)?.is_dir() {
+        for child in fs::read_dir(path)? {
+            chown_tree(&child?.path(), name, db)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` can be a user's full name: `:` ends the passwd field and
+/// `,` the name in it.
+#[must_use]
+pub fn valid_full_name(name: &str) -> bool {
+    !name.chars().any(|c| c == ':' || c == ',' || c.is_control())
+}
+
+/// Whether `key` is one line of an `authorized_keys` file: a key type and
+/// its base64, after options if there are any.
+#[must_use]
+pub fn valid_ssh_key(key: &str) -> bool {
+    if key.trim_start().starts_with('#') || key.chars().any(char::is_control) {
+        return false;
+    }
+    let words: Vec<&str> = key.split_whitespace().collect();
+    words.windows(2).any(|pair| {
+        let [kind, data] = pair else {
+            return false;
+        };
+        ["ssh-", "ecdsa-", "sk-"].iter().any(|p| kind.starts_with(p))
+            // Every key's data starts with the length of its type's name.
+            && data.starts_with("AAAA")
+            && data.len() >= 40
+            && data
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+    })
+}
+
+/// Whether the key file at `path` is one Zoi wrote.
+fn is_managed_key_file(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|t| t.starts_with(SSH_KEYS_HEADER))
+}
+
+/// Writes `name`'s declared SSH `keys` under `root`, or removes the file Zoi
+/// wrote when there are none. Returns whether something changed.
+fn sync_ssh_keys(root: &Path, name: &str, keys: &[String]) -> Result<bool> {
+    let path = root.join(SSH_KEYS_DIR).join(name);
+    if keys.is_empty() {
+        if !is_managed_key_file(&path) {
+            return Ok(false);
+        }
+        fs::remove_file(&path)
+            .with_context(|| format!("Failed to remove {}", path.display()))?;
+        return Ok(true);
+    }
+    let mut text = SSH_KEYS_HEADER.to_string();
+    for key in keys {
+        text.push_str(key.trim());
+        text.push('\n');
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create {}", dir.display()))?;
+        // sshd refuses keys others could write, and reads them as the user.
+        set_mode(dir, 0o755)?;
+    }
+    let changed = write_file(&path, &text)?;
+    set_mode(&path, 0o644)?;
+    Ok(changed)
+}
+
+/// Makes sshd read the declared keys while there are any: writes or removes
+/// [`SSHD_DROP_IN`]. Returns whether it changed.
+fn sync_sshd_drop_in(root: &Path) -> Result<bool> {
+    let any = fs::read_dir(root.join(SSH_KEYS_DIR))
+        .is_ok_and(|dir| dir.flatten().any(|e| is_managed_key_file(&e.path())));
+    let path = root.join(SSHD_DROP_IN);
+    if any {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).with_context(|| {
+                format!("Failed to create {}", dir.display())
+            })?;
+        }
+        let changed = write_file(&path, SSHD_DROP_IN_TEXT)?;
+        set_mode(&path, 0o644)?;
+        Ok(changed)
+    } else if path.exists() {
+        fs::remove_file(&path)
+            .with_context(|| format!("Failed to remove {}", path.display()))?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }
 
@@ -1099,6 +1228,19 @@ pub fn apply_accounts_in<S: std::hash::BuildHasher>(
 
     let sorted_users: BTreeMap<&String, &UserConfig> = users.iter().collect();
 
+    // Before anything is written: a line that is not a key would be ignored
+    // by sshd, and lock its owner out.
+    for (name, cfg) in &sorted_users {
+        for key in cfg.ssh_keys.iter().flatten() {
+            if !valid_ssh_key(key) {
+                bail!(
+                    "An ssh_keys entry of user '{name}' is not an SSH public \
+                     key (such as \"ssh-ed25519 AAAA... comment\")"
+                );
+            }
+        }
+    }
+
     // Two passes: pass one resolves GIDs for every user so that a user who is
     // also declared as a group gets a deterministic UID even if their group
     // was only created moments ago. Pass two writes passwd/shadow.
@@ -1125,6 +1267,22 @@ pub fn apply_accounts_in<S: std::hash::BuildHasher>(
 
     if !dry_run {
         db.save(root)?;
+
+        for (name, cfg) in &sorted_users {
+            let keys = cfg.ssh_keys.as_deref().unwrap_or_default();
+            if sync_ssh_keys(root, name, keys)?
+                && !report.created_users.iter().any(|u| u == *name)
+            {
+                push_unique(&mut report.updated_users, name);
+            }
+        }
+        if sync_sshd_drop_in(root)? && root == Path::new("/") {
+            report.warnings.push(
+                "a running SSH server reads the new key settings after \
+                 `systemctl reload sshd`"
+                    .to_string()
+            );
+        }
 
         // Subordinate ID ranges, as `useradd` gives every normal account.
         // Without them rootless containers (podman, toolbox) cannot map
@@ -1284,6 +1442,10 @@ pub fn remove_accounts_in(
 
     if !dry_run && !report.is_empty() {
         db.save(root)?;
+        for name in &report.removed_users {
+            sync_ssh_keys(root, name, &[])?;
+        }
+        sync_sshd_drop_in(root)?;
     }
     Ok(report)
 }
@@ -1338,8 +1500,94 @@ mod tests {
             password_hash: hash.map(ToString::to_string),
             groups: groups.map(|g| g.iter().map(ToString::to_string).collect()),
             shell: shell.map(ToString::to_string),
-            home: None
+            ..Default::default()
         }
+    }
+
+    /// A made-up key of the right shape.
+    const KEY: &str =
+        "ssh-ed25519 \
+         AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \
+         a@b";
+
+    /// Applies one user, `alice`, to `root`.
+    fn apply_alice(root: &Path, user: UserConfig) -> Result<AccountReport> {
+        apply_accounts_in(
+            root,
+            &HashMap::new(),
+            &HashMap::from([("alice".to_string(), user)]),
+            false
+        )
+    }
+
+    #[test]
+    fn ssh_keys_are_told_from_other_text() {
+        assert!(valid_ssh_key(KEY));
+        assert!(valid_ssh_key(&format!("command=\"echo hi\",no-pty {KEY}")));
+        for bad in [
+            "",
+            "ssh-ed25519",
+            "ssh-ed25519 short",
+            "-----BEGIN OPENSSH PRIVATE KEY-----"
+        ] {
+            assert!(!valid_ssh_key(bad), "{bad}");
+        }
+        assert!(!valid_ssh_key(&format!("# {KEY}")));
+        assert!(!valid_ssh_key(&format!("{KEY}\n{KEY}")));
+    }
+
+    #[test]
+    fn ssh_keys_follow_system_lua() {
+        let dir = temp_root();
+        let root = dir.path();
+        let with_key = UserConfig {
+            ssh_keys: Some(vec![KEY.to_string()]),
+            ..Default::default()
+        };
+        apply_alice(root, with_key.clone()).expect("apply");
+        let file = root.join(SSH_KEYS_DIR).join("alice");
+        let text = fs::read_to_string(&file).expect("keys");
+        assert!(text.contains(KEY));
+        assert!(root.join(SSHD_DROP_IN).exists());
+
+        let again = apply_alice(root, with_key).expect("apply");
+        assert!(again.is_empty(), "{:?}", again.lines());
+
+        let without = apply_alice(root, UserConfig::default()).expect("apply");
+        assert_eq!(without.updated_users, ["alice"]);
+        assert!(!file.exists());
+        assert!(!root.join(SSHD_DROP_IN).exists());
+    }
+
+    #[test]
+    fn a_bad_ssh_key_changes_nothing() {
+        let dir = temp_root();
+        let user = UserConfig {
+            ssh_keys: Some(vec!["not a key".to_string()]),
+            ..Default::default()
+        };
+        assert!(apply_alice(dir.path(), user).is_err());
+        assert!(!dir.path().join("etc/passwd").exists());
+    }
+
+    #[test]
+    fn a_full_name_is_set_and_one_not_declared_is_kept() {
+        let dir = temp_root();
+        let gecos = || {
+            let line = line_of(dir.path(), "etc/passwd", "alice");
+            line.and_then(|l| l.split(':').nth(4).map(String::from))
+        };
+        let named = |name: &str| UserConfig {
+            full_name: Some(name.to_string()),
+            ..Default::default()
+        };
+        apply_alice(dir.path(), UserConfig::default()).expect("apply");
+        assert_eq!(gecos().as_deref(), Some("alice"));
+        apply_alice(dir.path(), named("Alice Example")).expect("apply");
+        assert_eq!(gecos().as_deref(), Some("Alice Example"));
+        apply_alice(dir.path(), UserConfig::default()).expect("apply");
+        assert_eq!(gecos().as_deref(), Some("Alice Example"));
+        assert!(apply_alice(dir.path(), named("a:b")).is_err());
     }
 
     #[test]
