@@ -4,7 +4,6 @@ use std::fmt::Display;
 use std::fs;
 use std::io::{Write, stdin, stdout};
 use std::path::Path;
-use std::process::Command;
 use std::str::FromStr;
 
 use anyhow::anyhow;
@@ -598,42 +597,14 @@ pub fn setup_path(scope: Scope) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Checks if the Zoi bin directory is in the current PATH and prints a warning
-/// if not.
-pub fn check_path() {
-    let Ok(zoi_bin_dir) = crate::pkg::utils::get_user_bin_dir() else {
-        return;
-    };
-    if !zoi_bin_dir.exists() {
-        return;
-    }
-
-    let command_output = if cfg!(target_os = "windows") {
-        Command::new("pwsh")
-            .arg("-Command")
-            .arg("echo $env:Path")
-            .output()
-    } else {
-        Command::new("bash").arg("-c").arg("echo $PATH").output()
-    };
-
-    let is_in_path = match command_output {
-        Ok(output) => {
-            if output.status.success() {
-                let path_var = String::from_utf8_lossy(&output.stdout);
-                std::env::split_paths(path_var.as_ref())
-                    .any(|path| path == zoi_bin_dir)
-            } else {
-                false
-            }
-        }
-        Err(_) => false
-    };
-
-    if !is_in_path {
+/// Says how to reach the commands an installation put in the user's bin
+/// directory, when it is not in PATH.
+pub fn warn_bin_dir_not_in_path() {
+    if let Ok(Some(warning)) = crate::pkg::doctor::check_path_configuration() {
         eprintln!(
-            "Please run 'zoi shell <shell>' or add it to your PATH manually \
-             for commands to be available."
+            "{} {warning} Run 'zoi shell <shell>' or add it yourself to use \
+             the commands just installed.",
+            "Note:".yellow()
         );
     }
 }

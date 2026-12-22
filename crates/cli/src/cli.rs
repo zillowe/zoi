@@ -8,8 +8,8 @@ use clap::{
 use clap_complete::{Shell, generate};
 use colored::Colorize;
 
+use crate::cmd;
 use crate::pkg::lock;
-use crate::{cmd, utils};
 
 /// The ZFVM branch identifier of the current build (Prod, Dev, Spec, Pub).
 ///
@@ -1394,16 +1394,6 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
     crate::pkg::pkgdir::set_pkg_dirs(all_pkg_dirs);
-
-    // The helper runs for another Zoi process (as root, through sudo), whose
-    // PATH is not the user's; the command-not-found handler prints only its
-    // own message.
-    if !matches!(
-        cli.command,
-        Some(Commands::Helper(_) | Commands::CommandNotFound { .. })
-    ) {
-        utils::check_path();
-    }
 
     if let Err(e) = crate::pkg::pgp::ensure_builtin_keys() {
         eprintln!(

@@ -2130,6 +2130,12 @@ impl<'a> Orchestrator<'a> {
             scope_override
         )?;
         println!("\n{} Installation complete!", "Success:".green().bold());
+        if installed_manifests_vec.iter().any(|m| {
+            m.scope == types::Scope::User
+                && m.bins.as_ref().is_some_and(|bins| !bins.is_empty())
+        }) {
+            crate::utils::warn_bin_dir_not_in_path();
+        }
         Ok(())
     }
 }
