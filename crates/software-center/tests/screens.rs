@@ -2,12 +2,16 @@
 //! `testing`, and saves each as a PNG in `$ZOI_SCREENS_DIR` (nothing is
 //! rendered without it). `$ZOI_SCREENS_PICTURES` is a folder of icons
 //! (`ico/<name>.png`) and screenshots (`img/<name>.webp`); without it there
-//! are none. It needs GPUI's offscreen renderer (WGPU, so a Vulkan driver
-//! such as Mesa's lavapipe) and the main thread: it is a test target
-//! without the standard harness.
+//! are none. With `$ZOI_SCREENS_LIVE` (a distribution's config.yaml, or
+//! empty for none) it shows what this user's registries really hold instead,
+//! and prints what looks wrong in it; nothing is changed. It needs GPUI's
+//! offscreen renderer (WGPU, so a Vulkan driver such as Mesa's lavapipe) and
+//! the main thread: it is a test target without the standard harness.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -15,11 +19,15 @@ use gpui_kit::{
     Window, px, size
 };
 use zoi_core::types::Scope;
-use zoi_software_center::app::{Dialog, Failure, Job, SoftwareCenter, View};
+use zoi_software_center::app::{
+    Dialog, Failure, Job, Load, SoftwareCenter, View
+};
+use zoi_software_center::catalogue::{Catalogue, Filter};
 use zoi_software_center::config::{Config, Section};
 use zoi_software_center::form::Target;
-use zoi_software_center::model::{Action, Category, Kind};
+use zoi_software_center::model::{Action, Category, Change, Kind, Update};
 use zoi_software_center::settings::Appearance;
+use zoi_software_center::zoi::{self, Knowledge};
 use zoi_software_center::{ASSETS, testing, theme};
 
 /// The output of a task already run to completion.
@@ -63,7 +71,22 @@ struct Shots {
     /// Where the PNG files go.
     dir: PathBuf,
     /// Where the software's pictures are.
-    pictures: Option<PathBuf>
+    pictures: Option<PathBuf>,
+    /// What is shown instead of the made-up software.
+    live: Option<Live>
+}
+
+/// What the user's registries hold.
+#[derive(Clone)]
+struct Live {
+    /// The distribution's set-up.
+    config: Config,
+    /// What is on offer.
+    knowledge: Knowledge,
+    /// What is outdated.
+    updates: Load<Vec<Update>>,
+    /// What was changed.
+    history: Vec<Change>
 }
 
 impl Shots {
@@ -88,6 +111,7 @@ impl Shots {
         ] {
             let drive = drive.clone();
             let pictures = self.pictures.clone();
+            let live = self.live.clone();
             let opening = self.cx.update(|cx| {
                 gpui_kit::open_window(
                     gpui_kit::WindowOptions {
@@ -105,13 +129,23 @@ impl Shots {
                     move |window, cx| {
                         cx.new(|cx| {
                             let mut center = SoftwareCenter::new(
-                                testing::options(config()),
+                                testing::options(
+                                    live.as_ref().map_or_else(config, |l| {
+                                        l.config.clone()
+                                    })
+                                ),
                                 window,
                                 cx
                             );
                             center.settings.appearance = appearance;
                             center.apply_appearance(window, cx);
-                            testing::fill(&mut center, pictures.as_deref());
+                            if let Some(live) = live {
+                                center.learn(live.knowledge);
+                                center.updates = live.updates;
+                                center.history = Load::Ready(live.history);
+                            } else {
+                                testing::fill(&mut center, pictures.as_deref());
+                            }
                             center
                         })
                     }
@@ -149,8 +183,8 @@ impl Shots {
     }
 }
 
-/// Every page.
-fn run(dir: PathBuf, pictures: Option<PathBuf>) {
+/// A context to draw in.
+fn context() -> HeadlessAppContext {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(ASSETS),
@@ -159,7 +193,165 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     cx.update(|cx| {
         theme::install(napled::ThemeMode::Dark, cx);
     });
-    let mut shots = Shots { cx, dir, pictures };
+    cx
+}
+
+/// Reads what this user's registries hold, and prints how long it took and
+/// what looks wrong.
+fn read_live(config: Config, cache: &Path) -> Live {
+    let start = Instant::now();
+    let knowledge = zoi::read(cache).expect("Zoi's registries are readable");
+    println!("read in {:?}", start.elapsed());
+    for source in &knowledge.sources {
+        println!("  {} {:?}: {}", source.name, source.repos, source.count);
+    }
+    let catalogue = Catalogue::new(knowledge.software.clone());
+    let all = catalogue.all();
+    for kind in [Kind::App, Kind::Tool, Kind::Library] {
+        let of = || all.iter().filter(move |s| s.kind == kind);
+        println!(
+            "{kind:?}: {}, {} with an icon, {} with screenshots, {} with a \
+             size, {} without a category",
+            of().count(),
+            of().filter(|s| s.icon.is_some()).count(),
+            of().filter(|s| !s.screenshots.is_empty()).count(),
+            of().filter(|s| s.download_size.is_some()).count(),
+            of().filter(|s| s.categories.is_empty()).count()
+        );
+    }
+    let apps: Vec<_> = all
+        .iter()
+        .filter(|s| s.kind == Kind::App)
+        .map(|s| s.title.as_str())
+        .collect();
+    println!("apps: {}", apps.join(", "));
+    for category in Category::ALL {
+        let count = |kind| {
+            let category = Some(category);
+            catalogue
+                .browse(Filter {
+                    kind: Some(kind),
+                    category,
+                    ..Filter::default()
+                })
+                .len()
+        };
+        println!(
+            "{category:?}: {} apps, {} tools",
+            count(Kind::App),
+            count(Kind::Tool)
+        );
+    }
+    let mut seen = HashSet::new();
+    for software in all {
+        let wrong = [
+            (software.summary.trim().is_empty(), "no summary"),
+            (software.version.is_empty(), "no version"),
+            (
+                software.summary.contains(['<', '\n']),
+                "markup in its summary"
+            ),
+            (software.description.contains("</"), "markup in its text"),
+            (software.scopes.is_empty(), "no scope"),
+            (!seen.insert(&software.source), "is listed twice")
+        ];
+        for (_, what) in wrong.iter().filter(|(wrong, _)| *wrong) {
+            println!("{}: {what}", software.source);
+        }
+    }
+    for section in &config.sections {
+        for name in &section.packages {
+            if catalogue.named(name).is_none() {
+                println!("'{}': no {name}", section.title);
+            }
+        }
+    }
+    for name in &config.featured {
+        match catalogue.named(name) {
+            None => println!("featured: no {name}"),
+            Some(s) if s.screenshots.is_empty() => {
+                println!("featured: {name} has no screenshot");
+            }
+            Some(_) => {}
+        }
+    }
+    let searches = std::env::var("ZOI_SCREENS_SEARCH").unwrap_or_default();
+    for query in searches.split(',').filter(|q| !q.is_empty()) {
+        let start = Instant::now();
+        let found = catalogue.search(query, Filter::default());
+        let first: Vec<_> =
+            found.iter().take(6).map(|s| s.title.as_str()).collect();
+        println!(
+            "'{query}' ({}, {:?}): {}",
+            found.len(),
+            start.elapsed(),
+            first.join(", ")
+        );
+    }
+    let start = Instant::now();
+    let updates = match zoi::updates(all) {
+        Ok(updates) => Load::Ready(updates),
+        Err(e) => Load::Failed(format!("{e:#}"))
+    };
+    println!("updates in {:?}: {updates:?}", start.elapsed());
+    Live {
+        config,
+        history: zoi::history(all),
+        knowledge,
+        updates
+    }
+}
+
+/// The pages that show what the registries hold.
+fn run_live(dir: PathBuf, config: Config) {
+    let live = read_live(config, &dir.join("cache"));
+    let shown = std::env::var("ZOI_SCREENS_SHOW").unwrap_or_default();
+    let mut shots = Shots {
+        cx: context(),
+        dir,
+        pictures: None,
+        live: Some(live)
+    };
+    let wide = 1180.;
+    shots.shot("live-discover", wide, |_, _, _| {});
+    for kind in [Kind::App, Kind::Tool, Kind::Library] {
+        shots.shot(&format!("live-{kind:?}"), wide, move |c, window, cx| {
+            c.go_top(View::Browse(kind), window, cx);
+        });
+    }
+    for (name, view) in [
+        ("installed", View::Installed),
+        ("updates", View::Updates),
+        ("history", View::History),
+        ("sources", View::Sources)
+    ] {
+        shots.shot(&format!("live-{name}"), wide, move |c, window, cx| {
+            c.go_top(view.clone(), window, cx);
+        });
+    }
+    for name in shown.split(',').filter(|n| !n.is_empty()) {
+        let wanted = name.to_string();
+        let file = format!("live-details-{}", name.replace('/', "-"));
+        shots.shot(&file, wide, move |c, _, cx| {
+            let source = c
+                .catalogue
+                .ready()
+                .and_then(|all| all.named(&wanted))
+                .map(|s| s.source.clone())
+                .expect("the package to show");
+            c.go(View::Details(source), cx);
+        });
+    }
+}
+
+/// Every page.
+fn run(dir: PathBuf, pictures: Option<PathBuf>) {
+    let mut shots = Shots {
+        cx: context(),
+        dir,
+        pictures,
+        live: None
+    };
     let inkscape = || "#zoidberg@main/inkscape".to_string();
     let wide = 1180.;
 
@@ -326,6 +518,15 @@ fn main() {
         return;
     };
     std::fs::create_dir_all(&dir).expect("the screenshots' directory");
+    if let Some(set_up) = std::env::var_os("ZOI_SCREENS_LIVE") {
+        let config = if set_up.is_empty() {
+            Config::default()
+        } else {
+            Config::load(Some(Path::new(&set_up))).expect("the set-up")
+        };
+        run_live(dir, config);
+        return;
+    }
     run(
         dir,
         std::env::var_os("ZOI_SCREENS_PICTURES").map(PathBuf::from)

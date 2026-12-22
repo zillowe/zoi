@@ -117,6 +117,8 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
                 .into_iter()
                 .map(|c| (c.package.clone(), c))
                 .collect();
+        // Without a catalogue only the recipes tell applications apart.
+        let catalogued = !components.is_empty();
         let before = knowledge.software.len();
         for entry in entries {
             if !repo_is_active(&entry.package.repo, &active)
@@ -140,6 +142,7 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
                         Some(sub),
                         None,
                         Some(component),
+                        catalogued,
                         &registry.handle,
                         &installed
                     ));
@@ -150,17 +153,28 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
                 None,
                 entry.sizes,
                 own,
+                catalogued,
                 &registry.handle,
                 &installed
             ));
         }
+        // The registry's files are next to its database. The main one's
+        // name is only there, not in Zoi's configuration.
+        let own = zoi_db::get_db_path(&registry.handle)
+            .and_then(|db| {
+                zoi_core::config::read_repo_config(&db.with_extension(""))
+            })
+            .ok();
+        let (name, description) =
+            own.map(|c| (c.name, c.description)).unwrap_or_default();
         knowledge.sources.push(Source {
             handle: registry.handle.clone(),
             name: registry
                 .name
                 .clone()
+                .or(Some(name).filter(|n| !n.is_empty()))
                 .unwrap_or_else(|| registry.handle.clone()),
-            description: registry.description.clone().unwrap_or_default(),
+            description: registry.description.clone().unwrap_or(description),
             url: registry.url.clone(),
             repos: active.clone(),
             main: knowledge.sources.is_empty(),
@@ -222,19 +236,21 @@ fn picture(url: &str) -> Option<Picture> {
 }
 
 /// The software `package` (or its sub-package `sub`) is: what the recipe
-/// says first, then what the application's `component` says.
+/// says first, then what the application's `component` says. `catalogued` is
+/// whether its registry has a catalogue of applications at all.
 fn software(
     package: &Package,
     sub: Option<&String>,
     sizes: Option<(u64, u64)>,
     component: Option<Component>,
+    catalogued: bool,
     registry: &str,
     installed: &[InstallManifest]
 ) -> Software {
     // What the recipe says is about the package as a whole.
     let own = sub.is_none();
     let recipe = |value: &Option<String>| value.clone().filter(|_| own);
-    let kind = kind_of(package, component.as_ref());
+    let kind = kind_of(package, component.as_ref(), catalogued);
     let mut categories: Vec<Category> = package
         .categories
         .iter()
@@ -395,13 +411,37 @@ fn program_of(manifest: &InstallManifest, kind: Kind) -> Option<Launch> {
         .map(Launch::Program)
 }
 
-/// What sort of software a package is.
-fn kind_of(package: &Package, component: Option<&Component>) -> Kind {
+/// What sort of software a package is. In a registry that is not
+/// `catalogued`, what belongs to a desktop is taken for an application.
+fn kind_of(
+    package: &Package,
+    component: Option<&Component>,
+    catalogued: bool
+) -> Kind {
     if component.is_some_and(|c| c.graphical) {
         return Kind::App;
     }
     let tagged = |tag: &str| package.tags.iter().any(|t| t == tag);
     let commands = package.bins.as_ref().is_some_and(|b| !b.is_empty());
+    let any = |tags: &[&str]| tags.iter().any(|t| tagged(t));
+    if component.is_none()
+        && !any(&[
+            "bindings",
+            "build-tool",
+            "cli",
+            "daemon",
+            "devel",
+            "documentation",
+            "library",
+            "toolkit",
+            "tui"
+        ])
+        && (any(&["gui", "application"])
+            || (!catalogued
+                && (any(&["desktop"]) || (commands && any(&["kde", "gnome"])))))
+    {
+        return Kind::App;
+    }
     if component.is_some()
         || (commands && (tagged("cli") || tagged("tui") || !tagged("library")))
     {
@@ -415,17 +455,21 @@ fn categories_from_tags(tags: &[String]) -> Vec<Category> {
     let mut found = Vec::new();
     for tag in tags {
         let category = match tag.as_str() {
-            "audio" | "video" | "media" | "music" => Category::Media,
+            "audio" | "video" | "media" | "multimedia" | "music" => {
+                Category::Media
+            }
             "build-tool" | "compiler" | "debug" | "editor" | "git"
             | "interpreter" | "language" | "linter" | "vcs" => {
                 Category::Develop
             }
-            "browser" | "dns" | "http" | "mail" | "networking" | "ssh" => {
-                Category::Internet
-            }
+            "browser" | "dns" | "email" | "http" | "mail" | "networking"
+            | "ssh" => Category::Internet,
             "game" | "games" => Category::Games,
+            "calendar" | "office" | "pdf" | "pim" | "spreadsheet" => {
+                Category::Office
+            }
             "math" | "science" => Category::Education,
-            "graphics" | "image" => Category::Create,
+            "drawing" | "graphics" | "image" | "painting" => Category::Create,
             "boot" | "filesystem" | "hardware" | "kernel" | "monitoring"
             | "process" | "storage" | "system" | "system-monitor" => {
                 Category::System
@@ -1115,6 +1159,25 @@ fn last_error(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipes_tell_applications_apart_without_a_catalogue() {
+        let kind = |tags: &[&str], catalogued| {
+            let package = Package {
+                bins: Some(vec!["draw".to_string()]),
+                tags: tags.iter().map(ToString::to_string).collect(),
+                ..Package::default()
+            };
+            kind_of(&package, None, catalogued)
+        };
+        assert_eq!(kind(&["kde", "painting"], false), Kind::App);
+        // A catalogue knows better.
+        assert_eq!(kind(&["kde", "painting"], true), Kind::Tool);
+        assert_eq!(kind(&["gui"], true), Kind::App);
+        assert_eq!(kind(&["kde", "cli"], false), Kind::Tool);
+        assert_eq!(kind(&["kde", "library"], false), Kind::Library);
+        assert_eq!(kind(&["git"], false), Kind::Tool);
+    }
 
     #[test]
     fn an_application_is_started_by_what_it_installed() {
