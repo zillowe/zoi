@@ -184,6 +184,39 @@ fn run(dir: PathBuf) {
         none.clone(),
         |_, _, _| {}
     );
+    shots.cx.update(|cx| theme::set_night(true, cx));
+    shots.shot(
+        "01-welcome-night",
+        options(distro.clone()),
+        fresh.clone(),
+        none.clone(),
+        |_, _, _| {}
+    );
+    shots.shot(
+        "02b-hub-ready-night",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, _, cx| i.open_hub(cx)
+    );
+    shots.shot(
+        "03-destination-night",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| i.open_page(Page::Destination, window, cx)
+    );
+    shots.shot(
+        "10-quit-night",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, _, cx| {
+            i.open_hub(cx);
+            i.ask_quit(cx);
+        }
+    );
+    shots.cx.update(|cx| theme::set_night(false, cx));
     shots.shot(
         "02-hub",
         options(distro.clone()),

@@ -429,7 +429,7 @@ impl SoftwareCenter {
                     .px(px(crate::pages::MARGIN))
                     .py(px(11.))
                     .border_t_1()
-                    .border_color(theme::ink(0.08))
+                    .border_color(theme::outline(0.08))
                     .bg(theme::popover())
                     .child(
                         div().flex_1().min_w_0().child(

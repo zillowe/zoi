@@ -328,7 +328,7 @@ impl SoftwareCenter {
             .gap(px(14.))
             .py(px(8.))
             .border_b_1()
-            .border_color(theme::ink(0.07))
+            .border_color(theme::outline(0.07))
             .child(text(label, 14., theme::muted_foreground()).flex_shrink_0())
             .child(div().min_w_0().truncate().child(value))
             .into_any_element()

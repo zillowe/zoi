@@ -1,4 +1,5 @@
-//! The look: Napled's, which is Zillowe's, light and dark as on its website.
+//! The look: Napled's, which is Zillowe's, light, dark and Night as on its
+//! website.
 //!
 //! The colours and fonts of the theme that is on are kept here as well, for
 //! what is drawn by functions that have no `cx`.
@@ -10,8 +11,8 @@ use gpui_kit::{App, FontWeight, Hsla, Pixels, SharedString, px};
 use napled::{ActiveNapled as _, Napled, Palette, ThemeMode};
 
 thread_local! {
-    /// Whether the dark theme is on.
-    static DARK: Cell<bool> = const { Cell::new(true) };
+    /// Which theme is on.
+    static MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::Dark) };
     /// The colours of the theme that is on.
     static PALETTE: Cell<Palette> = Cell::new(Palette::dark());
     /// The font of headings, when there is one, and that of commands.
@@ -19,30 +20,30 @@ thread_local! {
         const { RefCell::new((None, SharedString::new_static("monospace"))) };
 }
 
-/// Sets Napled up, and turns the dark theme on or off.
-pub fn install(dark: bool, cx: &mut App) {
+/// Sets Napled up, and turns the theme `mode` on.
+pub fn install(mode: ThemeMode, cx: &mut App) {
     napled::init(cx);
-    set_dark(dark, cx);
+    set_mode(mode, cx);
 }
 
-/// Turns the dark theme on or off.
-pub fn set_dark(dark: bool, cx: &mut App) {
-    let mode = if dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
+/// Turns the theme `mode` on.
+pub fn set_mode(mode: ThemeMode, cx: &mut App) {
     Napled::set_mode(mode, cx);
-    DARK.set(dark);
+    MODE.set(mode);
     PALETTE.set(*cx.palette());
     let display = Napled::global(cx).fonts.display.clone();
     let mono = cx.theme().mono_font_family.clone();
     FONTS.set((display, mono));
 }
 
-/// Whether the dark theme is on.
+/// Which theme is on.
+pub fn mode() -> ThemeMode {
+    MODE.get()
+}
+
+/// Whether a dark theme is on, which Night is as well.
 pub fn is_dark() -> bool {
-    DARK.get()
+    mode().is_dark()
 }
 
 /// The colours of the theme that is on.
@@ -80,12 +81,22 @@ pub fn tint(opacity: f32) -> Hsla {
     alpha(primary(), opacity)
 }
 
-/// The text of the featured card, in the light or the dark theme.
-pub fn hero_text(dark: bool) -> Hsla {
-    if dark {
+/// The text of the featured card, in the theme `mode`.
+pub fn hero_text(mode: ThemeMode) -> Hsla {
+    if mode.is_dark() {
         Palette::dark().foreground
     } else {
         Palette::light().foreground
+    }
+}
+
+/// The outline of cards and of the sidebar: a hairline of `opacity`, or in
+/// Night, where nothing else tells them from the window, Napled's border.
+pub fn outline(opacity: f32) -> Hsla {
+    if mode() == ThemeMode::Night {
+        palette().card_border
+    } else {
+        ink(opacity)
     }
 }
 
@@ -117,6 +128,11 @@ pub fn card() -> Hsla {
 /// Dialogs.
 pub fn popover() -> Hsla {
     palette().popover
+}
+
+/// The border of dialogs.
+pub fn popover_border() -> Hsla {
+    palette().popover_border
 }
 
 /// Text on wells, and choices not made.

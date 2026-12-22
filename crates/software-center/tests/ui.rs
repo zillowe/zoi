@@ -7,6 +7,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, TestAppContext, Window, WindowHandle, px,
     size
 };
+use napled::ThemeMode;
 use zoi_core::types::Scope;
 use zoi_software_center::app::{Dialog, SoftwareCenter, View};
 use zoi_software_center::config::Config;
@@ -95,7 +96,7 @@ impl Opened {
 /// Opens a window on the made-up software.
 fn open(cx: &mut TestAppContext) -> Opened {
     cx.update(|cx| {
-        theme::install(true, cx);
+        theme::install(ThemeMode::Dark, cx);
     });
     let mut built = None;
     let window = cx.open_window(size(px(1180.), px(1400.)), |window, cx| {
@@ -321,7 +322,10 @@ fn the_theme_follows_the_setting(cx: &mut TestAppContext) {
     );
     assert!(!theme::is_dark());
     opened.click(cx, "theme-dark");
-    assert!(theme::is_dark());
+    assert_eq!(theme::mode(), ThemeMode::Dark);
+    opened.click(cx, "theme-night");
+    assert_eq!(theme::mode(), ThemeMode::Night);
+    assert_eq!(theme::background(), gpui_kit::black());
 }
 
 /// The job that is being done, when it is a command of Zoi.

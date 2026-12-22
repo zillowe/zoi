@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
 
-/// The light or the dark theme.
+/// The theme.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
 )]
@@ -18,14 +18,16 @@ pub enum Appearance {
     /// Always light.
     Light,
     /// Always dark.
-    Dark
+    Dark,
+    /// Always Night: dark, on pure black.
+    Night
 }
 
 /// The settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// The light or the dark theme.
+    /// The theme.
     pub appearance: Appearance,
     /// Where software goes when it can go anywhere.
     pub scope: Scope

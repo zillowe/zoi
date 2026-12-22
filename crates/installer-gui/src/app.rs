@@ -1222,12 +1222,7 @@ impl Installer {
             .bg(theme::popover())
             .rounded(px(12.))
             .border_1()
-            .border_color(gpui_kit::Hsla {
-                h: 0.,
-                s: 0.,
-                l: 1.,
-                a: 0.08
-            })
+            .border_color(theme::popover_outline())
             .shadow_lg()
             .p(px(22.))
             .gap(px(12.))

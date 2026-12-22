@@ -151,7 +151,7 @@ pub fn run(args: &Args) -> Result<()> {
     let title = options.config.name.clone();
     let args = args.clone();
     gpui_kit::application().with_assets(ASSETS).run(move |cx| {
-        theme::install(true, cx);
+        theme::install(napled::ThemeMode::Dark, cx);
         let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
         let mut window = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
