@@ -43,6 +43,9 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
+#[cfg(unix)]
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -743,14 +746,34 @@ pub struct SignReport {
     pub errors: Vec<String>
 }
 
-/// Whether `output` is a signed copy of `source` at least as new as it.
+/// Whether `output` is a signed copy of `source` made after it was put in
+/// place.
 fn up_to_date(source: &Path, output: &Path) -> bool {
     let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
     file_signature(output) == Signature::Signed
         && matches!(
-            (modified(source), modified(output)),
+            (placed(source), modified(output)),
             (Some(s), Some(o)) if o >= s
         )
+}
+
+/// When the file at `path` was put in place. An installed file keeps the
+/// modification time of its build, which can be before the older version was
+/// signed, so on Unix the time its inode last changed counts as well.
+fn placed(path: &Path) -> Option<SystemTime> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let changed = Duration::new(
+            u64::try_from(metadata.ctime()).ok()?,
+            u32::try_from(metadata.ctime_nsec()).ok()?
+        );
+        Some(modified.max(UNIX_EPOCH.checked_add(changed)?))
+    }
+    #[cfg(not(unix))]
+    Some(modified)
 }
 
 /// Signs `targets` in the system under `root` with `key`. A source already
@@ -1172,6 +1195,26 @@ mod tests {
         put(&mut bytes, table, &cert.0.to_le_bytes());
         put(&mut bytes, table + 4, &cert.1.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_newly_installed_loader_is_signed_again_whatever_its_build_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("systemd-bootx64.efi");
+        let output = dir.path().join("systemd-bootx64.efi.signed");
+        fs::write(&source, pe((0, 0))).expect("write");
+        fs::write(&output, pe((512, 8))).expect("write");
+        assert!(up_to_date(&source, &output));
+
+        // An update installs a loader built before the old one was signed.
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(&source, pe((0, 0))).expect("write");
+        let built = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::File::open(&source)
+            .and_then(|f| f.set_times(fs::FileTimes::new().set_modified(built)))
+            .expect("set times");
+        assert!(!up_to_date(&source, &output));
     }
 
     #[test]

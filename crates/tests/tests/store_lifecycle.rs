@@ -92,6 +92,7 @@ fn pooled_archive(
             dest: (*dest).to_string(),
             hash: hash.clone(),
             mode: 0o644,
+            mtime: None,
             owner: None,
             group: None
         });

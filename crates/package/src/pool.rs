@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use anyhow::Result;
 use walkdir::WalkDir;
@@ -93,8 +94,8 @@ pub fn pool_files(
 ///
 /// This function walks the `virtual_staging_dir`, calculates hashes for all
 /// files, copies unique files to the `pool_dir`, and populates the
-/// `scope_mapping` with metadata (permissions, ownership, destinations) for
-/// files, directories, and symlinks.
+/// `scope_mapping` with metadata (permissions, times, ownership, destinations)
+/// for files, directories, and symlinks.
 ///
 /// An owner and group are recorded only when the package asked for them:
 /// with `zchown` (`owners`), or for every entry as `root:root` with
@@ -240,10 +241,17 @@ pub fn pool_files_with_owners(
             #[cfg(not(unix))]
             let mode = 0o644;
 
+            let mtime = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+
             scope_mapping.files.push(MappedFile {
                 dest,
                 hash: hash_key,
                 mode,
+                mtime,
                 owner,
                 group
             });

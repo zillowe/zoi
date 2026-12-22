@@ -51,6 +51,7 @@ fn write_zpa(path: &Path, build_id: &str, content: &[u8], pool_content: &[u8]) {
                 dest,
                 hash: digest.clone(),
                 mode: 0o644,
+                mtime: None,
                 owner: None,
                 group: None
             }],

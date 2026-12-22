@@ -483,6 +483,8 @@ end
 
 Zoi hashes all staged files into a central `pool/` directory, naming each by its SHA-512 digest (`pool/sha512-<hex>`), and generates a mapping manifest. Archives built by Zoi 1.29.x use SHA-256 names (`sha256-<hex>`) and still install. This ensures that even if `package()` behaves differently across scopes, the archive remains compact and efficient.
 
+Installed files keep the modification times they had when they were built (since Zoi 1.38.1), so programs that compare them, such as Guile with its compiled modules, do not take a package's files for out of date. Files from archives built by older versions, which record no times, all get the time of the install.
+
 #### Packaging for ZoiOS (System Scope)
 
 When creating packages specifically for ZoiOS (like the `@core` bootstrap set), keep the following path conventions in mind:

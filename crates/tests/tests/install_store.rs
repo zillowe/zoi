@@ -207,6 +207,7 @@ fn pooled_install_leaves_existing_dirs_alone_and_masks_modes() {
             dest: "${usrhome}/perm-test/existing/tool".to_string(),
             hash: hash.clone(),
             mode: 0o4755,
+            mtime: None,
             owner: None,
             group: None
         }],
@@ -545,6 +546,7 @@ fn system_installs_keep_setuid_and_sticky_bits() {
             dest: "${usrroot}/usr/bin/suid-test".to_string(),
             hash: hash.clone(),
             mode: 0o4755,
+            mtime: None,
             owner: None,
             group: None
         }],
