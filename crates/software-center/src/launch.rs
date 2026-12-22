@@ -1,9 +1,12 @@
-//! Starts an installed application by its desktop entry.
+//! Starts an installed application.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail};
+
+use crate::model::Launch;
 
 /// Where desktop entries are.
 fn directories() -> Vec<PathBuf> {
@@ -92,17 +95,71 @@ pub fn command(text: &str) -> Option<Vec<String>> {
     (!words.is_empty()).then_some(words)
 }
 
-/// Starts the application `id`, on its own.
+/// Whether a desktop entry is not one to open: hidden from menus, or for a
+/// program that needs a terminal.
+fn is_hidden(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .take_while(|l| !l.starts_with("[Desktop Action"))
+        .filter_map(|l| l.split_once('='))
+        .any(|(key, value)| {
+            matches!(key.trim(), "Terminal" | "NoDisplay" | "Hidden")
+                && value.trim() == "true"
+        })
+}
+
+/// The program `name` on `PATH`.
+fn program(name: &str) -> Option<PathBuf> {
+    if name.contains(['/', '\\']) {
+        return None;
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .flat_map(|dir| [dir.join(name), dir.join(format!("{name}.exe"))])
+        .find(|path| path.is_file())
+}
+
+/// Whether the application can be started from here.
+#[must_use]
+pub fn is_ready(launch: &Launch) -> bool {
+    match launch {
+        Launch::Entry(id) => entry(id)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| !is_hidden(&text)),
+        Launch::Bundle(path) => path.is_dir(),
+        Launch::Program(name) => program(name).is_some()
+    }
+}
+
+/// What to run to start the application.
+fn words(launch: &Launch) -> Result<Vec<OsString>> {
+    Ok(match launch {
+        Launch::Entry(id) => {
+            let Some(path) = entry(id) else {
+                bail!("{id} is not in the application menu.");
+            };
+            command(&std::fs::read_to_string(&path)?)
+                .with_context(|| format!("{} has no command", path.display()))?
+                .into_iter()
+                .map(OsString::from)
+                .collect()
+        }
+        Launch::Bundle(path) => vec!["/usr/bin/open".into(), path.into()],
+        Launch::Program(name) => {
+            let Some(path) = program(name) else {
+                bail!("{name} is not on PATH.");
+            };
+            vec![path.into()]
+        }
+    })
+}
+
+/// Starts the application, on its own.
 ///
 /// # Errors
 ///
 /// Returns an error if it is not installed or does not start.
-pub fn launch(id: &str) -> Result<()> {
-    let Some(path) = entry(id) else {
-        bail!("{id} is not in the application menu.");
-    };
-    let words = command(&std::fs::read_to_string(&path)?)
-        .with_context(|| format!("{} has no command", path.display()))?;
+pub fn launch(launch: &Launch) -> Result<()> {
+    let words = words(launch)?;
     let (program, args) = words.split_first().context("no command")?;
     let mut command = Command::new(program);
     command
@@ -113,9 +170,9 @@ pub fn launch(id: &str) -> Result<()> {
     // It must not end with this window.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("{program} could not be started"))?;
+    let mut child = command.spawn().with_context(|| {
+        format!("{} could not be started", program.display())
+    })?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }
@@ -137,6 +194,25 @@ mod tests {
             )
         );
         assert_eq!(command("[Desktop Entry]\nName=None\n"), None);
+    }
+
+    #[test]
+    fn a_program_for_the_terminal_is_told_apart() {
+        assert!(is_hidden("[Desktop Entry]\nExec=top\nTerminal=true\n"));
+        assert!(!is_hidden(
+            "[Desktop Entry]\nExec=a\nTerminal=false\n\n[Desktop Action \
+             b]\nTerminal=true\n"
+        ));
+    }
+
+    #[test]
+    fn a_bundle_is_opened_by_the_system() {
+        let bundle = Launch::Bundle("/Applications/Draw.app".into());
+        assert_eq!(
+            words(&bundle).expect("words"),
+            ["/usr/bin/open", "/Applications/Draw.app"].map(OsString::from)
+        );
+        assert!(words(&Launch::Program("../draw".into())).is_err());
     }
 
     #[test]

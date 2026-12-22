@@ -129,6 +129,17 @@ impl Category {
     }
 }
 
+/// What an application is started by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    /// Its desktop entry (`org.kde.okular.desktop`), on Linux.
+    Entry(String),
+    /// Its bundle (`/Applications/Krita.app`), on macOS.
+    Bundle(PathBuf),
+    /// Its program, found on `PATH`.
+    Program(String)
+}
+
 /// How something is installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
@@ -184,8 +195,8 @@ pub struct Software {
     pub installed_size: Option<u64>,
     /// Words to find it by.
     pub tags: Vec<String>,
-    /// Its desktop entry (`org.kde.okular.desktop`), to start it by.
-    pub launch: Option<String>,
+    /// What to start it by, when it is an application.
+    pub launch: Option<Launch>,
     /// The installed copies: one for the system, one for the user, or both.
     pub installed: Vec<Installed>
 }

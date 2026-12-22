@@ -21,7 +21,8 @@ use zoi_core::utils;
 
 use crate::appstream::{self, Component};
 use crate::model::{
-    Action, Category, Change, Installed, Kind, Picture, Shot, Software, Update
+    Action, Category, Change, Installed, Kind, Launch, Picture, Shot, Software,
+    Update
 };
 
 /// The most changes shown in the history.
@@ -120,7 +121,11 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
         for entry in entries {
             if !repo_is_active(&entry.package.repo, &active)
                 || !supports(&entry.package, &platform)
-                || entry.package.package_type == PackageType::Extension
+                // Settings for Zoi, and templates for `zoi create`.
+                || matches!(
+                    entry.package.package_type,
+                    PackageType::Extension | PackageType::App
+                )
             {
                 continue;
             }
@@ -264,7 +269,7 @@ fn software(
     let mut website = package.website.clone();
     let mut launch = None;
     if let Some(component) = component {
-        launch = component.launch;
+        launch = component.launch.map(Launch::Entry);
         if screenshots.is_empty() {
             screenshots = component.screenshots;
         }
@@ -288,12 +293,15 @@ fn software(
             .collect()
     };
     let mut copies: Vec<Installed> = Vec::new();
+    let mut shipped = None;
     for manifest in installed.iter().filter(|m| {
         m.name == package.name
             && m.repo == package.repo
             && m.registry_handle == registry
             && m.sub_package.as_deref().is_none_or(|s| main.contains(&s))
     }) {
+        shipped =
+            shipped.or_else(|| launch_of(manifest, kind, Platform::this()));
         // One entry per scope, whichever of its main parts comes first.
         if !copies.iter().any(|c| c.scope == manifest.scope) {
             copies.push(Installed {
@@ -337,16 +345,59 @@ fn software(
         download_size: sizes.map(|(down, _)| down).filter(|n| *n > 0),
         installed_size: sizes.map(|(_, size)| size).filter(|n| *n > 0),
         tags,
-        launch,
+        launch: if Platform::this() == Platform::Linux {
+            launch.or(shipped)
+        } else {
+            shipped
+        },
         installed: copies
     }
 }
 
+/// What the installed files of an application say to start it by.
+fn launch_of(
+    manifest: &InstallManifest,
+    kind: Kind,
+    platform: Platform
+) -> Option<Launch> {
+    let files = &manifest.installed_files;
+    match platform {
+        // The catalogue names the right one where a package has several.
+        Platform::Linux => {
+            let mut entries = files.iter().filter_map(|file| {
+                let (_, name) = file.rsplit_once("/share/applications/")?;
+                name.ends_with(".desktop").then_some(name)
+            });
+            let entry = entries.next()?;
+            entries
+                .next()
+                .is_none()
+                .then(|| Launch::Entry(entry.to_string()))
+        }
+        Platform::Mac => files
+            .iter()
+            .find(|f| f.starts_with("${applications}/"))
+            .and_then(|file| {
+                utils::expand_placeholders(file, Path::new(""), manifest.scope)
+                    .ok()
+            })
+            .map(|path| Launch::Bundle(path.into()))
+            .or_else(|| program_of(manifest, kind)),
+        Platform::Windows => program_of(manifest, kind)
+    }
+}
+
+/// The program of an application without an entry in any menu.
+fn program_of(manifest: &InstallManifest, kind: Kind) -> Option<Launch> {
+    (kind == Kind::App)
+        .then(|| manifest.bins.as_ref()?.first().cloned())
+        .flatten()
+        .map(Launch::Program)
+}
+
 /// What sort of software a package is.
 fn kind_of(package: &Package, component: Option<&Component>) -> Kind {
-    if package.package_type == PackageType::App
-        || component.is_some_and(|c| c.graphical)
-    {
+    if component.is_some_and(|c| c.graphical) {
         return Kind::App;
     }
     let tagged = |tag: &str| package.tags.iter().any(|t| t == tag);
@@ -1032,6 +1083,50 @@ fn last_error(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_application_is_started_by_what_it_installed() {
+        let manifest = |files: &[&str]| -> InstallManifest {
+            serde_json::from_value(serde_json::json!({
+                "name": "draw", "version": "1.0", "repo": "main",
+                "registry_handle": "zoidberg", "package_type": "package",
+                "reason": "Direct", "scope": "system", "bins": ["draw"],
+                "installed_at": "2026-12-22T00:00:00Z",
+                "installed_files": files
+            }))
+            .expect("a manifest")
+        };
+        let entry = "${usrroot}/usr/share/applications/org.draw.desktop";
+        let other = "${usrroot}/usr/share/applications/org.more.desktop";
+        let linux = |files: &[&str]| {
+            launch_of(&manifest(files), Kind::App, Platform::Linux)
+        };
+        assert_eq!(
+            linux(&["${usrroot}/usr/bin/draw", entry]),
+            Some(Launch::Entry("org.draw.desktop".into()))
+        );
+        assert_eq!(linux(&[entry, other]), None);
+        assert_eq!(linux(&["${usrroot}/usr/bin/draw"]), None);
+
+        let bundle = manifest(&["${applications}/Draw.app"]);
+        assert_eq!(
+            launch_of(&bundle, Kind::App, Platform::Mac),
+            Some(Launch::Bundle("/Applications/Draw.app".into()))
+        );
+        let program = Some(Launch::Program("draw".into()));
+        assert_eq!(
+            launch_of(&manifest(&[]), Kind::App, Platform::Mac),
+            program
+        );
+        assert_eq!(
+            launch_of(&manifest(&[]), Kind::App, Platform::Windows),
+            program
+        );
+        assert_eq!(
+            launch_of(&manifest(&[]), Kind::Tool, Platform::Windows),
+            None
+        );
+    }
 
     #[test]
     fn a_user_install_runs_zoi_alone() {

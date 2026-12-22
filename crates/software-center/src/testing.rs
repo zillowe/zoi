@@ -11,7 +11,7 @@ use crate::catalogue::Catalogue;
 use crate::config::Config;
 use crate::machine::Personal;
 use crate::model::{
-    Category, Change, Installed, Kind, Picture, Shot, Software, Update
+    Category, Change, Installed, Kind, Launch, Picture, Shot, Software, Update
 };
 use crate::zoi::{Knowledge, Source};
 
@@ -144,8 +144,9 @@ pub fn software(pictures: Option<&Path>) -> Vec<Software> {
                 download_size: Some(98_400_000),
                 installed_size: Some(312_000_000),
                 tags: Vec::new(),
-                launch: (sample.kind == Kind::App)
-                    .then(|| format!("org.example.{name}.desktop")),
+                launch: (sample.kind == Kind::App).then(|| {
+                    Launch::Entry(format!("org.example.{name}.desktop"))
+                }),
                 installed: sample
                     .installed
                     .iter()

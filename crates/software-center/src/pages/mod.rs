@@ -506,14 +506,14 @@ impl SoftwareCenter {
                 .into_any_element();
         }
         if software.is_installed() {
-            let launch = software.launch.clone().filter(|id| {
-                !self.options.live || crate::launch::entry(id).is_some()
+            let launch = software.launch.clone().filter(|launch| {
+                !self.options.live || crate::launch::is_ready(launch)
             });
             return match launch {
-                Some(desktop) => button(id, "Open", Look::Open)
+                Some(launch) => button(id, "Open", Look::Open)
                     .aria_label(format!("Open {}", software.title))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.launch(&desktop, window, cx);
+                        this.launch(&launch, window, cx);
                     }))
                     .into_any_element(),
                 None => row()
@@ -532,14 +532,14 @@ impl SoftwareCenter {
             .into_any_element()
     }
 
-    /// Starts the application of the desktop entry `id`.
+    /// Starts an application.
     pub fn launch(
         &mut self,
-        id: &str,
+        launch: &crate::model::Launch,
         window: &mut Window,
         cx: &mut Context<Self>
     ) {
-        if let Err(e) = crate::launch::launch(id) {
+        if let Err(e) = crate::launch::launch(launch) {
             self.open_dialog(
                 crate::app::Dialog::Failure(crate::app::Failure {
                     title: "It could not be opened".to_string(),
