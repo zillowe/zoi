@@ -10,6 +10,7 @@ use gpui_kit::{
     ObjectFit, ParentElement, Role, SharedString, StatefulInteractiveElement,
     Styled, TestSupportExt as _, Window, div, img, px, relative
 };
+use napled::prelude::ButtonVariant;
 use zoios_installer::distro::{Distro, Screenshot};
 
 use crate::app::{Dialog, Installer};
@@ -203,13 +204,13 @@ impl Installer {
                     this.turn_screenshot(false, cx);
                 }))));
             buttons.push(any(button("screenshot-next", "Next")
-                .icon_after(IconName::ChevronRight)
+                .icon_end(IconName::ChevronRight)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.turn_screenshot(true, cx);
                 }))));
         }
         buttons.push(any(button("screenshot-close", "Close")
-            .primary()
+            .variant(ButtonVariant::Default)
             .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))));
         column()
             .id("screenshot")

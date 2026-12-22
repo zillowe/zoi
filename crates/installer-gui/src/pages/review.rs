@@ -10,6 +10,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px
 };
+use napled::prelude::ButtonVariant;
 use zoios_installer::review::{self, Destruction, Review, Section, Severity};
 
 use crate::app::{Dialog, Installer, Screen};
@@ -401,9 +402,9 @@ impl Installer {
                 this.confirm_review(window, cx);
             }));
         install = if danger {
-            install.danger()
+            install.destructive()
         } else {
-            install.primary()
+            install.variant(ButtonVariant::Default)
         };
         let left = match &self.notice {
             Some(text) => Self::footer_note(

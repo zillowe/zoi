@@ -22,6 +22,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, TestSupportExt as _,
     Window, div, img, px
 };
+use napled::prelude::ButtonVariant;
 use zoios_installer::config::{Credentials, InstallConfig};
 use zoios_installer::distro::Distro;
 
@@ -1007,7 +1008,7 @@ impl Installer {
                             cx.listener(|this, _, _, cx| this.page_cancel(cx))
                         )),
                         any(button("done", done_label)
-                            .primary()
+                            .variant(ButtonVariant::Default)
                             .icon(IconName::Check)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.page_done(window, cx);
@@ -1119,9 +1120,11 @@ impl Installer {
                             .child(l.to_string())
                     }))
                     .into_any_element(),
-                vec![any(button("dialog-ok", "OK").primary().on_click(
-                    cx.listener(|this, _, _, cx| this.close_dialog(cx))
-                ))]
+                vec![any(button("dialog-ok", "OK")
+                    .variant(ButtonVariant::Default)
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.close_dialog(cx))
+                    ))]
             ),
             Dialog::ConfirmQuit => self.dialog_card(
                 "Leave without installing?",
@@ -1135,7 +1138,7 @@ impl Installer {
                         cx.listener(|this, _, _, cx| this.close_dialog(cx))
                     )),
                     any(button("dialog-leave", "Leave")
-                        .primary()
+                        .variant(ButtonVariant::Default)
                         .on_click(cx.listener(|_, _, _, cx| cx.quit()))),
                 ]
             ),
@@ -1176,11 +1179,11 @@ impl Installer {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_dialog(cx);
                             }))),
-                        any(button("dialog-open", "Open").primary().on_click(
-                            cx.listener(|this, _, window, cx| {
+                        any(button("dialog-open", "Open")
+                            .variant(ButtonVariant::Default)
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_credentials_password(window, cx);
-                            })
-                        )),
+                            }))),
                     ]
                 )
         };

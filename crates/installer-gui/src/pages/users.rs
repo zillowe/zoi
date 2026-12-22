@@ -477,7 +477,7 @@ impl Installer {
                 div().p(px(10.)).child(
                     button("add-user", "Add a user")
                         .icon(IconName::UserPlus)
-                        .full_width()
+                        .w_full()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_user(None, window, cx);
                         }))
@@ -547,7 +547,7 @@ impl Installer {
                     "May use sudo (member of wheel).",
                     admin
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_change(cx.listener(|this, _, _, cx| {
                     if let Some(d) = &mut this.draft {
                         d.admin = !d.admin;
                     }

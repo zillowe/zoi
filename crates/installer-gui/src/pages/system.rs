@@ -3,8 +3,7 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px
+    AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px
 };
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::config::{
@@ -464,8 +463,8 @@ impl Installer {
                                  EFI file, rebuilt on every update.",
                                 uki
                             )
-                            .on_click(cx.listener(
-                                |this, _, _, cx| {
+                            .on_change(
+                                cx.listener(|this, _, _, cx| {
                                     this.change_draft(
                                         |d| {
                                             if let Some(b) =
@@ -476,8 +475,8 @@ impl Installer {
                                         },
                                         cx
                                     );
-                                }
-                            ))
+                                })
+                            )
                         )
                     })
                     .when(uefi && self.options.advanced, |c| {
@@ -490,8 +489,8 @@ impl Installer {
                                  machines.",
                                 removable
                             )
-                            .on_click(cx.listener(
-                                |this, _, _, cx| {
+                            .on_change(
+                                cx.listener(|this, _, _, cx| {
                                     this.change_draft(
                                         |d| {
                                             if let Some(b) =
@@ -502,8 +501,8 @@ impl Installer {
                                         },
                                         cx
                                     );
-                                }
-                            ))
+                                })
+                            )
                         )
                     })
             )

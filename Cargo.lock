@@ -11656,6 +11656,7 @@ dependencies = [
  "anyhow",
  "clap",
  "gpui-kit",
+ "napled",
  "serde_json",
  "tempfile",
  "zoi-core",

@@ -7,6 +7,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt as _, div, px
 };
+use napled::prelude::ButtonVariant;
 use zoios_installer::secureboot::Plan;
 
 use crate::app::Installer;
@@ -182,7 +183,7 @@ impl Installer {
         let footer = Self::footer(
             div().into_any_element(),
             vec![any(button("finish", label)
-                .primary()
+                .variant(ButtonVariant::Default)
                 .icon(name)
                 .disabled(self.terminal_open)
                 .on_click(cx.listener(|this, _, _, cx| this.finish(cx))))]

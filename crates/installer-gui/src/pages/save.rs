@@ -6,6 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, Styled, div, px
 };
+use napled::prelude::ButtonVariant;
 
 use crate::app::{Dialog, Installer};
 use crate::theme;
@@ -37,9 +38,11 @@ impl Installer {
                             .child(l.to_string())
                     }))
                     .into_any_element(),
-                vec![any(button("dialog-ok", "OK").primary().on_click(
-                    cx.listener(|this, _, _, cx| this.close_dialog(cx))
-                ))]
+                vec![any(button("dialog-ok", "OK")
+                    .variant(ButtonVariant::Default)
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.close_dialog(cx))
+                    ))]
             );
         }
         let body =
@@ -103,7 +106,7 @@ impl Installer {
                     cx.listener(|this, _, _, cx| this.close_dialog(cx))
                 )),
                 any(button("dialog-save", "Save")
-                    .primary()
+                    .variant(ButtonVariant::Default)
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx)))),
             ]
         )
