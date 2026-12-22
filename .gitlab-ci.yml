@@ -374,7 +374,9 @@ software-center:windows-amd64:
   tags:
     - saas-windows-medium-amd64
   before_script:
-    - choco install strawberryperl nasm -y --no-progress
+    # OpenSSL's bindings are generated with libclang.
+    - choco install strawberryperl nasm llvm -y --no-progress
+    - $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
     - Invoke-WebRequest -UseBasicParsing https://win.rustup.rs/x86_64 -OutFile rustup-init.exe
     - .\rustup-init.exe -y --default-toolchain none
     - $env:Path = "C:\Strawberry\perl\bin;C:\Program Files\NASM;$env:USERPROFILE\.cargo\bin;$env:Path"

@@ -2,6 +2,9 @@
 # scripts/release/software-center: a .zip with the program. GPUI compiles its
 # shaders with fxc.exe, which only runs on Windows, so unlike zoi.exe this is
 # not built on Linux.
+#
+# Needs Visual Studio's C++ tools, Rust, Strawberry Perl and NASM (OpenSSL),
+# and LLVM's libclang (its bindings; LIBCLANG_PATH names the folder).
 
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
