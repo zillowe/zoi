@@ -442,8 +442,39 @@ fn categories_from_tags(tags: &[String]) -> Vec<Category> {
     found
 }
 
-/// The `zoi` command: `$ZOI`, else the one on `PATH`, by its full path since
-/// `pkexec` looks in fewer places.
+/// Where `zoi` is usually installed. Programs started from Finder or a menu
+/// can have a shorter `PATH` than a terminal's.
+fn usual_places() -> Vec<PathBuf> {
+    let mut places = Vec::new();
+    if cfg!(windows) {
+        if let Some(data) = std::env::var_os("LOCALAPPDATA") {
+            places.push(PathBuf::from(data).join("zoi").join("bin"));
+        }
+        if let Some(home) = std::env::home_dir() {
+            places.push(home.join("scoop").join("shims"));
+        }
+    } else {
+        if let Some(home) = std::env::home_dir() {
+            places.push(home.join(".local/bin"));
+        }
+        places.extend(
+            [
+                "/usr/local/bin",
+                "/opt/homebrew/bin",
+                "/home/linuxbrew/.linuxbrew/bin",
+                "/usr/bin"
+            ]
+            .map(PathBuf::from)
+        );
+    }
+    if let Some(home) = std::env::home_dir() {
+        places.push(home.join(".cargo").join("bin"));
+    }
+    places
+}
+
+/// The `zoi` command: `$ZOI`, else the one on `PATH` or where it is usually
+/// installed, by its full path since `pkexec` looks in fewer places.
 #[must_use]
 pub fn command() -> PathBuf {
     if let Some(zoi) = std::env::var_os("ZOI").filter(|z| !z.is_empty()) {
@@ -452,6 +483,7 @@ pub fn command() -> PathBuf {
     std::env::var_os("PATH")
         .iter()
         .flat_map(std::env::split_paths)
+        .chain(usual_places())
         .map(|dir| dir.join(format!("zoi{}", std::env::consts::EXE_SUFFIX)))
         .find(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("zoi"))

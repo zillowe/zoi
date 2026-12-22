@@ -49,7 +49,8 @@ _PACKAGE_::
 == Environment
 
 *ZOI*::
-  The *zoi* to run (default: *zoi* from *PATH*).
+  The *zoi* to run (default: *zoi* from *PATH*, or from where it is usually
+  installed).
 
 == Files
 

@@ -1,7 +1,7 @@
 [graph]
 targets = []
-# The graphical programs are not shipped (see PACKAGING.md).
-exclude = ["zoios-installer-gui", "zoi-software-center"]
+# The graphical installer is not shipped (see PACKAGING.md).
+exclude = ["zoios-installer-gui"]
 all-features = false
 no-default-features = false
 
@@ -31,7 +31,8 @@ allow = [
 ]
 
 confidence-threshold = 0.8
-exceptions = []
+# Only in fuzzing builds of the image decoders (cfg(fuzzing)), never shipped.
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
 
 [licenses.private]
 ignore = false

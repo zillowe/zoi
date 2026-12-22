@@ -9,7 +9,7 @@ USAGE="Usage: ./configure [--prefix=/path/to/install] [--debug-dir=dist] [--with
   BIN is zoi, zoi-mini, zoid, zoios-installer, or all of them (all).
   zoios-installer-gui (the graphical installer) and
   zoi-software-center (the graphical software center) are built only
-  when named: all does not include them, and releases do not ship them."
+  when named: all does not include them."
 
 # Each option takes its value as --opt=value or --opt value.
 while [ $# -gt 0 ]; do

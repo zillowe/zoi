@@ -10,15 +10,17 @@ pub mod settings;
 pub mod setup;
 pub mod updates;
 
+use std::sync::{Arc, LazyLock};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, img,
-    linear_color_stop, linear_gradient, px
+    AnyElement, Context, Div, Image, ImageFormat, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, Role, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, TestSupportExt as _, Window,
+    div, img, linear_color_stop, linear_gradient, px
 };
 use napled::prelude::{Button, Kbd, Spinner};
 
@@ -32,6 +34,14 @@ use crate::widgets::{
 
 /// The sidebar's width.
 const SIDEBAR: f32 = 222.;
+
+/// Zoi's logo, shown where no distribution gives its own.
+static ZOI_LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../data/icon-128.png").to_vec()
+    ))
+});
 
 /// The space beside a page.
 pub const MARGIN: f32 = 28.;
@@ -141,15 +151,9 @@ impl SoftwareCenter {
                     .flex_shrink_0()
                     .object_fit(gpui_kit::ObjectFit::Contain)
                     .into_any_element(),
-                None => div()
+                None => img(ZOI_LOGO.clone())
                     .size(px(28.))
                     .flex_shrink_0()
-                    .rounded(theme::radius())
-                    .bg(theme::primary())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(IconName::Package, 17., theme::on_primary()))
                     .into_any_element()
             })
             .child(

@@ -187,9 +187,10 @@ fi
 
 echo -e "${CYAN}📦 Starting archival process...${NC}"
 
-if [ -d "$COMPILED_DIR/packages" ]; then
-    echo -e "${CYAN}  -> Processing .deb and .rpm packages...${NC}"
-    for pkg_path in "$COMPILED_DIR/packages"/*; do
+# The Software Center comes from its own jobs as finished archives.
+if [ -d "$COMPILED_DIR/packages" ] || [ -d "$COMPILED_DIR/software-center" ]; then
+    echo -e "${CYAN}  -> Processing packages and the Software Center...${NC}"
+    for pkg_path in "$COMPILED_DIR/packages"/* "$COMPILED_DIR/software-center"/*; do
         if [ -f "$pkg_path" ]; then
             pkg_filename=$(basename "$pkg_path")
             echo -e "${CYAN}     -> Copying ${pkg_filename}...${NC}"
@@ -317,11 +318,10 @@ if [ -d "$MAN_DIR" ]; then
     echo -e "${CYAN}  -> Processing man pages...${NC}"
     for man_path in "$MAN_DIR"/*; do
         [ -f "$man_path" ] || continue
-        # The graphical installer and the Software Center are not Zoi release
-        # binaries: distributions build and package them (and their man
-        # pages) themselves.
+        # The graphical installer is not a Zoi release binary: distributions
+        # build and package it (and its man page) themselves.
         case "$(basename "$man_path")" in
-        zoios-installer-gui.* | zoi-software-center.*) continue ;;
+        zoios-installer-gui.*) continue ;;
         esac
         publish_asset "$man_path"
     done
