@@ -853,7 +853,20 @@ status. *enable* _PACKAGE_:: Start them at boot, and now.
 *disable* _PACKAGE_:: Stop them, and not at boot. *list*, *ls*::
 List each package's services, their state and the service manager.
 
-*home* _SUBCOMMAND_ (ZoiOS only)::
+*config* _SUBCOMMAND_::
+  Show or change the settings of config.yaml.
+
+*list*, *ls* [*--json*]:: List the settings and their values.
+*get* _KEY_:: Print the value of a setting.
+*set* _KEY_ _VALUE_... [*--system*]:: Give a setting a value; several for a
+list. *--system* changes the whole system's configuration, as root.
+*unset* _KEY_ [*--system*]:: Remove a setting, going back to the system's
+value or the default.
+*edit* _FILE_ [*--system*]:: Make several changes at once, from a JSON object
+of settings and their values, where null removes one (*-* reads standard
+input).
+
+*home* _SUBCOMMAND_::
   Manage declarative user environments.
 
 *apply* [*-f*, *--file*=_FILE_]::
@@ -861,6 +874,20 @@ List each package's services, their state and the service manager.
   ~/.config/zoi/home.lua), holding the store lock. A real file or
   directory where a dotfile link goes is moved to _TARGET_.zoi-bak (or
   .zoi-bak._N_), never deleted.
+*show*:: Print what the file declares, as JSON (without password hashes).
+*add* _PACKAGE_...:: Add packages to the file and install them.
+*remove*, *rm* _PACKAGE_...:: Remove packages from the file and uninstall
+them.
+*set* _KEY_ _VALUE_:: Give a setting a value, and apply it. _KEY_ is a block
+and the keys in it (env.EDITOR, system.hostname,
+services."sshd.service".enable), _VALUE_ JSON or else text.
+*unset* _KEY_:: Remove a setting, and apply that.
+*edit* _FILE_:: Make several changes at once, from a JSON list of *set*
+(path, value), *unset* (path), *add_package* and *remove_package* (package)
+(*-* reads standard input).
+
+These change only the lines concerned, and put the file back when nothing
+could be carried out. With *--no-apply* they only change the file.
 
 *system* _SUBCOMMAND_ (ZoiOS only, except *secret* and *distro*)::
   Manage the underlying ZoiOS system.
@@ -869,6 +896,9 @@ List each package's services, their state and the service manager.
   Apply a system configuration (default: /etc/zoi/system.lua). These
   subcommands act on the running system through *zoid* and reject the
   global *--root* option.
+*show*, *add*, *remove*, *set*, *unset*, *edit*:: Show or change
+/etc/zoi/system.lua and apply it, as for *home* above. Changing it needs
+root.
 *list*:: List system generations, with the snapshot taken before each.
 *status*:: Show the active generation.
 *rollback* _ID_ [*--snapshot*]:: Roll back to generation _ID_. With

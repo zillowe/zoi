@@ -1,9 +1,9 @@
 ---
 title: home.lua Reference
-description: Guide to ZoiOS user-specific declarative configuration.
+description: Guide to declaring your own packages, dotfiles and environment.
 ---
 
-The `~/.config/zoi/home.lua` file allows ZoiOS users to manage their personal environment, including dotfiles and user-scoped packages declaratively.
+The `~/.config/zoi/home.lua` file declares your personal environment: your user-scoped packages, dotfiles and environment variables. It works on every system Zoi runs on since Zoi 1.39.0; before, only on ZoiOS.
 
 ## Core Functions
 
@@ -88,6 +88,21 @@ Zoi will:
 1. **Resolve and install** the listed packages to your user store.
 2. **Create symlinks** for your dotfiles.
 3. **Generate the user configuration `zoi/env` file** with your decrypted environment variables.
+
+### Changing It from the Command Line
+
+Since Zoi 1.39.0, commands can edit the file for you and apply the change at once. They touch only the lines concerned, so your comments and layout stay:
+
+```sh
+zoi home add @community/bat           # list it in packages(), and install it
+zoi home remove @community/bat        # take it out, and uninstall it
+zoi home set env.EDITOR nvim          # a block, and the key in it
+zoi home set 'dotfiles.".zshrc"' '~/code/dotfiles/zshrc'
+zoi home unset env.EDITOR
+zoi home show                         # what the file declares, as JSON
+```
+
+The file is created if you have none. When none of a change could be carried out, the file is put back as it was. `--no-apply` only changes the file.
 
 ### Shell Integration
 

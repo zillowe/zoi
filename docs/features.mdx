@@ -979,6 +979,7 @@ Manage the underlying ZoiOS system. Everything but `secret` and `distro` works o
 **Subcommands:**
 
 - `apply [file]`: Apply a declarative system configuration (default: `/etc/zoi/system.lua`).
+- `show`, `add`, `remove`, `set`, `unset`, `edit`: Show or change `/etc/zoi/system.lua` and apply it, as [`zoi home`](#zoi-home) does for `home.lua` (since Zoi 1.39.0). See [Changing it from the command line](/docs/zds/zoi/guides/system-lua#changing-it-from-the-command-line).
 - `list`: List system generations, with the snapshot taken before each.
 - `status`: Show the system status and the active generation.
 - `rollback <id> [--snapshot]`: Roll back to a previous generation; with `--snapshot`, restore the btrfs snapshot holding it at the next boot.
@@ -992,9 +993,42 @@ Manage the underlying ZoiOS system. Everything but `secret` and `distro` works o
 
 ---
 
-### `zoi home apply`
+### `zoi home`
 
-Apply a declarative user environment from `home.lua` (ZoiOS only). `-f`, `--file <FILE>` uses another file than `~/.config/zoi/home.lua`. See [home.lua](/docs/zds/zoi/guides/home-lua).
+Manage a declarative user environment, `~/.config/zoi/home.lua`. Works on every system since Zoi 1.39.0 (before, on ZoiOS only). See [home.lua](/docs/zds/zoi/guides/home-lua).
+
+**Subcommands:**
+
+- `apply`: Install the listed packages, link the dotfiles and write the environment. `-f`, `--file <FILE>` uses another file.
+- `show`: Print what the file declares, as JSON (without password hashes).
+- `add <packages>...`: Add packages to the file and install them.
+- `remove <packages>...` (alias: `rm`): Remove packages from the file and uninstall them.
+- `set <key> <value>`: Give a setting a value, and apply it.
+- `unset <key>`: Remove a setting, and apply that.
+- `edit <file|->`: Make several changes at once, from a JSON list.
+
+All but `apply` came with Zoi 1.39.0. With `--no-apply`, a change is only written to the file.
+
+---
+
+### `zoi config`
+
+Show or change the settings of [`config.yaml`](/docs/zds/zoi/config) (since Zoi 1.39.0).
+
+**Subcommands:**
+
+- `list` (alias: `ls`): List the settings and their values. `--json` prints them as JSON.
+- `get <key>`: Print the value of a setting.
+- `set <key> <value>...`: Give a setting a value; several for a list.
+- `unset <key>`: Remove a setting, going back to the system's value or the default.
+- `edit <file|->`: Make several changes at once, from a JSON object of settings and values, where `null` removes one.
+
+`set`, `unset` and `edit` change your own configuration, or the whole system's with `--system` (as root).
+
+```sh
+zoi config set download_jobs 4
+sudo zoi config set --system policy.denied_licenses AGPL-3.0-only SSPL-1.0
+```
 
 ---
 

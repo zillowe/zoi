@@ -21,6 +21,7 @@ pub mod builtin;
 pub mod cache;
 /// Configuration management and policy enforcement.
 pub mod config;
+pub mod config_settings;
 /// The `.zdelta` descriptor schema Zoi publishes and consumes.
 pub mod delta;
 /// Dependency resolution and management.

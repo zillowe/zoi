@@ -32,6 +32,18 @@ The files are loaded and merged in the following order of precedence (lower numb
   specific workspace.
 </Callout>
 
+## Changing Settings from the Command Line
+
+Since Zoi 1.39.0, `zoi config` shows and changes settings without opening the file:
+
+```sh
+zoi config list                       # every setting and its value
+zoi config get download_jobs
+zoi config set download_jobs 4        # in your own configuration
+zoi config unset download_jobs        # back to the system's value or the default
+sudo zoi config set --system download_jobs 4
+```
+
 ## Configuration Schema (config.yaml)
 
 Here are all the fields available in `config.yaml`.

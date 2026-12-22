@@ -15,10 +15,14 @@ pub mod clone;
 pub mod command_not_found;
 /// The `complete` command.
 pub mod complete;
+/// The `config` command.
+pub mod config;
 /// The `create` command.
 pub mod create;
 /// The `debuginfo` command.
 pub mod debuginfo;
+/// Changing `system.lua` and `home.lua`, for `zoi system` and `zoi home`.
+pub mod declare;
 /// The `dev` command.
 pub mod dev;
 /// The `doctor` command.
