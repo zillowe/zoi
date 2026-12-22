@@ -128,6 +128,13 @@ pub enum Dialog {
         wrong: bool,
         /// Tries so far.
         tries: u8
+    },
+    /// A screenshot of a profile, large.
+    Screenshot {
+        /// The profile's name.
+        profile: String,
+        /// Which of its screenshots.
+        index: usize
     }
 }
 
@@ -220,7 +227,7 @@ pub struct Installer {
 impl Installer {
     /// The installer for `config` and `credentials` on `facts`.
     pub fn new(
-        options: Options,
+        mut options: Options,
         facts: Facts,
         config: InstallConfig,
         credentials: Credentials,
@@ -235,6 +242,7 @@ impl Installer {
         let status = (facts.status)();
         let language = crate::lang::split(&config.locale).0.to_string();
         let bootloader_chosen = config.bootloader.is_some();
+        crate::pages::screenshots::keep_existing(&mut options.distro);
         let mut installer = Self {
             options: Arc::new(options),
             facts,
@@ -1139,6 +1147,9 @@ impl Installer {
                 tenths,
                 destructive
             } => self.render_countdown(&what, tenths, destructive, cx),
+            Dialog::Screenshot { profile, index } => {
+                self.render_screenshot_dialog(&profile, index, cx)
+            }
             Dialog::CredentialsPassword { source, wrong, .. } => self
                 .dialog_card(
                     "Credentials file password",
@@ -1311,6 +1322,9 @@ impl Render for Installer {
         div()
             .id("installer")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event, _, cx| {
+                this.on_dialog_key(event, cx);
+            }))
             .size_full()
             .relative()
             .flex()

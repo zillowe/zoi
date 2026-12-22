@@ -99,7 +99,21 @@ pub struct Profile {
     /// GRUB on BIOS). It yields when it cannot boot the machine or disk:
     /// see [`crate::config::Bootloader::default_for`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootloader: Option<crate::config::Bootloader>
+    pub bootloader: Option<crate::config::Bootloader>,
+    /// Pictures of the systems it installs (a desktop), which the graphical
+    /// installer shows. Those missing on the live system are left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<Screenshot>
+}
+
+/// A picture of what a profile installs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Screenshot {
+    /// The image file (WebP, PNG or JPEG) on the live system.
+    pub image: String,
+    /// What it shows (`The application launcher`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caption: String
 }
 
 impl Profile {
@@ -390,6 +404,31 @@ mod tests {
         assert_eq!(config.network, crate::config::Network::NetworkManager);
         let bad = "name: X\nid: x\nprofiles:\n  - name: d\n    network: wifi\n";
         assert!(Distro::parse(bad).is_err());
+    }
+
+    #[test]
+    fn desktop_profiles_have_captioned_screenshots() {
+        let distro = Distro::builtin().expect("distro");
+        for name in ["plasma", "gnome"] {
+            let profile = distro.profile(name).expect("a desktop profile");
+            assert!(!profile.screenshots.is_empty(), "{name}");
+            for shot in &profile.screenshots {
+                assert!(Path::new(&shot.image).is_absolute(), "{shot:?}");
+                assert!(!shot.caption.is_empty(), "{shot:?}");
+            }
+        }
+        let minimal = distro.profile("minimal").expect("minimal");
+        assert_eq!(minimal.screenshots.len(), 0);
+
+        // A caption is optional, an image is not.
+        let yaml = |shot: &str| {
+            format!(
+                "name: X\nid: x\nprofiles:\n  - name: d\n    screenshots: \
+                 [{shot}]\n"
+            )
+        };
+        assert!(Distro::parse(&yaml("{image: /a.png}")).is_ok());
+        assert!(Distro::parse(&yaml("{caption: A}")).is_err());
     }
 
     #[test]

@@ -69,6 +69,16 @@ fn distro() -> Distro {
             .into_iter()
             .find(|p| !p.is_empty() && Path::new(p).is_file());
     }
+    // The profiles' screenshots, from a folder of files named as installed.
+    if let Some(dir) = std::env::var_os("ZOIOS_PROFILE_SCREENSHOTS") {
+        for shot in distro.profiles.iter_mut().flat_map(|p| &mut p.screenshots)
+        {
+            if let Some(name) = Path::new(&shot.image).file_name() {
+                shot.image =
+                    Path::new(&dir).join(name).to_string_lossy().into_owned();
+            }
+        }
+    }
     distro
 }
 
@@ -452,6 +462,24 @@ fn run(dir: PathBuf) {
             cx.notify();
         }
     );
+    let mut plasma = config.clone();
+    plasma.profile = "plasma".to_string();
+    for (name, large) in
+        [("31-profile", false), ("31b-profile-screenshot", true)]
+    {
+        shots.shot(
+            name,
+            options(distro.clone()),
+            plasma.clone(),
+            credentials.clone(),
+            move |i, window, cx| {
+                i.open_page(Page::Profile, window, cx);
+                if large {
+                    i.open_screenshot("plasma", 0, window, cx);
+                }
+            }
+        );
+    }
     shots.shot("30-quit", options(distro), fresh, none, |i, _, cx| {
         i.open_hub(cx);
         i.ask_quit(cx);

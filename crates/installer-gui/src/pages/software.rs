@@ -134,6 +134,8 @@ impl Installer {
                         .into_any_element()
                     })
                     .collect();
+                let screenshots =
+                    self.render_screenshots(&draft.config.profile, cx);
                 column()
                     .child(Self::heading(
                         "Profile",
@@ -141,6 +143,7 @@ impl Installer {
                          services it starts."
                     ))
                     .child(div().mt(px(18.)).child(grid(2, 8., cards)))
+                    .children(screenshots)
                     .into_any_element()
             }
             Page::Kernel => {
