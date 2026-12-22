@@ -146,7 +146,8 @@ CI links its test, lint and Linux release builds with mold too, and its lint and
 ### The graphical installer
 
 `crates/installer-gui` (`zoios-installer-gui`) is the graphical installer of
-ZoiOS live systems, built on GPUI (gpui-kit). It is a workspace member but
+ZoiOS live systems, built on GPUI (gpui-kit) with Zillowe's
+[Napled](https://crates.io/crates/napled) components. It is a workspace member but
 not a default one, and Zoi's releases leave it out: distributions package
 it (see [PACKAGING.md](./PACKAGING.md#the-graphical-installer), which also
 lists the development files it needs). CI lints and tests it with the rest
@@ -171,7 +172,8 @@ ZOIOS_SCREENS_DIR=/tmp/screens cargo test -p zoios-installer-gui --test screens
 `crates/software-center` (`zoi-software-center`) is the graphical software
 center, built on GPUI with Zillowe's [Napled](https://crates.io/crates/napled)
 components, for Linux, macOS and Windows. Like the graphical installer it is
-a workspace member that releases leave out (see
+a workspace member but not a default one. Releases ship it, built by the
+`software-center:*` CI jobs, which also run on every push that changes it (see
 [PACKAGING.md](./PACKAGING.md#the-software-center)). Its own recipes:
 
 ```sh
@@ -182,7 +184,7 @@ just center-test  # its tests (headless windows)
 ```
 
 It changes nothing itself: it runs `zoi`, the one the `ZOI` environment
-variable names or else the one on `PATH`, so use a build of the same
+variable names or else the one on `PATH` (or where Zoi usually is), so use a build of the same
 checkout (`ZOI=$PWD/target/debug/zoi`). `tests/screens.rs` draws every
 screen to PNG files:
 

@@ -13,7 +13,7 @@ WITH_BIN := env("WITH_BIN", "zoi")
 
 # Cargo packages for WITH_BIN, a comma-separated list of binaries (or all,
 # every one but zoios-installer-gui and zoi-software-center, which are built
-# only when named and are never part of a Zoi release). Packages are named with -p because the
+# only when named). Packages are named with -p because the
 # workspace's default-members is only zoi-rs, so `--bin zoi-mini` or
 # `--bin zoid` would not be found.
 CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; zoios-installer-gui) printf " -p zoios-installer-gui" ;; zoi-software-center) printf " -p zoi-software-center" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
@@ -31,9 +31,8 @@ INSTALLER_NAME := "zoios-installer"
 GUI_NAME := "zoios-installer-gui"
 CENTER_NAME := "zoi-software-center"
 # The graphical installer and the Software Center are checked, linted and tested
-# with the workspace, but are not Zoi release binaries (distributions package
-# them themselves): `all` leaves them out, and the gui-* and center-* recipes
-# build, run, lint and test them alone.
+# with the workspace, but need graphical libraries: `all` leaves them out, and
+# the gui-* and center-* recipes build, run, lint and test them alone.
 # The checkout's commit from git; outside a git checkout (a source tarball),
 # `ZOI_COMMIT_HASH`, else the `COMMIT` file the release tarball ships. Git
 # comes first so a stale exported variable cannot mislabel a build.

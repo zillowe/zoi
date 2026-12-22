@@ -181,6 +181,57 @@ You can install `zoi` directly from [crates.io](https://crates.io/crates/zoi-rs)
 cargo install zoi-rs
 ```
 
+## Software Center
+
+Since Zoi 1.39.0 every release also has the Software Center
+(`zoi-software-center`), a graphical program to find, install, update and
+undo software with Zoi. It runs the `zoi` command, so install Zoi first. All
+files are on the [latest release](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/releases).
+
+**Debian / Ubuntu and Fedora / RHEL:**
+
+```sh
+sudo apt install ./zoi-software-center_*.deb
+sudo dnf install ./zoi-software-center-*.rpm
+```
+
+**Any Linux distribution, as an AppImage** (`amd64` or `arm64`), one file
+that runs from anywhere:
+
+```sh
+chmod +x zoi-software-center-linux-amd64.AppImage
+./zoi-software-center-linux-amd64.AppImage
+```
+
+Each AppImage has a `.zsync` file and knows where the next release's is, so
+[zync](https://zillowe.qzz.io/zds/zoidberg/packages/zillowe/zync), any zsync
+client or AppImageUpdate updates it by downloading only what changed.
+
+**Any Linux distribution, installed for your user:**
+
+```sh
+mkdir software-center
+tar -xf zoi-software-center-linux-amd64.tar.zst -C software-center
+install -Dm755 software-center/zoi-software-center ~/.local/bin/zoi-software-center
+mkdir -p ~/.local/share
+cp -r software-center/share/. ~/.local/share/
+```
+
+On Linux it needs a Vulkan driver, a Wayland or X11 session, and `pkexec` for changes
+for everyone.
+
+**macOS:** unzip `zoi-software-center-macos-arm64.zip` (Apple silicon) or
+`zoi-software-center-macos-amd64.zip` (Intel) and move `Software Center.app`
+to Applications. It is not notarized by Apple, so the first time, open
+**System Settings > Privacy & Security** and choose **Open Anyway**.
+
+**Windows:** unzip `zoi-software-center-windows-amd64.zip` anywhere and run
+`zoi-software-center.exe`. It is not signed, so SmartScreen may ask first:
+choose **More info**, then **Run anyway**.
+
+[How to use it](https://zillowe.qzz.io/wiki/handbooks/zoi/software-center) is
+in the wiki.
+
 ## Build from Source
 
 If you prefer, you can build Zoi from source.

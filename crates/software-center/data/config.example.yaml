@@ -12,6 +12,10 @@ distribution: Example Linux
 # A PNG or SVG beside the name.
 logo: /usr/share/pixmaps/example-logo.svg
 
+# Another one for the light theme, if that one cannot be seen on it. Without
+# either, Zoi's logo is shown.
+logo_light: /usr/share/pixmaps/example-logo-dark-text.svg
+
 # The front page features one application a day. Without this list, every one
 # that has a screenshot gets its turn.
 featured:

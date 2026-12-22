@@ -14,3 +14,7 @@ accepted = [
     "Zlib",
     "CC0-1.0",
 ]
+
+# Only in fuzzing builds of the image decoders (cfg(fuzzing)), never shipped.
+[libfuzzer-sys]
+accepted = ["NCSA"]

@@ -1,6 +1,9 @@
 //! `zoi-software-center`: find, install, update and undo software with Zoi,
 //! graphically.
 
+// Without a console window beside it on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 
 use clap::Parser as _;

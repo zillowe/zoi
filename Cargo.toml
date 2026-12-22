@@ -26,8 +26,8 @@ members = [
     # The graphical installer: not a default member and left out of releases.
     # `just gui` builds it.
     "crates/installer-gui",
-    # The graphical software center: like the graphical installer, built by
-    # name only and not part of Zoi's releases. `just center` builds it.
+    # The graphical software center: not a default member, and released by CI
+    # jobs of its own. `just center` builds it.
     "crates/software-center",
     "crates/system",
     "crates/tests",
@@ -294,6 +294,8 @@ gpui-kit = { version = "1.1.0", default-features = false, features = [
 # Zillowe's components for gpui-kit, from the website's repository
 # (packages/rust), for the graphical programs.
 napled = { version = "0.1.0", default-features = false, features = ["x11"] }
+# The Software Center's icon and manifest on Windows.
+winresource = { version = "0.1.34", default-features = false }
 # Only zoi-software-center uses these two: the colours of screenshots, and
 # AppStream catalogues.
 image = { version = "0.25.10", default-features = false, features = [

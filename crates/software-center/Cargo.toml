@@ -10,6 +10,44 @@ homepage.workspace = true
 documentation.workspace = true
 publish = false
 
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
+[package.metadata.deb]
+name = "zoi-software-center"
+maintainer = "Zillowe Foundation <contact@zillowe.qzz.io>"
+copyright = "2026 Zillowe Foundation"
+license-file = ["../../LICENSE", "4"]
+# GPUI loads the Vulkan loader when it starts.
+depends = "$auto, zoi, libvulkan1"
+recommends = "mesa-vulkan-drivers, pkexec"
+section = "admin"
+priority = "optional"
+assets = [
+  { source = "target/release/zoi-software-center", dest = "/usr/bin/zoi-software-center", mode = "755" },
+  { source = "data/org.zillowe.SoftwareCenter.desktop", dest = "/usr/share/applications/org.zillowe.SoftwareCenter.desktop", mode = "644" },
+  { source = "data/org.zillowe.SoftwareCenter.metainfo.xml", dest = "/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml", mode = "644" },
+  { source = "data/org.zillowe.SoftwareCenter.svg", dest = "/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg", mode = "644" },
+  { source = "data/config.example.yaml", dest = "/usr/share/doc/zoi-software-center/config.example.yaml", mode = "644" },
+]
+
+[package.metadata.generate-rpm]
+name = "zoi-software-center"
+assets = [
+  { source = "target/release/zoi-software-center", dest = "/usr/bin/zoi-software-center", mode = "755" },
+  { source = "data/org.zillowe.SoftwareCenter.desktop", dest = "/usr/share/applications/org.zillowe.SoftwareCenter.desktop", mode = "644" },
+  { source = "data/org.zillowe.SoftwareCenter.metainfo.xml", dest = "/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml", mode = "644" },
+  { source = "data/org.zillowe.SoftwareCenter.svg", dest = "/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg", mode = "644" },
+  { source = "data/config.example.yaml", dest = "/usr/share/doc/zoi-software-center/config.example.yaml", mode = "644", doc = true },
+  { source = "../../LICENSE", dest = "/usr/share/licenses/zoi-software-center/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+# By file: the package is zoi, or zoi-rs in Terra. The Vulkan loader, which
+# GPUI loads when it starts, is named differently in each distribution.
+"/usr/bin/zoi" = "*"
+"libvulkan.so.1()(64bit)" = "*"
+
 [lib]
 name = "zoi_software_center"
 path = "src/lib.rs"
