@@ -21,6 +21,7 @@ use crate::config::{
 };
 use crate::disk::{self, FatMount, Layout, MountedFs};
 use crate::parttype::{BIOS_BOOT, ESP, HOME, ROOT, ROOT_NAME, SWAP, XBOOTLDR};
+use crate::reinstall::{self, LUKS_FSTYPE};
 use crate::review::{Finding, Severity, gib};
 use crate::run::Runner;
 
@@ -341,7 +342,8 @@ pub fn prefill(details: &DiskDetails, bootloader: Bootloader) -> ManualLayout {
         partitions,
         encrypt: false,
         unlock: crate::config::Unlock::Passphrase,
-        compress: true
+        compress: true,
+        keep_home: false
     }
 }
 
@@ -477,7 +479,8 @@ pub fn validate(
                     )));
                 }
                 if p.mount == ManualMount::Boot {
-                    let room = if p.format {
+                    // The old system's kernels make room for the new ones.
+                    let room = if p.format || layout.keep_home {
                         table.bytes(t.size)
                     } else {
                         details.esp_free
@@ -551,6 +554,8 @@ pub fn validate(
     // Each partition's own checks.
     for (p, t) in &assigned {
         let (fstype, label) = filesystem_of(details, t);
+        // What it holds is known once it is open.
+        let sealed = layout.keep_home && fstype == LUKS_FSTYPE;
         if is(t, BIOS_BOOT) {
             found.push(error(format!(
                 "{} is the BIOS boot partition: give it no mount point",
@@ -572,6 +577,7 @@ pub fn validate(
         }
         if p.mount.takes_filesystem()
             && !p.format
+            && !sealed
             && p.filesystem.is_some_and(|f| f.name() != fstype)
         {
             found.push(error(format!(
@@ -602,10 +608,11 @@ pub fn validate(
             )));
         }
     }
-    if layout
-        .partitions
-        .iter()
-        .any(|p| p.mount == ManualMount::Root && !p.format)
+    if !layout.keep_home
+        && layout
+            .partitions
+            .iter()
+            .any(|p| p.mount == ManualMount::Root && !p.format)
     {
         found.push(warning(
             "/ is not formatted: the system is installed over what it holds"
@@ -617,7 +624,7 @@ pub fn validate(
 
 /// The device `reference` names: from `details`, else (a PARTUUID not
 /// read yet) as `/dev/disk/by-partuuid` has it.
-fn device_of(details: &DiskDetails, reference: &str) -> String {
+pub(crate) fn device_of(details: &DiskDetails, reference: &str) -> String {
     find(details, reference).map_or_else(
         || {
             reference.strip_prefix("PARTUUID=").map_or_else(
@@ -649,12 +656,38 @@ pub fn set_up(
     let root = layout
         .at(ManualMount::Root)
         .ok_or_else(|| anyhow!("no partition is given /"))?;
-    let root_fs = root.filesystem.unwrap_or(Filesystem::Ext4);
     let root_partition = device_of(details, &root.partition);
     let mut result = Layout::default();
 
+    // Nothing is changed before the system to replace was looked at.
+    let previous = if layout.keep_home {
+        runner.stage("Checking the system to replace");
+        Some(reinstall::open(runner, layout, details, passphrase, own)?)
+    } else {
+        None
+    };
+    let root_fs = previous.as_ref().map_or_else(
+        || root.filesystem.unwrap_or(Filesystem::Ext4),
+        |p| p.root_fs
+    );
+    // A kept btrfs has its subvolumes replaced instead.
+    let format_root =
+        root.format || (previous.is_some() && root_fs != Filesystem::Btrfs);
+
     runner.stage("Creating filesystems");
-    let root_device = if layout.encrypt {
+    let root_device = if let Some(previous) = &previous {
+        if layout.encrypt {
+            reinstall::enroll(
+                runner,
+                previous,
+                layout.unlock,
+                passphrase.unwrap_or_default()
+            )?;
+            result.unlock = layout.unlock;
+        }
+        result.luks.clone_from(&previous.luks);
+        previous.root.clone()
+    } else if layout.encrypt {
         let secret = passphrase
             .ok_or_else(|| anyhow!("disk encryption needs a passphrase"))?;
         let (device, volume) =
@@ -666,7 +699,7 @@ pub fn set_up(
     } else {
         root_partition
     };
-    if root.format {
+    if format_root {
         disk::mkfs(runner, root_fs, "root", &root_device)?;
     }
     let mut others: Vec<&ManualPartition> = layout
@@ -713,7 +746,7 @@ pub fn set_up(
     result.root_device.clone_from(&root_ref);
     result.root_fstype = root_fs.name().to_string();
     runner.stage(&format!("Mounting at {target_str}"));
-    if root_fs == Filesystem::Btrfs && root.format {
+    if root_fs == Filesystem::Btrfs && (format_root || layout.keep_home) {
         disk::mount_btrfs_subvolumes(
             runner,
             &disk::BtrfsRoot {
@@ -721,6 +754,7 @@ pub fn set_up(
                 reference: &root_ref,
                 compress: layout.compress,
                 swap_file,
+                replace: layout.keep_home,
                 home_elsewhere: layout.at(ManualMount::Home).is_some()
             },
             target,
@@ -751,9 +785,21 @@ pub fn set_up(
         !p.format && find(details, &p.partition).is_some_and(|t| is(t, ESP))
     });
     for part in mounts {
-        let device = device_of(details, &part.partition);
         let table_part = find(details, &part.partition);
-        let reference = format!("UUID={}", disk::uuid_of(runner, &device)?);
+        // The kept /home, open if it is encrypted.
+        let kept_home = previous
+            .as_ref()
+            .filter(|_| part.mount == ManualMount::Home)
+            .and_then(|p| p.home.clone());
+        let device = kept_home.as_ref().map_or_else(
+            || device_of(details, &part.partition),
+            |(device, _)| device.clone()
+        );
+        let reference = if device.starts_with("/dev/mapper/") {
+            device.clone()
+        } else {
+            format!("UUID={}", disk::uuid_of(runner, &device)?)
+        };
         if part.mount == ManualMount::Swap {
             result.filesystems.push(MountedFs {
                 device: reference,
@@ -774,6 +820,9 @@ pub fn set_up(
                 esp: table_part.is_some_and(|t| is(t, ESP))
             };
             runner.run("mount", &["-o", "umask=0077", &device, &dir])?;
+            if layout.keep_home {
+                reinstall::clean_boot(runner, &dir, own)?;
+            }
             result.filesystems.push(MountedFs {
                 device: reference,
                 mount: path.to_string(),
@@ -787,7 +836,10 @@ pub fn set_up(
                 result.xbootldr = Some(path.to_string());
             }
         } else {
-            let fs = part.filesystem.unwrap_or(Filesystem::Ext4);
+            let fs = kept_home.map_or_else(
+                || part.filesystem.unwrap_or(Filesystem::Ext4),
+                |(_, fs)| fs
+            );
             let options = if fs == Filesystem::Btrfs && layout.compress {
                 "compress=zstd,noatime"
             } else {

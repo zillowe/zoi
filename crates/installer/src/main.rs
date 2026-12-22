@@ -106,6 +106,9 @@ fn silent_checks(
         Some(DiskConfig::Beside(d)) => {
             format!("Adding partitions to {}", d.device)
         }
+        Some(DiskConfig::Manual(m)) if m.keep_home => {
+            format!("Replacing the system on {}", m.device)
+        }
         Some(DiskConfig::Manual(m)) => {
             format!("Formatting partitions of {}", m.device)
         }

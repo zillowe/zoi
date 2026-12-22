@@ -307,6 +307,31 @@ when partitions are renumbered) or a device path; *mount* is `/`, `/boot`,
 and a non-FAT `/boot`; *format_anyway* allows formatting an ESP holding
 other systems' loaders.
 
+== Installing again, keeping /home
+
+The *Install again over the one on a disk, and keep /home* disk mode
+replaces a system of the same distribution. The partition table is not
+changed. On btrfs the subvolumes _@_, _@log_, _@cache_, _@snapshots_ and
+_@swap_ are deleted, with everything in them, and made again; _@home_ and
+subvolumes of your own stay. With a separate _/home_ partition, _/_ is
+formatted unless it is btrfs, and _/home_ is mounted as it is. Everything
+else on the old system is lost: packages, _/etc_, _/root_, _/var_ and its
+snapshots.
+
+LUKS volumes are opened with their passphrase, which stays; the old
+system's TPM2 and FIDO2 enrollments are removed, and the chosen one is made
+again. On the boot partition only the old system's own files are removed.
+A user whose home directory is there gets its UID and GID, and new users
+never get those of somebody else's.
+
+Before anything is changed the old system is opened read-only and refused
+when it is another distribution, when _/home_ is on the same ext4, XFS or
+F2FS filesystem as _/_, when a disk has several "Linux root" or "Linux
+home" partitions, or when it is on LVM or RAID. Back up _/home_ first all
+the same.
+
+In *zoios-install.json* it is a *manual* layout with `"keep_home": true`.
+
 == Distribution definition
 
 What is specific to a distribution is a YAML file, read from *--distro*,

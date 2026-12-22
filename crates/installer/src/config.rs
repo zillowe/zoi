@@ -177,7 +177,12 @@ pub struct ManualLayout {
     pub unlock: Unlock,
     /// Compress a btrfs `/` and `/home` with zstd.
     #[serde(default = "yes")]
-    pub compress: bool
+    pub compress: bool,
+    /// Replace the system of this distribution on them, keeping `/home`:
+    /// LUKS is opened instead of made, and a btrfs `/` keeps `@home` (see
+    /// [`crate::reinstall`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_home: bool
 }
 
 /// A partition made by hand, given a use.
@@ -454,7 +459,9 @@ impl ManualLayout {
             {
                 problems.push("disk encryption needs a passphrase".to_string());
             }
-            if self.at(ManualMount::Root).is_some_and(|p| !p.format) {
+            if !self.keep_home
+                && self.at(ManualMount::Root).is_some_and(|p| !p.format)
+            {
                 problems.push(
                     "encrypting / formats it: set it to be formatted"
                         .to_string()

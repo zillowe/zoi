@@ -562,6 +562,11 @@ impl AccountDb {
             .unwrap_or(start)
     }
 
+    /// Whether an account has `uid`.
+    fn has_uid(&self, uid: u32) -> bool {
+        self.passwd.iter().any(|e| e.uid == uid)
+    }
+
     /// Lowest unused GID at or above `start`.
     fn next_free_gid(&self, start: u32) -> u32 {
         let used: HashSet<u32> = self.groups.iter().map(|e| e.gid).collect();
@@ -752,7 +757,36 @@ fn add_group(db: &mut AccountDb, name: &str, gid: u32) {
     }
 }
 
+/// Who owns the directories in `/home` under `root`: each path in the
+/// system, with its UID and GID. A `/home` kept from an earlier system has
+/// some before their users exist.
+fn home_owners(root: &Path) -> Vec<(String, u32, u32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::read_dir(root.join("home"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let meta =
+                    entry.metadata().ok().filter(fs::Metadata::is_dir)?;
+                let name = entry.file_name().into_string().ok()?;
+                Some((format!("/home/{name}"), meta.uid(), meta.gid()))
+            })
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Vec::new()
+    }
+}
+
 /// Applies one declared user to the account databases.
+///
+/// `owners` are the home directories there already ([`home_owners`]): a new
+/// user gets the UID and GID its own belongs to, and no other user's.
 ///
 /// Returns `true` when the account is new, so the caller knows it also owns
 /// the home directory.
@@ -760,6 +794,7 @@ fn ensure_user(
     db: &mut AccountDb,
     name: &str,
     cfg: &UserConfig,
+    owners: &[(String, u32, u32)],
     report: &mut AccountReport
 ) -> Result<bool> {
     validate_username(name)?;
@@ -770,9 +805,30 @@ fn ensure_user(
     // --- Pick a UID ---
     // An existing account keeps its UID. Changing a UID underneath a home
     // directory full of files would orphan every one of them.
-    let uid = match &existing_entry {
-        Some(entry) => entry.uid,
-        None => db.next_free_uid(FIRST_USER_UID)
+    // A new account whose home directory is already there (a kept /home)
+    // gets the UID its files belong to.
+    let new_home = cfg
+        .home
+        .clone()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| format!("/home/{name}"));
+    let owner = owners
+        .iter()
+        .find(|(home, uid, _)| {
+            *home == new_home && *uid >= FIRST_USER_UID && !db.has_uid(*uid)
+        })
+        .filter(|_| is_new);
+    let uid = match (&existing_entry, owner) {
+        (Some(entry), _) => entry.uid,
+        (None, Some((_, uid, _))) => *uid,
+        (None, None) => {
+            // Nor one whose files are in another's home directory.
+            let mut uid = db.next_free_uid(FIRST_USER_UID);
+            while owners.iter().any(|(_, u, _)| *u == uid) {
+                uid = db.next_free_uid(uid.saturating_add(1));
+            }
+            uid
+        }
     };
 
     // --- Primary group ---
@@ -786,10 +842,11 @@ fn ensure_user(
     } else if let Some(entry) = &existing_entry {
         entry.gid
     } else {
-        let gid = if db.groups.iter().any(|g| g.gid == uid) {
-            db.next_free_gid(FIRST_USER_GID)
-        } else {
-            uid
+        let taken = |gid: u32| db.groups.iter().any(|g| g.gid == gid);
+        let gid = match owner {
+            Some((_, _, gid)) if *gid >= FIRST_USER_GID && !taken(*gid) => *gid,
+            _ if taken(uid) => db.next_free_gid(FIRST_USER_GID),
+            _ => uid
         };
         add_group(db, name, gid);
         report.created_groups.push(name.to_string());
@@ -1244,13 +1301,14 @@ pub fn apply_accounts_in<S: std::hash::BuildHasher>(
     // Two passes: pass one resolves GIDs for every user so that a user who is
     // also declared as a group gets a deterministic UID even if their group
     // was only created moments ago. Pass two writes passwd/shadow.
+    let owners = home_owners(root);
     let mut planned: Vec<(&String, &UserConfig, bool)> = Vec::new();
     for (name, cfg) in &sorted_users {
         if dry_run {
             println!("  [DRY-RUN] Would ensure user '{name}' exists");
             continue;
         }
-        let is_new = ensure_user(&mut db, name, cfg, &mut report)?;
+        let is_new = ensure_user(&mut db, name, cfg, &owners, &mut report)?;
         planned.push((name, cfg, is_new));
     }
 
@@ -1670,6 +1728,45 @@ mod tests {
         };
         assert_eq!(db.next_free_uid(FIRST_USER_UID), 1001);
         assert_eq!(db.next_free_gid(FIRST_USER_GID), FIRST_USER_GID);
+    }
+
+    /// A user of a kept `/home` gets the UID its files have, and a new user
+    /// not one whose files are another's.
+    #[test]
+    fn new_users_get_the_uids_of_kept_homes() {
+        let mut db = AccountDb {
+            passwd: Vec::new(),
+            shadow: Vec::new(),
+            groups: Vec::new(),
+            gshadow: Vec::new(),
+            is_new: false
+        };
+        let owners = [
+            ("/home/alice".to_string(), 1001, 1001),
+            ("/home/carol".to_string(), 1000, 1000),
+            ("/home/daemon".to_string(), 2, 2)
+        ];
+        let mut report = AccountReport::default();
+        for name in ["alice", "bob", "daemon"] {
+            let cfg = cfg(None, None, None);
+            assert!(
+                ensure_user(&mut db, name, &cfg, &owners, &mut report)
+                    .expect("user")
+            );
+        }
+        let ids: Vec<(&str, u32, u32)> = db
+            .passwd
+            .iter()
+            .map(|e| (e.name.as_str(), e.uid, e.gid))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("alice", 1001, 1001),
+                ("bob", 1002, 1002),
+                ("daemon", 1003, 1003)
+            ]
+        );
     }
 
     #[test]

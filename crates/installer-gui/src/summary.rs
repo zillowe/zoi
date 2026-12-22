@@ -395,6 +395,9 @@ fn destination(config: &InstallConfig, facts: &Facts) -> String {
         Some(DiskConfig::PreMounted) => {
             "Filesystems already mounted".to_string()
         }
+        Some(DiskConfig::Manual(m)) if m.keep_home => {
+            format!("{} · replace the system, keep /home", name(&m.device))
+        }
         Some(DiskConfig::Manual(m)) => {
             format!("{} · partitioned by hand", name(&m.device))
         }
@@ -427,6 +430,9 @@ fn encryption(config: &InstallConfig) -> String {
         Unlock::Fido2 => "LUKS2 · FIDO2 key or passphrase"
     };
     match &config.disk {
+        Some(DiskConfig::Manual(m)) if m.encrypt && m.keep_home => {
+            format!("{} (kept)", unlock(m.unlock))
+        }
         Some(DiskConfig::Manual(m)) if m.encrypt => {
             format!("{} (/ only)", unlock(m.unlock))
         }

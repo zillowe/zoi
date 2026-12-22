@@ -14,10 +14,11 @@ use gpui_kit::{
 use zoi_core::types::SnapshotPolicy;
 use zoios_installer::beside::DiskDetails;
 use zoios_installer::config::{
-    Bootloader, BootloaderConfig, DiskConfig, Filesystem, RaidLevel, Unlock,
-    WholeDisk
+    Bootloader, BootloaderConfig, DiskConfig, Filesystem, ManualLayout,
+    RaidLevel, Unlock, WholeDisk
 };
 use zoios_installer::disk::{self, PartitionRole};
+use zoios_installer::reinstall;
 use zoios_installer::strength::{Strength, strength};
 
 use crate::app::Installer;
@@ -39,6 +40,8 @@ pub enum DiskMode {
     Beside,
     /// Partitioned by hand.
     Manual,
+    /// Over an old system, keeping `/home`.
+    Reinstall,
     /// Filesystems mounted at the target.
     PreMounted
 }
@@ -146,7 +149,11 @@ impl DiskUi {
                 ui.advanced_open = ui.more != More::One || ui.lvm;
             }
             Some(DiskConfig::Manual(m)) => {
-                ui.mode = DiskMode::Manual;
+                ui.mode = if m.keep_home {
+                    DiskMode::Reinstall
+                } else {
+                    DiskMode::Manual
+                };
                 ui.device = Some(m.device.clone());
                 ui.encrypt = m.encrypt;
                 ui.unlock = m.unlock;
@@ -157,6 +164,16 @@ impl DiskUi {
         }
         ui
     }
+}
+
+/// The disk chosen in `ui`, and the layout replacing the system on it.
+fn reinstall_plan(ui: &DiskUi) -> Result<(DiskDetails, ManualLayout), String> {
+    let details = match &ui.details {
+        Some(details) => details.clone()?,
+        None => return Err("The disk was not read.".to_string())
+    };
+    let plan = reinstall::layout(&details, Bootloader::SystemdBoot)?;
+    Ok((details, plan))
 }
 
 /// `strength` for people, with its colour and how full its meter is.
@@ -335,7 +352,8 @@ impl Installer {
             .map(|l| (format!("{l:?}"), l.label().to_string()))
             .collect();
         self.choice("raid-level", levels, &level, false, window, cx);
-        let needs_details = ui.mode == DiskMode::Beside;
+        let needs_details =
+            matches!(ui.mode, DiskMode::Beside | DiskMode::Reinstall);
         if let Some(draft) = &mut self.draft {
             draft.disk = ui;
         }
@@ -472,6 +490,14 @@ impl Installer {
                     self.disk_name(device)
                 )
             ),
+            (DiskMode::Reinstall, Some(device)) => Self::footer_note(
+                IconName::CircleAlert,
+                theme::warning_text(),
+                format!(
+                    "The system on {} will be replaced; /home is kept.",
+                    self.disk_name(device)
+                )
+            ),
             (DiskMode::Manual, Some(_)) => Self::footer_note(
                 IconName::Info,
                 theme::muted_foreground(),
@@ -522,7 +548,8 @@ impl Installer {
             if draft.disk.home_disk == draft.disk.device {
                 draft.disk.home_disk = None;
             }
-            if draft.disk.mode == DiskMode::Beside {
+            if matches!(draft.disk.mode, DiskMode::Beside | DiskMode::Reinstall)
+            {
                 self.read_details();
             }
         }
@@ -784,6 +811,13 @@ impl Installer {
             ));
         }
         modes.push(mode_card(
+            "mode-reinstall",
+            DiskMode::Reinstall,
+            "Install again, keep /home".to_string(),
+            format!("Replaces the {name} on the disk; your files stay."),
+            cx
+        ));
+        modes.push(mode_card(
             "mode-manual",
             DiskMode::Manual,
             "Partition manually".to_string(),
@@ -814,6 +848,10 @@ impl Installer {
             DiskMode::Whole | DiskMode::Beside => {
                 content = content.child(self.render_layout_options(&ui, cx));
             }
+            DiskMode::Reinstall => {
+                content = content
+                    .child(div().mt(px(12.)).child(self.render_reinstall(&ui)));
+            }
             DiskMode::Manual => {
                 content = content.child(div().mt(px(12.)).child(info_box(
                     "Continue opens the partition editor (cfdisk) on the \
@@ -836,6 +874,48 @@ impl Installer {
             }
         }
         content.into_any_element()
+    }
+
+    /// What replacing the system keeps, and the passphrase of an encrypted
+    /// one.
+    fn render_reinstall(&self, ui: &DiskUi) -> AnyElement {
+        if ui.device.is_none() {
+            return div().into_any_element();
+        }
+        let plan = match reinstall_plan(ui) {
+            Ok((_, plan)) => plan,
+            Err(e) => return info_box(e).into_any_element()
+        };
+        let what = info_box(
+            "/home and everything in it stays, and the partitions too. The \
+             rest of the old system goes: its packages, /etc, /root, /var, \
+             /srv and its snapshots. Create a user with the same name to get \
+             their files back."
+        );
+        if !plan.encrypt {
+            return what.into_any_element();
+        }
+        column()
+            .gap(px(12.))
+            .child(what)
+            .child(
+                panel()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .max_w(px(640.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(field(
+                        "The disk's passphrase",
+                        self.text_field("pass1")
+                    ))
+                    .child(hint("It opens the disk now, and stays as it is."))
+                    .when(self.unlock_kinds().len() > 1, |p| {
+                        p.child(self.select_field("unlock"))
+                    })
+            )
+            .into_any_element()
     }
 
     /// The filesystem, encryption, other disks and layout preview.
@@ -1372,6 +1452,10 @@ impl Installer {
         let Some(device) = ui.device.clone() else {
             return Err("Choose a disk.".to_string());
         };
+        if ui.mode == DiskMode::Reinstall {
+            self.commit_reinstall(&ui, cx)?;
+            return Ok(None);
+        }
         if ui.mode == DiskMode::Manual {
             self.pending_device = Some(device);
             return Ok(Some(Page::Manual));
@@ -1488,6 +1572,62 @@ impl Installer {
         Ok(None)
     }
 
+    /// Keeps the choice to replace the system on the disk, once it was
+    /// looked at.
+    fn commit_reinstall(
+        &mut self,
+        ui: &DiskUi,
+        cx: &mut Context<Self>
+    ) -> Result<(), String> {
+        let (details, mut layout) = reinstall_plan(ui)?;
+        let passphrase = if layout.encrypt {
+            let typed = self.value("pass1", cx);
+            let kept = self
+                .draft
+                .as_ref()
+                .and_then(|d| d.credentials.encryption_password.clone());
+            let passphrase = Some(typed).filter(|p| !p.is_empty()).or(kept);
+            if passphrase.is_none() {
+                return Err("Type the disk's passphrase.".to_string());
+            }
+            passphrase
+        } else {
+            None
+        };
+        (self.facts.replaceable)(&layout, &details, passphrase.as_deref())?;
+        if layout.encrypt {
+            layout.unlock = ui.unlock;
+        }
+        let unlock = layout.unlock;
+        let uefi = self.facts.uefi;
+        let chosen = self.bootloader_chosen;
+        let distro = &self.options.distro;
+        let Some(draft) = &mut self.draft else {
+            return Ok(());
+        };
+        draft.credentials.encryption_password = passphrase;
+        draft.config.disk = Some(DiskConfig::Manual(layout));
+        if !chosen {
+            let mut bootloader = draft.config.default_bootloader(distro, uefi);
+            if let Some(kind) =
+                reinstall::previous_bootloader(&details, uefi, &distro.id)
+            {
+                bootloader.kind = kind;
+            }
+            draft.config.bootloader = Some(bootloader);
+        }
+        // The bootloader decides where the ESP is mounted.
+        let kind = draft
+            .config
+            .bootloader
+            .as_ref()
+            .map_or(Bootloader::SystemdBoot, |b| b.kind);
+        let mut layout = reinstall::layout(&details, kind)?;
+        layout.unlock = unlock;
+        draft.config.disk = Some(DiskConfig::Manual(layout));
+        Ok(())
+    }
+
     /// Sets the default bootloader for the profile and disk, as the TUI
     /// does ([`zoios_installer::config::InstallConfig::default_bootloader`]),
     /// when there is none, or replaces it unless the user chose it or a
@@ -1539,6 +1679,28 @@ impl Installer {
                     cx
                 ))
                 .into_any_element(),
+            Some(DiskConfig::Manual(m)) if m.keep_home => {
+                let body = div().mt(px(18.)).max_w(px(640.));
+                if m.encrypt {
+                    body.child(info_box(
+                        "The disk stays encrypted with its passphrase."
+                    ))
+                    .when(self.unlock_kinds().len() > 1, |b| {
+                        b.child(
+                            div()
+                                .mt(px(12.))
+                                .child(self.select_field("unlock"))
+                        )
+                    })
+                    .into_any_element()
+                } else {
+                    body.child(info_box(
+                        "The disk keeps its volumes, which are not encrypted. \
+                         To encrypt it, use the whole disk."
+                    ))
+                    .into_any_element()
+                }
+            }
             Some(DiskConfig::Manual(_)) => panel()
                 .mt(px(18.))
                 .px(px(14.))
@@ -1575,6 +1737,15 @@ impl Installer {
         let Some(ui) = self.draft.as_ref().map(|d| d.disk.clone()) else {
             return Ok(());
         };
+        if ui.mode == DiskMode::Reinstall {
+            if let Some(draft) = &mut self.draft
+                && let Some(DiskConfig::Manual(manual)) = &mut draft.config.disk
+                && manual.encrypt
+            {
+                manual.unlock = ui.unlock;
+            }
+            return Ok(());
+        }
         let passphrase = if ui.encrypt {
             self.typed_passphrase(cx)?
         } else {

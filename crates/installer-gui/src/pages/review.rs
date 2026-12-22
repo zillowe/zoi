@@ -366,6 +366,10 @@ impl Installer {
                                             "The new partitions are added; the \
                                              others are kept."
                                         }
+                                        Destruction::Replace => {
+                                            "The old system is replaced; /home \
+                                             is kept. This cannot be undone."
+                                        }
                                         Destruction::Format => {
                                             "The partitions marked FORMAT are \
                                              erased; this cannot be undone."
@@ -387,6 +391,7 @@ impl Installer {
                 ("Add partitions and install", true)
             }
             Some(Destruction::Format) => ("Format and install", true),
+            Some(Destruction::Replace) => ("Replace and install", true),
             None => ("Install", false)
         };
         let mut install = button("install", label)
@@ -459,6 +464,12 @@ impl Installer {
             Some((device, Destruction::AddPartitions)) => {
                 format!(
                     "Adding partitions to {} and installing",
+                    review::confirmation_word(device)
+                )
+            }
+            Some((device, Destruction::Replace)) => {
+                format!(
+                    "Replacing the system on {}",
                     review::confirmation_word(device)
                 )
             }
