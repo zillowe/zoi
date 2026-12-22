@@ -1,0 +1,51 @@
+[package]
+name = "zoi-software-center"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Graphical software center for Zoi, on ZoiOS and other Linux systems"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+publish = false
+
+[lib]
+name = "zoi_software_center"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zoi-software-center"
+path = "src/main.rs"
+
+[[test]]
+name = "screens"
+path = "tests/screens.rs"
+harness = false
+
+[lints]
+workspace = true
+
+[dependencies]
+zoi-core.workspace = true
+zoi-db.workspace = true
+zoi-resolver.workspace = true
+zoi-sync.workspace = true
+zoi-system.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+dirs.workspace = true
+flate2.workspace = true
+gpui-kit.workspace = true
+image.workspace = true
+jiff.workspace = true
+napled.workspace = true
+reqwest.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

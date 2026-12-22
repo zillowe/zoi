@@ -141,7 +141,7 @@ CI links its test, lint and Linux release builds with mold too, and its lint and
   ```
 
 - **`check`, `lint`, `test`**: `cargo check`, clippy and the tests over the
-  workspace, as CI runs them, the graphical installer (below) included.
+  workspace, as CI runs them, the graphical programs (below) included.
 
 ### The graphical installer
 
@@ -164,6 +164,30 @@ files (it needs a Vulkan driver, such as Mesa's lavapipe):
 
 ```sh
 ZOIOS_SCREENS_DIR=/tmp/screens cargo test -p zoios-installer-gui --test screens
+```
+
+### The Software Center
+
+`crates/software-center` (`zoi-software-center`) is the graphical software
+center, built on GPUI with Zillowe's [Napled](https://crates.io/crates/napled)
+components, for Linux, macOS and Windows. Like the graphical installer it is
+a workspace member that releases leave out (see
+[PACKAGING.md](./PACKAGING.md#the-software-center)). Its own recipes:
+
+```sh
+just center       # build it (debug) into dist/bin
+just center-run   # run it: it changes this computer when told to
+just center-lint  # clippy on it alone
+just center-test  # its tests (headless windows)
+```
+
+It changes nothing itself: it runs `zoi`, the one the `ZOI` environment
+variable names or else the one on `PATH`, so use a build of the same
+checkout (`ZOI=$PWD/target/debug/zoi`). `tests/screens.rs` draws every
+screen to PNG files:
+
+```sh
+ZOI_SCREENS_DIR=/tmp/screens cargo test -p zoi-software-center --test screens
 ```
 
 Building GPUI takes a lot of memory: avoid running another large cargo build

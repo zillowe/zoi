@@ -1,0 +1,340 @@
+//! Made-up software, for tests and screenshots: nothing here is read from,
+//! or done to, the computer the tests run on.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use zoi_core::types::Scope;
+
+use crate::app::{Load, Options, SoftwareCenter};
+use crate::catalogue::Catalogue;
+use crate::config::Config;
+use crate::machine::Personal;
+use crate::model::{
+    Category, Change, Installed, Kind, Picture, Shot, Software, Update
+};
+use crate::zoi::{Knowledge, Source};
+
+/// The registry the software comes from.
+const REGISTRY: &str = "zoidberg";
+
+/// What [`software`] is made of.
+struct Sample {
+    /// The repository and the name.
+    source: &'static str,
+    /// The name people see.
+    title: &'static str,
+    /// One line about it.
+    summary: &'static str,
+    /// What sort of software it is.
+    kind: Kind,
+    /// What it is for.
+    category: Category,
+    /// The version on offer.
+    version: &'static str,
+    /// Its screenshots: files and captions.
+    shots: &'static [(&'static str, &'static str)],
+    /// The installed version and scope.
+    installed: Option<(&'static str, Scope)>
+}
+
+/// The samples.
+#[rustfmt::skip]
+const SAMPLES: &[Sample] = &[
+    Sample { source: "main/inkscape", title: "Inkscape", summary: "Draw logos, icons and illustrations that stay sharp at any size", kind: Kind::App, category: Category::Create, version: "1.4.2-1", shots: &[("ink1", "Drawing with the welcome colours"), ("dark-2", "Objects and layers"), ("light-1", "The light theme"), ("light-2", "Text on a path")], installed: None },
+    Sample { source: "main/krita", title: "Krita", summary: "Paint concept art, textures and comics", kind: Kind::App, category: Category::Create, version: "5.2.14-1", shots: &[("krita1", "A painting in progress")], installed: None },
+    Sample { source: "main/gimp", title: "GIMP", summary: "Edit photos and create images", kind: Kind::App, category: Category::Create, version: "3.0.6-1", shots: &[], installed: Some(("3.0.6-1", Scope::System)) },
+    Sample { source: "main/okular", title: "Okular", summary: "Read and annotate PDF files, comics and e-books", kind: Kind::App, category: Category::Office, version: "26.04.1-1", shots: &[("okular1", "Reading a document"), ("okular-annotation", "Notes on a page")], installed: None },
+    Sample { source: "main/kate", title: "Kate", summary: "Write code and text, with many files open at once", kind: Kind::App, category: Category::Develop, version: "26.04.1-1", shots: &[("kate1", "A project open")], installed: Some(("26.04.1-1", Scope::System)) },
+    Sample { source: "main/dolphin", title: "Dolphin", summary: "Find, move and preview your files", kind: Kind::App, category: Category::System, version: "26.04.1-1", shots: &[("dolphin1", "Folders side by side")], installed: Some(("26.04.0-1", Scope::System)) },
+    Sample { source: "main/gwenview", title: "Gwenview", summary: "Look through your photos", kind: Kind::App, category: Category::Media, version: "26.04.1-1", shots: &[("gwenview", "A folder of photos")], installed: None },
+    Sample { source: "main/obs-studio", title: "OBS Studio", summary: "Record your screen and stream live", kind: Kind::App, category: Category::Media, version: "32.0.2-1", shots: &[], installed: None },
+    Sample { source: "main/kdenlive", title: "Kdenlive", summary: "Cut and edit video", kind: Kind::App, category: Category::Media, version: "26.04.1-1", shots: &[], installed: None },
+    Sample { source: "main/libreoffice", title: "LibreOffice", summary: "Documents, spreadsheets and presentations", kind: Kind::App, category: Category::Office, version: "26.2.3-1", shots: &[], installed: None },
+    Sample { source: "main/zen-browser", title: "Zen Browser", summary: "A calm web browser with workspaces", kind: Kind::App, category: Category::Internet, version: "1.17-1", shots: &[], installed: None },
+    Sample { source: "main/virtualbox", title: "VirtualBox", summary: "Run other systems in a window", kind: Kind::App, category: Category::System, version: "7.2.6-1", shots: &[], installed: None },
+    Sample { source: "main/btop", title: "btop", summary: "System monitor for processors, memory, disks and network", kind: Kind::Tool, category: Category::System, version: "1.4.6-1", shots: &[], installed: Some(("1.4.5-1", Scope::User)) },
+    Sample { source: "main/neovim", title: "Neovim", summary: "Edit text without leaving the keyboard", kind: Kind::Tool, category: Category::Develop, version: "0.11.5-1", shots: &[], installed: None },
+    Sample { source: "main/mpv", title: "mpv", summary: "Play video and music from the command line", kind: Kind::Tool, category: Category::Media, version: "0.41.0-1", shots: &[], installed: None },
+    Sample { source: "main/ripgrep", title: "ripgrep", summary: "Search the text of a whole folder, fast", kind: Kind::Tool, category: Category::Develop, version: "15.1.0-1", shots: &[], installed: Some(("15.1.0-1", Scope::User)) },
+    Sample { source: "main/fd", title: "fd", summary: "Find files by name", kind: Kind::Tool, category: Category::Utilities, version: "10.3.0-1", shots: &[], installed: None },
+    Sample { source: "main/jq", title: "jq", summary: "Pick values out of JSON", kind: Kind::Tool, category: Category::Utilities, version: "1.8.1-1", shots: &[], installed: None },
+    Sample { source: "core/openssl", title: "openssl", summary: "Encryption for other software", kind: Kind::Library, category: Category::System, version: "3.6.1-1", shots: &[], installed: Some(("3.6.0-1", Scope::System)) }
+];
+
+/// Inkscape's long description, as Markdown.
+const INKSCAPE: &str = "\
+Inkscape draws **vector graphics**: shapes and curves instead of pixels, so \
+a logo made for a business card is just as sharp on a banner.
+
+- Shapes, a pen for curves, and a pencil for freehand drawing
+- Text that follows any path and can still be edited
+- Layers, gradients, patterns and filters
+- Opens and saves SVG, PDF, EPS and PNG
+
+### Extensions
+
+More tools can be added, from barcodes to paths for laser cutters. See the \
+[gallery](https://inkscape.org/gallery/=extension/).";
+
+/// Where the pictures are: in `pictures`, else at addresses that are never
+/// fetched.
+fn picture(pictures: Option<&Path>, dir: &str, file: &str) -> Picture {
+    match pictures {
+        Some(root) => Picture::File(root.join(dir).join(file)),
+        None => Picture::Url(format!("https://example.org/{dir}/{file}"))
+    }
+}
+
+/// The software, with its pictures in `pictures` (`ico/<name>.png` and
+/// `img/<screenshot>.webp`).
+#[must_use]
+pub fn software(pictures: Option<&Path>) -> Vec<Software> {
+    SAMPLES
+        .iter()
+        .map(|sample| {
+            let (repo, name) =
+                sample.source.split_once('/').unwrap_or(("main", ""));
+            let file = match name {
+                "neovim" => "nvim",
+                "obs-studio" => "obs",
+                "zen-browser" => "zen",
+                name => name
+            };
+            let icon = picture(pictures, "ico", &format!("{file}.png"));
+            let here = !matches!(&icon, Picture::File(path) if !path.is_file());
+            Software {
+                source: format!("#{REGISTRY}@{}", sample.source),
+                name: name.to_string(),
+                title: sample.title.to_string(),
+                summary: sample.summary.to_string(),
+                description: if name == "inkscape" {
+                    INKSCAPE.to_string()
+                } else {
+                    format!("{}.", sample.summary)
+                },
+                icon: here.then_some(icon),
+                screenshots: sample
+                    .shots
+                    .iter()
+                    .map(|(file, caption)| Shot {
+                        picture: picture(
+                            pictures,
+                            "img",
+                            &format!("{file}.webp")
+                        ),
+                        caption: (*caption).to_string()
+                    })
+                    .collect(),
+                categories: vec![sample.category],
+                kind: sample.kind,
+                version: sample.version.to_string(),
+                license: "GPL-2.0-or-later".to_string(),
+                website: Some(format!("https://example.org/{name}")),
+                code: Some(format!("https://example.org/{name}.git")),
+                author: Some(format!("The {} team", sample.title)),
+                registry: REGISTRY.to_string(),
+                repo: repo.to_string(),
+                scopes: match sample.kind {
+                    Kind::Library => vec![Scope::System],
+                    Kind::App | Kind::Tool => {
+                        vec![Scope::User, Scope::System]
+                    }
+                },
+                download_size: Some(98_400_000),
+                installed_size: Some(312_000_000),
+                tags: Vec::new(),
+                launch: (sample.kind == Kind::App)
+                    .then(|| format!("org.example.{name}.desktop")),
+                installed: sample
+                    .installed
+                    .iter()
+                    .map(|(version, scope)| Installed {
+                        version: (*version).to_string(),
+                        scope: *scope,
+                        direct: sample.kind != Kind::Library
+                    })
+                    .collect()
+            }
+        })
+        .collect()
+}
+
+/// The software as a catalogue, without pictures.
+#[must_use]
+pub fn catalogue() -> Catalogue {
+    Catalogue::new(software(None))
+}
+
+/// What is outdated.
+#[must_use]
+pub fn updates() -> Vec<Update> {
+    let update = |source: &str, title: &str, from: &str, to: &str| Update {
+        source: format!("#{REGISTRY}@{source}"),
+        title: title.to_string(),
+        from: from.to_string(),
+        to: to.to_string(),
+        download_size: 6_300_000,
+        scope: Scope::System,
+        security: false
+    };
+    vec![
+        Update {
+            download_size: 148_000_000,
+            ..update("core/linux", "Linux kernel", "6.18.2-1", "6.18.3-1")
+        },
+        Update {
+            security: true,
+            ..update("core/openssl", "openssl", "3.6.0-1", "3.6.1-1")
+        },
+        update("main/dolphin", "Dolphin", "26.04.0-1", "26.04.1-1"),
+        Update {
+            scope: Scope::User,
+            download_size: 1_400_000,
+            ..update("main/btop", "btop", "1.4.5-1", "1.4.6-1")
+        },
+    ]
+}
+
+/// What was changed.
+#[must_use]
+pub fn history() -> Vec<Change> {
+    let change = |id: &str, time: &str, title: &str, detail: &str| Change {
+        id: id.to_string(),
+        time: time.to_string(),
+        title: title.to_string(),
+        detail: detail.to_string(),
+        scope: Scope::System,
+        snapshot: None,
+        undoable: true
+    };
+    vec![
+        Change {
+            snapshot: Some(41),
+            ..change(
+                "4",
+                "2026-05-19T14:20:00Z",
+                "Installed GIMP",
+                "With 12 packages it needs"
+            )
+        },
+        Change {
+            scope: Scope::User,
+            ..change(
+                "3",
+                "2026-05-18T09:12:00Z",
+                "Installed ripgrep",
+                "ripgrep 15.1.0"
+            )
+        },
+        Change {
+            snapshot: Some(40),
+            ..change(
+                "2",
+                "2026-05-15T18:40:00Z",
+                "Updated 23 packages",
+                "Linux kernel, systemd, Mesa and 20 more"
+            )
+        },
+        change(
+            "1",
+            "2026-05-11T11:05:00Z",
+            "Removed Thunderbird",
+            "And 3 packages nothing else needed"
+        ),
+    ]
+}
+
+/// How a window for tests is started: it reads and changes nothing.
+#[must_use]
+pub fn options(config: Config) -> Options {
+    Options {
+        config,
+        cache: PathBuf::from("/nonexistent/zoi-software-center"),
+        settings: None,
+        day: 0,
+        live: false,
+        snapshots: true
+    }
+}
+
+/// Fills `center` with the made-up software, its pictures in `pictures`.
+pub fn fill(center: &mut SoftwareCenter, pictures: Option<&Path>) {
+    let software = software(pictures);
+    center.learn(Knowledge {
+        sources: vec![Source {
+            handle: REGISTRY.to_string(),
+            name: "Zoidberg".to_string(),
+            description: "The official registry of Zoi".to_string(),
+            url: "https://gitlab.com/zillowe/zillwen/zusty/zoidberg.git"
+                .to_string(),
+            main: true,
+            repos: ["core", "main", "extra"].map(String::from).to_vec(),
+            count: software.len()
+        }],
+        software
+    });
+    center.updates = Load::Ready(updates());
+    center.history = Load::Ready(history());
+}
+
+/// What a made-up `system.lua` declares, as `zoi system show` prints it.
+#[must_use]
+pub fn system_lua() -> Value {
+    json!({
+        "system": {
+            "hostname": "parlex",
+            "timezone": "Europe/Berlin",
+            "locale": "en_US.UTF-8",
+            "network": "networkd",
+            "keyboard": {"layout": "us,de"}
+        },
+        "bootloader": {
+            "type": "systemd-boot",
+            "menu": "hidden",
+            "timeout": 3,
+            "uki": true
+        },
+        "security": {"apparmor": true, "lockdown": "auto"},
+        "users": {
+            "ada": {
+                "full_name": "Ada Lovelace",
+                "groups": ["wheel", "video"],
+                "shell": "/bin/zsh"
+            }
+        },
+        "services": {
+            "bluetooth.service": {"enable": true},
+            "sshd.service": {"enable": false}
+        },
+        "groups": {},
+        "filesystems": [
+            {"mount": "/", "device": "LABEL=parlex", "type": "btrfs"},
+            {"mount": "/boot", "device": "LABEL=EFI", "type": "vfat"}
+        ],
+        "packages": [
+            "#zoidberg@core/linux",
+            "#zoidberg@main/kate",
+            "#zoidberg@main/gimp",
+            "#zoidberg@main/dolphin"
+        ]
+    })
+}
+
+/// Makes the computer of `center` one that a `system.lua` describes, for a
+/// user with a `home.lua`.
+pub fn manage(center: &mut SoftwareCenter) {
+    center.personal = Personal {
+        managed: true,
+        has_home: true,
+        home: json!({
+            "packages": ["#zoidberg@main/btop", "#zoidberg@main/ripgrep"],
+            "dotfiles": {
+                ".config/nvim": "~/dotfiles/nvim",
+                ".zshrc": "~/dotfiles/zshrc"
+            },
+            "env": {"EDITOR": "nvim"}
+        }),
+        ..Personal::default()
+    };
+}

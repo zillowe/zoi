@@ -179,6 +179,40 @@ just gui-lint            # clippy on it alone
 just gui-test            # its tests (headless windows)
 ```
 
+### The Software Center
+
+`crates/software-center` builds `zoi-software-center`, the graphical
+software center (GPUI, through gpui-kit). Like the graphical installer,
+**Zoi's releases do not ship it**, and distributions package it from Zoi's
+source tarball. It needs the same development files on Linux, which
+`./configure --with-bin=zoi-software-center` checks for:
+
+```sh
+cargo build -p zoi-software-center --release
+```
+
+| File | Installed as |
+| --- | --- |
+| `target/release/zoi-software-center` | `/usr/bin/zoi-software-center` |
+| `crates/software-center/data/org.zillowe.SoftwareCenter.desktop` | `/usr/share/applications/org.zillowe.SoftwareCenter.desktop` |
+| `crates/software-center/data/org.zillowe.SoftwareCenter.metainfo.xml` | `/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml` |
+| `man/zoi-software-center.adoc`, rendered by `scripts/man.sh` | `/usr/share/man/man1/zoi-software-center.1` |
+
+The window's application ID is `org.zillowe.SoftwareCenter`, so the desktop
+entry must keep that name. The window's name, its logo, the featured
+applications and the front page's rows are the distribution's: ship them as
+`/usr/share/zoi-software-center/config.yaml`
+(`crates/software-center/data/config.example.yaml` explains every setting).
+
+At run time it needs:
+
+- `zoi` of the same version or newer on `PATH`: every change is made by it,
+- a Vulkan driver and loader, fontconfig, freetype, and a Wayland or X11
+  session, as the graphical installer does,
+- `pkexec` (polkit, with the desktop's agent) for changes for everyone,
+- recommended: the Zeno fonts (`@main/fonts/zeno`), and an icon theme with
+  `system-software-install`.
+
 ### Building .deb and .rpm Packages
 
 Zoi supports generating `.deb` and `.rpm` packages for Linux distributions
