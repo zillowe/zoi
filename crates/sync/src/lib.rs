@@ -1453,7 +1453,7 @@ fn fetch_handle_by_cloning(url: &str, verbose: bool) -> Result<String> {
     }
 
     let repo_config = config::read_repo_config(temp_dir.path())?;
-    Ok(repo_config.name)
+    Ok(repo_config.handle().to_string())
 }
 
 /// Parses a Git URL to identify the provider and repository path.
@@ -1585,13 +1585,13 @@ pub fn fetch_repo_config_over_http(url: &str) -> Result<types::RepoConfig> {
 fn fetch_handle_for_url(url: &str, verbose: bool) -> Result<String> {
     let handle = fetch_unvalidated_handle_for_url(url, verbose)?;
     core_utils::validate_registry_handle(&handle).map_err(|e| {
-        anyhow!("Registry at '{url}' declares an unusable name: {e}")
+        anyhow!("Registry at '{url}' declares an unusable handle: {e}")
     })?;
     Ok(handle)
 }
 
-/// Reads the `name` field of the `repo.yaml` behind `url` without validating
-/// it. Use [`fetch_handle_for_url`] instead.
+/// Reads the handle in the `repo.yaml` behind `url` without validating it. Use
+/// [`fetch_handle_for_url`] instead.
 fn fetch_unvalidated_handle_for_url(
     url: &str,
     verbose: bool
@@ -1610,7 +1610,7 @@ fn fetch_unvalidated_handle_for_url(
             println!("Detected local directory registry.");
         }
         let repo_config = config::read_repo_config(local_path)?;
-        return Ok(repo_config.name);
+        return Ok(repo_config.handle().to_string());
     }
 
     match fetch_repo_yaml_content(url) {
@@ -1620,7 +1620,7 @@ fn fetch_unvalidated_handle_for_url(
             if verbose {
                 println!("Successfully fetched and parsed repo.yaml.");
             }
-            Ok(repo_config.name)
+            Ok(repo_config.handle().to_string())
         }
         Err(e) => {
             if verbose {
@@ -1646,12 +1646,13 @@ fn fetch_unvalidated_handle_for_url(
 /// Returns an error if the document cannot be fetched or parsed.
 pub fn resolve_registry_from_url(url: &str) -> Result<types::Registry> {
     let repo_config = fetch_repo_config_over_http(url)?;
-    core_utils::validate_registry_handle(&repo_config.name).map_err(|e| {
-        anyhow!("Registry at '{url}' declares an unusable name: {e}")
+    let handle = repo_config.handle().to_string();
+    core_utils::validate_registry_handle(&handle).map_err(|e| {
+        anyhow!("Registry at '{url}' declares an unusable handle: {e}")
     })?;
 
     Ok(types::Registry {
-        handle: repo_config.name.clone(),
+        handle,
         url: url.to_string(),
         name: Some(repo_config.name),
         description: if repo_config.description.is_empty() {

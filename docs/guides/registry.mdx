@@ -89,7 +89,7 @@ Builds a zstd-compressed `.zrepo` snapshot of the registry - a single file that 
 - **zsync control file:** Also writes `<output>.zsync` beside the snapshot. Clients use it to transfer only the frames that changed since the snapshot they already hold, so there is no separate patch to build or publish.
 - **Exclusions:** Git plumbing and previously built snapshots are left out.
 
-If `-o` is omitted, the snapshot is written to `<handle>.zrepo` inside the registry directory, using the handle `repo.yaml` declares as its `name`.
+If `-o` is omitted, the snapshot is written to `<handle>.zrepo` inside the registry directory, using the handle `repo.yaml` declares (its `handle`, or else its `name`).
 
 ```sh
 zoi registry zrepo . -o main.zrepo

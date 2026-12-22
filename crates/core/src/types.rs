@@ -2884,8 +2884,13 @@ pub struct RepoConfig {
     /// The version of the repository configuration format.
     #[serde(default = "default_version")]
     pub version: String,
-    /// The name of the repository.
+    /// The name of the repository, as people read it. Its handle too, when
+    /// `handle` is not set.
     pub name: String,
+    /// What the registry is called in `#handle@repo/package`, and what its
+    /// packages' IDs are made from. Read through [`RepoConfig::handle`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
     /// A short description of the repository.
     pub description: String,
     /// The prefix used for security advisories in this repository.
@@ -2928,6 +2933,19 @@ pub struct RepoConfig {
     /// The list of sub-repositories.
     #[serde(default)]
     pub repos: Vec<RepoEntry>
+}
+
+impl RepoConfig {
+    /// The registry's handle: the `handle` field, else its name. It comes
+    /// from the registry, so it must be validated before it is used in a
+    /// path.
+    #[must_use]
+    pub fn handle(&self) -> &str {
+        self.handle
+            .as_deref()
+            .filter(|handle| !handle.is_empty())
+            .unwrap_or(&self.name)
+    }
 }
 
 /// Information about a pre-built package.

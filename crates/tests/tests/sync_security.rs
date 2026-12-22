@@ -36,8 +36,10 @@ fn registry_handles_are_validated() {
     }
 }
 
-#[test]
-fn registry_with_traversal_name_is_rejected_on_add() {
+/// What Zoi makes of a registry whose `repo.yaml`, served once, is `body`.
+fn resolve_served(
+    body: &'static str
+) -> anyhow::Result<zoi_core::types::Registry> {
     let mut ctx = common::TestContextGuard::acquire();
     ctx.set_env_var("NO_PROXY", "127.0.0.1,localhost");
     ctx.set_env_var("no_proxy", "127.0.0.1,localhost");
@@ -49,7 +51,6 @@ fn registry_with_traversal_name_is_rejected_on_add() {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut buf = [0u8; 2048];
             let _ = stream.read(&mut buf);
-            let body = "name: ../../evil\ndescription: x\n";
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: \
                  text/yaml\r\nContent-Length: {}\r\nConnection: \
@@ -65,10 +66,33 @@ fn registry_with_traversal_name_is_rejected_on_add() {
         "http://127.0.0.1:{port}/repo.yaml"
     ));
     let _ = server.join();
+    result
+}
 
-    let err = result.expect_err("a traversal handle must be rejected");
-    assert!(
-        err.to_string().contains("Invalid registry handle"),
-        "unexpected error: {err}"
-    );
+#[test]
+fn registry_with_traversal_name_is_rejected_on_add() {
+    for body in [
+        "name: ../../evil\ndescription: x\n",
+        "name: fine\nhandle: ../../evil\ndescription: x\n"
+    ] {
+        let err = resolve_served(body)
+            .expect_err("a traversal handle must be rejected");
+        assert!(
+            err.to_string().contains("Invalid registry handle"),
+            "unexpected error: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_registry_is_called_by_its_handle() {
+    let registry =
+        resolve_served("name: Zoidberg\nhandle: zoidberg\ndescription: x\n")
+            .expect("a registry");
+    assert_eq!(registry.handle, "zoidberg");
+    assert_eq!(registry.name.as_deref(), Some("Zoidberg"));
+
+    let registry =
+        resolve_served("name: my-team\ndescription: x\n").expect("a registry");
+    assert_eq!(registry.handle, "my-team");
 }
