@@ -25,8 +25,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Parser;
 use gpui_kit::{
-    AppContext, AssetSource, Bounds, SharedString, TitlebarOptions,
-    WindowBounds, WindowDecorations, WindowOptions, px, size
+    AppContext, Bounds, TitlebarOptions, WindowBounds, WindowDecorations,
+    WindowOptions, px, size
 };
 use zoios_installer::config::{
     CREDS_KEY_ENV, Credentials, InstallConfig, read_credentials, read_json
@@ -97,29 +97,9 @@ mod icons {
 
 pub use icons::InstallerIcons;
 
-/// The installer's assets: its icons, then the component library's.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Assets;
-
-impl AssetSource for Assets {
-    fn load(
-        &self,
-        path: &str
-    ) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if let Some(bytes) = InstallerIcons.load(path)? {
-            return Ok(Some(bytes));
-        }
-        gpui_kit::assets::Assets.load(path)
-    }
-
-    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        let mut paths = gpui_kit::assets::Assets.list(path)?;
-        paths.extend(InstallerIcons.list(path)?);
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
-    }
-}
+/// The icons: the installer's, then the component library's.
+pub const ASSETS: napled::MoreAssets<InstallerIcons> =
+    napled::MoreAssets(InstallerIcons);
 
 /// Install a `ZoiOS` distribution, graphically.
 #[derive(Parser, Debug, Clone)]
@@ -258,8 +238,7 @@ pub fn run(args: &Args) -> Result<()> {
             Some(zoios_installer::config::SecureBootSetup::default());
     }
     let title = format!("Install {}", options.distro.name);
-    gpui_kit::application().with_assets(Assets).run(move |cx| {
-        gpui_kit::init(cx);
+    gpui_kit::application().with_assets(ASSETS).run(move |cx| {
         theme::install(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let window = WindowOptions {

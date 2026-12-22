@@ -8,6 +8,7 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px
 };
+use napled::prelude::ButtonVariant;
 
 use crate::app::{Installer, Screen};
 use crate::widgets::{any, button, column, field, label, list_row, panel, row};
@@ -240,8 +241,8 @@ impl Installer {
                 any(button("quit", "Quit")
                     .on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
                 any(button("continue", "Continue")
-                    .primary()
-                    .icon_after(IconName::ChevronRight)
+                    .variant(ButtonVariant::Default)
+                    .icon_end(IconName::ChevronRight)
                     .on_click(cx.listener(|this, _, _, cx| this.open_hub(cx)))),
             ]
         );

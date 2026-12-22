@@ -123,7 +123,6 @@ fn open(
     credentials: Credentials
 ) -> Opened {
     cx.update(|cx| {
-        gpui_kit::init(cx);
         theme::install(cx);
     });
     let mut built = None;

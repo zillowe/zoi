@@ -33,6 +33,7 @@ zoi-system.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 gpui-kit.workspace = true
+napled.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

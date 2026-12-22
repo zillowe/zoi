@@ -576,7 +576,7 @@ impl Installer {
                          Encryption.",
                         layout.encrypt
                     )
-                    .on_click(cx.listener(
+                    .on_change(cx.listener(
                         |this, _, _, cx| {
                             this.change_manual(
                                 |layout, _, _| {
@@ -691,7 +691,7 @@ impl Installer {
                         description,
                         format
                     )
-                    .on_click(cx.listener(
+                    .on_change(cx.listener(
                         move |this, _, _, cx| {
                             if forced {
                                 return;
@@ -737,7 +737,7 @@ impl Installer {
                             ),
                             used.format_anyway
                         )
-                        .on_click(cx.listener(
+                        .on_change(cx.listener(
                             |this, _, _, cx| {
                                 this.change_manual(
                                     |layout, details, selected| {
@@ -778,7 +778,7 @@ impl Installer {
                             "Formats it; set up under Encryption.",
                             encrypt
                         )
-                        .on_click(cx.listener(
+                        .on_change(cx.listener(
                             |this, _, _, cx| {
                                 this.change_manual(
                                     |layout, _, _| {

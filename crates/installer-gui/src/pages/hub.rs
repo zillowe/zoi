@@ -6,6 +6,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt as _, div, px
 };
+use napled::prelude::ButtonVariant;
 
 use crate::app::Installer;
 use crate::pages::{grid, section};
@@ -130,8 +131,8 @@ impl Installer {
                 any(button("quit", "Quit")
                     .on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
                 any(button("review", "Review installation")
-                    .primary()
-                    .icon_after(IconName::ChevronRight)
+                    .variant(ButtonVariant::Default)
+                    .icon_end(IconName::ChevronRight)
                     .disabled(!problems.is_empty())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_review(window, cx);

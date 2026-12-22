@@ -608,7 +608,7 @@ impl Installer {
                             )
                             .child(hint(description.to_string()))
                     )
-                    .child(switch("encrypt", title, encrypt).on_click(
+                    .child(switch("encrypt", title, encrypt).on_change(
                         cx.listener(|this, _, _, cx| {
                             this.change_disk(|ui| ui.encrypt = !ui.encrypt, cx);
                         })
@@ -957,7 +957,7 @@ impl Installer {
                         "/home gets the rest of the disk.",
                         separate
                     )
-                    .on_click(cx.listener(
+                    .on_change(cx.listener(
                         |this, _, _, cx| {
                             this.change_disk(
                                 |ui| {
@@ -1139,7 +1139,7 @@ impl Installer {
                         "",
                         on
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_change(cx.listener(move |this, _, _, cx| {
                         let path = path.clone();
                         this.change_disk(
                             |ui| {
@@ -1183,7 +1183,7 @@ impl Installer {
                      add disks later.",
                     ui.lvm
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_change(cx.listener(|this, _, _, cx| {
                     this.change_disk(|ui| ui.lvm = !ui.lvm, cx);
                 }))
             );

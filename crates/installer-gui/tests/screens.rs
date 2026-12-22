@@ -18,7 +18,7 @@ use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
 use zoios_installer_gui::pages::progress::Progress;
 use zoios_installer_gui::summary::Page;
 use zoios_installer_gui::worker::{LineKind, Message};
-use zoios_installer_gui::{Assets, testing, theme};
+use zoios_installer_gui::{ASSETS, testing, theme};
 
 /// The output of a task already run to completion.
 fn ready<T: 'static>(task: gpui_kit::Task<T>) -> T {
@@ -165,11 +165,10 @@ impl Shots {
 fn run(dir: PathBuf) {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(Assets),
+        Arc::new(ASSETS),
         gpui_kit::platform::current_headless_renderer
     );
     cx.update(|cx| {
-        gpui_kit::init(cx);
         theme::install(cx);
     });
     let mut shots = Shots { cx, dir };
