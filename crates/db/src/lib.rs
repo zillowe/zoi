@@ -2650,6 +2650,59 @@ pub fn get_indexed_package(
     Ok(json.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
+/// A package as the last sync indexed it, with the sizes of its archive.
+#[derive(Debug, Clone)]
+pub struct IndexedPackage {
+    /// The package, with every field its recipe sets.
+    pub package: types::Package,
+    /// Download and installed size in bytes, if known. Those of the main
+    /// archive, for a split package.
+    pub sizes: Option<(u64, u64)>
+}
+
+/// Every package of a registry as the last sync indexed it. Unlike
+/// [`list_all_packages`], each has every field its recipe sets, and split
+/// packages are listed once.
+///
+/// # Errors
+///
+/// Returns an error if the database connection cannot be opened or the query
+/// fails.
+pub fn list_index_entries(
+    registry_handle: &str
+) -> Result<Vec<IndexedPackage>> {
+    let conn = read_connection(registry_handle)?;
+    let mut stmt = conn.prepare(
+        "SELECT package_json, size_down, size_install FROM index_cache ORDER \
+         BY path"
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let json: String = row.get(0)?;
+        let down: Option<i64> = row.get(1)?;
+        let installed: Option<i64> = row.get(2)?;
+        Ok((json, down.zip(installed)))
+    })?;
+    let mut packages = Vec::new();
+    for row in rows {
+        let (json, sizes) = row?;
+        // An entry another version of Zoi wrote may not parse; the next
+        // sync replaces it.
+        let Ok(package) = serde_json::from_str(&json) else {
+            continue;
+        };
+        packages.push(IndexedPackage {
+            package,
+            sizes: sizes.map(|(down, installed)| {
+                (
+                    u64::try_from(down).unwrap_or_default(),
+                    u64::try_from(installed).unwrap_or_default()
+                )
+            })
+        });
+    }
+    Ok(packages)
+}
+
 /// Retrieves all versions of a specific package from the database.
 ///
 /// # Errors

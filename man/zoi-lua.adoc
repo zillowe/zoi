@@ -168,6 +168,14 @@ resolve the needs through the packages that provide them. *auto_deps*
 of globs, or regular expressions starting with `^` or ending with `$`,
 matching entries to leave out) control it.
 +
+What software centers show: *title* (such as `"OBS Studio"`),
+*long_description* (Markdown), *icon* (a URL), *screenshots* (a list of
+URLs, or of `{url, caption}` tables, the most telling one first) and
+*categories* (any of `create`, `media`, `develop`, `internet`, `office`,
+`games`, `education`, `system` and `utilities`). A desktop application
+needs none of them when its MetaInfo file has the same: they come before
+what the registry's AppStream catalog says.
++
 Further optional keys: *readme* (URL or path),
 *backup* (config paths preserved across upgrades), *installed_size* and
 *archive_size* (bytes), *ci* (a table with *tags*, mapping OS to CI runner

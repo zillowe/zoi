@@ -71,6 +71,7 @@ pub fn run(
             .errors
             .push("metadata.description is empty.".to_string());
     }
+    validate_presentation(&package, &mut report);
     if package.license.trim().is_empty() {
         report.warnings.push(
             "metadata.license is empty; set an SPDX license expression."
@@ -251,6 +252,29 @@ pub fn run(
     }
 
     Ok(report)
+}
+
+/// Checks what software centers show about a package: its categories are
+/// known ones, and its icon and screenshots are HTTPS URLs.
+fn validate_presentation(package: &types::Package, report: &mut DoctorReport) {
+    for category in &package.categories {
+        if !types::PACKAGE_CATEGORIES.contains(&category.as_str()) {
+            report.warnings.push(format!(
+                "metadata.categories: '{category}' is not a category (use {}).",
+                types::PACKAGE_CATEGORIES.join(", ")
+            ));
+        }
+    }
+    let icon = package.icon.iter().map(|url| ("icon", url));
+    let shots = package.screenshots.iter().map(|s| ("screenshots", &s.url));
+    for (field, url) in icon.chain(shots) {
+        if !url.starts_with("https://") {
+            report.warnings.push(format!(
+                "metadata.{field}: '{url}' is not an https:// URL, so \
+                 software centers do not show it."
+            ));
+        }
+    }
 }
 
 /// Validates a dependency group, ensuring all dependency strings are

@@ -107,6 +107,10 @@ LOCATION = {}
 ---@field shell string The shell (e.g. "bash", "zsh").
 ---@field filename string The completion script filename.
 
+---@class PackageScreenshot
+---@field url string Where the picture is (https).
+---@field caption string? What it shows.
+
 ---@class PkgMetadata
 ---@field name string Required. The name of the package.
 ---@field repo string Required. The repository tier (e.g. "core", "community").
@@ -115,6 +119,11 @@ LOCATION = {}
 ---@field revision string? The package revision (defaults to "1").
 ---@field versions table<string, string>? A map of channels to versions (e.g. { stable = "1.2.3" }).
 ---@field description string Required. A short description of the package.
+---@field title string? The name software centers show (e.g. "OBS Studio").
+---@field long_description string? What the package is and does, at length, as Markdown.
+---@field icon string? URL of the package's icon.
+---@field screenshots (string|PackageScreenshot)[]? Pictures of the software, the most telling one first.
+---@field categories ("create"|"media"|"develop"|"internet"|"office"|"games"|"education"|"system"|"utilities")[]? What the software is for.
 ---@field website string? The official website URL.
 ---@field git string? The source code's git repository URL.
 ---@field maintainer Maintainer Required. The package maintainer.
