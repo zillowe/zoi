@@ -528,14 +528,16 @@ impl SoftwareCenter {
             .flex_1()
             .min_w_0()
             .gap(px(9.))
-            .child(heading("About", 18.))
-            .child(
-                div()
-                    .max_w(px(720.))
-                    .text_size(px(15.))
-                    .text_color(theme::foreground())
-                    .child(markdown(software.description.clone()))
-            );
+            // The summary is above already.
+            .when(software.description != software.summary, |about| {
+                about.child(heading("About", 18.)).child(
+                    div()
+                        .max_w(px(720.))
+                        .text_size(px(15.))
+                        .text_color(theme::foreground())
+                        .child(markdown(software.description.clone()))
+                )
+            });
         let tags: Vec<_> = software
             .categories
             .iter()

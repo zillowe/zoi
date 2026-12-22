@@ -20,6 +20,38 @@ use crate::widgets::{
     panel, row, text, well
 };
 
+/// What many people look for, for the front page when the distribution
+/// chooses nothing.
+const POPULAR: [&str; 27] = [
+    "firefox",
+    "libreoffice",
+    "gimp",
+    "vlc",
+    "krita",
+    "inkscape",
+    "obs-studio",
+    "kdenlive",
+    "blender",
+    "audacity",
+    "thunderbird",
+    "steam",
+    "btop",
+    "neovim",
+    "git",
+    "fzf",
+    "ripgrep",
+    "fish",
+    "tmux",
+    "fastfetch",
+    "helix",
+    "yazi",
+    "lazygit",
+    "bat",
+    "zellij",
+    "vim",
+    "htop"
+];
+
 /// How tall today's application is.
 const HERO: f32 = 256.;
 
@@ -273,7 +305,10 @@ impl SoftwareCenter {
                     ..Filter::default()
                 });
                 // What says what it is for is more likely to be looked for.
-                found.sort_by_key(|s| s.categories.is_empty());
+                found.sort_by_key(|s| {
+                    let known = POPULAR.iter().position(|t| *t == s.name);
+                    (known.unwrap_or(POPULAR.len()), s.categories.is_empty())
+                });
                 found.truncate(columns * lines);
                 self.render_row(title, &found, Some(kind), window, cx)
             })
