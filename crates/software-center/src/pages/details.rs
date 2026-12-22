@@ -111,11 +111,11 @@ impl SoftwareCenter {
                         )
                     })
                     .when_some(
-                        software.launch.clone().filter(|id| {
+                        software.launch.clone().filter(|launch| {
                             !self.options.live
-                                || crate::launch::entry(id).is_some()
+                                || crate::launch::is_ready(launch)
                         }),
-                        |r, desktop| {
+                        |r, launch| {
                             let look = if update.is_some() {
                                 Look::Plain
                             } else {
@@ -123,7 +123,7 @@ impl SoftwareCenter {
                             };
                             r.child(button("open", "Open", look).on_click(
                                 cx.listener(move |this, _, window, cx| {
-                                    this.launch(&desktop, window, cx);
+                                    this.launch(&launch, window, cx);
                                 })
                             ))
                         }
