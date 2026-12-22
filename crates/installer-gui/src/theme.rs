@@ -1,14 +1,42 @@
-//! The installer's look: Napled's dark theme, which is the Zillowe website's.
+//! The installer's look: Napled's dark theme, which is the Zillowe website's,
+//! or its Night, which is dark on pure black.
 //!
 //! The colours come from Napled; the few shades it has no name for are made
 //! from its own.
 
+use std::cell::Cell;
+
 use gpui_kit::{App, FontWeight, Hsla, Pixels, px};
 use napled::{Napled, Palette, ThemeMode};
 
-/// Napled's dark colours: the installer has no light theme.
+thread_local! {
+    /// Whether Night is on.
+    static NIGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether Night is on, not the dark theme. There is no light one.
+pub fn is_night() -> bool {
+    NIGHT.get()
+}
+
+/// Turns Night on, or the dark theme.
+pub fn set_night(night: bool, cx: &mut App) {
+    NIGHT.set(night);
+    let mode = if night {
+        ThemeMode::Night
+    } else {
+        ThemeMode::Dark
+    };
+    Napled::set_mode(mode, cx);
+}
+
+/// Napled's colours, of the theme that is on.
 fn palette() -> Palette {
-    Palette::dark()
+    if is_night() {
+        Palette::night()
+    } else {
+        Palette::dark()
+    }
 }
 
 /// The window's background.
@@ -63,7 +91,11 @@ pub fn muted_foreground() -> Hsla {
 
 /// The sidebar, title bar and input fields.
 pub fn sidebar() -> Hsla {
-    palette().accent
+    if is_night() {
+        background()
+    } else {
+        palette().accent
+    }
 }
 
 /// Borders.
@@ -73,17 +105,30 @@ pub fn border() -> Hsla {
 
 /// The faint outline of cards.
 pub fn outline() -> Hsla {
-    white().opacity(0.06)
+    if is_night() {
+        palette().card_border
+    } else {
+        white().opacity(0.06)
+    }
+}
+
+/// The outline of dialogs.
+pub fn popover_outline() -> Hsla {
+    if is_night() {
+        palette().popover_border
+    } else {
+        white().opacity(0.08)
+    }
 }
 
 /// The outline of a hovered card.
 pub fn outline_hover() -> Hsla {
-    white().opacity(0.12)
+    white().opacity(if is_night() { 0.3 } else { 0.12 })
 }
 
 /// Row separators in lists.
 pub fn separator() -> Hsla {
-    white().opacity(0.04)
+    white().opacity(if is_night() { 0.1 } else { 0.04 })
 }
 
 /// Destruction: erasing a disk.
@@ -153,7 +198,7 @@ pub fn faint() -> Hsla {
 
 /// The log's background.
 pub fn log_background() -> Hsla {
-    palette().accent
+    sidebar()
 }
 
 /// The log's text.
@@ -190,7 +235,7 @@ pub fn install(cx: &mut App) {
             fonts.sans.get_or_insert_with(|| family.into());
         });
     }
-    Napled::set_mode(ThemeMode::Dark, cx);
+    set_night(false, cx);
 }
 
 /// The interface's typeface: Zeno, Parlex's own.

@@ -11,6 +11,7 @@ use gpui_kit::{
     Context, Entity, FocusHandle, KeyDownEvent, ScrollHandle, SharedString,
     Subscription, Window, point, px
 };
+use napled::ThemeMode;
 use serde_json::Value;
 use zoi_core::types::Scope;
 
@@ -1092,22 +1093,19 @@ impl SoftwareCenter {
 
     // MARK: settings
 
-    /// Turns the dark theme on or off, as the settings or the desktop say.
+    /// Turns the theme on that the settings or the desktop ask for.
     pub fn apply_appearance(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>
     ) {
-        let dark = match self.settings.appearance {
-            Appearance::Light => false,
-            Appearance::Dark => true,
-            Appearance::Desktop => matches!(
-                window.appearance(),
-                gpui_kit::WindowAppearance::Dark
-                    | gpui_kit::WindowAppearance::VibrantDark
-            )
+        let mode = match self.settings.appearance {
+            Appearance::Light => ThemeMode::Light,
+            Appearance::Dark => ThemeMode::Dark,
+            Appearance::Night => ThemeMode::Night,
+            Appearance::Desktop => window.appearance().into()
         };
-        theme::set_dark(dark, cx);
+        theme::set_mode(mode, cx);
         cx.notify();
     }
 

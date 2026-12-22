@@ -26,7 +26,8 @@ impl SoftwareCenter {
         let appearance = [
             ("theme-desktop", "Like the desktop", Appearance::Desktop),
             ("theme-light", "Light", Appearance::Light),
-            ("theme-dark", "Dark", Appearance::Dark)
+            ("theme-dark", "Dark", Appearance::Dark),
+            ("theme-night", "Night", Appearance::Night)
         ]
         .map(|(id, label, value)| {
             pill(id, label, self.settings.appearance == value)
@@ -84,7 +85,7 @@ impl SoftwareCenter {
             .child(list(vec![
                 setting(
                     "Appearance",
-                    "The light or the dark theme.",
+                    "Night is pure black, for OLED screens.",
                     row().gap(px(6.)).children(appearance).into_any_element()
                 ),
                 setting(

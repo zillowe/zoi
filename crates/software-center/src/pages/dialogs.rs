@@ -35,7 +35,7 @@ fn sheet(width: f32) -> Div {
         .p(px(22.))
         .bg(theme::popover())
         .border_1()
-        .border_color(theme::border())
+        .border_color(theme::popover_border())
         .rounded(px(14.))
         .shadow_2xl()
 }

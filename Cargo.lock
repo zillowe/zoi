@@ -5384,9 +5384,9 @@ dependencies = [
 
 [[package]]
 name = "napled"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8681193c7ff7ad1bd7ff27c363b31519a00ce859591138cdc6810cbaa3ff6274"
+checksum = "131cd526afe2c1de871126123cd84c49ba894b49dd671e7f9e92a0348537b923"
 dependencies = [
  "gpui-kit",
  "serde_json",

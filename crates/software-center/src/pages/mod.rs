@@ -183,7 +183,7 @@ impl SoftwareCenter {
             .gap(px(3.))
             .bg(theme::card())
             .border_r_1()
-            .border_color(theme::ink(0.06))
+            .border_color(theme::outline(0.06))
             .child(self.render_brand())
             .child(self.place(
                 "place-discover",
@@ -448,7 +448,7 @@ impl SoftwareCenter {
         };
         let first = self.software(source)?.screenshots.first()?;
         let palette = self.pictures.read(cx).palette(&first.picture)?;
-        let top = palette.page(theme::is_dark());
+        let top = palette.page(theme::mode());
         Some(
             div()
                 .absolute()

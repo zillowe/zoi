@@ -61,7 +61,8 @@ _PACKAGE_::
   and every setting is optional.
 
 ~/.config/zoi-software-center/settings.json::
-  The window's own settings, such as its theme.
+  The window's own settings, such as its theme: `desktop`, `light`, `dark` or
+  `night` (pure black) as `appearance`.
 
 ~/.cache/zoi-software-center::
   Downloaded icons and screenshots.

@@ -1,4 +1,4 @@
-//! Renders every page offscreen, in both themes, on the made-up software of
+//! Renders every page offscreen, in every theme, on the made-up software of
 //! `testing`, and saves each as a PNG in `$ZOI_SCREENS_DIR` (nothing is
 //! rendered without it). `$ZOI_SCREENS_PICTURES` is a folder of icons
 //! (`ico/<name>.png`) and screenshots (`img/<name>.webp`); without it there
@@ -68,7 +68,8 @@ struct Shots {
 
 impl Shots {
     /// Opens a window `width` wide, lets `drive` take it to a page, and
-    /// saves that page in both themes as `name`-dark.png and -light.png.
+    /// saves that page in every theme as `name`-dark.png, -light.png and
+    /// -night.png.
     fn shot(
         &mut self,
         name: &str,
@@ -80,9 +81,11 @@ impl Shots {
         ) + Clone
         + 'static
     ) {
-        for (theme, appearance) in
-            [("dark", Appearance::Dark), ("light", Appearance::Light)]
-        {
+        for (theme, appearance) in [
+            ("dark", Appearance::Dark),
+            ("light", Appearance::Light),
+            ("night", Appearance::Night)
+        ] {
             let drive = drive.clone();
             let pictures = self.pictures.clone();
             let opening = self.cx.update(|cx| {
@@ -154,7 +157,7 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         gpui_kit::platform::current_headless_renderer
     );
     cx.update(|cx| {
-        theme::install(true, cx);
+        theme::install(napled::ThemeMode::Dark, cx);
     });
     let mut shots = Shots { cx, dir, pictures };
     let inkscape = || "#zoidberg@main/inkscape".to_string();

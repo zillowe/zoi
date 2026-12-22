@@ -157,6 +157,17 @@ fn open_complete(cx: &mut TestAppContext) -> Opened {
 }
 
 #[gpui_kit::test]
+fn the_welcome_screen_turns_night_on(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    assert!(!theme::is_night());
+    opened.click(cx, "theme-night");
+    assert!(theme::is_night());
+    assert_eq!(theme::background(), gpui_kit::black());
+    opened.click(cx, "theme-dark");
+    assert!(!theme::is_night());
+}
+
+#[gpui_kit::test]
 fn required_items_keep_the_review_closed(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     opened.update(cx, |i, _, cx| i.open_hub(cx));

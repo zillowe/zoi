@@ -9,6 +9,7 @@
 use gpui_kit::Hsla;
 use image::DynamicImage;
 use image::imageops::FilterType;
+use napled::ThemeMode;
 
 /// The colours of a picture.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,38 +102,44 @@ impl Palette {
 
     /// The start and end of a card's gradient.
     #[must_use]
-    pub fn card(self, dark: bool) -> (Hsla, Hsla) {
+    pub fn card(self, mode: ThemeMode) -> (Hsla, Hsla) {
         let s = self.strength;
-        if dark {
-            (
-                color(self.hue, 0.2 + 0.42 * s, 0.175),
-                color(self.second, 0.1 + 0.16 * s, 0.17)
-            )
-        } else {
-            (
+        match mode {
+            ThemeMode::Light => (
                 color(self.hue, 0.3 + 0.55 * s, 0.86),
                 color(self.second, 0.2 + 0.4 * s, 0.93)
-            )
+            ),
+            ThemeMode::Dark => (
+                color(self.hue, 0.2 + 0.42 * s, 0.175),
+                color(self.second, 0.1 + 0.16 * s, 0.17)
+            ),
+            ThemeMode::Night => {
+                (color(self.hue, 0.2 + 0.5 * s, 0.07), gpui_kit::black())
+            }
         }
     }
 
     /// The top of a page's gradient, which fades out.
     #[must_use]
-    pub fn page(self, dark: bool) -> Hsla {
-        let mut top = if dark {
+    pub fn page(self, mode: ThemeMode) -> Hsla {
+        let mut top = if mode.is_dark() {
             color(self.hue, 0.3 + 0.5 * self.strength, 0.42)
         } else {
             color(self.hue, 0.4 + 0.5 * self.strength, 0.66)
         };
-        top.a = if dark { 0.3 } else { 0.32 };
+        top.a = match mode {
+            ThemeMode::Light => 0.32,
+            ThemeMode::Dark => 0.3,
+            ThemeMode::Night => 0.2
+        };
         top
     }
 
     /// The colour of a button on the card, and of its text.
     #[must_use]
-    pub fn button(self, dark: bool) -> (Hsla, Hsla) {
+    pub fn button(self, mode: ThemeMode) -> (Hsla, Hsla) {
         let s = 0.3 + 0.6 * self.strength;
-        if dark {
+        if mode.is_dark() {
             (color(self.hue, s, 0.76), color(self.hue, s * 0.7, 0.11))
         } else {
             (color(self.hue, s, 0.23), color(self.hue, s, 0.97))
@@ -141,9 +148,9 @@ impl Palette {
 
     /// Small coloured text on the card.
     #[must_use]
-    pub fn accent(self, dark: bool) -> Hsla {
+    pub fn accent(self, mode: ThemeMode) -> Hsla {
         let s = 0.3 + 0.6 * self.strength;
-        color(self.hue, s, if dark { 0.76 } else { 0.23 })
+        color(self.hue, s, if mode.is_dark() { 0.76 } else { 0.23 })
     }
 }
 
@@ -241,17 +248,19 @@ mod tests {
     fn text_is_readable_on_every_colour() {
         for step in 0..36_u8 {
             for strength in [0.25, 0.6, 1.] {
-                for dark in [true, false] {
+                for mode in
+                    [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Night]
+                {
                     let hue = f32::from(step) / 36.;
                     let palette = Palette {
                         hue,
                         strength,
                         second: (hue + 0.4) % 1.
                     };
-                    let (button, label) = palette.button(dark);
-                    let accent = palette.accent(dark);
-                    let (start, end) = palette.card(dark);
-                    let text = crate::theme::hero_text(dark);
+                    let (button, label) = palette.button(mode);
+                    let accent = palette.accent(mode);
+                    let (start, end) = palette.card(mode);
+                    let text = crate::theme::hero_text(mode);
                     for (what, value) in [
                         ("button", contrast(button, label)),
                         ("accent", contrast(accent, start)),
@@ -260,7 +269,7 @@ mod tests {
                     ] {
                         assert!(
                             value >= 4.5,
-                            "{what} {value} at {hue} {strength} dark {dark}"
+                            "{what} {value} at {hue} {strength} {mode:?}"
                         );
                     }
                 }

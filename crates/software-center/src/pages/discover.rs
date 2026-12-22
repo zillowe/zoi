@@ -7,6 +7,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _,
     Window, div, img, linear_color_stop, linear_gradient, px
 };
+use napled::ThemeMode;
 
 use crate::app::{SoftwareCenter, View};
 use crate::catalogue::Filter;
@@ -36,9 +37,9 @@ impl SoftwareCenter {
         let pictures = self.pictures.read(cx);
         let file = pictures.path(shot);
         let palette = pictures.palette(shot).unwrap_or(Palette::NEUTRAL);
-        let dark = theme::is_dark();
-        let (start, end) = palette.card(dark);
-        let (button_color, label_color) = palette.button(dark);
+        let mode = theme::mode();
+        let (start, end) = palette.card(mode);
+        let (button_color, label_color) = palette.button(mode);
         let source = software.source.clone();
         let width = Self::page_width(window);
         let words = (width * 0.43).min(470.);
@@ -50,6 +51,10 @@ impl SoftwareCenter {
                 .h(px(HERO))
                 .overflow_hidden()
                 .rounded(px(14.))
+                // Night's gradient ends in the black of the window.
+                .when(mode == ThemeMode::Night, |hero| {
+                    hero.border_1().border_color(theme::popover_border())
+                })
                 .bg(linear_gradient(
                     100.,
                     linear_color_stop(start, 0.),
@@ -62,7 +67,7 @@ impl SoftwareCenter {
                         .pl(px(32.))
                         .justify_center()
                         .child(
-                            text("Today's app", 14., palette.accent(dark))
+                            text("Today's app", 14., palette.accent(mode))
                                 .font_weight(theme::medium())
                                 .mb(px(10.))
                         )
@@ -80,7 +85,7 @@ impl SoftwareCenter {
                             text(
                                 software.summary.clone(),
                                 15.5,
-                                theme::hero_text(dark)
+                                theme::hero_text(mode)
                             )
                             .mt(px(11.))
                             .mb(px(20.))

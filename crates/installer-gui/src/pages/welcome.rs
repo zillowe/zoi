@@ -8,11 +8,29 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px
 };
-use napled::prelude::ButtonVariant;
+use napled::prelude::{ButtonVariant, Toggle, ToggleGroup};
 
 use crate::app::{Installer, Screen};
 use crate::widgets::{any, button, column, field, label, list_row, panel, row};
 use crate::{lang, theme};
+
+/// The choice between the dark theme and Night, for OLED screens.
+fn theme_choice() -> ToggleGroup {
+    let choice = |id: &'static str, label: &'static str, night: bool| {
+        Toggle::new(id)
+            .outline()
+            .label(label)
+            .pressed(theme::is_night() == night)
+            .on_change(move |_, _, cx| {
+                theme::set_night(night, cx);
+                cx.refresh_windows();
+            })
+    };
+    ToggleGroup::new()
+        .toggle(choice("theme-dark", "Dark", false))
+        .toggle(choice("theme-night", "Night", true))
+        .joined()
+}
 
 impl Installer {
     /// Sets up the language search.
@@ -199,11 +217,17 @@ impl Installer {
     ) -> (AnyElement, AnyElement) {
         let name = self.distro().name.clone();
         let content = column()
-            .child(Self::heading(
-                format!("Welcome to {name}"),
-                "Choose the language for the installation and the new system. \
-                 Everything can be changed later in the summary."
-            ))
+            .child(
+                row()
+                    .gap(px(20.))
+                    .child(div().flex_1().min_w_0().child(Self::heading(
+                        format!("Welcome to {name}"),
+                        "Choose the language for the installation and the new \
+                         system. Everything can be changed later in the \
+                         summary."
+                    )))
+                    .child(div().flex_shrink_0().child(theme_choice()))
+            )
             .when_some(self.options.warning.clone(), |c, warning| {
                 c.child(div().mt(px(12.)).child(crate::widgets::note_line(
                     IconName::TriangleAlert,

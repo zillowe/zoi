@@ -131,7 +131,7 @@ pub fn panel() -> Div {
         .bg(theme::card())
         .rounded(px(12.))
         .border_1()
-        .border_color(theme::ink(0.045))
+        .border_color(theme::outline(0.045))
 }
 
 /// A list: rows between hairlines, in a card.
