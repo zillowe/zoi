@@ -23,10 +23,12 @@ members = [
     "crates/plugins",
     "crates/daemon",
     "crates/installer",
-    # The graphical installer: unfinished, so not a default member, left out
-    # of CI's and the Justfile's workspace-wide checks (--exclude
-    # zoios-installer-gui) and of releases. `just gui` builds it.
+    # The graphical installer: not a default member and left out of releases.
+    # `just gui` builds it.
     "crates/installer-gui",
+    # The graphical software center: like the graphical installer, built by
+    # name only and not part of Zoi's releases. `just center` builds it.
+    "crates/software-center",
     "crates/system",
     "crates/tests",
     "crates/zoi-rs",
@@ -281,12 +283,27 @@ yescrypt = { version = "0.1.0", default-features = false, features = [
 ] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # The graphical installer's toolkit (GPUI with its component library and
-# Lucide icons), for Wayland and X11. Only zoios-installer-gui uses it.
+# Lucide icons), for Wayland and X11. Only zoios-installer-gui and
+# zoi-software-center use it.
 gpui-kit = { version = "1.1.0", default-features = false, features = [
     "gpui-pre",
     "component",
     "assets",
     "x11",
+] }
+# Zillowe's components for gpui-kit, from the website's repository
+# (packages/rust). Only zoi-software-center uses it.
+napled = { version = "0.1.0", default-features = false, features = ["x11"] }
+# Only zoi-software-center uses these two: the colours of screenshots, and
+# AppStream catalogues.
+image = { version = "0.25.10", default-features = false, features = [
+    "gif",
+    "jpeg",
+    "png",
+    "webp",
+] }
+roxmltree = { version = "0.21.3", default-features = false, features = [
+    "std",
 ] }
 
 zoi-common = { path = "crates/common", version = "1.38.1" }

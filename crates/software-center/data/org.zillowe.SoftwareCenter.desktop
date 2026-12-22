@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Software Center
+GenericName=Software Center
+Comment=Find, install, update and undo software
+Exec=zoi-software-center
+Icon=system-software-install
+Terminal=false
+Categories=System;PackageManager;
+Keywords=software;app;store;package;install;uninstall;update;upgrade;zoi;
+StartupNotify=true
+StartupWMClass=org.zillowe.SoftwareCenter
+Actions=updates;
+
+[Desktop Action updates]
+Name=Show Updates
+Exec=zoi-software-center --updates

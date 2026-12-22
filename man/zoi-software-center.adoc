@@ -1,0 +1,78 @@
+= zoi-software-center(1)
+:doctype: manpage
+:manmanual: Zoi Manual
+:mansource: zoi-software-center
+
+== Name
+
+zoi-software-center - find, install, update and undo software with Zoi, graphically
+
+== Synopsis
+
+*zoi-software-center* [*--config* _FILE_] [_PACKAGE_ | *--updates*]
+
+== Description
+
+*zoi-software-center* is the graphical software center of *zoi*(1). It shows
+the software of the configured registries, with the title, description,
+icon and screenshots their recipes give (see *zoi-lua*(5)), and installs,
+updates and removes it by running *zoi*.
+
+Discover features one application a day. Installed and Updates list what is
+on the computer, History can undo a change, and the settings hold every
+setting of Zoi's *config.yaml*.
+
+Software is installed for the user, or for everyone where that needs
+administrator rights, which the desktop asks for (*pkexec*(1), or the
+system's own prompt on macOS and Windows).
+
+What is installed or removed is also written to the user's *home.lua* and,
+on ZoiOS, to */etc/zoi/system.lua*, so that these files keep describing the
+computer; only the lines concerned change. On ZoiOS, the settings can also
+change what *system.lua* declares, such as the host name, users and
+services.
+
+== Options
+
+_PACKAGE_::
+  Show this package, given as _repository/name_ or _name_.
+
+*--updates*::
+  Show the updates.
+
+*--config* _FILE_::
+  Use _FILE_ as the distribution's set-up.
+
+*-h*, *--help*::
+  Print help.
+
+== Environment
+
+*ZOI*::
+  The *zoi* to run (default: *zoi* from *PATH*).
+
+== Files
+
+/etc/zoi-software-center/config.yaml::
+/usr/share/zoi-software-center/config.yaml::
+  The distribution's set-up: the window's name and logo, the featured
+  applications and the rows of the front page. The first one found is used,
+  and every setting is optional.
+
+~/.config/zoi-software-center/settings.json::
+  The window's own settings, such as its theme.
+
+~/.cache/zoi-software-center::
+  Downloaded icons and screenshots.
+
+== Examples
+
+Show OBS Studio::
+  zoi-software-center obs-studio
+
+See what can be updated::
+  zoi-software-center --updates
+
+== See also
+
+*zoi*(1), *zoi-lua*(5), *zoid*(8)

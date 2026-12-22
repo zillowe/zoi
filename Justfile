@@ -12,11 +12,11 @@ ARCH_NAME := env("ARCH_NAME", shell("uname -m"))
 WITH_BIN := env("WITH_BIN", "zoi")
 
 # Cargo packages for WITH_BIN, a comma-separated list of binaries (or all,
-# every one but zoios-installer-gui, which is built only when named and is
-# never part of a Zoi release). Packages are named with -p because the
+# every one but zoios-installer-gui and zoi-software-center, which are built
+# only when named and are never part of a Zoi release). Packages are named with -p because the
 # workspace's default-members is only zoi-rs, so `--bin zoi-mini` or
 # `--bin zoid` would not be found.
-CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; zoios-installer-gui) printf " -p zoios-installer-gui" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
+CARGO_PKGS := shell('for b in $(printf "%s" "$1" | tr , " "); do case $b in zoi) printf " -p zoi-rs" ;; zoi-mini) printf " -p zoi-mini" ;; zoid) printf " -p zoi-daemon" ;; zoios-installer) printf " -p zoios-installer" ;; zoios-installer-gui) printf " -p zoios-installer-gui" ;; zoi-software-center) printf " -p zoi-software-center" ;; all) printf " -p zoi-rs -p zoi-mini -p zoi-daemon -p zoios-installer" ;; esac; done', WITH_BIN)
 
 BINDIR := env("BINDIR", PREFIX + "/bin")
 MANDIR := env("MANDIR", PREFIX + "/share/man")
@@ -29,9 +29,11 @@ MINI_NAME := "zoi-mini"
 DAEMON_NAME := "zoid"
 INSTALLER_NAME := "zoios-installer"
 GUI_NAME := "zoios-installer-gui"
-# The graphical installer is checked, linted and tested with the workspace,
-# but is not a Zoi release binary (distributions package it themselves): `all`
-# leaves it out, and the gui-* recipes build, run, lint and test it alone.
+CENTER_NAME := "zoi-software-center"
+# The graphical installer and the Software Center are checked, linted and tested
+# with the workspace, but are not Zoi release binaries (distributions package
+# them themselves): `all` leaves them out, and the gui-* and center-* recipes
+# build, run, lint and test them alone.
 # The checkout's commit from git; outside a git checkout (a source tarball),
 # `ZOI_COMMIT_HASH`, else the `COMMIT` file the release tarball ships. Git
 # comes first so a stale exported variable cannot mislabel a build.
@@ -43,11 +45,13 @@ MINI_SRC_BIN := "target/" + PROFILE + "/" + MINI_NAME + EXE_EXT
 DAEMON_SRC_BIN := "target/" + PROFILE + "/" + DAEMON_NAME + EXE_EXT
 INSTALLER_SRC_BIN := "target/" + PROFILE + "/" + INSTALLER_NAME + EXE_EXT
 GUI_SRC_BIN := "target/" + PROFILE + "/" + GUI_NAME + EXE_EXT
+CENTER_SRC_BIN := "target/" + PROFILE + "/" + CENTER_NAME + EXE_EXT
 DEBUG_SRC_BIN := "target/debug/" + NAME + EXE_EXT
 MINI_DEBUG_SRC_BIN := "target/debug/" + MINI_NAME + EXE_EXT
 DAEMON_DEBUG_SRC_BIN := "target/debug/" + DAEMON_NAME + EXE_EXT
 INSTALLER_DEBUG_SRC_BIN := "target/debug/" + INSTALLER_NAME + EXE_EXT
 GUI_DEBUG_SRC_BIN := "target/debug/" + GUI_NAME + EXE_EXT
+CENTER_DEBUG_SRC_BIN := "target/debug/" + CENTER_NAME + EXE_EXT
 
 export RUSTFLAGS := "-Dwarnings"
 export RUST_BACKTRACE := "1"
@@ -94,6 +98,10 @@ dev:
     @if [[ ",{{ WITH_BIN }}," == *",zoios-installer-gui,"* ]]; then \
         cp -f "{{ GUI_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ GUI_NAME }}"; \
         echo "ZoiOS graphical installer (debug) copied to {{ DEV_BINDIR }}/{{ GUI_NAME }}"; \
+    fi
+    @if [[ ",{{ WITH_BIN }}," == *",zoi-software-center,"* ]]; then \
+        cp -f "{{ CENTER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"; \
+        echo "Software Center (debug) copied to {{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"; \
     fi
     @echo "Build complete for {{ OS_NAME }} ({{ ARCH_NAME }})."
 
@@ -149,6 +157,14 @@ install:
     @if [[ ",{{ WITH_BIN }}," == *",zoios-installer-gui,"* ]]; then \
         install -m 755 "{{ GUI_SRC_BIN }}" "{{ BINDIR }}/{{ GUI_NAME }}"; \
         echo "ZoiOS graphical installer installed successfully to {{ BINDIR }}/{{ GUI_NAME }}"; \
+    fi
+    @if [[ ",{{ WITH_BIN }}," == *",zoi-software-center,"* ]]; then \
+        if [ "{{ IS_WINDOWS }}" = "1" ]; then \
+            cp -f "{{ CENTER_SRC_BIN }}" "{{ BINDIR }}/{{ CENTER_NAME }}.exe"; \
+        else \
+            install -m 755 "{{ CENTER_SRC_BIN }}" "{{ BINDIR }}/{{ CENTER_NAME }}"; \
+        fi; \
+        echo "Software Center installed successfully to {{ BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"; \
     fi
     @echo "Make sure '{{ BINDIR }}' is in your PATH."
 
@@ -292,6 +308,25 @@ gui-lint:
 # Run the graphical installer's tests (headless windows; they also save screenshots)
 gui-test:
     @cargo test -p {{ GUI_NAME }} --all-targets --all-features
+
+# Build the Software Center (debug) into DEBUGDIR/bin
+center:
+    @cargo build -p {{ CENTER_NAME }}
+    @mkdir -p "{{ DEV_BINDIR }}"
+    @cp -f "{{ CENTER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"
+    @echo "Software Center (debug) copied to {{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"
+
+# Run the Software Center (debug): it changes this computer when told to
+center-run *args:
+    @cargo run -p {{ CENTER_NAME }} -- {{ args }}
+
+# Run lints on the Software Center
+center-lint:
+    @cargo clippy -p {{ CENTER_NAME }} --all-targets --all-features
+
+# Run the Software Center's tests (headless windows; they also save screenshots)
+center-test:
+    @cargo test -p {{ CENTER_NAME }} --all-targets --all-features
 
 # Bump Zoi version
 bump *args:

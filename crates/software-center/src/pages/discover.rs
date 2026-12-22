@@ -1,0 +1,301 @@
+//! The front page: today's application, the categories, and rows of
+//! software.
+
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _,
+    Window, div, img, linear_color_stop, linear_gradient, px
+};
+
+use crate::app::{SoftwareCenter, View};
+use crate::catalogue::Filter;
+use crate::model::{Category, Kind, Software};
+use crate::pages::loading;
+use crate::palette::Palette;
+use crate::theme;
+use crate::widgets::{
+    Look, button, category_color, category_icon, column, grid, heading, link,
+    panel, row, text, well
+};
+
+/// How tall today's application is.
+const HERO: f32 = 256.;
+
+impl SoftwareCenter {
+    /// Today's application, tinted with the colours of its first screenshot.
+    fn render_featured(
+        &self,
+        software: &Software,
+        window: &Window,
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        let shot = &software.screenshots.first()?.picture;
+        self.pictures
+            .update(cx, |pictures, cx| pictures.want(shot, true, cx));
+        let pictures = self.pictures.read(cx);
+        let file = pictures.path(shot);
+        let palette = pictures.palette(shot).unwrap_or(Palette::NEUTRAL);
+        let dark = theme::is_dark();
+        let (start, end) = palette.card(dark);
+        let (button_color, label_color) = palette.button(dark);
+        let source = software.source.clone();
+        let width = Self::page_width(window);
+        let words = (width * 0.43).min(470.);
+        Some(
+            div()
+                .id("featured")
+                .relative()
+                .w_full()
+                .h(px(HERO))
+                .overflow_hidden()
+                .rounded(px(14.))
+                .bg(linear_gradient(
+                    100.,
+                    linear_color_stop(start, 0.),
+                    linear_color_stop(end, 0.8)
+                ))
+                .child(
+                    column()
+                        .w(px(words))
+                        .h_full()
+                        .pl(px(32.))
+                        .justify_center()
+                        .child(
+                            text("Today's app", 14., palette.accent(dark))
+                                .font_weight(theme::medium())
+                                .mb(px(10.))
+                        )
+                        .child(
+                            row()
+                                .gap(px(13.))
+                                .child(self.icon_of(software, 42., cx))
+                                .child(
+                                    heading(software.title.clone(), 29.)
+                                        .min_w_0()
+                                        .truncate()
+                                )
+                        )
+                        .child(
+                            text(
+                                software.summary.clone(),
+                                15.5,
+                                theme::hero_text(dark)
+                            )
+                            .mt(px(11.))
+                            .mb(px(20.))
+                            .line_clamp(2)
+                            .text_ellipsis()
+                        )
+                        .child(
+                            row().child(
+                                button(
+                                    "featured-view",
+                                    format!("View {}", software.title),
+                                    Look::Tinted(button_color, label_color)
+                                )
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.go(
+                                            View::Details(source.clone()),
+                                            cx
+                                        );
+                                    })
+                                )
+                            )
+                        )
+                )
+                .when_some(file, |hero, file| {
+                    hero.child(
+                        img(file)
+                            .absolute()
+                            .left(px(words + 34.))
+                            .top(px(28.))
+                            .w(px((width - words - 34.) * 1.12))
+                            .rounded(px(10.))
+                            .shadow_xl()
+                    )
+                })
+                .test_support()
+                .into_any_element()
+        )
+    }
+
+    /// The categories with anything in them, as many as fit.
+    fn render_categories(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let Some(catalogue) = self.catalogue.ready() else {
+            return div().into_any_element();
+        };
+        let columns = match Self::page_width(window) {
+            w if w < 700. => 4,
+            w if w < 1150. => 6,
+            _ => 9
+        };
+        let present: Vec<Category> = Category::ALL
+            .into_iter()
+            .filter(|category| {
+                catalogue
+                    .all()
+                    .iter()
+                    .any(|s| s.categories.contains(category))
+            })
+            .take(columns)
+            .collect();
+        let items = present
+            .iter()
+            .map(|category| {
+                let category = *category;
+                panel()
+                    .id(SharedString::from(format!(
+                        "category-{}",
+                        category.id()
+                    )))
+                    .role(Role::Link)
+                    .aria_label(category.title())
+                    .h(px(50.))
+                    .px(px(9.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(9.))
+                    .rounded(px(10.))
+                    .text_size(px(13.5))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme::ink(0.16)))
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_color(theme::link()))
+                    .child(well(
+                        category_icon(category),
+                        32.,
+                        category_color(category)
+                    ))
+                    .child(div().min_w_0().truncate().child(category.title()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go(View::Category(category), cx);
+                    }))
+                    .test_support()
+                    .into_any_element()
+            })
+            .collect();
+        grid(present.len().max(1), 10., items).into_any_element()
+    }
+
+    /// A heading over cards, with a link to more of the same.
+    fn render_row(
+        &self,
+        title: &str,
+        software: &[&Software],
+        more: Option<Kind>,
+        window: &Window,
+        cx: &mut Context<Self>
+    ) -> Option<AnyElement> {
+        if software.is_empty() {
+            return None;
+        }
+        let cards = software.iter().map(|s| self.card(s, cx)).collect();
+        Some(
+            column()
+                .gap(px(11.))
+                .child(
+                    row()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(heading(title.to_string(), 18.))
+                        )
+                        .when_some(more, |r, kind| {
+                            r.child(
+                                link(
+                                    SharedString::from(format!("all-{title}")),
+                                    "See all"
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.go(View::Browse(kind), cx);
+                                }))
+                                .test_support()
+                            )
+                        })
+                )
+                .child(grid(Self::card_columns(window), 10., cards))
+                .into_any_element()
+        )
+    }
+
+    /// The rows the distribution chose, or the first of each kind.
+    fn render_rows(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>
+    ) -> Vec<AnyElement> {
+        let Some(catalogue) = self.catalogue.ready() else {
+            return Vec::new();
+        };
+        let columns = Self::card_columns(window);
+        let chosen: Vec<(String, Vec<&Software>)> = self
+            .options
+            .config
+            .sections
+            .iter()
+            .map(|section| {
+                let packages = section
+                    .packages
+                    .iter()
+                    .filter_map(|name| catalogue.named(name))
+                    .collect();
+                (section.title.clone(), packages)
+            })
+            .collect();
+        if chosen.iter().any(|(_, packages)| !packages.is_empty()) {
+            return chosen
+                .iter()
+                .filter_map(|(title, packages)| {
+                    let kind = packages.first()?.kind;
+                    let more =
+                        packages.iter().all(|s| s.kind == kind).then_some(kind);
+                    self.render_row(title, packages, more, window, cx)
+                })
+                .collect();
+        }
+        [("Apps", Kind::App, 2), ("For your terminal", Kind::Tool, 3)]
+            .into_iter()
+            .filter_map(|(title, kind, lines)| {
+                let mut found = catalogue.browse(Filter {
+                    kind: Some(kind),
+                    ..Filter::default()
+                });
+                // What says what it is for is more likely to be looked for.
+                found.sort_by_key(|s| s.categories.is_empty());
+                found.truncate(columns * lines);
+                self.render_row(title, &found, Some(kind), window, cx)
+            })
+            .collect()
+    }
+
+    /// The front page.
+    pub fn render_discover(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        if self.catalogue.ready().is_none() {
+            return loading("Reading what is on offer…");
+        }
+        let featured = self
+            .featured()
+            .cloned()
+            .and_then(|s| self.render_featured(&s, window, cx));
+        column()
+            .gap(px(20.))
+            .map(|page| match featured {
+                Some(card) => page.child(card),
+                None => page.child(heading("Discover", 29.).mt(px(4.)))
+            })
+            .child(self.render_categories(window, cx))
+            .children(self.render_rows(window, cx))
+            .into_any_element()
+    }
+}

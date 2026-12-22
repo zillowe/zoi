@@ -1,0 +1,27 @@
+# How a distribution sets up Zoi's Software Center. Ship it as
+# /usr/share/zoi-software-center/config.yaml; an administrator's
+# /etc/zoi-software-center/config.yaml is used instead when there is one.
+# Every setting is optional.
+
+# What it is called.
+name: Software Center
+
+# Shown under the name.
+distribution: Example Linux
+
+# A PNG or SVG beside the name.
+logo: /usr/share/pixmaps/example-logo.svg
+
+# The front page features one application a day. Without this list, every one
+# that has a screenshot gets its turn.
+featured:
+  - inkscape
+  - krita
+  - okular
+
+# The rows of the front page: packages by name, or by repository and name.
+sections:
+  - title: Good to have
+    packages: [obs-studio, libreoffice, gimp, main/kdenlive]
+  - title: For your terminal
+    packages: [btop, neovim, kitty]

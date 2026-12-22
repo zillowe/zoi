@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.zillowe.SoftwareCenter</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Software Center</name>
+  <summary>Find, install, update and undo software with Zoi</summary>
+  <description>
+    <p>
+      Software Center shows the software of your Zoi registries with its
+      screenshots and description, installs it for you or for everyone, keeps
+      it up to date, and can undo any change afterwards.
+    </p>
+    <p>
+      On ZoiOS distributions such as Parlex Linux it also sets the computer
+      up: what you install and change is written to system.lua and home.lua,
+      so they always describe the machine.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.zillowe.SoftwareCenter.desktop</launchable>
+  <url type="homepage">https://zillowe.qzz.io/zds/zoi</url>
+  <url type="vcs-browser">https://gitlab.com/zillowe/zillwen/zusty/zoi</url>
+  <developer id="org.zillowe">
+    <name>Zillowe Foundation</name>
+  </developer>
+  <categories>
+    <category>System</category>
+    <category>PackageManager</category>
+  </categories>
+  <keywords>
+    <keyword>software</keyword>
+    <keyword>package</keyword>
+    <keyword>update</keyword>
+  </keywords>
+  <provides>
+    <binary>zoi-software-center</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <content_rating type="oars-1.1"/>
+</component>

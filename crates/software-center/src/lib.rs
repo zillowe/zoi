@@ -1,0 +1,185 @@
+//! Zoi's Software Center: applications, terminal tools and libraries from
+//! Zoi's registries, for the whole system or only for the user.
+//!
+//! It shows what recipes and applications say about themselves
+//! (screenshots, long descriptions, icons), installs, updates and removes
+//! through the `zoi` command, and lists every change so it can be undone. A
+//! distribution gives it its name, its logo and what it features in a
+//! configuration file (see [`config`]).
+
+pub mod app;
+pub mod appstream;
+pub mod catalogue;
+pub mod config;
+pub mod form;
+pub mod launch;
+pub mod machine;
+pub mod model;
+pub mod pages;
+pub mod palette;
+pub mod pictures;
+pub mod questions;
+pub mod settings;
+pub mod testing;
+pub mod theme;
+pub mod widgets;
+pub mod zoi;
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result};
+use clap::Parser;
+use gpui_kit::component::TitleBar;
+use gpui_kit::{
+    AppContext as _, Bounds, WindowBounds, WindowDecorations, WindowOptions,
+    px, size
+};
+
+use crate::app::{Options, SoftwareCenter};
+use crate::config::Config;
+
+/// The Lucide icons drawn here (the component library embeds only its own).
+mod icons {
+    #![allow(missing_docs, clippy::missing_docs_in_private_items)]
+    gpui_kit::assets::icon_assets!(
+        pub CenterIcons,
+        [
+            AppWindow,
+            ArrowLeft,
+            ArrowRight,
+            Camera,
+            Check,
+            ChevronRight,
+            CodeXml,
+            Compass,
+            Cpu,
+            Download,
+            FileText,
+            Gamepad2,
+            Globe,
+            GraduationCap,
+            LayoutGrid,
+            House,
+            LoaderCircle,
+            Monitor,
+            Package,
+            Paintbrush,
+            Play,
+            Power,
+            RefreshCw,
+            RotateCcwClock,
+            Search,
+            ShieldCheck,
+            SlidersHorizontal,
+            Terminal,
+            TriangleAlert,
+            User,
+            Users,
+            Wrench
+        ]
+    );
+}
+
+pub use icons::CenterIcons;
+
+/// The icons: those drawn here, then the component library's.
+pub const ASSETS: napled::MoreAssets<CenterIcons> =
+    napled::MoreAssets(CenterIcons);
+
+/// Find, install, update and undo software with Zoi
+#[derive(Parser, Debug, Clone)]
+#[command(name = "zoi-software-center", version, about, long_about = None)]
+pub struct Args {
+    /// A package to show, as repository/name or name
+    #[arg(value_name = "PACKAGE")]
+    pub package: Option<String>,
+
+    /// Show the updates
+    #[arg(long, conflicts_with = "package")]
+    pub updates: bool,
+
+    /// The distribution's set-up (default:
+    /// /etc/zoi-software-center/config.yaml, else
+    /// /usr/share/zoi-software-center/config.yaml)
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>
+}
+
+/// The window's application ID (Wayland `app_id`, X11 `WM_CLASS`): the name
+/// of the desktop entry in `data/`.
+pub const APP_ID: &str = "org.zillowe.SoftwareCenter";
+
+/// Today, in days since 1970-01-01 where the user is.
+fn today() -> u64 {
+    let local = jiff::ZonedDateTime::now();
+    let offset = i64::from(local.offset().seconds());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or_default());
+    u64::try_from((now + offset).div_euclid(86_400)).unwrap_or_default()
+}
+
+/// How a window for real use is started.
+///
+/// # Errors
+///
+/// Returns an error if the set-up cannot be read or the user has no home.
+pub fn options(args: &Args) -> Result<Options> {
+    let config = Config::load(args.config.as_deref())?;
+    Ok(Options {
+        config,
+        cache: dirs::cache_dir()
+            .context("there is no directory for cached files")?
+            .join("zoi-software-center"),
+        settings: dirs::config_dir()
+            .map(|dir| dir.join("zoi-software-center/settings.json")),
+        day: today(),
+        live: true,
+        snapshots: std::path::Path::new(zoi_system::snapshot::SNAPSHOTS_DIR)
+            .is_dir()
+    })
+}
+
+/// Opens the window and runs until it is closed.
+///
+/// # Errors
+///
+/// Returns an error if the set-up cannot be read.
+pub fn run(args: &Args) -> Result<()> {
+    let options = options(args)?;
+    let title = options.config.name.clone();
+    let args = args.clone();
+    gpui_kit::application().with_assets(ASSETS).run(move |cx| {
+        theme::install(true, cx);
+        let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+        let mut window = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(880.), px(560.))),
+            window_decorations: Some(WindowDecorations::Client),
+            app_id: Some(APP_ID.to_string()),
+            ..TitleBar::window_options()
+        };
+        if let Some(bar) = &mut window.titlebar {
+            bar.title = Some(title.into());
+        }
+        gpui_kit::open_window(window, cx, move |window, cx| {
+            cx.new(|cx| {
+                let mut center = SoftwareCenter::new(options, window, cx);
+                if args.updates {
+                    center.go_top(app::View::Updates, window, cx);
+                }
+                center.wanted = args.package;
+                center
+            })
+        })
+        .detach();
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+    });
+    Ok(())
+}

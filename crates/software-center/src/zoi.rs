@@ -1,0 +1,1220 @@
+//! Everything the Software Center asks of Zoi: what is on offer, installed,
+//! outdated and in its history, and carrying out what the user chose.
+//!
+//! Reading uses Zoi's libraries directly. Changing runs the `zoi` command,
+//! through `pkexec` for the system, so the window itself never runs as
+//! root and does nothing the command line does not.
+
+use std::collections::HashMap;
+use std::fs;
+use std::hash::BuildHasher;
+use std::io::{BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use zoi_core::types::{
+    InstallManifest, InstallReason, Package, PackageType, Registry, Scope,
+    Transaction, TransactionOperation
+};
+use zoi_core::utils;
+
+use crate::appstream::{self, Component};
+use crate::model::{
+    Action, Category, Change, Installed, Kind, Picture, Shot, Software, Update
+};
+
+/// The most changes shown in the history.
+const MAX_CHANGES: usize = 200;
+
+/// A registry software comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// Its handle.
+    pub handle: String,
+    /// The name people see.
+    pub name: String,
+    /// What it is.
+    pub description: String,
+    /// Where it is.
+    pub url: String,
+    /// The repositories in use.
+    pub repos: Vec<String>,
+    /// Whether it is Zoi's main registry, which cannot be removed.
+    pub main: bool,
+    /// How much software they offer.
+    pub count: usize
+}
+
+/// What Zoi knows, read at once.
+#[derive(Debug, Clone, Default)]
+pub struct Knowledge {
+    /// The software on offer.
+    pub software: Vec<Software>,
+    /// Where it comes from.
+    pub sources: Vec<Source>
+}
+
+/// The registries Zoi uses.
+fn registries() -> (Vec<Registry>, Vec<String>) {
+    let config = zoi_core::config::read_config().unwrap_or_default();
+    let registries = config
+        .default_registry
+        .into_iter()
+        .chain(config.added_registries)
+        .filter(|r| !r.handle.is_empty())
+        .collect();
+    (registries, config.repos)
+}
+
+/// Whether `repo` is one of the `active` repositories or inside one.
+fn repo_is_active(repo: &str, active: &[String]) -> bool {
+    active.iter().any(|a| {
+        repo == a
+            || repo
+                .strip_prefix(a.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Whether `package` can be installed on `platform` (`linux-amd64`). One
+/// that does not say is for every platform.
+fn supports(package: &Package, platform: &str) -> bool {
+    // Extensions of Zoi and collections name none.
+    package.types.is_empty()
+        || package.platforms.as_ref().is_none_or(|all| {
+            all.is_empty() || utils::is_platform_compatible(platform, all)
+        })
+}
+
+/// Reads what is on offer and installed. `cache` is where the application
+/// catalogues of registries go when the system has none.
+///
+/// # Errors
+///
+/// Returns an error if no registry could be read.
+pub fn read(cache: &Path) -> Result<Knowledge> {
+    let (registries, active) = registries();
+    if registries.is_empty() {
+        bail!("Zoi has no registry set up.");
+    }
+    let installed =
+        zoi_resolver::local::get_installed_packages().unwrap_or_default();
+    let mut knowledge = Knowledge::default();
+    let mut failure = None;
+    let platform = utils::get_platform().unwrap_or_default();
+    for registry in &registries {
+        let entries = match zoi_db::list_index_entries(&registry.handle) {
+            Ok(entries) => entries,
+            Err(e) => {
+                failure = Some(e);
+                continue;
+            }
+        };
+        let mut components: HashMap<String, Component> =
+            components(&registry.handle, cache)
+                .into_iter()
+                .map(|c| (c.package.clone(), c))
+                .collect();
+        let before = knowledge.software.len();
+        for entry in entries {
+            if !repo_is_active(&entry.package.repo, &active)
+                || !supports(&entry.package, &platform)
+                || entry.package.package_type == PackageType::Extension
+            {
+                continue;
+            }
+            let own = components.remove(&entry.package.name);
+            // Applications a split package ships in a sub-package of
+            // their own are listed by themselves.
+            for sub in entry.package.sub_packages.iter().flatten() {
+                let name = format!("{}:{sub}", entry.package.name);
+                if let Some(component) = components.remove(&name) {
+                    knowledge.software.push(software(
+                        &entry.package,
+                        Some(sub),
+                        None,
+                        Some(component),
+                        &registry.handle,
+                        &installed
+                    ));
+                }
+            }
+            knowledge.software.push(software(
+                &entry.package,
+                None,
+                entry.sizes,
+                own,
+                &registry.handle,
+                &installed
+            ));
+        }
+        knowledge.sources.push(Source {
+            handle: registry.handle.clone(),
+            name: registry
+                .name
+                .clone()
+                .unwrap_or_else(|| registry.handle.clone()),
+            description: registry.description.clone().unwrap_or_default(),
+            url: registry.url.clone(),
+            repos: active.clone(),
+            main: knowledge.sources.is_empty(),
+            count: knowledge.software.len() - before
+        });
+    }
+    if knowledge.sources.is_empty()
+        && let Some(e) = failure
+    {
+        return Err(e);
+    }
+    Ok(knowledge)
+}
+
+/// The applications in the catalogue of the registry `handle`: the
+/// system's, which `zoi sync` installs as root, else one fetched into
+/// `cache`. None when the registry publishes none.
+fn components(handle: &str, cache: &Path) -> Vec<Component> {
+    let system = zoi_sync::appstream::CatalogPaths::new(
+        &zoi_sync::appstream::system_root(),
+        handle
+    );
+    let paths = if system.xml.is_file() {
+        system
+    } else {
+        let root = cache.join("catalogues");
+        // The registry's files are next to its database.
+        if let (Ok(database), Ok(platform)) =
+            (zoi_db::get_db_path(handle), utils::get_platform())
+        {
+            let tree = database.with_extension("");
+            if let Err(e) = zoi_sync::appstream::install_catalog(
+                handle, &tree, &root, &platform
+            ) {
+                eprintln!("The application catalogue of '{handle}': {e:#}");
+            }
+        }
+        zoi_sync::appstream::CatalogPaths::new(&root, handle)
+    };
+    if !paths.xml.is_file() {
+        return Vec::new();
+    }
+    appstream::read(&paths.xml, &paths.icons).unwrap_or_else(|e| {
+        eprintln!("The application catalogue of '{handle}': {e:#}");
+        Vec::new()
+    })
+}
+
+/// What Zoi names a package by.
+fn source(registry: &str, repo: &str, name: &str, sub: Option<&str>) -> String {
+    let sub = sub.map_or_else(String::new, |s| format!(":{s}"));
+    format!("#{registry}@{repo}/{name}{sub}")
+}
+
+/// An `https://` URL as a picture.
+fn picture(url: &str) -> Option<Picture> {
+    url.starts_with("https://")
+        .then(|| Picture::Url(url.to_string()))
+}
+
+/// The software `package` (or its sub-package `sub`) is: what the recipe
+/// says first, then what the application's `component` says.
+fn software(
+    package: &Package,
+    sub: Option<&String>,
+    sizes: Option<(u64, u64)>,
+    component: Option<Component>,
+    registry: &str,
+    installed: &[InstallManifest]
+) -> Software {
+    // What the recipe says is about the package as a whole.
+    let own = sub.is_none();
+    let recipe = |value: &Option<String>| value.clone().filter(|_| own);
+    let kind = kind_of(package, component.as_ref());
+    let mut categories: Vec<Category> = package
+        .categories
+        .iter()
+        .filter_map(|c| Category::from_id(c))
+        .collect();
+    if categories.is_empty() {
+        categories = component
+            .as_ref()
+            .map(|c| c.categories.clone())
+            .unwrap_or_default();
+    }
+    if categories.is_empty() && kind != Kind::Library {
+        categories = categories_from_tags(&package.tags);
+    }
+    let mut screenshots: Vec<Shot> = package
+        .screenshots
+        .iter()
+        .filter(|_| own)
+        .filter_map(|s| {
+            Some(Shot {
+                picture: picture(&s.url)?,
+                caption: s.caption.clone()
+            })
+        })
+        .collect();
+    let mut tags = package.tags.clone();
+    let mut title = recipe(&package.title);
+    let mut description = recipe(&package.long_description);
+    let mut icon = recipe(&package.icon).as_deref().and_then(picture);
+    let mut summary = package.description.clone();
+    let mut author = package.author.as_ref().map(|a| a.name.clone());
+    let mut website = package.website.clone();
+    let mut launch = None;
+    if let Some(component) = component {
+        launch = component.launch;
+        if screenshots.is_empty() {
+            screenshots = component.screenshots;
+        }
+        if !component.summary.is_empty() {
+            summary = component.summary;
+        }
+        title = title.or(Some(component.title));
+        description = description.or(Some(component.description));
+        icon = icon.or(component.icon);
+        author = component.author.or(author);
+        website = website.or(component.website);
+        tags.extend(component.keywords);
+    }
+    let main: Vec<&str> = match sub {
+        Some(sub) => vec![sub.as_str()],
+        None => package
+            .main_subs
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect()
+    };
+    let mut copies: Vec<Installed> = Vec::new();
+    for manifest in installed.iter().filter(|m| {
+        m.name == package.name
+            && m.repo == package.repo
+            && m.registry_handle == registry
+            && m.sub_package.as_deref().is_none_or(|s| main.contains(&s))
+    }) {
+        // One entry per scope, whichever of its main parts comes first.
+        if !copies.iter().any(|c| c.scope == manifest.scope) {
+            copies.push(Installed {
+                version: manifest.version.clone(),
+                scope: manifest.scope,
+                direct: matches!(manifest.reason, InstallReason::Direct)
+            });
+        }
+    }
+    let scopes = sub
+        .and_then(|s| package.sub_scopes.as_ref()?.get(s).cloned())
+        .or_else(|| package.scopes.clone())
+        .unwrap_or_else(|| vec![package.scope]);
+    Software {
+        source: source(
+            registry,
+            &package.repo,
+            &package.name,
+            sub.map(String::as_str)
+        ),
+        name: package.name.clone(),
+        title: title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| package.name.clone()),
+        description: description
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| summary.clone()),
+        summary,
+        icon,
+        screenshots,
+        categories,
+        kind,
+        version: package.version.clone().unwrap_or_default(),
+        license: package.license.clone(),
+        website,
+        code: Some(package.git.clone()).filter(|g| !g.is_empty()),
+        author,
+        registry: registry.to_string(),
+        repo: package.repo.clone(),
+        scopes,
+        download_size: sizes.map(|(down, _)| down).filter(|n| *n > 0),
+        installed_size: sizes.map(|(_, size)| size).filter(|n| *n > 0),
+        tags,
+        launch,
+        installed: copies
+    }
+}
+
+/// What sort of software a package is.
+fn kind_of(package: &Package, component: Option<&Component>) -> Kind {
+    if package.package_type == PackageType::App
+        || component.is_some_and(|c| c.graphical)
+    {
+        return Kind::App;
+    }
+    let tagged = |tag: &str| package.tags.iter().any(|t| t == tag);
+    let commands = package.bins.as_ref().is_some_and(|b| !b.is_empty());
+    if component.is_some()
+        || (commands && (tagged("cli") || tagged("tui") || !tagged("library")))
+    {
+        return Kind::Tool;
+    }
+    Kind::Library
+}
+
+/// The categories a tool's tags put it in, when its recipe names none.
+fn categories_from_tags(tags: &[String]) -> Vec<Category> {
+    let mut found = Vec::new();
+    for tag in tags {
+        let category = match tag.as_str() {
+            "audio" | "video" | "media" | "music" => Category::Media,
+            "build-tool" | "compiler" | "debug" | "editor" | "git"
+            | "interpreter" | "language" | "linter" | "vcs" => {
+                Category::Develop
+            }
+            "browser" | "dns" | "http" | "mail" | "networking" | "ssh" => {
+                Category::Internet
+            }
+            "game" | "games" => Category::Games,
+            "math" | "science" => Category::Education,
+            "graphics" | "image" => Category::Create,
+            "boot" | "filesystem" | "hardware" | "kernel" | "monitoring"
+            | "process" | "storage" | "system" | "system-monitor" => {
+                Category::System
+            }
+            "archive" | "compression" | "shell" | "terminal" | "text" => {
+                Category::Utilities
+            }
+            _ => continue
+        };
+        if !found.contains(&category) {
+            found.push(category);
+        }
+    }
+    found
+}
+
+/// The `zoi` command: `$ZOI`, else the one on `PATH`, by its full path since
+/// `pkexec` looks in fewer places.
+#[must_use]
+pub fn command() -> PathBuf {
+    if let Some(zoi) = std::env::var_os("ZOI").filter(|z| !z.is_empty()) {
+        return PathBuf::from(zoi);
+    }
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(format!("zoi{}", std::env::consts::EXE_SUFFIX)))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("zoi"))
+}
+
+/// What is outdated, the system's first.
+///
+/// # Errors
+///
+/// Returns an error if Zoi cannot tell.
+pub fn updates(software: &[Software]) -> Result<Vec<Update>> {
+    let mut all = Vec::new();
+    for scope in [Scope::System, Scope::User] {
+        let output = Command::new(command())
+            .args(["update", "--all", "--dry-run", "--plan-json", "--scope"])
+            .arg(crate::model::scope_name(scope))
+            .stdin(Stdio::null())
+            .output()
+            .context("Zoi could not be started")?;
+        if !output.status.success() {
+            bail!("{}", last_error(&String::from_utf8_lossy(&output.stderr)));
+        }
+        all.extend(parse_updates(
+            &String::from_utf8_lossy(&output.stdout),
+            scope,
+            software
+        )?);
+    }
+    Ok(all)
+}
+
+/// Reads the plan `zoi update --plan-json` prints.
+///
+/// # Errors
+///
+/// Returns an error if there is no plan in `text`.
+pub fn parse_updates(
+    text: &str,
+    scope: Scope,
+    software: &[Software]
+) -> Result<Vec<Update>> {
+    // Anything Zoi says before the plan is not part of it.
+    let start = text
+        .find('{')
+        .ok_or_else(|| anyhow!("Zoi gave no list of updates."))?;
+    let plan: serde_json::Value = serde_json::Deserializer::from_str(
+        text.get(start..).unwrap_or_default()
+    )
+    .into_iter()
+    .next()
+    .ok_or_else(|| anyhow!("Zoi gave no list of updates."))??;
+    let titles: HashMap<&str, &str> = software
+        .iter()
+        .map(|s| (s.source.as_str(), s.title.as_str()))
+        .collect();
+    let packages = plan
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    Ok(packages
+        .iter()
+        .filter_map(|package| {
+            let field = |name: &str| {
+                package
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            };
+            let number = |name: &str| {
+                package.get(name).and_then(serde_json::Value::as_u64)
+            };
+            let source = field("source")?;
+            let name = field("name")?;
+            let title = titles.get(source.as_str()).map_or_else(
+                || {
+                    field("sub_package")
+                        .map_or(name.clone(), |sub| format!("{name} ({sub})"))
+                },
+                |t| (*t).to_string()
+            );
+            Some(Update {
+                source,
+                title,
+                from: field("from_version")?,
+                to: field("to_version")?,
+                download_size: number("download_bytes").unwrap_or_default(),
+                scope,
+                security: number("advisories_old") > number("advisories_new")
+            })
+        })
+        .collect())
+}
+
+/// The changes made to the system and by the user, the latest first.
+#[must_use]
+pub fn history(software: &[Software]) -> Vec<Change> {
+    let titles: HashMap<(&str, &str), &str> = software
+        .iter()
+        .map(|s| ((s.repo.as_str(), s.name.as_str()), s.title.as_str()))
+        .collect();
+    let snapshots = snapshots(Path::new(zoi_system::snapshot::SNAPSHOTS_DIR));
+    let system = utils::get_system_state_dir();
+    let mut changes = read_changes(&system, Scope::System, &titles);
+    if let Ok(user) = utils::get_user_state_dir()
+        && user != system
+    {
+        changes.extend(read_changes(&user, Scope::User, &titles));
+    }
+    for change in &mut changes {
+        change.snapshot = snapshots.get(&change.id).copied();
+        if change.snapshot.is_some() {
+            if !change.detail.is_empty() {
+                change.detail.push_str(". ");
+            }
+            change.detail.push_str("Snapshot kept: before this change");
+        }
+    }
+    changes.sort_by(|a, b| b.time.cmp(&a.time));
+    changes.truncate(MAX_CHANGES);
+    changes
+}
+
+/// The transactions recorded in `state`. A system transaction made by the
+/// user (who asked for the password) is in the user's records.
+fn read_changes(
+    state: &Path,
+    scope: Scope,
+    titles: &HashMap<(&str, &str), &str>
+) -> Vec<Change> {
+    let root = state.join("transactions");
+    let mut changes = Vec::new();
+    for dir in [root.join("history"), root] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Some(transaction) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Transaction>(&t).ok())
+            else {
+                continue;
+            };
+            changes.extend(describe(&transaction, scope, titles));
+        }
+    }
+    changes
+}
+
+/// What a transaction did, in words; `None` when it did nothing.
+#[must_use]
+pub fn describe<S: BuildHasher>(
+    transaction: &Transaction,
+    scope: Scope,
+    titles: &HashMap<(&str, &str), &str, S>
+) -> Option<Change> {
+    let title_of = |m: &InstallManifest| {
+        titles
+            .get(&(m.repo.as_str(), m.name.as_str()))
+            .map_or_else(|| m.name.clone(), |t| (*t).to_string())
+    };
+    let mut installed = Vec::new();
+    let mut removed = Vec::new();
+    let mut upgraded = Vec::new();
+    let mut system = scope == Scope::System;
+    for operation in &transaction.operations {
+        let manifest = match operation {
+            TransactionOperation::Install { manifest } => {
+                installed.push(&**manifest);
+                manifest
+            }
+            TransactionOperation::Uninstall { manifest } => {
+                removed.push(&**manifest);
+                manifest
+            }
+            TransactionOperation::Upgrade {
+                old_manifest,
+                new_manifest
+            } => {
+                upgraded.push((old_manifest, new_manifest));
+                new_manifest
+            }
+        };
+        system |= manifest.scope == Scope::System;
+    }
+    // Named after what the user asked for; the rest came with it.
+    let sentence = |verb: &str, all: &[&InstallManifest], rest: &str| {
+        let asked: Vec<_> = all
+            .iter()
+            .filter(|m| matches!(m.reason, InstallReason::Direct))
+            .collect();
+        let named = asked.first().copied().or_else(|| all.last())?;
+        let others = asked.len().saturating_sub(1);
+        let with = all.len() - asked.len().max(1);
+        let title = match others {
+            0 => format!("{verb} {}", title_of(named)),
+            1 => format!("{verb} {} and 1 more", title_of(named)),
+            n => format!("{verb} {} and {n} more", title_of(named))
+        };
+        let detail = match with {
+            0 => named.version.clone(),
+            1 => format!("With 1 package {rest}"),
+            n => format!("With {n} packages {rest}")
+        };
+        Some((title, detail))
+    };
+    let (title, detail) = if let [(old, new)] = upgraded.as_slice() {
+        (
+            format!("Updated {}", title_of(new)),
+            format!("{} to {}", old.version, new.version)
+        )
+    } else if !upgraded.is_empty() {
+        let mut names: Vec<_> =
+            upgraded.iter().map(|(_, new)| title_of(new)).collect();
+        names.dedup();
+        let shown = names.len().min(3);
+        let mut detail = names.get(..shown).unwrap_or_default().join(", ");
+        if names.len() > shown {
+            detail.push_str(" and others");
+        }
+        (format!("Updated {} packages", upgraded.len()), detail)
+    } else if installed.is_empty() {
+        let all: Vec<_> = removed.clone();
+        sentence("Removed", &all, "nothing else used")?
+    } else {
+        let all: Vec<_> = installed.clone();
+        sentence("Installed", &all, "it needs")?
+    };
+    Some(Change {
+        id: transaction.id.clone(),
+        time: transaction.start_time.clone(),
+        title,
+        detail,
+        scope: if system { Scope::System } else { Scope::User },
+        snapshot: None,
+        undoable: system == (scope == Scope::System)
+    })
+}
+
+/// The snapshots in `dir` by the transactions they were taken before.
+fn snapshots(dir: &Path) -> HashMap<String, u32> {
+    let mut found = HashMap::new();
+    for path in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Some(info) = fs::read_to_string(path.path().join("info.json"))
+            .ok()
+            .and_then(|text| {
+                serde_json::from_str::<zoi_system::snapshot::SnapshotInfo>(
+                    &text
+                )
+                .ok()
+            })
+        else {
+            continue;
+        };
+        // One change can make several transactions: the snapshot is from
+        // before the first.
+        if let Some(first) = info.transactions.first() {
+            found.insert(first.clone(), info.number);
+        }
+    }
+    found
+}
+
+/// The systems the Software Center runs on, by how each asks for the
+/// administrator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// Linux, with polkit's `pkexec`.
+    Linux,
+    /// macOS, with `osascript`.
+    Mac,
+    /// Windows, with its own question.
+    Windows
+}
+
+impl Platform {
+    /// The one this is.
+    #[must_use]
+    pub fn this() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Mac
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// Runs the command line it is given as the administrator. Every argument
+/// is quoted by `AppleScript` itself.
+const MAC_SCRIPT: [&str; 7] = [
+    "on run argv",
+    "set line to \"\"",
+    "repeat with word in argv",
+    "set line to line & quoted form of (contents of word) & \" \"",
+    "end repeat",
+    "do shell script line & \"2>&1\" with administrator privileges",
+    "end run"
+];
+
+/// `args` as one Windows command line, quoted as programs split it again.
+fn windows_line(args: &[String]) -> String {
+    let mut line = String::new();
+    for arg in args {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push('"');
+        let mut slashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => slashes += 1,
+                '"' => {
+                    // Those before a quote count double, and one more keeps
+                    // the quote itself.
+                    line.push_str(&"\\".repeat(slashes + 1));
+                    slashes = 0;
+                }
+                _ => slashes = 0
+            }
+            line.push(c);
+        }
+        line.push_str(&"\\".repeat(slashes));
+        line.push('"');
+    }
+    line
+}
+
+/// `text` as a `PowerShell` string nothing in it can end: it takes the
+/// typographic quotes for quotes too.
+fn powershell_string(text: &str) -> String {
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// The commands `action` takes, in order, each with its arguments. Those
+/// for the system ask for the administrator, on Linux and macOS once for
+/// all of them.
+#[must_use]
+pub fn commands(
+    action: &Action,
+    zoi: &Path,
+    system_synced: bool,
+    platform: Platform
+) -> Vec<Vec<String>> {
+    let zoi = zoi.to_string_lossy().into_owned();
+    let mut steps = Vec::new();
+    let system = action.scope() == Scope::System;
+    // Root has its own lists of software, which an update must see fresh and
+    // an install must have at all.
+    let refresh = match action {
+        Action::Update { source: None, .. } => true,
+        Action::Install { .. } => system && !system_synced,
+        _ => false
+    };
+    if refresh {
+        steps.push(
+            Action::Refresh {
+                scope: action.scope()
+            }
+            .arguments(true)
+        );
+    }
+    steps.push(action.arguments(true));
+    if !system {
+        return steps
+            .into_iter()
+            .map(|args| std::iter::once(zoi.clone()).chain(args).collect())
+            .collect();
+    }
+    if platform == Platform::Windows {
+        return steps
+            .into_iter()
+            .map(|args| {
+                let run = format!(
+                    "$p = Start-Process -FilePath {} -ArgumentList {} -Verb \
+                     RunAs -Wait -PassThru -WindowStyle Hidden; exit \
+                     $p.ExitCode",
+                    powershell_string(&zoi),
+                    powershell_string(&windows_line(&args))
+                );
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+                    .map(String::from)
+                    .into_iter()
+                    .chain([run])
+                    .collect()
+            })
+            .collect();
+    }
+    let mut command: Vec<String> = match platform {
+        Platform::Mac => std::iter::once("osascript")
+            .chain(MAC_SCRIPT.iter().flat_map(|line| ["-e", *line]))
+            .map(String::from)
+            .collect(),
+        _ => vec!["pkexec".to_string()]
+    };
+    // The script is fixed; what it runs with comes as its arguments, so
+    // nothing in a package's name can become part of it. `--` cannot be an
+    // argument of a step.
+    command.extend(
+        [
+            "/bin/sh",
+            "-c",
+            if steps.len() > 1 {
+                "zoi=$1; scope=$2; shift 2; \"$zoi\" --yes sync --scope \
+                 \"$scope\" --no-outdated && exec \"$zoi\" \"$@\""
+            } else {
+                "zoi=$1; shift; exec \"$zoi\" \"$@\""
+            },
+            "zoi-software-center"
+        ]
+        .map(String::from)
+    );
+    command.push(zoi);
+    if steps.len() > 1 {
+        command.push("system".into());
+    }
+    command.extend(steps.pop().unwrap_or_default());
+    vec![command]
+}
+
+/// Carries out `action`, giving each line Zoi prints to `line`. Returns the
+/// lines of the last command, without what it printed as warnings.
+///
+/// # Errors
+///
+/// Returns an error saying what went wrong, in Zoi's words when it has any.
+pub fn run(
+    action: &Action,
+    line: &(dyn Fn(String) + Sync)
+) -> Result<Vec<String>> {
+    let (registries, _) = registries();
+    let system_databases = utils::get_system_data_dir().join("pkgs/db");
+    let synced = registries
+        .iter()
+        .all(|r| system_databases.join(format!("{}.db", r.handle)).is_file());
+    let platform = Platform::this();
+    let mut action = action.clone();
+    let mut input = None;
+    let mut kept = None;
+    if let Action::Run(task) = &mut action
+        && let Some(text) = task.input.take()
+    {
+        if task.scope == Scope::System && platform != Platform::Linux {
+            // Only pkexec passes on what a command reads.
+            let mut file = tempfile::NamedTempFile::new()?;
+            std::io::Write::write_all(&mut file, text.as_bytes())?;
+            let path = file.path().to_string_lossy().into_owned();
+            for arg in task.args.iter_mut().filter(|arg| *arg == "-") {
+                arg.clone_from(&path);
+            }
+            kept = Some(file);
+        } else {
+            input = Some(text);
+        }
+    }
+    let mut printed = Vec::new();
+    for command in commands(&action, &command(), synced, platform) {
+        printed = run_command(&command, input.as_deref(), line)?;
+    }
+    drop(kept);
+    Ok(printed)
+}
+
+/// Runs one command that reads `input`, giving each line it prints to
+/// `line`. Returns those that are not warnings.
+fn run_command(
+    argv: &[String],
+    input: Option<&str>,
+    line: &(dyn Fn(String) + Sync)
+) -> Result<Vec<String>> {
+    let (program, arguments) = argv
+        .split_first()
+        .ok_or_else(|| anyhow!("there is nothing to run"))?;
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .env("NO_COLOR", "1")
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        /// Opens no console window for it.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut command,
+            CREATE_NO_WINDOW
+        );
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("{program} could not be started"))?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // All are used at once: a full pipe would stop the command.
+    let (printed, errors) = std::thread::scope(|threads| {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            threads.spawn(move || {
+                // It may stop before it has read everything.
+                let _ = std::io::Write::write_all(&mut stdin, input.as_bytes());
+            });
+        }
+        let printed = threads.spawn(|| {
+            let mut printed = Vec::new();
+            if let Some(stdout) = stdout {
+                each_line(stdout, |text| {
+                    printed.push(text.clone());
+                    line(text);
+                });
+            }
+            printed
+        });
+        let mut errors = String::new();
+        if let Some(stderr) = stderr {
+            each_line(stderr, |text| {
+                errors.push_str(&text);
+                errors.push('\n');
+                line(text);
+            });
+        }
+        (printed.join().unwrap_or_default(), errors)
+    });
+    let status = child.wait()?;
+    if status.success() {
+        return Ok(printed);
+    }
+    match (program.as_str(), status.code()) {
+        // Dismissed, or not allowed.
+        ("pkexec", Some(126)) => bail!("The password was not given."),
+        ("pkexec", Some(127)) => {
+            bail!("You are not allowed to change this system.")
+        }
+        ("osascript", _) if errors.contains("(-128)") => {
+            bail!("The password was not given.")
+        }
+        // Another window ran it, which showed nothing.
+        ("powershell", _) => bail!(
+            "Windows did not allow it, or Zoi could not do it. Run the same \
+             command in an administrator's terminal to see why."
+        ),
+        _ => bail!("{}", last_error(&errors))
+    }
+}
+
+/// Reads `reader` line by line, where a progress bar's carriage return ends
+/// a line too, without colours.
+fn each_line(reader: impl std::io::Read, mut line: impl FnMut(String)) {
+    let mut reader = BufReader::new(reader.take(64 * 1024 * 1024));
+    let mut bytes = Vec::new();
+    while reader
+        .read_until(b'\n', &mut bytes)
+        .is_ok_and(|count| count > 0)
+    {
+        let text = String::from_utf8_lossy(&bytes);
+        for part in text.split(['\r', '\n']) {
+            let part = plain(part);
+            if !part.trim().is_empty() {
+                line(part);
+            }
+        }
+        bytes.clear();
+    }
+}
+
+/// `text` without terminal control sequences.
+#[must_use]
+pub fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            if !c.is_control() || c == '\t' {
+                out.push(c);
+            }
+            continue;
+        }
+        // `ESC [ … letter`; any other sequence is one character long.
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() || c == '~' {
+                    break;
+                }
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// The error in what Zoi printed, without "Error:".
+fn last_error(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(plain)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let start = lines.iter().rposition(|l| l.starts_with("Error:"));
+    let shown = match start {
+        Some(start) => lines.get(start..).unwrap_or_default(),
+        None => lines
+            .get(lines.len().saturating_sub(3)..)
+            .unwrap_or_default()
+    };
+    let text = shown.join("\n");
+    let text = text.strip_prefix("Error:").unwrap_or(&text).trim();
+    if text.is_empty() {
+        "Zoi stopped without saying why.".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_user_install_runs_zoi_alone() {
+        let action = Action::Install {
+            source: "#zoidberg@main/btop".into(),
+            scope: Scope::User,
+            declare: false
+        };
+        assert_eq!(
+            commands(
+                &action,
+                Path::new("/usr/bin/zoi"),
+                false,
+                Platform::Linux
+            ),
+            [[
+                "/usr/bin/zoi",
+                "--yes",
+                "install",
+                "--scope",
+                "user",
+                "#zoidberg@main/btop"
+            ]]
+        );
+        assert_eq!(
+            action.command_line(),
+            "zoi install --scope user #zoidberg@main/btop"
+        );
+    }
+
+    #[test]
+    fn the_system_asks_for_the_password_once() {
+        let action = Action::Update {
+            source: None,
+            scope: Scope::System
+        };
+        let commands =
+            commands(&action, Path::new("/usr/bin/zoi"), true, Platform::Linux);
+        let [command] = commands.as_slice() else {
+            panic!("one command: {commands:?}");
+        };
+        assert_eq!(command.first().map(String::as_str), Some("pkexec"));
+        assert!(command.get(3).is_some_and(|s| s.contains("sync")));
+        assert_eq!(
+            command.get(5..),
+            Some(
+                &[
+                    "/usr/bin/zoi",
+                    "system",
+                    "--yes",
+                    "update",
+                    "--scope",
+                    "system",
+                    "--all"
+                ]
+                .map(String::from)[..]
+            )
+        );
+    }
+
+    #[test]
+    fn a_name_is_never_part_of_the_script() {
+        let action = Action::Install {
+            source: "$(reboot); x".into(),
+            scope: Scope::System,
+            declare: false
+        };
+        for synced in [true, false] {
+            let commands =
+                commands(&action, Path::new("zoi"), synced, Platform::Linux);
+            let command = commands.first().expect("a command");
+            assert!(!command.get(3).is_some_and(|s| s.contains("reboot")));
+            assert_eq!(
+                command.last().map(String::as_str),
+                Some("$(reboot); x")
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_declared_goes_in_its_file() {
+        let action = |scope| Action::Install {
+            source: "@main/kate".into(),
+            scope,
+            declare: true
+        };
+        assert_eq!(
+            action(Scope::System).command_line(),
+            "sudo zoi system add @main/kate"
+        );
+        assert_eq!(
+            action(Scope::User).command_line(),
+            "zoi home add @main/kate"
+        );
+    }
+
+    #[test]
+    fn other_systems_quote_a_name_too() {
+        let action = Action::Install {
+            source: "a' \u{2019}; \"calc\"".into(),
+            scope: Scope::System,
+            declare: false
+        };
+        let zoi = Path::new("zoi");
+        let windows = commands(&action, zoi, true, Platform::Windows);
+        let line = windows.first().and_then(|c| c.last()).expect("a command");
+        assert!(
+            line.contains("\"a'' \u{2019}\u{2019}; \\\"calc\\\"\"'"),
+            "{line}"
+        );
+        let mac = commands(&action, zoi, false, Platform::Mac);
+        let command = mac.first().expect("a command");
+        assert_eq!(command.first().map(String::as_str), Some("osascript"));
+        assert_eq!(command.last(), Some(&"a' \u{2019}; \"calc\"".to_string()));
+        assert!(command.contains(&"sync".to_string()) || command.len() > 18);
+        assert_eq!(windows_line(&["C:\\a b\\".into()]), "\"C:\\a b\\\\\"");
+    }
+
+    #[test]
+    fn a_command_reads_what_it_is_given() {
+        let argv = ["sh", "-c", "echo warning >&2; cat"].map(String::from);
+        assert_eq!(
+            run_command(&argv, Some("one\ntwo\n"), &|_| {}).expect("runs"),
+            ["one", "two"]
+        );
+    }
+
+    #[test]
+    fn a_plan_becomes_updates() {
+        let text = r##"Checking...
+{
+  "schema": "zoi.plan.v1",
+  "packages": [
+    {"source": "#zoidberg@main/okular", "name": "okular",
+     "sub_package": null, "from_version": "26.8.3", "to_version": "26.12.0",
+     "download_bytes": 1000, "advisories_old": 1, "advisories_new": 0},
+    {"source": "#zoidberg@core/gcc:libgcc", "name": "gcc",
+     "sub_package": "libgcc", "from_version": "16.2", "to_version": "16.3",
+     "download_bytes": 20, "advisories_old": 0, "advisories_new": 0}
+  ]
+}
+"##;
+        let updates = parse_updates(
+            text,
+            Scope::System,
+            crate::testing::catalogue().all()
+        )
+        .expect("updates");
+        assert_eq!(updates.len(), 2);
+        let okular = updates.first().expect("okular");
+        assert_eq!(okular.title, "Okular");
+        assert!(okular.security);
+        let gcc = updates.get(1).expect("gcc");
+        assert_eq!(gcc.title, "gcc (libgcc)");
+        assert!(!gcc.security);
+        assert!(parse_updates("", Scope::User, &[]).is_err());
+    }
+
+    #[test]
+    fn what_zoi_prints_is_read_without_colours() {
+        let mut lines = Vec::new();
+        each_line(
+            &b"\x1b[1;34m::\x1b[0m Downloading\r10%\r20%\n\n  done\n"[..],
+            |line| lines.push(line)
+        );
+        assert_eq!(lines, [":: Downloading", "10%", "20%", "  done"]);
+        assert_eq!(
+            last_error("warning\n\u{1b}[31mError:\u{1b}[0m no space\nleft\n"),
+            "no space\nleft"
+        );
+        assert_eq!(last_error(""), "Zoi stopped without saying why.");
+    }
+
+    #[test]
+    fn a_failing_command_says_why() {
+        let argv = ["sh", "-c", "echo one; echo 'Error: broken' >&2; exit 3"]
+            .map(String::from);
+        let lines = std::sync::Mutex::new(Vec::new());
+        let error = run_command(&argv, None, &|line| {
+            lines.lock().expect("lock").push(line);
+        })
+        .expect_err("it fails");
+        assert_eq!(error.to_string(), "broken");
+        assert_eq!(lines.lock().expect("lock").len(), 2);
+    }
+}

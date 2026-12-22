@@ -1,0 +1,491 @@
+//! What the Software Center shows: software, updates and past changes, and
+//! what can be done with them.
+
+use std::path::PathBuf;
+
+use zoi_core::types::Scope;
+
+use crate::form::Target;
+
+/// Where a picture is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Picture {
+    /// A file on this computer.
+    File(PathBuf),
+    /// An `https://` URL, fetched once and kept.
+    Url(String)
+}
+
+/// A screenshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shot {
+    /// The picture.
+    pub picture: Picture,
+    /// What it shows, or nothing.
+    pub caption: String
+}
+
+/// What sort of software something is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// It has a window.
+    App,
+    /// It is used in a terminal.
+    Tool,
+    /// It is there for other software.
+    Library
+}
+
+/// What software is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Category {
+    /// Drawing, photos, 3D.
+    Create,
+    /// Music and video.
+    Media,
+    /// Programming.
+    Develop,
+    /// Browsers, mail, chat.
+    Internet,
+    /// Documents and calculation.
+    Office,
+    /// Games.
+    Games,
+    /// Learning and science.
+    Education,
+    /// Looking after the computer.
+    System,
+    /// Small helpers.
+    Utilities
+}
+
+impl Category {
+    /// Every category, in the order they are shown.
+    pub const ALL: [Self; 9] = [
+        Self::Create,
+        Self::Media,
+        Self::Develop,
+        Self::Internet,
+        Self::Office,
+        Self::System,
+        Self::Games,
+        Self::Education,
+        Self::Utilities
+    ];
+
+    /// The name a recipe's `categories` uses.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Media => "media",
+            Self::Develop => "develop",
+            Self::Internet => "internet",
+            Self::Office => "office",
+            Self::Games => "games",
+            Self::Education => "education",
+            Self::System => "system",
+            Self::Utilities => "utilities"
+        }
+    }
+
+    /// The name people see.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Create => "Create",
+            Self::Media => "Media",
+            Self::Develop => "Develop",
+            Self::Internet => "Internet",
+            Self::Office => "Office",
+            Self::Games => "Games",
+            Self::Education => "Education",
+            Self::System => "System",
+            Self::Utilities => "Utilities"
+        }
+    }
+
+    /// The category a recipe names `id`.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.id() == id)
+    }
+
+    /// The category an `AppStream` (desktop entry) category belongs to.
+    #[must_use]
+    pub fn from_appstream(name: &str) -> Option<Self> {
+        Some(match name {
+            "Graphics" => Self::Create,
+            "AudioVideo" | "Audio" | "Video" => Self::Media,
+            "Development" => Self::Develop,
+            "Network" => Self::Internet,
+            "Office" => Self::Office,
+            "Game" => Self::Games,
+            "Education" | "Science" => Self::Education,
+            "System" | "Settings" => Self::System,
+            "Utility" => Self::Utilities,
+            _ => return None
+        })
+    }
+}
+
+/// How something is installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// The installed version.
+    pub version: String,
+    /// Where it is installed.
+    pub scope: Scope,
+    /// Asked for, not only needed by something else.
+    pub direct: bool
+}
+
+/// A piece of software.
+#[derive(Debug, Clone)]
+pub struct Software {
+    /// What Zoi installs it by: `#registry@repo/name`, with `:sub` for a
+    /// sub-package.
+    pub source: String,
+    /// The package's name.
+    pub name: String,
+    /// The name people see.
+    pub title: String,
+    /// One line about it.
+    pub summary: String,
+    /// All about it, as Markdown.
+    pub description: String,
+    /// Its icon.
+    pub icon: Option<Picture>,
+    /// Its screenshots.
+    pub screenshots: Vec<Shot>,
+    /// What it is for.
+    pub categories: Vec<Category>,
+    /// What sort of software it is.
+    pub kind: Kind,
+    /// The version on offer.
+    pub version: String,
+    /// Its SPDX licence expression.
+    pub license: String,
+    /// Its website.
+    pub website: Option<String>,
+    /// Its source code.
+    pub code: Option<String>,
+    /// Who makes it.
+    pub author: Option<String>,
+    /// The registry it comes from.
+    pub registry: String,
+    /// Its repository in the registry.
+    pub repo: String,
+    /// Where it can be installed.
+    pub scopes: Vec<Scope>,
+    /// Bytes to download, if known.
+    pub download_size: Option<u64>,
+    /// Bytes on disk, if known.
+    pub installed_size: Option<u64>,
+    /// Words to find it by.
+    pub tags: Vec<String>,
+    /// Its desktop entry (`org.kde.okular.desktop`), to start it by.
+    pub launch: Option<String>,
+    /// The installed copies: one for the system, one for the user, or both.
+    pub installed: Vec<Installed>
+}
+
+impl Software {
+    /// Whether it can be installed in `scope`.
+    #[must_use]
+    pub fn allows(&self, scope: Scope) -> bool {
+        self.scopes.contains(&scope)
+    }
+
+    /// The scopes to offer, the user's own first: it needs no password.
+    #[must_use]
+    pub fn offered_scopes(&self) -> Vec<Scope> {
+        [Scope::User, Scope::System]
+            .into_iter()
+            .filter(|s| self.allows(*s))
+            .collect()
+    }
+
+    /// Whether it is installed at all.
+    #[must_use]
+    pub fn is_installed(&self) -> bool {
+        !self.installed.is_empty()
+    }
+
+    /// The package as Zoi's documentation writes it (`main/btop`).
+    #[must_use]
+    pub fn short_source(&self) -> String {
+        let sub = self
+            .source
+            .rsplit_once('/')
+            .and_then(|(_, name)| name.split_once(':'))
+            .map_or_else(String::new, |(_, sub)| format!(":{sub}"));
+        format!("{}/{}{sub}", self.repo, self.name)
+    }
+}
+
+/// Something with a newer version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    /// What Zoi updates it by.
+    pub source: String,
+    /// The name people see.
+    pub title: String,
+    /// The installed version.
+    pub from: String,
+    /// The new version.
+    pub to: String,
+    /// Bytes to download.
+    pub download_size: u64,
+    /// Where it is installed.
+    pub scope: Scope,
+    /// Whether it fixes known security problems.
+    pub security: bool
+}
+
+/// A change made earlier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The transaction's identifier.
+    pub id: String,
+    /// When it was made (RFC 3339).
+    pub time: String,
+    /// What was done ("Installed GIMP").
+    pub title: String,
+    /// More about it ("With 12 packages it needs").
+    pub detail: String,
+    /// Where it was made.
+    pub scope: Scope,
+    /// The snapshot of the system taken before it, by number.
+    pub snapshot: Option<u32>,
+    /// Whether it can be undone here. A change to the system made from the
+    /// user's own terminal is in the user's records, where the
+    /// administrator does not look: `zoi transaction undo` there undoes it.
+    pub undoable: bool
+}
+
+/// Something the user asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Install `source` in `scope`.
+    Install {
+        /// What to install.
+        source: String,
+        /// Where to.
+        scope: Scope,
+        /// Whether `system.lua` or `home.lua` lists it from then on.
+        declare: bool
+    },
+    /// Remove `source` from `scope`.
+    Remove {
+        /// What to remove.
+        source: String,
+        /// Where from.
+        scope: Scope,
+        /// Whether it is taken off `system.lua` or `home.lua` too.
+        declare: bool
+    },
+    /// Update `source`, or everything in `scope`.
+    Update {
+        /// What to update; everything when `None`.
+        source: Option<String>,
+        /// Where.
+        scope: Scope
+    },
+    /// Undo the transaction `id`.
+    Undo {
+        /// The transaction.
+        id: String,
+        /// Where it was made.
+        scope: Scope
+    },
+    /// Go back to snapshot `number` at the next start.
+    GoBack {
+        /// The snapshot.
+        number: u32
+    },
+    /// Fetch the registries' lists of software again.
+    Refresh {
+        /// The system's lists, or the user's.
+        scope: Scope
+    },
+    /// Anything else Zoi can do.
+    Run(Task)
+}
+
+/// What is done with what Zoi prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// Nothing: it is there to change something.
+    Change,
+    /// It is shown.
+    Show,
+    /// It is what `system.lua` declares.
+    Unlock,
+    /// Nothing, but the changes to this are done then.
+    Apply(Target)
+}
+
+/// A command of Zoi's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    /// What it does, as it is being done.
+    pub title: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// Whether it needs the administrator.
+    pub scope: Scope,
+    /// What it reads: the argument `-` stands for it.
+    pub input: Option<String>,
+    /// What it is for.
+    pub purpose: Purpose
+}
+
+impl Task {
+    /// The command with `args`.
+    #[must_use]
+    pub fn new(
+        title: impl Into<String>,
+        args: &[&str],
+        scope: Scope,
+        purpose: Purpose
+    ) -> Self {
+        Self {
+            title: title.into(),
+            args: args.iter().map(ToString::to_string).collect(),
+            scope,
+            input: None,
+            purpose
+        }
+    }
+}
+
+impl Action {
+    /// Where it changes something: whether it needs the administrator.
+    #[must_use]
+    pub fn scope(&self) -> Scope {
+        match self {
+            Self::Install { scope, .. }
+            | Self::Remove { scope, .. }
+            | Self::Update { scope, .. }
+            | Self::Undo { scope, .. }
+            | Self::Refresh { scope } => *scope,
+            Self::GoBack { .. } => Scope::System,
+            Self::Run(task) => task.scope
+        }
+    }
+
+    /// The arguments `zoi` does it with. `yes` adds the option that answers
+    /// Zoi's questions, which the window has asked already.
+    #[must_use]
+    pub fn arguments(&self, yes: bool) -> Vec<String> {
+        let mut args: Vec<String> = Vec::new();
+        if yes {
+            args.push("--yes".into());
+        }
+        let scoped = |args: &mut Vec<String>, command: &str, scope: Scope| {
+            args.push(command.into());
+            args.push("--scope".into());
+            args.push(scope_name(scope).into());
+        };
+        match self {
+            Self::Install {
+                source,
+                scope,
+                declare
+            } => {
+                if *declare {
+                    args.extend([file_command(*scope), "add"].map(Into::into));
+                } else {
+                    scoped(&mut args, "install", *scope);
+                }
+                args.push(source.clone());
+            }
+            Self::Remove {
+                source,
+                scope,
+                declare
+            } => {
+                if *declare {
+                    args.extend(
+                        [file_command(*scope), "remove"].map(Into::into)
+                    );
+                } else {
+                    scoped(&mut args, "uninstall", *scope);
+                }
+                args.push(source.clone());
+            }
+            Self::Update { source, scope } => {
+                scoped(&mut args, "update", *scope);
+                args.push(source.clone().unwrap_or_else(|| "--all".into()));
+            }
+            Self::Undo { id, .. } => {
+                args.extend(["transaction", "undo"].map(String::from));
+                args.push(id.clone());
+            }
+            Self::GoBack { number } => {
+                args.extend(
+                    ["system", "snapshot", "rollback"].map(String::from)
+                );
+                args.push(number.to_string());
+            }
+            Self::Refresh { scope } => {
+                scoped(&mut args, "sync", *scope);
+                args.push("--no-outdated".into());
+            }
+            Self::Run(task) => args.extend(task.args.iter().cloned())
+        }
+        args
+    }
+
+    /// The command that does the same in a terminal.
+    #[must_use]
+    pub fn command_line(&self) -> String {
+        let command = format!("zoi {}", self.arguments(false).join(" "));
+        // Zoi asks for the password itself when it installs or removes.
+        match self {
+            Self::Undo {
+                scope: Scope::System,
+                ..
+            }
+            | Self::Refresh {
+                scope: Scope::System
+            }
+            | Self::Install {
+                scope: Scope::System,
+                declare: true,
+                ..
+            }
+            | Self::Remove {
+                scope: Scope::System,
+                declare: true,
+                ..
+            }
+            | Self::Run(Task {
+                scope: Scope::System,
+                ..
+            })
+            | Self::GoBack { .. } => format!("sudo {command}"),
+            _ => command
+        }
+    }
+}
+
+/// The command that changes the file which declares what `scope` has.
+fn file_command(scope: Scope) -> &'static str {
+    if scope == Scope::System {
+        "system"
+    } else {
+        "home"
+    }
+}
+
+/// A scope as Zoi's options name it.
+#[must_use]
+pub fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::User => "user",
+        Scope::System => "system",
+        Scope::Project => "project"
+    }
+}
