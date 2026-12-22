@@ -156,7 +156,9 @@ When the installation fails, the target is left mounted to look at.
   _/_ is btrfs with _/.snapshots_; unset keeps Zoi's default) and
   *offline_packages* (optional: install offline from this package set, an
   absolute path or `LABEL=<label>[/<folder>]`, see *Offline
-  installation*), *custom_commands* (shell command lines run in order inside the new system,
+  installation*), *pre_commands* (shell command lines run in order in the
+  live system, as root, before anything is changed; the first that fails stops
+  the installation), *custom_commands* (shell command lines run in order inside the new system,
   as root, after the bootloader is installed; the first that fails stops the
   installation).
 +
@@ -226,7 +228,10 @@ when Secure Boot is on).
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
 "interface": ..., "address": "192.168.1.15/24", "gateway": ..., "dns":
 [...]}`. Each user is `{"name": ..., "sudo": false, "shell": "/usr/bin/bash",
-"groups": []}`: *sudo* adds the user to *wheel*, *groups* lists other
+"groups": [], "full_name": "...", "ssh_keys": ["ssh-ed25519 AAAA..."]}`:
+*full_name* is shown on login screens, *ssh_keys* are public keys that may
+log in over SSH (the text installer also takes `gh:NAME` and `gl:NAME`, a
+GitHub or GitLab account's keys, a URL or a file); *sudo* adds the user to *wheel*, *groups* lists other
 supplementary groups (`video`, `docker`). Groups packages create are joined
 once the packages' hooks have run; others are created.
 

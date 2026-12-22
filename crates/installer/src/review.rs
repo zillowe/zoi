@@ -590,6 +590,30 @@ pub fn snapshot_policy_label(policy: SnapshotPolicy) -> &'static str {
     }
 }
 
+/// An SSH public key short enough for a line: its type, the end of its data
+/// and its comment.
+#[must_use]
+pub fn short_key(key: &str) -> String {
+    let words: Vec<&str> = key.split_whitespace().collect();
+    let Some(at) = words.iter().position(|w| w.starts_with("AAAA")) else {
+        return key.to_string();
+    };
+    let kind = at
+        .checked_sub(1)
+        .and_then(|i| words.get(i))
+        .copied()
+        .unwrap_or_default();
+    let data = words.get(at).copied().unwrap_or_default();
+    let tail = data
+        .char_indices()
+        .rev()
+        .nth(11)
+        .and_then(|(i, _)| data.get(i..))
+        .unwrap_or(data);
+    let comment = words.get(at + 1..).unwrap_or_default().join(" ");
+    format!("{kind} ...{tail} {comment}").trim_end().to_string()
+}
+
 /// `items`, or `none`.
 fn list_or_none(items: &[String]) -> String {
     if items.is_empty() {
@@ -1073,11 +1097,19 @@ pub fn review(
     )];
     for user in &config.users {
         let groups = crate::system_lua::user_groups(user);
-        accounts.push(if groups.is_empty() {
+        let mut notes = Vec::new();
+        notes.extend(user.full_name.clone());
+        if !groups.is_empty() {
+            notes.push(format!("groups: {}", groups.join(", ")));
+        }
+        accounts.push(if notes.is_empty() {
             user.name.clone()
         } else {
-            format!("{} (groups: {})", user.name, groups.join(", "))
+            format!("{} ({})", user.name, notes.join("; "))
         });
+        for key in &user.ssh_keys {
+            accounts.push(format!("  SSH key: {}", short_key(key)));
+        }
     }
     sections.push(Section {
         title: "Accounts".to_string(),
@@ -1149,6 +1181,16 @@ pub fn review(
         lines: software
     });
 
+    if !config.pre_commands.is_empty() {
+        sections.push(Section {
+            title: "Commands run in the live system first".to_string(),
+            lines: config
+                .pre_commands
+                .iter()
+                .map(|c| format!("$ {c}"))
+                .collect()
+        });
+    }
     if !config.custom_commands.is_empty() {
         sections.push(Section {
             title: "Commands run in the new system afterwards".to_string(),
@@ -1231,7 +1273,8 @@ mod tests {
             name: "zaid".to_string(),
             sudo: true,
             shell: None,
-            groups: Vec::new()
+            groups: Vec::new(),
+            ..Default::default()
         });
         let machine = Machine {
             uefi: true,

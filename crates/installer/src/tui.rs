@@ -2540,6 +2540,26 @@ impl Guided<'_> {
                 )?;
                 continue;
             }
+            let full_name = input(
+                screen,
+                &format!("Full name of {name}"),
+                "Shown on login screens; empty for none.",
+                "",
+                false
+            )?
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
+            if full_name
+                .as_deref()
+                .is_some_and(|n| !zoi_system::account::valid_full_name(n))
+            {
+                message(
+                    screen,
+                    "Full name",
+                    "A full name cannot contain ':' or ','."
+                )?;
+                continue;
+            }
             let Some(password) = new_password(
                 screen,
                 &format!("Password for {name}"),
@@ -2578,6 +2598,7 @@ impl Guided<'_> {
                 } else {
                     Vec::new()
                 };
+            let ssh_keys = Self::ask_ssh_keys(screen, &name)?;
             self.credentials.users.insert(
                 name.clone(),
                 zoi_system::secret::hash_password(&password)?
@@ -2587,8 +2608,52 @@ impl Guided<'_> {
                 name,
                 sudo,
                 shell: None,
-                groups
+                groups,
+                full_name,
+                ssh_keys
             });
+        }
+    }
+
+    /// Asks for the SSH public keys that may log in as `name`.
+    fn ask_ssh_keys(screen: &mut Screen, name: &str) -> Result<Vec<String>> {
+        let mut source = String::new();
+        loop {
+            let Some(typed) = input(
+                screen,
+                &format!("SSH keys of {name}"),
+                "To log in over SSH without the password: gh:NAME or gl:NAME \
+                 (a GitHub or GitLab account's keys), a URL, a file, or a \
+                 public key. Empty for none. The SSH server runs with the \
+                 server profile, or with the service sshd.service.",
+                &source,
+                false
+            )?
+            else {
+                return Ok(Vec::new());
+            };
+            if typed.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            match crate::config::read_ssh_keys(&typed) {
+                Ok(keys) => {
+                    message(
+                        screen,
+                        "SSH keys",
+                        &format!(
+                            "{} may log in with:\n{}",
+                            name,
+                            keys.iter()
+                                .map(|k| review::short_key(k))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        )
+                    )?;
+                    return Ok(keys);
+                }
+                Err(e) => message(screen, "SSH keys", &format!("{e:#}"))?
+            }
+            source = typed;
         }
     }
 

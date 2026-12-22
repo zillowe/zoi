@@ -86,6 +86,10 @@ pub struct InstallConfig {
     /// snapshots. Unset keeps Zoi's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<SnapshotPolicy>,
+    /// Shell commands run in the live system before anything is changed, in
+    /// order (kickstart's `%pre`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_commands: Vec<String>,
     /// Shell commands run inside the new system once it is installed, in
     /// order (archinstall's `custom_commands`).
     #[serde(default)]
@@ -814,7 +818,7 @@ pub enum Firmware {
 }
 
 /// A user account.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct User {
     /// Login name.
     pub name: String,
@@ -827,7 +831,14 @@ pub struct User {
     /// Supplementary groups besides `wheel` (`video`, `docker`); a group no
     /// package creates is created.
     #[serde(default)]
-    pub groups: Vec<String>
+    pub groups: Vec<String>,
+    /// The person's name, shown on login screens (the login name when
+    /// unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
+    /// SSH public keys that may log in as this user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_keys: Vec<String>
 }
 
 /// Passwords: hashes for accounts, the passphrase for disk encryption.
@@ -880,6 +891,7 @@ impl InstallConfig {
             services: Vec::new(),
             registries: Vec::new(),
             snapshots: None,
+            pre_commands: Vec::new(),
             custom_commands: Vec::new(),
             offline_packages: None,
             secure_boot: None,
@@ -1124,6 +1136,27 @@ impl InstallConfig {
                     ));
                 }
             }
+            if user
+                .full_name
+                .as_deref()
+                .is_some_and(|n| !zoi_system::account::valid_full_name(n))
+            {
+                problems.push(format!(
+                    "the full name of {} must not contain ':' or ','",
+                    user.name
+                ));
+            }
+            if !user
+                .ssh_keys
+                .iter()
+                .all(|k| zoi_system::account::valid_ssh_key(k))
+            {
+                problems.push(format!(
+                    "an SSH key of {} is not a public key (ssh-ed25519 \
+                     AAAA...)",
+                    user.name
+                ));
+            }
             if user.name == "root" {
                 problems.push(
                     "root is not a user to add; set its password instead"
@@ -1304,6 +1337,45 @@ fn read_text(source: &str) -> Result<String> {
     Ok(text)
 }
 
+/// The SSH public keys `source` names: a key itself, `gh:NAME` or `gl:NAME`
+/// (the keys of a GitHub or GitLab account), a URL or a file.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be read, or there is no key in them.
+pub fn read_ssh_keys(source: &str) -> Result<Vec<String>> {
+    let source = source.trim();
+    if zoi_system::account::valid_ssh_key(source) {
+        return Ok(vec![source.to_string()]);
+    }
+    let account = |host: &str, name: &str| {
+        let plain = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        plain
+            .then(|| format!("https://{host}/{name}.keys"))
+            .ok_or_else(|| anyhow!("'{name}' is not an account name"))
+    };
+    let place = if let Some(name) = source.strip_prefix("gh:") {
+        account("github.com", name)?
+    } else if let Some(name) = source.strip_prefix("gl:") {
+        account("gitlab.com", name)?
+    } else {
+        source.to_string()
+    };
+    let keys: Vec<String> = read_text(&place)?
+        .lines()
+        .map(str::trim)
+        .filter(|line| zoi_system::account::valid_ssh_key(line))
+        .map(String::from)
+        .collect();
+    if keys.is_empty() {
+        return Err(anyhow!("there is no SSH public key in {place}"));
+    }
+    Ok(keys)
+}
+
 /// Whether `path` is a plain absolute path: letters, digits and `/._-+:`,
 /// without `..`. Values a configuration file can set and that reach commands
 /// (disk devices, login shells) are held to it.
@@ -1368,7 +1440,8 @@ mod tests {
             name: "zaid".to_string(),
             sudo: true,
             shell: None,
-            groups: Vec::new()
+            groups: Vec::new(),
+            ..Default::default()
         });
         let credentials = Credentials {
             encryption_password: Some("secret".to_string()),

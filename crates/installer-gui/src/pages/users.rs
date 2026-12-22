@@ -102,6 +102,14 @@ impl Installer {
                         window,
                         cx
                     );
+                    self.input(
+                        "user-full-name",
+                        "",
+                        "Shown on the login screen",
+                        false,
+                        window,
+                        cx
+                    );
                     self.input("user-pass1", "", "Password", true, window, cx);
                     self.input("user-pass2", "", "Repeat it", true, window, cx);
                     self.input(
@@ -139,10 +147,12 @@ impl Installer {
                 .as_ref()
                 .and_then(|d| d.config.users.get(i).cloned())
         });
-        let (name, groups, admin) = user.map_or_else(
-            || (String::new(), "video audio".to_string(), true),
-            |u| (u.name, u.groups.join(" "), u.sudo)
+        let (name, full_name, groups, admin) = user.map_or_else(
+            || (String::new(), None, "video audio".to_string(), true),
+            |u| (u.name, u.full_name, u.groups.join(" "), u.sudo)
         );
+        let full_name = full_name.unwrap_or_default();
+        self.set_value("user-full-name", &full_name, window, cx);
         self.set_value("user-name", &name, window, cx);
         self.set_value("user-pass1", "", window, cx);
         self.set_value("user-pass2", "", window, cx);
@@ -158,6 +168,7 @@ impl Installer {
     /// untouched new user.
     fn apply_user(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let name = self.value("user-name", cx).trim().to_string();
+        let full_name = self.value("user-full-name", cx).trim().to_string();
         let first = self.value("user-pass1", cx);
         let second = self.value("user-pass2", cx);
         let groups: Vec<String> = self
@@ -195,6 +206,9 @@ impl Installer {
         if let Some(bad) = groups.iter().find(|g| !valid_username(g)) {
             return Err(format!("'{bad}' is not a group name."));
         }
+        if !zoi_system::account::valid_full_name(&full_name) {
+            return Err("A full name cannot contain ':' or ','.".to_string());
+        }
         let password = typed(&first, &second)?;
         let old = index.and_then(|i| draft.config.users.get(i).cloned());
         let old_hash = old
@@ -214,8 +228,10 @@ impl Installer {
         let user = User {
             name,
             sudo: draft.admin,
-            shell: old.and_then(|u| u.shell),
-            groups
+            shell: old.as_ref().and_then(|u| u.shell.clone()),
+            groups,
+            full_name: (!full_name.is_empty()).then_some(full_name),
+            ssh_keys: old.map(|u| u.ssh_keys).unwrap_or_default()
         };
         if let Some(slot) = index.and_then(|i| draft.config.users.get_mut(i)) {
             *slot = user;
@@ -502,6 +518,7 @@ impl Installer {
                         .into_any_element()
                     })
             )
+            .child(field("Full name", self.text_field("user-full-name")))
             .child(
                 row()
                     .gap(px(12.))

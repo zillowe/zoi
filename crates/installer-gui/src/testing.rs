@@ -262,7 +262,8 @@ pub fn complete(distro: &Distro) -> (InstallConfig, Credentials) {
         name: "alex".to_string(),
         sudo: true,
         shell: None,
-        groups: vec!["video".to_string(), "audio".to_string()]
+        groups: vec!["video".to_string(), "audio".to_string()],
+        ..Default::default()
     });
     let mut credentials = Credentials {
         encryption_password: Some("correct horse battery".to_string()),
