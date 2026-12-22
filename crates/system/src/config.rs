@@ -256,8 +256,17 @@ pub struct SystemConfig {
 /// Returns an error if the file cannot be read, is not valid Lua, or does
 /// not evaluate to the shape `system.lua` is expected to produce.
 pub fn load_system_lua<P: AsRef<Path>>(path: P) -> Result<SystemConfig> {
+    parse_system_lua(&fs::read_to_string(path)?)
+}
+
+/// Parses the text of a `system.lua` (see [`load_system_lua`]).
+///
+/// # Errors
+///
+/// Returns an error if it is not valid Lua, or does not evaluate to the
+/// shape `system.lua` is expected to produce.
+pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
     let lua = Lua::new();
-    let content = fs::read_to_string(path)?;
 
     let system_data =
         std::sync::Arc::new(std::sync::Mutex::new(SystemMetadata::default()));
@@ -498,7 +507,7 @@ pub fn load_system_lua<P: AsRef<Path>>(path: P) -> Result<SystemConfig> {
         .set("secure_boot", secure_boot_fn)
         .map_err(|e| anyhow!(e.to_string()))?;
 
-    lua.load(&content)
+    lua.load(content)
         .exec()
         .map_err(|e| anyhow!("Failed to execute system.lua: {e}"))?;
 
@@ -543,6 +552,6 @@ pub fn load_system_lua<P: AsRef<Path>>(path: P) -> Result<SystemConfig> {
             .lock()
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?
             .clone(),
-        source: Some(content)
+        source: Some(content.to_string())
     })
 }

@@ -113,6 +113,7 @@ const MAIN_HELP_TEMPLATE: &str = "\
                                   actionable suggestions
   \x1b[32mupgrade, ug\x1b[0m         Upgrades the Zoi binary to the latest \
                                   version
+  \x1b[32mconfig\x1b[0m              Show or change Zoi's settings
   \x1b[32mcache\x1b[0m               Manage Zoi's local cache and download \
                                   mirrors
   \x1b[32mtransaction, tx\x1b[0m     Inspect recorded transactions and undo \
@@ -123,7 +124,7 @@ const MAIN_HELP_TEMPLATE: &str = "\
   \x1b[32msystem\x1b[0m              Manage the underlying ZoiOS system (ZoiOS \
                                   only)
   \x1b[32mhome\x1b[0m                Manage declarative user environments \
-                                  (ZoiOS only)
+                                  (home.lua)
 
 \x1b[1;33mGeneral:\x1b[0m
   \x1b[32minfo\x1b[0m                Displays detected operating system and \
@@ -943,7 +944,10 @@ enum Commands {
     #[command(alias = "reg")]
     Registry(cmd::registry::RegistryCommand),
 
-    /// Manage declarative user environments (`ZoiOS` only)
+    /// Show or change Zoi's settings (config.yaml)
+    Config(cmd::config::ConfigCommand),
+
+    /// Manage declarative user environments (home.lua)
     Home(cmd::home::HomeCommand),
 
     /// Manage the underlying `ZoiOS` system (`ZoiOS` only)
@@ -1278,6 +1282,7 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Transaction { .. } => "transaction",
         Commands::Repo(_) => "repo",
         Commands::Registry(_) => "registry",
+        Commands::Config(_) => "config",
         Commands::Home(_) => "home",
         Commands::System { .. } => "system",
         Commands::Telemetry { .. } => "telemetry",
@@ -1466,8 +1471,7 @@ pub fn run() -> anyhow::Result<()> {
                         | TransactionCommands::Commit { .. }
                 }
                 | Commands::Package(_)
-                | Commands::Home(_)
-        );
+        ) || matches!(&command, Commands::Home(home) if home.needs_lock());
         // `shell -p`, `exec` and `dev` also install packages into the store,
         // but they take the lock themselves around the install and cleanup
         // phases only, so it is not held while the user's program or shell
@@ -1866,6 +1870,7 @@ pub fn run() -> anyhow::Result<()> {
             },
             Commands::Repo(args) => cmd::repo::run(args),
             Commands::Registry(args) => cmd::registry::run(args),
+            Commands::Config(args) => cmd::config::run(args),
             Commands::Home(args) => cmd::home::run(args),
             Commands::System(args) => cmd::system::run(args, cli.yes),
             Commands::Telemetry { command } => {

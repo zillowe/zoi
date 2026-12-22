@@ -39,8 +39,17 @@ pub struct HomeConfig {
 /// Returns an error if the file cannot be read, is not valid Lua, or does
 /// not evaluate to the shape `home.lua` is expected to produce.
 pub fn load_home_lua<P: AsRef<Path>>(path: P) -> Result<HomeConfig> {
+    parse_home_lua(&fs::read_to_string(path)?)
+}
+
+/// Parses the text of a `home.lua` (see [`load_home_lua`]).
+///
+/// # Errors
+///
+/// Returns an error if it is not valid Lua, or does not evaluate to the
+/// shape `home.lua` is expected to produce.
+pub fn parse_home_lua(content: &str) -> Result<HomeConfig> {
     let lua = Lua::new();
-    let content = fs::read_to_string(path)?;
 
     let packages_data = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let packages_v2_data =
@@ -141,7 +150,7 @@ pub fn load_home_lua<P: AsRef<Path>>(path: P) -> Result<HomeConfig> {
         .set("env", env_fn)
         .map_err(|e| anyhow!(e.to_string()))?;
 
-    lua.load(&content)
+    lua.load(content)
         .exec()
         .map_err(|e| anyhow!("Failed to execute home.lua: {e}"))?;
 
@@ -223,6 +232,39 @@ pub fn link_dotfile(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Where the dotfile `target` of a `home.lua` goes: a path inside `home`
+/// (for example `.zshrc` or `.config/nvim`).
+///
+/// `join` alone would also accept an absolute path or `../` segments,
+/// letting a `home.lua` put a link anywhere on the filesystem. The last part
+/// is not followed when it is a link: the link itself is what is managed,
+/// and it leads wherever the dotfiles are kept.
+///
+/// # Errors
+///
+/// Returns an error if the path leads out of `home`.
+pub fn dotfile_target(home: &Path, target: &str) -> Result<std::path::PathBuf> {
+    let path = Path::new(target);
+    let place = || -> Result<std::path::PathBuf> {
+        let Some(std::path::Component::Normal(name)) =
+            path.components().next_back()
+        else {
+            return Err(anyhow!("it names no file"));
+        };
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        if parent.as_os_str().is_empty() {
+            return Ok(home.join(name));
+        }
+        Ok(zoi_core::utils::safe_join(home, parent)?.join(name))
+    };
+    place().map_err(|e| {
+        anyhow!(
+            "Dotfile target '{target}' must stay inside the home directory: \
+             {e}"
+        )
+    })
+}
+
 /// Symlinks the configured dotfiles and writes the environment file.
 ///
 /// # Errors
@@ -235,19 +277,7 @@ pub fn apply_home_config(config: &HomeConfig) -> Result<()> {
         .ok_or_else(|| anyhow!("Could not find home directory"))?;
 
     for (target, source) in &config.dotfiles {
-        // A dotfile target is documented as a path *inside* `$HOME` (for
-        // example `.zshrc` or `.config/nvim`). `join` alone would also accept
-        // an absolute path or `../` segments, letting a `home.lua` symlink
-        // land anywhere on the filesystem. `safe_join` pins it to `$HOME`.
-        let target_path =
-            zoi_core::utils::safe_join(&home_dir, Path::new(target)).map_err(
-                |e| {
-                    anyhow!(
-                        "Dotfile target '{target}' must stay inside the home \
-                         directory: {e}"
-                    )
-                }
-            )?;
+        let target_path = dotfile_target(&home_dir, target)?;
 
         // Decrypt source path if it's a secret
         let decrypted_source = crate::secret::decrypt_secret(source)?;
@@ -288,6 +318,24 @@ pub fn apply_home_config(config: &HomeConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dotfile's link may lead out of the home directory, its place may
+    /// not.
+    #[cfg(unix)]
+    #[test]
+    fn a_dotfile_stays_in_the_home_directory() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join(".config")).expect("home");
+        let link = home.join(".zshrc");
+        std::os::unix::fs::symlink(dir.path().join("dots"), &link)
+            .expect("link");
+        assert_eq!(dotfile_target(&home, ".zshrc").expect("inside"), link);
+        assert!(dotfile_target(&home, ".config/nvim").is_ok());
+        for outside in ["/etc/passwd", "../x", ".config/../../x", "..", ""] {
+            assert!(dotfile_target(&home, outside).is_err(), "{outside}");
+        }
+    }
 
     /// A real file or directory in the way is moved aside (numbered when a
     /// backup exists), never deleted, and the link is created; an existing

@@ -21,6 +21,8 @@ pub mod config;
 pub mod distro;
 /// Early boot.
 pub mod early_boot;
+/// Changing `system.lua` and `home.lua` in place.
+pub mod edit;
 /// Generation this record belongs to.
 pub mod generation;
 /// Home directory path.

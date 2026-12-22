@@ -21,7 +21,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use zoi_system::client::send_request;
 use zoi_system::generation::GenerationManager;
-use zoi_system::protocol::{Request, Response};
+use zoi_system::protocol::{NOTHING_CHANGED, Request, Response};
 
 mod offline_update;
 mod packagekit;
@@ -704,48 +704,6 @@ fn rollback_generation(
     }
 }
 
-/// Returns the explicitly installed system packages that `config` no longer
-/// requests.
-///
-/// Packages installed as dependencies are never returned: they belong to
-/// whatever requested them, and removing them here would break a package the
-/// configuration still wants.
-fn orphaned_system_packages(
-    config: &zoi_system::config::SystemConfig
-) -> Vec<String> {
-    let Ok(installed) = zoi_resolver::local::get_installed_packages() else {
-        return Vec::new();
-    };
-
-    let requests: Vec<_> = config
-        .packages
-        .iter()
-        .filter_map(|spec| {
-            zoi_resolver::resolve::parse_source_string(spec).ok()
-        })
-        .collect();
-
-    installed
-        .into_iter()
-        .filter(|m| m.scope == zoi::Scope::System)
-        .filter(|m| matches!(m.reason, zoi_core::types::InstallReason::Direct))
-        .filter(|manifest| {
-            !requests.iter().any(|request| {
-                request.name == manifest.name
-                    && request.sub_package == manifest.sub_package
-                    && request.repo.as_ref().is_none_or(|r| r == &manifest.repo)
-                    && request
-                        .handle
-                        .as_ref()
-                        .is_none_or(|h| h == &manifest.registry_handle)
-            })
-        })
-        .map(|manifest| {
-            zoi_resolver::local::installed_manifest_source(&manifest)
-        })
-        .collect()
-}
-
 /// Reconciles the machine against a `system.lua` configuration.
 ///
 /// The whole operation holds the store lock. The requested packages are
@@ -760,7 +718,9 @@ fn apply_system_config(
 
     let _lock = match acquire_store_lock() {
         Ok(lock) => lock,
-        Err(e) => return Response::Error(e.to_string())
+        Err(e) => {
+            return Response::Error(format!("{e:#}. {NOTHING_CHANGED}"));
+        }
     };
 
     let mut problems: Vec<String> = Vec::new();
@@ -783,8 +743,7 @@ fn apply_system_config(
     // `zoi system distro build` installs them.
     if let Err(e) = zoi::cmd::system::install_system_packages(config, true) {
         return Response::Error(format!(
-            "Failed to install system packages: {e:#}. No packages were \
-             removed and nothing else was changed."
+            "Failed to install system packages: {e:#}. {NOTHING_CHANGED}"
         ));
     }
 
@@ -800,7 +759,8 @@ fn apply_system_config(
     // longer lists are removed, now that everything it does list is in
     // place. Each removal is a transaction of its own, recorded in the
     // generation so a rollback restores the package.
-    for source in orphaned_system_packages(config) {
+    for manifest in zoi::cmd::system::undeclared_system_packages(config) {
+        let source = zoi_resolver::local::installed_manifest_source(&manifest);
         println!("Removing package no longer in configuration: {source}...");
         if let Err(e) = zoi::cmd::uninstall::run(
             std::slice::from_ref(&source),

@@ -18,6 +18,12 @@ pub const RUNTIME_DIR: &str = "/run/zoid";
 /// Unix socket the CLI and the `ZoiOS` client connect to.
 pub const SOCKET_PATH: &str = "/run/zoid/zoid.sock";
 
+/// Ends the error of a [`Request::ApplySystemConfig`] that stopped before it
+/// changed anything, so whoever edited `system.lua` for it can put the file
+/// back as it was.
+pub const NOTHING_CHANGED: &str =
+    "No packages were removed and nothing else was changed.";
+
 /// File holding the daemon's process id.
 pub const PID_PATH: &str = "/run/zoid/zoid.pid";
 

@@ -34,6 +34,9 @@ pub enum SystemSubcommands {
         #[arg(default_value = "/etc/zoi/system.lua")]
         file: String
     },
+    /// Show or change /etc/zoi/system.lua
+    #[command(flatten)]
+    Declare(crate::cmd::declare::DeclareSubcommands),
     /// List all system generations
     List,
     /// Show current system status and active generation
@@ -242,6 +245,7 @@ pub fn is_daemon_command(command: &SystemSubcommands) -> bool {
     matches!(
         command,
         SystemSubcommands::Apply { .. }
+            | SystemSubcommands::Declare(_)
             | SystemSubcommands::List
             | SystemSubcommands::Status
             | SystemSubcommands::Rollback { .. }
@@ -307,6 +311,17 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
     }
 
     match args.command {
+        SystemSubcommands::Declare(command) => {
+            #[cfg(unix)]
+            crate::cmd::declare::run_system(command)?;
+            #[cfg(not(unix))]
+            {
+                let _ = command;
+                return Err(anyhow!(
+                    "OS management daemon commands are only supported on Unix."
+                ));
+            }
+        }
         SystemSubcommands::Secret { command } => match command {
             SecretSubcommands::Hash {
                 password,
@@ -1075,6 +1090,48 @@ pub fn reconcile_installed_versions(
     (warnings, errors)
 }
 
+/// The explicitly installed system packages that `config` does not request;
+/// applying it removes them.
+///
+/// Packages installed as dependencies are never returned: they belong to
+/// whatever requested them, and removing them here would break a package the
+/// configuration still wants.
+#[must_use]
+pub fn undeclared_system_packages(
+    config: &zoi_system::config::SystemConfig
+) -> Vec<zoi_core::types::InstallManifest> {
+    use zoi_core::types::{InstallReason, Scope};
+
+    let Ok(installed) = zoi_resolver::local::get_installed_packages() else {
+        return Vec::new();
+    };
+
+    let requests: Vec<_> = config
+        .packages
+        .iter()
+        .filter_map(|spec| {
+            zoi_resolver::resolve::parse_source_string(spec).ok()
+        })
+        .collect();
+
+    installed
+        .into_iter()
+        .filter(|m| m.scope == Scope::System)
+        .filter(|m| matches!(m.reason, InstallReason::Direct))
+        .filter(|manifest| {
+            !requests.iter().any(|request| {
+                request.name == manifest.name
+                    && request.sub_package == manifest.sub_package
+                    && request.repo.as_ref().is_none_or(|r| r == &manifest.repo)
+                    && request
+                        .handle
+                        .as_ref()
+                        .is_none_or(|h| h == &manifest.registry_handle)
+            })
+        })
+        .collect()
+}
+
 /// The ids of every recorded package transaction (unfinished and
 /// committed).
 #[must_use]
@@ -1492,8 +1549,12 @@ fn run_snapshot_command(command: SnapshotSubcommands) -> Result<()> {
 }
 
 /// Handles the response from the system daemon.
+///
+/// # Errors
+///
+/// Returns the daemon's error, if it reports one.
 #[cfg(unix)]
-fn handle_response(response: Response) -> Result<()> {
+pub fn handle_response(response: Response) -> Result<()> {
     match response {
         Response::Ok => println!("{}", "Operation successful.".green()),
         Response::Success(msg) => println!("{} {}", "Success:".green(), msg),

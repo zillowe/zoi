@@ -283,8 +283,8 @@ Manages system user accounts.
 | `groups`        | `list`   | Supplementary groups for the user.                                                                                                                                                                                           |
 | `shell`         | `string` | Path to the login shell (e.g. `"/usr/bin/zsh"`).                                                                                                                                                                             |
 | `home`          | `string` | Custom path for the home directory.                                                                                                                                                                                          |
-| `full_name`     | `string` | The person's name, shown on login screens (the comment in `/etc/passwd`). Optional: when unset, a name set another way (`chfn`, the desktop's settings) is kept. Since Zoi 1.38.1.                                           |
-| `ssh_keys`      | `list`   | SSH public keys that may log in as the user, written to `/etc/ssh/authorized_keys.d/<user>`. Since Zoi 1.38.1.                                                                                                               |
+| `full_name`     | `string` | The person's name, shown on login screens (the comment in `/etc/passwd`). Optional: when unset, a name set another way (`chfn`, the desktop's settings) is kept. Since Zoi 1.39.0.                                           |
+| `ssh_keys`      | `list`   | SSH public keys that may log in as the user, written to `/etc/ssh/authorized_keys.d/<user>`. Since Zoi 1.39.0.                                                                                                               |
 
 ```lua
 users({
@@ -416,6 +416,31 @@ Zoi will resolve the packages, install them to the store, create a new **System 
 
 The apply is idempotent: running it twice with no change in between performs no
 writes, which is what makes it safe to schedule.
+
+### Changing It from the Command Line
+
+Since Zoi 1.39.0, commands can edit `/etc/zoi/system.lua` for you and apply the change at once. They touch only the lines concerned, so your comments and layout stay:
+
+```sh
+sudo zoi system add @main/htop                          # list it in packages(), and install it
+sudo zoi system remove @main/htop                       # take it out, and uninstall it
+sudo zoi system set system.hostname workstation         # a block, and the key in it
+sudo zoi system set 'services."sshd.service".enable' true
+sudo zoi system unset system.hostname
+sudo zoi system show                                    # what the file declares, as JSON
+```
+
+A value is JSON (`true`, `5`, `["wheel", "video"]`) or, when it is not, text. `sudo zoi system edit <file>` makes several changes in one go, from a JSON list such as:
+
+```json
+[
+  { "set": { "path": ["system", "hostname"], "value": "workstation" } },
+  { "unset": { "path": ["system", "keymap"] } },
+  { "add_package": { "package": "@main/htop" } }
+]
+```
+
+Packages you installed for the system with `zoi install` and that the file does not list are added to it first, so that applying does not remove them. When none of a change could be carried out, the file is put back as it was. `--no-apply` only changes the file.
 
 On a btrfs root (`/` on the `@` subvolume with `@snapshots` at `/.snapshots`, as
 `zoios-installer` lays it out), the apply first takes a read-only snapshot of
