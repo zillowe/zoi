@@ -371,3 +371,57 @@ fn a_dry_run_needs_no_root(cx: &mut TestAppContext) {
     );
     assert_eq!(opened.read(cx, |i| i.screen), Screen::Welcome);
 }
+
+#[gpui_kit::test]
+fn a_profiles_screenshots_open_large_and_turn(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut options = options(false);
+    for profile in &mut options.distro.profiles {
+        for (index, shot) in profile.screenshots.iter_mut().enumerate() {
+            let image = dir.path().join(format!("{}-{index}", profile.name));
+            // GNOME's last one is missing: it is left out.
+            if !(profile.name == "gnome" && index == 2) {
+                std::fs::write(&image, "not an image").expect("write");
+            }
+            shot.image = image.to_string_lossy().into_owned();
+        }
+    }
+    let config = InstallConfig::defaults(&options.distro);
+    let opened = open(
+        cx,
+        options,
+        testing::facts(),
+        config,
+        Credentials::default()
+    );
+    opened.update(cx, |i, window, cx| i.open_page(Page::Profile, window, cx));
+    // The minimal profile has nothing to show.
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("screenshot-0").is_none());
+    });
+
+    opened.click(cx, "profile-gnome");
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("screenshot-1").is_some());
+        assert!(window.try_find("screenshot-2").is_none());
+    });
+    opened.click(cx, "screenshot-1");
+    let shown = |opened: &Opened, cx: &mut TestAppContext| {
+        opened.read(cx, |i| match &i.dialog {
+            Some(Dialog::Screenshot { profile, index }) => {
+                Some((profile.clone(), *index))
+            }
+            _ => None
+        })
+    };
+    assert_eq!(shown(&opened, cx), Some(("gnome".to_string(), 1)));
+    // After the last comes the first.
+    opened.click(cx, "screenshot-next");
+    assert_eq!(shown(&opened, cx), Some(("gnome".to_string(), 0)));
+    opened.click(cx, "screenshot-previous");
+    assert_eq!(shown(&opened, cx), Some(("gnome".to_string(), 1)));
+    cx.simulate_keystrokes(opened.window.into(), "right escape");
+    assert_eq!(shown(&opened, cx), None);
+    // Looking at it keeps the choice on the page.
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Profile));
+}

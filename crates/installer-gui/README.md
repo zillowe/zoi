@@ -51,7 +51,9 @@ The options are the TUI's:
 --creds ... --silent` installs again.
 
 The distribution's logo is the `logo` of its definition (an SVG or PNG
-path); without one its name is shown.
+path); without one its name is shown. A profile's `screenshots` (WebP, PNG
+or JPEG paths with captions, best 16:9) are shown under the profiles when it
+is picked, and large on a click; files the live system lacks are left out.
 
 Partitioning by hand opens `cfdisk` in a terminal window (Konsole, GNOME
 Console, GNOME Terminal, foot or xterm, the first found), then reads the
@@ -91,3 +93,6 @@ as Mesa's lavapipe):
 ```sh
 ZOIOS_SCREENS_DIR=/tmp/screens cargo test -p zoios-installer-gui --test screens
 ```
+
+`ZOIOS_PROFILE_SCREENSHOTS` names a folder of profile screenshots to draw,
+with the file names the Parlex definition gives them.

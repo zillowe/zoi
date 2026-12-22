@@ -57,6 +57,14 @@ profiles:
     bootloader: grub
     packages:
       - "@main/parlex-desktop:plasma"
+    # Shown by the graphical installer, when the live system has them.
+    screenshots:
+      - image: /usr/share/zoios-installer/screenshots/plasma-desktop.webp
+        caption: The Plasma desktop
+      - image: /usr/share/zoios-installer/screenshots/plasma-launcher.webp
+        caption: The application launcher
+      - image: /usr/share/zoios-installer/screenshots/plasma-files.webp
+        caption: Dolphin, the file manager
     services:
       - plasmalogin.service
       # Plasma Setup on the first boot: language, keyboard and time zone
@@ -86,6 +94,14 @@ profiles:
     bootloader: grub
     packages:
       - "@main/parlex-desktop:gnome"
+    # Shown by the graphical installer, when the live system has them.
+    screenshots:
+      - image: /usr/share/zoios-installer/screenshots/gnome-desktop.webp
+        caption: The GNOME desktop
+      - image: /usr/share/zoios-installer/screenshots/gnome-activities.webp
+        caption: The Activities overview
+      - image: /usr/share/zoios-installer/screenshots/gnome-files.webp
+        caption: Files, the file manager
     services:
       # GDM runs GNOME's first-boot setup itself on a system without users.
       - gdm.service

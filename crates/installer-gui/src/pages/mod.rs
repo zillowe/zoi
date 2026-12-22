@@ -13,6 +13,7 @@ pub mod manual;
 pub mod progress;
 pub mod review;
 pub mod save;
+pub mod screenshots;
 pub mod software;
 pub mod system;
 pub mod users;

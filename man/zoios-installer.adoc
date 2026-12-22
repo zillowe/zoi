@@ -330,7 +330,9 @@ definition. Its keys:
   user picks one (unset: systemd-boot on UEFI, GRUB on BIOS). It yields
   when it cannot boot the machine: systemd-boot needs UEFI, an encrypted
   disk gets systemd-boot (UEFI) or Limine (BIOS) instead of GRUB, and
-  Limine is not used beside other systems.
+  Limine is not used beside other systems. *screenshots* is a list of
+  `{image, caption}`, pictures of what the profile installs (WebP, PNG or
+  JPEG files on the live system), which the graphical installer shows.
 *default_profile*::
   The profile chosen unless another is picked (else the first).
 *kernels*::

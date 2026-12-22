@@ -80,7 +80,8 @@ desktop's sans-serif and monospace fonts are used.
   custom commands.
 *--distro* _FILE_::
   The distribution definition (see *zoios-installer*(8)). Its *name* titles
-  the window and its *logo* is shown in the sidebar.
+  the window, its *logo* is shown in the sidebar, and a profile's
+  *screenshots* are shown when it is picked.
 *--target* _DIR_::
   Where the new system is mounted while installing (default _/mnt_).
 *--zoi* _PATH_::
