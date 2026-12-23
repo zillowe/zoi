@@ -259,6 +259,11 @@ pub fn system(now: &Value) -> Vec<Group> {
             make.field(&["system", "ntp"], "Set the clock by the network", "Keeps the time right by itself.", Takes::maybe()),
             make.field(&["system", "network"], "Network", "Whether the system sets up wired connections itself.",
                 Takes::one_of(&[("", "Not managed"), ("networkd", "Automatic"), ("none", "None")])),
+            make.field(&["system", "dns"], "DNS", "Who looks up the addresses of websites. Quad9 and Cloudflare are asked over an encrypted connection; Quad9 also blocks malicious sites.",
+                // Servers of one's own are a list.
+                if now.pointer("/system/dns").is_some_and(Value::is_array) { Takes::List } else {
+                    Takes::one_of(&[("", "Not managed"), ("quad9", "Quad9"), ("cloudflare", "Cloudflare"), ("network", "The network's own")])
+                }),
         ]),
         group("Language and keyboard", "", vec![
             text(&["system", "locale"], "Language and formats", "Such as en_US.UTF-8."),

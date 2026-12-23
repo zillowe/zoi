@@ -14,6 +14,7 @@ use zoi_core::utils::is_zoios;
 #[cfg(unix)]
 use zoi_system::client::send_request;
 use zoi_system::config::load_system_lua;
+use zoi_system::dns::DnsSetting;
 #[cfg(unix)]
 use zoi_system::protocol::{Request, Response};
 
@@ -1374,6 +1375,10 @@ fn print_build_summary(
         .keyboard
         .as_ref()
         .and_then(|k| k.layout.clone());
+    let dns = config.system.dns.as_ref().map(|dns| match dns {
+        DnsSetting::Name(name) => name.clone(),
+        DnsSetting::Servers(servers) => servers.join(" ")
+    });
     let ntp = config.system.ntp.map(|on| if on { "on" } else { "off" });
     for (name, value) in [
         ("Timezone", config.system.timezone.as_deref()),
@@ -1381,6 +1386,7 @@ fn print_build_summary(
         ("Console keymap", config.system.keymap.as_deref()),
         ("Keyboard layout", keyboard.as_deref()),
         ("Network", config.system.network.as_deref()),
+        ("DNS", dns.as_deref()),
         ("NTP", ntp)
     ] {
         sys_table.add_row(vec![

@@ -19,6 +19,8 @@ pub mod client;
 pub mod config;
 /// Bootstrapping a distribution onto a target root.
 pub mod distro;
+/// The DNS servers of `system({ dns = ... })`.
+pub mod dns;
 /// Early boot.
 pub mod early_boot;
 /// Changing `system.lua` and `home.lua` in place.

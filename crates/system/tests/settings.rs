@@ -7,6 +7,7 @@ use tempfile::TempDir;
 use zoi_system::config::{
     FilesystemConfig, KeyboardConfig, ServiceConfig, SystemConfig
 };
+use zoi_system::dns::DnsSetting;
 use zoi_system::settings::{apply_settings, normalize_guest_path};
 
 /// A root with the data the settings check against: one time zone, a
@@ -143,6 +144,52 @@ fn applying_again_changes_nothing() {
 }
 
 #[test]
+fn a_public_resolver_is_used_whatever_sets_up_the_network() {
+    let root = fake_root();
+    let r = root.path();
+    let mut config = SystemConfig::default();
+    config.system.network = Some("none".to_string());
+    config.system.dns = Some(DnsSetting::Name("quad9".into()));
+    let first = apply_settings(r, &config, false);
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    let file = "etc/systemd/resolved.conf.d/60-zoi-dns.conf";
+    let text = read(r, file);
+    assert!(text.contains("\nDNS=9.9.9.9#dns.quad9.net "), "{text}");
+    assert!(text.contains("\nDNSOverTLS=yes\n"), "{text}");
+    assert_eq!(
+        fs::read_link(r.join("etc/resolv.conf")).expect("resolv.conf link"),
+        PathBuf::from("/run/systemd/resolve/stub-resolv.conf")
+    );
+    assert_eq!(
+        report_service(&first, "systemd-resolved.service"),
+        Some(true)
+    );
+
+    // Back to the network's servers: the file goes, and nothing is written.
+    config.system.network = Some("networkd".to_string());
+    config.system.dns = Some(DnsSetting::Name("network".into()));
+    let mut report = apply_settings(r, &config, false);
+    let gone: Vec<String> = first
+        .managed
+        .iter()
+        .filter(|p| !report.managed.contains(p))
+        .cloned()
+        .collect();
+    assert_eq!(gone, ["/etc/systemd/resolved.conf.d/60-zoi-dns.conf"]);
+    zoi_system::settings::unmanage(r, &gone, false, &mut report);
+    assert!(!r.join(file).exists());
+    assert!(fs::symlink_metadata(r.join("etc/resolv.conf")).is_ok());
+}
+
+/// Whether `report` enables or disables `unit`.
+fn report_service(
+    report: &zoi_system::settings::SettingsReport,
+    unit: &str
+) -> Option<bool> {
+    report.services.get(unit).copied()
+}
+
+#[test]
 fn dry_run_writes_nothing() {
     let root = fake_root();
     let report = apply_settings(root.path(), &full_config(), true);
@@ -153,7 +200,7 @@ fn dry_run_writes_nothing() {
 
 #[test]
 fn unknown_or_malformed_values_are_errors() {
-    let cases: [(&str, fn(&mut SystemConfig)); 6] = [
+    let cases: [(&str, fn(&mut SystemConfig)); 7] = [
         ("time zone", |c| {
             c.system.timezone = Some("Mars/Base".into());
         }),
@@ -163,7 +210,10 @@ fn unknown_or_malformed_values_are_errors() {
         ("locale", |c| c.system.locale = Some("xx_XX.UTF-8".into())),
         ("hostname", |c| c.system.hostname = Some("bad_host".into())),
         ("keymap", |c| c.system.keymap = Some("nope".into())),
-        ("network", |c| c.system.network = Some("wifi".into()))
+        ("network", |c| c.system.network = Some("wifi".into())),
+        ("dns", |c| {
+            c.system.dns = Some(DnsSetting::Name("8.8.8.8".into()));
+        })
     ];
     for (what, set) in cases {
         let root = fake_root();

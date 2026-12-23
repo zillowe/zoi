@@ -250,6 +250,9 @@ pub fn apply_configuration(
         Ok(failed) => outcome.failed_services = failed,
         Err(e) => outcome.errors.push(format!("{e:#}"))
     }
+    if !dry_run && root == Path::new("/") {
+        settings::reload_resolver(&mut settings_report);
+    }
 
     if let Some(desktop) = &config.system.desktop {
         outcome.warnings.push(format!(

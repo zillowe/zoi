@@ -18,6 +18,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use colored::Colorize;
 
 use crate::config::{KeyboardConfig, SystemConfig};
+use crate::dns::{DNS_FILE, Dns, DnsSetting};
 
 /// First line of a block Zoi manages inside a shared file.
 const BLOCK_BEGIN: &str = "# BEGIN zoi system.lua (managed, do not edit)";
@@ -167,6 +168,14 @@ pub fn managed_paths(config: &SystemConfig) -> Vec<String> {
     if system.network.as_deref().is_some_and(|n| n != "none") {
         add(&[NETWORKD_FILE, "/etc/resolv.conf"]);
     }
+    let network = DnsSetting::from(Dns::Network);
+    if system.dns.as_ref().is_some_and(|d| *d != network) {
+        add(&[DNS_FILE]);
+        let resolv_conf = "/etc/resolv.conf".to_string();
+        if !paths.contains(&resolv_conf) {
+            paths.push(resolv_conf);
+        }
+    }
     paths
 }
 
@@ -237,6 +246,9 @@ pub fn apply_settings(
             "Unknown network '{other}' in system.lua: expected \"networkd\" \
              or \"none\""
         )))
+    }
+    if let Some(setting) = &system.dns {
+        check(apply_dns(&mut w, setting, &mut services));
     }
     apparmor_service(&mut w, config, &mut services);
     for (name, service) in &config.services {
@@ -419,6 +431,39 @@ fn unmanage_one(
 
 /// The service that answers on systemd-resolved's stub.
 pub const RESOLVED_SERVICE: &str = "systemd-resolved.service";
+
+/// Makes the running resolver read changed settings: systemd-resolved when
+/// its DNS servers changed, and `NetworkManager` when `/etc/resolv.conf`
+/// did, as it looks there for whom to hand a connection's servers. One that
+/// is not running is left alone; what fails is a warning.
+pub fn reload_resolver(report: &mut SettingsReport) {
+    let touched = |path: &str| {
+        report
+            .changed
+            .iter()
+            .chain(&report.removed)
+            .any(|p| p == path)
+    };
+    let mut units = Vec::new();
+    if touched(DNS_FILE) {
+        units.push(RESOLVED_SERVICE);
+    }
+    if touched("/etc/resolv.conf") {
+        units.push(NETWORKMANAGER_SERVICE);
+    }
+    for unit in units {
+        let done = Command::new("systemctl")
+            .args(["try-reload-or-restart", unit])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !done {
+            report.warnings.push(format!(
+                "Could not reload {unit}: the new DNS settings are used from \
+                 the next start"
+            ));
+        }
+    }
+}
 
 /// The service whose DNS goes through systemd-resolved when
 /// `/etc/resolv.conf` is the stub, as on Fedora's desktops.
@@ -895,6 +940,25 @@ fn apply_networkd(w: &mut Writer) -> Result<()> {
     .join("\n");
     w.write(NETWORKD_FILE, &network)?;
     w.symlink("/etc/resolv.conf", RESOLVED_STUB)
+}
+
+/// Makes systemd-resolved ask the servers `setting` chooses, whatever sets
+/// up the network, and enables it. The network's own servers need no
+/// file: an earlier choice's is removed as any setting no longer there.
+fn apply_dns(
+    w: &mut Writer,
+    setting: &DnsSetting,
+    services: &mut BTreeMap<String, bool>
+) -> Result<()> {
+    let dns =
+        Dns::try_from(setting.clone()).context("Invalid dns in system.lua")?;
+    let Some(settings) = dns.resolved_conf() else {
+        return Ok(());
+    };
+    w.write(DNS_FILE, &format!("{HEADER}\n{settings}"))?;
+    w.symlink("/etc/resolv.conf", RESOLVED_STUB)?;
+    services.insert(RESOLVED_SERVICE.to_string(), true);
+    Ok(())
 }
 
 #[cfg(test)]

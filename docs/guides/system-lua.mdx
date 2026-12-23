@@ -11,19 +11,20 @@ The `/etc/zoi/system.lua` file is the primary configuration file for ZoiOS. It a
 
 Defines global system metadata and the settings an installer would ask for. Every field is optional; a field that was never set leaves that part of the system as it is. Removing a field that an earlier apply set undoes it (see [Removing things from system.lua](#removing-things-from-systemlua)).
 
-| Field             | Type      | Description                                                                                                                                                                                                                                                                                                                                                     |
-| :---------------- | :-------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hostname`        | `string`  | The host name. Written to `/etc/hostname`, with a `127.0.1.1` entry in `/etc/hosts`.                                                                                                                                                                                                                                                                            |
-| `timezone`        | `string`  | Time zone from `/usr/share/zoneinfo` (e.g. `"UTC"`, `"Europe/Berlin"`). `/etc/localtime` links to it. Needs `@core/tzdata`.                                                                                                                                                                                                                                     |
-| `locale`          | `string`  | Default locale, `LANG` in `/etc/locale.conf` (e.g. `"en_US.UTF-8"`).                                                                                                                                                                                                                                                                                            |
-| `locales`         | `list`    | Locales to generate. Defaults to `locale` plus every locale used in `locale_settings`. Selected in `/etc/locale.gen` and compiled with `locale-gen`.                                                                                                                                                                                                            |
-| `locale_settings` | `table`   | Other `/etc/locale.conf` variables: `LANGUAGE` and `LC_*` (e.g. `{ LC_TIME = "en_GB.UTF-8" }`).                                                                                                                                                                                                                                                                 |
-| `keymap`          | `string`  | Console keymap, `KEYMAP` in `/etc/vconsole.conf` (e.g. `"de"`, `"us"`). Needs `@core/kbd`.                                                                                                                                                                                                                                                                      |
-| `console_font`    | `string`  | Console font, `FONT` in `/etc/vconsole.conf` (e.g. `"ter-v16n"`). Needs `@core/kbd`.                                                                                                                                                                                                                                                                            |
-| `keyboard`        | `table`   | Graphical keyboard layout: `layout`, `variant`, `model`, `options` (XKB names). Written to `/etc/X11/xorg.conf.d/00-keyboard.conf`, as `localectl set-x11-keymap` does.                                                                                                                                                                                         |
-| `ntp`             | `boolean` | `true` enables network time synchronisation with the first installed service systemd's `ntp-units.d` lists (chrony when it is installed, else `systemd-timesyncd`), and disables the other listed ones; `false` disables them all.                                                                                                                              |
-| `network`         | `string`  | `"networkd"`: DHCP on every wired interface with `systemd-networkd`, and name resolution through `systemd-resolved` (`/etc/resolv.conf` links to its stub). `"none"`: leave networking alone.                                                                                                                                                                   |
-| `kernel_params`   | `string`  | Appended to the kernel command line, for every bootloader: `systemd-boot` and Limine entries, unified kernel images, and GRUB's entries (where `GRUB_CMDLINE_LINUX`, and for the kernels `GRUB_CMDLINE_LINUX_DEFAULT`, follow it). `zoios-installer`'s desktop profiles add `quiet splash` (Plymouth's splash only shows with `splash`) and a flicker-free set. |
+| Field             | Type               | Description                                                                                                                                                                                                                                                                                                                                                     |
+| :---------------- | :----------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hostname`        | `string`           | The host name. Written to `/etc/hostname`, with a `127.0.1.1` entry in `/etc/hosts`.                                                                                                                                                                                                                                                                            |
+| `timezone`        | `string`           | Time zone from `/usr/share/zoneinfo` (e.g. `"UTC"`, `"Europe/Berlin"`). `/etc/localtime` links to it. Needs `@core/tzdata`.                                                                                                                                                                                                                                     |
+| `locale`          | `string`           | Default locale, `LANG` in `/etc/locale.conf` (e.g. `"en_US.UTF-8"`).                                                                                                                                                                                                                                                                                            |
+| `locales`         | `list`             | Locales to generate. Defaults to `locale` plus every locale used in `locale_settings`. Selected in `/etc/locale.gen` and compiled with `locale-gen`.                                                                                                                                                                                                            |
+| `locale_settings` | `table`            | Other `/etc/locale.conf` variables: `LANGUAGE` and `LC_*` (e.g. `{ LC_TIME = "en_GB.UTF-8" }`).                                                                                                                                                                                                                                                                 |
+| `keymap`          | `string`           | Console keymap, `KEYMAP` in `/etc/vconsole.conf` (e.g. `"de"`, `"us"`). Needs `@core/kbd`.                                                                                                                                                                                                                                                                      |
+| `console_font`    | `string`           | Console font, `FONT` in `/etc/vconsole.conf` (e.g. `"ter-v16n"`). Needs `@core/kbd`.                                                                                                                                                                                                                                                                            |
+| `keyboard`        | `table`            | Graphical keyboard layout: `layout`, `variant`, `model`, `options` (XKB names). Written to `/etc/X11/xorg.conf.d/00-keyboard.conf`, as `localectl set-x11-keymap` does.                                                                                                                                                                                         |
+| `ntp`             | `boolean`          | `true` enables network time synchronisation with the first installed service systemd's `ntp-units.d` lists (chrony when it is installed, else `systemd-timesyncd`), and disables the other listed ones; `false` disables them all.                                                                                                                              |
+| `network`         | `string`           | `"networkd"`: DHCP on every wired interface with `systemd-networkd`, and name resolution through `systemd-resolved` (`/etc/resolv.conf` links to its stub). `"none"`: leave networking alone.                                                                                                                                                                   |
+| `dns`             | `string` or `list` | Who answers domain name questions, through `systemd-resolved`: `"quad9"` (9.9.9.9, blocks known malicious domains), `"cloudflare"` (1.1.1.1), `"network"` (the servers the network gives), or a list of your own servers. See [DNS servers](#dns-servers). Since Zoi 1.40.                                                                                      |
+| `kernel_params`   | `string`           | Appended to the kernel command line, for every bootloader: `systemd-boot` and Limine entries, unified kernel images, and GRUB's entries (where `GRUB_CMDLINE_LINUX`, and for the kernels `GRUB_CMDLINE_LINUX_DEFAULT`, follow it). `zoios-installer`'s desktop profiles add `quiet splash` (Plymouth's splash only shows with `splash`) and a flicker-free set. |
 
 `desktop` is accepted for compatibility but does nothing (applying a configuration that sets it prints a warning): install a desktop by listing its packages in `packages({...})`.
 
@@ -37,6 +38,7 @@ system({
     keyboard = { layout = "de", options = "ctrl:nocaps" },
     ntp = true,
     network = "networkd",
+    dns = "quad9",
     kernel_params = "quiet loglevel=3 mitigations=off",
 })
 ```
@@ -45,7 +47,42 @@ Zoi checks every value before writing anything for it: an unknown time zone, loc
 
 Files that administrators also edit keep their own content: in `/etc/hosts` and `/etc/locale.gen`, Zoi only rewrites a block marked `# BEGIN zoi system.lua` ... `# END zoi system.lua`. The other files (`/etc/locale.conf`, `/etc/vconsole.conf`, the keyboard and network files) are written whole.
 
-`network` and `ntp` enable the services they need. An entry for the same unit in `services({...})` takes precedence.
+`network`, `ntp` and `dns` enable the services they need. An entry for the same unit in `services({...})` takes precedence.
+
+#### DNS servers
+
+Since Zoi 1.40.0, `dns` chooses who answers the system's domain name questions:
+
+| Value                                          | Servers                                                                 | Encrypted (DNS over TLS)        | DNSSEC            |
+| :--------------------------------------------- | :---------------------------------------------------------------------- | :------------------------------ | :---------------- |
+| `"quad9"`                                      | Quad9 (`9.9.9.9`, `149.112.112.112` and IPv6). Refuses malicious names. | Always                          | Required          |
+| `"cloudflare"`                                 | Cloudflare (`1.1.1.1`, `1.0.0.1` and IPv6). No filtering.               | Always                          | Required          |
+| `"network"`, or unset                          | The ones the network gives (the router's or company's).                 | systemd-resolved's own setting  | The same          |
+| `{ "194.242.2.2#dns.mullvad.net" }` (your own) | The ones listed, each `ADDRESS[:PORT][#NAME]`.                          | When every server has a `#NAME` | When they pass it |
+
+`#NAME` is the name in the server's certificate, which is what proves that the
+right server answered. An IPv6 address with a port is in brackets.
+
+```lua
+system({
+    dns = { "194.242.2.2#dns.mullvad.net", "2a07:e340::2#dns.mullvad.net" },
+})
+```
+
+It is written to `/etc/systemd/resolved.conf.d/60-zoi-dns.conf`, enables
+`systemd-resolved.service` and links `/etc/resolv.conf` to its stub. It works the
+same with systemd-networkd and NetworkManager. Applied to the running system, it
+takes effect at once.
+
+An encrypted choice never falls back to unencrypted questions, which has a price
+on some networks:
+
+- One that blocks TCP port 853 leaves names unresolved.
+- The login page of a hotel's or café's Wi-Fi may not open.
+- Names only the network's own servers know (a company's, a cloud's) may not
+  resolve, since those servers seldom speak DNS over TLS.
+
+Use `"network"` on such machines; `resolvectl status` shows what is in use.
 
 ---
 
@@ -467,6 +504,7 @@ apply undoes what the configuration no longer declares:
 | `keymap`, `console_font`                       | `/etc/vconsole.conf` is removed.                                                                                                                                                                                                                                                                                                     |
 | `keyboard`                                     | `/etc/X11/xorg.conf.d/00-keyboard.conf` is removed.                                                                                                                                                                                                                                                                                  |
 | `network = "networkd"` (removed, or `"none"`)  | `/etc/systemd/network/20-wired.network` is removed, `/etc/resolv.conf` too while it points at systemd-resolved's stub, and systemd-networkd and systemd-resolved are disabled. While NetworkManager is enabled, systemd-resolved and the stub stay: NetworkManager resolves through them. Configure networking some other way first. |
+| `dns` (removed, or `"network"`)                | `/etc/systemd/resolved.conf.d/60-zoi-dns.conf` is removed, so the servers the network gives answer again. systemd-resolved and its stub stay while `network = "networkd"` or an enabled NetworkManager uses them.                                                                                                                    |
 | `ntp = true`                                   | The NTP service it enabled is disabled.                                                                                                                                                                                                                                                                                              |
 | a `services({...})` entry with `enable = true` | The unit is disabled.                                                                                                                                                                                                                                                                                                                |
 | a user or group Zoi created                    | It is removed; a user's home directory is kept.                                                                                                                                                                                                                                                                                      |

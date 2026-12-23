@@ -6,6 +6,8 @@ use anyhow::{Result, anyhow};
 use mlua::{Lua, LuaSerdeExt, Table, Value};
 use serde::{Deserialize, Serialize};
 
+use crate::dns::DnsSetting;
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 /// The X11/Wayland keyboard layout (`system({ keyboard = {...} })`), written
 /// to `/etc/X11/xorg.conf.d/00-keyboard.conf` as `localectl` does.
@@ -45,6 +47,11 @@ pub struct SystemMetadata {
     /// Network management: `"networkd"` (systemd-networkd with DHCP on
     /// wired interfaces, and systemd-resolved) or `"none"`.
     pub network: Option<String>,
+    /// Who answers DNS queries: `"quad9"` or `"cloudflare"` (over TLS),
+    /// `"network"` (the servers the network names), or a list of servers.
+    /// See [`crate::dns::Dns`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsSetting>,
     /// Parameters appended to the kernel command line.
     pub kernel_params: Option<String>,
     /// Accepted for compatibility but not acted on: a desktop is installed
