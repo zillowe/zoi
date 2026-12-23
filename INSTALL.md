@@ -225,10 +225,6 @@ for everyone.
 to Applications. It is not notarized by Apple, so the first time, open
 **System Settings > Privacy & Security** and choose **Open Anyway**.
 
-**Windows:** unzip `zoi-software-center-windows-amd64.zip` anywhere and run
-`zoi-software-center.exe`. It is not signed, so SmartScreen may ask first:
-choose **More info**, then **Run anyway**.
-
 [How to use it](https://zillowe.qzz.io/wiki/handbooks/zoi/software-center) is
 in the wiki.
 

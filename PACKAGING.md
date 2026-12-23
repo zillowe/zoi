@@ -182,7 +182,7 @@ just gui-test            # its tests (headless windows)
 ### The Software Center
 
 `crates/software-center` builds `zoi-software-center`, the graphical
-software center (GPUI, through gpui-kit), for Linux, macOS and Windows.
+software center (GPUI, through gpui-kit), for Linux and macOS.
 Zoi's releases ship it since 1.39.0, listed in the signed `SHA512SUMS` like
 every other file:
 
@@ -192,11 +192,9 @@ every other file:
 | `zoi-software-center-linux-{amd64,arm64}.AppImage` | the program in one file, with a `.zsync` beside it for updates |
 | `zoi-software-center_VERSION_{amd64,arm64}.deb`, `zoi-software-center-VERSION.{x86_64,aarch64}.rpm` | packages that depend on `zoi` |
 | `zoi-software-center-macos-{amd64,arm64}.zip` | `Software Center.app`, not notarized by Apple |
-| `zoi-software-center-windows-amd64.zip` | `zoi-software-center.exe` |
 
-`scripts/software-center.sh` (`scripts/software-center.ps1` on Windows)
-builds them. ZoiOS distributions package it from Zoi's source tarball
-instead. It needs the same development files as the graphical installer on
+`scripts/software-center.sh` builds them. ZoiOS distributions package it
+from Zoi's source tarball instead. It needs the same development files as the graphical installer on
 Linux, which `./configure --with-bin=zoi-software-center` checks for:
 
 ```sh

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-# Builds the Software Center for a release, for Linux and macOS (Windows has
-# scripts/software-center.ps1), into scripts/release/software-center:
+# Builds the Software Center for a release, for Linux and macOS, into
+# scripts/release/software-center:
 #
 # - Linux: a .tar.zst with the program and its files under share/, a .deb and
 #   an .rpm (cargo-deb and cargo-generate-rpm), and an .AppImage.

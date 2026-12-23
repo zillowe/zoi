@@ -24,7 +24,7 @@ setting of Zoi's *config.yaml*.
 
 Software is installed for the user, or for everyone where that needs
 administrator rights, which the desktop asks for (*pkexec*(1), or the
-system's own prompt on macOS and Windows).
+system's own prompt on macOS).
 
 What is installed or removed is also written to the user's *home.lua* and,
 on ZoiOS, to */etc/zoi/system.lua*, so that these files keep describing the

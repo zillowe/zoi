@@ -365,24 +365,6 @@ software-center:macos-arm64:
   script:
     - ./scripts/software-center.sh macos-arm64
 
-# On Windows itself: GPUI compiles its shaders with fxc.exe. Perl and NASM
-# build OpenSSL and aws-lc.
-software-center:windows-amd64:
-  extends: .software_center
-  # Two slow cores: more than the project's hour.
-  timeout: 3h
-  tags:
-    - saas-windows-medium-amd64
-  before_script:
-    # OpenSSL's bindings are generated with libclang.
-    - choco install strawberryperl nasm llvm -y --no-progress
-    - $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
-    - Invoke-WebRequest -UseBasicParsing https://win.rustup.rs/x86_64 -OutFile rustup-init.exe
-    - .\rustup-init.exe -y --default-toolchain none
-    - $env:Path = "C:\Strawberry\perl\bin;C:\Program Files\NASM;$env:USERPROFILE\.cargo\bin;$env:Path"
-  script:
-    - .\scripts\software-center.ps1
-
 # The AppImages' .zsync files, made with zync (Zillowe's zsync, in Zoidberg)
 # as the Parlex images' are: zync, AppImageUpdate or any zsync client then
 # updates an older AppImage by fetching only the blocks that changed.
@@ -468,7 +450,6 @@ package:archive:
     - package:rpm
     - software-center:linux-amd64
     - software-center:linux-arm64
-    - software-center:windows-amd64
     - software-center:macos-amd64
     - software-center:macos-arm64
     - software-center:zsync
