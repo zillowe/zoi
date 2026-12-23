@@ -47,9 +47,7 @@ fn registry_tree(root: &Path, version: &str) {
     fs::write(
         root.join("main/hello/hello.pkg.lua"),
         format!(
-            "metadata({{name=\"hello\",repo=\"main\",version=\"{version}\"}})\\
-             \
-             n"
+            "metadata({{name=\"hello\",repo=\"main\",version={version:?}}})\n"
         )
     )
     .expect("recipe");

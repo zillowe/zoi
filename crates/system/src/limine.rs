@@ -388,15 +388,23 @@ pub fn confirm(
 /// The unit running `zoi system boot confirm` once the system is up.
 #[must_use]
 pub fn confirm_unit() -> String {
-    format!(
-        "# Written by Zoi: makes a new kernel the default once it has \
-         booted.\n[Unit]\nDescription=Confirm that the new kernel \
-         booted\nAfter=multi-user.target graphical.target \
-         boot-complete.target\nConditionPathExists=/{TRIAL_FILE}\n\n[Service]\\
-         \
-         nType=oneshot\nExecStart=/usr/bin/zoi system boot \
-         confirm\n\n[Install]\nWantedBy=multi-user.target\n"
-    )
+    // One string a line: a formatter that wraps them must not split a "\n".
+    [
+        "# Written by Zoi: makes a new kernel the default once it has booted.",
+        "[Unit]",
+        "Description=Confirm that the new kernel booted",
+        "After=multi-user.target graphical.target boot-complete.target",
+        &format!("ConditionPathExists=/{TRIAL_FILE}"),
+        "",
+        "[Service]",
+        "Type=oneshot",
+        "ExecStart=/usr/bin/zoi system boot confirm",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        ""
+    ]
+    .join("\n")
 }
 
 /// Writes and enables [`CONFIRM_UNIT`] in the system under `root`.

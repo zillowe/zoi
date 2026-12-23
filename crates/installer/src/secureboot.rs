@@ -231,15 +231,26 @@ pub fn first_boot_tpm2_unit(uuids: &[String]) -> String {
         );
     }
     let _ = write!(script, "rm -f {TPM2_ENROLL_KEY}");
-    format!(
-        "# zoios-installer: seal the LUKS volumes to the TPM2 at the first \
-         boot\n# with Secure Boot on, once the keys enrolled during the \
-         installation are\n# measured into PCR 7.\n[Unit]\nDescription=Seal \
-         the LUKS volumes to the TPM2\nConditionSecurity=uefi-secureboot\\
-         nConditionPathExists={TPM2_ENROLL_KEY}\nAfter=local-fs.target\n\\
-         n[Service]\nType=oneshot\nExecStart=/bin/sh -c \
-         '{script}'\n\n[Install]\nWantedBy=multi-user.target\n"
-    )
+    // One string a line: a formatter that wraps them must not split a "\n".
+    [
+        "# zoios-installer: seal the LUKS volumes to the TPM2 at the first",
+        "# boot with Secure Boot on, once the keys enrolled during the",
+        "# installation are measured into PCR 7.",
+        "[Unit]",
+        "Description=Seal the LUKS volumes to the TPM2",
+        "ConditionSecurity=uefi-secureboot",
+        &format!("ConditionPathExists={TPM2_ENROLL_KEY}"),
+        "After=local-fs.target",
+        "",
+        "[Service]",
+        "Type=oneshot",
+        &format!("ExecStart=/bin/sh -c '{script}'"),
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        ""
+    ]
+    .join("\n")
 }
 
 #[cfg(test)]
@@ -299,5 +310,16 @@ mod tests {
         );
         assert!(unit.contains("luksRemoveKey --batch-mode"), "{unit}");
         assert!(unit.contains(&format!("rm -f {TPM2_ENROLL_KEY}")), "{unit}");
+        // Each setting is on a line of its own.
+        assert!(!unit.contains('\\'), "{unit}");
+        for line in [
+            "ConditionSecurity=uefi-secureboot",
+            &format!("ConditionPathExists={TPM2_ENROLL_KEY}"),
+            "[Service]",
+            "Type=oneshot",
+            "[Install]"
+        ] {
+            assert!(unit.lines().any(|l| l == line), "{line}\n{unit}");
+        }
     }
 }

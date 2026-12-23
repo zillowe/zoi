@@ -1173,17 +1173,27 @@ pub fn install_grub_boot_state(
 /// anything orders itself before it), it records the boot as successful.
 #[must_use]
 pub fn grub_boot_success_unit() -> String {
-    format!(
-        "# Written by Zoi: records a successful boot in GRUB's boot state, so \
-         the\n# next boot's menu stays hidden (bootloader({{ menu = \
-         \"hidden\" }})).\n[Unit]\nDescription=Mark the boot as successful \
-         for GRUB\nAfter=multi-user.target graphical.target \
-         boot-complete.target\nConditionPathExists={GRUB_BOOT_STATE}\n\\
-         n[Service]\nType=oneshot\nEnvironmentFile={GRUB_BOOT_STATE}\\
-         nExecStart=/usr/bin/env ${{ZOI_GRUB_EDITENV}} ${{ZOI_GRUBENV}} set \
-         boot_success=1 \
-         boot_indeterminate=0\n\n[Install]\nWantedBy=multi-user.target\n"
-    )
+    // One string a line: a formatter that wraps them must not split a "\n".
+    [
+        "# Written by Zoi: records a successful boot in GRUB's boot state, so",
+        "# the next boot's menu stays hidden (bootloader({ menu = \"hidden\" \
+         })).",
+        "[Unit]",
+        "Description=Mark the boot as successful for GRUB",
+        "After=multi-user.target graphical.target boot-complete.target",
+        &format!("ConditionPathExists={GRUB_BOOT_STATE}"),
+        "",
+        "[Service]",
+        "Type=oneshot",
+        &format!("EnvironmentFile={GRUB_BOOT_STATE}"),
+        "ExecStart=/usr/bin/env ${ZOI_GRUB_EDITENV} ${ZOI_GRUBENV} set \
+         boot_success=1 boot_indeterminate=0",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        ""
+    ]
+    .join("\n")
 }
 
 /// Stops GRUB's own `10_linux` from listing the kernels as well (Zoi's
@@ -3131,8 +3141,8 @@ mod tests {
             "quiet: yes\n",
             "term_font_scale: 2x2\n",
             "editor_enabled: no\n",
-            "6.12.0\n",
-            "6.9.0\n",
+            "/ZoiOS 6.12.0\n",
+            "/ZoiOS 6.9.0\n",
             "//Before the update\n",
             "/Windows Boot Manager\n    protocol: efi\n    path: \
              boot():/EFI/Microsoft/Boot/bootmgfw.efi\n"
@@ -3782,6 +3792,11 @@ mod tests {
             "ExecStart=/usr/bin/env ${ZOI_GRUB_EDITENV} ${ZOI_GRUBENV} set \
              boot_success=1 boot_indeterminate=0\n"
         ));
+        // Each setting is on a line of its own.
+        assert!(!text.contains('\\'), "{text}");
+        for line in ["[Service]", "Type=oneshot", "[Install]"] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
         assert!(
             root.join("etc/systemd/system/multi-user.target.wants")
                 .join(GRUB_BOOT_SUCCESS_UNIT)

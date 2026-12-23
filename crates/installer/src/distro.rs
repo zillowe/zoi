@@ -487,7 +487,7 @@ mod tests {
             assert!(profile.hides_boot_menu(), "{name}");
             assert_eq!(
                 profile.bootloader,
-                Some(crate::config::Bootloader::Grub),
+                Some(crate::config::Bootloader::Limine),
                 "{name}"
             );
         }

@@ -85,6 +85,13 @@ format:
     - rustup toolchain install nightly --component rustfmt
   script:
     - cargo +nightly fmt --all -- --check
+    # rustfmt wraps some long strings in the middle of a "\n", which changes
+    # what they say: systemd units came out broken that way.
+    - |
+      if grep -rnE '\\\\$' crates --include='*.rs'; then
+        echo 'rustfmt split a "\n" at the end of these lines: shorten the strings'
+        exit 1
+      fi
   rules:
     - if: $CI_COMMIT_TAG
       when: never
