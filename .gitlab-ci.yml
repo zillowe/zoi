@@ -519,7 +519,7 @@ generate_notes:
     # syncing there lets released Zoi versions resolve the package.
     - zoi sync
   script:
-    - PREVIOUS_TAG=$(git describe --tags --abbrev=0 $CI_COMMIT_TAG^ 2>/dev/null || git rev-list --max-parents=0 HEAD)
+    - PREVIOUS_TAG=$(scripts/previous-release.sh "$CI_COMMIT_TAG")
     # gct writes the notes; on any failure (install, API quota, an error
     # printed as output) they come from git-cliff instead.
     - scripts/release-notes.sh "$CI_COMMIT_TAG" "$PREVIOUS_TAG" > notes.md
