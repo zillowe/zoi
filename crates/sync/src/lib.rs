@@ -1000,22 +1000,74 @@ fn sync_git_repos(verbose: bool, scope: types::Scope) -> Result<()> {
     Ok(())
 }
 
-/// Syncs a repository at a path using system git with verbose output.
-fn run_verbose_at_path(db_url: &str, db_path: &Path) -> Result<()> {
-    if db_path.exists() {
-        unshallow_with_git(db_path, false)?;
+/// Refuses a registry whose rewritten history ends before the copy on disk:
+/// a mirror replaying an old, still correctly signed state would otherwise
+/// take packages and advisories back in time. Times are the committer's, in
+/// seconds since the epoch.
+fn check_rewritten_history(current: i64, fetched: i64) -> Result<()> {
+    if fetched < current {
+        return Err(anyhow!(
+            "The registry's history was replaced by an older one. Keeping the \
+             copy on disk."
+        ));
+    }
+    Ok(())
+}
+
+/// Brings the clone at `db_path` to its remote branch with system git. When
+/// the registry's history was rewritten, the clone follows it
+/// ([`check_rewritten_history`]); its signature is checked after the sync
+/// like any other update's.
+fn update_with_git(db_path: &Path, quiet: bool) -> Result<()> {
+    let git = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(db_path)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "Failed to update from the remote repository. {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+
+    if quiet {
+        git(&["fetch", "--quiet"])?;
+    } else {
         let status = Command::new("git")
             .arg("-C")
             .arg(db_path)
-            .arg("pull")
+            .args(["fetch", "--progress"])
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()?;
         if !status.success() {
             return Err(anyhow!(
-                "Failed to pull changes from the remote repository."
+                "Failed to fetch changes from the remote repository."
             ));
         }
+    }
+
+    // Nothing new, or commits on top of the ones here.
+    if git(&["merge", "--ff-only", "--quiet", "@{upstream}"]).is_ok() {
+        return Ok(());
+    }
+    let committed = |rev: &str| -> Result<i64> {
+        Ok(git(&["log", "-1", "--format=%ct", rev])?.parse()?)
+    };
+    check_rewritten_history(committed("HEAD")?, committed("@{upstream}")?)?;
+    git(&["reset", "--hard", "--quiet", "@{upstream}"])?;
+    Ok(())
+}
+
+/// Syncs a repository at a path using system git with verbose output.
+fn run_verbose_at_path(db_url: &str, db_path: &Path) -> Result<()> {
+    if db_path.exists() {
+        unshallow_with_git(db_path, false)?;
+        update_with_git(db_path, false)?;
     } else {
         let mut clone = Command::new("git");
         clone.arg("clone");
@@ -1041,18 +1093,7 @@ fn run_verbose_at_path(db_url: &str, db_path: &Path) -> Result<()> {
 fn run_quiet_git_at_path(db_url: &str, db_path: &Path) -> Result<()> {
     if db_path.exists() {
         unshallow_with_git(db_path, true)?;
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(db_path)
-            .arg("pull")
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!(
-                "Failed to pull changes from the remote repository. {}",
-                stderr.trim()
-            ));
-        }
+        update_with_git(db_path, true)?;
     } else {
         let mut clone = Command::new("git");
         clone.arg("clone");
@@ -1145,11 +1186,20 @@ fn run_non_verbose_at_path(
         let fetch_commit = repo.reference_to_annotated_commit(&fetch_head)?;
         let analysis = repo.merge_analysis(&[&fetch_commit])?;
 
-        if analysis.0.is_up_to_date() {
-        } else if analysis.0.is_fast_forward() {
+        if !analysis.0.is_up_to_date() {
+            if !analysis.0.is_fast_forward() {
+                // The registry's history was rewritten: follow it. The
+                // signature check after the sync covers the new head.
+                let current = repo.head()?.peel_to_commit()?;
+                let fetched = repo.find_commit(fetch_commit.id())?;
+                check_rewritten_history(
+                    current.committer().when().seconds(),
+                    fetched.committer().when().seconds()
+                )?;
+            }
             let refname = format!("refs/heads/{short_branch_name}");
             let mut reference = repo.find_reference(&refname)?;
-            reference.set_target(fetch_commit.id(), "Fast-forwarding")?;
+            reference.set_target(fetch_commit.id(), "zoi sync")?;
             repo.set_head(&refname)?;
 
             let mut checkout_builder = CheckoutBuilder::new();
@@ -1163,11 +1213,6 @@ fn run_non_verbose_at_path(
 
             pb_to_use.set_message(format!("Checkout {}", db_url.cyan()));
             repo.checkout_head(Some(&mut checkout_builder))?;
-        } else {
-            println!(
-                "{}",
-                "Cannot fast-forward. Please run `git pull` manually.".yellow()
-            );
         }
     } else {
         if let Some(parent) = db_path.parent() {
@@ -3044,9 +3089,69 @@ pub fn run(
 mod tests {
     //! Unit tests for the sync helpers.
 
+    use std::path::Path;
+    use std::process::Command;
+
     use super::{
-        advisory_repo, keys_importable_before_verification, parse_hash_file
+        advisory_repo, keys_importable_before_verification, parse_hash_file,
+        run_non_verbose_at_path, run_quiet_git_at_path
     };
+
+    /// Runs git in `dir`, with a commit date of `date` seconds.
+    fn git(dir: &Path, date: u32, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_COMMITTER_DATE", format!("{date} +0000"))
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn a_rewritten_registry_is_followed_but_never_back_in_time() {
+        type Sync = fn(&str, &Path) -> anyhow::Result<()>;
+        let syncs: [Sync; 2] = [run_quiet_git_at_path, |url, path| {
+            run_non_verbose_at_path(url, path, None, None)
+        }];
+        for sync in syncs {
+            let dir = tempfile::tempdir().expect("a directory");
+            let origin = dir.path().join("origin");
+            let copy = dir.path().join("copy");
+            std::fs::create_dir(&origin).expect("origin");
+            let write = |text: &str| {
+                std::fs::write(origin.join("a"), text).expect("write");
+            };
+            let read =
+                || std::fs::read_to_string(copy.join("a")).expect("read");
+
+            git(&origin, 1_000_000, &["init", "-q", "-b", "main"]);
+            write("one");
+            git(&origin, 1_000_000, &["add", "a"]);
+            git(&origin, 1_000_000, &["commit", "-qm", "one"]);
+            let url = format!("file://{}", origin.display());
+            sync(&url, &copy).expect("clone");
+            assert_eq!(read(), "one");
+
+            write("two");
+            git(&origin, 2_000_000, &["commit", "-qam", "two"]);
+            sync(&url, &copy).expect("fast-forward");
+            assert_eq!(read(), "two");
+
+            write("three");
+            git(&origin, 3_000_000, &["commit", "-qa", "--amend", "-m", "3"]);
+            sync(&url, &copy).expect("a rewritten history is followed");
+            assert_eq!(read(), "three");
+
+            write("old");
+            git(&origin, 2_500_000, &["commit", "-qa", "--amend", "-m", "o"]);
+            assert!(sync(&url, &copy).is_err(), "an older one is refused");
+            assert_eq!(read(), "three");
+        }
+    }
 
     #[test]
     fn advisory_repo_drops_the_package_directory() {
