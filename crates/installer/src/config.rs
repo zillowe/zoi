@@ -12,6 +12,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use zoi_core::types::SnapshotPolicy;
+use zoi_system::dns::Dns;
 
 use crate::distro::Distro;
 
@@ -64,6 +65,11 @@ pub struct InstallConfig {
     /// Networking of the installed system.
     #[serde(default)]
     pub network: Network,
+    /// Who answers DNS queries (`quad9`, `cloudflare`, `network` or a list
+    /// of servers; unset: the distribution's default). See
+    /// [`InstallConfig::dns_choice`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<Dns>,
     /// The distribution profile (`minimal`, `server`, ...).
     pub profile: String,
     /// Which firmware to install.
@@ -887,6 +893,7 @@ impl InstallConfig {
                 .and_then(|p| p.network)
                 .map(Network::from)
                 .unwrap_or_default(),
+            dns: None,
             profile: distro
                 .default_profile
                 .clone()
@@ -940,6 +947,22 @@ impl InstallConfig {
     pub fn apparmor_enabled(&self, distro: &Distro) -> bool {
         self.apparmor
             .unwrap_or_else(|| distro.features.contains_key("apparmor"))
+    }
+
+    /// Who answers the installed system's DNS queries: as configured, else
+    /// `distro`'s default. The servers given with a fixed address are asked
+    /// instead of either, and a system without a network set up is left
+    /// without a choice.
+    #[must_use]
+    pub fn dns_choice(&self, distro: &Distro) -> Dns {
+        match &self.network {
+            Network::None => Dns::Network,
+            Network::Static(net) if !net.dns.is_empty() => Dns::Network,
+            _ => self
+                .dns
+                .clone()
+                .unwrap_or_else(|| distro.defaults.dns.clone())
+        }
     }
 
     /// The size of the swap file in GiB on a machine with `memory_kib` of

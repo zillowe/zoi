@@ -227,7 +227,13 @@ when Secure Boot is on).
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
 "interface": ..., "address": "192.168.1.15/24", "gateway": ..., "dns":
-[...]}`. Each user is `{"name": ..., "sudo": false, "shell": "/usr/bin/bash",
+[...]}`. *dns* (absent: the distribution's default, Quad9 on Parlex) is *quad9*,
+*cloudflare*, *network* (the servers the network gives) or a list of servers,
+`["194.242.2.2#dns.mullvad.net"]`: an address, and after *#* the name in its
+certificate, without which it is asked unencrypted. It becomes *dns* in
+_system.lua_. A static network with its own *dns* uses that instead, and a
+system with no network gets none.
+Each user is `{"name": ..., "sudo": false, "shell": "/usr/bin/bash",
 "groups": [], "full_name": "...", "ssh_keys": ["ssh-ed25519 AAAA..."]}`:
 *full_name* is shown on login screens, *ssh_keys* are public keys that may
 log in over SSH (the text installer also takes `gh:NAME` and `gl:NAME`, a
@@ -388,7 +394,8 @@ definition. Its keys:
   for Turing and later cards (`min_device: "0x1e00"`).
 *defaults*::
   The starting answers: *hostname* (default `zoios`), *timezone* (`UTC`),
-  *locale* (`en_US.UTF-8`) and *keymap* (`us`).
+  *locale* (`en_US.UTF-8`), *keymap* (`us`) and *dns* (`network`; Parlex:
+  `quad9`).
 
 == Environment
 

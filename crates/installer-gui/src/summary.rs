@@ -4,6 +4,7 @@
 //! These are plain functions of the configuration, so they are tested
 //! without a window.
 
+use zoi_system::dns::Dns;
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::config::{
     Credentials, DiskConfig, Filesystem, Firmware, InstallConfig, Network,
@@ -337,7 +338,7 @@ pub fn value(
         }
         .to_string(),
         Page::Network => format!(
-            "{} · {}",
+            "{} · {}{}",
             config.hostname,
             match &config.network {
                 Network::Networkd => "systemd-networkd".to_string(),
@@ -345,6 +346,11 @@ pub fn value(
                 Network::Static(n) =>
                     format!("{} on {}", n.address, n.interface),
                 Network::None => "no network".to_string()
+            },
+            match config.dns_choice(distro) {
+                Dns::Network => String::new(),
+                Dns::Custom(_) => " · your own DNS".to_string(),
+                named => format!(" · {} DNS", named.title())
             }
         ),
         Page::Root => {

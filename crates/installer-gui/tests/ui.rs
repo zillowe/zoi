@@ -10,6 +10,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, ScrollDelta, TestAppContext, Window,
     WindowHandle, point, px, size
 };
+use zoi_system::dns::Dns;
 use zoios_installer::config::{Credentials, InstallConfig, Network};
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
@@ -329,6 +330,25 @@ fn a_desktop_profile_brings_its_network(cx: &mut TestAppContext) {
     assert_eq!(
         opened.read(cx, |i| i.config.network.clone()),
         Network::NetworkManager
+    );
+}
+
+#[gpui_kit::test]
+fn dns_servers_of_ones_own_are_checked(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Network, window, cx));
+    opened.click(cx, "dns-own");
+    opened.scroll_to_end(cx);
+    opened.type_into(cx, "own-dns", "dns.mullvad.net");
+    opened.click(cx, "done");
+    // A name is not an address: the page stays open.
+    assert_eq!(opened.read(cx, |i| i.config.dns.clone()), None);
+
+    opened.click(cx, "dns-cloudflare");
+    opened.click(cx, "done");
+    assert_eq!(
+        opened.read(cx, |i| i.config.dns.clone()),
+        Some(Dns::Cloudflare)
     );
 }
 

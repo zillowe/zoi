@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+use zoi_system::dns::Dns;
 
 /// The Parlex Linux definition, used when no other is found.
 const BUILTIN: &str = include_str!("../distros/parlex.yaml");
@@ -191,7 +192,11 @@ pub struct Defaults {
     pub locale: String,
     /// Console keymap.
     #[serde(default = "default_keymap")]
-    pub keymap: String
+    pub keymap: String,
+    /// Who answers DNS queries: `quad9`, `cloudflare`, `network` (the
+    /// servers the network names) or a list of servers.
+    #[serde(default)]
+    pub dns: Dns
 }
 
 impl Default for Defaults {
@@ -200,7 +205,8 @@ impl Default for Defaults {
             hostname: default_hostname(),
             timezone: default_timezone(),
             locale: default_locale(),
-            keymap: default_keymap()
+            keymap: default_keymap(),
+            dns: Dns::default()
         }
     }
 }
@@ -404,6 +410,18 @@ mod tests {
         assert_eq!(config.network, crate::config::Network::NetworkManager);
         let bad = "name: X\nid: x\nprofiles:\n  - name: d\n    network: wifi\n";
         assert!(Distro::parse(bad).is_err());
+    }
+
+    #[test]
+    fn every_profile_has_a_firewall() {
+        let distro = Distro::builtin().expect("distro");
+        for profile in &distro.profiles {
+            assert!(
+                profile.services.iter().any(|s| s == "firewalld.service"),
+                "{}",
+                profile.name
+            );
+        }
     }
 
     #[test]

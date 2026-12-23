@@ -16,22 +16,37 @@ base_packages:
 # the installed system gets them too. The official registry is always there.
 registries: []
 
+# Every profile is guarded by firewalld: these three with its public zone,
+# which lets in SSH and DHCPv6 only, the desktops with parlex-desktop. chrony
+# keeps the clock with NTS (authenticated time) in all of them; the `ntp`
+# answer enables it.
 profiles:
   - name: minimal
     description: The base system only
-    packages: []
+    packages:
+      - "@main/firewalld"
+      - "@main/chrony"
+    services:
+      - firewalld.service
   - name: server
     description: OpenSSH server running at boot, and console tools
     packages:
+      - "@main/firewalld"
+      - "@main/chrony"
       - "@main/tmux"
       - "@main/htop"
     services:
+      - firewalld.service
       - sshd.service
   - name: development
     description: The build toolchain (GCC, make, autotools, pkgconf) and Git
     packages:
       - "@core/base:dev"
       - "@core/git"
+      - "@main/firewalld"
+      - "@main/chrony"
+    services:
+      - firewalld.service
   # The desktops, as Fedora's KDE Plasma and Workstation editions install
   # them (Wayland only). They boot quietly behind Plymouth's splash, which
   # only shows with `splash`: Fedora's flicker-free boot (`rhgb quiet`,
@@ -44,7 +59,8 @@ profiles:
   # network choice enables, resolving names through systemd-resolved;
   # chrony keeps the clock (with NTS), kmscon runs on the virtual consoles,
   # Avahi resolves .local names, and firewalld guards them with the
-  # parlex-desktop zone (Fedora Workstation's rules). They boot with GRUB,
+  # parlex-desktop zone (SSH, KDE Connect, .local names and the Samba
+  # client only). They boot with GRUB,
   # themed by parlex-desktop's Parlex GRUB theme, unless the disk is
   # encrypted (GRUB cannot read /boot inside it): then systemd-boot on
   # UEFI and Limine on BIOS. The other profiles use systemd-boot on UEFI
@@ -205,3 +221,5 @@ defaults:
   timezone: UTC
   locale: en_US.UTF-8
   keymap: us
+  # Quad9 over TLS, instead of the servers the network names.
+  dns: quad9

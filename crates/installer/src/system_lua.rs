@@ -7,6 +7,8 @@
 
 use std::fmt::Write as _;
 
+use zoi_system::dns::Dns;
+
 use crate::config::{
     Bootloader, Credentials, Firmware, InstallConfig, Network, Swap, User
 };
@@ -233,6 +235,17 @@ pub fn render(
     let _ = writeln!(lua, "\tkeymap = {},", lua_string(&config.keymap));
     let _ = writeln!(lua, "\tntp = {},", config.ntp);
     let _ = writeln!(lua, "\tnetwork = {},", lua_string(network));
+    if config.network != Network::None {
+        let value = match config.dns_choice(distro) {
+            Dns::Custom(servers) => {
+                let servers: Vec<String> =
+                    servers.iter().map(|s| lua_string(s)).collect();
+                format!("{{ {} }}", servers.join(", "))
+            }
+            named => lua_string(named.name())
+        };
+        let _ = writeln!(lua, "\tdns = {value},");
+    }
     if !extras.kernel_params.is_empty() {
         let _ = writeln!(
             lua,
@@ -430,6 +443,56 @@ mod tests {
         let boot = read.bootloader.expect("bootloader");
         assert_eq!(boot.efi_dir.as_deref(), Some("/efi"));
         assert_eq!(boot.xbootldr_dir.as_deref(), Some("/boot"));
+    }
+
+    /// The `dns` Zoi reads from the `system.lua` of `config`.
+    fn rendered_dns(
+        config: &InstallConfig,
+        distro: &Distro
+    ) -> Option<zoi_system::dns::DnsSetting> {
+        let lua = render(
+            config,
+            &Credentials::default(),
+            distro,
+            &layout(),
+            &Extras::default()
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("system.lua");
+        std::fs::write(&path, &lua).expect("write");
+        let read = zoi_system::config::load_system_lua(&path)
+            .unwrap_or_else(|e| panic!("{e}\n{lua}"));
+        read.system.dns
+    }
+
+    #[test]
+    fn the_dns_choice_reaches_system_lua() {
+        use zoi_system::dns::DnsSetting;
+
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        let name = |name: &str| Some(DnsSetting::Name(name.to_string()));
+        assert_eq!(rendered_dns(&config, &distro), name("quad9"));
+        config.dns = Some(Dns::Cloudflare);
+        assert_eq!(rendered_dns(&config, &distro), name("cloudflare"));
+
+        let servers = vec!["194.242.2.2#dns.mullvad.net".to_string()];
+        config.dns = Some(Dns::Custom(servers.clone()));
+        assert_eq!(
+            rendered_dns(&config, &distro),
+            Some(DnsSetting::Servers(servers))
+        );
+
+        // The servers of a fixed address are not overruled.
+        config.network = Network::Static(crate::config::StaticNetwork {
+            interface: "eth0".to_string(),
+            address: "10.0.0.2/24".to_string(),
+            gateway: None,
+            dns: vec!["10.0.0.1".to_string()]
+        });
+        assert_eq!(rendered_dns(&config, &distro), name("network"));
+        config.network = Network::None;
+        assert_eq!(rendered_dns(&config, &distro), None);
     }
 
     #[test]

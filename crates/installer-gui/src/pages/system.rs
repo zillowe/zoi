@@ -5,6 +5,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px
 };
+use zoi_system::dns::{Dns, DnsSetting};
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::config::{
     Bootloader, BootloaderConfig, Network, SecureBootSetup, StaticNetwork, Swap
@@ -160,6 +161,18 @@ impl Installer {
                     cx
                 );
                 self.input("dns", &dns, "Space-separated", false, window, cx);
+                let own = match &self.config.dns {
+                    Some(Dns::Custom(servers)) => servers.join(" "),
+                    _ => String::new()
+                };
+                self.input(
+                    "own-dns",
+                    &own,
+                    "194.242.2.2#dns.mullvad.net 192.168.1.1",
+                    false,
+                    window,
+                    cx
+                );
                 let option = match self.config.network {
                     Network::Networkd => 0,
                     Network::NetworkManager => 1,
@@ -551,6 +564,35 @@ impl Installer {
             ),
             card("net-none", 3, "None", "Set it up after booting.", cx),
         ];
+        let dns = draft
+            .config
+            .dns
+            .clone()
+            .unwrap_or_else(|| self.distro().defaults.dns.clone());
+        let own_dns = matches!(dns, Dns::Custom(_));
+        let dns_cards = Dns::NAMED
+            .into_iter()
+            .chain([Dns::Custom(Vec::new())])
+            .map(|choice| {
+                let id = match choice {
+                    Dns::Quad9 => "dns-quad9",
+                    Dns::Cloudflare => "dns-cloudflare",
+                    Dns::Network => "dns-network",
+                    Dns::Custom(_) => "dns-own"
+                };
+                radio_card(
+                    id,
+                    choice.title(),
+                    choice.description(),
+                    choice.name() == dns.name()
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let choice = choice.clone();
+                    this.change_draft(|d| d.config.dns = Some(choice), cx);
+                }))
+                .into_any_element()
+            })
+            .collect::<Vec<_>>();
         let interface = if self.facts.interfaces.is_empty() {
             self.text_field("interface")
         } else {
@@ -620,6 +662,21 @@ impl Installer {
                             )))
                     )
             )
+            .when(option != 3, |c| {
+                c.child(section("DNS", grid(2, 8., dns_cards)))
+                    .when(own_dns, |c| {
+                        c.child(div().mt(px(10.)).child(field(
+                            "Your own servers (add #NAME to ask one over TLS)",
+                            self.text_field("own-dns")
+                        )))
+                    })
+                    .child(div().mt(px(8.)).child(hint(
+                        "Who looks up the addresses of websites. The \
+                         encrypted ones need port 853, which some company, \
+                         school and hotel networks block. DNS servers given \
+                         with a fixed address are used instead."
+                    )))
+            })
             .into_any_element()
     }
 
@@ -684,6 +741,7 @@ impl Installer {
                     .trim()
                     .to_string();
                 let address = self.value("address", cx).trim().to_string();
+                let own_dns = self.value("own-dns", cx);
                 let gateway = self.value("gateway", cx).trim().to_string();
                 let dns: Vec<String> = self
                     .value("dns", cx)
@@ -693,6 +751,16 @@ impl Installer {
                 let Some(draft) = &mut self.draft else {
                     return Ok(());
                 };
+                if matches!(draft.config.dns, Some(Dns::Custom(_)))
+                    && draft.option != 3
+                {
+                    let servers =
+                        own_dns.split_whitespace().map(String::from).collect();
+                    draft.config.dns = Some(
+                        Dns::try_from(DnsSetting::Servers(servers))
+                            .map_err(|e| format!("{e}."))?
+                    );
+                }
                 draft.config.hostname = hostname;
                 draft.config.network = match draft.option {
                     0 => Network::Networkd,

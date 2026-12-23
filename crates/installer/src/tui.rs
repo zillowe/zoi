@@ -25,6 +25,7 @@ use ratatui::widgets::{
     Block, Borders, List, ListItem, ListState, Paragraph, Wrap
 };
 use zoi_core::types::SnapshotPolicy;
+use zoi_system::dns::{Dns, DnsSetting};
 
 use crate::config::{
     Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
@@ -662,6 +663,8 @@ enum Item {
     Profile,
     /// Network.
     Network,
+    /// DNS servers.
+    Dns,
     /// Extra packages.
     Packages,
     /// Where the packages come from: the network, or an offline set.
@@ -863,6 +866,7 @@ impl Guided<'_> {
             Item::Users,
             Item::Profile,
             Item::Network,
+            Item::Dns,
             Item::Packages,
             Item::PackageSource,
             Item::Timezone,
@@ -1054,6 +1058,7 @@ impl Guided<'_> {
                     Network::None => "none".to_string()
                 }
             ),
+            Item::Dns => ("DNS", self.dns_value()),
             Item::Packages => (
                 "Additional packages",
                 if c.packages.is_empty() {
@@ -1424,6 +1429,41 @@ impl Guided<'_> {
                     Some(2) => self.edit_static(screen)?,
                     Some(_) => self.config.network = Network::None,
                     None => {}
+                }
+            }
+            Item::Dns => {
+                let chosen = self
+                    .config
+                    .dns
+                    .clone()
+                    .unwrap_or_else(|| self.distro.defaults.dns.clone());
+                let mut choices = Dns::NAMED.to_vec();
+                let current =
+                    choices.iter().position(|d| *d == chosen).unwrap_or(3);
+                let own = match chosen {
+                    Dns::Custom(servers) => servers,
+                    _ => Vec::new()
+                };
+                choices.push(Dns::Custom(own.clone()));
+                let options: Vec<String> = choices
+                    .iter()
+                    .map(|d| format!("{}: {}", d.title(), d.description()))
+                    .collect();
+                if let Some(i) = select(
+                    screen,
+                    "DNS",
+                    "Who looks up the addresses of websites. Quad9 and \
+                     Cloudflare need port 853, which some company, school and \
+                     hotel networks block.",
+                    &options,
+                    current
+                )? {
+                    match choices.get(i) {
+                        Some(Dns::Custom(_)) => {
+                            self.edit_dns(screen, &own)?;
+                        }
+                        named => self.config.dns = named.cloned()
+                    }
                 }
             }
             Item::Packages => {
@@ -2796,6 +2836,41 @@ impl Guided<'_> {
             }
             source = typed;
         }
+    }
+
+    /// Who answers DNS queries, for the menu.
+    fn dns_value(&self) -> String {
+        match &self.config.network {
+            Network::None => "not set up".to_string(),
+            Network::Static(net) if !net.dns.is_empty() => net.dns.join(" "),
+            _ => match self.config.dns_choice(self.distro) {
+                Dns::Custom(servers) => servers.join(" "),
+                named => named.title().to_string()
+            }
+        }
+    }
+
+    /// Asks for DNS servers of one's own, `own` being the ones given before,
+    /// until they are right or the question is left.
+    fn edit_dns(&mut self, screen: &mut Screen, own: &[String]) -> Result<()> {
+        let mut text = own.join(" ");
+        let mut hint = "Space-separated IP addresses. Add #NAME to ask one \
+                        over TLS: 194.242.2.2#dns.mullvad.net"
+            .to_string();
+        while let Some(answer) =
+            input(screen, "Your own DNS servers", &hint, &text, false)?
+        {
+            let servers = answer.split_whitespace().map(String::from).collect();
+            match Dns::try_from(DnsSetting::Servers(servers)) {
+                Ok(dns) => {
+                    self.config.dns = Some(dns);
+                    break;
+                }
+                Err(e) => hint = e.to_string()
+            }
+            text = answer;
+        }
+        Ok(())
     }
 
     /// Asks for a fixed network configuration.

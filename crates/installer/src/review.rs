@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use zoi_core::types::SnapshotPolicy;
+use zoi_system::dns::Dns;
 
 use crate::beside::DiskDetails;
 use crate::config::{
@@ -1190,6 +1191,23 @@ pub fn review(
             Network::None => "none".to_string()
         }
     ));
+    match &config.network {
+        Network::None => {}
+        Network::Static(n) if !n.dns.is_empty() => {
+            software.push(format!("DNS: {}", n.dns.join(" ")));
+        }
+        _ => {
+            let dns = config.dns_choice(distro);
+            software.push(format!(
+                "DNS: {}{}",
+                match &dns {
+                    Dns::Custom(servers) => servers.join(" "),
+                    named => named.title().to_string()
+                },
+                if dns.encrypted() { " (encrypted)" } else { "" }
+            ));
+        }
+    }
     software.push(format!(
         "Swap: {}",
         match config.swap_file_gib(machine.memory_kib) {
