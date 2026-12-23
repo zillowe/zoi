@@ -1172,6 +1172,18 @@ pub fn review(
     {
         accounts.push(format!("{name} is logged in at every start"));
     }
+    if config.first_boot_user {
+        accounts.push(
+            "The first user is made by whoever starts the computer first"
+                .to_string()
+        );
+    }
+    if let Some(domain) = &config.domain {
+        accounts.push(format!(
+            "The computer joins the domain {} (as {})",
+            domain.name, domain.user
+        ));
+    }
     sections.push(Section {
         title: "Accounts".to_string(),
         lines: accounts
@@ -1195,6 +1207,15 @@ pub fn review(
         format!("Profile: {profile}"),
         format!("Additional packages: {}", list_or_none(&config.packages)),
     ];
+    if !config.app_groups.is_empty() {
+        software.insert(
+            3,
+            format!(
+                "Applications: {}",
+                config.app_group_titles(distro).join(", ")
+            )
+        );
+    }
     if !config.services.is_empty() {
         software.push(format!("Services: {}", config.services.join(" ")));
     }
@@ -1213,6 +1234,14 @@ pub fn review(
             Network::None => "none".to_string()
         }
     ));
+    if !config.links.is_empty() {
+        let links: Vec<String> =
+            config.links.iter().map(ToString::to_string).collect();
+        software.push(format!("Network links: {}", links.join(" ")));
+    }
+    if let Some(proxy) = &config.proxy {
+        software.push(format!("Proxy: {proxy}"));
+    }
     match &config.network {
         Network::None => {}
         Network::Static(n) if !n.dns.is_empty() => {

@@ -246,16 +246,22 @@ pub fn value(
                 "set by hand"
             }
         ),
-        Page::Profile => distro.profile(&config.profile).map_or_else(
-            || config.profile.clone(),
-            |p| {
-                if p.description.is_empty() {
-                    p.name.clone()
-                } else {
-                    p.description.clone()
+        Page::Profile => {
+            let profile = distro.profile(&config.profile).map_or_else(
+                || config.profile.clone(),
+                |p| {
+                    if p.description.is_empty() {
+                        p.name.clone()
+                    } else {
+                        p.description.clone()
+                    }
                 }
-            }
-        ),
+            );
+            std::iter::once(profile)
+                .chain(config.app_group_titles(distro))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        }
         Page::Kernel => {
             distro.chosen_kernel(config.kernel.as_deref()).map_or_else(
                 || "The base packages' kernel".to_string(),
@@ -370,7 +376,9 @@ pub fn value(
             }
         }
         Page::Users => {
-            if config.users.is_empty() {
+            if config.first_boot_user {
+                "Asked for at the first start".to_string()
+            } else if config.users.is_empty() {
                 "No user will be created".to_string()
             } else {
                 config
@@ -498,6 +506,7 @@ pub fn required(
         },
         Page::Users => {
             credentials.root_password_hash.is_none()
+                && !config.first_boot_user
                 && !config.users.iter().any(|u| u.sudo)
         }
         Page::Network => {

@@ -1,0 +1,49 @@
+#!/bin/bash
+# Written by zoios-installer: asks for the first user, once.
+# The user may use sudo. Its answers stay on this computer.
+set -u
+trap '' INT QUIT TSTP
+
+done_file=/var/lib/zoios-installer/first-user
+system="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-Linux}")"
+
+# Somebody made one already (over the network, say).
+if awk -F: '$3 >= 1000 && $3 < 60000 { found = 1 } END { exit !found }' /etc/passwd; then
+	mkdir -p "${done_file%/*}" && : >"$done_file"
+	exit 0
+fi
+
+# No kernel or service messages over the questions.
+dmesg --console-off 2>/dev/null
+kill -s RTMIN+21 1 2>/dev/null
+clear
+printf '\n  Welcome to %s\n\n  Make your user account to begin.\n\n' "$system"
+
+while :; do
+	read -r -p "  User name: " name || { sleep 1; echo; continue; }
+	if [[ ! "$name" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+		printf '  Lowercase letters, digits, _ and -, starting with a letter.\n\n'
+		continue
+	fi
+	if getent passwd "$name" >/dev/null; then
+		printf '  The system has a user %s already.\n\n' "$name"
+		continue
+	fi
+	read -r -p "  Your name (may stay empty): " full_name || { sleep 1; echo; continue; }
+	if [[ "$full_name" == *[:,]* ]]; then
+		printf '  A name cannot have : or , in it.\n\n'
+		continue
+	fi
+	useradd --create-home --groups wheel --shell /bin/bash --comment "$full_name" -- "$name" && break
+	printf '  That did not work; try another name.\n\n'
+done
+until passwd -- "$name"; do
+	printf '\n  Try again.\n\n'
+	sleep 1
+done
+
+mkdir -p "${done_file%/*}" && : >"$done_file"
+dmesg --console-on 2>/dev/null
+kill -s RTMIN+20 1 2>/dev/null
+printf '\n  Done. Log in as %s; sudo makes you the administrator.\n' "$name"
+sleep 2

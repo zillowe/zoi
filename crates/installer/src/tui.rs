@@ -654,12 +654,22 @@ enum Item {
     RootPassword,
     /// User accounts.
     Users,
+    /// Leaving the user to the first start.
+    FirstBootUser,
+    /// The company domain to join.
+    Domain,
     /// The user logged in at every start (a desktop with users).
     Autologin,
     /// Profile.
     Profile,
+    /// Groups of applications beside it.
+    AppGroups,
     /// Network.
     Network,
+    /// VLANs, bonds and bridges.
+    Links,
+    /// The proxy.
+    Proxy,
     /// DNS servers.
     Dns,
     /// Extra packages.
@@ -970,8 +980,10 @@ impl Guided<'_> {
             Item::Hostname,
             Item::RootPassword,
             Item::Users,
+            Item::FirstBootUser,
             Item::Autologin,
             Item::Profile,
+            Item::AppGroups,
             Item::Network,
             Item::Dns,
             Item::Packages,
@@ -980,6 +992,14 @@ impl Guided<'_> {
             Item::Ntp,
             Item::Firmware,
         ];
+        if self
+            .distro
+            .app_groups_for(&self.config.profile)
+            .next()
+            .is_none()
+        {
+            items.retain(|i| *i != Item::AppGroups);
+        }
         if self.distro.kernels.len() < 2 {
             items.retain(|i| *i != Item::Kernel);
         }
@@ -991,10 +1011,18 @@ impl Guided<'_> {
         {
             items.retain(|i| *i != Item::Autologin);
         }
+        if !self.config.users.is_empty() {
+            items.retain(|i| *i != Item::FirstBootUser);
+        }
         if !self.distro.features.contains_key("apparmor") {
             items.retain(|i| *i != Item::AppArmor);
         }
         if self.advanced {
+            if self.distro.features.contains_key("domain") {
+                items.push(Item::Domain);
+            }
+            items.push(Item::Links);
+            items.push(Item::Proxy);
             items.push(Item::Registries);
             items.push(Item::CustomCommands);
             items.push(Item::ErrorCommands);
@@ -1175,6 +1203,14 @@ impl Guided<'_> {
                 c.autologin.clone().unwrap_or_else(|| "no".to_string())
             ),
             Item::Profile => ("Profile", c.profile.clone()),
+            Item::AppGroups => (
+                "Applications",
+                if c.app_groups.is_empty() {
+                    "none added".to_string()
+                } else {
+                    c.app_group_titles(self.distro).join(", ")
+                }
+            ),
             Item::Network => (
                 "Network",
                 match &c.network {
@@ -1229,6 +1265,28 @@ impl Guided<'_> {
             Item::ErrorCommands => {
                 ("Commands if it fails", count_commands(&c.error_commands))
             }
+            Item::FirstBootUser => (
+                "Ask for the user at the first start",
+                if c.first_boot_user { "yes" } else { "no" }.to_string()
+            ),
+            Item::Domain => (
+                "Join a domain",
+                c.domain
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), |d| d.name.clone())
+            ),
+            Item::Links => (
+                "VLANs, bonds, bridges",
+                if c.links.is_empty() {
+                    "none".to_string()
+                } else {
+                    crate::netlink::text(&c.links)
+                }
+            ),
+            Item::Proxy => (
+                "Proxy",
+                c.proxy.clone().unwrap_or_else(|| "none".to_string())
+            ),
             Item::LogServer => (
                 "Send the log to",
                 c.log_server
@@ -1581,14 +1639,48 @@ impl Guided<'_> {
                     select(screen, "Profile", "", &options, current)?
                     && let Some(profile) = profiles.get(i)
                 {
-                    self.config.profile.clone_from(&profile.name);
                     // A profile's network (a desktop's NetworkManager)
                     // replaces the current choice; Network still changes it.
-                    if let Some(network) = profile.network {
-                        self.config.network = Network::from(network);
-                    }
+                    self.config.choose_profile(self.distro, &profile.name);
                     // So does its bootloader, unless one was chosen.
                     self.refresh_bootloader();
+                }
+            }
+            Item::AppGroups => {
+                let mut current = 0;
+                loop {
+                    let groups: Vec<&crate::distro::AppGroup> = self
+                        .distro
+                        .app_groups_for(&self.config.profile)
+                        .collect();
+                    let mut options: Vec<String> = groups
+                        .iter()
+                        .map(|g| {
+                            let on = self.config.app_groups.contains(&g.name);
+                            format!(
+                                "[{}] {}: {}",
+                                if on { 'x' } else { ' ' },
+                                g.title(),
+                                g.description
+                            )
+                        })
+                        .collect();
+                    options.push("Done".to_string());
+                    let Some(i) = select(
+                        screen,
+                        "Applications",
+                        "Enter adds a group or takes it out. They can be \
+                         installed later as well.",
+                        &options,
+                        current
+                    )?
+                    else {
+                        break;
+                    };
+                    let Some(group) = groups.get(i) else { break };
+                    let name = group.name.clone();
+                    self.config.toggle_app_group(&name);
+                    current = i;
                 }
             }
             Item::Network => {
@@ -1736,6 +1828,60 @@ impl Guided<'_> {
                  log's path.",
                 "cp \"$ZOIOS_LOG\" /run/media/usb/"
             )?,
+            Item::FirstBootUser => {
+                let options = [
+                    "No: the users are made now".to_string(),
+                    "Yes: whoever starts the computer first makes their own"
+                        .to_string()
+                ];
+                if let Some(i) = select(
+                    screen,
+                    "Ask for the user at the first start",
+                    "For a computer you sell or give away, or a disk you \
+                     copy. If you encrypt the disk, its passphrase has to be \
+                     passed on.",
+                    &options,
+                    usize::from(self.config.first_boot_user)
+                )? {
+                    self.config.first_boot_user = i == 1;
+                }
+            }
+            Item::Domain => self.edit_domain(screen)?,
+            Item::Links => {
+                let mut text = crate::netlink::text(&self.config.links);
+                let mut help = crate::netlink::HELP.to_string();
+                while let Some(answer) = input(
+                    screen,
+                    "VLANs, bonds, bridges",
+                    &help,
+                    &text,
+                    false
+                )? {
+                    match crate::netlink::parse(&answer) {
+                        Ok(links) => {
+                            self.config.links = links;
+                            break;
+                        }
+                        Err(e) => help = e
+                    }
+                    text = answer;
+                }
+            }
+            Item::Proxy => {
+                if let Some(proxy) = input(
+                    screen,
+                    "Proxy",
+                    "What the network needs to reach the internet, used now \
+                     and by the new system: http://proxy.example.org:3128. \
+                     Empty for none.",
+                    self.config.proxy.as_deref().unwrap_or_default(),
+                    false
+                )? {
+                    let proxy = proxy.trim();
+                    self.config.proxy =
+                        (!proxy.is_empty()).then(|| proxy.to_string());
+                }
+            }
             Item::LogServer => {
                 if let Some(server) = input(
                     screen,
@@ -3069,6 +3215,69 @@ impl Guided<'_> {
             }
             text = answer;
         }
+        Ok(())
+    }
+
+    /// Asks for the domain to join, and who may add computers to it.
+    fn edit_domain(&mut self, screen: &mut Screen) -> Result<()> {
+        let old = self.config.domain.clone().unwrap_or_default();
+        let title = "Join a domain";
+        let Some(name) = input(
+            screen,
+            title,
+            "The Active Directory domain's full name: ad.example.org. Empty \
+             for none.",
+            &old.name,
+            false
+        )?
+        else {
+            return Ok(());
+        };
+        if name.trim().is_empty() {
+            self.config.domain = None;
+            self.credentials.domain_password = None;
+            return Ok(());
+        }
+        let Some(user) = input(
+            screen,
+            title,
+            "An account that may add computers to it.",
+            if old.user.is_empty() {
+                "Administrator"
+            } else {
+                &old.user
+            },
+            false
+        )?
+        else {
+            return Ok(());
+        };
+        let Some(password) = input(
+            screen,
+            title,
+            "Its password. It is used once and not kept.",
+            "",
+            true
+        )?
+        else {
+            return Ok(());
+        };
+        let computer_ou = input(
+            screen,
+            title,
+            "Where the computer's account goes (OU=Laptops,DC=ad,...). Empty \
+             for the domain's default.",
+            old.computer_ou.as_deref().unwrap_or_default(),
+            false
+        )?
+        .map(|ou| ou.trim().to_string())
+        .filter(|ou| !ou.is_empty());
+        self.config.domain = Some(crate::domain::Domain {
+            name: name.trim().to_string(),
+            user: user.trim().to_string(),
+            computer_ou
+        });
+        self.credentials.domain_password = Some(password);
         Ok(())
     }
 

@@ -99,6 +99,8 @@ pub struct Runner {
     log_path: Option<PathBuf>,
     /// The log on another machine, when the configuration names one.
     remote: Option<crate::remote_log::RemoteLog>,
+    /// Environment variables for every command.
+    environment: Vec<(&'static str, String)>,
     /// Where what it does is shown.
     progress: Box<dyn Progress>
 }
@@ -140,6 +142,7 @@ impl Runner {
             log_path: log.as_ref().and(log_path),
             log,
             remote: None,
+            environment: Vec::new(),
             progress: Box::new(Terminal)
         }
     }
@@ -170,6 +173,12 @@ impl Runner {
         if !self.dry_run {
             self.remote = Some(crate::remote_log::RemoteLog::start(server));
         }
+    }
+
+    /// Gives every command from now on the environment variables `variables`
+    /// as well.
+    pub fn set_environment(&mut self, variables: Vec<(&'static str, String)>) {
+        self.environment = variables;
     }
 
     /// Writes `line` to the log only.
@@ -257,7 +266,7 @@ impl Runner {
             return Ok(());
         }
         let mut command = Command::new(program);
-        command.args(args);
+        command.args(args).envs(self.environment.clone());
         if stdin.is_some() {
             command.stdin(Stdio::piped());
         }

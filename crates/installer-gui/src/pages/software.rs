@@ -8,12 +8,12 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
     Window, div, px
 };
-use zoios_installer::config::{Firmware, Network};
+use zoios_installer::config::Firmware;
 
 use crate::app::Installer;
 use crate::pages::grid;
 use crate::summary::Page;
-use crate::widgets::{column, field, hint, info_box, radio_card};
+use crate::widgets::{check_row, column, field, hint, info_box, radio_card};
 
 impl Installer {
     /// Sets up a software page.
@@ -120,16 +120,32 @@ impl Installer {
                                 // A profile's network (a desktop's
                                 // NetworkManager) replaces the current
                                 // choice; Network still changes it.
-                                if let Some(profile) =
-                                    this.options.distro.profile(&name)
-                                    && let Some(network) = profile.network
-                                {
-                                    draft.config.network =
-                                        Network::from(network);
-                                }
-                                draft.config.profile.clone_from(&name);
+                                draft.config.choose_profile(
+                                    &this.options.distro,
+                                    &name
+                                );
                             }
                             cx.notify();
+                        }))
+                        .into_any_element()
+                    })
+                    .collect();
+                let groups: Vec<AnyElement> = self
+                    .distro()
+                    .app_groups_for(&draft.config.profile)
+                    .map(|group| {
+                        let name = group.name.clone();
+                        check_row(
+                            SharedString::from(format!("apps-{name}")),
+                            group.title().to_string(),
+                            group.description.clone(),
+                            draft.config.app_groups.contains(&name)
+                        )
+                        .on_change(cx.listener(move |this, _, _, cx| {
+                            this.change_draft(
+                                |d| d.config.toggle_app_group(&name),
+                                cx
+                            );
                         }))
                         .into_any_element()
                     })
@@ -144,6 +160,12 @@ impl Installer {
                     ))
                     .child(div().mt(px(18.)).child(grid(2, 8., cards)))
                     .children(screenshots)
+                    .when(!groups.is_empty(), |c| {
+                        c.child(column().mt(px(18.)).gap(px(10.)).child(field(
+                            "Applications to add",
+                            grid(2, 10., groups)
+                        )))
+                    })
                     .into_any_element()
             }
             Page::Kernel => {

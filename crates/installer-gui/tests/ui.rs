@@ -337,6 +337,30 @@ fn a_desktop_profile_brings_its_network(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn applications_are_added_to_the_profile(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    let groups = |opened: &Opened, cx: &mut TestAppContext| {
+        opened.read(cx, |i| i.config.app_groups.clone())
+    };
+    opened.update(cx, |i, window, cx| i.open_page(Page::Profile, window, cx));
+    opened.window(cx, |window, _| {
+        // Without a desktop, only what runs on a console.
+        assert!(window.try_find("apps-graphics").is_none());
+        assert!(window.try_find("apps-development").is_some());
+    });
+    opened.click(cx, "profile-plasma");
+    opened.click(cx, "apps-graphics");
+    opened.click(cx, "apps-containers");
+    opened.click(cx, "done");
+    assert_eq!(groups(&opened, cx), ["graphics", "containers"]);
+    // Another profile keeps what suits it.
+    opened.update(cx, |i, window, cx| i.open_page(Page::Profile, window, cx));
+    opened.click(cx, "profile-server");
+    opened.click(cx, "done");
+    assert_eq!(groups(&opened, cx), ["containers"]);
+}
+
+#[gpui_kit::test]
 fn dns_servers_of_ones_own_are_checked(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     opened.update(cx, |i, window, cx| i.open_page(Page::Network, window, cx));
@@ -703,6 +727,15 @@ fn a_desktop_s_user_can_be_logged_in_automatically(cx: &mut TestAppContext) {
     opened.click(cx, "autologin");
     opened.click(cx, "done");
     assert_eq!(opened.read(cx, |i| i.config.autologin.clone()), user);
+}
+
+#[gpui_kit::test]
+fn the_first_user_can_be_left_to_the_first_start(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Users, window, cx));
+    opened.click(cx, "first-boot-user");
+    opened.click(cx, "done");
+    assert!(opened.read(cx, |i| i.config.first_boot_user));
 }
 
 #[gpui_kit::test]

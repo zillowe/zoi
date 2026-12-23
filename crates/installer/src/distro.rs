@@ -46,6 +46,9 @@ pub struct Distro {
     /// The profile chosen unless the user picks another.
     #[serde(default)]
     pub default_profile: Option<String>,
+    /// Groups of applications to add to a profile, each on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_groups: Vec<AppGroup>,
     /// The kernels to choose from (none: the base packages bring one).
     #[serde(default)]
     pub kernels: Vec<Kernel>,
@@ -73,7 +76,12 @@ pub struct Distro {
     /// answering `{"time_zone": "Europe/Berlin"}`), which the installers
     /// offer to ask. Without one they do not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geoip_url: Option<String>
+    pub geoip_url: Option<String>,
+    /// The command, run inside the new system, that lets the users of a
+    /// domain it has joined log in (through SSSD). The `domain` feature's
+    /// packages bring it; without that feature domains are not offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_logins: Option<String>
 }
 
 /// A set of packages and services for a kind of machine.
@@ -131,6 +139,39 @@ impl Profile {
     #[must_use]
     pub fn hides_boot_menu(&self) -> bool {
         self.boot_menu == Some(zoi_system::config::BootMenu::Hidden)
+    }
+}
+
+/// Applications for one kind of work, offered beside a profile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppGroup {
+    /// The name a configuration has (`graphics`).
+    pub name: String,
+    /// What the installers call it (unset: its name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// What it holds.
+    #[serde(default)]
+    pub description: String,
+    /// The packages installing it, best a single collection.
+    #[serde(default)]
+    pub packages: Vec<String>,
+    /// The profiles it is offered with (none listed: all of them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>
+}
+
+impl AppGroup {
+    /// What the installers call it.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Whether it is offered with `profile`.
+    #[must_use]
+    pub fn suits(&self, profile: &str) -> bool {
+        self.profiles.is_empty() || self.profiles.iter().any(|p| p == profile)
     }
 }
 
@@ -377,6 +418,14 @@ impl Distro {
         Ok(list)
     }
 
+    /// The application groups offered with `profile`.
+    pub fn app_groups_for(
+        &self,
+        profile: &str
+    ) -> impl Iterator<Item = &AppGroup> {
+        self.app_groups.iter().filter(move |g| g.suits(profile))
+    }
+
     /// The profile named `name`.
     #[must_use]
     pub fn profile(&self, name: &str) -> Option<&Profile> {
@@ -398,6 +447,27 @@ mod tests {
         assert_ne!(distro.feature("luks"), [] as [std::string::String; 0]);
         let kernel = distro.chosen_kernel(None).expect("a kernel");
         assert_eq!(kernel.packages, ["@core/linux"]);
+    }
+
+    #[test]
+    fn app_groups_name_profiles_that_exist() {
+        let distro = Distro::builtin().expect("distro");
+        assert_ne!(distro.app_groups, [] as [AppGroup; 0]);
+        for group in &distro.app_groups {
+            assert!(!group.packages.is_empty(), "{}", group.name);
+            for profile in &group.profiles {
+                assert!(distro.profile(profile).is_some(), "{profile}");
+            }
+        }
+        let names = |profile: &str| -> Vec<String> {
+            distro
+                .app_groups_for(profile)
+                .map(|g| g.name.clone())
+                .collect()
+        };
+        assert!(names("plasma").contains(&"graphics".to_string()));
+        assert!(!names("server").contains(&"graphics".to_string()));
+        assert!(names("server").contains(&"containers".to_string()));
     }
 
     #[test]

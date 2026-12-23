@@ -134,7 +134,10 @@ pub fn packages(
         }
         _ => {}
     }
-    if config.users.iter().any(|u| u.sudo) {
+    if config.domain.is_some() {
+        add_all(&mut list, distro.feature("domain"));
+    }
+    if config.first_boot_user || config.users.iter().any(|u| u.sudo) {
         add_all(&mut list, distro.feature("sudo"));
     }
     match config.firmware {
@@ -153,6 +156,11 @@ pub fn packages(
         .any(|unit| unit == "sshd.service")
     {
         add_all(&mut list, distro.feature("ssh"));
+    }
+    for group in &distro.app_groups {
+        if config.app_groups.contains(&group.name) {
+            add_all(&mut list, group.packages.iter().cloned());
+        }
     }
     add_all(&mut list, config.packages.iter().cloned());
     list

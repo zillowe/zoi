@@ -24,6 +24,10 @@ pub mod config;
 pub mod disk;
 /// The distribution being installed.
 pub mod distro;
+/// Joining an Active Directory domain.
+pub mod domain;
+/// Leaving the first user to the first start.
+pub mod first_boot;
 /// The time zone, asked from the network.
 pub mod geo;
 /// Guessing the keymap and a host name.
@@ -34,6 +38,8 @@ pub mod hardware;
 pub mod install;
 /// Partitioning by hand in cfdisk, and giving the partitions a use.
 pub mod manual;
+/// VLANs, bonds, bridges and the proxy.
+pub mod netlink;
 /// Installing offline, from a package set on a volume.
 pub mod offline;
 /// GPT partition types.

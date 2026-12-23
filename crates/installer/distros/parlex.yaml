@@ -167,6 +167,28 @@ profiles:
       - zoi-update-notice.timer
 default_profile: minimal
 
+# Applications to add, each group a collection which can also be installed
+# later (zoi install @main/parlex-apps:graphics).
+app_groups:
+  - name: graphics
+    title: Drawing and photos
+    description: GIMP, Krita, Inkscape and digiKam
+    packages: ["@main/parlex-apps:graphics"]
+    profiles: [plasma, gnome]
+  - name: video
+    title: Video and streaming
+    description: Kdenlive, OBS Studio and VLC
+    packages: ["@main/parlex-apps:video"]
+    profiles: [plasma, gnome]
+  - name: development
+    title: Programming
+    description: The build toolchain, Git, CMake, Meson, GDB, Python, Node.js and Neovim
+    packages: ["@main/parlex-apps:development"]
+  - name: containers
+    title: Containers
+    description: Podman, Distrobox, Toolbx and Skopeo
+    packages: ["@main/parlex-apps:containers"]
+
 # What passwords should be: the installers warn about one that is not, and
 # take it all the same.
 passwords:
@@ -176,6 +198,9 @@ passwords:
 # Asked for the time zone, when the user agrees (it sees the machine's
 # network address): KDE's service, which Calamares uses.
 geoip_url: https://geoip.kde.org/v1/calamares
+
+# Lets the users of a domain the new system joins log in (from realmd).
+domain_logins: /usr/lib/realmd/parlex-logins enable
 
 # Graphics drivers, installed for the display controllers they match,
 # whatever the firmware choice. NVIDIA's driver: the open kernel modules
@@ -197,7 +222,7 @@ default_kernel: linux
 # The packages a choice in the installer needs. Keys the installer knows:
 # ext4, btrfs, xfs, f2fs, vfat, luks, lvm, mdadm, tpm2, fido2, uki, zram, wifi,
 # networkmanager, grub, grub-efi, systemd-boot, limine, sudo, ssh, secureboot,
-# apparmor.
+# apparmor, domain.
 features:
   ext4: ["@core/e2fsprogs"]
   btrfs: ["@core/btrfs-progs"]
@@ -228,6 +253,8 @@ features:
   secureboot: ["@core/sbctl", "@core/sbsigntools"]
   # Enforced AppArmor: the parser and apparmor.service, and the profiles.
   apparmor: ["@core/apparmor", "@core/apparmor:profiles"]
+  # Joining an Active Directory domain: realmd brings adcli and SSSD.
+  domain: ["@main/realmd"]
 
 # Firmware: everything, or what the machine's devices need.
 firmware:

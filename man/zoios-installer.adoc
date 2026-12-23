@@ -179,8 +179,20 @@ When the installation fails, the target is left mounted to look at.
   saying why and *ZOIOS_LOG* naming the log), *log_server* (optional:
   `host[:port]`, a machine the log is also sent to as it is written, as
   syslog messages over TCP, port 514 unless given; unencrypted, and never
-  waited for) and *autologin* (optional: the user a desktop logs in at every
-  start; ignored with a profile that has no login screen).
+  waited for), *links* (interfaces made of others, as *dracut.cmdline*(7)
+  writes them: `vlan=vlan10:enp1s0`, `bond=bond0:enp1s0,enp2s0:mode=802.3ad`
+  with any of the kernel's modes, *active-backup* unless given, and
+  `bridge=br0:enp1s0`; those nothing else is made of use DHCP, or the fixed
+  address that names them), *proxy* (optional: `http://host:port`, the HTTP
+  proxy for the installation and the new system), *app_groups* (the names of
+  the distribution's application groups to add; each must be offered with the
+  profile), *first_boot_user* (default false: the first user is made by
+  whoever starts the computer first; not together with *users*), *domain*
+  (optional: the Active Directory domain to join, as `{"name":
+  "ad.example.org", "user": "Administrator", "computer_ou": null}`; the
+  account's password is *domain_password* in the credentials) and *autologin*
+  (optional: the user a desktop logs in at every start; ignored with a
+  profile that has no login screen).
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
 "ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
@@ -411,6 +423,13 @@ definition. Its keys:
   JPEG files on the live system), which the graphical installer shows.
 *default_profile*::
   The profile chosen unless another is picked (else the first).
+*app_groups*::
+  Applications to add to a profile, a list of `{name, title, description,
+  packages, profiles}`: the installers show *title* (else the name) and
+  *description*, and offer a group only with the *profiles* listed (all of
+  them when none is). Best a single collection package each, which can be
+  installed later as well. An offline package set has a group's packages
+  only when they were added to it.
 *kernels*::
   A list of `{name, description, packages}`: the kernels to choose from.
   With more than one, the menu has a *Kernel* choice.

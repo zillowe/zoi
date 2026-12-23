@@ -71,6 +71,9 @@ const SUDOERS_WHEEL: &str = "%wheel ALL=(ALL:ALL) ALL\n";
 const WIRELESS_NETWORK: &str =
     "[Match]\nType=wlan\n\n[Network]\nDHCP=yes\nIgnoreCarrierLoss=3s\n";
 
+/// Where `NetworkManager` keeps its profiles.
+const NM_CONNECTIONS: &str = "/etc/NetworkManager/system-connections";
+
 /// The systemd-networkd file for a fixed address.
 #[must_use]
 pub fn static_network_file(net: &crate::config::StaticNetwork) -> String {
@@ -288,7 +291,7 @@ fn seed_files(
             0o644
         )?;
     }
-    if config.users.iter().any(|u| u.sudo) {
+    if config.first_boot_user || config.users.iter().any(|u| u.sudo) {
         runner.write(
             &in_target(target, "/etc/sudoers.d/10-wheel"),
             SUDOERS_WHEEL,
@@ -304,6 +307,60 @@ fn seed_files(
     }
     let networkd =
         matches!(config.network, Network::Networkd | Network::Static(_));
+    let links = if networkd {
+        let fixed = match &config.network {
+            Network::Static(net) => Some(net.interface.as_str()),
+            _ => None
+        };
+        crate::netlink::networkd_files(&config.links, fixed)
+            .into_iter()
+            .map(|(name, text)| {
+                (format!("/etc/systemd/network/{name}"), text, 0o644)
+            })
+            .collect()
+    } else if config.network == Network::NetworkManager {
+        crate::netlink::networkmanager_files(&config.links)
+            .into_iter()
+            .map(|(name, text)| {
+                (format!("{NM_CONNECTIONS}/{name}"), text, 0o600)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for (path, text, mode) in links {
+        runner.write(&in_target(target, &path), &text, mode)?;
+    }
+    if let Some(proxy) = &config.proxy {
+        let path = in_target(target, "/etc/environment");
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&crate::netlink::proxy_login_file(proxy));
+        runner.write(&path, &text, 0o644)?;
+        runner.write(
+            &in_target(target, "/etc/systemd/system.conf.d/50-proxy.conf"),
+            &crate::netlink::proxy_service_file(proxy),
+            0o644
+        )?;
+    }
+    if config.network == Network::NetworkManager {
+        // The networks joined on the live system, with their passwords.
+        for entry in std::fs::read_dir(NM_CONNECTIONS)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "nmconnection")
+                && let Some(name) = path.file_name()
+            {
+                let to = in_target(target, NM_CONNECTIONS).join(name);
+                runner.copy(&path, &to)?;
+            }
+        }
+    }
     if networkd && wifi {
         runner.write(
             &in_target(target, "/etc/systemd/network/25-wireless.network"),
@@ -666,6 +723,9 @@ pub fn install(
     {
         runner.log_to(server);
     }
+    if let Some(proxy) = &config.proxy {
+        runner.set_environment(crate::netlink::proxy_environment(proxy));
+    }
     let result = install_steps(runner, distro, config, credentials, options);
     if let Err(e) = &result {
         let error = format!("{e:#}");
@@ -827,6 +887,7 @@ fn install_steps(
     add_users_to_groups(runner, config, &target)?;
     set_snapshot_policy(runner, config, &layout, &target)?;
     crate::autologin::set_up(runner, distro, config, &target)?;
+    crate::domain::join(runner, distro, config, credentials, zoi, &target)?;
 
     // Keys first, then everything signed with them as the bootloader is
     // installed, and only then the TPM2 seal: PCR 7 measures the keys.
@@ -868,6 +929,7 @@ fn install_steps(
     seal_tpm2(runner, &layout, credentials, &target, secure_boot)?;
 
     run_custom_commands(runner, zoi, config, &target)?;
+    crate::first_boot::set_up(runner, distro, config, &target)?;
 
     // Last: the key exists only in this process until it is shown.
     let recovery_key = if config.recovery_key {

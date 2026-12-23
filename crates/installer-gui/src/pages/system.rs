@@ -10,6 +10,7 @@ use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::config::{
     Bootloader, BootloaderConfig, Network, SecureBootSetup, StaticNetwork, Swap
 };
+use zoios_installer::netlink;
 
 use crate::app::Installer;
 use crate::pages::{grid, section};
@@ -173,6 +174,39 @@ impl Installer {
                     window,
                     cx
                 );
+                let links = netlink::text(&self.config.links);
+                self.input(
+                    "links",
+                    &links,
+                    "bridge=br0:enp1s0",
+                    false,
+                    window,
+                    cx
+                );
+                let proxy = self.config.proxy.clone().unwrap_or_default();
+                self.input(
+                    "proxy",
+                    &proxy,
+                    "http://proxy.example.org:3128",
+                    false,
+                    window,
+                    cx
+                );
+                let domain = self.config.domain.clone().unwrap_or_default();
+                let password = self
+                    .credentials
+                    .domain_password
+                    .clone()
+                    .unwrap_or_default();
+                let ou = domain.computer_ou.unwrap_or_default();
+                for (key, value, example, secret) in [
+                    ("domain", &domain.name, "ad.example.org", false),
+                    ("domain-user", &domain.user, "Administrator", false),
+                    ("domain-password", &password, "Its password", true),
+                    ("domain-ou", &ou, "The domain's default", false)
+                ] {
+                    self.input(key, value, example, secret, window, cx);
+                }
                 let option = match self.config.network {
                     Network::Networkd => 0,
                     Network::NetworkManager => 1,
@@ -191,7 +225,7 @@ impl Installer {
     pub fn network_choice(&mut self, _key: &str, _value: &str) {}
 
     /// Changes the draft with `change`.
-    fn change_draft(
+    pub fn change_draft(
         &mut self,
         change: impl FnOnce(&mut crate::app::Draft),
         cx: &mut Context<Self>
@@ -661,6 +695,7 @@ impl Installer {
             self.select_field("interface")
         };
         let hostname = self.value("hostname", cx);
+        let domains = self.distro().features.contains_key("domain");
         column()
             .child(Self::heading(
                 "Network & hostname",
@@ -768,6 +803,53 @@ impl Installer {
                          with a fixed address are used instead."
                     )))
             })
+            .when(self.options.advanced, |c| {
+                c.child(section(
+                    "Advanced",
+                    column()
+                        .gap(px(6.))
+                        .child(field(
+                            "VLANs, bonds and bridges",
+                            self.text_field("links")
+                        ))
+                        .child(hint(netlink::HELP))
+                        .child(div().h(px(6.)))
+                        .child(field("Proxy", self.text_field("proxy")))
+                        .child(hint(
+                            "What the network needs to reach the internet, \
+                             used now and by the new system. Empty for none."
+                        ))
+                        .when(domains, |c| {
+                            c.child(div().h(px(6.)))
+                                .child(
+                                    row()
+                                        .gap(px(10.))
+                                        .child(div().flex_1().child(field(
+                                            "Join the domain",
+                                            self.text_field("domain")
+                                        )))
+                                        .child(div().flex_1().child(field(
+                                            "As",
+                                            self.text_field("domain-user")
+                                        )))
+                                        .child(div().flex_1().child(field(
+                                            "Password",
+                                            self.text_field("domain-password")
+                                        )))
+                                        .child(div().flex_1().child(field(
+                                            "In",
+                                            self.text_field("domain-ou")
+                                        )))
+                                )
+                                .child(hint(
+                                    "Active Directory: the domain's users can \
+                                     log in. The account may add computers to \
+                                     it; its password is used once and not \
+                                     kept. Empty for none."
+                                ))
+                        })
+                ))
+            })
             .into_any_element()
     }
 
@@ -833,6 +915,13 @@ impl Installer {
                     .to_string();
                 let address = self.value("address", cx).trim().to_string();
                 let own_dns = self.value("own-dns", cx);
+                let links = self.value("links", cx);
+                let domain = self.value("domain", cx).trim().to_string();
+                let domain_user = self.value("domain-user", cx);
+                let domain_password = self.value("domain-password", cx);
+                let domain_ou = self.value("domain-ou", cx).trim().to_string();
+                let proxy = Some(self.value("proxy", cx).trim().to_string())
+                    .filter(|p| !p.is_empty());
                 let gateway = self.value("gateway", cx).trim().to_string();
                 let dns: Vec<String> = self
                     .value("dns", cx)
@@ -851,6 +940,36 @@ impl Installer {
                         Dns::try_from(DnsSetting::Servers(servers))
                             .map_err(|e| format!("{e}."))?
                     );
+                }
+                draft.config.links =
+                    netlink::parse(&links).map_err(|e| format!("{e}."))?;
+                if let Some(problem) =
+                    proxy.as_deref().and_then(netlink::proxy_problem)
+                {
+                    return Err(format!("{problem}."));
+                }
+                draft.config.proxy = proxy;
+                if domain.is_empty() {
+                    draft.config.domain = None;
+                    draft.credentials.domain_password = None;
+                } else {
+                    let domain = zoios_installer::domain::Domain {
+                        name: domain,
+                        user: domain_user.trim().to_string(),
+                        computer_ou: (!domain_ou.is_empty())
+                            .then_some(domain_ou)
+                    };
+                    if let Some(problem) = domain.problem(&hostname) {
+                        return Err(format!("{problem}."));
+                    }
+                    if domain_password.is_empty() {
+                        return Err(format!(
+                            "Joining {} needs the password of {}.",
+                            domain.name, domain.user
+                        ));
+                    }
+                    draft.config.domain = Some(domain);
+                    draft.credentials.domain_password = Some(domain_password);
                 }
                 draft.config.hostname = hostname;
                 draft.config.network = match draft.option {

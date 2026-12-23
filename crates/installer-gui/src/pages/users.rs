@@ -609,6 +609,8 @@ impl Installer {
         let selected = draft.user;
         let admin = draft.admin;
         let autologin = draft.autologin;
+        let no_users = draft.config.users.is_empty();
+        let first_boot_user = no_users && draft.config.first_boot_user;
         let graphical =
             DisplayManager::installed(self.distro(), &draft.config).is_some();
         let users: Vec<AnyElement> = draft
@@ -832,8 +834,33 @@ impl Installer {
                 "The accounts on the new system. At least one administrator \
                  (or a root password) is needed."
             ))
+            .when(no_users, |c| {
+                c.child(
+                    div().mt(px(14.)).child(
+                        check_row(
+                            "first-boot-user",
+                            "Ask for the user at the first start",
+                            "For a computer you sell or give away, or a disk \
+                             you copy: whoever starts it first makes their \
+                             own account. If you encrypt the disk, its \
+                             passphrase has to be passed on.",
+                            first_boot_user
+                        )
+                        .on_change(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(d) = &mut this.draft {
+                                    d.config.first_boot_user =
+                                        !d.config.first_boot_user;
+                                }
+                                cx.notify();
+                            }
+                        ))
+                    )
+                )
+            })
             .child(
                 row()
+                    .when(first_boot_user, |r| r.opacity(0.5))
                     .mt(px(18.))
                     .gap(px(14.))
                     .items_start()
@@ -1001,6 +1028,11 @@ impl Installer {
             Page::Root => self.apply_root(cx),
             Page::Users => {
                 self.apply_user(cx)?;
+                if let Some(d) = &mut self.draft
+                    && !d.config.users.is_empty()
+                {
+                    d.config.first_boot_user = false;
+                }
                 self.apply_root(cx)
             }
             _ => {

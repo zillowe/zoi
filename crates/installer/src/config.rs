@@ -70,6 +70,14 @@ pub struct InstallConfig {
     /// Networking of the installed system.
     #[serde(default)]
     pub network: Network,
+    /// Interfaces made of others: VLANs, bonds and bridges
+    /// (`vlan=vlan10:enp1s0`; see [`crate::netlink`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<crate::netlink::Link>,
+    /// The HTTP proxy to the internet (`http://proxy.lan:3128`), for the
+    /// installation and the installed system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     /// Who answers DNS queries (`quad9`, `cloudflare`, `network` or a list
     /// of servers; unset: the distribution's default). See
     /// [`InstallConfig::dns_choice`].
@@ -77,12 +85,23 @@ pub struct InstallConfig {
     pub dns: Option<Dns>,
     /// The distribution profile (`minimal`, `server`, ...).
     pub profile: String,
+    /// Groups of applications to add, by name, from those the distribution
+    /// offers with the profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_groups: Vec<String>,
     /// Which firmware to install.
     #[serde(default)]
     pub firmware: Firmware,
     /// User accounts (their passwords are in [`Credentials`]).
     #[serde(default)]
     pub users: Vec<User>,
+    /// Leave the user to whoever starts the computer first
+    /// ([`crate::first_boot`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_boot_user: bool,
+    /// The Active Directory domain to join ([`crate::domain`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<crate::domain::Domain>,
     /// Extra packages.
     #[serde(default)]
     pub packages: Vec<String>,
@@ -893,7 +912,10 @@ pub struct Credentials {
     pub users: BTreeMap<String, String>,
     /// The disk encryption passphrase.
     #[serde(default)]
-    pub encryption_password: Option<String>
+    pub encryption_password: Option<String>,
+    /// The password of the account joining the domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_password: Option<String>
 }
 
 impl InstallConfig {
@@ -922,14 +944,19 @@ impl InstallConfig {
                 .and_then(|p| p.network)
                 .map(Network::from)
                 .unwrap_or_default(),
+            links: Vec::new(),
+            proxy: None,
             dns: None,
             profile: distro
                 .default_profile
                 .clone()
                 .or_else(|| distro.profiles.first().map(|p| p.name.clone()))
                 .unwrap_or_default(),
+            app_groups: Vec::new(),
             firmware: Firmware::default(),
             users: Vec::new(),
+            first_boot_user: false,
+            domain: None,
             packages: Vec::new(),
             services: Vec::new(),
             registries: Vec::new(),
@@ -944,6 +971,38 @@ impl InstallConfig {
             recovery_key: false,
             apparmor: None
         }
+    }
+
+    /// Chooses `profile`: with the network it wants, and without the
+    /// application groups that are not for it.
+    pub fn choose_profile(&mut self, distro: &Distro, profile: &str) {
+        self.profile = profile.to_string();
+        if let Some(network) = distro.profile(profile).and_then(|p| p.network) {
+            self.network = Network::from(network);
+        }
+        self.app_groups.retain(|name| {
+            distro.app_groups_for(profile).any(|g| g.name == *name)
+        });
+    }
+
+    /// Adds the application group `name`, or takes it out.
+    pub fn toggle_app_group(&mut self, name: &str) {
+        if self.app_groups.iter().any(|g| g == name) {
+            self.app_groups.retain(|g| g != name);
+        } else {
+            self.app_groups.push(name.to_string());
+        }
+    }
+
+    /// The titles of the application groups chosen.
+    #[must_use]
+    pub fn app_group_titles(&self, distro: &Distro) -> Vec<String> {
+        distro
+            .app_groups
+            .iter()
+            .filter(|g| self.app_groups.contains(&g.name))
+            .map(|g| g.title().to_string())
+            .collect()
     }
 
     /// The bootloader the installers set up unless one is chosen:
@@ -1201,7 +1260,44 @@ impl InstallConfig {
             );
         }
         let has_admin = self.users.iter().any(|u| u.sudo);
-        if credentials.root_password_hash.is_none() && !has_admin {
+        if self.first_boot_user && !self.users.is_empty() {
+            problems.push(
+                "the first user is made at the first start, so there is none \
+                 to add now"
+                    .to_string()
+            );
+        }
+        if let Some(domain) = &self.domain {
+            problems.extend(domain.problem(&self.hostname));
+            if credentials
+                .domain_password
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                problems.push(format!(
+                    "joining {} needs the password of {}",
+                    domain.name, domain.user
+                ));
+            }
+            if !distro.features.contains_key("domain") {
+                problems.push(format!(
+                    "{} cannot join a domain (its definition has no 'domain' \
+                     feature)",
+                    distro.name
+                ));
+            }
+            if matches!(self.dns_choice(distro), Dns::Quad9 | Dns::Cloudflare) {
+                problems.push(
+                    "a domain is found through the network's own DNS servers: \
+                     choose them, or give their addresses"
+                        .to_string()
+                );
+            }
+        }
+        if credentials.root_password_hash.is_none()
+            && !has_admin
+            && !self.first_boot_user
+        {
             problems.push(
                 "set a root password, or add a user who may use sudo"
                     .to_string()
@@ -1281,6 +1377,20 @@ impl InstallConfig {
         {
             problems.push(format!("there is no profile '{}'", self.profile));
         }
+        for name in &self.app_groups {
+            match distro.app_groups.iter().find(|g| g.name == *name) {
+                None => problems
+                    .push(format!("there is no application group '{name}'")),
+                Some(group) if !group.suits(&self.profile) => {
+                    problems.push(format!(
+                        "the application group '{name}' is not for the \
+                         profile '{}'",
+                        self.profile
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
         if let Some(spec) = &self.offline_packages
             && !crate::offline::valid_spec(spec)
         {
@@ -1294,19 +1404,26 @@ impl InstallConfig {
         {
             problems.push(format!("there is no kernel '{kernel}'"));
         }
+        problems.extend(crate::netlink::problem(&self.links));
+        if !self.links.is_empty() && self.network == Network::None {
+            problems.push(
+                "VLANs, bonds and bridges need systemd-networkd or \
+                 NetworkManager to set them up"
+                    .to_string()
+            );
+        }
+        problems.extend(
+            self.proxy
+                .as_deref()
+                .and_then(crate::netlink::proxy_problem)
+        );
         if let Network::Static(net) = &self.network {
             let address = |a: &str| {
                 !a.is_empty()
                     && a.chars()
                         .all(|c| c.is_ascii_hexdigit() || ".:/".contains(c))
             };
-            let interface_ok = !net.interface.is_empty()
-                && net.interface.len() <= 15
-                && net
-                    .interface
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-            if !interface_ok
+            if !crate::netlink::valid_interface(&net.interface)
                 || !net.address.contains('/')
                 || !address(&net.address)
             {
@@ -1771,6 +1888,43 @@ mod tests {
         if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
             d.encrypt = true;
         }
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_first_user_can_be_left_to_the_first_start() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, mut credentials) = complete(&distro);
+        config.first_boot_user = true;
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("made at the first start"), "{all}");
+        config.users.clear();
+        credentials.root_password_hash = None;
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn joining_a_domain_needs_a_password_and_its_dns() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, mut credentials) = complete(&distro);
+        config.hostname = "desk-1".to_string();
+        config.domain = Some(crate::domain::Domain {
+            name: "ad.example.org".to_string(),
+            user: "Administrator".to_string(),
+            computer_ou: None
+        });
+        config.dns = Some(Dns::Quad9);
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("needs the password"), "{all}");
+        assert!(all.contains("own DNS"), "{all}");
+        config.dns = Some(Dns::Network);
+        credentials.domain_password = Some("secret".to_string());
         assert_eq!(
             config.problems(&credentials, &distro, true),
             Vec::<String>::new()
