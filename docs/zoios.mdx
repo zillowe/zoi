@@ -248,7 +248,7 @@ everything on it. To make one later, or to replace a lost one:
 sudo systemd-cryptenroll --wipe-slot=recovery --recovery-key /dev/nvme0n1p2
 ```
 
-Since Zoi 1.41.0:
+Also since Zoi 1.40.0:
 
 - The keyboard layout follows the language until you choose one.
 - **Hostname** suggests a name from the first user's name and the machine's model (`alex-thinkpad-x1`). Every network you join sees it, so it is only used when you accept it.
@@ -260,7 +260,7 @@ Since Zoi 1.41.0:
 
 ### Automatic answers
 
-Started without `--config`, both installers look for answers (since Zoi 1.41.0):
+Started without `--config`, both installers look for answers (since Zoi 1.40.0):
 
 1. In the live system's boot options: `zoios.config=<file|url>` and `zoios.creds=<file|url>`. Use `https`, as a configuration can hold commands run as root.
 2. On a volume labelled `ZOIOS-CFG`, such as a USB stick, holding `zoios-install.json` and, if you like, `zoios-credentials.json`. It is only read.
