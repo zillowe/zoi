@@ -3072,6 +3072,22 @@ pub fn guided(
     }
     let bootloader_chosen = config.bootloader.is_some();
     let mut screen = Screen::open()?;
+    let status = hardware::live_status();
+    let package_set =
+        !status.online && !crate::offline::detect(&target).is_empty();
+    let checks = crate::requirements::checks(&crate::requirements::Found::new(
+        hardware::memory_kib(),
+        &disk::list_disks().unwrap_or_default(),
+        status,
+        package_set
+    ));
+    if !crate::requirements::met(&checks) {
+        message(
+            &mut screen,
+            "Before installing",
+            &crate::requirements::unmet_text(&checks)
+        )?;
+    }
     let mut guided = Guided {
         distro,
         config,
@@ -3162,6 +3178,74 @@ pub fn show_recovery_key(key: &str) -> Result<()> {
             && confirm(&mut screen, "Have you kept the recovery key?")?
         {
             return Ok(());
+        }
+    }
+}
+
+/// Says that the installation stopped with `error`, and offers to save its
+/// log (at `log`) to a USB drive, but not one used for the installation
+/// into `target`.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be used.
+pub fn installation_stopped(
+    error: &str,
+    log: &Path,
+    target: &Path
+) -> Result<()> {
+    let mut screen = Screen::open()?;
+    loop {
+        let drives = crate::report::drives(target).unwrap_or_default();
+        let mut options: Vec<String> = drives
+            .iter()
+            .map(|d| format!("Save the log to {}", d.describe()))
+            .collect();
+        options.push("Look for USB drives again".to_string());
+        options.push("Leave the installer".to_string());
+        let help = format!(
+            "{error}\n\nThe live system forgets the log when it restarts.{}",
+            if drives.is_empty() {
+                " To keep it, plug in a USB drive that is not the live medium."
+            } else {
+                ""
+            }
+        );
+        let Some(picked) = select(
+            &mut screen,
+            "The installation stopped",
+            &help,
+            &options,
+            0
+        )?
+        else {
+            return Ok(());
+        };
+        let Some(drive) = drives.get(picked) else {
+            if picked == drives.len() {
+                continue;
+            }
+            return Ok(());
+        };
+        let report = crate::report::text(log, error, &[]);
+        match crate::report::save(drive, &report) {
+            Ok(name) => {
+                return message(
+                    &mut screen,
+                    "The log is saved",
+                    &format!(
+                        "It is {name} on {}. You can unplug the drive.",
+                        drive.describe()
+                    )
+                );
+            }
+            Err(e) => {
+                message(
+                    &mut screen,
+                    "The log is not saved",
+                    &format!("{e:#}")
+                )?;
+            }
         }
     }
 }

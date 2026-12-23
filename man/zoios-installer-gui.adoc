@@ -32,6 +32,10 @@ settings (root account, user creation). A tile still needed is marked
 none is. Each tile opens a page whose changes are kept with *Done* and
 dropped with *Cancel*.
 
+When the machine has less than 2 GiB of memory, no disk of 9 GiB, no network
+(nor an offline package set) or runs on battery, a page after Welcome says
+so. It never stops the installation.
+
 Nothing is written to a disk before the review: it lists everything the
 installation does, with a *Change* link per section, the checks of the
 machine (errors stop the installation, warnings do not), and for a disk
@@ -40,7 +44,8 @@ that is erased, a box where its name (_sda_, _nvme0n1_) must be typed.
 installation's stages, its overall progress and its log are shown while it
 runs; afterwards the new system can be rebooted into, the machine powered
 off (both unmount the target first), a shell opened inside the new system,
-or the live system kept.
+or the live system kept. When the installation stops, *Save the log* writes
+a report without passwords to a USB drive.
 
 Partitioning by hand opens *cfdisk*(8) in a terminal window (Konsole, GNOME
 Console, GNOME Terminal, foot or xterm, the first found), then reads the

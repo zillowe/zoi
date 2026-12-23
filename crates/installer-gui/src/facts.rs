@@ -15,7 +15,9 @@ use zoios_installer::beside::DiskDetails;
 use zoios_installer::config::{InstallConfig, ManualLayout};
 use zoios_installer::disk::Disk;
 use zoios_installer::distro::Distro;
+pub use zoios_installer::hardware::{LiveStatus, live_status};
 use zoios_installer::offline::Candidate;
+use zoios_installer::report::Drive;
 use zoios_installer::review::Machine;
 
 /// Reads a disk's partition table and EFI system partition.
@@ -33,6 +35,9 @@ pub type ReplaceableFn = dyn Fn(&ManualLayout, &DiskDetails, Option<&str>) -> Re
 /// Finds offline package sets.
 pub type OfflineFn = dyn Fn() -> Vec<Candidate> + Send + Sync;
 
+/// Finds the removable drives the log can be saved to.
+pub type DrivesFn = dyn Fn() -> Result<Vec<Drive>, String> + Send + Sync;
+
 /// Reads the live system's network and power.
 pub type StatusFn = dyn Fn() -> LiveStatus + Send + Sync;
 
@@ -43,19 +48,6 @@ pub struct DiskInfo {
     pub disk: Disk,
     /// What is on it, for people (`ntfs Windows, vfat SYSTEM`), or empty.
     pub holds: String
-}
-
-/// The live system's network and power, shown at the foot of the sidebar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveStatus {
-    /// The network (`Wired · connected`).
-    pub network: String,
-    /// Whether a network is connected.
-    pub online: bool,
-    /// The power (`AC power`, `Battery 80 %`).
-    pub power: String,
-    /// Whether it runs on battery.
-    pub on_battery: bool
 }
 
 /// What the installer knows about this machine.
@@ -92,6 +84,8 @@ pub struct Facts {
     pub machine: Arc<MachineFn>,
     /// Finds offline package sets.
     pub offline: Arc<OfflineFn>,
+    /// Finds the removable drives the log can be saved to.
+    pub drives: Arc<DrivesFn>,
     /// Reads the network and power.
     pub status: Arc<StatusFn>
 }
@@ -155,72 +149,6 @@ fn os_release_version(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Reads a one-line file of `/sys`.
-fn sys(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-}
-
-/// The network and power of the live system, from `/sys`.
-#[must_use]
-pub fn live_status() -> LiveStatus {
-    let mut wired = false;
-    let mut wireless = false;
-    for entry in std::fs::read_dir("/sys/class/net").into_iter().flatten() {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        if entry.file_name() == "lo"
-            || sys(&path.join("operstate")).as_deref() != Some("up")
-        {
-            continue;
-        }
-        if path.join("wireless").exists() {
-            wireless = true;
-        } else if path.join("device").exists() {
-            wired = true;
-        }
-    }
-    let network = match (wired, wireless) {
-        (true, _) => "Wired · connected",
-        (false, true) => "Wi-Fi · connected",
-        (false, false) => "Not connected"
-    };
-    let mut on_mains = None;
-    let mut battery = None;
-    for entry in std::fs::read_dir("/sys/class/power_supply")
-        .into_iter()
-        .flatten()
-    {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        match sys(&path.join("type")).as_deref() {
-            Some("Mains") => {
-                on_mains = Some(
-                    on_mains.unwrap_or(false)
-                        || sys(&path.join("online")).as_deref() == Some("1")
-                );
-            }
-            Some("Battery") => {
-                battery = sys(&path.join("capacity"))
-                    .and_then(|c| c.parse::<u8>().ok());
-            }
-            _ => {}
-        }
-    }
-    let (power, on_battery) = match (on_mains, battery) {
-        (Some(false), Some(level)) => (format!("Battery {level} %"), true),
-        (_, Some(level)) => (format!("AC power · battery {level} %"), false),
-        _ => ("AC power".to_string(), false)
-    };
-    LiveStatus {
-        network: network.to_string(),
-        online: wired || wireless,
-        power,
-        on_battery
-    }
-}
-
 impl Facts {
     /// Looks at this machine, for an installation of `distro` into
     /// `target`.
@@ -237,6 +165,7 @@ impl Facts {
             .collect();
         let target: PathBuf = target.to_path_buf();
         let offline_target = target.clone();
+        let drives_target = target.clone();
         let own = distro.id.clone();
         Self {
             uefi,
@@ -265,6 +194,10 @@ impl Facts {
             }),
             offline: Arc::new(move || {
                 zoios_installer::offline::detect(&offline_target)
+            }),
+            drives: Arc::new(move || {
+                zoios_installer::report::drives(&drives_target)
+                    .map_err(|e| format!("{e:#}"))
             }),
             status: Arc::new(live_status)
         }

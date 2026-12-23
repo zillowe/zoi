@@ -14,7 +14,7 @@ use zoi_system::dns::Dns;
 use zoios_installer::config::{Credentials, InstallConfig, Network};
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
-use zoios_installer_gui::facts::Facts;
+use zoios_installer_gui::facts::{Facts, LiveStatus};
 use zoios_installer_gui::pages::finish::After;
 use zoios_installer_gui::pages::progress::Progress;
 use zoios_installer_gui::summary::{self, Page};
@@ -476,4 +476,197 @@ fn a_profiles_screenshots_open_large_and_turn(cx: &mut TestAppContext) {
     assert_eq!(shown(&opened, cx), None);
     // Looking at it keeps the choice on the page.
     assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Profile));
+}
+
+#[gpui_kit::test]
+fn a_machine_with_everything_goes_straight_to_the_summary(
+    cx: &mut TestAppContext
+) {
+    let opened = open_fresh(cx);
+    opened.click(cx, "continue");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+}
+
+#[gpui_kit::test]
+fn what_the_machine_lacks_is_shown_first(cx: &mut TestAppContext) {
+    let facts = Facts {
+        memory_kib: 1 << 20,
+        status: std::sync::Arc::new(|| LiveStatus {
+            network: "Not connected".to_string(),
+            online: false,
+            power: "Battery 40 %".to_string(),
+            on_battery: true
+        }),
+        ..testing::facts()
+    };
+    let opened = open(
+        cx,
+        options(false),
+        facts,
+        InstallConfig::defaults(&distro()),
+        Credentials::default()
+    );
+    opened.click(cx, "continue");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Requirements);
+    opened.window(cx, |window, _| {
+        for (id, label) in [
+            ("requirement-memory", "Memory: 1.0 GiB, not met"),
+            ("requirement-network", "Network: Not connected, not met"),
+            ("requirement-power", "Power: Battery 40 %, not met")
+        ] {
+            assert_eq!(window.find(id).label(), Some(label));
+        }
+        assert!(
+            window
+                .find("requirement-disk")
+                .label()
+                .is_some_and(|l| l.ends_with(", met"))
+        );
+    });
+    opened.click(cx, "back");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Welcome);
+    opened.click(cx, "continue");
+    // Nothing of it stops the installation.
+    opened.click(cx, "continue");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+}
+
+/// Two SSH public keys (made for this test; nothing uses them).
+const SSH_KEYS: [&str; 2] = [
+    "ssh-ed25519 \
+     AAAAC3NzaC1lZDI1NTE5AAAAILEVRhDonyRXpFad4XmtTY3/KOBmxi4kUalhMvOVqDWg \
+     alex@laptop",
+    "ssh-ed25519 \
+     AAAAC3NzaC1lZDI1NTE5AAAAIM8xbdDRSWQnuYyd7kP5wj7zLqNpnJxaFknhG1SHNQzr \
+     alex@phone"
+];
+
+#[gpui_kit::test]
+fn ssh_keys_are_added_read_and_removed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let file = dir.path().join("keys.pub");
+    std::fs::write(&file, SSH_KEYS.join("\n")).expect("the keys");
+    let [first, second] = SSH_KEYS;
+
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Users, window, cx));
+    opened.type_into(cx, "user-name", "alex");
+    opened.type_into(cx, "user-pass1", "a long and unusual passphrase");
+    opened.type_into(cx, "user-pass2", "a long and unusual passphrase");
+
+    // What is not a key has to be read first.
+    let path = file.to_string_lossy().into_owned();
+    let set = |opened: &Opened, cx: &mut TestAppContext, text: String| {
+        opened.update(cx, move |i, window, cx| {
+            i.set_value("user-ssh", &text, window, cx);
+        });
+    };
+    set(&opened, cx, path.clone());
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Users));
+    assert!(opened.read(cx, |i| i.notice.is_some()));
+
+    let add = |opened: &Opened, cx: &mut TestAppContext| {
+        opened.update(cx, zoios_installer_gui::app::Installer::add_ssh_keys);
+        cx.run_until_parked();
+    };
+    let keys = |opened: &Opened, cx: &mut TestAppContext| {
+        opened.read(cx, |i| {
+            i.draft
+                .as_ref()
+                .map(|d| d.ssh_keys.clone())
+                .unwrap_or_default()
+        })
+    };
+    add(&opened, cx);
+    assert_eq!(keys(&opened, cx), SSH_KEYS);
+    // Again: they are there already.
+    set(&opened, cx, path);
+    add(&opened, cx);
+    assert_eq!(keys(&opened, cx), SSH_KEYS);
+    // A file that is not there says so, and changes nothing.
+    set(&opened, cx, "/nonexistent.pub".to_string());
+    add(&opened, cx);
+    assert_eq!(keys(&opened, cx), SSH_KEYS);
+    assert!(opened.read(cx, |i| i.notice.is_some()));
+
+    opened.update(cx, |i, _, cx| {
+        if let Some(draft) = &mut i.draft {
+            draft.ssh_keys.remove(0);
+        }
+        cx.notify();
+    });
+    // A key typed is kept without Add.
+    set(&opened, cx, first.to_string());
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+    let kept =
+        opened.read(cx, |i| i.config.users.first().map(|u| u.ssh_keys.clone()));
+    assert_eq!(kept, Some(vec![second.to_string(), first.to_string()]));
+
+    // They are there again when the page is opened.
+    opened.update(cx, |i, window, cx| i.open_page(Page::Users, window, cx));
+    assert_eq!(keys(&opened, cx).len(), 2);
+}
+
+#[gpui_kit::test]
+fn a_stopped_installation_saves_its_log(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("a directory");
+    let log = dir.path().join("install.log");
+    std::fs::write(&log, "$ mkfs.btrfs /dev/nvme0n1p2\n").expect("the log");
+    let stick = dir.path().join("stick");
+    std::fs::create_dir(&stick).expect("the drive");
+    let mounted = stick.clone();
+    let facts = Facts {
+        drives: std::sync::Arc::new(move || {
+            Ok(vec![zoios_installer::report::Drive {
+                device: "/dev/sdb1".to_string(),
+                label: "STICK".to_string(),
+                size: "57.7G".to_string(),
+                mounted: Some(mounted.clone())
+            }])
+        }),
+        ..testing::facts()
+    };
+    let (config, credentials) = testing::complete(&distro());
+    let opened = open(cx, options(false), facts, config, credentials);
+    opened.update(cx, |i, _, cx| {
+        let mut progress = Progress::new(None);
+        progress.apply(Message::Stage("Creating filesystems".to_string()));
+        progress.apply(Message::Done(
+            Some(log),
+            Err("mkfs.btrfs failed".to_string())
+        ));
+        i.progress = Some(progress);
+        i.screen = Screen::Install;
+        cx.notify();
+    });
+    opened.click(cx, "save-log");
+    opened.click(cx, "log-drive-0");
+    cx.run_until_parked();
+    let result = opened.read(cx, |i| i.dialog.clone());
+    assert!(
+        matches!(
+            &result,
+            Some(Dialog::SaveLog {
+                saving: false,
+                result: Some(Ok(_)),
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    let saved: Vec<PathBuf> = std::fs::read_dir(&stick)
+        .expect("the drive")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    let [file] = saved.as_slice() else {
+        panic!("one file is saved: {saved:?}");
+    };
+    let text = std::fs::read_to_string(file).expect("the report");
+    assert!(text.contains("mkfs.btrfs failed"), "{text}");
+    assert!(text.contains("$ mkfs.btrfs /dev/nvme0n1p2"), "{text}");
+    opened.click(cx, "dialog-ok");
+    assert!(opened.read(cx, |i| i.dialog.is_none()));
 }

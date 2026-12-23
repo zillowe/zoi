@@ -15,6 +15,7 @@ use zoios_installer::config::{
 };
 use zoios_installer::disk::{Disk, DiskUse};
 use zoios_installer::distro::Distro;
+use zoios_installer::report::Drive;
 use zoios_installer::review::Machine;
 
 use crate::facts::{DiskInfo, Facts, LiveStatus};
@@ -222,6 +223,14 @@ pub fn facts() -> Facts {
             machine
         }),
         offline: Arc::new(Vec::new),
+        drives: Arc::new(|| {
+            Ok(vec![Drive {
+                device: "/dev/sdb1".to_string(),
+                label: "STICK".to_string(),
+                size: "57.7G".to_string(),
+                mounted: None
+            }])
+        }),
         status: Arc::new(|| LiveStatus {
             network: "Wired · connected".to_string(),
             online: true,

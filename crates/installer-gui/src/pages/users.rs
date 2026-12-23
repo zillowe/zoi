@@ -76,6 +76,15 @@ fn typed(first: &str, second: &str) -> Result<Option<String>, String> {
     Ok(Some(first.to_string()))
 }
 
+/// Adds the `more` keys that are not in `keys` yet.
+fn add_new(keys: &mut Vec<String>, more: Vec<String>) {
+    for key in more {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+}
+
 /// Hashes `password` for the shadow file.
 fn hash(password: &str) -> Result<String, String> {
     zoi_system::secret::hash_password(password).map_err(|e| format!("{e:#}"))
@@ -120,6 +129,14 @@ impl Installer {
                         window,
                         cx
                     );
+                    self.input(
+                        "user-ssh",
+                        "",
+                        "gh:NAME, gl:NAME, a URL, a file or a key",
+                        false,
+                        window,
+                        cx
+                    );
                     let first = (!self.config.users.is_empty()).then_some(0);
                     self.load_user(first, window, cx);
                 }
@@ -147,9 +164,15 @@ impl Installer {
                 .as_ref()
                 .and_then(|d| d.config.users.get(i).cloned())
         });
-        let (name, full_name, groups, admin) = user.map_or_else(
-            || (String::new(), None, "video audio".to_string(), true),
-            |u| (u.name, u.full_name, u.groups.join(" "), u.sudo)
+        let (name, full_name, groups, admin, ssh_keys) = user.map_or_else(
+            || {
+                let groups = "video audio".to_string();
+                (String::new(), None, groups, true, Vec::new())
+            },
+            |u| {
+                let groups = u.groups.join(" ");
+                (u.name, u.full_name, groups, u.sudo, u.ssh_keys)
+            }
         );
         let full_name = full_name.unwrap_or_default();
         self.set_value("user-full-name", &full_name, window, cx);
@@ -157,9 +180,12 @@ impl Installer {
         self.set_value("user-pass1", "", window, cx);
         self.set_value("user-pass2", "", window, cx);
         self.set_value("user-groups", &groups, window, cx);
+        self.set_value("user-ssh", "", window, cx);
         if let Some(draft) = &mut self.draft {
             draft.user = index;
             draft.admin = admin;
+            draft.ssh_keys = ssh_keys;
+            draft.reading_keys = false;
         }
         cx.notify();
     }
@@ -176,12 +202,15 @@ impl Installer {
             .split_whitespace()
             .map(String::from)
             .collect();
+        let typed_key = self.value("user-ssh", cx).trim().to_string();
         let Some(draft) = &mut self.draft else {
             return Ok(());
         };
         let index = draft.user;
         if index.is_none()
             && name.is_empty()
+            && typed_key.is_empty()
+            && draft.ssh_keys.is_empty()
             && first.is_empty()
             && second.is_empty()
         {
@@ -209,6 +238,18 @@ impl Installer {
         if !zoi_system::account::valid_full_name(&full_name) {
             return Err("A full name cannot contain ':' or ','.".to_string());
         }
+        if draft.reading_keys {
+            return Err("The SSH keys are still being read.".to_string());
+        }
+        // A key typed is kept without Add; anything else has to be read.
+        if zoi_system::account::valid_ssh_key(&typed_key) {
+            add_new(&mut draft.ssh_keys, vec![typed_key]);
+        } else if !typed_key.is_empty() {
+            return Err(format!(
+                "Press Add to read the SSH keys of '{typed_key}', or empty \
+                 that field."
+            ));
+        }
         let password = typed(&first, &second)?;
         let old = index.and_then(|i| draft.config.users.get(i).cloned());
         let old_hash = old
@@ -231,7 +272,7 @@ impl Installer {
             shell: old.as_ref().and_then(|u| u.shell.clone()),
             groups,
             full_name: (!full_name.is_empty()).then_some(full_name),
-            ssh_keys: old.map(|u| u.ssh_keys).unwrap_or_default()
+            ssh_keys: draft.ssh_keys.clone()
         };
         if let Some(slot) = index.and_then(|i| draft.config.users.get_mut(i)) {
             *slot = user;
@@ -240,6 +281,150 @@ impl Installer {
             draft.user = Some(draft.config.users.len() - 1);
         }
         Ok(())
+    }
+
+    /// Adds the SSH keys the field names to the user in the editor. An
+    /// account's, a URL's or a file's are read in the background.
+    pub fn add_ssh_keys(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        if self.screen != Screen::Detail(Page::Users) {
+            return;
+        }
+        let source = self.value("user-ssh", cx).trim().to_string();
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        if source.is_empty() || draft.reading_keys {
+            return;
+        }
+        self.notice = None;
+        draft.reading_keys = true;
+        let user = draft.user;
+        cx.notify();
+        let read = cx.background_executor().spawn(async move {
+            zoios_installer::config::read_ssh_keys(&source)
+                .map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = read.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.take_ssh_keys(user, result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Takes in the SSH keys read for `user`, unless another one is in the
+    /// editor by now.
+    fn take_ssh_keys(
+        &mut self,
+        user: Option<usize>,
+        result: Result<Vec<String>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        if self.screen != Screen::Detail(Page::Users) {
+            return;
+        }
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        if !draft.reading_keys || draft.user != user {
+            return;
+        }
+        draft.reading_keys = false;
+        match result {
+            Ok(keys) => {
+                add_new(&mut draft.ssh_keys, keys);
+                self.set_value("user-ssh", "", window, cx);
+            }
+            Err(e) => self.notice = Some(e)
+        }
+        cx.notify();
+    }
+
+    /// The SSH keys of the user in the editor, and the field adding more.
+    fn ssh_keys_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = &self.draft else {
+            return div().into_any_element();
+        };
+        let keys = draft.ssh_keys.iter().enumerate().map(|(i, key)| {
+            let short = zoios_installer::review::short_key(key);
+            row()
+                .id(SharedString::from(format!("ssh-key-{i}")))
+                .aria_label(SharedString::from(short.clone()))
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::mono())
+                        .text_size(px(12.5))
+                        .child(short)
+                )
+                .child(
+                    button(
+                        SharedString::from(format!("remove-ssh-key-{i}")),
+                        "Remove"
+                    )
+                    .ghost()
+                    .icon(IconName::Trash)
+                    .on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(d) = &mut this.draft
+                                && i < d.ssh_keys.len()
+                            {
+                                d.ssh_keys.remove(i);
+                            }
+                            cx.notify();
+                        }
+                    ))
+                )
+                .test_support()
+        });
+        column()
+            .gap(px(6.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .items_end()
+                    .child(
+                        div().flex_1().min_w_0().child(field(
+                            "SSH keys",
+                            self.text_field("user-ssh")
+                        ))
+                    )
+                    .child(
+                        button(
+                            "add-ssh-keys",
+                            if draft.reading_keys {
+                                "Reading…"
+                            } else {
+                                "Add"
+                            }
+                        )
+                        .icon(IconName::Plus)
+                        .on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.add_ssh_keys(window, cx);
+                            }
+                        ))
+                    )
+            )
+            .children(keys)
+            .child(hint(
+                "To log in over SSH without the password. gh:NAME and gl:NAME \
+                 are the keys of a GitHub or GitLab account. The SSH server \
+                 runs with the Server profile, or once sshd.service is \
+                 enabled."
+            ))
+            .into_any_element()
     }
 
     /// Switches the editor to user `index` (or a new one), keeping the
@@ -566,6 +751,7 @@ impl Installer {
                          created."
                     ))
             )
+            .child(self.ssh_keys_field(cx))
             .when(selected.is_some(), |c| {
                 c.child(
                     row().child(

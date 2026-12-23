@@ -34,6 +34,10 @@ pub mod parttype;
 pub mod recovery;
 /// Installing again over an old system, keeping `/home`.
 pub mod reinstall;
+/// Saving the log to a USB drive when an installation stopped.
+pub mod report;
+/// What an installation needs of the machine.
+pub mod requirements;
 /// What an installation will do, and the checks before it starts.
 pub mod review;
 /// Running (or showing, in a dry run) the installation's steps.

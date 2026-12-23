@@ -263,6 +263,33 @@ fn run(dir: PathBuf) {
         }
     );
     shots.shot(
+        "01b-requirements",
+        options(distro.clone()),
+        fresh.clone(),
+        none.clone(),
+        |i, _, cx| {
+            i.facts.memory_kib = 1 << 20;
+            i.status.online = false;
+            i.status.network = "Not connected".to_string();
+            i.leave_welcome(cx);
+        }
+    );
+    shots.shot(
+        "04b-ssh-keys",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Users, window, cx);
+            if let Some(draft) = &mut i.draft {
+                draft.ssh_keys = vec![
+                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample alex@laptop"
+                        .to_string(),
+                ];
+            }
+        }
+    );
+    shots.shot(
         "05-review",
         options(distro.clone()),
         config.clone(),
@@ -366,6 +393,17 @@ fn run(dir: PathBuf) {
         config.clone(),
         credentials.clone(),
         progress(true)
+    );
+    let failed = progress(true);
+    shots.shot(
+        "07c-save-log",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        move |i, window, cx| {
+            failed(i, window, cx);
+            i.open_save_log(cx);
+        }
     );
     shots.shot(
         "08-finish",

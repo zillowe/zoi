@@ -240,9 +240,9 @@ system with no network gets none.
 Each user is `{"name": ..., "sudo": false, "shell": "/usr/bin/bash",
 "groups": [], "full_name": "...", "ssh_keys": ["ssh-ed25519 AAAA..."]}`:
 *full_name* is shown on login screens, *ssh_keys* are public keys that may
-log in over SSH (the text installer also takes `gh:NAME` and `gl:NAME`, a
-GitHub or GitLab account's keys, a URL or a file); *sudo* adds the user to *wheel*, *groups* lists other
-supplementary groups (`video`, `docker`). Groups packages create are joined
+log in over SSH (the installers' menus also take `gh:NAME` and `gl:NAME`, a
+GitHub or GitLab account's keys, a URL or a file); *sudo* adds the user to
+*wheel*, *groups* lists other supplementary groups (`video`, `docker`). Groups packages create are joined
 once the packages' hooks have run; others are created.
 
 *zoios-credentials.json*::
@@ -411,6 +411,11 @@ definition. Its keys:
 _/var/log/zoios-installer/install.log_::
   The installation log (in a temporary directory for a dry run or without
   root), copied into the new system at the same path.
+
+_zoios-installer-SECONDS.log_::
+  The report saved to a USB drive when an installation stopped and saving it
+  was chosen: the log, the kernel's warnings and the disks. It holds no
+  passwords.
 
 _/etc/zoios-installer/distro.yaml_, _/usr/share/zoios-installer/distro.yaml_::
   Distribution definitions.

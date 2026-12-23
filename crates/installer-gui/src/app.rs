@@ -67,6 +67,8 @@ pub enum Screen {
     NotRoot,
     /// Language and keyboard.
     Welcome,
+    /// What the machine lacks for an installation (skipped when nothing).
+    Requirements,
     /// The summary of every choice.
     Hub,
     /// One choice in detail.
@@ -84,7 +86,7 @@ impl Screen {
     #[must_use]
     pub fn stage(self) -> usize {
         match self {
-            Self::NotRoot | Self::Welcome => 0,
+            Self::NotRoot | Self::Welcome | Self::Requirements => 0,
             Self::Hub | Self::Detail(_) => 1,
             Self::Review => 2,
             Self::Install => 3,
@@ -110,6 +112,15 @@ pub enum Dialog {
         /// Encrypt the credentials with a password.
         encrypt: bool,
         /// What saving said (the paths, or why not).
+        result: Option<Result<String, String>>
+    },
+    /// Saving the log to a USB drive, when the installation stopped.
+    SaveLog {
+        /// The drives found.
+        drives: Vec<zoios_installer::report::Drive>,
+        /// It is being written.
+        saving: bool,
+        /// What saving said (where it is, or why not).
         result: Option<Result<String, String>>
     },
     /// The countdown before the installation starts.
@@ -163,6 +174,10 @@ pub struct Draft {
     pub disk: DiskUi,
     /// The user selected on the users page (`None`: a new one).
     pub user: Option<usize>,
+    /// The SSH keys of the user in the editor.
+    pub ssh_keys: Vec<String>,
+    /// SSH keys are being read from an account, a URL or a file.
+    pub reading_keys: bool,
     /// The option selected on pages that choose among options that are not
     /// one configuration value (the package source, Secure Boot).
     pub option: usize,
@@ -208,6 +223,9 @@ pub struct Installer {
     pub key_kept: bool,
     /// The network and power.
     pub status: LiveStatus,
+    /// There is a package set to install from without a network (looked for
+    /// when there is none).
+    pub package_set: bool,
     /// The language list's search (welcome and language pages).
     pub search: Option<Entity<InputState>>,
     /// The language page draft for the welcome screen.
@@ -262,6 +280,7 @@ impl Installer {
             after: After::Reboot,
             key_kept: false,
             status,
+            package_set: false,
             search: None,
             welcome_language: language,
             focus: cx.focus_handle(),
@@ -573,6 +592,7 @@ impl Installer {
             "confirm-disk" => self.confirm_review(window, cx),
             "creds-password" => self.submit_credentials_password(window, cx),
             "command" => self.add_command(window, cx),
+            "user-ssh" => self.add_ssh_keys(window, cx),
             _ => {}
         }
     }
@@ -652,6 +672,8 @@ impl Installer {
             credentials: self.credentials.clone(),
             disk: DiskUi::default(),
             user: None,
+            ssh_keys: Vec::new(),
+            reading_keys: false,
             option: 0,
             candidates: Vec::new(),
             root_password: self.credentials.root_password_hash.is_some(),
@@ -986,6 +1008,7 @@ impl Installer {
         match self.screen {
             Screen::NotRoot => self.render_not_root(cx),
             Screen::Welcome => self.render_welcome(window, cx),
+            Screen::Requirements => self.render_requirements(cx),
             Screen::Hub => self.render_hub(cx),
             Screen::Detail(page) => {
                 let content = self.render_page(page, window, cx);
@@ -1148,6 +1171,11 @@ impl Installer {
             Dialog::Save { encrypt, result } => {
                 self.render_save_dialog(encrypt, result, cx)
             }
+            Dialog::SaveLog {
+                drives,
+                saving,
+                result
+            } => self.render_save_log_dialog(&drives, saving, result, cx),
             Dialog::Countdown {
                 what,
                 tenths,

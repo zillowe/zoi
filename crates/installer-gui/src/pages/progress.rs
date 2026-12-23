@@ -413,6 +413,11 @@ impl Installer {
             .icon(IconName::SquareTerminal)
             .on_click(cx.listener(|this, _, _, cx| this.open_log(cx))))];
         if failed {
+            buttons.push(any(button("save-log", "Save the log")
+                .icon(IconName::HardDrive)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_save_log(cx);
+                }))));
             buttons.push(any(button("quit", "Quit")
                 .on_click(cx.listener(|_, _, _, cx| cx.quit()))));
         }

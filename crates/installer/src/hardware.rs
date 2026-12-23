@@ -1,4 +1,5 @@
-//! What the machine is: UEFI or BIOS, its devices' firmware, Wi-Fi.
+//! What the machine is: UEFI or BIOS, its devices' firmware, Wi-Fi, and
+//! its network and power now.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -182,6 +183,85 @@ pub fn interfaces() -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// The live system's network and power.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveStatus {
+    /// The network (`Wired · connected`).
+    pub network: String,
+    /// Whether a network is connected.
+    pub online: bool,
+    /// The power (`AC power`, `Battery 80 %`).
+    pub power: String,
+    /// Whether it runs on battery.
+    pub on_battery: bool
+}
+
+/// Reads a one-line file of `/sys`.
+fn sys(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// The network and power of the live system, from `/sys`.
+#[must_use]
+pub fn live_status() -> LiveStatus {
+    let mut wired = false;
+    let mut wireless = false;
+    for entry in std::fs::read_dir("/sys/class/net").into_iter().flatten() {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if entry.file_name() == "lo"
+            || sys(&path.join("operstate")).as_deref() != Some("up")
+        {
+            continue;
+        }
+        if path.join("wireless").exists() {
+            wireless = true;
+        } else if path.join("device").exists() {
+            wired = true;
+        }
+    }
+    let network = match (wired, wireless) {
+        (true, _) => "Wired · connected",
+        (false, true) => "Wi-Fi · connected",
+        (false, false) => "Not connected"
+    };
+    let mut on_mains = None;
+    let mut battery = None;
+    for entry in std::fs::read_dir("/sys/class/power_supply")
+        .into_iter()
+        .flatten()
+    {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        match sys(&path.join("type")).as_deref() {
+            Some("Mains") => {
+                on_mains = Some(
+                    on_mains.unwrap_or(false)
+                        || sys(&path.join("online")).as_deref() == Some("1")
+                );
+            }
+            Some("Battery") => {
+                battery = sys(&path.join("capacity"))
+                    .and_then(|c| c.parse::<u8>().ok());
+            }
+            _ => {}
+        }
+    }
+    let (power, on_battery) = match (on_mains, battery) {
+        (Some(false), Some(level)) => (format!("Battery {level} %"), true),
+        (_, Some(level)) => (format!("AC power · battery {level} %"), false),
+        _ => ("AC power".to_string(), false)
+    };
+    LiveStatus {
+        network: network.to_string(),
+        online: wired || wireless,
+        power,
+        on_battery
+    }
 }
 
 #[cfg(test)]

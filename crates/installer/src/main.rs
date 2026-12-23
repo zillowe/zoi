@@ -312,11 +312,24 @@ fn run(args: &Args) -> Result<()> {
                 after_install(&distro, &zoi, &args.target)
             }
         }
-        Err(e) => Err(anyhow!(
-            "{e:#}\n\nThe installation stopped; {} is left mounted to look \
-             at.{log}",
-            args.target.display()
-        ))
+        Err(e) => {
+            if !args.silent
+                && !args.dry_run
+                && let Some(path) = runner.log_path()
+                && let Err(shown) = tui::installation_stopped(
+                    &format!("{e:#}"),
+                    path,
+                    &args.target
+                )
+            {
+                eprintln!("{} {shown:#}", "Warning:".yellow());
+            }
+            Err(anyhow!(
+                "{e:#}\n\nThe installation stopped; {} is left mounted to \
+                 look at.{log}",
+                args.target.display()
+            ))
+        }
     }
 }
 

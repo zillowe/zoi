@@ -267,7 +267,9 @@ impl Installer {
                 any(button("continue", "Continue")
                     .variant(ButtonVariant::Default)
                     .icon_end(IconName::ChevronRight)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_hub(cx)))),
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.leave_welcome(cx))
+                    )),
             ]
         );
         (content, footer)

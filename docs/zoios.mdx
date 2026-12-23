@@ -231,6 +231,8 @@ The **Secure Boot** step shows the firmware's state. In setup mode (its keys cle
 
 An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. When the distribution definition declares `tpm2` or `fido2` features, the disk can also be unlocked by the machine's TPM2 (sealed to PCR 7) or a FIDO2 key, enrolled with `systemd-cryptenroll`; the passphrase stays as a fallback. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only, and optionally encrypted with a password: Argon2id and AES-256-GCM, as archinstall offers), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
 
+Since Zoi 1.40.0, both installers check the machine when they start: at least 2 GiB of memory, a disk of 9 GiB or more, a network connection (or an [offline package set](#offline-installation)) and, on a laptop, AC power. They say what is missing and never stop for it. When an installation fails, they offer to save a report to a USB drive as `zoios-installer-<seconds>.log`: the installation's log, the kernel's warnings and the list of disks, without passwords.
+
 With a **recovery key** (since Zoi 1.40.0, off unless you choose it, or
 `"recovery_key": true` in a saved configuration), the last step of the
 installation makes a second passphrase for the encrypted disk with
@@ -307,6 +309,8 @@ parlex-set/
 Parlex Linux's desktop live images also have `zoios-installer-gui`, **Install Parlex Linux** in the application menu. It asks what `zoios-installer` asks and installs the same way, with the same library, laid out like Anaconda and Calamares: a sidebar of stages (Welcome, Configure, Review, Install, Finish) with the live system's keyboard layout, network and power, and a summary of every choice as tiles, grouped as Localization, Software, System and User settings. Tiles still needed are marked **Required**, and **Review** stays disabled until none is; each tile opens a page whose changes are kept with **Done** and dropped with **Cancel**. The installer is dark, and since Zoi 1.39.0 **Night** on the Welcome page makes it pure black, for OLED screens.
 
 The review lists everything the installation does, with a **Change** link per section, the machine's checks, and for a disk that is erased a box where its name must be typed. **Install** then counts down 5 seconds (**Cancel** stops it), the installation shows its stages, overall progress and log, and afterwards it offers to reboot, power off, open a shell in the new system, or stay in the live system. Partitioning by hand opens `cfdisk` in a terminal window and reads the partition table again. **Save configuration** writes the same `zoios-install.json` and `zoios-credentials.json` as the text installer.
+
+Since Zoi 1.40.0, **User creation** takes each user's SSH keys (`gh:NAME`, `gl:NAME`, a URL, a file or a key), a **Before installing** page follows Welcome when the machine lacks something, and **Save the log** appears when the installation stops.
 
 It runs as root: the desktop entry starts it with `zoios-installer-gui-launch`, which uses `sudo` when that needs no password and otherwise `pkexec` (asking through the desktop's password prompt). It takes the text installer's options except `--silent` and `--list-disks`:
 
