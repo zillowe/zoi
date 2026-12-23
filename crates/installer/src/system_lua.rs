@@ -82,6 +82,9 @@ pub fn packages(
     for fs in &layout.filesystems {
         add_all(&mut list, distro.feature(&fs.fstype));
     }
+    if layout.stratis_pool.is_some() {
+        add_all(&mut list, distro.feature("stratis"));
+    }
     if !layout.luks.is_empty() {
         add_all(&mut list, distro.feature("luks"));
     }
@@ -198,6 +201,10 @@ pub fn services(
                 format!("zfs-scrub-monthly@{}.timer", crate::zfs::POOL)
             ]
         );
+    }
+    // It takes over the pool that the initramfs started.
+    if layout.stratis_pool.is_some() {
+        add_all(&mut list, ["stratisd.service".to_string()]);
     }
     match &config.network {
         Network::Networkd | Network::Static(_) if extras.wifi => {

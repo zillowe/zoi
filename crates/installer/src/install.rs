@@ -20,7 +20,8 @@ use anyhow::{Result, anyhow};
 use zoi_core::types::SnapshotPolicy;
 
 use crate::config::{
-    CONFIG_FILE, Credentials, DiskConfig, InstallConfig, Network, Swap
+    CONFIG_FILE, Credentials, DiskConfig, Filesystem, InstallConfig, Network,
+    Swap
 };
 use crate::disk::{self, Layout};
 use crate::distro::Distro;
@@ -825,13 +826,19 @@ fn install_steps(
         offline.as_deref()
     );
     let config = checked.as_ref().unwrap_or(config);
-    if config
+    match config
         .disk
         .as_ref()
         .and_then(DiskConfig::layout)
-        .is_some_and(|d| d.filesystem == crate::config::Filesystem::Zfs)
+        .map(|d| d.filesystem)
     {
-        crate::zfs::prepare(runner, distro, zoi, offline.as_deref())?;
+        Some(Filesystem::Zfs) => {
+            crate::zfs::prepare(runner, distro, zoi, offline.as_deref())?;
+        }
+        Some(Filesystem::Stratis) => {
+            crate::stratis::prepare(runner, distro, zoi, offline.as_deref())?;
+        }
+        _ => {}
     }
 
     if !runner.dry_run() {
@@ -1617,6 +1624,45 @@ mod tests {
         }
         assert!(!log.contains("mkfs.ext4"), "{log}");
         assert!(!log.contains("mdadm --create"), "{log}");
+    }
+
+    /// Stratis on an encrypted RAID1: one pool on the array, with /home in
+    /// it, started by the initramfs.
+    #[test]
+    fn a_dry_run_makes_a_stratis_pool() {
+        let log = dry_run_log(
+            crate::config::WholeDisk {
+                device: "/dev/vdx".to_string(),
+                filesystem: crate::config::Filesystem::Stratis,
+                separate_home: false,
+                root_size_gib: 40,
+                encrypt: true,
+                compress: true,
+                lvm: false,
+                lvm_thin: false,
+                opal: None,
+                unlock: crate::config::Unlock::Passphrase,
+                raid: Some(crate::config::RaidLevel::Raid1),
+                raid_disks: vec!["/dev/vdy".to_string()],
+                home_disk: None,
+                shrink: None
+            },
+            crate::config::Bootloader::SystemdBoot,
+            true
+        );
+        for step in [
+            "zoi install --yes @extra/stratisd @extra/stratis-cli",
+            "mdadm --create",
+            "stratis pool create zoios /dev/mapper/root",
+            "stratis filesystem create zoios home",
+            "mount /dev/stratis/zoios/root ",
+            "stratis.rootfs.pool_uuid=<UUID of pool zoios> \
+             root=/dev/stratis/zoios/root rw",
+            "stratisd.service"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        assert!(!log.contains("mkfs.xfs"), "{log}");
     }
 
     /// Limine on a BIOS machine, with an encrypted disk: a BIOS boot

@@ -126,6 +126,7 @@ pub fn machine() -> Machine {
         volume_groups: Vec::new(),
         tpm2: true,
         zfs: true,
+        stratis: true,
         secure_boot: SecureBootState::SetupMode,
         details: None
     }

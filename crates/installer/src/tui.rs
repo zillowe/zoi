@@ -805,7 +805,7 @@ fn choose_more_disks(
         "No: only this disk".to_string(),
         "RAID across this disk and others (all erased)".to_string(),
     ];
-    if !separate_home && filesystem != Filesystem::Zfs {
+    if !separate_home && !filesystem.is_pool() {
         options.push("/home on another disk (erased)".to_string());
     }
     let Some(choice) = select(screen, "More disks?", "", &options, 0)? else {
@@ -2277,7 +2277,7 @@ impl Guided<'_> {
             }
         }
         let mut compress = true;
-        if filesystem.divides_itself() {
+        if filesystem.compresses() {
             let options = [
                 "zstd compression (less written, often faster)".to_string(),
                 "No compression".to_string()
@@ -2304,7 +2304,7 @@ impl Guided<'_> {
             (None, Vec::new(), None)
         };
         let lvm = raid.is_none_or(RaidLevel::is_md)
-            && filesystem != Filesystem::Zfs
+            && !filesystem.is_pool()
             && self.advanced
             && confirm(
                 screen,

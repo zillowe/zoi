@@ -52,6 +52,8 @@ pub struct Machine {
     pub tpm2: bool,
     /// It can make ZFS pools ([`crate::zfs::usable`]).
     pub zfs: bool,
+    /// It has Stratis ([`crate::stratis::usable`]).
+    pub stratis: bool,
     /// The firmware's Secure Boot state.
     pub secure_boot: zoi_system::secure_boot::SecureBootState,
     /// The disk to install beside other systems on, or partitioned by hand,
@@ -95,6 +97,7 @@ impl Machine {
             )
             .is_ok_and(|v| v.trim() == "2"),
             zfs: crate::zfs::usable(),
+            stratis: crate::stratis::usable(),
             secure_boot: zoi_system::secure_boot::firmware_state(),
             details: None
         }
@@ -338,6 +341,17 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                     .to_string()
                 ));
             }
+            if whole.filesystem == Filesystem::Stratis && !machine.stratis {
+                found.push(Finding::warning(
+                    if config.offline_packages.is_some() {
+                        "Stratis is added to this live system first: the \
+                         offline package set has to have it"
+                    } else {
+                        "Stratis is downloaded into this live system first"
+                    }
+                    .to_string()
+                ));
+            }
             // One on the disks themselves goes with them.
             if whole.lvm
                 && machine.volume_groups.iter().any(|(vg, pv)| {
@@ -493,7 +507,7 @@ fn check_disk<'a>(
     if !d.holders.is_empty() {
         found.push(Finding::error(format!(
             "{device} is in use by {}: close them first (cryptsetup close, \
-             vgchange -an, mdadm --stop)",
+             vgchange -an, mdadm --stop, stratis pool stop)",
             d.holders.join(", ")
         )));
     }
@@ -1121,6 +1135,17 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
                     }
                 ));
             }
+            if whole.filesystem == Filesystem::Stratis {
+                let names: Vec<String> = crate::stratis::FILESYSTEMS
+                    .iter()
+                    .map(|(name, mount)| format!("{name} ({mount})"))
+                    .collect();
+                lines.push(format!(
+                    "Stratis pool {}, filesystems: {}; they share its room",
+                    crate::stratis::POOL,
+                    names.join(", ")
+                ));
+            }
             if whole.filesystem == Filesystem::Btrfs {
                 let subvolumes: Vec<String> =
                     disk::btrfs_subvolumes(config.has_swap_file())
@@ -1538,6 +1563,7 @@ mod tests {
             volume_groups: Vec::new(),
             tpm2: false,
             zfs: true,
+            stratis: true,
             secure_boot: zoi_system::secure_boot::SecureBootState::Disabled,
             details: None
         };

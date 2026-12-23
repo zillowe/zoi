@@ -46,17 +46,6 @@ pub fn usable() -> bool {
             || Runner::query("modinfo", &["-F", "version", "zfs"]).is_ok())
 }
 
-/// `package` (`@repo/name:sub`) as the build of it that is `installed`
-/// (package names and full versions), when one is: modules only load into
-/// the kernel they were built with, which the registry may have replaced.
-fn pinned(package: &str, installed: &[(String, String)]) -> String {
-    let base = package.rsplit_once(':').map_or(package, |(base, _)| base);
-    installed.iter().find(|(name, _)| name == base).map_or_else(
-        || package.to_string(),
-        |(_, version)| format!("{package}@{version}")
-    )
-}
-
 /// Makes this live system able to create a pool, when it is not yet: with
 /// the packages of `distro`'s `zfs` feature, from the registries or, with
 /// `offline`, from that package set.
@@ -75,36 +64,12 @@ pub fn prepare(
         return Ok(());
     }
     runner.stage("Adding ZFS to this live system");
-    let installed: Vec<(String, String)> = if runner.dry_run() {
-        Vec::new()
-    } else {
-        zoi_resolver::local::get_installed_packages()?
-            .into_iter()
-            .map(|p| {
-                let version = zoi_core::version::file_version(
-                    p.epoch,
-                    &p.version,
-                    &p.revision
-                );
-                (format!("@{}/{}", p.repo, p.name), version)
-            })
-            .collect()
-    };
-    let packages: Vec<String> = distro
-        .feature("zfs")
-        .iter()
-        .map(|p| pinned(p, &installed))
-        .collect();
-    let mut args = vec!["install", "--yes"];
-    if let Some(dir) = offline {
-        args.extend(["--archives", dir]);
-    }
-    args.extend(packages.iter().map(String::as_str));
     let failed = "ZFS cannot be used from this live system, so nothing was \
                   changed on the disks. Its modules have to be for the kernel \
                   that runs: start from a current image, or choose another \
                   filesystem";
-    runner.run(zoi, &args).context(failed)?;
+    crate::live_packages::add_feature(runner, distro, "zfs", zoi, offline)
+        .context(failed)?;
     if runner.dry_run() || usable() {
         Ok(())
     } else {
@@ -214,16 +179,5 @@ mod tests {
         let two = create_args(&["/dev/vda2", "/dev/vdb2"], false).join(" ");
         assert!(two.ends_with(" zoios mirror /dev/vda2 /dev/vdb2"), "{two}");
         assert!(two.contains("-O compression=off"), "{two}");
-    }
-
-    #[test]
-    fn modules_are_asked_for_the_kernel_that_runs() {
-        let installed =
-            [("@core/linux".to_string(), "7.3.9.parlex.2-7".to_string())];
-        assert_eq!(
-            pinned("@core/linux:zfs", &installed),
-            "@core/linux:zfs@7.3.9.parlex.2-7"
-        );
-        assert_eq!(pinned("@extra/zfs", &installed), "@extra/zfs");
     }
 }

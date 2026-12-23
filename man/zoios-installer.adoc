@@ -61,9 +61,10 @@ _/mnt_, an installation:
   filesystem is ext4, btrfs (with subvolumes for _/_, _/home_,
   _/var/log_, _/var/cache_ and _/.snapshots_, compressed with zstd unless
   turned off, laid out for Zoi's snapshots of _/_), XFS,
-  F2FS or ZFS (a pool named *zoios* with the datasets *root*, *home*, *log*
-  and *cache*, not with GRUB, LVM or a swap file; ZFS is
-  first installed into the live system; since Zoi 1.40.0). Or, on a UEFI machine, the new system goes beside the systems
+  F2FS, ZFS (a pool named *zoios* with the datasets *root*, *home*, *log*
+  and *cache*) or Stratis (a pool named *zoios* with the XFS filesystems
+  *root* and *home*). The last two are since Zoi 1.40.0, are first installed
+  into the live system, and do not go with GRUB, LVM or a swap file. Or, on a UEFI machine, the new system goes beside the systems
   already on a GPT disk (*beside*, dual boot): its partitions are added to
   the disk's largest free space with *sfdisk --append*, and no existing
   partition is formatted or moved. One of them (NTFS, ext4 or btrfs) can be
@@ -209,7 +210,7 @@ When the installation fails, the target is left mounted to look at.
   profile that has no login screen).
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
-"ext4|btrfs|xfs|f2fs|zfs", "separate_home": false, "root_size_gib": 40,
+"ext4|btrfs|xfs|f2fs|zfs|stratis", "separate_home": false, "root_size_gib": 40,
 "encrypt": false, "opal": null, "compress": true, "lvm": false, "lvm_thin": false, "raid": null,
 "raid_disks": [], "home_disk": null}`, `{"mode": "beside",
 ...}` with the same fields and *shrink* (optional: `{"partition":
@@ -473,7 +474,7 @@ definition. Its keys:
   The kernel chosen unless another is picked (else the first).
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
-  *xfs*, *f2fs*, *zfs* (ZFS is only offered with it), *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *iscsi*, *nvme*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
+  *xfs*, *f2fs*, *zfs* and *stratis* (only offered with them), *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *iscsi*, *nvme*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh* (installed when
   *sshd.service* is enabled), *secureboot* (sbctl and a signing tool),
   *apparmor* (AppArmor and its profiles).

@@ -362,8 +362,8 @@ impl Distro {
     /// packages, every kernel, the packages of `profiles` (its default
     /// profile when empty), every installer feature's (filesystems,
     /// bootloaders, encryption, networking, ...), and all firmware, so any
-    /// choice in the installer can be made offline. All but ZFS, which has
-    /// to be added by name.
+    /// choice in the installer can be made offline. All but ZFS and
+    /// Stratis, which have to be added by name.
     ///
     /// # Errors
     ///
@@ -405,7 +405,7 @@ impl Distro {
             add(&profile.packages);
         }
         for (feature, packages) in &self.features {
-            if feature != "zfs" {
+            if feature != "zfs" && feature != "stratis" {
                 add(packages);
             }
         }
@@ -611,7 +611,9 @@ mod tests {
             assert!(all.contains(&wanted.to_string()), "{wanted}: {all:?}");
         }
         assert!(!all.contains(&"@main/tmux".to_string()), "minimal only");
-        assert!(!all.contains(&"@extra/zfs".to_string()), "by name only");
+        for pool in ["@extra/zfs", "@extra/stratisd"] {
+            assert!(!all.contains(&pool.to_string()), "by name only");
+        }
         let server = distro
             .offline_packages(&["server".to_string()])
             .expect("server");

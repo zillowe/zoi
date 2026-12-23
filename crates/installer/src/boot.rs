@@ -43,6 +43,9 @@ pub fn kernel_params(layout: &Layout) -> String {
     if let Some(lv) = &layout.lvm_root {
         params.push(format!("rd.lvm.lv={lv}"));
     }
+    if let Some(uuid) = &layout.stratis_pool {
+        params.push(format!("stratis.rootfs.pool_uuid={uuid}"));
+    }
     params.push(format!("root={}", layout.root_device));
     if let Some(subvolume) = &layout.root_subvolume {
         params.push(format!("rootflags=subvol={subvolume}"));

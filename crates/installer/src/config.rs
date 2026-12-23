@@ -496,7 +496,12 @@ impl RaidLevel {
             .filter(|level| match level {
                 Self::BtrfsRaid1 => filesystem == Filesystem::Btrfs,
                 Self::ZfsMirror => filesystem == Filesystem::Zfs,
-                _ => filesystem != Filesystem::Zfs
+                Self::Raid10
+                | Self::Raid0
+                | Self::Raid1
+                | Self::Raid4
+                | Self::Raid5
+                | Self::Raid6 => filesystem != Filesystem::Zfs
             })
             .collect()
     }
@@ -569,11 +574,11 @@ impl ManualLayout {
             ));
         }
         for part in &self.partitions {
-            if part.filesystem == Some(Filesystem::Zfs) {
-                problems.push(
-                    "ZFS is only for a disk the installer lays out itself"
-                        .to_string()
-                );
+            if let Some(fs) = part.filesystem.filter(|f| f.is_pool()) {
+                problems.push(format!(
+                    "{} is only for a disk the installer lays out itself",
+                    fs.title()
+                ));
             }
             let id = &part.partition;
             let ok = match id.strip_prefix("PARTUUID=") {
@@ -670,10 +675,10 @@ impl ManualLayout {
 
 impl WholeDisk {
     /// Whether GRUB could not read a `/boot` inside `/`: it is encrypted, or
-    /// on ZFS, of which GRUB only knows old versions.
+    /// in a pool (ZFS, of which GRUB only knows old versions, or Stratis).
     #[must_use]
     pub fn hides_boot_from_grub(&self) -> bool {
-        self.encrypt || self.filesystem == Filesystem::Zfs
+        self.encrypt || self.filesystem.is_pool()
     }
 
     /// Every disk it erases: `device`, the RAID set's others and the
@@ -742,17 +747,18 @@ impl WholeDisk {
                 .to_string()
             );
         }
-        if zfs && self.lvm {
-            problems.push(
-                "ZFS divides the disk itself: it does not go on LVM"
-                    .to_string()
-            );
+        let pool = self.filesystem.is_pool();
+        let title = self.filesystem.title();
+        if pool && self.lvm {
+            problems.push(format!(
+                "{title} divides the disk itself: it does not go on LVM"
+            ));
         }
-        if zfs && self.home_disk.is_some() {
-            problems.push(
-                "ZFS keeps /home in the same pool as /, not on another disk"
-                    .to_string()
-            );
+        if pool && self.home_disk.is_some() {
+            problems.push(format!(
+                "{title} keeps /home in the same pool as /, not on another \
+                 disk"
+            ));
         }
         if self.lvm_thin && !self.lvm {
             problems.push("thin volumes need LVM".to_string());
@@ -849,12 +855,17 @@ pub enum Filesystem {
     /// `/var/cache`, compressed with zstd unless [`WholeDisk::compress`] is
     /// off. Only on a disk the installer lays out itself, and with a
     /// distribution that has the `zfs` feature.
-    Zfs
+    Zfs,
+    /// Stratis, in a pool with XFS filesystems for `/` and `/home` that
+    /// share its room. Only on a disk the installer lays out itself, and
+    /// with a distribution that has the `stratis` feature.
+    Stratis
 }
 
 impl Filesystem {
     /// The filesystems of one partition, in the order they are offered, the
-    /// one suggested first: all but ZFS (see [`Filesystem::offered`]).
+    /// one suggested first: all but the pools (see
+    /// [`Filesystem::offered`]).
     pub const ALL: [Self; 4] = [Self::Btrfs, Self::Ext4, Self::Xfs, Self::F2fs];
 
     /// The one suggested for a new partition at `mount`: btrfs, but ext4 for
@@ -873,17 +884,45 @@ impl Filesystem {
     #[must_use]
     pub fn offered(distro: &Distro) -> Vec<Self> {
         let mut list = Self::ALL.to_vec();
-        if distro.features.contains_key(Self::Zfs.name()) {
-            list.push(Self::Zfs);
+        for pool in [Self::Zfs, Self::Stratis] {
+            if distro.features.contains_key(pool.name()) {
+                list.push(pool);
+            }
         }
         list
     }
 
-    /// Whether it keeps `/home` apart from `/` by itself, in subvolumes or
-    /// datasets, so no partition is made for it.
+    /// Whether the installer makes a pool of its own for it (ZFS or
+    /// Stratis): only on a disk it lays out itself, with systemd-boot or
+    /// Limine, and without LVM, a swap file or another disk for `/home`.
+    #[must_use]
+    pub fn is_pool(self) -> bool {
+        matches!(self, Self::Zfs | Self::Stratis)
+    }
+
+    /// Whether it can compress what is written.
+    #[must_use]
+    pub fn compresses(self) -> bool {
+        matches!(self, Self::Btrfs | Self::Zfs)
+    }
+
+    /// Its name as its project writes it.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Xfs => "XFS",
+            Self::F2fs => "F2FS",
+            Self::Zfs => "ZFS",
+            Self::Stratis => "Stratis",
+            other => other.name()
+        }
+    }
+
+    /// Whether it keeps `/home` apart from `/` by itself, in subvolumes,
+    /// datasets or a pool, so no partition is made for it.
     #[must_use]
     pub fn divides_itself(self) -> bool {
-        matches!(self, Self::Btrfs | Self::Zfs)
+        matches!(self, Self::Btrfs | Self::Zfs | Self::Stratis)
     }
 
     /// Its name and what it brings, for lists.
@@ -892,6 +931,7 @@ impl Filesystem {
         match self {
             Self::Btrfs => "btrfs (subvolumes, compression, snapshots)",
             Self::Zfs => "ZFS (datasets, compression, checksums)",
+            Self::Stratis => "Stratis (XFS in a pool that shares its room)",
             other => other.name()
         }
     }
@@ -904,7 +944,8 @@ impl Filesystem {
             Self::Btrfs => "btrfs",
             Self::Xfs => "xfs",
             Self::F2fs => "f2fs",
-            Self::Zfs => "zfs"
+            Self::Zfs => "zfs",
+            Self::Stratis => "stratis"
         }
     }
 }
@@ -946,7 +987,7 @@ impl Bootloader {
     /// profile's (`preferred`) when it can boot this machine (`uefi`) and
     /// disk, otherwise systemd-boot on UEFI and GRUB on BIOS. When GRUB
     /// cannot read the `/boot` inside `/` (`hidden_boot`: an encrypted disk,
-    /// or ZFS), it gets systemd-boot (UEFI) or Limine (BIOS) instead.
+    /// ZFS or Stratis), it gets systemd-boot (UEFI) or Limine (BIOS) instead.
     #[must_use]
     pub fn default_for(
         preferred: Option<Self>,
@@ -1388,11 +1429,13 @@ impl InstallConfig {
                             .to_string()
                     );
                 }
-                if disk.filesystem == Filesystem::Zfs {
-                    if !distro.features.contains_key("zfs") {
+                if disk.filesystem.is_pool() {
+                    let title = disk.filesystem.title();
+                    let feature = disk.filesystem.name();
+                    if !distro.features.contains_key(feature) {
                         problems.push(format!(
-                            "{} does not support ZFS (its definition has no \
-                             'zfs' feature)",
+                            "{} does not support {title} (its definition has \
+                             no '{feature}' feature)",
                             distro.name
                         ));
                     }
@@ -1401,18 +1444,16 @@ impl InstallConfig {
                         .as_ref()
                         .is_some_and(|b| b.kind == Bootloader::Grub)
                     {
-                        problems.push(
-                            "ZFS needs systemd-boot or Limine: GRUB cannot \
-                             read /boot from it"
-                                .to_string()
-                        );
+                        problems.push(format!(
+                            "{title} needs systemd-boot or Limine: GRUB \
+                             cannot read /boot from it"
+                        ));
                     }
                     if self.has_swap_file() {
-                        problems.push(
-                            "ZFS has no swap files: use zram without \
+                        problems.push(format!(
+                            "{title} takes no swap file: use zram without \
                              hibernation, or no swap"
-                                .to_string()
-                        );
+                        ));
                     }
                 }
                 if disk.opal.is_some() {
@@ -2246,11 +2287,44 @@ mod tests {
         let all = config.problems(&credentials, &distro, false).join("\n");
         for part in [
             "GRUB cannot",
-            "no swap files",
+            "no swap file",
             "on LVM",
             "same pool",
             "a ZFS mirror",
             "does not support ZFS"
+        ] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+    }
+
+    #[test]
+    fn stratis_goes_on_an_array_but_not_on_lvm() {
+        let mut distro = Distro::builtin().expect("distro");
+        assert!(Filesystem::offered(&distro).contains(&Filesystem::Stratis));
+        let (mut config, credentials) = complete(&distro);
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.filesystem = Filesystem::Stratis;
+            d.encrypt = false;
+            d.raid = Some(RaidLevel::Raid1);
+            d.raid_disks = vec!["/dev/vdy".to_string()];
+        }
+        config.bootloader = Some(config.default_bootloader(&distro, false));
+        assert_eq!(
+            config.problems(&credentials, &distro, false),
+            Vec::<String>::new()
+        );
+        config.swap = Swap::File;
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.lvm = true;
+            d.raid = Some(RaidLevel::ZfsMirror);
+        }
+        distro.features.remove("stratis");
+        let all = config.problems(&credentials, &distro, false).join("\n");
+        for part in [
+            "Stratis takes no swap file",
+            "on LVM",
+            "a ZFS mirror needs ZFS",
+            "does not support Stratis"
         ] {
             assert!(all.contains(part), "{part}: {all}");
         }

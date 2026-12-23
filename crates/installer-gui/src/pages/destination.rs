@@ -478,7 +478,7 @@ impl Installer {
                     {
                         ui.raid = None;
                     }
-                    if f == Filesystem::Zfs && ui.more == More::Home {
+                    if f.is_pool() && ui.more == More::Home {
                         ui.more = More::One;
                     }
                 }
@@ -1290,6 +1290,13 @@ impl Installer {
                      file or hibernation, and not with GRUB."
                 ))
             })
+            .when(ui.filesystem == Filesystem::Stratis, |p| {
+                p.child(hint(
+                    "A pool with an XFS filesystem for / and one for /home \
+                     that share its room. No swap file or hibernation, and \
+                     not with GRUB."
+                ))
+            })
             .when(!ui.filesystem.divides_itself(), |p| {
                 p.child(
                     check_row(
@@ -1446,7 +1453,7 @@ impl Installer {
             ),
         ];
         let zfs = ui.filesystem == Filesystem::Zfs;
-        if !ui.separate_home && !zfs {
+        if !ui.separate_home && !ui.filesystem.is_pool() {
             cards.push(more_card(
                 "more-home",
                 More::Home,
@@ -1522,7 +1529,7 @@ impl Installer {
             )));
         }
         if self.options.advanced
-            && !zfs
+            && !ui.filesystem.is_pool()
             && ui.raid != Some(RaidLevel::BtrfsRaid1)
         {
             body = body.child(
@@ -1817,7 +1824,7 @@ impl Installer {
                         .and_then(|d| self.distro().profile(&d.config.profile))
                         .and_then(|p| p.bootloader),
                     self.facts.uefi,
-                    ui.encrypt || ui.filesystem == Filesystem::Zfs
+                    ui.encrypt || ui.filesystem.is_pool()
                 )
             });
         let whole = self.whole_disk_of(ui, 40);
@@ -1925,7 +1932,7 @@ impl Installer {
     fn whole_disk_of(&self, ui: &DiskUi, root_size_gib: u64) -> WholeDisk {
         let zfs = ui.filesystem == Filesystem::Zfs;
         let lvm = ui.lvm
-            && !zfs
+            && !ui.filesystem.is_pool()
             && self.options.advanced
             && ui.raid != Some(RaidLevel::BtrfsRaid1);
         WholeDisk {
@@ -2130,7 +2137,7 @@ impl Installer {
         } else {
             DiskConfig::WholeDisk(whole)
         });
-        // GRUB cannot read an encrypted /boot, or one on ZFS.
+        // GRUB cannot read an encrypted /boot, or one in a pool.
         if hidden_boot
             && draft
                 .config

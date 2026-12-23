@@ -38,6 +38,8 @@ pub mod guess;
 pub mod hardware;
 /// The installation itself.
 pub mod install;
+/// Packages added to the live system for a choice.
+pub mod live_packages;
 /// Partitioning by hand in cfdisk, and giving the partitions a use.
 pub mod manual;
 /// Disks on the network.
@@ -70,6 +72,8 @@ pub mod seal;
 pub mod secureboot;
 /// Shrinking a partition to make room.
 pub mod shrink;
+/// `/` on Stratis.
+pub mod stratis;
 /// How strong a password is.
 pub mod strength;
 /// The new system's `system.lua`.

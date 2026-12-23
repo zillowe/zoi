@@ -277,7 +277,7 @@ pub struct Layout {
     /// The filesystems, `/` first.
     pub filesystems: Vec<MountedFs>,
     /// The root filesystem's device for `root=` (`UUID=...`,
-    /// `/dev/mapper/root` or `ZFS=<dataset>`).
+    /// `/dev/mapper/root`, `ZFS=<dataset>` or `/dev/stratis/...`).
     pub root_device: String,
     /// The root filesystem type.
     pub root_fstype: String,
@@ -313,7 +313,10 @@ pub struct Layout {
     /// The UUIDs of the mdadm arrays to assemble at boot.
     pub md_uuids: Vec<String>,
     /// `/etc/mdadm.conf` for the new system.
-    pub md_conf: Option<String>
+    pub md_conf: Option<String>,
+    /// The UUID of the Stratis pool holding `/`, started at boot, when the
+    /// installer created one.
+    pub stratis_pool: Option<String>
 }
 
 /// Another system's EFI loader on the ESP.
@@ -610,8 +613,9 @@ pub(crate) fn mkfs(
         Filesystem::F2fs => {
             runner.run("mkfs.f2fs", &["-f", "-l", label, device])
         }
-        Filesystem::Zfs => Err(anyhow!(
-            "ZFS is only for a disk the installer lays out itself"
+        Filesystem::Zfs | Filesystem::Stratis => Err(anyhow!(
+            "{} is only for a disk the installer lays out itself",
+            fs.title()
         ))
     }
 }
@@ -1113,8 +1117,8 @@ pub fn format_and_mount(
         (None, _) => lvm_home
     };
 
-    let zfs = disk.filesystem == Filesystem::Zfs;
-    if zfs {
+    let pool = disk.filesystem.is_pool();
+    if pool {
         // The pool is made and mounted in one go, below.
     } else if root_members.is_empty() {
         mkfs(runner, disk.filesystem, "root", &root_device)?;
@@ -1139,8 +1143,8 @@ pub fn format_and_mount(
 
     let fs_name = disk.filesystem.name().to_string();
     // An encrypted root is named by its mapper device (the initramfs
-    // creates it), a plain one by its filesystem UUID; ZFS by its dataset.
-    let root_ref = if zfs || passphrase.is_some() {
+    // creates it), a plain one by its filesystem UUID; the pools name theirs.
+    let root_ref = if pool || passphrase.is_some() {
         root_device.clone()
     } else {
         format!("UUID={}", uuid_of(runner, &root_device)?)
@@ -1149,7 +1153,9 @@ pub fn format_and_mount(
     layout.root_fstype.clone_from(&fs_name);
 
     runner.stage(&format!("Mounting at {target_str}"));
-    if zfs {
+    if disk.filesystem == Filesystem::Stratis {
+        crate::stratis::create(runner, &root_device, target, &mut layout)?;
+    } else if disk.filesystem == Filesystem::Zfs {
         let mut devices = vec![root_device.as_str()];
         devices.extend(root_members.iter().map(String::as_str));
         crate::zfs::create(
