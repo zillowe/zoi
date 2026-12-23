@@ -605,6 +605,16 @@ pub fn refresh_boot_setup() -> Vec<String> {
     {
         return problems;
     }
+    match zoi_system::boot::mend_units(std::path::Path::new("/")) {
+        Ok(mended) if mended.is_empty() => {}
+        Ok(mended) => println!(
+            "{} Repaired {}, which an older version of Zoi wrote wrongly: it \
+             takes effect at the next start.",
+            "::".bold().blue(),
+            mended.join(" and ")
+        ),
+        Err(e) => add(&mut problems, format!("{BOOT_PROBLEM}: {e:#}"))
+    }
     match zoi_system::kernel::refresh_boot_setup(std::path::Path::new("/")) {
         None => {}
         Some(Ok(report)) => {
