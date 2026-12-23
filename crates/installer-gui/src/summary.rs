@@ -477,6 +477,9 @@ fn encryption_kind(config: &InstallConfig) -> String {
             format!("{} (/ only)", unlock(m.unlock))
         }
         Some(d) => match d.layout() {
+            Some(w) if w.encrypt && w.opal.is_some() => {
+                format!("{} · OPAL", unlock(w.unlock))
+            }
             Some(w) if w.encrypt => unlock(w.unlock).to_string(),
             _ => "Off".to_string()
         },

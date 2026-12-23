@@ -158,6 +158,11 @@ pub struct InstallConfig {
     /// [`crate::recovery`]). Without encryption it means nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovery_key: bool,
+    /// A company's certificate (a PEM file, or its URL): the recovery key is
+    /// made and left in the new system encrypted for whoever has the
+    /// certificate's private key (see [`crate::recovery::escrow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_key_certificate: Option<String>,
     /// Enforce `AppArmor`. Unset: on when the distribution has the
     /// `apparmor` feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,6 +370,10 @@ pub struct WholeDisk {
     /// [`WholeDisk::lvm`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lvm_thin: bool,
+    /// Have the drive encrypt too, or alone, when it can (see
+    /// [`crate::opal`]). Only with [`WholeDisk::encrypt`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opal: Option<Opal>,
     /// What else unlocks the LUKS volumes at boot, besides the passphrase.
     #[serde(default)]
     pub unlock: Unlock,
@@ -378,6 +387,27 @@ pub struct WholeDisk {
     /// Another disk, erased, holding `/home` (one partition).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_disk: Option<String>
+}
+
+/// What part a drive that encrypts itself (TCG OPAL) has in the encryption.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Opal {
+    /// The drive encrypts, and the system too.
+    WithSoftware,
+    /// Only the drive does: faster, and trusting its maker.
+    Only
+}
+
+impl Opal {
+    /// The encryption, for people.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WithSoftware => "LUKS2 and the drive's own (OPAL)",
+            Self::Only => "the drive's own (OPAL), opened through LUKS2"
+        }
+    }
 }
 
 /// A RAID level across several disks.
@@ -948,6 +978,9 @@ pub struct Credentials {
     /// The disk encryption passphrase.
     #[serde(default)]
     pub encryption_password: Option<String>,
+    /// A second passphrase that also opens the encrypted disks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_passphrase: Option<String>,
     /// The password of the account joining the domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_password: Option<String>,
@@ -1009,6 +1042,7 @@ impl InstallConfig {
             offline_packages: None,
             secure_boot: None,
             recovery_key: false,
+            recovery_key_certificate: None,
             apparmor: None
         }
     }
@@ -1197,6 +1231,20 @@ impl InstallConfig {
                             .to_string()
                     );
                 }
+                if disk.opal.is_some() {
+                    if !disk.encrypt {
+                        problems.push(
+                            "a drive encrypting itself needs disk encryption"
+                                .to_string()
+                        );
+                    }
+                    if disk.raid.is_some_and(RaidLevel::is_md) {
+                        problems.push(
+                            "drives cannot encrypt a RAID array themselves"
+                                .to_string()
+                        );
+                    }
+                }
                 if let Some(feature) = disk.unlock.feature() {
                     if !disk.encrypt {
                         problems.push(format!(
@@ -1228,6 +1276,14 @@ impl InstallConfig {
                     self.bootloader.as_ref()
                 ));
             }
+        }
+        if credentials.backup_passphrase.is_some()
+            && credentials.backup_passphrase == credentials.encryption_password
+        {
+            problems.push(
+                "the backup passphrase is the same as the passphrase"
+                    .to_string()
+            );
         }
         match &self.bootloader {
             None => problems.push("choose a bootloader".to_string()),
@@ -1614,7 +1670,7 @@ pub fn read_credentials(
 }
 
 /// The text of a file path or an `http(s)://` URL (fetched with curl).
-fn read_text(source: &str) -> Result<String> {
+pub(crate) fn read_text(source: &str) -> Result<String> {
     let text =
         if source.starts_with("http://") || source.starts_with("https://") {
             let output = std::process::Command::new("curl")
@@ -1724,6 +1780,7 @@ mod tests {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
@@ -1962,6 +2019,35 @@ mod tests {
             config.problems(&credentials, &distro, true),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn a_drive_encrypts_itself_only_where_it_can() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, mut credentials) = complete(&distro);
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.opal = Some(Opal::WithSoftware);
+        }
+        let json = serde_json::to_string(&config).expect("json");
+        assert!(json.contains("\"opal\":\"with-software\""), "{json}");
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.encrypt = false;
+            d.raid = Some(RaidLevel::Raid1);
+            d.raid_disks = vec!["/dev/sdy".to_string()];
+        }
+        credentials.backup_passphrase = credentials.encryption_password.clone();
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        for part in [
+            "itself needs disk encryption",
+            "a RAID array themselves",
+            "backup passphrase is the same"
+        ] {
+            assert!(all.contains(part), "{all}");
+        }
     }
 
     #[test]

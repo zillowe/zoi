@@ -11654,6 +11654,8 @@ dependencies = [
  "colored",
  "crossterm",
  "gpt",
+ "nix",
+ "openssl",
  "qrcode",
  "rand 0.10.5",
  "ratatui",

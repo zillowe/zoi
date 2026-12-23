@@ -682,7 +682,7 @@ pub fn set_up(
         let secret = passphrase
             .ok_or_else(|| anyhow!("disk encryption needs a passphrase"))?;
         let (device, volume) =
-            disk::luks(runner, &root_partition, "root", secret)?;
+            disk::luks(runner, &root_partition, "root", secret, None)?;
         disk::enroll(runner, &root_partition, layout.unlock, secret)?;
         result.luks.push(volume);
         result.unlock = layout.unlock;

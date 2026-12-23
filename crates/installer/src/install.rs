@@ -782,6 +782,13 @@ fn install_steps(
     ));
 
     run_pre_commands(runner, config)?;
+    // Read before anything is erased.
+    let certificate = config
+        .recovery_key_certificate
+        .as_deref()
+        .filter(|_| config.encrypts())
+        .map(crate::recovery::certificate)
+        .transpose()?;
     crate::netdisk::attach(
         runner,
         &config.network_disks,
@@ -935,19 +942,19 @@ fn install_steps(
     )?;
     seal_tpm2(runner, &layout, credentials, &target, secure_boot)?;
 
+    // Late: the key exists only in this process until it is shown. Before
+    // the custom commands, which can send a company's copy to it.
+    let recovery_key = crate::recovery::set_up(
+        runner,
+        config,
+        credentials,
+        &layout,
+        certificate.as_ref(),
+        &target
+    )?;
+
     run_custom_commands(runner, zoi, config, &target)?;
     crate::first_boot::set_up(runner, distro, config, &target)?;
-
-    // Last: the key exists only in this process until it is shown.
-    let recovery_key = if config.recovery_key {
-        crate::recovery::enroll(
-            runner,
-            &layout,
-            credentials.encryption_password.as_deref()
-        )?
-    } else {
-        None
-    };
 
     if let Some(log) = runner.log_path().map(Path::to_path_buf) {
         let to = in_target(&target, "/var/log/zoios-installer/install.log");
@@ -1096,6 +1103,7 @@ mod tests {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
@@ -1162,6 +1170,7 @@ mod tests {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
@@ -1222,6 +1231,7 @@ mod tests {
             compress: true,
             lvm: true,
             lvm_thin: false,
+            opal: None,
             unlock: crate::config::Unlock::Tpm2,
             raid: None,
             raid_disks: Vec::new(),
@@ -1297,6 +1307,7 @@ mod tests {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: crate::config::Unlock::Tpm2,
             raid: None,
             raid_disks: Vec::new(),
@@ -1372,6 +1383,7 @@ mod tests {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
@@ -1479,6 +1491,7 @@ mod tests {
                 compress: true,
                 lvm: false,
                 lvm_thin: false,
+                opal: None,
                 unlock: crate::config::Unlock::Passphrase,
                 raid: Some(crate::config::RaidLevel::Raid1),
                 raid_disks: vec!["/dev/vdz".to_string()],
@@ -1520,6 +1533,7 @@ mod tests {
                 compress: true,
                 lvm: false,
                 lvm_thin: false,
+                opal: None,
                 unlock: crate::config::Unlock::Passphrase,
                 raid: Some(crate::config::RaidLevel::BtrfsRaid1),
                 raid_disks: vec!["/dev/vdy".to_string()],
@@ -1560,6 +1574,7 @@ mod tests {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

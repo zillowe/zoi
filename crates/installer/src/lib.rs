@@ -44,6 +44,8 @@ pub mod netdisk;
 pub mod netlink;
 /// Installing offline, from a package set on a volume.
 pub mod offline;
+/// Drives that encrypt themselves (OPAL).
+pub mod opal;
 /// GPT partition types.
 pub mod parttype;
 /// The recovery key of the encrypted disks.

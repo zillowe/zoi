@@ -1116,7 +1116,9 @@ impl Guided<'_> {
                         };
                         let key =
                             if c.recovery_key { ", recovery key" } else { "" };
-                        format!("{unlock}{key}")
+                        let drive =
+                            if d.opal.is_some() { ", OPAL" } else { "" };
+                        format!("{unlock}{drive}{key}")
                     }
                     Some(_) => "none".to_string(),
                     None => match &c.disk {
@@ -1396,8 +1398,15 @@ impl Guided<'_> {
                                 self.credentials.encryption_password =
                                     Some(passphrase);
                                 let unlock = self.choose_unlock(screen)?;
+                                let device = self
+                                    .whole_disk()
+                                    .map(|d| d.device.clone())
+                                    .unwrap_or_default();
+                                let opal =
+                                    self.choose_opal(screen, &device)?;
                                 if let Some(disk) = self.whole_disk() {
                                     disk.encrypt = true;
+                                    disk.opal = opal;
                                     disk.unlock = unlock;
                                 }
                                 // GRUB cannot read an encrypted /boot.
@@ -1423,6 +1432,7 @@ impl Guided<'_> {
                             self.credentials.encryption_password = None;
                             if let Some(disk) = self.whole_disk() {
                                 disk.encrypt = false;
+                                disk.opal = None;
                                 disk.unlock = Unlock::Passphrase;
                             }
                             // A desktop's GRUB, which encryption replaced.
@@ -2222,6 +2232,10 @@ impl Guided<'_> {
             compress,
             lvm,
             lvm_thin,
+            opal: self
+                .whole_disk()
+                .and_then(|d| d.opal)
+                .filter(|_| crate::opal::supported(&chosen.path)),
             unlock,
             raid,
             raid_disks,
@@ -2287,6 +2301,7 @@ impl Guided<'_> {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
@@ -2899,7 +2914,116 @@ impl Guided<'_> {
         if let Some(i) = picked {
             self.config.recovery_key = i == 1;
         }
+        if self.advanced {
+            self.choose_more_keys(screen)?;
+        }
         Ok(unlock)
+    }
+
+    /// Asks for a second passphrase, and a company's certificate for the
+    /// recovery key.
+    fn choose_more_keys(&mut self, screen: &mut Screen) -> Result<()> {
+        loop {
+            let options = [
+                "Done".to_string(),
+                format!(
+                    "A backup passphrase: {}",
+                    if self.credentials.backup_passphrase.is_some() {
+                        "set"
+                    } else {
+                        "none"
+                    }
+                ),
+                format!(
+                    "A company's certificate for the recovery key: {}",
+                    self.config
+                        .recovery_key_certificate
+                        .as_deref()
+                        .unwrap_or("none")
+                )
+            ];
+            match select(
+                screen,
+                "What else opens the disk",
+                "A backup passphrase opens it as the first one does. With a \
+                 certificate, a recovery key is left in the new system, \
+                 encrypted for the certificate's owner.",
+                &options,
+                0
+            )? {
+                Some(1) => {
+                    self.credentials.backup_passphrase = new_password(
+                        screen,
+                        &self.distro.passwords,
+                        "Backup passphrase",
+                        None
+                    )?;
+                }
+                Some(2) => self.edit_certificate(screen)?,
+                _ => return Ok(())
+            }
+        }
+    }
+
+    /// Asks for the certificate the recovery key is encrypted for.
+    fn edit_certificate(&mut self, screen: &mut Screen) -> Result<()> {
+        const HELP: &str = "A PEM file, or its URL. Empty for none.";
+        let mut help = HELP.to_string();
+        let mut text = self
+            .config
+            .recovery_key_certificate
+            .clone()
+            .unwrap_or_default();
+        loop {
+            let Some(typed) =
+                input(screen, "Certificate", &help, &text, false)?
+            else {
+                return Ok(());
+            };
+            text = typed.trim().to_string();
+            if text.is_empty() {
+                self.config.recovery_key_certificate = None;
+                return Ok(());
+            }
+            match crate::recovery::certificate(&text) {
+                Ok(_) => {
+                    self.config.recovery_key_certificate = Some(text);
+                    return Ok(());
+                }
+                Err(e) => help = format!("{e:#}. {HELP}")
+            }
+        }
+    }
+
+    /// Asks whether the drive `device` encrypts too, if it can.
+    fn choose_opal(
+        &self,
+        screen: &mut Screen,
+        device: &str
+    ) -> Result<Option<crate::config::Opal>> {
+        use crate::config::Opal;
+        if !self.advanced || !crate::opal::supported(device) {
+            return Ok(None);
+        }
+        let options = [
+            "Only the system encrypts (recommended)".to_string(),
+            "The drive encrypts too".to_string(),
+            "Only the drive encrypts: faster, and trusting its maker"
+                .to_string()
+        ];
+        let picked = select(
+            screen,
+            "The drive's own encryption",
+            "This drive can encrypt itself (OPAL). The passphrase becomes its \
+             administrator password too, needed to erase the disk later.",
+            &options,
+            0
+        )?;
+        Ok(match picked {
+            Some(1) => Some(Opal::WithSoftware),
+            Some(2) => Some(Opal::Only),
+            _ => None
+        })
     }
 
     /// Asks what else unlocks the disk, of what the distribution supports.
@@ -3787,6 +3911,7 @@ mod tests {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

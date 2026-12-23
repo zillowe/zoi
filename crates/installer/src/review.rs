@@ -843,8 +843,23 @@ fn manual_lines(
             manual.unlock.label()
         ));
     }
-    if manual.encrypt && config.recovery_key {
+    if manual.encrypt {
+        lines.extend(key_lines(config));
+    }
+    lines
+}
+
+/// What the review says of the encrypted disks' recovery key.
+fn key_lines(config: &InstallConfig) -> Vec<String> {
+    let mut lines = Vec::new();
+    if config.recovery_key {
         lines.push(RECOVERY_KEY.to_string());
+    }
+    if let Some(certificate) = &config.recovery_key_certificate {
+        lines.push(format!(
+            "Recovery key: encrypted for the owner of {certificate}, in {}",
+            crate::recovery::ESCROW_FILE
+        ));
     }
     lines
 }
@@ -1064,12 +1079,11 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
             }
             if whole.encrypt {
                 lines.push(format!(
-                    "Encryption: LUKS2, unlocked at boot by {}",
+                    "Encryption: {}, unlocked at boot by {}",
+                    whole.opal.map_or("LUKS2", crate::config::Opal::label),
                     whole.unlock.label()
                 ));
-                if config.recovery_key {
-                    lines.push(RECOVERY_KEY.to_string());
-                }
+                lines.extend(key_lines(config));
             }
         }
     }
@@ -1419,6 +1433,7 @@ mod tests {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

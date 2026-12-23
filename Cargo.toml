@@ -170,6 +170,7 @@ nix = { version = "0.32.0", default-features = false, features = [
     "fs",
     "signal",
     "process",
+    "ioctl",
 ] }
 openssl = { version = "0.10.83", default-features = false, features = [
     "vendored",

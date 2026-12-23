@@ -28,6 +28,7 @@ anyhow.workspace = true
 argon2.workspace = true
 base64.workspace = true
 gpt.workspace = true
+openssl.workspace = true
 uuid.workspace = true
 clap.workspace = true
 colored.workspace = true
@@ -38,6 +39,9 @@ ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

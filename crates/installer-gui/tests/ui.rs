@@ -775,6 +775,53 @@ fn attached_network_disks_are_offered(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn more_can_open_the_encrypted_disk(cx: &mut TestAppContext) {
+    let mut options = options(false);
+    options.advanced = true;
+    let (config, credentials) = testing::complete(&distro());
+    let opened = open(cx, options, testing::facts(), config, credentials);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Encryption, window, cx);
+        i.destination_choice("opal", "Some(WithSoftware)", cx);
+        i.set_value("backup1", "another long phrase", window, cx);
+    });
+    opened.click(cx, "done");
+    let notice = opened.read(cx, |i| i.notice.clone()).unwrap_or_default();
+    assert!(notice.contains("backup passphrases differ"), "{notice}");
+    opened.update(cx, |i, window, cx| {
+        i.set_value("backup2", "another long phrase", window, cx);
+        i.set_value("key-certificate", "/nonexistent.pem", window, cx);
+    });
+    opened.click(cx, "done");
+    let notice = opened.read(cx, |i| i.notice.clone()).unwrap_or_default();
+    assert!(notice.contains("/nonexistent.pem"), "{notice}");
+    opened.update(cx, |i, window, cx| {
+        i.set_value(
+            "key-certificate",
+            "https://keys.example.org/a.pem",
+            window,
+            cx
+        );
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        assert_eq!(
+            i.credentials.backup_passphrase.as_deref(),
+            Some("another long phrase")
+        );
+        assert_eq!(
+            i.config.recovery_key_certificate.as_deref(),
+            Some("https://keys.example.org/a.pem")
+        );
+        let disk = i.config.disk.as_ref().and_then(|d| d.layout());
+        assert_eq!(
+            disk.and_then(|d| d.opal),
+            Some(zoios_installer::config::Opal::WithSoftware)
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn a_host_name_is_only_suggested(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     let before = opened.read(cx, |i| i.config.hostname.clone());

@@ -201,7 +201,7 @@ When the installation fails, the target is left mounted to look at.
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
 "ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
-"encrypt": false, "compress": true, "lvm": false, "lvm_thin": false, "raid": null,
+"encrypt": false, "opal": null, "compress": true, "lvm": false, "lvm_thin": false, "raid": null,
 "raid_disks": [], "home_disk": null}`, `{"mode": "beside",
 ...}` with the same fields, `{"mode": "manual", ...}` (see *Partitioning
 manually*), or `{"mode": "pre_mounted"}`; *compress* (default true) mounts btrfs with
@@ -211,6 +211,9 @@ volume group *zoios*, with the logical volumes *root* and, for a separate
 _/home_, *home*; the kernel command line gets *rd.lvm.lv=zoios/root*.
 With *lvm_thin* too, both are thin volumes in the thin pool *pool*, never
 together larger than it.
+*opal* (*with-software* or *only*, with *encrypt*) has a drive that encrypts
+itself (TCG OPAL) do so too, or alone; the passphrase becomes the drive's
+administrator password as well.
 *raid* (*raid1*, *raid5*, *raid6*, *raid10*, *raid0*, *raid4* or *btrfs-raid1*) makes *device* and
 *raid_disks* one: each is erased and laid out alike. With mdadm levels
 (*raid4* and *raid5* take three disks or more, *raid6* and *raid10* four), the partitions for _/_ (and a separate
@@ -263,6 +266,9 @@ are enrolled from setup mode (*sbctl enroll-keys --microsoft*).
 key with *systemd-cryptenroll*(1): a long random passphrase, shown once when the
 installation is done (a silent installation prints it), and neither logged nor
 stored.
+*recovery_key_certificate* (a PEM certificate's path or URL) makes one too and
+leaves it in the new system's _/root/recovery-key.cms_, encrypted for the
+certificate's owner (*openssl cms -decrypt -inform PEM*).
 *apparmor* (absent: on when the distribution has an *apparmor* feature)
 enforces AppArmor: its packages are installed and the new _system.lua_
 gets `security({ apparmor = true, lockdown = "auto" })` (kernel lockdown
@@ -287,7 +293,8 @@ once the packages' hooks have run; others are created.
 *zoios-credentials.json*::
   *root_password_hash* (yescrypt; absent leaves root locked), *users* (each
   user's password hash, by login name) and *encryption_password* (the disk
-  encryption passphrase, which cannot be hashed). Written readable by its
+  encryption passphrase, which cannot be hashed), and *backup_passphrase*, a
+  second one that also opens the disk. Written readable by its
   owner only. *Save configuration* can also encrypt it with a password, as
   archinstall does: the file is then `{"encrypted": {"kdf": "argon2id",
   "m_cost": ..., "t_cost": ..., "p_cost": ..., "cipher": "aes-256-gcm",

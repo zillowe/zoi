@@ -141,6 +141,7 @@ pub fn facts() -> Facts {
         disks: disks()
             .into_iter()
             .map(|disk| DiskInfo {
+                opal: disk.path == "/dev/nvme0n1",
                 holds: match disk.path.as_str() {
                     "/dev/nvme0n1" => {
                         "Windows 11, ntfs Windows, vfat SYSTEM".to_string()
@@ -230,6 +231,7 @@ pub fn facts() -> Facts {
             }
             let found = network.iter().map(|n| DiskInfo {
                 holds: String::new(),
+                opal: false,
                 disk: Disk {
                     path: "/dev/sdx".to_string(),
                     size: 500_000_000_000,
@@ -242,6 +244,7 @@ pub fn facts() -> Facts {
                 .into_iter()
                 .map(|disk| DiskInfo {
                     holds: String::new(),
+                    opal: false,
                     disk
                 })
                 .chain(found)
@@ -279,6 +282,7 @@ pub fn complete(distro: &Distro) -> (InstallConfig, Credentials) {
         compress: true,
         lvm: false,
         lvm_thin: false,
+        opal: None,
         unlock: Unlock::Tpm2,
         raid: None,
         raid_disks: Vec::new(),

@@ -14,7 +14,7 @@ use gpui_kit::{
 use zoi_core::types::SnapshotPolicy;
 use zoios_installer::beside::DiskDetails;
 use zoios_installer::config::{
-    Bootloader, BootloaderConfig, DiskConfig, Filesystem, ManualLayout,
+    Bootloader, BootloaderConfig, DiskConfig, Filesystem, ManualLayout, Opal,
     RaidLevel, Unlock, WholeDisk
 };
 use zoios_installer::disk::{self, PartitionRole};
@@ -79,6 +79,8 @@ pub struct DiskUi {
     pub lvm: bool,
     /// Thin logical volumes.
     pub lvm_thin: bool,
+    /// The drive encrypts too, or alone.
+    pub opal: Option<Opal>,
     /// Other disks.
     pub more: More,
     /// The other disks of the RAID set.
@@ -109,6 +111,7 @@ impl Default for DiskUi {
             unlock: Unlock::Passphrase,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             more: More::One,
             raid_disks: Vec::new(),
             raid: None,
@@ -140,6 +143,7 @@ impl DiskUi {
                 ui.unlock = d.unlock;
                 ui.lvm = d.lvm;
                 ui.lvm_thin = d.lvm_thin;
+                ui.opal = d.opal;
                 ui.raid = d.raid;
                 ui.raid_disks.clone_from(&d.raid_disks);
                 ui.home_disk.clone_from(&d.home_disk);
@@ -223,6 +227,16 @@ const SNAPSHOTS: [(SnapshotPolicy, &str); 4] = [
     )
 ];
 
+/// What part a drive that encrypts itself has, as offered.
+const OPAL: [(Option<Opal>, &str); 3] = [
+    (None, "Not used (recommended)"),
+    (Some(Opal::WithSoftware), "The drive encrypts too"),
+    (
+        Some(Opal::Only),
+        "Only the drive encrypts: faster, and trusting its maker"
+    )
+];
+
 impl Installer {
     /// The unlock methods the distribution supports.
     fn unlock_kinds(&self) -> Vec<Unlock> {
@@ -274,6 +288,40 @@ impl Installer {
             "unlock",
             options,
             &format!("{unlock:?}"),
+            false,
+            window,
+            cx
+        );
+        if !self.options.advanced {
+            return;
+        }
+        let opal = DiskUi::from_config(self.config.disk.as_ref()).opal;
+        self.choice(
+            "opal",
+            OPAL.iter()
+                .map(|(o, l)| (format!("{o:?}"), (*l).to_string()))
+                .collect(),
+            &format!("{opal:?}"),
+            false,
+            window,
+            cx
+        );
+        let backup = if self.credentials.backup_passphrase.is_some() {
+            "Set; empty keeps it"
+        } else {
+            "None"
+        };
+        self.input("backup1", "", backup, true, window, cx);
+        self.input("backup2", "", "Repeat it", true, window, cx);
+        let certificate = self
+            .config
+            .recovery_key_certificate
+            .clone()
+            .unwrap_or_default();
+        self.input(
+            "key-certificate",
+            &certificate,
+            "/run/media/stick/keys.pem or https://...",
             false,
             window,
             cx
@@ -438,6 +486,12 @@ impl Installer {
                     ui.unlock = u;
                 }
             }
+            "opal" => {
+                ui.opal = OPAL
+                    .iter()
+                    .find(|(o, _)| format!("{o:?}") == value)
+                    .and_then(|(o, _)| *o);
+            }
             "home-disk" => ui.home_disk = Some(value.to_string()),
             "raid-level" => {
                 ui.raid = RaidLevel::ALL
@@ -597,6 +651,85 @@ impl Installer {
         .into_any_element()
     }
 
+    /// What else opens the encrypted disk: a recovery key and, among the
+    /// advanced choices, a backup passphrase and a company's certificate.
+    fn more_keys(&self, cx: &mut Context<Self>) -> AnyElement {
+        column()
+            .gap(px(10.))
+            .child(self.recovery_key_row(cx))
+            .when(self.options.advanced, |c| {
+                c.child(field(
+                    "Backup passphrase",
+                    row()
+                        .gap(px(10.))
+                        .child(div().flex_1().child(self.text_field("backup1")))
+                        .child(
+                            div().flex_1().child(self.text_field("backup2"))
+                        )
+                ))
+                .child(field(
+                    "A company's certificate for the recovery key",
+                    self.text_field("key-certificate")
+                ))
+                .child(hint(
+                    "The recovery key is left in the new system, encrypted \
+                     for the certificate's owner."
+                ))
+            })
+            .into_any_element()
+    }
+
+    /// Keeps the backup passphrase and the certificate typed.
+    ///
+    /// # Errors
+    ///
+    /// Returns what is wrong with them, for the page's footer.
+    fn keep_more_keys(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        if !self.options.advanced {
+            return Ok(());
+        }
+        let backup = self.value("backup1", cx);
+        if backup != self.value("backup2", cx) {
+            return Err("The two backup passphrases differ.".to_string());
+        }
+        let certificate = self.value("key-certificate", cx).trim().to_string();
+        // One on the network is read when installing.
+        if certificate.starts_with('/') {
+            zoios_installer::recovery::certificate(&certificate)
+                .map_err(|e| format!("{e:#}."))?;
+        } else if !certificate.is_empty() && !certificate.starts_with("http") {
+            return Err(
+                "The certificate is a file (/...) or a URL.".to_string()
+            );
+        }
+        let Some(draft) = &mut self.draft else {
+            return Ok(());
+        };
+        if !backup.is_empty() {
+            if draft.credentials.encryption_password.as_deref()
+                == Some(backup.as_str())
+            {
+                return Err("The backup passphrase is the same as the \
+                            passphrase."
+                    .to_string());
+            }
+            draft.credentials.backup_passphrase = Some(backup);
+        }
+        draft.config.recovery_key_certificate =
+            Some(certificate).filter(|c| !c.is_empty());
+        Ok(())
+    }
+
+    /// Whether the disk `device` can encrypt itself, and that is offered.
+    fn offers_opal(&self, device: Option<&str>) -> bool {
+        self.options.advanced
+            && self
+                .facts
+                .disks
+                .iter()
+                .any(|d| d.opal && Some(d.disk.path.as_str()) == device)
+    }
+
     /// The passphrase panel: the switch, two passphrase inputs, their
     /// strength and what else unlocks.
     fn passphrase_panel(
@@ -678,7 +811,17 @@ impl Installer {
                 .when(self.unlock_kinds().len() > 1, |c| {
                     c.child(self.select_field("unlock"))
                 })
-                .child(self.recovery_key_row(cx))
+                .when(
+                    ui.mode != DiskMode::Manual
+                        && self.offers_opal(ui.device.as_deref()),
+                    |c| {
+                        c.child(field(
+                            "The drive's own encryption (OPAL)",
+                            self.select_field("opal")
+                        ))
+                    }
+                )
+                .child(self.more_keys(cx))
             })
             .into_any_element()
     }
@@ -1079,7 +1222,7 @@ impl Installer {
                     .when(self.unlock_kinds().len() > 1, |p| {
                         p.child(self.select_field("unlock"))
                     })
-                    .child(self.recovery_key_row(cx))
+                    .child(self.more_keys(cx))
             )
             .into_any_element()
     }
@@ -1567,6 +1710,9 @@ impl Installer {
                 && ui.lvm_thin
                 && self.options.advanced
                 && ui.raid != Some(RaidLevel::BtrfsRaid1),
+            opal: ui.opal.filter(|_| {
+                ui.encrypt && self.offers_opal(ui.device.as_deref())
+            }),
             unlock: if ui.encrypt {
                 ui.unlock
             } else {
@@ -1713,6 +1859,12 @@ impl Installer {
         } else {
             draft.credentials.encryption_password = None;
         }
+        if whole.encrypt {
+            self.keep_more_keys(cx)?;
+        }
+        let Some(draft) = &mut self.draft else {
+            return Ok(None);
+        };
         if whole.filesystem == Filesystem::Btrfs {
             draft.config.snapshots = SNAPSHOTS
                 .iter()
@@ -1784,6 +1936,7 @@ impl Installer {
             return Ok(());
         };
         draft.credentials.encryption_password = passphrase;
+        let encrypt = layout.encrypt;
         draft.config.disk = Some(DiskConfig::Manual(layout));
         if !chosen {
             let mut bootloader = draft.config.default_bootloader(distro, uefi);
@@ -1803,6 +1956,9 @@ impl Installer {
         let mut layout = reinstall::layout(&details, kind)?;
         layout.unlock = unlock;
         draft.config.disk = Some(DiskConfig::Manual(layout));
+        if encrypt {
+            self.keep_more_keys(cx)?;
+        }
         Ok(())
     }
 
@@ -1870,7 +2026,7 @@ impl Installer {
                                 .child(self.select_field("unlock"))
                         )
                     })
-                    .child(div().mt(px(12.)).child(self.recovery_key_row(cx)))
+                    .child(div().mt(px(12.)).child(self.more_keys(cx)))
                     .into_any_element()
                 } else {
                     body.child(info_box(
@@ -1922,6 +2078,7 @@ impl Installer {
                 && manual.encrypt
             {
                 manual.unlock = ui.unlock;
+                self.keep_more_keys(cx)?;
             }
             return Ok(());
         }
@@ -1931,6 +2088,9 @@ impl Installer {
             None
         };
         let uefi = self.facts.uefi;
+        let opal = ui
+            .opal
+            .filter(|_| ui.encrypt && self.offers_opal(ui.device.as_deref()));
         let Some(draft) = &mut self.draft else {
             return Ok(());
         };
@@ -1954,6 +2114,7 @@ impl Installer {
             Some(config) => {
                 if let Some(disk) = config.layout_mut() {
                     disk.encrypt = ui.encrypt;
+                    disk.opal = opal;
                     disk.unlock = unlock;
                 }
                 // GRUB cannot read an encrypted /boot.
@@ -1984,6 +2145,9 @@ impl Installer {
             }
         } else {
             draft.credentials.encryption_password = None;
+        }
+        if ui.encrypt {
+            self.keep_more_keys(cx)?;
         }
         // A desktop's GRUB, which encryption replaced, comes back.
         self.refresh_bootloader();
@@ -2045,6 +2209,7 @@ pub fn beside_text(
         compress: true,
         lvm: false,
         lvm_thin: false,
+        opal: None,
         unlock: Unlock::Passphrase,
         raid: None,
         raid_disks: Vec::new(),

@@ -615,25 +615,31 @@ pub(crate) fn mkfs(
 }
 
 /// Opens `partition` as LUKS2 volume `name` after formatting it with
-/// `passphrase`. Returns the volume's device and its LUKS details.
+/// `passphrase`, the drive encrypting too (or alone) with `opal`. Returns
+/// the volume's device and its LUKS details.
 pub(crate) fn luks(
     runner: &mut Runner,
     partition: &str,
     name: &str,
-    passphrase: &str
+    passphrase: &str,
+    opal: Option<crate::config::Opal>
 ) -> Result<(String, LuksVolume)> {
-    runner.run_with_secret(
-        "cryptsetup",
-        &[
-            "luksFormat",
-            "--type",
-            "luks2",
-            "--batch-mode",
-            "--key-file=-",
-            partition
-        ],
-        passphrase
-    )?;
+    let format = ["luksFormat", "--type", "luks2", "--batch-mode"];
+    if let Some(opal) = opal {
+        // Without --key-file each is a line: the passphrase, then the
+        // drive's administrator password. How good they are was said when
+        // they were typed.
+        let args = [
+            &format[..],
+            &["--force-password", crate::opal::option(opal), partition]
+        ]
+        .concat();
+        let lines = format!("{passphrase}\n{passphrase}\n");
+        runner.run_with_secret("cryptsetup", &args, &lines)?;
+    } else {
+        let args = [&format[..], &["--key-file=-", partition]].concat();
+        runner.run_with_secret("cryptsetup", &args, passphrase)?;
+    }
     runner.run_with_secret(
         "cryptsetup",
         &["open", "--key-file=-", partition, name],
@@ -829,6 +835,9 @@ pub fn set_up_whole_disk(
     // The RAID set's disks, each laid out as the first.
     let mut members = vec![disk.device.as_str()];
     members.extend(disk.raid_disks.iter().map(String::as_str));
+    for device in disk.disks() {
+        crate::opal::release(runner, device, passphrase)?;
+    }
     for device in &members {
         runner.stage(&format!("Partitioning {device}"));
         runner.run("wipefs", &["--all", "--force", device])?;
@@ -1057,7 +1066,7 @@ pub fn format_and_mount(
     let mut root_device = match passphrase {
         Some(secret) => {
             let (device, volume) =
-                luks(runner, &root_partition, luks_name, secret)?;
+                luks(runner, &root_partition, luks_name, secret, disk.opal)?;
             enroll(runner, &root_partition, disk.unlock, secret)?;
             layout.luks.push(volume);
             device
@@ -1073,7 +1082,8 @@ pub fn format_and_mount(
         root_members.push(match passphrase {
             Some(secret) => {
                 let name = format!("root{}", i + 1);
-                let (device, volume) = luks(runner, member, &name, secret)?;
+                let (device, volume) =
+                    luks(runner, member, &name, secret, disk.opal)?;
                 enroll(runner, member, disk.unlock, secret)?;
                 layout.luks.push(volume);
                 device
@@ -1092,7 +1102,8 @@ pub fn format_and_mount(
     }
     let home_device = match (&home_partition, passphrase) {
         (Some(part), Some(secret)) => {
-            let (device, volume) = luks(runner, part, "home", secret)?;
+            let (device, volume) =
+                luks(runner, part, "home", secret, disk.opal)?;
             enroll(runner, part, disk.unlock, secret)?;
             layout.luks.push(volume);
             Some(device)
@@ -1618,6 +1629,25 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_can_encrypt_too() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut runner = Runner::new(true, Some(dir.path()));
+        for opal in [None, Some(crate::config::Opal::Only)] {
+            luks(&mut runner, "/dev/vda2", "root", "secret", opal)
+                .expect("steps");
+        }
+        let log = std::fs::read_to_string(dir.path().join("install.log"))
+            .expect("log");
+        for step in [
+            "--batch-mode --key-file=- /dev/vda2",
+            "--batch-mode --force-password --hw-opal-only /dev/vda2"
+        ] {
+            assert!(log.contains(step), "{log}");
+        }
+        assert!(!log.contains("secret"), "{log}");
+    }
+
+    #[test]
     fn partitions_are_named_after_their_disk() {
         assert_eq!(partition_path("/dev/sda", 2), "/dev/sda2");
         assert_eq!(partition_path("/dev/nvme0n1", 1), "/dev/nvme0n1p1");
@@ -1673,6 +1703,7 @@ mod tests {
             compress: true,
             lvm: false,
             lvm_thin: false,
+            opal: None,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
@@ -1756,6 +1787,7 @@ mod tests {
             compress: true,
             lvm: true,
             lvm_thin: false,
+            opal: None,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

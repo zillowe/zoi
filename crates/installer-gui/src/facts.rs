@@ -58,7 +58,9 @@ pub struct DiskInfo {
     /// The disk.
     pub disk: Disk,
     /// What is on it, for people (`ntfs Windows, vfat SYSTEM`), or empty.
-    pub holds: String
+    pub holds: String,
+    /// It can encrypt itself (OPAL).
+    pub opal: bool
 }
 
 /// What the installer knows about this machine.
@@ -146,6 +148,7 @@ fn disks() -> Vec<DiskInfo> {
         .into_iter()
         .map(|disk| DiskInfo {
             holds: holds(&disk.path),
+            opal: zoios_installer::opal::supported(&disk.path),
             disk
         })
         .collect()
