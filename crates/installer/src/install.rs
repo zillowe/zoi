@@ -20,8 +20,8 @@ use anyhow::{Result, anyhow};
 use zoi_core::types::SnapshotPolicy;
 
 use crate::config::{
-    CONFIG_FILE, Credentials, DiskConfig, Filesystem, InstallConfig, Network,
-    Swap
+    CONFIG_FILE, Credentials, DiskConfig, Filesystem, Firewall, InstallConfig,
+    Network, Swap
 };
 use crate::disk::{self, Layout};
 use crate::distro::Distro;
@@ -42,10 +42,6 @@ pub struct Options {
     /// ([`zoi_system::secure_boot::firmware_state`]).
     pub secure_boot: zoi_system::secure_boot::SecureBootState
 }
-
-/// The zram-generator configuration: half the RAM, at most 8 GiB, zstd.
-const ZRAM_CONF: &str =
-    "[zram0]\nzram-size = min(ram / 2, 8192)\ncompression-algorithm = zstd\n";
 
 /// The dracut modules unlocking LUKS with `unlock`, as a dracut.conf.d
 /// drop-in; `None` for the passphrase. Asked for by name, so host-only
@@ -273,6 +269,34 @@ fn run_custom_commands(
     Ok(())
 }
 
+/// Turns ufw on from the next start, if it is the firewall: it refuses what
+/// comes in, but SSH when its server runs. Its files are changed instead of
+/// `ufw enable`, which would load the rules into the live system.
+fn set_up_ufw(
+    runner: &mut Runner,
+    distro: &Distro,
+    config: &InstallConfig,
+    zoi: &str,
+    target: &Path
+) -> Result<()> {
+    if config.firewall != Firewall::Ufw {
+        return Ok(());
+    }
+    runner.stage("Setting the firewall up");
+    let target = target.to_string_lossy();
+    let mut command = "sed -i 's/^ENABLED=.*/ENABLED=yes/' /etc/ufw/ufw.conf \
+                       && grep -qx ENABLED=yes /etc/ufw/ufw.conf"
+        .to_string();
+    if config.runs_ssh(distro) {
+        command.push_str(" && ufw allow 22/tcp");
+    }
+    runner.run(
+        zoi,
+        &["system", "distro", "chroot", &target, "--run", &command]
+    )?;
+    Ok(())
+}
+
 /// `path` (absolute, in the new system) under `target`.
 fn in_target(target: &Path, path: &str) -> PathBuf {
     target.join(path.trim_start_matches('/'))
@@ -288,7 +312,7 @@ fn seed_files(
     if config.swap == Swap::Zram {
         runner.write(
             &in_target(target, "/etc/systemd/zram-generator.conf"),
-            ZRAM_CONF,
+            &config.zram.unwrap_or_default().generator_conf(),
             0o644
         )?;
     }
@@ -922,6 +946,7 @@ fn install_steps(
     set_snapshot_policy(runner, config, &layout, &target)?;
     crate::autologin::set_up(runner, distro, config, &target)?;
     crate::netdisk::set_up(runner, config, credentials, &target)?;
+    set_up_ufw(runner, distro, config, zoi, &target)?;
     crate::domain::join(runner, distro, config, credentials, zoi, &target)?;
 
     // Keys first, then everything signed with them as the bootloader is
@@ -1140,6 +1165,8 @@ mod tests {
         config.swap = Swap::File;
         config.swap_size_gib = Some(2);
         config.hibernate = true;
+        config.firewall = Firewall::Ufw;
+        config.profile = "server".to_string();
         let credentials = Credentials {
             root_password_hash: Some("$y$x".to_string()),
             ..Default::default()
@@ -1172,7 +1199,8 @@ mod tests {
             "/mnt/swapfile bs=1M count=2048",
             "mkswap ",
             "etc/zoi/system.lua (600)",
-            "etc/dracut.conf.d/50-zoios-resume.conf"
+            "etc/dracut.conf.d/50-zoios-resume.conf",
+            "/etc/ufw/ufw.conf && ufw allow 22/tcp"
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }

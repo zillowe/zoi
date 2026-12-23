@@ -32,6 +32,7 @@ fn page_icon(page: Page) -> IconName {
         Page::Bootloader => IconName::Power,
         Page::SecureBoot => IconName::ShieldCheck,
         Page::AppArmor => IconName::Shield,
+        Page::Firewall => IconName::BrickWallShield,
         Page::Network => IconName::Network,
         Page::Root => IconName::KeyRound,
         Page::Users => IconName::UserPlus,
@@ -73,7 +74,8 @@ impl Installer {
                     let required = summary::required(
                         page,
                         &self.config,
-                        &self.credentials
+                        &self.credentials,
+                        self.distro()
                     );
                     any_required |= required;
                     let value = summary::value(

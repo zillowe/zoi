@@ -7,8 +7,8 @@
 use zoi_system::dns::Dns;
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::config::{
-    Credentials, DiskConfig, Filesystem, Firmware, InstallConfig, Network,
-    Swap, Unlock
+    Credentials, DiskConfig, Filesystem, Firewall, Firmware, InstallConfig,
+    Network, Swap, Unlock
 };
 use zoios_installer::distro::Distro;
 
@@ -49,6 +49,8 @@ pub enum Page {
     SecureBoot,
     /// `AppArmor`.
     AppArmor,
+    /// Which firewall.
+    Firewall,
     /// The network and host name.
     Network,
     /// The root account.
@@ -80,6 +82,7 @@ impl Page {
             Self::Bootloader => "Bootloader",
             Self::SecureBoot => "Secure Boot",
             Self::AppArmor => "AppArmor",
+            Self::Firewall => "Firewall",
             Self::Network => "Network & hostname",
             Self::Root => "Root account",
             Self::Users => "User creation",
@@ -107,6 +110,7 @@ impl Page {
             Self::Bootloader => "tile-bootloader",
             Self::SecureBoot => "tile-secure-boot",
             Self::AppArmor => "tile-apparmor",
+            Self::Firewall => "tile-firewall",
             Self::Network => "tile-network",
             Self::Root => "tile-root",
             Self::Users => "tile-users",
@@ -148,6 +152,9 @@ pub fn groups(distro: &Distro, facts: &Facts, advanced: bool) -> Vec<Group> {
     }
     if distro.features.contains_key("apparmor") {
         system.push(Page::AppArmor);
+    }
+    if Firewall::offered(distro) {
+        system.push(Page::Firewall);
     }
     system.push(Page::Network);
     let mut users = vec![Page::Root, Page::Users];
@@ -308,7 +315,10 @@ pub fn value(
                 },
                 config.swap_file_gib(facts.memory_kib).unwrap_or(1)
             ),
-            Swap::Zram => "zram (compressed, in RAM)".to_string(),
+            Swap::Zram => config.zram.map_or_else(
+                || "zram (compressed, in RAM)".to_string(),
+                |zram| format!("zram · {}", zram.label())
+            ),
             Swap::File => format!(
                 "Swap file, {} GiB",
                 config.swap_file_gib(facts.memory_kib).unwrap_or(1)
@@ -352,6 +362,7 @@ pub fn value(
             "Off"
         }
         .to_string(),
+        Page::Firewall => config.firewall.name().to_string(),
         Page::Network => format!(
             "{} · {}{}",
             config.hostname,
@@ -369,10 +380,17 @@ pub fn value(
             }
         ),
         Page::Root => {
+            let keys = match config.root_ssh_keys.len() {
+                0 => String::new(),
+                1 => " · 1 SSH key".to_string(),
+                n => format!(" · {n} SSH keys")
+            };
             if credentials.root_password_hash.is_some() {
-                "Password set".to_string()
-            } else {
+                format!("Password set{keys}")
+            } else if keys.is_empty() {
                 "Locked (use sudo)".to_string()
+            } else {
+                format!("Locked{keys}")
             }
         }
         Page::Users => {
@@ -493,7 +511,8 @@ fn encryption_kind(config: &InstallConfig) -> String {
 pub fn required(
     page: Page,
     config: &InstallConfig,
-    credentials: &Credentials
+    credentials: &Credentials,
+    distro: &Distro
 ) -> bool {
     let no_passphrase = credentials
         .encryption_password
@@ -511,11 +530,7 @@ pub fn required(
             Some(d) => d.layout().is_some_and(|w| w.encrypt) && no_passphrase,
             None => false
         },
-        Page::Users => {
-            credentials.root_password_hash.is_none()
-                && !config.first_boot_user
-                && !config.users.iter().any(|u| u.sudo)
-        }
+        Page::Users => !config.has_administrator(credentials, distro),
         Page::Network => {
             !zoios_installer::config::valid_hostname(&config.hostname)
         }

@@ -329,7 +329,7 @@ pub fn prefill(details: &DiskDetails, bootloader: Bootloader) -> ManualLayout {
             ManualMount::Boot | ManualMount::Efi | ManualMount::BootEfi => {
                 fstype != "vfat"
             }
-            ManualMount::Home => fstype.is_empty()
+            _ => fstype.is_empty()
         };
         partitions.push(ManualPartition {
             partition: reference(part),
@@ -716,12 +716,14 @@ pub fn set_up(
             ManualMount::Swap => {
                 runner.run("mkswap", &["-L", "swap", &device])?;
             }
-            ManualMount::Home => disk::mkfs(
-                runner,
-                part.filesystem.unwrap_or(Filesystem::Ext4),
-                "home",
-                &device
-            )?,
+            ManualMount::Home | ManualMount::Var | ManualMount::Srv => {
+                disk::mkfs(
+                    runner,
+                    part.filesystem.unwrap_or(Filesystem::Ext4),
+                    part.mount.path().trim_start_matches('/'),
+                    &device
+                )?;
+            }
             _ if is_fat(part, table_part) => {
                 let label = if table_part.is_some_and(|t| is(t, ESP)) {
                     "ESP"
@@ -1140,6 +1142,53 @@ mod tests {
             "parlex"
         );
         assert!(found.iter().any(|f| f.text.contains("has no GPT")));
+    }
+
+    #[test]
+    fn var_and_srv_can_have_partitions_of_their_own() {
+        let details = laid_out();
+        let mut layout = prefill(&details, Bootloader::SystemdBoot);
+        for part in &mut layout.partitions {
+            match part.mount {
+                ManualMount::Root => part.filesystem = Some(Filesystem::Ext4),
+                ManualMount::Home => {
+                    part.mount = ManualMount::Srv;
+                    part.format = true;
+                }
+                ManualMount::Swap => {
+                    part.mount = ManualMount::Var;
+                    part.filesystem = Some(Filesystem::Xfs);
+                }
+                _ => {}
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(dir.path()));
+        let result = set_up(
+            &mut runner,
+            &layout,
+            &details,
+            None,
+            false,
+            "parlex",
+            &dir.path().join("mnt")
+        )
+        .expect("dry run");
+        let log = std::fs::read_to_string(dir.path().join("install.log"))
+            .expect("log");
+        for step in ["-L srv /dev/vda3", "mkfs.xfs", "-L var /dev/vda4"] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        for (mount, fstype) in [("/srv", "ext4"), ("/var", "xfs")] {
+            assert!(
+                result
+                    .filesystems
+                    .iter()
+                    .any(|f| f.mount == mount && f.fstype == fstype),
+                "{mount}: {:?}",
+                result.filesystems
+            );
+        }
     }
 
     #[test]

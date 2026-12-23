@@ -17,8 +17,8 @@ use zoi_system::dns::Dns;
 
 use crate::beside::DiskDetails;
 use crate::config::{
-    Bootloader, Credentials, DiskConfig, Filesystem, Firmware, InstallConfig,
-    Network, Swap, Unlock, WholeDisk
+    Bootloader, Credentials, DiskConfig, Filesystem, Firewall, Firmware,
+    InstallConfig, Network, Swap, Unlock, WholeDisk
 };
 use crate::disk::{self, DiskUse, PartitionRole};
 use crate::distro::Distro;
@@ -1274,6 +1274,9 @@ pub fn review(
             "locked"
         }
     )];
+    for key in &config.root_ssh_keys {
+        accounts.push(format!("  SSH key: {}", short_key(key)));
+    }
     for user in &config.users {
         let groups = crate::system_lua::user_groups(user);
         let mut notes = Vec::new();
@@ -1405,9 +1408,25 @@ pub fn review(
                     ""
                 }
             ),
-            None => config.swap.label().to_string()
+            None => match config.zram.filter(|_| config.swap == Swap::Zram) {
+                Some(zram) => format!("zram, {}", zram.label()),
+                None => config.swap.label().to_string()
+            }
         }
     ));
+    if Firewall::offered(distro) {
+        software.push(format!(
+            "Firewall: {}{}",
+            config.firewall.name(),
+            match config.firewall {
+                Firewall::Firewalld => "",
+                Firewall::Ufw if config.runs_ssh(distro) => {
+                    " (lets in SSH only)"
+                }
+                Firewall::Ufw => " (lets nothing in)"
+            }
+        ));
+    }
     software.push(format!(
         "Firmware: {}",
         match config.firmware {

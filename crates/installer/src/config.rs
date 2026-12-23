@@ -67,6 +67,10 @@ pub struct InstallConfig {
     /// resume from it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hibernate: bool,
+    /// The size and compression of zram, when that is the swap. Unset: half
+    /// the RAM, at most 8 GiB, with zstd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zram: Option<Zram>,
     /// Networking of the installed system.
     #[serde(default)]
     pub network: Network,
@@ -95,6 +99,10 @@ pub struct InstallConfig {
     /// User accounts (their passwords are in [`Credentials`]).
     #[serde(default)]
     pub users: Vec<User>,
+    /// The SSH public keys that may log in as root, with or without a root
+    /// password.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_ssh_keys: Vec<String>,
     /// Leave the user to whoever starts the computer first
     /// ([`crate::first_boot`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -171,7 +179,10 @@ pub struct InstallConfig {
     /// Enforce `AppArmor`. Unset: on when the distribution has the
     /// `apparmor` feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apparmor: Option<bool>
+    pub apparmor: Option<bool>,
+    /// The firewall guarding the new system.
+    #[serde(default, skip_serializing_if = "Firewall::is_default")]
+    pub firewall: Firewall
 }
 
 /// How Secure Boot is set up (`"secure_boot": {...}` in the configuration).
@@ -258,8 +269,8 @@ pub struct ManualPartition {
     pub partition: String,
     /// What it is for.
     pub mount: ManualMount,
-    /// The filesystem of `/`, `/home` or a non-FAT `/boot` (an ESP and an
-    /// XBOOTLDR `/boot` are FAT, swap is swap).
+    /// The filesystem of `/`, `/home`, `/var`, `/srv` or a non-FAT `/boot`
+    /// (an ESP and an XBOOTLDR `/boot` are FAT, swap is swap).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filesystem: Option<Filesystem>,
     /// Create the filesystem, erasing what it holds; else use it as it is.
@@ -288,6 +299,13 @@ pub enum ManualMount {
     /// `/home`.
     #[serde(rename = "/home")]
     Home,
+    /// `/var`: logs, caches, databases and Zoi's record of what is
+    /// installed. Always formatted, and not beside a btrfs `/`.
+    #[serde(rename = "/var")]
+    Var,
+    /// `/srv`: what a server serves.
+    #[serde(rename = "/srv")]
+    Srv,
     /// Swap space.
     #[serde(rename = "swap")]
     Swap
@@ -295,12 +313,14 @@ pub enum ManualMount {
 
 impl ManualMount {
     /// Every use, in the order offered.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Root,
         Self::Boot,
         Self::Efi,
         Self::BootEfi,
         Self::Home,
+        Self::Var,
+        Self::Srv,
         Self::Swap
     ];
 
@@ -313,6 +333,8 @@ impl ManualMount {
             Self::Efi => "/efi",
             Self::BootEfi => "/boot/efi",
             Self::Home => "/home",
+            Self::Var => "/var",
+            Self::Srv => "/srv",
             Self::Swap => "swap"
         }
     }
@@ -320,7 +342,7 @@ impl ManualMount {
     /// Whether the partition needs a filesystem chosen.
     #[must_use]
     pub fn takes_filesystem(self) -> bool {
-        matches!(self, Self::Root | Self::Home)
+        matches!(self, Self::Root | Self::Home | Self::Var | Self::Srv)
     }
 }
 
@@ -621,6 +643,26 @@ impl ManualLayout {
                     "{} is given to more than one partition",
                     mount.path()
                 ));
+            }
+        }
+        if let Some(var) = self.at(ManualMount::Var) {
+            if !var.format {
+                problems.push(
+                    "/var must be formatted: it records which packages are \
+                     installed, and those of an old system are not"
+                        .to_string()
+                );
+            }
+            if self
+                .at(ManualMount::Root)
+                .is_some_and(|p| p.filesystem == Some(Filesystem::Btrfs))
+            {
+                problems.push(
+                    "/var cannot be a partition of its own beside a btrfs /, \
+                     whose snapshots would leave out what is installed: \
+                     choose another filesystem for /, or keep /var on it"
+                        .to_string()
+                );
             }
         }
         let mut ids: Vec<&str> = self
@@ -1056,6 +1098,139 @@ impl Swap {
     }
 }
 
+/// How zram is set up.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
+pub struct Zram {
+    /// How much memory it can take in, uncompressed, in GiB. Unset: half
+    /// the RAM, at most 8 GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_gib: Option<u64>,
+    /// How it is compressed.
+    #[serde(default)]
+    pub algorithm: ZramAlgorithm
+}
+
+impl Zram {
+    /// zram-generator's configuration.
+    #[must_use]
+    pub fn generator_conf(self) -> String {
+        format!(
+            "[zram0]\nzram-size = {}\ncompression-algorithm = {}\n",
+            self.size_gib.map_or_else(
+                || "min(ram / 2, 8192)".to_string(),
+                |gib| gib.saturating_mul(1024).to_string()
+            ),
+            self.algorithm.name()
+        )
+    }
+
+    /// It, for people: `4 GiB, lz4`.
+    #[must_use]
+    pub fn label(self) -> String {
+        format!(
+            "{}, {}",
+            self.size_gib.map_or_else(
+                || "half the RAM, up to 8 GiB".to_string(),
+                |gib| format!("{gib} GiB")
+            ),
+            self.algorithm.name()
+        )
+    }
+}
+
+/// How zram compresses.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ZramAlgorithm {
+    /// zstd: holds the most.
+    #[default]
+    Zstd,
+    /// LZ4: the fastest, holds less.
+    Lz4,
+    /// LZO-RLE: between them.
+    LzoRle
+}
+
+impl ZramAlgorithm {
+    /// Every algorithm, in the order offered.
+    pub const ALL: [Self; 3] = [Self::Zstd, Self::Lz4, Self::LzoRle];
+
+    /// The kernel's name for it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Lz4 => "lz4",
+            Self::LzoRle => "lzo-rle"
+        }
+    }
+
+    /// It and what it is good for.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd (holds the most)",
+            Self::Lz4 => "lz4 (the fastest, holds less)",
+            Self::LzoRle => "lzo-rle (between them)"
+        }
+    }
+}
+
+/// The firewall guarding the new system.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Firewall {
+    /// firewalld, as the distribution's profiles set it up.
+    #[default]
+    Firewalld,
+    /// ufw instead, refusing what comes in but SSH when its server runs.
+    Ufw
+}
+
+impl Firewall {
+    /// Every firewall, in the order offered.
+    pub const ALL: [Self; 2] = [Self::Firewalld, Self::Ufw];
+
+    /// Its name, which is also that of the distribution's feature.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Firewalld => "firewalld",
+            Self::Ufw => "ufw"
+        }
+    }
+
+    /// Its systemd unit.
+    #[must_use]
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::Firewalld => "firewalld.service",
+            Self::Ufw => "ufw.service"
+        }
+    }
+
+    /// Whether it is the default (left out of the configuration).
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether `distro` lets one choose between them.
+    #[must_use]
+    pub fn offered(distro: &Distro) -> bool {
+        Self::ALL
+            .iter()
+            .all(|f| distro.features.contains_key(f.name()))
+    }
+}
+
 /// The default swap file size in GiB for `memory_kib` of RAM: as much as
 /// the RAM, between 1 and 8 GiB.
 #[must_use]
@@ -1192,6 +1367,7 @@ impl InstallConfig {
             kernel: None,
             swap: Swap::default(),
             swap_size_gib: None,
+            zram: None,
             hibernate: false,
             network: distro
                 .default_profile
@@ -1212,6 +1388,7 @@ impl InstallConfig {
             app_groups: Vec::new(),
             firmware: Firmware::default(),
             users: Vec::new(),
+            root_ssh_keys: Vec::new(),
             first_boot_user: false,
             domain: None,
             network_disks: Vec::new(),
@@ -1228,6 +1405,7 @@ impl InstallConfig {
             offline_packages: None,
             drivers: None,
             secure_boot: None,
+            firewall: Firewall::default(),
             recovery_key: false,
             recovery_key_certificate: None,
             apparmor: None
@@ -1343,6 +1521,32 @@ impl InstallConfig {
                 }
             })
         })
+    }
+
+    /// Whether the new system runs an SSH server: its profile's, or one the
+    /// user enables.
+    #[must_use]
+    pub fn runs_ssh(&self, distro: &Distro) -> bool {
+        distro
+            .profile(&self.profile)
+            .into_iter()
+            .flat_map(|p| &p.services)
+            .chain(&self.services)
+            .any(|unit| matches!(unit.as_str(), "sshd.service" | "sshd"))
+    }
+
+    /// Whether somebody can administer the new system: root with a password
+    /// or by SSH key, a user with sudo, or the one made at the first start.
+    #[must_use]
+    pub fn has_administrator(
+        &self,
+        credentials: &Credentials,
+        distro: &Distro
+    ) -> bool {
+        credentials.root_password_hash.is_some()
+            || self.users.iter().any(|u| u.sudo)
+            || self.first_boot_user
+            || (!self.root_ssh_keys.is_empty() && self.runs_ssh(distro))
     }
 
     /// Whether the new system has a swap file: its swap, or to hibernate.
@@ -1580,7 +1784,28 @@ impl InstallConfig {
                 "the swap file needs a size of 1 GiB or more".to_string()
             );
         }
-        let has_admin = self.users.iter().any(|u| u.sudo);
+        if self.swap == Swap::Zram
+            && self.zram.is_some_and(|z| z.size_gib == Some(0))
+        {
+            problems.push("zram needs a size of 1 GiB or more".to_string());
+        }
+        if !self.firewall.is_default() && !Firewall::offered(distro) {
+            problems.push(format!(
+                "{} does not offer {} (its definition has no such feature)",
+                distro.name,
+                self.firewall.name()
+            ));
+        }
+        if !self
+            .root_ssh_keys
+            .iter()
+            .all(|k| zoi_system::account::valid_ssh_key(k))
+        {
+            problems.push(
+                "an SSH key of root is not a public key (ssh-ed25519 AAAA...)"
+                    .to_string()
+            );
+        }
         if self.first_boot_user && !self.users.is_empty() {
             problems.push(
                 "the first user is made at the first start, so there is none \
@@ -1644,10 +1869,7 @@ impl InstallConfig {
                 );
             }
         }
-        if credentials.root_password_hash.is_none()
-            && !has_admin
-            && !self.first_boot_user
-        {
+        if !self.has_administrator(credentials, distro) {
             problems.push(
                 "set a root password, or add a user who may use sudo"
                     .to_string()
@@ -2372,6 +2594,106 @@ mod tests {
             config.problems(&credentials, &distro, true),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn zram_is_sized_and_compressed_as_chosen() {
+        assert_eq!(
+            Zram::default().generator_conf(),
+            "[zram0]\nzram-size = min(ram / 2, 8192)\ncompression-algorithm = \
+             zstd\n"
+        );
+        let zram: Zram =
+            serde_json::from_str(r#"{"size_gib": 4, "algorithm": "lzo-rle"}"#)
+                .expect("zram");
+        assert_eq!(
+            zram.generator_conf(),
+            "[zram0]\nzram-size = 4096\ncompression-algorithm = lzo-rle\n"
+        );
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        config.zram = Some(Zram {
+            size_gib: Some(0),
+            ..zram
+        });
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("zram needs a size"), "{all}");
+    }
+
+    #[test]
+    fn root_s_ssh_keys_are_checked_and_can_administer() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        config.users.clear();
+        config.root_ssh_keys = vec!["not a key".to_string()];
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("an SSH key of root"), "{all}");
+        config.root_ssh_keys = vec![
+            "ssh-ed25519 \
+             AAAAC3NzaC1lZDI1NTE5AAAAIM8xbdDRSWQnuYyd7kP5wj7zLqNpnJxaFknhG1SHNQzr"
+                .to_string(),
+        ];
+        // Without an SSH server the key opens nothing.
+        config.profile = "minimal".to_string();
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("set a root password"), "{all}");
+        config.profile = "server".to_string();
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn another_firewall_needs_the_distros_support() {
+        let mut distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        assert!(
+            !serde_json::to_string(&config)
+                .expect("json")
+                .contains("firewall")
+        );
+        config.firewall = Firewall::Ufw;
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
+        distro.features.remove("ufw");
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("does not offer ufw"), "{all}");
+    }
+
+    #[test]
+    fn a_var_partition_is_formatted_and_not_beside_btrfs() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        let part = |n: u8, mount, filesystem, format| ManualPartition {
+            partition: format!("/dev/vda{n}"),
+            mount,
+            filesystem: Some(filesystem),
+            format,
+            format_anyway: false
+        };
+        let mut problems = |root, var_format| {
+            config.disk = Some(DiskConfig::Manual(ManualLayout {
+                device: "/dev/vda".to_string(),
+                partitions: vec![
+                    part(2, ManualMount::Root, root, true),
+                    part(3, ManualMount::Var, Filesystem::Ext4, var_format),
+                    part(4, ManualMount::Srv, Filesystem::Btrfs, false),
+                ],
+                encrypt: false,
+                unlock: Unlock::Passphrase,
+                compress: true,
+                keep_home: false
+            }));
+            config.problems(&credentials, &distro, true).join("\n")
+        };
+        assert_eq!(problems(Filesystem::Ext4, true), "");
+        assert!(
+            problems(Filesystem::Ext4, false).contains("must be formatted")
+        );
+        assert!(problems(Filesystem::Btrfs, true).contains("snapshots"));
     }
 
     #[test]

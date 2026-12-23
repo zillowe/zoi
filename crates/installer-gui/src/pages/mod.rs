@@ -53,6 +53,7 @@ impl Installer {
             | Page::Bootloader
             | Page::SecureBoot
             | Page::AppArmor
+            | Page::Firewall
             | Page::Network => {
                 self.setup_system(page, window, cx);
             }
@@ -86,6 +87,7 @@ impl Installer {
             | Page::Bootloader
             | Page::SecureBoot
             | Page::AppArmor
+            | Page::Firewall
             | Page::Network => self.render_system(page, cx),
             Page::Root | Page::Users | Page::Commands => {
                 self.render_users(page, cx)
@@ -123,6 +125,7 @@ impl Installer {
             | Page::Bootloader
             | Page::SecureBoot
             | Page::AppArmor
+            | Page::Firewall
             | Page::Network => self.commit_system(page, cx).map(|()| None),
             Page::Root | Page::Users | Page::Commands => {
                 self.commit_users(page, window, cx).map(|()| None)
@@ -158,6 +161,7 @@ impl Installer {
             }
             Page::Manual => self.manual_choice(key, value, window, cx),
             Page::Network => self.network_choice(key, value),
+            Page::Swap => self.zram_choice(value),
             _ => {}
         }
     }

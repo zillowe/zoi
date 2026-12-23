@@ -223,8 +223,9 @@ impl Installer {
                         .unwrap_or_else(|| Filesystem::suggested(mount))
                 });
                 // Formatting is chosen below; a partition without a
-                // filesystem has to be.
+                // filesystem has to be, and so does /var.
                 let format = fstype.is_empty()
+                    || mount == ManualMount::Var
                     || (mount == ManualMount::Root && layout.encrypt);
                 let _ = own;
                 layout.partitions.push(ManualPartition {
@@ -643,9 +644,16 @@ impl Installer {
         let (fstype, label) = manual::filesystem_of(details, part);
         let node = part.node.trim_start_matches("/dev/").to_string();
         let empty = fstype.is_empty();
-        let forced = empty || (used.mount == ManualMount::Root && encrypt);
+        let var = used.mount == ManualMount::Var;
+        let forced =
+            empty || var || (used.mount == ManualMount::Root && encrypt);
         let description = if empty {
             "It holds no filesystem yet.".to_string()
+        } else if var {
+            format!(
+                "It holds {fstype}, which is erased: /var records which \
+                 packages are installed."
+            )
         } else if forced {
             "Encrypting / formats it.".to_string()
         } else if label.is_empty() {

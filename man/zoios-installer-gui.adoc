@@ -53,7 +53,8 @@ partition table again to choose each partition's use.
 
 *Save configuration* writes the same _zoios-install.json_ and
 _zoios-credentials.json_ as the text installer, which
-*zoios-installer --config* ... *--creds* ... *--silent* installs again.
+*zoios-installer --config* ... *--creds* ... *--silent* installs again. It
+writes them to a USB drive or to a directory of the live system.
 
 The installer partitions disks, so it runs as root. Started as another user
 without *--dry-run*, it shows a screen saying so. From a desktop session,

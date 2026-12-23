@@ -109,8 +109,14 @@ pub enum Dialog {
     ConfirmQuit,
     /// Saving the configuration.
     Save {
+        /// The USB drives found.
+        drives: Vec<zoios_installer::report::Drive>,
+        /// The one to save to; `None`: the directory typed.
+        drive: Option<usize>,
         /// Encrypt the credentials with a password.
         encrypt: bool,
+        /// It is being written.
+        saving: bool,
         /// What saving said (the paths, or why not).
         result: Option<Result<String, String>>
     },
@@ -757,8 +763,15 @@ impl Installer {
         self.dialog_input("save-dir", &dir, "A directory", false, window, cx);
         self.dialog_input("save-password", "", "Password", true, window, cx);
         self.dialog_input("save-password2", "", "Repeat it", true, window, cx);
+        // A drive is offered first: the live system forgets its files. It
+        // has no file permissions to guard the credentials with.
+        let drives = (self.facts.drives)().unwrap_or_default();
+        let on_drive = !drives.is_empty();
         self.dialog = Some(Dialog::Save {
-            encrypt: false,
+            drives,
+            drive: on_drive.then_some(0),
+            encrypt: on_drive,
+            saving: false,
             result: None
         });
         cx.notify();
@@ -1196,9 +1209,15 @@ impl Installer {
                         .on_click(cx.listener(|_, _, _, cx| cx.quit()))),
                 ]
             ),
-            Dialog::Save { encrypt, result } => {
-                self.render_save_dialog(encrypt, result, cx)
-            }
+            Dialog::Save {
+                drives,
+                drive,
+                encrypt,
+                saving,
+                result
+            } => self.render_save_dialog(
+                &drives, drive, encrypt, saving, result, cx
+            ),
             Dialog::SaveLog {
                 drives,
                 saving,

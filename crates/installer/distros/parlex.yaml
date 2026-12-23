@@ -250,6 +250,9 @@ features:
   # Unified kernel images, built with ukify.
   uki: ["@core/systemd:ukify"]
   limine: ["@core/limine", "@core/efibootmgr"]
+  # The firewall can be ufw instead of the profiles' firewalld.
+  firewalld: ["@main/firewalld"]
+  ufw: ["@main/ufw"]
   sudo: ["@core/sudo"]
   ssh: ["@core/openssh"]
   # Secure Boot with the owner's keys: sbctl makes and enrolls them,

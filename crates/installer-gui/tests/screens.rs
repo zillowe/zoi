@@ -292,6 +292,13 @@ fn run(dir: PathBuf) {
         }
     );
     shots.shot(
+        "03i-firewall",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| i.open_page(Page::Firewall, window, cx)
+    );
+    shots.shot(
         "05-review",
         options(distro.clone()),
         config.clone(),

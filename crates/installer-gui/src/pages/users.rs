@@ -108,6 +108,22 @@ fn commands_mut<'a>(
     }
 }
 
+/// Why a page is not left while keys are read.
+const READING_KEYS: &str = "The SSH keys are still being read.";
+
+/// Adds what is left in the SSH keys field to `keys`: a key typed is kept
+/// without Add; anything else has to be read.
+fn keep_typed_key(keys: &mut Vec<String>, typed: String) -> Result<(), String> {
+    if zoi_system::account::valid_ssh_key(&typed) {
+        add_new(keys, vec![typed]);
+    } else if !typed.is_empty() {
+        return Err(format!(
+            "Press Add to read the SSH keys of '{typed}', or empty that field."
+        ));
+    }
+    Ok(())
+}
+
 /// Hashes `password` for the shadow file.
 fn hash(password: &str) -> Result<String, String> {
     zoi_system::secret::hash_password(password).map_err(|e| format!("{e:#}"))
@@ -125,6 +141,14 @@ impl Installer {
             Page::Root | Page::Users => {
                 self.input("root1", "", "Root password", true, window, cx);
                 self.input("root2", "", "Repeat it", true, window, cx);
+                self.input(
+                    "user-ssh",
+                    "",
+                    "gh:NAME, gl:NAME, a URL, a file or a key",
+                    false,
+                    window,
+                    cx
+                );
                 if page == Page::Users {
                     self.input(
                         "user-name",
@@ -152,16 +176,10 @@ impl Installer {
                         window,
                         cx
                     );
-                    self.input(
-                        "user-ssh",
-                        "",
-                        "gh:NAME, gl:NAME, a URL, a file or a key",
-                        false,
-                        window,
-                        cx
-                    );
                     let first = (!self.config.users.is_empty()).then_some(0);
                     self.load_user(first, window, cx);
+                } else if let Some(draft) = &mut self.draft {
+                    draft.ssh_keys.clone_from(&draft.config.root_ssh_keys);
                 }
             }
             _ => {
@@ -266,17 +284,9 @@ impl Installer {
             return Err("A full name cannot contain ':' or ','.".to_string());
         }
         if draft.reading_keys {
-            return Err("The SSH keys are still being read.".to_string());
+            return Err(READING_KEYS.to_string());
         }
-        // A key typed is kept without Add; anything else has to be read.
-        if zoi_system::account::valid_ssh_key(&typed_key) {
-            add_new(&mut draft.ssh_keys, vec![typed_key]);
-        } else if !typed_key.is_empty() {
-            return Err(format!(
-                "Press Add to read the SSH keys of '{typed_key}', or empty \
-                 that field."
-            ));
-        }
+        keep_typed_key(&mut draft.ssh_keys, typed_key)?;
         let password = typed(&first, &second)?;
         let old = index.and_then(|i| draft.config.users.get(i).cloned());
         let old_hash = old
@@ -318,6 +328,11 @@ impl Installer {
         Ok(())
     }
 
+    /// Whether the page has the SSH keys field: a user's, or root's.
+    fn edits_ssh_keys(&self) -> bool {
+        matches!(self.screen, Screen::Detail(Page::Users | Page::Root))
+    }
+
     /// Adds the SSH keys the field names to the user in the editor. An
     /// account's, a URL's or a file's are read in the background.
     pub fn add_ssh_keys(
@@ -325,7 +340,7 @@ impl Installer {
         window: &mut Window,
         cx: &mut Context<Self>
     ) {
-        if self.screen != Screen::Detail(Page::Users) {
+        if !self.edits_ssh_keys() {
             return;
         }
         let source = self.value("user-ssh", cx).trim().to_string();
@@ -361,7 +376,7 @@ impl Installer {
         window: &mut Window,
         cx: &mut Context<Self>
     ) {
-        if self.screen != Screen::Detail(Page::Users) {
+        if !self.edits_ssh_keys() {
             return;
         }
         let Some(draft) = &mut self.draft else {
@@ -594,6 +609,12 @@ impl Installer {
                 ))
                 .child(
                     div().mt(px(18.)).w(px(460.)).child(self.root_choice(cx))
+                )
+                .child(
+                    div()
+                        .mt(px(18.))
+                        .w(px(460.))
+                        .child(self.ssh_keys_field(cx))
                 )
                 .into_any_element(),
             Page::Users => self.render_user_page(cx),
@@ -1025,7 +1046,18 @@ impl Installer {
         cx: &mut Context<Self>
     ) -> Result<(), String> {
         match page {
-            Page::Root => self.apply_root(cx),
+            Page::Root => {
+                self.apply_root(cx)?;
+                let typed_key = self.value("user-ssh", cx).trim().to_string();
+                if let Some(draft) = &mut self.draft {
+                    if draft.reading_keys {
+                        return Err(READING_KEYS.to_string());
+                    }
+                    keep_typed_key(&mut draft.ssh_keys, typed_key)?;
+                    draft.config.root_ssh_keys.clone_from(&draft.ssh_keys);
+                }
+                Ok(())
+            }
             Page::Users => {
                 self.apply_user(cx)?;
                 if let Some(d) = &mut self.draft

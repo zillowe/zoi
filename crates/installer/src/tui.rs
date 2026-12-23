@@ -30,10 +30,11 @@ use zoi_system::dns::{Dns, DnsSetting};
 use crate::autologin::DisplayManager;
 use crate::config::{
     Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
-    Firmware, InstallConfig, ManualMount, Network, RaidLevel, Shrink,
-    StaticNetwork, Swap, Unlock, User, WholeDisk
+    Firewall, Firmware, InstallConfig, ManualMount, Network, RaidLevel, Shrink,
+    StaticNetwork, Swap, Unlock, User, WholeDisk, Zram, ZramAlgorithm
 };
 use crate::distro::Distro;
+use crate::report::Place;
 use crate::review::{self, Machine, Review, Severity};
 use crate::strength::{Rules, strength};
 use crate::{disk, hardware};
@@ -741,8 +742,10 @@ enum Item {
     Kernel,
     /// Host name.
     Hostname,
-    /// Root password.
-    RootPassword,
+    /// The root account: its password and SSH keys.
+    Root,
+    /// Which firewall (when the distribution lets one choose).
+    Firewall,
     /// User accounts.
     Users,
     /// Disks on the network.
@@ -1067,7 +1070,7 @@ impl Guided<'_> {
             Item::AppArmor,
             Item::Kernel,
             Item::Hostname,
-            Item::RootPassword,
+            Item::Root,
             Item::Users,
             Item::FirstBootUser,
             Item::Autologin,
@@ -1075,6 +1078,7 @@ impl Guided<'_> {
             Item::AppGroups,
             Item::Network,
             Item::Dns,
+            Item::Firewall,
             Item::Packages,
             Item::PackageSource,
             Item::Timezone,
@@ -1105,6 +1109,9 @@ impl Guided<'_> {
         }
         if !self.distro.features.contains_key("apparmor") {
             items.retain(|i| *i != Item::AppArmor);
+        }
+        if !Firewall::offered(self.distro) {
+            items.retain(|i| *i != Item::Firewall);
         }
         if self.advanced {
             if self.distro.features.contains_key("domain") {
@@ -1230,7 +1237,10 @@ impl Guided<'_> {
                         c.swap_file_gib(hardware::memory_kib()).unwrap_or(1)
                     ),
                     Some(gib) => format!("swap file, {gib} GiB"),
-                    None => c.swap.label().to_string()
+                    None => match c.zram.filter(|_| c.swap == Swap::Zram) {
+                        Some(zram) => format!("zram, {}", zram.label()),
+                        None => c.swap.label().to_string()
+                    }
                 }
             ),
             Item::Bootloader => (
@@ -1269,14 +1279,23 @@ impl Guided<'_> {
                     .map_or_else(unset, |k| k.name.clone())
             ),
             Item::Hostname => ("Hostname", c.hostname.clone()),
-            Item::RootPassword => (
-                "Root password",
-                if self.credentials.root_password_hash.is_some() {
-                    "set".to_string()
-                } else {
-                    "(locked)".to_string()
-                }
+            Item::Root => (
+                "Root account",
+                format!(
+                    "{}{}",
+                    if self.credentials.root_password_hash.is_some() {
+                        "password set"
+                    } else {
+                        "(locked)"
+                    },
+                    match c.root_ssh_keys.len() {
+                        0 => String::new(),
+                        1 => ", 1 SSH key".to_string(),
+                        n => format!(", {n} SSH keys")
+                    }
+                )
             ),
+            Item::Firewall => ("Firewall", c.firewall.name().to_string()),
             Item::Users => (
                 "User accounts",
                 if c.users.is_empty() {
@@ -1544,6 +1563,9 @@ impl Guided<'_> {
                     && let Some(kind) = kinds.get(i)
                 {
                     self.config.swap = *kind;
+                    if *kind == Swap::Zram {
+                        self.edit_zram(screen)?;
+                    }
                     self.config.hibernate = *kind != Swap::None
                         && confirm(
                             screen,
@@ -1693,12 +1715,34 @@ impl Guided<'_> {
                     self.config.hostname = name.trim().to_string();
                 }
             }
-            Item::RootPassword => {
+            Item::Firewall => {
+                let options = [
+                    "firewalld: zones, as the profile sets them up".to_string(),
+                    "ufw: refuses what comes in, but SSH when its server runs"
+                        .to_string()
+                ];
+                let current = Firewall::ALL
+                    .iter()
+                    .position(|f| *f == self.config.firewall)
+                    .unwrap_or(0);
+                if let Some(i) =
+                    select(screen, "Firewall", "", &options, current)?
+                    && let Some(firewall) = Firewall::ALL.get(i)
+                {
+                    self.config.firewall = *firewall;
+                }
+            }
+            Item::Root => {
                 let options = [
                     "Set a password".to_string(),
-                    "Lock root (use sudo instead)".to_string()
+                    "Lock root (use sudo instead)".to_string(),
+                    "SSH keys that may log in as root".to_string()
                 ];
-                match select(screen, "Root password", "", &options, 0)? {
+                match select(screen, "Root account", "", &options, 0)? {
+                    Some(2) => {
+                        self.config.root_ssh_keys =
+                            Self::ask_ssh_keys(screen, "root")?;
+                    }
                     Some(0) => {
                         if let Some(password) = new_password(
                             screen,
@@ -2019,60 +2063,61 @@ impl Guided<'_> {
                 }
             }
             Item::Save => {
-                let default = self.save_dir.to_string_lossy().into_owned();
-                if let Some(dir) = input(
-                    screen,
-                    "Save configuration",
-                    "The directory to save zoios-install.json and \
-                     zoios-credentials.json in.",
-                    &default,
-                    false
-                )? {
-                    let options = [
-                        "Readable by root only".to_string(),
-                        "Also encrypted with a password".to_string()
-                    ];
-                    let Some(how) = select(
-                        screen,
-                        "The credentials file",
+                let Some(place) = self.ask_where_to_save(screen)? else {
+                    return Ok(None);
+                };
+                let (options, text) = if matches!(place, Place::Drive(_)) {
+                    (
+                        [
+                            "Not encrypted".to_string(),
+                            "Encrypted with a password".to_string()
+                        ],
                         "It holds the password hashes and the disk encryption \
-                         passphrase.",
-                        &options,
-                        0
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    let password = if how == 1 {
-                        match new_password(
-                            screen,
-                            &self.distro.passwords,
-                            "Credentials file password",
-                            None
-                        )? {
-                            Some(p) => Some(p),
-                            None => return Ok(None)
-                        }
-                    } else {
+                         passphrase, which whoever has the drive can read \
+                         unless it is encrypted."
+                    )
+                } else {
+                    (
+                        [
+                            "Readable by root only".to_string(),
+                            "Also encrypted with a password".to_string()
+                        ],
+                        "It holds the password hashes and the disk encryption \
+                         passphrase."
+                    )
+                };
+                let suggested = usize::from(matches!(place, Place::Drive(_)));
+                let Some(how) = select(
+                    screen,
+                    "The credentials file",
+                    text,
+                    &options,
+                    suggested
+                )?
+                else {
+                    return Ok(None);
+                };
+                let password = if how == 1 {
+                    match new_password(
+                        screen,
+                        &self.distro.passwords,
+                        "Credentials file password",
                         None
-                    };
-                    let text = match self.config.save(
-                        self.credentials,
-                        Path::new(dir.trim()),
-                        password.as_deref()
-                    ) {
-                        Ok((config, creds)) => format!(
-                            "Saved {} and {}.\n\nInstall the same system \
-                             with:\n  zoios-installer --config {} --creds {}",
-                            config.display(),
-                            creds.display(),
-                            config.display(),
-                            creds.display()
-                        ),
-                        Err(e) => format!("Could not save: {e}")
-                    };
-                    message(screen, "Save configuration", &text)?;
-                }
+                    )? {
+                        Some(p) => Some(p),
+                        None => return Ok(None)
+                    }
+                } else {
+                    None
+                };
+                let text = crate::report::save_config(
+                    &place,
+                    self.config,
+                    self.credentials,
+                    password.as_deref()
+                )
+                .unwrap_or_else(|e| format!("Could not save: {e:#}"));
+                message(screen, "Save configuration", &text)?;
             }
             Item::Install => {
                 let problems = self.config.problems(
@@ -2885,7 +2930,9 @@ impl Guided<'_> {
             };
             filesystem = Filesystem::ALL.get(f).copied();
         }
-        let format = if fstype.is_empty() {
+        // A kept /var would hold an old system's record of its packages,
+        // which the check of the layout refuses.
+        let format = if fstype.is_empty() || mount == ManualMount::Var {
             true
         } else {
             confirm(
@@ -3382,6 +3429,96 @@ impl Guided<'_> {
                 ssh_keys
             });
         }
+    }
+
+    /// Asks for the size and compression of zram.
+    fn edit_zram(&mut self, screen: &mut Screen) -> Result<()> {
+        let current = self.config.zram.unwrap_or_default();
+        let memory = hardware::memory_kib().div_ceil(1024 * 1024);
+        let Some(size) = input(
+            screen,
+            "zram size (GiB)",
+            &format!(
+                "How much memory it can take in; compressed, that uses about \
+                 a third of it. Empty: half the RAM ({memory} GiB here), up \
+                 to 8 GiB."
+            ),
+            &current.size_gib.map_or_else(String::new, |g| g.to_string()),
+            false
+        )?
+        else {
+            return Ok(());
+        };
+        let size_gib = match size.trim() {
+            "" => None,
+            typed => {
+                let Some(gib) = typed.parse().ok().filter(|g| *g > 0) else {
+                    return message(
+                        screen,
+                        "zram size",
+                        &format!("'{typed}' is not a size of 1 GiB or more.")
+                    );
+                };
+                Some(gib)
+            }
+        };
+        let options: Vec<String> = ZramAlgorithm::ALL
+            .iter()
+            .map(|a| a.title().to_string())
+            .collect();
+        let index = ZramAlgorithm::ALL
+            .iter()
+            .position(|a| *a == current.algorithm)
+            .unwrap_or(0);
+        let algorithm =
+            select(screen, "zram compression", "", &options, index)?
+                .and_then(|i| ZramAlgorithm::ALL.get(i).copied())
+                .unwrap_or(current.algorithm);
+        let zram = Zram {
+            size_gib,
+            algorithm
+        };
+        self.config.zram = (zram != Zram::default()).then_some(zram);
+        Ok(())
+    }
+
+    /// Asks where to save the configuration: a USB drive, or a directory.
+    /// `None` when left.
+    fn ask_where_to_save(&self, screen: &mut Screen) -> Result<Option<Place>> {
+        // Without lsblk there is still the directory.
+        let mut drives =
+            crate::report::drives(&self.target).unwrap_or_default();
+        if !drives.is_empty() {
+            let mut options: Vec<String> = drives
+                .iter()
+                .map(|d| format!("USB drive {}", d.describe()))
+                .collect();
+            options.push("A directory".to_string());
+            let Some(i) = select(
+                screen,
+                "Save configuration",
+                "The live system forgets its files when it restarts; a USB \
+                 drive keeps them.",
+                &options,
+                0
+            )?
+            else {
+                return Ok(None);
+            };
+            if i < drives.len() {
+                return Ok(Some(Place::Drive(drives.swap_remove(i))));
+            }
+        }
+        let default = self.save_dir.to_string_lossy().into_owned();
+        Ok(input(
+            screen,
+            "Save configuration",
+            "The directory to save zoios-install.json and \
+             zoios-credentials.json in.",
+            &default,
+            false
+        )?
+        .map(|dir| Place::Directory(PathBuf::from(dir.trim()))))
     }
 
     /// Asks for the SSH public keys that may log in as `name`.

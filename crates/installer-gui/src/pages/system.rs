@@ -8,7 +8,8 @@ use gpui_kit::{
 use zoi_system::dns::{Dns, DnsSetting};
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::config::{
-    Bootloader, BootloaderConfig, Network, SecureBootSetup, StaticNetwork, Swap
+    Bootloader, BootloaderConfig, Firewall, Network, SecureBootSetup,
+    StaticNetwork, Swap, Zram, ZramAlgorithm
 };
 use zoios_installer::netlink;
 
@@ -70,6 +71,29 @@ impl Installer {
                     "swap-size",
                     &size.to_string(),
                     "GiB",
+                    false,
+                    window,
+                    cx
+                );
+                let zram = self.config.zram.unwrap_or_default();
+                let size =
+                    zram.size_gib.map_or_else(String::new, |g| g.to_string());
+                self.input(
+                    "zram-size",
+                    &size,
+                    "Half the RAM",
+                    false,
+                    window,
+                    cx
+                );
+                let algorithms = ZramAlgorithm::ALL
+                    .iter()
+                    .map(|a| (a.name().to_string(), a.title().to_string()))
+                    .collect();
+                self.choice(
+                    "zram-algorithm",
+                    algorithms,
+                    zram.algorithm.name(),
                     false,
                     window,
                     cx
@@ -257,6 +281,93 @@ impl Installer {
         cx.notify();
     }
 
+    /// Keeps the compression chosen for zram in the draft.
+    pub fn zram_choice(&mut self, value: &str) {
+        let algorithm =
+            ZramAlgorithm::ALL.into_iter().find(|a| a.name() == value);
+        if let Some(algorithm) = algorithm
+            && let Some(draft) = &mut self.draft
+        {
+            draft
+                .config
+                .zram
+                .get_or_insert_with(Zram::default)
+                .algorithm = algorithm;
+        }
+    }
+
+    /// The size and compression of zram.
+    fn zram_fields(&self) -> AnyElement {
+        column()
+            .mt(px(12.))
+            .w(px(560.))
+            .gap(px(6.))
+            .child(
+                row()
+                    .gap(px(12.))
+                    .child(div().w(px(220.)).child(field(
+                        "zram size (GiB)",
+                        self.text_field("zram-size")
+                    )))
+                    .child(div().flex_1().child(field(
+                        "Compression",
+                        self.select_field("zram-algorithm")
+                    )))
+            )
+            .child(hint(
+                "The size is how much memory it can take in; compressed, that \
+                 uses about a third of it. Empty: half the RAM, up to 8 GiB."
+            ))
+            .into_any_element()
+    }
+
+    /// The firewall page.
+    fn render_firewall(
+        current: Firewall,
+        ssh: bool,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let cards: Vec<AnyElement> = Firewall::ALL
+            .into_iter()
+            .map(|firewall| {
+                let (id, description) = match firewall {
+                    Firewall::Firewalld => (
+                        "firewall-firewalld",
+                        "Zones for each network, as the profile sets them up. \
+                         Suggested."
+                    ),
+                    Firewall::Ufw if ssh => (
+                        "firewall-ufw",
+                        "Simple rules on the command line. Refuses what comes \
+                         in, but SSH."
+                    ),
+                    Firewall::Ufw => (
+                        "firewall-ufw",
+                        "Simple rules on the command line. Refuses what comes \
+                         in."
+                    )
+                };
+                radio_card(
+                    id,
+                    firewall.name(),
+                    description,
+                    firewall == current
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_draft(|d| d.config.firewall = firewall, cx);
+                }))
+                .into_any_element()
+            })
+            .collect();
+        column()
+            .child(Self::heading(
+                "Firewall",
+                "Decides what other computers may connect to."
+            ))
+            .child(column().mt(px(18.)).gap(px(8.)).children(cards))
+            .into_any_element()
+    }
+
     /// Draws a system page.
     pub fn render_system(
         &mut self,
@@ -303,8 +414,8 @@ impl Installer {
                                 "swap-zram",
                                 Swap::Zram,
                                 "zram",
-                                "Compressed swap in RAM: half the RAM, up to \
-                                 8 GiB.",
+                                "Compressed swap in RAM: fast, and no wear on \
+                                 the disk.",
                                 cx
                             ))
                             .child(card(
@@ -323,6 +434,7 @@ impl Installer {
                                 cx
                             ))
                     )
+                    .when(swap == Swap::Zram, |c| c.child(self.zram_fields()))
                     .when(swap != Swap::None, |c| {
                         c.child(
                             div().mt(px(14.)).w(px(560.)).child(
@@ -466,6 +578,11 @@ impl Installer {
                     )
                     .into_any_element()
             }
+            Page::Firewall => Self::render_firewall(
+                draft.config.firewall,
+                draft.config.runs_ssh(self.distro()),
+                cx
+            ),
             _ => self.render_network(cx)
         }
     }
@@ -866,6 +983,7 @@ impl Installer {
         match page {
             Page::Swap => {
                 let size = self.value("swap-size", cx);
+                let zram_size = self.value("zram-size", cx);
                 let Some(draft) = &mut self.draft else {
                     return Ok(());
                 };
@@ -883,6 +1001,26 @@ impl Installer {
                 } else {
                     draft.config.swap_size_gib = None;
                 }
+                let mut zram = draft.config.zram.unwrap_or_default();
+                if draft.config.swap == Swap::Zram {
+                    zram.size_gib = match zram_size.trim() {
+                        "" => None,
+                        typed => Some(
+                            typed
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|g| *g > 0)
+                                .ok_or_else(|| {
+                                    "zram needs a size of 1 GiB or more, or \
+                                     none."
+                                        .to_string()
+                                })?
+                        )
+                    };
+                } else {
+                    zram = Zram::default();
+                }
+                draft.config.zram = (zram != Zram::default()).then_some(zram);
             }
             Page::Bootloader => {
                 if self

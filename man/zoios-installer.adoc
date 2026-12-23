@@ -169,10 +169,15 @@ When the installation fails, the target is left mounted to look at.
   *locale*, *keymap*, *ntp* (default true), *disk*, *bootloader*, *kernel*
   (a kernel the distribution offers, by name; default its own), *swap*
   (*zram*, the default; *file*; or *none*), *swap_size_gib* (the swap
-  file's size; default as much as the RAM, 1 to 8 GiB), *hibernate* (default
+  file's size; default as much as the RAM, 1 to 8 GiB), *zram* (optional:
+  `{"size_gib": 4, "algorithm": "lz4"}`, how much memory zram takes in,
+  default half the RAM up to 8 GiB, and *zstd*, the default, *lz4* or
+  *lzo-rle*), *firewall* (*firewalld*, the default, or *ufw*, which refuses
+  what comes in but SSH when *sshd.service* is enabled), *hibernate* (default
   false: also make a swap file as large as the RAM and set the kernel and
   the initramfs up to resume from it; not with *secure_boot*), *network*, *profile*, *firmware*
-  (*detect*, the default, *all* or *none*), *users*, *packages*, *services*
+  (*detect*, the default, *all* or *none*), *users*, *root_ssh_keys* (SSH public keys that
+  may log in as root, with or without a root password), *packages*, *services*
   (extra systemd units to enable), *registries* (extra registry URLs) and
   *snapshots* (optional: *upgrades*, *auto*, *apply-only* or *off*, written
   as the *snapshots* setting of the new system's _/etc/zoi/config.yaml_ when
@@ -313,8 +318,12 @@ once the packages' hooks have run; others are created.
   derived from the password with Argon2id and the JSON encrypted with
   AES-256-GCM.
 
-An installation needs a disk setup, a bootloader, and a root password or a
-user who may use sudo.
+*Save configuration* writes to a directory, or to the top of a USB drive,
+which it mounts for that unless it is mounted. FAT and exFAT keep no file
+permissions, so encrypting the credentials is suggested there.
+
+An installation needs a disk setup, a bootloader, and a root password, a
+user who may use sudo, or an SSH key of root and the SSH server.
 
 == Automatic answers
 
@@ -379,8 +388,10 @@ whatever cfdisk does; without cfdisk on the live system, partition from
 another console). The table is read again (*partprobe*, *udevadm settle*,
 *sfdisk --json*), and each partition is shown with its size, type,
 filesystem and label, to be given a use: _/_, _/boot_, _/efi_,
-_/boot/efi_, _/home_, swap or none, a filesystem for _/_ and _/home_, and
-whether to format it. The uses are guessed from the partition types, and
+_/boot/efi_, _/home_, _/var_, _/srv_, swap or none, a filesystem for _/_,
+_/home_, _/var_ and _/srv_, and whether to format it. _/var_ is always
+formatted, as it records which packages are installed, and cannot be
+separate from a btrfs _/_, whose snapshots would leave that out. The uses are guessed from the partition types, and
 cfdisk can be opened again. The layout is then checked: exactly one _/_;
 on UEFI the "EFI System" partition at _/boot_ (systemd-boot, Limine),
 _/efi_ (systemd-boot, Limine, with a "Linux extended boot" _/boot_) or _/boot/efi_
@@ -398,8 +409,8 @@ then formatted); LVM and RAID are set up by *Use a whole disk*. In
 "partitions": [{"partition": "PARTUUID=...", "mount": "/", "filesystem":
 "ext4", "format": true}, ...]}`: *partition* is `PARTUUID=<uuid>` (kept
 when partitions are renumbered) or a device path; *mount* is `/`, `/boot`,
-`/efi`, `/boot/efi`, `/home` or `swap`; *filesystem* is for `/`, `/home`
-and a non-FAT `/boot`; *format_anyway* allows formatting an ESP holding
+`/efi`, `/boot/efi`, `/home`, `/var`, `/srv` or `swap`; *filesystem* is for
+`/`, `/home`, `/var`, `/srv` and a non-FAT `/boot`; *format_anyway* allows formatting an ESP holding
 other systems' loaders.
 
 == Installing again, keeping /home
@@ -475,7 +486,7 @@ definition. Its keys:
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
   *xfs*, *f2fs*, *zfs* and *stratis* (only offered with them), *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *iscsi*, *nvme*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
-  *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh* (installed when
+  *grub-efi*, *systemd-boot*, *limine*, *firewalld* and *ufw* (the choice is only offered with both), *sudo*, *ssh* (installed when
   *sshd.service* is enabled), *secureboot* (sbctl and a signing tool),
   *apparmor* (AppArmor and its profiles), *domain* (joining an Active
   Directory domain; only offered with it).

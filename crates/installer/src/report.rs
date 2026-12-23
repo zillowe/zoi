@@ -1,5 +1,5 @@
-//! Saving the installation's log to a USB drive, when it stopped: the live
-//! system forgets everything at the next boot.
+//! Saving to a USB drive: the installation's log, when it stopped, or the
+//! configuration. The live system forgets everything at the next boot.
 //!
 //! The report is one text file: the installer's log, what the commands
 //! printed (when the installer read it), the kernel's warnings and the
@@ -11,9 +11,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
+use crate::config::{
+    CONFIG_FILE, CREDENTIALS_FILE, Credentials, InstallConfig
+};
 use crate::run::Runner;
 
-/// Where a drive is mounted while the report is written.
+/// Where a drive is mounted while something is written to it.
 const MOUNT_POINT: &str = "/run/zoios-installer/drive";
 
 /// Filesystems the report can be written to.
@@ -230,16 +233,31 @@ pub fn write(dir: &Path, report: &str) -> Result<String> {
     Ok(name)
 }
 
-/// Saves `report` on `drive`, mounting it for that unless it is mounted.
-/// Returns the name of the file at the top of the drive.
+/// Saves `report` on `drive`. Returns the name of the file at the top of the
+/// drive.
+///
+/// # Errors
+///
+/// As [`on_drive`].
+pub fn save(drive: &Drive, report: &str) -> Result<String> {
+    on_drive(drive, |dir| write(dir, report))
+}
+
+/// Has `write` write to the top of `drive`, mounting it for that unless it is
+/// mounted. All of it is on the drive afterwards, which can be unplugged.
 ///
 /// # Errors
 ///
 /// Returns an error if the drive cannot be mounted or written, or not be
 /// unmounted again (then it is not safe to unplug).
-pub fn save(drive: &Drive, report: &str) -> Result<String> {
+pub fn on_drive<T>(
+    drive: &Drive,
+    write: impl FnOnce(&Path) -> Result<T>
+) -> Result<T> {
     if let Some(dir) = &drive.mounted {
-        return write(dir, report);
+        let written = write(dir)?;
+        Runner::query("sync", &["-f", &dir.to_string_lossy()])?;
+        return Ok(written);
     }
     std::fs::create_dir_all(MOUNT_POINT)
         .with_context(|| format!("creating {MOUNT_POINT}"))?;
@@ -247,13 +265,61 @@ pub fn save(drive: &Drive, report: &str) -> Result<String> {
         "mount",
         &["-o", "nosuid,nodev,noexec", &drive.device, MOUNT_POINT]
     )?;
-    let written = write(Path::new(MOUNT_POINT), report);
+    let written = write(Path::new(MOUNT_POINT));
     let unmounted = Runner::query("umount", &[MOUNT_POINT]);
-    let name = written?;
+    let written = written?;
     unmounted.map_err(|e| {
-        anyhow!("{name} is written, but the drive is still in use: {e:#}")
+        anyhow!("it is written, but the drive is still in use: {e:#}")
     })?;
-    Ok(name)
+    Ok(written)
+}
+
+/// Where the configuration is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// At the top of a USB drive.
+    Drive(Drive),
+    /// In a directory.
+    Directory(PathBuf)
+}
+
+/// Saves `config` and `credentials` at `place`, the credentials encrypted
+/// with `password` if there is one. Returns what to tell the user.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be written.
+pub fn save_config(
+    place: &Place,
+    config: &InstallConfig,
+    credentials: &Credentials,
+    password: Option<&str>
+) -> Result<String> {
+    match place {
+        Place::Directory(dir) => {
+            let (config, creds) = config.save(credentials, dir, password)?;
+            Ok(format!(
+                "Saved {} and {}.\nInstall the same system with:\n  \
+                 zoios-installer --config {} --creds {}",
+                config.display(),
+                creds.display(),
+                config.display(),
+                creds.display()
+            ))
+        }
+        Place::Drive(drive) => {
+            on_drive(drive, |dir| config.save(credentials, dir, password))?;
+            Ok(format!(
+                "Saved {CONFIG_FILE} and {CREDENTIALS_FILE} on {}. You can \
+                 unplug the drive.\nA drive with the label {} is found by the \
+                 installer when it starts. With another one, mount it and \
+                 give both files:\n  zoios-installer --config \
+                 /mnt/{CONFIG_FILE} --creds /mnt/{CREDENTIALS_FILE}",
+                drive.describe(),
+                crate::answers::LABEL
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +388,32 @@ mod tests {
         let none = text(&dir.path().join("none"), "stopped", &[]);
         assert!(none.contains("cannot be read"), "{none}");
         assert!(!none.contains("What the commands printed"), "{none}");
+    }
+
+    #[test]
+    fn the_configuration_is_saved_on_a_drive() {
+        let dir = tempfile::tempdir().expect("dir");
+        let drive = Drive {
+            device: "/dev/sdc1".to_string(),
+            label: "STICK".to_string(),
+            size: "8G".to_string(),
+            mounted: Some(dir.path().to_path_buf())
+        };
+        let distro = crate::distro::Distro::builtin().expect("distro");
+        let config = InstallConfig::defaults(&distro);
+        let credentials = Credentials::default();
+        let place = Place::Drive(drive);
+        let text = save_config(&place, &config, &credentials, Some("secret"))
+            .expect("saved");
+        assert!(text.contains("STICK (/dev/sdc1, 8G)"), "{text}");
+        let saved: InstallConfig = crate::config::read_json(
+            &dir.path().join(CONFIG_FILE).to_string_lossy()
+        )
+        .expect("read");
+        assert_eq!(saved, config);
+        let sealed = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILE))
+            .expect("credentials");
+        assert!(crate::seal::is_sealed(&sealed), "{sealed}");
     }
 
     #[test]

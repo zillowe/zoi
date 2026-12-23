@@ -10,7 +10,8 @@ use std::fmt::Write as _;
 use zoi_system::dns::Dns;
 
 use crate::config::{
-    Bootloader, Credentials, Firmware, InstallConfig, Network, Swap, User
+    Bootloader, Credentials, Firewall, Firmware, InstallConfig, Network, Swap,
+    User
 };
 use crate::disk::Layout;
 use crate::distro::Distro;
@@ -62,6 +63,26 @@ fn add_all(list: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
     }
 }
 
+/// The packages of the profiles' firewall, when another one replaces it.
+fn replaced_firewall(config: &InstallConfig, distro: &Distro) -> Vec<String> {
+    if config.firewall.is_default() {
+        Vec::new()
+    } else {
+        distro.feature(Firewall::default().name())
+    }
+}
+
+/// Whether the replaced firewall is still installed, because a collection
+/// of the profile brings it (a desktop's), and has to be disabled.
+fn replaced_firewall_stays(config: &InstallConfig, distro: &Distro) -> bool {
+    let replaced = replaced_firewall(config, distro);
+    !replaced.is_empty()
+        && distro.profile(&config.profile).is_some_and(|p| {
+            p.services.iter().any(|s| s == Firewall::default().unit())
+                && !p.packages.iter().any(|name| replaced.contains(name))
+        })
+}
+
 /// The packages the installed system gets.
 #[must_use]
 pub fn packages(
@@ -75,8 +96,19 @@ pub fn packages(
     if let Some(kernel) = distro.chosen_kernel(config.kernel.as_deref()) {
         add_all(&mut list, kernel.packages.iter().cloned());
     }
+    let not_wanted = replaced_firewall(config, distro);
     if let Some(profile) = distro.profile(&config.profile) {
-        add_all(&mut list, profile.packages.iter().cloned());
+        add_all(
+            &mut list,
+            profile
+                .packages
+                .iter()
+                .filter(|p| !not_wanted.contains(p))
+                .cloned()
+        );
+    }
+    if !config.firewall.is_default() {
+        add_all(&mut list, distro.feature(config.firewall.name()));
     }
     // The filesystems' tools, for fsck at boot and later maintenance.
     for fs in &layout.filesystems {
@@ -223,6 +255,11 @@ pub fn services(
         _ => {}
     }
     add_all(&mut list, config.services.iter().cloned());
+    // Never two firewalls.
+    if !config.firewall.is_default() {
+        list.retain(|unit| unit != Firewall::default().unit());
+        add_all(&mut list, [config.firewall.unit().to_string()]);
+    }
     list
 }
 
@@ -236,6 +273,18 @@ pub fn user_groups(user: &User) -> Vec<String> {
     }
     add_all(&mut groups, user.groups.iter().cloned());
     groups
+}
+
+/// Adds an account's `ssh_keys`, if it has any.
+fn push_ssh_keys(lua: &mut String, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    lua.push_str("\t\tssh_keys = {\n");
+    for key in keys {
+        let _ = writeln!(lua, "\t\t\t{},", lua_string(key));
+    }
+    lua.push_str("\t\t},\n");
 }
 
 /// Renders the installed system's `system.lua`.
@@ -342,14 +391,18 @@ pub fn render(
         lua.push_str("groups({\n\twheel = {},\n})\n\n");
     }
 
-    if credentials.root_password_hash.is_some() || !config.users.is_empty() {
+    let root_hash = credentials.root_password_hash.as_deref();
+    let root = root_hash.is_some() || !config.root_ssh_keys.is_empty();
+    if root || !config.users.is_empty() {
         lua.push_str("users({\n");
-        if let Some(hash) = &credentials.root_password_hash {
-            let _ = writeln!(
-                lua,
-                "\troot = {{ password_hash = {} }},",
-                lua_string(hash)
-            );
+        if root {
+            lua.push_str("\troot = {\n");
+            if let Some(hash) = root_hash {
+                let _ =
+                    writeln!(lua, "\t\tpassword_hash = {},", lua_string(hash));
+            }
+            push_ssh_keys(&mut lua, &config.root_ssh_keys);
+            lua.push_str("\t},\n");
         }
         for user in &config.users {
             let _ = writeln!(lua, "\t[{}] = {{", lua_string(&user.name));
@@ -361,13 +414,7 @@ pub fn render(
                 let _ =
                     writeln!(lua, "\t\tfull_name = {},", lua_string(full_name));
             }
-            if !user.ssh_keys.is_empty() {
-                lua.push_str("\t\tssh_keys = {\n");
-                for key in &user.ssh_keys {
-                    let _ = writeln!(lua, "\t\t\t{},", lua_string(key));
-                }
-                lua.push_str("\t\t},\n");
-            }
+            push_ssh_keys(&mut lua, &user.ssh_keys);
             let groups = user_groups(user);
             if !groups.is_empty() {
                 let quoted: Vec<String> =
@@ -390,6 +437,13 @@ pub fn render(
                 lua,
                 "\t[{}] = {{ enable = true }},",
                 lua_string(&unit)
+            );
+        }
+        if replaced_firewall_stays(config, distro) {
+            let _ = writeln!(
+                lua,
+                "\t[{}] = {{ enable = false }},",
+                lua_string(Firewall::default().unit())
             );
         }
         lua.push_str("})\n\n");
@@ -524,6 +578,70 @@ mod tests {
         assert_eq!(rendered_dns(&config, &distro), name("network"));
         config.network = Network::None;
         assert_eq!(rendered_dns(&config, &distro), None);
+    }
+
+    /// The `system.lua` of `config`, as Zoi reads it.
+    fn read_back(
+        config: &InstallConfig,
+        distro: &Distro
+    ) -> zoi_system::config::SystemConfig {
+        let lua = render(
+            config,
+            &Credentials::default(),
+            distro,
+            &layout(),
+            &Extras::default()
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("system.lua");
+        std::fs::write(&path, &lua).expect("write");
+        zoi_system::config::load_system_lua(&path)
+            .unwrap_or_else(|e| panic!("{e}\n{lua}"))
+    }
+
+    #[test]
+    fn ufw_replaces_firewalld_in_every_profile() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        for profile in &distro.profiles {
+            config.profile.clone_from(&profile.name);
+            config.firewall = Firewall::Firewalld;
+            let read = read_back(&config, &distro);
+            let enabled = |read: &zoi_system::config::SystemConfig,
+                           unit: &str| {
+                read.services.get(unit).map(|s| s.enable)
+            };
+            assert_eq!(enabled(&read, "firewalld.service"), Some(true));
+            assert_eq!(enabled(&read, "ufw.service"), None);
+            assert!(!read.packages.contains(&"@main/ufw".to_string()));
+
+            config.firewall = Firewall::Ufw;
+            let read = read_back(&config, &distro);
+            assert_eq!(enabled(&read, "ufw.service"), Some(true));
+            assert!(read.packages.contains(&"@main/ufw".to_string()));
+            assert!(!read.packages.contains(&"@main/firewalld".to_string()));
+            // A desktop's collection still brings firewalld: it is turned
+            // off. Elsewhere it is not installed.
+            let desktop = matches!(profile.name.as_str(), "plasma" | "gnome");
+            assert_eq!(
+                enabled(&read, "firewalld.service"),
+                desktop.then_some(false),
+                "{}",
+                profile.name
+            );
+        }
+    }
+
+    #[test]
+    fn root_s_ssh_keys_need_no_password() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        assert!(!read_back(&config, &distro).users.contains_key("root"));
+        config.root_ssh_keys = vec!["ssh-ed25519 AAAA root@desk".to_string()];
+        let read = read_back(&config, &distro);
+        let root = read.users.get("root").expect("root");
+        assert_eq!(root.password_hash, None);
+        assert_eq!(root.ssh_keys, Some(config.root_ssh_keys));
     }
 
     #[test]

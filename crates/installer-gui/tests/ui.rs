@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use zoi_system::dns::Dns;
 use zoios_installer::config::{
-    Credentials, DiskConfig, Filesystem, InstallConfig, Network
+    Credentials, DiskConfig, Filesystem, Firewall, InstallConfig, Network
 };
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
@@ -179,9 +179,19 @@ fn required_items_keep_the_review_closed(cx: &mut TestAppContext) {
     opened.update(cx, |i, _, cx| i.open_hub(cx));
     let config = opened.read(cx, |i| i.config.clone());
     let credentials = opened.read(cx, |i| i.credentials.clone());
-    assert!(summary::required(Page::Destination, &config, &credentials));
+    assert!(summary::required(
+        Page::Destination,
+        &config,
+        &credentials,
+        &distro()
+    ));
     // The bootloader comes with the disk: not wanted before there is one.
-    assert!(!summary::required(Page::Bootloader, &config, &credentials));
+    assert!(!summary::required(
+        Page::Bootloader,
+        &config,
+        &credentials,
+        &distro()
+    ));
 
     opened.click(cx, "review");
     assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
@@ -946,4 +956,110 @@ fn hibernation_brings_a_swap_file_as_large_as_the_memory(
     opened.click(cx, "swap-none");
     opened.click(cx, "done");
     assert!(!opened.read(cx, |i| i.config.hibernate));
+}
+
+#[gpui_kit::test]
+fn zram_can_be_sized_and_reset(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    let set = |opened: &Opened, cx: &mut TestAppContext, size: &'static str| {
+        opened.update(cx, |i, window, cx| {
+            i.open_page(Page::Swap, window, cx);
+            i.set_value("zram-size", size, window, cx);
+        });
+    };
+    set(&opened, cx, "0");
+    opened.click(cx, "done");
+    assert!(opened.read(cx, |i| i.notice.is_some()));
+    set(&opened, cx, "4");
+    opened.update(cx, |i, _, _| i.zram_choice("lz4"));
+    opened.click(cx, "done");
+    let zram = opened.read(cx, |i| i.config.zram).expect("zram");
+    assert_eq!(zram.label(), "4 GiB, lz4");
+    set(&opened, cx, "");
+    opened.update(cx, |i, _, _| i.zram_choice("zstd"));
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.config.zram), None);
+}
+
+#[gpui_kit::test]
+fn ufw_can_be_chosen_as_the_firewall(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Firewall, window, cx));
+    opened.click(cx, "firewall-ufw");
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.config.firewall), Firewall::Ufw);
+}
+
+#[gpui_kit::test]
+fn root_can_have_ssh_keys(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    let [key, _] = SSH_KEYS;
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Root, window, cx);
+        i.set_value("user-ssh", key, window, cx);
+    });
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.config.root_ssh_keys.clone()), [key]);
+    // They are there again, and those of a user are others.
+    opened.update(cx, |i, window, cx| i.open_page(Page::Root, window, cx));
+    opened.click(cx, "done");
+    opened.update(cx, |i, window, cx| i.open_page(Page::Users, window, cx));
+    opened.read(cx, |i| {
+        assert_eq!(i.config.root_ssh_keys, [key]);
+        assert!(i.draft.as_ref().is_some_and(|d| d.ssh_keys.is_empty()));
+    });
+}
+
+#[gpui_kit::test]
+fn the_configuration_is_saved_on_a_drive(cx: &mut TestAppContext) {
+    let stick = tempfile::tempdir().expect("the drive");
+    let mounted = stick.path().to_path_buf();
+    let facts = Facts {
+        drives: std::sync::Arc::new(move || {
+            Ok(vec![zoios_installer::report::Drive {
+                device: "/dev/sdb1".to_string(),
+                label: "STICK".to_string(),
+                size: "57.7G".to_string(),
+                mounted: Some(mounted.clone())
+            }])
+        }),
+        ..testing::facts()
+    };
+    let (config, credentials) = testing::complete(&distro());
+    let opened = open(cx, options(false), facts, config, credentials);
+    opened.update(cx, zoios_installer_gui::app::Installer::open_save);
+    // On a drive the credentials are encrypted unless that is turned off.
+    opened.click(cx, "dialog-save");
+    cx.run_until_parked();
+    let failed = opened.read(cx, |i| i.dialog.clone());
+    assert!(
+        matches!(
+            &failed,
+            Some(Dialog::Save {
+                drive: Some(0),
+                encrypt: true,
+                result: Some(Err(_)),
+                ..
+            })
+        ),
+        "{failed:?}"
+    );
+    opened.click(cx, "save-plain");
+    opened.click(cx, "dialog-save");
+    cx.run_until_parked();
+    let saved = opened.read(cx, |i| i.dialog.clone());
+    assert!(
+        matches!(
+            &saved,
+            Some(Dialog::Save {
+                saving: false,
+                result: Some(Ok(_)),
+                ..
+            })
+        ),
+        "{saved:?}"
+    );
+    for name in ["zoios-install.json", "zoios-credentials.json"] {
+        assert!(stick.path().join(name).is_file(), "{name}");
+    }
 }
