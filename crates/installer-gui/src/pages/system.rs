@@ -202,6 +202,27 @@ impl Installer {
         cx.notify();
     }
 
+    /// Turns hibernation on or off in the draft, with the swap file size
+    /// that goes with it.
+    fn toggle_hibernation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let memory = self.facts.memory_kib;
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        draft.config.hibernate = !draft.config.hibernate;
+        let size = if draft.config.hibernate {
+            zoios_installer::config::hibernation_gib(memory)
+        } else {
+            zoios_installer::config::default_swap_gib(memory)
+        };
+        self.set_value("swap-size", &size.to_string(), window, cx);
+        cx.notify();
+    }
+
     /// Draws a system page.
     pub fn render_system(
         &mut self,
@@ -214,6 +235,7 @@ impl Installer {
         match page {
             Page::Swap => {
                 let swap = draft.config.swap;
+                let hibernate = draft.config.hibernate;
                 let card = |id: &'static str,
                             kind: Swap,
                             title: &'static str,
@@ -221,7 +243,15 @@ impl Installer {
                             cx: &mut Context<Self>| {
                     radio_card(id, title, description, swap == kind)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_draft(|d| d.config.swap = kind, cx);
+                            this.change_draft(
+                                |d| {
+                                    d.config.swap = kind;
+                                    if kind == Swap::None {
+                                        d.config.hibernate = false;
+                                    }
+                                },
+                                cx
+                            );
                         }))
                         .into_any_element()
                 };
@@ -248,7 +278,7 @@ impl Installer {
                                 Swap::File,
                                 "A swap file",
                                 "On the root filesystem (on btrfs, in its own \
-                                 subvolume). Needed to hibernate.",
+                                 subvolume).",
                                 cx
                             ))
                             .child(card(
@@ -259,7 +289,27 @@ impl Installer {
                                 cx
                             ))
                     )
-                    .when(swap == Swap::File, |c| {
+                    .when(swap != Swap::None, |c| {
+                        c.child(
+                            div().mt(px(14.)).w(px(560.)).child(
+                                check_row(
+                                    "hibernate",
+                                    "Hibernate",
+                                    "The computer can switch off with \
+                                     everything still open. Makes a swap file \
+                                     as large as the RAM. Does not work with \
+                                     Secure Boot.",
+                                    hibernate
+                                )
+                                .on_change(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.toggle_hibernation(window, cx);
+                                    })
+                                )
+                            )
+                        )
+                    })
+                    .when(swap == Swap::File || hibernate, |c| {
                         c.child(
                             column()
                                 .mt(px(12.))
@@ -269,10 +319,13 @@ impl Installer {
                                     "Swap file size (GiB)",
                                     self.text_field("swap-size")
                                 ))
-                                .child(hint(
+                                .child(hint(if hibernate {
+                                    "As much as the RAM, to hibernate with the \
+                                     memory full."
+                                } else {
                                     "As much as the RAM (up to 8 GiB) unless \
                                      changed."
-                                ))
+                                }))
                         )
                     })
                     .into_any_element()
@@ -734,7 +787,7 @@ impl Installer {
                 let Some(draft) = &mut self.draft else {
                     return Ok(());
                 };
-                if draft.config.swap == Swap::File {
+                if draft.config.has_swap_file() {
                     let gib = size
                         .trim()
                         .parse::<u64>()

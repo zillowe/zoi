@@ -160,7 +160,9 @@ When the installation fails, the target is left mounted to look at.
   *locale*, *keymap*, *ntp* (default true), *disk*, *bootloader*, *kernel*
   (a kernel the distribution offers, by name; default its own), *swap*
   (*zram*, the default; *file*; or *none*), *swap_size_gib* (the swap
-  file's size; default as much as the RAM, 1 to 8 GiB), *network*, *profile*, *firmware*
+  file's size; default as much as the RAM, 1 to 8 GiB), *hibernate* (default
+  false: also make a swap file as large as the RAM and set the kernel and
+  the initramfs up to resume from it; not with *secure_boot*), *network*, *profile*, *firmware*
   (*detect*, the default, *all* or *none*), *users*, *packages*, *services*
   (extra systemd units to enable), *registries* (extra registry URLs) and
   *snapshots* (optional: *upgrades*, *auto*, *apply-only* or *off*, written

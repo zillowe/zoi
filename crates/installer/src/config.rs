@@ -62,6 +62,11 @@ pub struct InstallConfig {
     /// The size of a swap file in GiB (default: [`default_swap_gib`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_size_gib: Option<u64>,
+    /// Set the system up to hibernate: a swap file as large as the RAM
+    /// (beside zram, when that is the swap), and what the kernel needs to
+    /// resume from it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hibernate: bool,
     /// Networking of the installed system.
     #[serde(default)]
     pub network: Network,
@@ -788,6 +793,13 @@ pub fn default_swap_gib(memory_kib: u64) -> u64 {
     memory_kib.div_ceil(1024 * 1024).clamp(1, 8)
 }
 
+/// The swap file size in GiB to hibernate with `memory_kib` of RAM: all of
+/// it, so that a machine with its memory full still can.
+#[must_use]
+pub fn hibernation_gib(memory_kib: u64) -> u64 {
+    memory_kib.div_ceil(1024 * 1024).max(1)
+}
+
 /// Networking of the installed system.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -901,6 +913,7 @@ impl InstallConfig {
             kernel: None,
             swap: Swap::default(),
             swap_size_gib: None,
+            hibernate: false,
             network: distro
                 .default_profile
                 .as_deref()
@@ -999,10 +1012,21 @@ impl InstallConfig {
     /// RAM, when there is one.
     #[must_use]
     pub fn swap_file_gib(&self, memory_kib: u64) -> Option<u64> {
-        (self.swap == Swap::File).then(|| {
-            self.swap_size_gib
-                .unwrap_or_else(|| default_swap_gib(memory_kib))
+        self.has_swap_file().then(|| {
+            self.swap_size_gib.unwrap_or_else(|| {
+                if self.hibernate {
+                    hibernation_gib(memory_kib)
+                } else {
+                    default_swap_gib(memory_kib)
+                }
+            })
         })
+    }
+
+    /// Whether the new system has a swap file: its swap, or to hibernate.
+    #[must_use]
+    pub fn has_swap_file(&self) -> bool {
+        self.swap == Swap::File || self.hibernate
     }
 
     /// What is missing or contradictory before installing; empty when it
@@ -1145,7 +1169,33 @@ impl InstallConfig {
                 distro.name
             ));
         }
-        if self.swap == Swap::File && self.swap_size_gib == Some(0) {
+        if self.hibernate && self.swap == Swap::None {
+            problems.push(
+                "hibernation needs swap: choose zram or a swap file"
+                    .to_string()
+            );
+        }
+        if self.hibernate && self.secure_boot.is_some() {
+            problems.push(
+                "hibernation does not work with Secure Boot, whose kernel \
+                 lockdown forbids it: choose one of them"
+                    .to_string()
+            );
+        }
+        if self.has_swap_file()
+            && self
+                .disk
+                .as_ref()
+                .and_then(DiskConfig::layout)
+                .is_some_and(|d| d.raid == Some(RaidLevel::BtrfsRaid1))
+        {
+            problems.push(
+                "btrfs has no swap files on a RAID1: use zram without \
+                 hibernation, or mdadm's RAID1"
+                    .to_string()
+            );
+        }
+        if self.has_swap_file() && self.swap_size_gib == Some(0) {
             problems.push(
                 "the swap file needs a size of 1 GiB or more".to_string()
             );
@@ -1693,6 +1743,13 @@ mod tests {
         config.swap_size_gib = Some(0);
         let all = config.problems(&credentials, &distro, true).join("\n");
         assert!(all.contains("swap file"), "{all}");
+        // To hibernate it holds all the RAM, beside zram.
+        config.swap = Swap::Zram;
+        config.swap_size_gib = None;
+        config.hibernate = true;
+        assert_eq!(config.swap_file_gib(31 << 20), Some(31));
+        config.hibernate = false;
+        config.swap = Swap::File;
         config.swap_size_gib = Some(16);
         assert_eq!(config.swap_file_gib(2 << 20), Some(16));
     }

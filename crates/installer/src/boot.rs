@@ -83,6 +83,25 @@ pub fn with_swap_params(params: &str, swap: crate::config::Swap) -> String {
     }
 }
 
+/// Where a swap file starts on its filesystem, in 4 KiB pages, as
+/// `resume_offset=` takes it: the number `btrfs inspect-internal
+/// map-swapfile -r` prints, or the first extent `filefrag -b4096` lists.
+#[must_use]
+pub fn swap_file_offset(output: &str) -> Option<u64> {
+    if let Ok(offset) = output.trim().parse() {
+        return Some(offset);
+    }
+    output.lines().find_map(|line| {
+        // `   0:        0..   32767:      34816..     67583:  32768:`
+        let mut fields = line.split(':').map(str::trim);
+        if fields.next()? != "0" {
+            return None;
+        }
+        let physical = fields.nth(1)?;
+        physical.split("..").next()?.trim().parse().ok()
+    })
+}
+
 /// Runs `program` with `args` inside the new system at `target`. The chroot
 /// takes a shell command line, so every word is quoted: a value from a
 /// configuration file (a disk, a mount point, a name) stays one argument.
@@ -824,6 +843,20 @@ mod tests {
         // zswap stays on in front of a swap file, where it saves disk I/O.
         assert_eq!(with_swap_params("rw", Swap::File), "rw");
         assert_eq!(with_swap_params("rw", Swap::None), "rw");
+    }
+
+    #[test]
+    fn a_swap_file_s_start_is_read() {
+        assert_eq!(swap_file_offset("198122980\n"), Some(198_122_980));
+        let listed =
+            "Filesystem type is: ef53\nFile size of /mnt/swapfile is \
+             1073741824 (262144 blocks of 4096 bytes)\n ext:     \
+             logical_offset:        physical_offset: length:   expected: \
+             flags:\n   0:        0..   32767:      34816..     67583:  \
+             32768:\n   1:    32768..   65535:      67584..    100351:  \
+             32768:\n";
+        assert_eq!(swap_file_offset(listed), Some(34816));
+        assert_eq!(swap_file_offset("open: Permission denied"), None);
     }
 
     #[test]

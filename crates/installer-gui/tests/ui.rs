@@ -720,3 +720,21 @@ fn a_host_name_is_only_suggested(cx: &mut TestAppContext) {
         "thinkpad-x1"
     );
 }
+
+#[gpui_kit::test]
+fn hibernation_brings_a_swap_file_as_large_as_the_memory(
+    cx: &mut TestAppContext
+) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Swap, window, cx));
+    opened.click(cx, "hibernate");
+    opened.click(cx, "done");
+    let (config, memory) =
+        opened.read(cx, |i| (i.config.clone(), i.facts.memory_kib));
+    assert!(config.hibernate);
+    assert_eq!(config.swap_file_gib(memory), Some(memory >> 20));
+    opened.update(cx, |i, window, cx| i.open_page(Page::Swap, window, cx));
+    opened.click(cx, "swap-none");
+    opened.click(cx, "done");
+    assert!(!opened.read(cx, |i| i.config.hibernate));
+}

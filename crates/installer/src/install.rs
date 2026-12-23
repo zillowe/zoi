@@ -396,6 +396,59 @@ fn make_swap_file(
     Ok(())
 }
 
+/// The kernel parameters to resume from the swap file `layout` ends with
+/// (the filesystem it is on, and where on it), and the dracut module that
+/// does, written into the new system.
+fn set_up_hibernation(
+    runner: &mut Runner,
+    layout: &Layout,
+    target: &Path
+) -> Result<String> {
+    runner.stage("Setting up hibernation");
+    let file = layout
+        .filesystems
+        .iter()
+        .rfind(|f| f.fstype == "swap" && f.device.ends_with("/swapfile"))
+        .map(|f| f.device.clone())
+        .ok_or_else(|| anyhow!("hibernation needs a swap file"))?;
+    let path = in_target(target, &file).to_string_lossy().into_owned();
+    let (program, args) = if layout.root_fstype == "btrfs" {
+        (
+            "btrfs",
+            vec!["inspect-internal", "map-swapfile", "-r", &path]
+        )
+    } else {
+        ("filefrag", vec!["-b4096", "-e", &path])
+    };
+    let offset = if runner.dry_run() {
+        runner.note(&format!(
+            "would read where {file} starts with {program}: it follows \
+             resume_offset="
+        ));
+        0
+    } else {
+        let output = Runner::query(program, &args)?;
+        boot::swap_file_offset(&output).ok_or_else(|| {
+            anyhow!("{program} did not say where {file} starts")
+        })?
+    };
+    runner.write(
+        &in_target(target, "/etc/dracut.conf.d/50-zoios-resume.conf"),
+        "# zoios-installer: resume from hibernation.\nadd_dracutmodules+=\" \
+         resume \"\n",
+        0o644
+    )?;
+    // The filesystem the file is on: /swap's on btrfs, else the root.
+    let device = layout
+        .filesystems
+        .iter()
+        .find(|f| {
+            f.fstype == "btrfs" && file.starts_with(&format!("{}/", f.mount))
+        })
+        .map_or(layout.root_device.as_str(), |f| f.device.as_str());
+    Ok(format!("resume={device} resume_offset={offset}"))
+}
+
 /// Seals the LUKS volumes to the TPM2 (PCR 7) when the configuration
 /// unlocks them with it. Done last, once the bootloader is in place: when
 /// Secure Boot keys were enrolled during the installation PCR 7 will
@@ -488,7 +541,7 @@ fn set_up_disks(
             options.uefi,
             boot.kind,
             credentials.encryption_password.as_deref(),
-            config.swap == Swap::File,
+            config.has_swap_file(),
             &options.target
         ),
         Some(DiskConfig::Beside(beside)) => {
@@ -500,7 +553,7 @@ fn set_up_disks(
                 &details,
                 boot.kind,
                 credentials.encryption_password.as_deref(),
-                config.swap == Swap::File,
+                config.has_swap_file(),
                 &distro.id,
                 &options.target
             )
@@ -513,7 +566,7 @@ fn set_up_disks(
                 manual,
                 &details,
                 credentials.encryption_password.as_deref(),
-                config.swap == Swap::File,
+                config.has_swap_file(),
                 &distro.id,
                 &options.target
             )
@@ -708,6 +761,11 @@ fn install_steps(
     if let Some(gib) = config.swap_file_gib(hardware::memory_kib()) {
         make_swap_file(runner, &mut layout, &target, gib)?;
     }
+    let resume = if config.hibernate {
+        set_up_hibernation(runner, &layout, &target)?
+    } else {
+        String::new()
+    };
 
     let wifi = hardware::has_wifi();
     let extras = Extras {
@@ -718,7 +776,7 @@ fn install_steps(
         // after the ones the disks need, then the swap's.
         kernel_params: boot::with_swap_params(
             &boot::with_profile_params(
-                &boot::kernel_params(&layout),
+                format!("{} {resume}", boot::kernel_params(&layout)).trim_end(),
                 distro.profile(&config.profile)
             ),
             config.swap
@@ -981,6 +1039,7 @@ mod tests {
         });
         config.swap = Swap::File;
         config.swap_size_gib = Some(2);
+        config.hibernate = true;
         let credentials = Credentials {
             root_password_hash: Some("$y$x".to_string()),
             ..Default::default()
@@ -1012,7 +1071,8 @@ mod tests {
             "grub-install --target=i386-pc /dev/vdz",
             "/mnt/swapfile bs=1M count=2048",
             "mkswap ",
-            "etc/zoi/system.lua (600)"
+            "etc/zoi/system.lua (600)",
+            "etc/dracut.conf.d/50-zoios-resume.conf"
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }

@@ -293,6 +293,15 @@ pub fn value(
         Page::Destination | Page::Manual => destination(config, facts),
         Page::Encryption => encryption(config),
         Page::Swap => match config.swap {
+            _ if config.hibernate => format!(
+                "{}Swap file, {} GiB, to hibernate",
+                if config.swap == Swap::Zram {
+                    "zram · "
+                } else {
+                    ""
+                },
+                config.swap_file_gib(facts.memory_kib).unwrap_or(1)
+            ),
             Swap::Zram => "zram (compressed, in RAM)".to_string(),
             Swap::File => format!(
                 "Swap file, {} GiB",

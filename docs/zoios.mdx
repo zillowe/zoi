@@ -253,6 +253,7 @@ Since Zoi 1.41.0:
 - The keyboard layout follows the language until you choose one.
 - **Hostname** suggests a name from the first user's name and the machine's model (`alex-thinkpad-x1`). Every network you join sees it, so it is only used when you accept it.
 - **Timezone** can be found from the network. That asks the service the distribution names (`geoip_url`; for Parlex Linux `geoip.kde.org`), which sees the machine's network address, and only happens when you choose it.
+- With **Hibernate** in the swap choices (`"hibernate": true`), the new system gets a swap file as large as the RAM (beside zram, when that is the swap), `resume=` and `resume_offset=` on its kernel command line, and dracut's `resume` module. `systemctl hibernate` then works. Secure Boot locks the kernel down, which forbids hibernation, so the installers refuse both together.
 - On a desktop profile, a user can be logged in automatically at every start (`"autologin": "alex"`).
 - `error_commands` run in the live system when the installation fails, with `$ZOIOS_ERROR` and `$ZOIOS_LOG`. `log_server` (`logs.lan:514`) also sends the log to another machine as it is written, as unencrypted syslog over TCP. `--advanced` offers both.
 - A distribution can set what passwords should be (`passwords`). The installers still only warn.

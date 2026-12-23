@@ -1098,7 +1098,12 @@ impl Guided<'_> {
             ),
             Item::Swap => (
                 "Swap",
-                match c.swap_size_gib.filter(|_| c.swap == Swap::File) {
+                match c.swap_size_gib.filter(|_| c.has_swap_file()) {
+                    _ if c.hibernate => format!(
+                        "{}swap file, {} GiB, to hibernate",
+                        if c.swap == Swap::Zram { "zram, " } else { "" },
+                        c.swap_file_gib(hardware::memory_kib()).unwrap_or(1)
+                    ),
                     Some(gib) => format!("swap file, {gib} GiB"),
                     None => c.swap.label().to_string()
                 }
@@ -1369,7 +1374,14 @@ impl Guided<'_> {
                     && let Some(kind) = kinds.get(i)
                 {
                     self.config.swap = *kind;
-                    if *kind == Swap::File {
+                    self.config.hibernate = *kind != Swap::None
+                        && confirm(
+                            screen,
+                            "Set up hibernation (a swap file as large as the \
+                             RAM; not with Secure Boot)?"
+                        )?;
+                    self.config.swap_size_gib = None;
+                    if self.config.has_swap_file() {
                         let default = self
                             .config
                             .swap_file_gib(hardware::memory_kib())
@@ -1377,15 +1389,19 @@ impl Guided<'_> {
                         if let Some(size) = input(
                             screen,
                             "Swap file size (GiB)",
-                            "As much as the RAM (up to 8 GiB) unless changed.",
+                            if self.config.hibernate {
+                                "To hibernate with the memory full, as much as \
+                                 the RAM."
+                            } else {
+                                "As much as the RAM (up to 8 GiB) unless \
+                                 changed."
+                            },
                             &default.to_string(),
                             false
                         )? && let Ok(size) = size.trim().parse::<u64>()
                         {
                             self.config.swap_size_gib = Some(size);
                         }
-                    } else {
-                        self.config.swap_size_gib = None;
                     }
                 }
             }

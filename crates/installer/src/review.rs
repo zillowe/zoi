@@ -1024,7 +1024,7 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
             }
             if whole.filesystem == Filesystem::Btrfs {
                 let subvolumes: Vec<String> =
-                    disk::btrfs_subvolumes(config.swap == Swap::File)
+                    disk::btrfs_subvolumes(config.has_swap_file())
                         .iter()
                         .map(|(name, mount)| format!("{name} ({mount})"))
                         .collect();
@@ -1234,13 +1234,23 @@ pub fn review(
         "Swap: {}",
         match config.swap_file_gib(machine.memory_kib) {
             Some(gib) => format!(
-                "a {gib} GiB swap file{}",
+                "{}a {gib} GiB swap file{}{}",
+                if config.swap == Swap::Zram {
+                    "zram, and "
+                } else {
+                    ""
+                },
                 match config.disk.as_ref().and_then(DiskConfig::layout) {
                     Some(d) if d.filesystem == Filesystem::Btrfs => {
                         " at /swap/swapfile (btrfs subvolume @swap)"
                     }
                     Some(_) => " at /swapfile",
                     None => ""
+                },
+                if config.hibernate {
+                    " to hibernate"
+                } else {
+                    ""
                 }
             ),
             None => config.swap.label().to_string()
