@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use zoi_system::dns::Dns;
 use zoios_installer::config::{
-    Credentials, DiskConfig, InstallConfig, Network
+    Credentials, DiskConfig, Filesystem, InstallConfig, Network
 };
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
@@ -819,6 +819,31 @@ fn a_partition_is_shrunk_to_make_room(cx: &mut TestAppContext) {
             .and_then(DiskConfig::layout)
             .and_then(|d| d.shrink.as_ref());
         assert_eq!(shrink.map(|s| s.size_gib), Some(120));
+    });
+}
+
+#[gpui_kit::test]
+fn zfs_can_be_chosen_instead_of_btrfs(cx: &mut TestAppContext) {
+    let (config, credentials) = testing::complete(&distro());
+    let opened =
+        open(cx, options(false), testing::facts(), config, credentials);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        let disk = i.config.disk.as_ref().and_then(DiskConfig::layout);
+        assert_eq!(disk.map(|d| d.filesystem), Some(Filesystem::Btrfs));
+    });
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+        i.destination_choice("filesystem", "zfs", cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        assert_eq!(i.notice, None);
+        let disk = i.config.disk.as_ref().and_then(DiskConfig::layout);
+        assert_eq!(disk.map(|d| d.filesystem), Some(Filesystem::Zfs));
     });
 }
 

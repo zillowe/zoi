@@ -825,6 +825,14 @@ fn install_steps(
         offline.as_deref()
     );
     let config = checked.as_ref().unwrap_or(config);
+    if config
+        .disk
+        .as_ref()
+        .and_then(DiskConfig::layout)
+        .is_some_and(|d| d.filesystem == crate::config::Filesystem::Zfs)
+    {
+        crate::zfs::prepare(runner, distro, zoi, offline.as_deref())?;
+    }
 
     if !runner.dry_run() {
         std::fs::create_dir_all(&target)?;
@@ -864,6 +872,9 @@ fn install_steps(
     let saved = in_target(&target, "/etc/zoios-installer").join(CONFIG_FILE);
     runner.write(&saved, &serde_json::to_string_pretty(config)?, 0o644)?;
     seed_files(runner, config, &target, wifi)?;
+    if layout.root_fstype == "zfs" {
+        crate::zfs::copy_host_id(runner, &target)?;
+    }
     if let Some(conf) = dracut_unlock_conf(layout.unlock) {
         runner.write(
             &in_target(&target, "/etc/dracut.conf.d/50-zoios-luks-unlock.conf"),
@@ -1566,6 +1577,45 @@ mod tests {
             assert!(log.contains(step), "{step}\n{log}");
         }
         assert!(!log.contains("@home"), "/home is its own filesystem\n{log}");
+        assert!(!log.contains("mdadm --create"), "{log}");
+    }
+
+    /// A ZFS mirror of two encrypted disks on UEFI: each member is its own
+    /// LUKS volume, and the pool holds /home too.
+    #[test]
+    fn a_dry_run_makes_a_zfs_mirror() {
+        let log = dry_run_log(
+            crate::config::WholeDisk {
+                device: "/dev/vdx".to_string(),
+                filesystem: crate::config::Filesystem::Zfs,
+                separate_home: false,
+                root_size_gib: 40,
+                encrypt: true,
+                compress: true,
+                lvm: false,
+                lvm_thin: false,
+                opal: None,
+                unlock: crate::config::Unlock::Passphrase,
+                raid: Some(crate::config::RaidLevel::ZfsMirror),
+                raid_disks: vec!["/dev/vdy".to_string()],
+                home_disk: None,
+                shrink: None
+            },
+            crate::config::Bootloader::SystemdBoot,
+            true
+        );
+        for step in [
+            "zoi install --yes @extra/zfs @core/linux:zfs",
+            "zoios mirror /dev/mapper/root /dev/mapper/root1",
+            "zfs create -o mountpoint=legacy zoios/home",
+            "mount -t zfs zoios/root ",
+            "copy /etc/hostid -> ",
+            "rd.luks.name=<UUID of /dev/vdy2>=root1",
+            "root=ZFS=zoios/root rw"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
+        assert!(!log.contains("mkfs.ext4"), "{log}");
         assert!(!log.contains("mdadm --create"), "{log}");
     }
 

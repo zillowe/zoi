@@ -50,6 +50,8 @@ pub struct Machine {
     pub volume_groups: Vec<(String, String)>,
     /// It has a TPM 2.0.
     pub tpm2: bool,
+    /// It can make ZFS pools ([`crate::zfs::usable`]).
+    pub zfs: bool,
     /// The firmware's Secure Boot state.
     pub secure_boot: zoi_system::secure_boot::SecureBootState,
     /// The disk to install beside other systems on, or partitioned by hand,
@@ -92,6 +94,7 @@ impl Machine {
                 "/sys/class/tpm/tpm0/tpm_version_major"
             )
             .is_ok_and(|v| v.trim() == "2"),
+            zfs: crate::zfs::usable(),
             secure_boot: zoi_system::secure_boot::firmware_state(),
             details: None
         }
@@ -320,6 +323,19 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                     "keep the FIDO2 security key plugged in: it is enrolled \
                      while the disk is set up, and asks to be touched"
                         .to_string()
+                ));
+            }
+            if whole.filesystem == Filesystem::Zfs && !machine.zfs {
+                found.push(Finding::warning(
+                    if config.offline_packages.is_some() {
+                        "ZFS is added to this live system first: the offline \
+                         package set has to have it"
+                    } else {
+                        "ZFS is downloaded into this live system first, with \
+                         the kernel's package: a few hundred megabytes, kept \
+                         in memory"
+                    }
+                    .to_string()
                 ));
             }
             // One on the disks themselves goes with them.
@@ -1070,8 +1086,7 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
             }
             if whole.lvm {
                 let vg = disk::VOLUME_GROUP;
-                if whole.separate_home && whole.filesystem != Filesystem::Btrfs
-                {
+                if whole.separate_home && !whole.filesystem.divides_itself() {
                     lines.push(format!(
                         "    {:<14} {:>9}  /, {fs}",
                         format!("/dev/{vg}/root"),
@@ -1089,6 +1104,22 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
                         "all of it"
                     ));
                 }
+            }
+            if whole.filesystem == Filesystem::Zfs {
+                let datasets: Vec<String> = crate::zfs::DATASETS
+                    .iter()
+                    .map(|(name, mount)| format!("{name} ({mount})"))
+                    .collect();
+                lines.push(format!(
+                    "ZFS pool {}, datasets: {}; {}",
+                    crate::zfs::POOL,
+                    datasets.join(", "),
+                    if whole.compress {
+                        "zstd compression"
+                    } else {
+                        "no compression"
+                    }
+                ));
             }
             if whole.filesystem == Filesystem::Btrfs {
                 let subvolumes: Vec<String> =
@@ -1506,6 +1537,7 @@ mod tests {
             memory_kib: 4 << 20,
             volume_groups: Vec::new(),
             tpm2: false,
+            zfs: true,
             secure_boot: zoi_system::secure_boot::SecureBootState::Disabled,
             details: None
         };
@@ -1812,7 +1844,7 @@ mod tests {
             "FORMAT  /dev/vda1",
             "EFI System             /boot as FAT32 (now no filesystem)",
             "FORMAT  /dev/vda2",
-            "/ as ext4 in LUKS2",
+            "/ as btrfs in LUKS2",
             "keep    /dev/vda3",
             "/home, ext4 \"home\" as it is",
             "unused  /dev/vda4",

@@ -469,20 +469,37 @@ pub enum RaidLevel {
     /// mdadm RAID10: striped mirrors (four disks or more).
     Raid10,
     /// btrfs's own RAID1 of data and metadata (btrfs only).
-    BtrfsRaid1
+    BtrfsRaid1,
+    /// A pool whose disks are copies of each other (ZFS only, and its only
+    /// one).
+    ZfsMirror
 }
 
 impl RaidLevel {
     /// Every level, in the order offered.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Raid1,
         Self::Raid5,
         Self::Raid6,
         Self::Raid10,
         Self::Raid0,
         Self::Raid4,
-        Self::BtrfsRaid1
+        Self::BtrfsRaid1,
+        Self::ZfsMirror
     ];
+
+    /// The levels a disk with `filesystem` can use, in the order offered.
+    #[must_use]
+    pub fn offered(filesystem: Filesystem) -> Vec<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|level| match level {
+                Self::BtrfsRaid1 => filesystem == Filesystem::Btrfs,
+                Self::ZfsMirror => filesystem == Filesystem::Zfs,
+                _ => filesystem != Filesystem::Zfs
+            })
+            .collect()
+    }
 
     /// The least disks it takes.
     #[must_use]
@@ -494,10 +511,10 @@ impl RaidLevel {
         }
     }
 
-    /// Whether mdadm builds it (else btrfs does).
+    /// Whether mdadm builds it (else the filesystem does).
     #[must_use]
     pub fn is_md(self) -> bool {
-        self != Self::BtrfsRaid1
+        !matches!(self, Self::BtrfsRaid1 | Self::ZfsMirror)
     }
 
     /// mdadm's `--level`.
@@ -505,7 +522,7 @@ impl RaidLevel {
     pub fn md_level(self) -> &'static str {
         match self {
             Self::Raid0 => "0",
-            Self::Raid1 | Self::BtrfsRaid1 => "1",
+            Self::Raid1 | Self::BtrfsRaid1 | Self::ZfsMirror => "1",
             Self::Raid4 => "4",
             Self::Raid5 => "5",
             Self::Raid6 => "6",
@@ -523,7 +540,8 @@ impl RaidLevel {
             Self::Raid5 => "RAID5 (parity: one disk may fail)",
             Self::Raid6 => "RAID6 (double parity: two disks may fail)",
             Self::Raid10 => "RAID10 (striped mirrors)",
-            Self::BtrfsRaid1 => "btrfs RAID1 (btrfs mirrors data and metadata)"
+            Self::BtrfsRaid1 => "btrfs RAID1 (btrfs mirrors data and metadata)",
+            Self::ZfsMirror => "ZFS mirror (every disk holds a copy)"
         }
     }
 }
@@ -551,6 +569,12 @@ impl ManualLayout {
             ));
         }
         for part in &self.partitions {
+            if part.filesystem == Some(Filesystem::Zfs) {
+                problems.push(
+                    "ZFS is only for a disk the installer lays out itself"
+                        .to_string()
+                );
+            }
             let id = &part.partition;
             let ok = match id.strip_prefix("PARTUUID=") {
                 Some(uuid) => {
@@ -645,6 +669,13 @@ impl ManualLayout {
 }
 
 impl WholeDisk {
+    /// Whether GRUB could not read a `/boot` inside `/`: it is encrypted, or
+    /// on ZFS, of which GRUB only knows old versions.
+    #[must_use]
+    pub fn hides_boot_from_grub(&self) -> bool {
+        self.encrypt || self.filesystem == Filesystem::Zfs
+    }
+
     /// Every disk it erases: `device`, the RAID set's others and the
     /// `/home` disk.
     #[must_use]
@@ -696,6 +727,32 @@ impl WholeDisk {
                 problems.push("choose a RAID level for the disks".to_string());
             }
             None => {}
+        }
+        let zfs = self.filesystem == Filesystem::Zfs;
+        if self
+            .raid
+            .is_some_and(|l| (l == RaidLevel::ZfsMirror) != zfs)
+        {
+            problems.push(
+                if zfs {
+                    "ZFS mirrors the disks itself: choose a ZFS mirror"
+                } else {
+                    "a ZFS mirror needs ZFS"
+                }
+                .to_string()
+            );
+        }
+        if zfs && self.lvm {
+            problems.push(
+                "ZFS divides the disk itself: it does not go on LVM"
+                    .to_string()
+            );
+        }
+        if zfs && self.home_disk.is_some() {
+            problems.push(
+                "ZFS keeps /home in the same pool as /, not on another disk"
+                    .to_string()
+            );
         }
         if self.lvm_thin && !self.lvm {
             problems.push("thin volumes need LVM".to_string());
@@ -787,12 +844,57 @@ pub enum Filesystem {
     /// XFS.
     Xfs,
     /// F2FS, for flash storage.
-    F2fs
+    F2fs,
+    /// ZFS, in a pool with datasets for `/`, `/home`, `/var/log` and
+    /// `/var/cache`, compressed with zstd unless [`WholeDisk::compress`] is
+    /// off. Only on a disk the installer lays out itself, and with a
+    /// distribution that has the `zfs` feature.
+    Zfs
 }
 
 impl Filesystem {
-    /// Every filesystem, in the order they are offered.
-    pub const ALL: [Self; 4] = [Self::Ext4, Self::Btrfs, Self::Xfs, Self::F2fs];
+    /// The filesystems of one partition, in the order they are offered, the
+    /// one suggested first: all but ZFS (see [`Filesystem::offered`]).
+    pub const ALL: [Self; 4] = [Self::Btrfs, Self::Ext4, Self::Xfs, Self::F2fs];
+
+    /// The one suggested for a new partition at `mount`: btrfs, but ext4 for
+    /// `/boot`, which every bootloader reads and GRUB can write.
+    #[must_use]
+    pub fn suggested(mount: ManualMount) -> Self {
+        if mount == ManualMount::Boot {
+            Self::Ext4
+        } else {
+            Self::Btrfs
+        }
+    }
+
+    /// The filesystems offered for a disk the installer lays out, with
+    /// `distro`.
+    #[must_use]
+    pub fn offered(distro: &Distro) -> Vec<Self> {
+        let mut list = Self::ALL.to_vec();
+        if distro.features.contains_key(Self::Zfs.name()) {
+            list.push(Self::Zfs);
+        }
+        list
+    }
+
+    /// Whether it keeps `/home` apart from `/` by itself, in subvolumes or
+    /// datasets, so no partition is made for it.
+    #[must_use]
+    pub fn divides_itself(self) -> bool {
+        matches!(self, Self::Btrfs | Self::Zfs)
+    }
+
+    /// Its name and what it brings, for lists.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Btrfs => "btrfs (subvolumes, compression, snapshots)",
+            Self::Zfs => "ZFS (datasets, compression, checksums)",
+            other => other.name()
+        }
+    }
 
     /// Its name in `/etc/fstab` and for the distribution's feature packages.
     #[must_use]
@@ -801,7 +903,8 @@ impl Filesystem {
             Self::Ext4 => "ext4",
             Self::Btrfs => "btrfs",
             Self::Xfs => "xfs",
-            Self::F2fs => "f2fs"
+            Self::F2fs => "f2fs",
+            Self::Zfs => "zfs"
         }
     }
 }
@@ -841,24 +944,24 @@ impl Bootloader {
 
     /// The bootloader a new system gets unless one is chosen: the
     /// profile's (`preferred`) when it can boot this machine (`uefi`) and
-    /// disk, otherwise systemd-boot on UEFI and GRUB on BIOS. GRUB cannot
-    /// read the `/boot` inside an `encrypted` disk, which gets systemd-boot
-    /// (UEFI) or Limine (BIOS) instead.
+    /// disk, otherwise systemd-boot on UEFI and GRUB on BIOS. When GRUB
+    /// cannot read the `/boot` inside `/` (`hidden_boot`: an encrypted disk,
+    /// or ZFS), it gets systemd-boot (UEFI) or Limine (BIOS) instead.
     #[must_use]
     pub fn default_for(
         preferred: Option<Self>,
         uefi: bool,
-        encrypted: bool
+        hidden_boot: bool
     ) -> Self {
         let fits = |kind: Self| match kind {
             Self::SystemdBoot => uefi,
-            Self::Grub => !encrypted,
+            Self::Grub => !hidden_boot,
             Self::Limine => true
         };
         match preferred {
             Some(kind) if fits(kind) => kind,
             _ if uefi => Self::SystemdBoot,
-            _ if encrypted => Self::Limine,
+            _ if hidden_boot => Self::Limine,
             _ => Self::Grub
         }
     }
@@ -1131,15 +1234,17 @@ impl InstallConfig {
         distro: &Distro,
         uefi: bool
     ) -> BootloaderConfig {
-        let encrypted = match &self.disk {
-            Some(DiskConfig::WholeDisk(d) | DiskConfig::Beside(d)) => d.encrypt,
+        let hidden_boot = match &self.disk {
+            Some(DiskConfig::WholeDisk(d) | DiskConfig::Beside(d)) => {
+                d.hides_boot_from_grub()
+            }
             Some(DiskConfig::Manual(m)) => m.encrypt,
             Some(DiskConfig::PreMounted) | None => false
         };
         let kind = Bootloader::default_for(
             distro.profile(&self.profile).and_then(|p| p.bootloader),
             uefi,
-            encrypted
+            hidden_boot
         );
         BootloaderConfig {
             kind,
@@ -1283,6 +1388,33 @@ impl InstallConfig {
                             .to_string()
                     );
                 }
+                if disk.filesystem == Filesystem::Zfs {
+                    if !distro.features.contains_key("zfs") {
+                        problems.push(format!(
+                            "{} does not support ZFS (its definition has no \
+                             'zfs' feature)",
+                            distro.name
+                        ));
+                    }
+                    if self
+                        .bootloader
+                        .as_ref()
+                        .is_some_and(|b| b.kind == Bootloader::Grub)
+                    {
+                        problems.push(
+                            "ZFS needs systemd-boot or Limine: GRUB cannot \
+                             read /boot from it"
+                                .to_string()
+                        );
+                    }
+                    if self.has_swap_file() {
+                        problems.push(
+                            "ZFS has no swap files: use zram without \
+                             hibernation, or no swap"
+                                .to_string()
+                        );
+                    }
+                }
                 if disk.opal.is_some() {
                     if !disk.encrypt {
                         problems.push(
@@ -1312,7 +1444,7 @@ impl InstallConfig {
                     }
                 }
                 if disk.separate_home
-                    && disk.filesystem != Filesystem::Btrfs
+                    && !disk.filesystem.divides_itself()
                     && disk.root_size_gib < 8
                 {
                     problems.push(
@@ -2080,6 +2212,48 @@ mod tests {
             config.problems(&credentials, &distro, true),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn zfs_is_kept_from_what_it_cannot_do() {
+        let mut distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.filesystem = Filesystem::Zfs;
+            d.encrypt = false;
+        }
+        config.bootloader = Some(config.default_bootloader(&distro, false));
+        assert_eq!(
+            config.bootloader.as_ref().map(|b| b.kind),
+            Some(Bootloader::Limine)
+        );
+        assert_eq!(
+            config.problems(&credentials, &distro, false),
+            Vec::<String>::new()
+        );
+        if let Some(b) = &mut config.bootloader {
+            b.kind = Bootloader::Grub;
+        }
+        config.swap = Swap::File;
+        if let Some(DiskConfig::WholeDisk(d)) = &mut config.disk {
+            d.lvm = true;
+            d.home_disk = Some("/dev/vdz".to_string());
+            d.raid = Some(RaidLevel::Raid1);
+            d.raid_disks = vec!["/dev/vdy".to_string()];
+        }
+        distro.features.remove("zfs");
+        assert!(!Filesystem::offered(&distro).contains(&Filesystem::Zfs));
+        let all = config.problems(&credentials, &distro, false).join("\n");
+        for part in [
+            "GRUB cannot",
+            "no swap files",
+            "on LVM",
+            "same pool",
+            "a ZFS mirror",
+            "does not support ZFS"
+        ] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
     }
 
     #[test]

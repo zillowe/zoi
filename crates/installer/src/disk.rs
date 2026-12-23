@@ -276,8 +276,8 @@ pub struct LuksVolume {
 pub struct Layout {
     /// The filesystems, `/` first.
     pub filesystems: Vec<MountedFs>,
-    /// The root filesystem's device for `root=` (`UUID=...` or
-    /// `/dev/mapper/root`).
+    /// The root filesystem's device for `root=` (`UUID=...`,
+    /// `/dev/mapper/root` or `ZFS=<dataset>`).
     pub root_device: String,
     /// The root filesystem type.
     pub root_fstype: String,
@@ -471,8 +471,7 @@ pub fn partition_plan(
 ) -> PartitionPlan {
     let mut script = String::from("label: gpt\n");
     let mut partitions: Vec<PlannedPartition> = Vec::new();
-    let separate_home =
-        disk.separate_home && disk.filesystem != Filesystem::Btrfs;
+    let separate_home = disk.separate_home && !disk.filesystem.divides_itself();
     let mut add = |script: &mut String,
                    size_mib: Option<u64>,
                    kind: &str,
@@ -611,6 +610,9 @@ pub(crate) fn mkfs(
         Filesystem::F2fs => {
             runner.run("mkfs.f2fs", &["-f", "-l", label, device])
         }
+        Filesystem::Zfs => Err(anyhow!(
+            "ZFS is only for a disk the installer lays out itself"
+        ))
     }
 }
 
@@ -772,8 +774,7 @@ fn logical_volumes(
 ) -> Result<(String, Option<String>)> {
     runner.run("pvcreate", &["--yes", pv])?;
     runner.run("vgcreate", &["--yes", VOLUME_GROUP, pv])?;
-    let separate_home =
-        disk.separate_home && disk.filesystem != Filesystem::Btrfs;
+    let separate_home = disk.separate_home && !disk.filesystem.divides_itself();
     let root_device = format!("/dev/{VOLUME_GROUP}/root");
     let home_device = format!("/dev/{VOLUME_GROUP}/home");
     if disk.lvm_thin {
@@ -1021,7 +1022,7 @@ pub struct Prepared {
     /// What holds `/`: a partition, or a RAID array (encrypted, or made a
     /// physical volume, as the disk configuration says).
     pub root: String,
-    /// More devices of a btrfs RAID1 `/` (each encrypted alike).
+    /// More devices of a btrfs RAID1 or ZFS mirror (each encrypted alike).
     pub root_members: Vec<String>,
     /// What holds a separate `/home`, if any (a partition, an array, or a
     /// disk of its own).
@@ -1076,7 +1077,7 @@ pub fn format_and_mount(
     if passphrase.is_some() {
         layout.unlock = disk.unlock;
     }
-    // A btrfs RAID1's other devices, encrypted alike.
+    // A btrfs RAID1's or ZFS mirror's other devices, encrypted alike.
     let mut root_members = Vec::new();
     for (i, member) in prepared.root_members.iter().enumerate() {
         root_members.push(match passphrase {
@@ -1112,7 +1113,10 @@ pub fn format_and_mount(
         (None, _) => lvm_home
     };
 
-    if root_members.is_empty() {
+    let zfs = disk.filesystem == Filesystem::Zfs;
+    if zfs {
+        // The pool is made and mounted in one go, below.
+    } else if root_members.is_empty() {
         mkfs(runner, disk.filesystem, "root", &root_device)?;
     } else {
         // btrfs mirrors data and metadata across the devices itself.
@@ -1134,19 +1138,28 @@ pub fn format_and_mount(
     }
 
     let fs_name = disk.filesystem.name().to_string();
-    let root_uuid = uuid_of(runner, &root_device)?;
     // An encrypted root is named by its mapper device (the initramfs
-    // creates it), a plain one by its filesystem UUID.
-    let root_ref = if passphrase.is_some() {
+    // creates it), a plain one by its filesystem UUID; ZFS by its dataset.
+    let root_ref = if zfs || passphrase.is_some() {
         root_device.clone()
     } else {
-        format!("UUID={root_uuid}")
+        format!("UUID={}", uuid_of(runner, &root_device)?)
     };
     layout.root_device.clone_from(&root_ref);
     layout.root_fstype.clone_from(&fs_name);
 
     runner.stage(&format!("Mounting at {target_str}"));
-    if disk.filesystem == Filesystem::Btrfs {
+    if zfs {
+        let mut devices = vec![root_device.as_str()];
+        devices.extend(root_members.iter().map(String::as_str));
+        crate::zfs::create(
+            runner,
+            &devices,
+            disk.compress,
+            target,
+            &mut layout
+        )?;
+    } else if disk.filesystem == Filesystem::Btrfs {
         mount_btrfs_subvolumes(
             runner,
             &BtrfsRoot {
@@ -1433,7 +1446,11 @@ pub fn parse_mounted(
             source.to_string()
         };
         if inside == "/" {
-            layout.root_device.clone_from(&device);
+            layout.root_device = if mount.fstype == "zfs" {
+                format!("ZFS={source}")
+            } else {
+                device.clone()
+            };
             layout.root_fstype.clone_from(&mount.fstype);
             layout.root_subvolume = mount
                 .options

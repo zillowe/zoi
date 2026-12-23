@@ -26,7 +26,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
-use crate::config::{Bootloader, Filesystem, WholeDisk};
+use crate::config::{Bootloader, WholeDisk};
 use crate::disk::{
     MIN_HOME_GIB, MIN_ROOT_GIB, OtherLoader, PartitionRole, PlannedPartition
 };
@@ -304,8 +304,7 @@ pub fn plan(
         );
     }
 
-    let separate_home =
-        disk.separate_home && disk.filesystem != Filesystem::Btrfs;
+    let separate_home = disk.separate_home && !disk.filesystem.divides_itself();
     let lvm = disk.lvm;
     // The fixed sizes, then what takes the rest.
     let mut wanted: Vec<(Option<u64>, PartitionRole, uuid::Uuid, &str)> =
@@ -787,7 +786,7 @@ pub fn set_up(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Unlock;
+    use crate::config::{Filesystem, Unlock};
 
     /// A 512 GiB disk with Windows: a 100 MiB ESP, the MSR, Windows
     /// (200 GiB), its recovery partition, and free space after.

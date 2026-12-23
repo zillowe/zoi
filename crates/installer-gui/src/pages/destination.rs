@@ -343,19 +343,9 @@ impl Installer {
         cx: &mut Context<Self>
     ) {
         let ui = DiskUi::from_config(self.config.disk.as_ref());
-        let filesystems = Filesystem::ALL
+        let filesystems = Filesystem::offered(self.distro())
             .iter()
-            .map(|f| {
-                (
-                    f.name().to_string(),
-                    match f {
-                        Filesystem::Btrfs => "btrfs (subvolumes, compression, \
-                                              snapshots)"
-                            .to_string(),
-                        other => other.name().to_string()
-                    }
-                )
-            })
+            .map(|f| (f.name().to_string(), f.label().to_string()))
             .collect();
         self.choice(
             "filesystem",
@@ -424,8 +414,10 @@ impl Installer {
         let home = ui.home_disk.clone().unwrap_or_default();
         self.choice("home-disk", others, &home, false, window, cx);
         let level = ui.raid.map(|l| format!("{l:?}")).unwrap_or_default();
+        // ZFS has only one, which is not asked for.
         let levels = RaidLevel::ALL
             .iter()
+            .filter(|l| **l != RaidLevel::ZfsMirror)
             .map(|l| (format!("{l:?}"), l.label().to_string()))
             .collect();
         self.choice("raid-level", levels, &level, false, window, cx);
@@ -469,18 +461,25 @@ impl Installer {
         value: &str,
         cx: &mut Context<Self>
     ) {
+        let offered = Filesystem::offered(self.distro());
         let Some(draft) = &mut self.draft else { return };
         let ui = &mut draft.disk;
         match key {
             "filesystem" => {
-                if let Some(f) =
-                    Filesystem::ALL.iter().find(|f| f.name() == value)
+                if let Some(f) = offered.into_iter().find(|f| f.name() == value)
                 {
-                    ui.filesystem = *f;
-                    if *f == Filesystem::Btrfs {
+                    ui.filesystem = f;
+                    if f.divides_itself() {
                         ui.separate_home = false;
-                    } else if ui.raid == Some(RaidLevel::BtrfsRaid1) {
+                    }
+                    if ui
+                        .raid
+                        .is_some_and(|l| !RaidLevel::offered(f).contains(&l))
+                    {
                         ui.raid = None;
+                    }
+                    if f == Filesystem::Zfs && ui.more == More::Home {
+                        ui.more = More::One;
                     }
                 }
             }
@@ -1256,6 +1255,7 @@ impl Installer {
         cx: &mut Context<Self>
     ) -> AnyElement {
         let btrfs = ui.filesystem == Filesystem::Btrfs;
+        let zfs = ui.filesystem == Filesystem::Zfs;
         let separate = ui.separate_home;
         let filesystem_panel = panel()
             .flex_1()
@@ -1280,7 +1280,17 @@ impl Installer {
                         )))
                 )
             })
-            .when(!btrfs, |p| {
+            .when(zfs, |p| {
+                p.child(div().w(px(130.)).child(field(
+                    "Compression",
+                    self.select_field("compression")
+                )))
+                .child(hint(
+                    "A pool with /home, logs and caches apart from /. No swap \
+                     file or hibernation, and not with GRUB."
+                ))
+            })
+            .when(!ui.filesystem.divides_itself(), |p| {
                 p.child(
                     check_row(
                         "separate-home",
@@ -1435,7 +1445,8 @@ impl Installer {
                 cx
             ),
         ];
-        if !ui.separate_home {
+        let zfs = ui.filesystem == Filesystem::Zfs;
+        if !ui.separate_home && !zfs {
             cards.push(more_card(
                 "more-home",
                 More::Home,
@@ -1485,8 +1496,15 @@ impl Installer {
                 .collect();
             body = body
                 .child(label("The other disks of the RAID set"))
-                .children(checks)
-                .child(div().w(px(380.)).child(field(
+                .children(checks);
+            body = if zfs {
+                body.child(hint(format!(
+                    "{} disks in a ZFS mirror: each holds a copy of \
+                     everything.",
+                    ui.raid_disks.len() + 1
+                )))
+            } else {
+                body.child(div().w(px(380.)).child(field(
                     "RAID level",
                     self.select_field("raid-level")
                 )))
@@ -1494,7 +1512,8 @@ impl Installer {
                     "{} disks; RAID4 and RAID5 take three or more, RAID6 and \
                      RAID10 four, btrfs RAID1 needs btrfs.",
                     ui.raid_disks.len() + 1
-                )));
+                )))
+            };
         }
         if ui.more == More::Home && !others.is_empty() {
             body = body.child(div().w(px(380.)).child(field(
@@ -1502,7 +1521,10 @@ impl Installer {
                 self.select_field("home-disk")
             )));
         }
-        if self.options.advanced && ui.raid != Some(RaidLevel::BtrfsRaid1) {
+        if self.options.advanced
+            && !zfs
+            && ui.raid != Some(RaidLevel::BtrfsRaid1)
+        {
             body = body.child(
                 check_row(
                     "lvm",
@@ -1795,7 +1817,7 @@ impl Installer {
                         .and_then(|d| self.distro().profile(&d.config.profile))
                         .and_then(|p| p.bootloader),
                     self.facts.uefi,
-                    ui.encrypt
+                    ui.encrypt || ui.filesystem == Filesystem::Zfs
                 )
             });
         let whole = self.whole_disk_of(ui, 40);
@@ -1901,21 +1923,20 @@ impl Installer {
     /// The whole-disk options the page's choices make, `/` being
     /// `root_size_gib` beside a separate `/home`.
     fn whole_disk_of(&self, ui: &DiskUi, root_size_gib: u64) -> WholeDisk {
+        let zfs = ui.filesystem == Filesystem::Zfs;
+        let lvm = ui.lvm
+            && !zfs
+            && self.options.advanced
+            && ui.raid != Some(RaidLevel::BtrfsRaid1);
         WholeDisk {
             device: ui.device.clone().unwrap_or_default(),
             filesystem: ui.filesystem,
-            separate_home: ui.separate_home
-                && ui.filesystem != Filesystem::Btrfs,
+            separate_home: ui.separate_home && !ui.filesystem.divides_itself(),
             root_size_gib,
             encrypt: ui.encrypt,
             compress: ui.compress,
-            lvm: ui.lvm
-                && self.options.advanced
-                && ui.raid != Some(RaidLevel::BtrfsRaid1),
-            lvm_thin: ui.lvm
-                && ui.lvm_thin
-                && self.options.advanced
-                && ui.raid != Some(RaidLevel::BtrfsRaid1),
+            lvm,
+            lvm_thin: lvm && ui.lvm_thin,
             opal: ui.opal.filter(|_| {
                 ui.encrypt && self.offers_opal(ui.device.as_deref())
             }),
@@ -1928,7 +1949,11 @@ impl Installer {
                 && ui.more == More::Raid
                 && !ui.raid_disks.is_empty()
             {
-                ui.raid
+                if zfs {
+                    Some(RaidLevel::ZfsMirror)
+                } else {
+                    ui.raid
+                }
             } else {
                 None
             },
@@ -2017,7 +2042,7 @@ impl Installer {
             return Ok(Some(Page::Manual));
         }
         let root_size =
-            if ui.separate_home && ui.filesystem != Filesystem::Btrfs {
+            if ui.separate_home && !ui.filesystem.divides_itself() {
                 self.value("root-size", cx).trim().parse::<u64>().map_err(
                     |_| "The size of / must be a number of GiB.".to_string()
                 )?
@@ -2099,14 +2124,14 @@ impl Installer {
                 .or(draft.config.snapshots);
         }
         let beside = ui.mode == DiskMode::Beside;
-        let encrypt = whole.encrypt;
+        let hidden_boot = whole.hides_boot_from_grub();
         draft.config.disk = Some(if beside {
             DiskConfig::Beside(whole)
         } else {
             DiskConfig::WholeDisk(whole)
         });
-        // GRUB cannot read an encrypted /boot.
-        if encrypt
+        // GRUB cannot read an encrypted /boot, or one on ZFS.
+        if hidden_boot
             && draft
                 .config
                 .bootloader

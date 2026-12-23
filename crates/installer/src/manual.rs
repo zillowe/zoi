@@ -319,9 +319,10 @@ pub fn prefill(details: &DiskDetails, bootloader: Bootloader) -> ManualLayout {
         } else {
             continue;
         };
-        let filesystem = mount
-            .takes_filesystem()
-            .then(|| known_filesystem(fstype).unwrap_or(Filesystem::Ext4));
+        let filesystem = mount.takes_filesystem().then(|| {
+            known_filesystem(fstype)
+                .unwrap_or_else(|| Filesystem::suggested(mount))
+        });
         let format = match mount {
             ManualMount::Root => true,
             ManualMount::Swap => fstype != "swap",

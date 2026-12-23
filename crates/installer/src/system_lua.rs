@@ -189,6 +189,16 @@ pub fn services(
     if layout.root_fstype == "btrfs" {
         add_all(&mut list, ["btrfs-scrub@-.timer".to_string()]);
     }
+    // The same for a ZFS pool, and the daemon that reports its errors.
+    if layout.root_fstype == "zfs" {
+        add_all(
+            &mut list,
+            [
+                "zfs-zed.service".to_string(),
+                format!("zfs-scrub-monthly@{}.timer", crate::zfs::POOL)
+            ]
+        );
+    }
     match &config.network {
         Network::Networkd | Network::Static(_) if extras.wifi => {
             add_all(&mut list, ["iwd.service".to_string()]);

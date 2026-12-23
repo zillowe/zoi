@@ -48,6 +48,17 @@ pub fn system_root() -> PathBuf {
     zoi_core::sysroot::get_sysroot().unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Whether the kernel command line `cmdline` started a live system: one
+/// dracut's `dmsquash-live` or `livenet` found, in an image it cannot
+/// change.
+fn starts_live_system(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|word| {
+        word == "rd.live.image"
+            || word.starts_with("rd.live.image=")
+            || word.starts_with("root=live:")
+    })
+}
+
 /// A kernel discovered on the filesystem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelImage {
@@ -1318,6 +1329,19 @@ pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
         return Ok(SyncReport::default());
     }
     let root = system_root();
+    // A live system starts from its medium: it has no initramfs or boot menu
+    // to update, and modules added to it only have to be found.
+    if root == Path::new("/")
+        && std::fs::read_to_string("/proc/cmdline")
+            .is_ok_and(|c| starts_live_system(&c))
+    {
+        let versions = installed_versions(&root)?;
+        run_depmod(&root, &versions)?;
+        return Ok(SyncReport {
+            depmod_rebuilt: versions,
+            ..SyncReport::default()
+        });
+    }
     let boot = configured_boot(&root);
     if kernel {
         return regenerate_all_in(&root, &boot);
@@ -2091,6 +2115,15 @@ mod tests {
 
         let kernels = discover_kernels(root.path()).expect("kernels");
         assert_eq!(kernels.len(), 0, "kernels: {kernels:?}");
+    }
+
+    #[test]
+    fn live_systems_are_told_by_their_command_line() {
+        assert!(starts_live_system(
+            "BOOT_IMAGE=/boot/vmlinuz root=live:CDLABEL=PARLEX quiet"
+        ));
+        assert!(starts_live_system("root=/dev/sr0 rd.live.image"));
+        assert!(!starts_live_system("root=UUID=1 rd.live.check=0 rw"));
     }
 
     #[test]

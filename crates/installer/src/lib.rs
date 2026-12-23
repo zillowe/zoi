@@ -78,3 +78,5 @@ pub mod system_lua;
 pub mod tui;
 /// A newer installer from a USB stick.
 pub mod updates;
+/// `/` on ZFS.
+pub mod zfs;

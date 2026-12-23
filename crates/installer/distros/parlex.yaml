@@ -220,7 +220,7 @@ kernels:
 default_kernel: linux
 
 # The packages a choice in the installer needs. Keys the installer knows:
-# ext4, btrfs, xfs, f2fs, vfat, luks, lvm, lvm-thin, mdadm, iscsi, nvme, tpm2, fido2, uki, zram, wifi,
+# ext4, btrfs, xfs, f2fs, zfs, vfat, luks, lvm, lvm-thin, mdadm, iscsi, nvme, tpm2, fido2, uki, zram, wifi,
 # networkmanager, grub, grub-efi, systemd-boot, limine, sudo, ssh, secureboot,
 # apparmor, domain.
 features:
@@ -228,6 +228,8 @@ features:
   btrfs: ["@core/btrfs-progs"]
   xfs: ["@core/xfsprogs"]
   f2fs: ["@core/f2fs-tools"]
+  # The kernel modules are for @core/linux only.
+  zfs: ["@extra/zfs", "@core/linux:zfs"]
   vfat: ["@core/dosfstools"]
   luks: ["@core/cryptsetup"]
   lvm: ["@core/lvm2"]

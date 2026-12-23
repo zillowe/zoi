@@ -11665,6 +11665,7 @@ dependencies = [
  "uuid",
  "yaml_serde",
  "zoi-core",
+ "zoi-resolver",
  "zoi-system",
 ]
 

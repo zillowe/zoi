@@ -220,7 +220,7 @@ impl Installer {
                     Filesystem::ALL
                         .into_iter()
                         .find(|f| f.name() == fstype)
-                        .unwrap_or(Filesystem::Ext4)
+                        .unwrap_or_else(|| Filesystem::suggested(mount))
                 });
                 // Formatting is chosen below; a partition without a
                 // filesystem has to be.

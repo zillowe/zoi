@@ -125,6 +125,7 @@ pub fn machine() -> Machine {
         memory_kib: 16 << 20,
         volume_groups: Vec::new(),
         tpm2: true,
+        zfs: true,
         secure_boot: SecureBootState::SetupMode,
         details: None
     }

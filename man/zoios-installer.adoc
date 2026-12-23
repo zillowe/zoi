@@ -60,8 +60,10 @@ _/mnt_, an installation:
   _/home_ when it is separate. _/_ (and _/home_) can be LUKS2 volumes. The
   filesystem is ext4, btrfs (with subvolumes for _/_, _/home_,
   _/var/log_, _/var/cache_ and _/.snapshots_, compressed with zstd unless
-  turned off, laid out for Zoi's snapshots of _/_), XFS or
-  F2FS. Or, on a UEFI machine, the new system goes beside the systems
+  turned off, laid out for Zoi's snapshots of _/_), XFS,
+  F2FS or ZFS (a pool named *zoios* with the datasets *root*, *home*, *log*
+  and *cache*, not with GRUB, LVM or a swap file; ZFS is
+  first installed into the live system; since Zoi 1.40.0). Or, on a UEFI machine, the new system goes beside the systems
   already on a GPT disk (*beside*, dual boot): its partitions are added to
   the disk's largest free space with *sfdisk --append*, and no existing
   partition is formatted or moved. One of them (NTFS, ext4 or btrfs) can be
@@ -207,13 +209,13 @@ When the installation fails, the target is left mounted to look at.
   profile that has no login screen).
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
-"ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
+"ext4|btrfs|xfs|f2fs|zfs", "separate_home": false, "root_size_gib": 40,
 "encrypt": false, "opal": null, "compress": true, "lvm": false, "lvm_thin": false, "raid": null,
 "raid_disks": [], "home_disk": null}`, `{"mode": "beside",
 ...}` with the same fields and *shrink* (optional: `{"partition":
 "PARTUUID=...", "size_gib": 200}`, a partition to shrink to that size first), `{"mode": "manual", ...}` (see *Partitioning
 manually*), or `{"mode": "pre_mounted"}`; *compress* (default true) mounts btrfs with
-`compress=zstd`. With *lvm*, one partition fills the rest of the disk as an
+`compress=zstd` and gives ZFS `compression=zstd`. With *lvm*, one partition fills the rest of the disk as an
 LVM physical volume (inside LUKS when encrypted, as *cryptlvm*) in the
 volume group *zoios*, with the logical volumes *root* and, for a separate
 _/home_, *home*; the kernel command line gets *rd.lvm.lv=zoios/root*.
@@ -222,7 +224,7 @@ together larger than it.
 *opal* (*with-software* or *only*, with *encrypt*) has a drive that encrypts
 itself (TCG OPAL) do so too, or alone; the passphrase becomes the drive's
 administrator password as well.
-*raid* (*raid1*, *raid5*, *raid6*, *raid10*, *raid0*, *raid4* or *btrfs-raid1*) makes *device* and
+*raid* (*raid1*, *raid5*, *raid6*, *raid10*, *raid0*, *raid4*, *btrfs-raid1* or *zfs-mirror*) makes *device* and
 *raid_disks* one: each is erased and laid out alike. With mdadm levels
 (*raid4* and *raid5* take three disks or more, *raid6* and *raid10* four), the partitions for _/_ (and a separate
 _/home_) become the arrays _/dev/md/root_ (and _/dev/md/home_), with LUKS
@@ -230,7 +232,7 @@ and LVM on top as chosen; the new system gets _/etc/mdadm.conf_ and
 *rd.md.uuid=* for each array, as dracut assembles only those it is told
 about. *btrfs-raid1* (btrfs only, not with LVM) lets btrfs mirror data and
 metadata across the disks' root partitions, each its own LUKS volume when
-encrypted. On BIOS, GRUB goes on every disk of the set; on UEFI only the
+encrypted; *zfs-mirror* is the same for ZFS, and its only level. On BIOS, GRUB goes on every disk of the set; on UEFI only the
 first disk's EFI system partition is used, the others get an empty one to
 copy it to. *home_disk* erases another disk and puts _/home_ on it (one
 partition, the same filesystem and encryption; not with *separate_home*).
@@ -471,7 +473,7 @@ definition. Its keys:
   The kernel chosen unless another is picked (else the first).
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
-  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *iscsi*, *nvme*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
+  *xfs*, *f2fs*, *zfs* (ZFS is only offered with it), *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *iscsi*, *nvme*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh* (installed when
   *sshd.service* is enabled), *secureboot* (sbctl and a signing tool),
   *apparmor* (AppArmor and its profiles).

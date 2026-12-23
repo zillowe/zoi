@@ -12,7 +12,9 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Window, px,
     size
 };
-use zoios_installer::config::{Credentials, DiskConfig, InstallConfig};
+use zoios_installer::config::{
+    Credentials, DiskConfig, Filesystem, InstallConfig
+};
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
 use zoios_installer_gui::pages::progress::Progress;
@@ -547,6 +549,19 @@ fn run(dir: PathBuf) {
         |i, window, cx| {
             i.open_page(Page::Destination, window, cx);
             i.find_shrinkable(window, cx);
+        }
+    );
+    let mut zfs = config.clone();
+    if let Some(DiskConfig::WholeDisk(whole)) = &mut zfs.disk {
+        whole.filesystem = Filesystem::Zfs;
+    }
+    shots.shot(
+        "28c-destination-zfs",
+        options(distro.clone()),
+        zfs,
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Destination, window, cx);
         }
     );
     let mut not_root = options(distro.clone());

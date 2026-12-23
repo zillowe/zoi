@@ -805,7 +805,7 @@ fn choose_more_disks(
         "No: only this disk".to_string(),
         "RAID across this disk and others (all erased)".to_string(),
     ];
-    if !separate_home {
+    if !separate_home && filesystem != Filesystem::Zfs {
         options.push("/home on another disk (erased)".to_string());
     }
     let Some(choice) = select(screen, "More disks?", "", &options, 0)? else {
@@ -841,13 +841,9 @@ fn choose_more_disks(
                 return Ok(Some((None, Vec::new(), None)));
             }
             let count = picked.len() + 1;
-            let levels: Vec<RaidLevel> = RaidLevel::ALL
+            let levels: Vec<RaidLevel> = RaidLevel::offered(filesystem)
                 .into_iter()
                 .filter(|l| count >= l.min_disks())
-                .filter(|l| {
-                    *l != RaidLevel::BtrfsRaid1
-                        || filesystem == Filesystem::Btrfs
-                })
                 .collect();
             let names: Vec<String> =
                 levels.iter().map(|l| l.label().to_string()).collect();
@@ -1185,8 +1181,7 @@ impl Guided<'_> {
                             ", {}",
                             r.label()
                         )),
-                        if d.separate_home && d.filesystem != Filesystem::Btrfs
-                        {
+                        if d.separate_home && !d.filesystem.divides_itself() {
                             format!(", / {} GiB + /home", d.root_size_gib)
                         } else if let Some(home) = &d.home_disk {
                             format!(", /home on {home}")
@@ -2257,23 +2252,16 @@ impl Guided<'_> {
         } else {
             None
         };
-        let fs_names: Vec<String> = Filesystem::ALL
-            .iter()
-            .map(|f| match f {
-                Filesystem::Btrfs => {
-                    "btrfs (subvolumes, compression, snapshots)".to_string()
-                }
-                other => other.name().to_string()
-            })
-            .collect();
+        let offered = Filesystem::offered(self.distro);
+        let fs_names: Vec<String> =
+            offered.iter().map(|f| f.label().to_string()).collect();
         let Some(f) = select(screen, "Filesystem", "", &fs_names, 0)? else {
             return Ok(());
         };
-        let filesystem =
-            Filesystem::ALL.get(f).copied().unwrap_or(Filesystem::Ext4);
+        let filesystem = offered.get(f).copied().unwrap_or(Filesystem::Btrfs);
         let mut separate_home = false;
         let mut root_size_gib = 40;
-        if filesystem != Filesystem::Btrfs
+        if !filesystem.divides_itself()
             && confirm(screen, "A separate /home partition?")?
         {
             separate_home = true;
@@ -2289,15 +2277,17 @@ impl Guided<'_> {
             }
         }
         let mut compress = true;
-        if filesystem == Filesystem::Btrfs {
+        if filesystem.divides_itself() {
             let options = [
                 "zstd compression (less written, often faster)".to_string(),
                 "No compression".to_string()
             ];
-            match select(screen, "btrfs compression", "", &options, 0)? {
+            match select(screen, "Compression", "", &options, 0)? {
                 Some(i) => compress = i == 0,
                 None => return Ok(())
             }
+        }
+        if filesystem == Filesystem::Btrfs {
             self.edit_snapshots(screen)?;
         }
         let others: Vec<&disk::Disk> =
@@ -2313,7 +2303,8 @@ impl Guided<'_> {
         } else {
             (None, Vec::new(), None)
         };
-        let lvm = raid != Some(RaidLevel::BtrfsRaid1)
+        let lvm = raid.is_none_or(RaidLevel::is_md)
+            && filesystem != Filesystem::Zfs
             && self.advanced
             && confirm(
                 screen,
@@ -2883,6 +2874,10 @@ impl Guided<'_> {
             let current = Filesystem::ALL
                 .iter()
                 .position(|f| f.name() == fstype)
+                .or_else(|| {
+                    let suggested = Filesystem::suggested(mount);
+                    Filesystem::ALL.iter().position(|f| *f == suggested)
+                })
                 .unwrap_or(0);
             let Some(f) = select(screen, "Filesystem", "", &names, current)?
             else {
