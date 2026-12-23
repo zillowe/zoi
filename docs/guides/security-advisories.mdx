@@ -58,7 +58,11 @@ We encourage researchers and users to report security issues in Zoi packages.
 
 1. **Prepare the Advisory:** Create a new `.sec.yaml` file in the package's directory. Use `ZSA-YYYY-TEMP.sec.yaml` as a temporary filename.
 2. **Submit a Merge Request:** Open a Merge Request to the [Zoidberg repository](https://gitlab.com/zillowe/zillwen/zusty/zoidberg) on GitLab.
-3. **Automated ID Assignment:** Upon submission, our CI system will automatically assign a unique Zoi Security Advisory (ZSA) ID and rename your file (e.g. `ZSA-2026-D0043.sec.yaml`).
+3. **Automated ID Assignment:** Once it is merged, our CI system assigns a unique Zoi Security Advisory (ZSA) ID and renames your file (e.g. `ZSA-2026-D0043.sec.yaml`).
+
+Zoidberg's CI also looks for advisories itself: it regularly checks the current version of every package against public databases (OSV.dev, Alpine Linux, Debian, CISA) and lists what the registry lacks in the "Security Advisories Dashboard" [issue](https://gitlab.com/zillowe/zillwen/zusty/zoidberg/-/issues). A maintainer picks from there what is added.
+
+The advisories in the registry can be searched on [the website](/zds/zoidberg/advisories).
 
 ### Advisory Schema
 

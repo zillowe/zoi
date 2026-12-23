@@ -199,7 +199,7 @@ These files define the security advisories and vulnerabilities affecting package
 ```yaml
 id: "ZSA-2026-C0042"
 package: "curl"
-sub_packages: ["libcurl"]
+sub_package: "libcurl"
 summary: "Buffer overflow in curl"
 severity: "high"
 cvss: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
@@ -214,7 +214,7 @@ references:
 
 - **`id`** (String): The unique advisory identifier.
 - **`package`** (String): The name of the affected package.
-- **`sub_packages`** (List of Strings, Optional): The specific sub-packages affected.
+- **`sub_package`** (String, Optional): The specific sub-package affected.
 - **`summary`** (String): A short summary of the vulnerability.
 - **`severity`** (String): The severity level (`low`, `medium`, `high`, `critical`).
 - **`cvss`** (String, Optional): The CVSS vector string.
