@@ -106,7 +106,10 @@ pub enum BootSubcommands {
     Once {
         /// Kernel version (6.12.1-1) or entry id (zoios-6.12.1-1)
         entry: String
-    }
+    },
+    /// Make the running kernel the default if it was on trial (Limine).
+    /// zoi-limine-boot-success.service runs it at boot
+    Confirm
 }
 
 /// Commands for UEFI Secure Boot.
@@ -1198,6 +1201,36 @@ fn run_boot(command: BootSubcommands) -> Result<()> {
             )?;
             println!("{} {done}", "Success:".green());
         }
+        BootSubcommands::Confirm => confirm_boot(&root)?
+    }
+    Ok(())
+}
+
+/// `zoi system boot confirm`: ends a new kernel's trial with Limine.
+///
+/// # Errors
+///
+/// Returns an error if the machine did not boot with UEFI, or the default
+/// entry cannot be changed.
+fn confirm_boot(root: &std::path::Path) -> Result<()> {
+    use zoi_system::limine::{LoaderVariables, Trial, confirm, running_kernel};
+
+    let variables = LoaderVariables::of_this_machine().ok_or_else(|| {
+        anyhow!("only machines started with UEFI try a new kernel")
+    })?;
+    let running = running_kernel()
+        .ok_or_else(|| anyhow!("cannot tell which kernel is running"))?;
+    match confirm(root, &variables, &running)? {
+        Trial::None => println!("No kernel is on trial."),
+        Trial::Booted(version) => println!(
+            "{} {version} booted and is the default now.",
+            "Success:".green()
+        ),
+        Trial::Failed(version) => eprintln!(
+            "{} the new kernel {version} did not boot: {running} stays the \
+             default. 'zoi system boot once {version}' tries it again.",
+            "Warning:".yellow()
+        )
     }
     Ok(())
 }

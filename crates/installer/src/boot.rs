@@ -411,7 +411,7 @@ fn install_signed_grub(
 /// kernel images (GRUB chainloads them), and Limine's configuration is
 /// hashed and enrolled. systemd-boot counts the boots of each new entry
 /// (see [`zoi_system::boot::counted_name`]); with `menu_hidden` its menu,
-/// and GRUB's while boots succeed, is hidden.
+/// Limine's, and GRUB's while boots succeed, is hidden.
 ///
 /// # Errors
 ///
@@ -748,6 +748,13 @@ pub fn install(
                     "limine",
                     &["bios-install", &disk, &number]
                 )?;
+                if !runner.dry_run() {
+                    // Replaced again when the package changes.
+                    zoi_system::limine::record_current(
+                        target,
+                        &share.join("limine-bios.sys")
+                    )?;
+                }
                 boot_dir.join("limine/limine.conf")
             };
             if let Some(key) = signing {
@@ -762,16 +769,35 @@ pub fn install(
                     sign_boot_files(runner, target, key, Loader::Limine, None)?;
                 }
             }
+            // A reinstallation keeps the ESP: the old system's menu goes.
+            if config.is_file() && !runner.dry_run() {
+                std::fs::remove_file(&config).with_context(|| {
+                    format!("removing {}", config.display())
+                })?;
+            }
+            let limine = Limine::new(&config, Some(timeout))
+                .with_root(target)
+                .with_menu_hidden(menu_hidden)
+                .with_signing(signing.cloned());
             write_entries(
                 runner,
                 target,
                 distro,
                 kernel_params,
-                &Limine::new(&config, Some(timeout))
-                    .with_root(target)
-                    .with_signing(signing.cloned()),
+                &limine,
                 &config
             )?;
+            // The other systems' loaders on the shared ESP, after the
+            // kernels.
+            let others = crate::beside::limine_systems(&layout.other_systems);
+            if uefi && !others.is_empty() {
+                for (title, loader) in &others {
+                    runner.note(&format!("list {title} ({loader})"));
+                }
+                if !runner.dry_run() {
+                    limine.list_other_systems(&others)?;
+                }
+            }
         }
     }
     runner.log(&format!("bootloader installed in {target_str}"));
@@ -839,7 +865,8 @@ mod tests {
     }
 
     /// Beside Windows and Fedora on a shared ESP: systemd-boot on the ESP,
-    /// entries on XBOOTLDR, Fedora's loader listed; GRUB chainloads both.
+    /// entries on XBOOTLDR, Fedora's loader listed; GRUB and Limine
+    /// chainload both.
     #[test]
     fn a_shared_esp_lists_the_other_systems() {
         use crate::disk::{MountedFs, OtherLoader};
@@ -919,6 +946,32 @@ mod tests {
         let log = std::fs::read_to_string(dir.path().join("grub/install.log"))
             .expect("log");
         assert!(log.contains("etc/grub.d/30_zoios_other (755)"), "{log}");
+
+        boot.kind = Bootloader::Limine;
+        let mut runner = Runner::new(true, Some(&dir.path().join("limine")));
+        install(
+            &mut runner,
+            "zoi",
+            &target,
+            &boot,
+            &layout,
+            &distro,
+            "rw",
+            true,
+            None,
+            true
+        )
+        .expect("limine");
+        let log =
+            std::fs::read_to_string(dir.path().join("limine/install.log"))
+                .expect("log");
+        for step in [
+            "mnt/efi/EFI/limine/limine.conf",
+            "list Windows Boot Manager (/EFI/Microsoft/Boot/bootmgfw.efi)",
+            "list fedora (/EFI/fedora/shimx64.efi)"
+        ] {
+            assert!(log.contains(step), "{step}\n{log}");
+        }
     }
 
     #[test]

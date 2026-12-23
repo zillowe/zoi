@@ -1291,8 +1291,7 @@ impl Installer {
                         .and_then(|d| self.distro().profile(&d.config.profile))
                         .and_then(|p| p.bootloader),
                     self.facts.uefi,
-                    ui.encrypt,
-                    ui.mode == DiskMode::Beside
+                    ui.encrypt
                 )
             });
         let whole = self.whole_disk_of(ui, 40);
@@ -1566,16 +1565,6 @@ impl Installer {
         } else {
             DiskConfig::WholeDisk(whole)
         });
-        // Limine cannot share another system's ESP.
-        if beside
-            && draft
-                .config
-                .bootloader
-                .as_ref()
-                .is_some_and(|b| b.kind == Bootloader::Limine)
-        {
-            draft.config.bootloader = None;
-        }
         // GRUB cannot read an encrypted /boot.
         if encrypt
             && draft

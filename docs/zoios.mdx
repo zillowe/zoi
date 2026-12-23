@@ -151,7 +151,8 @@ sudo reboot
 Works on the boot entries of the running system (or of `--root`).
 
 - **`zoi system boot regenerate`**: runs the kernel pipeline again (module index, initramfs, one boot entry per kernel, signatures) for every installed kernel, with the bootloader `system.lua` configures. Use it after a transaction whose boot step failed (see [When the boot step fails](#updates)). Needs root.
-- **`zoi system boot once <entry>`**: makes only the next boot start `<entry>`, a kernel version as `zoi system list` and `/usr/lib/modules` name it (`6.12.1-1`), or an entry id (`zoios-6.12.1-1`, or a systemd-boot file such as `zoios-6.12.1-1.conf`). The boot after it starts the default again. With GRUB it sets `next_entry` in the GRUB environment file the boot state uses (`ZOI_GRUBENV`; see [Bootloaders and Kernels](#bootloaders-and-kernels)), which the boot that uses it clears; with systemd-boot it runs `bootctl set-oneshot`. Limine has no one-shot entry.
+- **`zoi system boot once <entry>`**: makes only the next boot start `<entry>`, a kernel version as `zoi system list` and `/usr/lib/modules` name it (`6.12.1-1`), or an entry id (`zoios-6.12.1-1`, or a systemd-boot file such as `zoios-6.12.1-1.conf`). The boot after it starts the default again. With GRUB it sets `next_entry` in the GRUB environment file the boot state uses (`ZOI_GRUBENV`; see [Bootloaders and Kernels](#bootloaders-and-kernels)), which the boot that uses it clears; with systemd-boot it runs `bootctl set-oneshot`, and with Limine on UEFI (since Zoi 1.40.0) it sets the EFI variable `LoaderEntryOneShot`. Limine on BIOS has no one-shot entry.
+- **`zoi system boot confirm`**: makes the running kernel the default if it was on trial with Limine (see [Bootloaders and Kernels](#bootloaders-and-kernels)). `zoi-limine-boot-success.service` runs it at boot; since Zoi 1.40.0.
 
 ```sh
 sudo zoi system boot regenerate
@@ -223,7 +224,7 @@ What it does (with the default target, `/mnt`):
 2. Writes the new system's `/etc/zoi/system.lua` from your answers (each user's groups: `wheel` for sudo, and any others you list, such as `video` or `docker`), with `kernel_params` naming the root filesystem (and the LUKS volumes to unlock), and the files packages do not provide: sudoers for `wheel`, zram swap (and `zswap.enabled=0` on the kernel command line, so pages are not compressed twice; or a swap file: `/swapfile`, or on btrfs `/swap/swapfile` in an `@swap` subvolume that snapshots leave out), network files, and the Wi-Fi networks iwd knows on the live system.
 3. Runs `zoi system distro build` into `/mnt`.
 4. With Secure Boot chosen, makes the new system's keys with sbctl (`sbctl create-keys`) and, when the firmware is in setup mode, enrolls them (`sbctl enroll-keys`, with Microsoft's certificates unless turned off).
-5. Generates the initramfs and installs the bootloader from inside the new system (with systemd-boot, optionally booting [unified kernel images](/docs/zds/zoi/guides/system-lua) that Zoi rebuilds on every update): systemd-boot (UEFI; the ESP is `/boot`), GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) or Limine (BIOS or UEFI; `/boot` is a FAT partition: the ESP, or on BIOS a FAT boot partition beside the BIOS boot partition Limine's `bios-install` uses). With Secure Boot everything is signed before it is installed: systemd-boot boots signed unified kernel images, GRUB is built standalone with a menu chainloading them, and Limine's configuration is hashed and enrolled (see [Secure Boot](#secure-boot)). Unless you choose one, the bootloader is the profile's: Parlex Linux's desktop profiles (`plasma`, `gnome`) use GRUB, with the Parlex GRUB theme, unless the disk is encrypted (then systemd-boot on UEFI and Limine on BIOS, as GRUB cannot read `/boot` inside it); the other profiles get systemd-boot on UEFI and GRUB on BIOS.
+5. Generates the initramfs and installs the bootloader from inside the new system (with systemd-boot, optionally booting [unified kernel images](/docs/zds/zoi/guides/system-lua) that Zoi rebuilds on every update): systemd-boot (UEFI; the ESP is `/boot`), GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) or Limine (BIOS or UEFI; `/boot` is a FAT partition: the ESP, or on BIOS a FAT boot partition beside the BIOS boot partition Limine's `bios-install` uses). With Secure Boot everything is signed before it is installed: systemd-boot boots signed unified kernel images, GRUB is built standalone with a menu chainloading them, and Limine's configuration is hashed and enrolled (see [Secure Boot](#secure-boot)). Unless you choose one, the bootloader is the profile's: Parlex Linux's desktop profiles (`plasma`, `gnome`) use Limine since Zoi 1.40.0 (GRUB before), with an encrypted disk too; the other profiles get systemd-boot on UEFI and, on BIOS, GRUB, or Limine when the disk is encrypted, as GRUB cannot read `/boot` inside it.
 6. Seals the LUKS volumes to the TPM2, when chosen: last, because PCR 7 measures the Secure Boot keys. When keys were just enrolled, PCR 7 only measures them from the next boot, so the seal is made at the first boot with Secure Boot on, by `zoios-tpm2-enroll.service` with a one-time key kept on the encrypted root and removed afterwards; until then the passphrase unlocks the disk.
 7. Runs the configuration's `custom_commands`, if any, inside the new system (`--advanced` offers them in the menu). Its `pre_commands` run in the live system before anything is changed.
 
@@ -324,7 +325,7 @@ Zoi's own releases do not ship it; distributions package it (see `PACKAGING.md`)
 
 ### Other ZoiOS distributions
 
-What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles (each with its packages, services, network, and optionally `kernel_params`, a list added to the kernel command line, `boot_menu: hidden`, and `bootloader`: `systemd-boot`, `grub` or `limine`, the default unless the user picks one; it yields when it cannot boot the machine, so systemd-boot needs UEFI, an encrypted disk gets systemd-boot or Limine instead of GRUB, and Limine is not used beside other systems; and `screenshots`, since Zoi 1.39.0 a list of `{image, caption}` with pictures of what the profile installs, WebP, PNG or JPEG files on the live system, which the graphical installer shows and enlarges on a click, leaving out files that do not exist), the kernels to choose from, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, and default answers. `zoios-installer` reads `--distro`, `/etc/zoios-installer/distro.yaml` or `/usr/share/zoios-installer/distro.yaml`, and otherwise uses the built-in Parlex Linux definition ([`crates/installer/distros/parlex.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/installer/distros/parlex.yaml)) as an example to start from.
+What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles (each with its packages, services, network, and optionally `kernel_params`, a list added to the kernel command line, `boot_menu: hidden`, and `bootloader`: `systemd-boot`, `grub` or `limine`, the default unless the user picks one; it yields when it cannot boot the machine, so systemd-boot needs UEFI, an encrypted disk gets systemd-boot or Limine instead of GRUB; and `screenshots`, since Zoi 1.39.0 a list of `{image, caption}` with pictures of what the profile installs, WebP, PNG or JPEG files on the live system, which the graphical installer shows and enlarges on a click, leaving out files that do not exist), the kernels to choose from, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, and default answers. `zoios-installer` reads `--distro`, `/etc/zoios-installer/distro.yaml` or `/usr/share/zoios-installer/distro.yaml`, and otherwise uses the built-in Parlex Linux definition ([`crates/installer/distros/parlex.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/installer/distros/parlex.yaml)) as an example to start from.
 
 ## Declarative Configuration
 
@@ -516,7 +517,7 @@ A snapshot is a read-only `/.snapshots/<n>/snapshot` with its record in `/.snaps
 
 Nothing is snapshotted on another filesystem, without `/.snapshots`, or while Zoi works on another root (`--root`, `zoi system distro build`).
 
-**Booting a snapshot.** Each kept snapshot gets a boot entry, listed after the kernels so a kernel stays the default: `zoios-snapshot-<n>.conf` for systemd-boot, a "snapshots" submenu in GRUB, a "ZoiOS snapshots" directory in Limine. It boots the kernel the snapshot was taken with (while that kernel is still installed) with `rootflags=subvol=@snapshots/<n>/snapshot ro`, so a system broken by an update can be started as it was. The snapshot is read-only: to keep it, roll back to it.
+**Booting a snapshot.** Each kept snapshot gets a boot entry, listed after the kernels so a kernel stays the default: `zoios-snapshot-<n>.conf` for systemd-boot, a "snapshots" submenu in GRUB, a directory named after the system ("Parlex Linux snapshots") in Limine. It boots the kernel the snapshot was taken with (while that kernel is still installed) with `rootflags=subvol=@snapshots/<n>/snapshot ro`, so a system broken by an update can be started as it was. The snapshot is read-only: to keep it, roll back to it.
 
 **Rolling back.** `zoi system snapshot rollback <n>` (or `zoi system rollback <id> --snapshot`) snapshots the current `/`, mounts the top-level subvolume, renames `@` to `@.zoi-old-<m>` and puts a writable snapshot of `<n>` in its place as `@`; when the filesystem boots its default subvolume rather than `subvol=@`, the new `@` becomes the default. It takes effect at the next boot; the old root is deleted later, once the system runs from the new one. Choose the snapshot's kernel at the next boot if a newer one is the default and the snapshot's modules are for the older one.
 
@@ -550,7 +551,7 @@ the filesystem when unset:
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `systemd-boot` | One `.conf` per kernel in `/boot/loader/entries`, with a boot counter (see below). The ESP location is probed (`/boot`, `/boot/efi`, `/efi`). `loader.conf` gets `auto-firmware yes`, the menu's entry rebooting into the firmware's setup.                                                                                                                    |
 | `grub2`        | Writes `/etc/grub.d/15_zoios`, which lists the same per-kernel files (newest first, titled with the distribution's name), disables GRUB's own `10_linux` so kernels are not listed twice, and runs `grub-mkconfig` inside the system. In a root that has no `grub.cfg` yet (GRUB not installed into it yet), `grub-mkconfig` is left for after `grub-install`. |
-| `limine`       | Writes the Zoi entries into `limine.conf` (found next to Limine's EFI executable, in `/boot/limine/` or `/boot/`), keeping everything before them. Limine only reads FAT, so `/boot` is a FAT partition.                                                                                                                                                       |
+| `limine`       | Writes the Zoi entries into `limine.conf` (found next to Limine's EFI executable, in `/boot/limine/` or `/boot/`), keeping everything before them, newest kernel first (Limine's default). Limine only reads FAT, so `/boot` is a FAT partition, the configuration's own or another.                                                                           |
 
 GRUB's menu is made by `grub-mkconfig`, so everything in `/etc/default/grub` and
 `/etc/default/grub.d/*.cfg` applies: `GRUB_THEME` (with its fonts),
@@ -581,14 +582,41 @@ partition (a `/boot` on btrfs, LVM or RAID), named by `/etc/zoi/grub-boot-state`
 sets it to 1 once the system reached its default target. After a boot that did
 not, the menu shows (with its timeout) and the previous kernel can be picked.
 Without a file GRUB can write (BIOS with `/boot` on btrfs, LVM or RAID) the
-menu always shows. Limine has no boot counting: its menu shows for `timeout`
-seconds, and the previous kernels are entries in it.
+menu always shows. With Limine on UEFI (since Zoi 1.40.0) a new kernel is tried
+once: Zoi sets the EFI variables `LoaderEntryOneShot` to its entry and
+`LoaderEntryDefault` to the running kernel's, and records the trial in
+`/var/lib/zoi/limine-trial`. When the system reaches its default target,
+`zoi-limine-boot-success.service` runs `zoi system boot confirm`, which removes
+`LoaderEntryDefault`, so the new kernel (the first entry) is the default. If it
+does not get there, every later boot starts the previous kernel. `tries = 0`
+turns this off, and so does a `default_entry` or `remember_last_entry` of your
+own in `limine.conf`. On BIOS Limine has no such variables: the previous kernels
+are entries in its menu.
 
 **A hidden menu.** `bootloader({ menu = "hidden" })` (the installer's desktop
 profiles) hides the menu: systemd-boot gets `timeout menu-hidden` (a key held or
 pressed at start shows it; a failed entry falls back by itself), GRUB gets
 `menu_auto_hide=1` (hidden for a second while the previous boot succeeded, Esc
-or Shift showing it, and shown after a failed one). Limine has no hidden menu.
+or Shift showing it, and shown after a failed one), and Limine gets `quiet: yes`
+and `timeout: 1` (any key pressed in that second shows it; since Zoi 1.40.0).
+
+**Limine's settings and theme.** Since Zoi 1.40.0 Zoi writes a block of its own at
+the top of `limine.conf`, between `# --- Zoi settings (managed) ---` and
+`# --- end of Zoi settings ---`: the hidden menu and the theme's options. What
+you write between that block and `# --- Zoi entries (managed) ---` is kept, and
+an option you set there replaces the theme's. A theme is a directory
+`/usr/share/limine/themes/<name>/` with a `theme.conf` holding [Limine's global
+options](https://codeberg.org/Limine/Limine/src/branch/trunk/CONFIG.md), whose
+`wallpaper` and `term_font` name files in that directory; Zoi copies them beside
+`limine.conf` (into `theme/`), with their hash when the boot chain is signed. The
+theme is `theme` in `bootloader({...})`, else the first one installed. Other
+systems found by the installer are after `# --- Other systems (yours to change)
+---`, at the end, and are not written again.
+
+**Limine's own files** on the boot partition follow the `limine` package since
+Zoi 1.40.0: its `BOOTX64.EFI` is copied again (and signed) when the package
+changes, and on BIOS `limine-bios.sys` is replaced together with the disk's boot
+code (`limine bios-install`).
 
 **Booting a kernel once.** `sudo zoi system boot once <version>` starts that
 kernel at the next boot only (see [`zoi system boot`](#zoi-system-boot)). GRUB's

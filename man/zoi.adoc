@@ -926,8 +926,11 @@ a transaction whose boot step failed.
 an entry id such as zoios-6.12.1-1) at the next boot only. GRUB gets
 *next_entry* in the environment file of its boot state (ZOI_GRUBENV in
 /etc/zoi/grub-boot-state, which GRUB can clear even when /boot is on
-btrfs), systemd-boot *bootctl set-oneshot*. Both accept *--root* (GRUB
-only).
+btrfs), systemd-boot *bootctl set-oneshot*, Limine on UEFI the EFI
+variable *LoaderEntryOneShot*. Both accept *--root* (*once*: GRUB only).
+*boot confirm*:: Make the running kernel the default if it was on trial
+with Limine, which tries a new kernel once; run at boot by
+*zoi-limine-boot-success.service*.
 *secret hash* _PASSWORD_ [*-a*, *--algorithm*=*yescrypt*|*argon2*]::
 One-way password hash for system.lua. The default, *yescrypt*, is what PAM
 (through libxcrypt) checks at login; *argon2* hashes cannot be used for

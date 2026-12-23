@@ -87,9 +87,14 @@ pub struct BootloaderConfig {
     pub menu: Option<BootMenu>,
     /// How many times systemd-boot tries a new kernel's entry before it
     /// falls back to the previous one (Boot Loader Specification boot
-    /// counting). Unset is 3; 0 turns boot counting off.
+    /// counting). Unset is 3; 0 turns boot counting off. Limine tries once,
+    /// unless it is 0.
     #[serde(default)]
-    pub tries: Option<u32>
+    pub tries: Option<u32>,
+    /// Limine's theme, a directory in [`crate::limine::THEMES_DIR`]. Unset
+    /// is the installed one, empty none.
+    #[serde(default)]
+    pub theme: Option<String>
 }
 
 /// Default number of boot counting tries of a new systemd-boot entry.

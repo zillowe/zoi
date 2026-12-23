@@ -98,7 +98,8 @@ Configures the system bootloader.
 | `uki`          | `boolean` | Boot unified kernel images instead of separate kernel and initramfs entries (`systemd-boot`, or GRUB on UEFI). Optional: `false` when unset, but always on under Secure Boot (see [`secure_boot`](#secure_boottable)). |
 | `xbootldr_dir` | `string`  | Where an extended boot loader partition (XBOOTLDR) is mounted, e.g. `"/boot"` (`systemd-boot` only). Optional.                                                                                                         |
 | `menu`         | `string`  | `"visible"` (the default) or `"hidden"`: shown only on a key press, or after a boot that failed (see below).                                                                                                           |
-| `tries`        | `number`  | `systemd-boot` boot counting: how many times a new kernel's entry is tried before the previous kernel boots instead. Optional: 3; 0 turns it off.                                                                      |
+| `tries`        | `number`  | `systemd-boot` boot counting: how many times a new kernel's entry is tried before the previous kernel boots instead. Optional: 3; 0 turns it off. Limine on UEFI tries it once, unless this is 0.                      |
+| `theme`        | `string`  | Limine's theme, a directory in `/usr/share/limine/themes`; `""` for none. Optional: the first one installed by name. Since Zoi 1.40.0.                                                                                 |
 
 ```lua
 bootloader({
@@ -119,7 +120,8 @@ GRUB does not use it: its entries are read from `/boot/loader/entries` by the
 
 With `xbootldr_dir`, the kernels, their entries (`<xbootldr_dir>/loader/entries`)
 and unified kernel images (`<xbootldr_dir>/EFI/Linux`) are on the XBOOTLDR
-partition, a FAT `/boot` that `systemd-boot` reads besides the ESP. That is how
+partition, a FAT `/boot` that `systemd-boot` reads besides the ESP (Limine finds
+such a `/boot` by itself). That is how
 a system shares a small ESP with another one (Windows makes 100 MB ones), as
 `zoios-installer` sets it up when installing beside another system;
 `loader.conf` stays on the ESP (`efi_dir`, else `/efi` or `/boot/efi`).
@@ -138,8 +140,9 @@ file holding the boot state (as Fedora does): the menu is hidden while the
 previous boot succeeded (Esc or Shift shows it) and shown, with `timeout`, after
 one that did not. `zoi-grub-boot-success.service` marks a boot successful once
 the system reached its default target; where GRUB cannot write any file (BIOS
-with `/boot` on btrfs, LVM or RAID) the menu always shows. Limine has no hidden
-menu. See [Bootloaders and Kernels](/docs/zds/zoi/zoios#bootloaders-and-kernels).
+with `/boot` on btrfs, LVM or RAID) the menu always shows. For Limine it writes
+`quiet: yes` and `timeout: 1` (since Zoi 1.40.0): any key pressed in that second
+shows the menu. See [Bootloaders and Kernels](/docs/zds/zoi/zoios#bootloaders-and-kernels).
 
 The block is used by `zoi system apply`, `zoi system rollback`,
 `zoi system distro build`, and every kernel install or update afterwards (which

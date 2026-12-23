@@ -1322,9 +1322,21 @@ pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
     if kernel {
         return regenerate_all_in(&root, &boot);
     }
-    // Only a boot binary changed (systemd-boot, fwupd's or Limine's): it is
-    // signed again, the kernels are as they were.
+    // Only a boot binary changed (systemd-boot, fwupd's or Limine's), or
+    // Limine's theme: it is written or signed again, the kernels are as they
+    // were.
     let mut report = SyncReport::default();
+    // A container has none, and nothing to write then.
+    if let Ok(bootloader) =
+        crate::boot::detect_bootloader_in(&root, boot.bootloader.as_ref())
+    {
+        if let Err(e) = bootloader.refresh() {
+            report.errors.push(format!(
+                "Failed to update the boot menu's configuration: {e:#}"
+            ));
+        }
+        update_limine(&root, &boot, bootloader.name(), &mut report);
+    }
     sign_boot_chain(&root, &boot, &mut report);
     Ok(report)
 }
@@ -1541,15 +1553,18 @@ pub fn regenerate_all_in(
     let menu = all_bootable_kernels(&root)?;
     if !menu.is_empty() {
         match crate::boot::detect_bootloader_in(&root, bootloader_config) {
-            Ok(bootloader) => write_menu(
-                &root,
-                bootloader.as_ref(),
-                &menu,
-                boot,
-                signing.as_ref(),
-                policy.required,
-                &mut report
-            ),
+            Ok(bootloader) => {
+                write_menu(
+                    &root,
+                    bootloader.as_ref(),
+                    &menu,
+                    boot,
+                    signing.as_ref(),
+                    policy.required,
+                    &mut report
+                );
+                update_limine(&root, boot, bootloader.name(), &mut report);
+            }
             Err(e) => report
                 .warnings
                 .push(format!("No bootloader available: {e}"))
@@ -1582,7 +1597,8 @@ pub fn regenerate_all_in(
 /// update does not touch a kernel.
 ///
 /// 1: boot counting, GRUB's boot state and one-shot entry, menu ids.
-pub const BOOT_SETUP_VERSION: u32 = 1;
+/// 2: Limine's newest kernel first, its theme and hidden menu.
+pub const BOOT_SETUP_VERSION: u32 = 2;
 
 /// The file, relative to the system root, recording the
 /// [`BOOT_SETUP_VERSION`] the boot files were last written with.
@@ -1639,6 +1655,38 @@ pub fn refresh_boot_setup(root: &Path) -> Option<Result<SyncReport>> {
         "::".bold().blue()
     );
     Some(regenerate_all_in(root, &configured_boot(root)))
+}
+
+/// Brings Limine's own files up to its package
+/// ([`crate::limine::update_files`]), when `bootloader` is Limine.
+fn update_limine(
+    root: &Path,
+    boot: &BootSettings,
+    bootloader: &str,
+    report: &mut SyncReport
+) {
+    if bootloader != "limine" {
+        return;
+    }
+    let efi_dir = boot.bootloader.as_ref().and_then(|b| b.efi_dir.as_deref());
+    let Some(limine) = crate::boot::Limine::detect_in(root, efi_dir) else {
+        return;
+    };
+    let signed =
+        crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref())
+            .signing_key()
+            .is_ok_and(|key| key.is_some());
+    let esp = crate::secure_boot::esp_dir(root, efi_dir);
+    if let Err(e) = crate::limine::update_files(
+        root,
+        esp.as_deref(),
+        limine.config_path(),
+        signed
+    ) {
+        report
+            .errors
+            .push(format!("Failed to update Limine: {e:#}"));
+    }
 }
 
 /// Writes the boot menu of `menu` (the bootable kernels) into

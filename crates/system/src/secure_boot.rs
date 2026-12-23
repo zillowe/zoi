@@ -862,7 +862,8 @@ pub fn limine_binaries(esp: &Path) -> Vec<PathBuf> {
 /// `root`), and signs it: each of its executables on the ESP at `esp` is
 /// copied again from the limine package, given the configuration's hash
 /// (`limine enroll-config`) and signed with `key`. One already holding
-/// that hash and a signature is left alone. Returns what was signed.
+/// that hash and a signature, of the same Limine, is left alone. Returns what
+/// was signed.
 ///
 /// # Errors
 ///
@@ -886,16 +887,18 @@ pub fn enroll_limine(
     })?;
     let mut signed = Vec::new();
     for binary in binaries {
-        if file_signature(&binary) == Signature::Signed
-            && file_contains(&binary, hash.as_bytes())
-        {
-            continue;
-        }
         let name = binary
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_uppercase())
             .unwrap_or_default();
         let pristine = share.join(&name);
+        if file_signature(&binary) == Signature::Signed
+            && file_contains(&binary, hash.as_bytes())
+            && (!pristine.is_file()
+                || crate::limine::is_current(root, &pristine))
+        {
+            continue;
+        }
         if !pristine.is_file() {
             bail!(
                 "{} is missing: reinstall the limine package",
@@ -925,6 +928,7 @@ pub fn enroll_limine(
         enrolled.with_context(|| {
             format!("enrolling {} into {}", config.display(), binary.display())
         })?;
+        crate::limine::record_current(root, &pristine)?;
         signed.push(guest_path(root, &binary).display().to_string());
     }
     Ok(signed)

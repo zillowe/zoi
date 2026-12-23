@@ -699,19 +699,17 @@ impl Bootloader {
     /// profile's (`preferred`) when it can boot this machine (`uefi`) and
     /// disk, otherwise systemd-boot on UEFI and GRUB on BIOS. GRUB cannot
     /// read the `/boot` inside an `encrypted` disk, which gets systemd-boot
-    /// (UEFI) or Limine (BIOS) instead; Limine cannot share the ESP of the
-    /// systems a new one goes `beside`.
+    /// (UEFI) or Limine (BIOS) instead.
     #[must_use]
     pub fn default_for(
         preferred: Option<Self>,
         uefi: bool,
-        encrypted: bool,
-        beside: bool
+        encrypted: bool
     ) -> Self {
         let fits = |kind: Self| match kind {
             Self::SystemdBoot => uefi,
             Self::Grub => !encrypted,
-            Self::Limine => !beside
+            Self::Limine => true
         };
         match preferred {
             Some(kind) if fits(kind) => kind,
@@ -936,8 +934,7 @@ impl InstallConfig {
         let kind = Bootloader::default_for(
             distro.profile(&self.profile).and_then(|p| p.bootloader),
             uefi,
-            encrypted,
-            matches!(self.disk, Some(DiskConfig::Beside(_)))
+            encrypted
         );
         BootloaderConfig {
             kind,
@@ -1015,25 +1012,12 @@ impl InstallConfig {
                 config @ (DiskConfig::WholeDisk(disk)
                 | DiskConfig::Beside(disk))
             ) => {
-                if matches!(config, DiskConfig::Beside(_)) {
-                    if !uefi {
-                        problems.push(
-                            "installing beside other systems needs a machine \
-                             started with UEFI"
-                                .to_string()
-                        );
-                    }
-                    if self
-                        .bootloader
-                        .as_ref()
-                        .is_some_and(|b| b.kind == Bootloader::Limine)
-                    {
-                        problems.push(
-                            "installing beside other systems needs \
-                             systemd-boot or GRUB, which share their ESP"
-                                .to_string()
-                        );
-                    }
+                if matches!(config, DiskConfig::Beside(_)) && !uefi {
+                    problems.push(
+                        "installing beside other systems needs a machine \
+                         started with UEFI"
+                            .to_string()
+                    );
                 }
                 if matches!(config, DiskConfig::Beside(_))
                     && (disk.raid.is_some() || disk.home_disk.is_some())
@@ -1706,7 +1690,7 @@ mod tests {
     }
 
     #[test]
-    fn installing_beside_needs_uefi_and_a_sharing_bootloader() {
+    fn installing_beside_needs_uefi() {
         let distro = Distro::builtin().expect("distro");
         let (mut config, credentials) = complete(&distro);
         let Some(DiskConfig::WholeDisk(disk)) = config.disk.clone() else {
@@ -1719,12 +1703,8 @@ mod tests {
         );
         let text = serde_json::to_string(&config.disk).expect("json");
         assert!(text.contains(r#""mode":"beside""#), "{text}");
-        if let Some(b) = &mut config.bootloader {
-            b.kind = Bootloader::Limine;
-        }
         let all = config.problems(&credentials, &distro, false).join("\n");
         assert!(all.contains("needs a machine started with UEFI"), "{all}");
-        assert!(all.contains("share their ESP"), "{all}");
         assert!(
             config
                 .disk
@@ -1778,7 +1758,7 @@ mod tests {
     }
 
     #[test]
-    fn desktops_default_to_grub_unless_encrypted() {
+    fn desktops_default_to_limine() {
         let distro = Distro::builtin().expect("distro");
         let (mut config, _) = complete(&distro);
         let kind = |config: &InstallConfig, uefi| {
@@ -1788,10 +1768,10 @@ mod tests {
             disk.encrypt = false;
         }
         for (profile, uefi, expected) in [
-            ("plasma", true, Bootloader::Grub),
-            ("plasma", false, Bootloader::Grub),
-            ("gnome", true, Bootloader::Grub),
-            ("gnome", false, Bootloader::Grub),
+            ("plasma", true, Bootloader::Limine),
+            ("plasma", false, Bootloader::Limine),
+            ("gnome", true, Bootloader::Limine),
+            ("gnome", false, Bootloader::Limine),
             ("minimal", true, Bootloader::SystemdBoot),
             ("minimal", false, Bootloader::Grub),
             ("server", true, Bootloader::SystemdBoot),
@@ -1804,9 +1784,11 @@ mod tests {
         if let Some(DiskConfig::WholeDisk(disk)) = &mut config.disk {
             disk.encrypt = true;
         }
-        config.profile = "gnome".to_string();
+        config.profile = "server".to_string();
         assert_eq!(kind(&config, true), Bootloader::SystemdBoot);
         assert_eq!(kind(&config, false), Bootloader::Limine);
+        config.profile = "gnome".to_string();
+        assert_eq!(kind(&config, true), Bootloader::Limine);
         let default = config.default_bootloader(&distro, true);
         assert_eq!(default.timeout, Some(3));
         assert!(!default.uki && !default.removable);
@@ -1814,27 +1796,27 @@ mod tests {
 
     #[test]
     fn a_profile_bootloader_yields_to_the_machine() {
-        // systemd-boot needs UEFI; Limine cannot share another's ESP.
+        // systemd-boot needs UEFI, and GRUB a /boot it can read.
         let boot = Some(Bootloader::SystemdBoot);
         assert_eq!(
-            Bootloader::default_for(boot, false, false, false),
+            Bootloader::default_for(boot, false, false),
             Bootloader::Grub
         );
         assert_eq!(
-            Bootloader::default_for(boot, true, true, false),
+            Bootloader::default_for(boot, true, true),
             Bootloader::SystemdBoot
         );
         let limine = Some(Bootloader::Limine);
         assert_eq!(
-            Bootloader::default_for(limine, true, false, true),
-            Bootloader::SystemdBoot
-        );
-        assert_eq!(
-            Bootloader::default_for(limine, false, false, false),
+            Bootloader::default_for(limine, true, true),
             Bootloader::Limine
         );
         assert_eq!(
-            Bootloader::default_for(None, true, false, true),
+            Bootloader::default_for(limine, false, false),
+            Bootloader::Limine
+        );
+        assert_eq!(
+            Bootloader::default_for(None, true, false),
             Bootloader::SystemdBoot
         );
     }

@@ -30,6 +30,7 @@ pub mod generation;
 /// Home directory path.
 pub mod home;
 pub mod kernel;
+pub mod limine;
 /// Mount point.
 pub mod mount;
 /// Offline updates (systemd's `system-update.target`): the files zoid and

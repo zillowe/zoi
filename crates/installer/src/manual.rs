@@ -157,23 +157,15 @@ pub fn instructions(situation: &Situation<'_>) -> String {
                     )
                 );
                 if holds_kernels && free < 1 << 30 {
-                    if situation.bootloader == Bootloader::SystemdBoot {
-                        item(
-                            &mut text,
+                    item(
+                        &mut text,
+                        format!(
                             "It is too small for kernels: [New] 1G, [Type] \
-                             \"Linux extended boot\" (a /boot systemd-boot \
-                             reads beside the ESP)."
-                                .to_string()
-                        );
-                    } else {
-                        item(
-                            &mut text,
-                            "It is too small for Limine's kernels: choose \
-                             systemd-boot or GRUB instead, or a disk of its \
-                             own."
-                                .to_string()
-                        );
-                    }
+                             \"Linux extended boot\" (a /boot {} reads beside \
+                             the ESP).",
+                            situation.bootloader.label()
+                        )
+                    );
                 }
             }
             None => item(
@@ -438,10 +430,9 @@ pub fn validate(
             Some((p, t)) => {
                 let wanted: &[ManualMount] = match bootloader {
                     Bootloader::Grub => &[ManualMount::BootEfi],
-                    Bootloader::SystemdBoot => {
+                    Bootloader::SystemdBoot | Bootloader::Limine => {
                         &[ManualMount::Boot, ManualMount::Efi]
                     }
-                    Bootloader::Limine => &[ManualMount::Boot]
                 };
                 if !wanted.contains(&p.mount) {
                     found.push(error(format!(
@@ -500,8 +491,8 @@ pub fn validate(
                         Some((_, b)) if is(b, XBOOTLDR) => {}
                         _ => found.push(error(
                             "with the ESP at /efi, /boot must be a \"Linux \
-                             extended boot\" partition (systemd-boot reads \
-                             the kernels from it)"
+                             extended boot\" partition (systemd-boot and \
+                             Limine read the kernels from it)"
                                 .to_string()
                         ))
                     }

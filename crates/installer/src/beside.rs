@@ -9,10 +9,12 @@
 //!
 //! The ESP is reused: as `/boot` when it has room for kernels (1 GiB free),
 //! else at `/efi` beside a new 1 GiB XBOOTLDR partition holding `/boot`
-//! (systemd-boot reads both), or at `/boot/efi` with GRUB, which keeps
-//! `/boot` on the root filesystem. The other systems' EFI loaders found on
-//! the ESP go into the boot menu: systemd-boot lists Windows by itself and
-//! gets entries for the others; GRUB gets a chainloading entry for each.
+//! (systemd-boot and Limine read both), or at `/boot/efi` with GRUB, which
+//! keeps `/boot` on the root filesystem. The other systems' EFI loaders found
+//! on the ESP go into the boot menu: systemd-boot lists Windows by itself and
+//! gets entries for the others; GRUB and Limine get a chainloading entry
+//! for each. A Limine already on the ESP is another system's: a second one
+//! would replace it, so then another bootloader is needed.
 //!
 //! Everything here is planned from `sfdisk --json` output and a listing of
 //! the ESP, so it is tested without disks.
@@ -262,10 +264,6 @@ pub fn plan(
         )
     })?;
     let (esp_mount, xbootldr) = match bootloader {
-        Bootloader::Limine => bail!(
-            "Limine cannot share another system's ESP here: choose \
-             systemd-boot or GRUB"
-        ),
         Bootloader::Grub => {
             if esp_free < ESP_GRUB_ROOM {
                 bail!(
@@ -276,10 +274,12 @@ pub fn plan(
             }
             ("/boot/efi", false)
         }
-        Bootloader::SystemdBoot if esp_free >= ESP_BOOT_ROOM => {
+        Bootloader::SystemdBoot | Bootloader::Limine
+            if esp_free >= ESP_BOOT_ROOM =>
+        {
             ("/boot", false)
         }
-        Bootloader::SystemdBoot => ("/efi", true)
+        Bootloader::SystemdBoot | Bootloader::Limine => ("/efi", true)
     };
     let region = table
         .largest_free()
@@ -391,6 +391,34 @@ impl BesidePlan {
             })
             .collect()
     }
+}
+
+/// Whether Limine is among `files` (paths on the ESP).
+#[must_use]
+pub fn holds_limine(files: &[String]) -> bool {
+    files.iter().any(|file| {
+        let file = file.trim_start_matches('/').to_ascii_lowercase();
+        file.starts_with("efi/limine/")
+    })
+}
+
+/// Checks that installing `bootloader` leaves the other systems on the ESP
+/// (holding `files`) theirs.
+///
+/// # Errors
+///
+/// Returns an error when Limine would replace another system's.
+pub fn check_shared_esp(
+    bootloader: Bootloader,
+    files: &[String]
+) -> Result<()> {
+    if bootloader == Bootloader::Limine && holds_limine(files) {
+        bail!(
+            "another system on this disk already starts with Limine, which \
+             this one's would replace: choose systemd-boot or GRUB"
+        );
+    }
+    Ok(())
 }
 
 /// The other systems' EFI loaders among `files` (paths on the ESP, as
@@ -507,6 +535,17 @@ pub fn grub_other_script(loaders: &[OtherLoader], esp_uuid: &str) -> String {
     }
     text.push_str("EOF\n");
     text
+}
+
+/// The other systems as Limine's menu lists them: title and loader. An
+/// older Limine is what the new one replaces, not another system.
+#[must_use]
+pub fn limine_systems(loaders: &[OtherLoader]) -> Vec<(String, String)> {
+    loaders
+        .iter()
+        .filter(|l| !holds_limine(std::slice::from_ref(&l.path)))
+        .map(|l| (l.title.clone(), l.path.clone()))
+        .collect()
 }
 
 /// What the installer learnt about a disk to install beside its systems.
@@ -662,6 +701,7 @@ pub fn set_up(
     own: &str,
     target: &Path
 ) -> Result<crate::disk::Layout> {
+    check_shared_esp(bootloader, &details.esp_files)?;
     let plan = plan(&details.table, disk, bootloader, details.esp_free)?;
     runner.stage(&format!(
         "Adding partitions to {} (the others are kept as they are)",
@@ -781,6 +821,9 @@ mod tests {
         // Room on the ESP: it is /boot, and no XBOOTLDR is made.
         let roomy = plan_ok(&table, Bootloader::SystemdBoot, 2 << 30);
         assert_eq!((roomy.esp_mount, roomy.xbootldr), ("/boot", None));
+        let limine = plan_ok(&table, Bootloader::Limine, 70 << 20);
+        assert_eq!(limine.esp_mount, "/efi");
+        assert!(limine.xbootldr.is_some());
         let grub = plan_ok(&table, Bootloader::Grub, 70 << 20);
         assert_eq!((grub.esp_mount, grub.xbootldr), ("/boot/efi", None));
     }
@@ -797,9 +840,13 @@ mod tests {
     #[test]
     fn what_cannot_be_shared_is_refused() {
         let mut table = windows_disk();
-        let err = plan(&table, &options(), Bootloader::Limine, 1 << 30)
-            .expect_err("limine");
+        // Another system's Limine is not replaced.
+        let files = ["EFI/Limine/BOOTX64.EFI".to_string()];
+        let err =
+            check_shared_esp(Bootloader::Limine, &files).expect_err("limine");
         assert!(err.to_string().contains("Limine"), "{err}");
+        check_shared_esp(Bootloader::Grub, &files).expect("GRUB fits");
+        check_shared_esp(Bootloader::Limine, &[]).expect("no Limine yet");
         // Little free space left.
         if let Some(p) = table.partitions.last_mut() {
             p.size = 1_073_741_790 - 419_670_016 - 4 * 2048 * 1024;

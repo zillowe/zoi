@@ -250,12 +250,18 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                         whole.device
                     ))),
                     (Some(Ok(details)), Some(boot)) => {
-                        if let Err(e) = crate::beside::plan(
-                            &details.table,
-                            whole,
+                        if let Err(e) = crate::beside::check_shared_esp(
                             boot.kind,
-                            details.esp_free
-                        ) {
+                            &details.esp_files
+                        )
+                        .and_then(|()| {
+                            crate::beside::plan(
+                                &details.table,
+                                whole,
+                                boot.kind,
+                                details.esp_free
+                            )
+                        }) {
                             found.push(Finding::error(format!("{e:#}")));
                         }
                     }

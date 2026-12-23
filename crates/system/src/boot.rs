@@ -134,6 +134,16 @@ pub trait BootloaderManager {
         Ok(())
     }
 
+    /// Writes what the bootloader's configuration takes from elsewhere
+    /// (Limine's theme) again, keeping its entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bootloader configuration cannot be written.
+    fn refresh(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Replaces the snapshot entries with `entries` (none removes them
     /// all). They are listed after the kernels, never as the default.
     ///
@@ -1518,7 +1528,15 @@ pub struct Limine {
     /// carries its file's BLAKE2B hash, and each write enrolls the file's
     /// hash into Limine's executables and signs them
     /// ([`crate::secure_boot::enroll_limine`]).
-    signing: Option<crate::secure_boot::SigningKey>
+    signing: Option<crate::secure_boot::SigningKey>,
+    /// The menu stays off the screen unless a key is pressed.
+    menu_hidden: bool,
+    /// The theme's name; unset is the installed one, empty none
+    /// ([`crate::limine::theme`]).
+    theme: Option<String>,
+    /// A new kernel is tried once before it becomes the default
+    /// ([`crate::limine::trial`]).
+    trials: bool
 }
 
 impl Limine {
@@ -1544,8 +1562,34 @@ impl Limine {
             root: PathBuf::from("/"),
             config_path: config_path.into(),
             timeout,
-            signing: None
+            signing: None,
+            menu_hidden: false,
+            theme: None,
+            trials: true
         }
+    }
+
+    /// The same manager with the settings of the `bootloader({...})` block
+    /// `config`: its timeout, menu, theme and tries.
+    #[must_use]
+    pub fn as_loader(
+        mut self,
+        config: Option<&crate::config::BootloaderConfig>
+    ) -> Self {
+        if let Some(config) = config {
+            self.timeout = config.timeout;
+            self.menu_hidden = config.menu_hidden();
+            self.theme.clone_from(&config.theme);
+            self.trials = config.boot_tries().is_some();
+        }
+        self
+    }
+
+    /// The same manager with its menu hidden or not.
+    #[must_use]
+    pub fn with_menu_hidden(mut self, hidden: bool) -> Self {
+        self.menu_hidden = hidden;
+        self
     }
 
     /// The same manager, hashing its paths and enrolling its configuration
@@ -1568,30 +1612,69 @@ impl Limine {
     /// The root (a host path) of the partition holding `limine.conf`,
     /// which Limine's `boot():` paths start from.
     fn partition_root(&self) -> PathBuf {
-        let inside = path_on_its_filesystem_in(&self.root, &self.config_path);
+        self.partition_of(&self.config_path)
+    }
+
+    /// The root (a host path) of the partition holding `path`.
+    fn partition_of(&self, path: &Path) -> PathBuf {
+        let inside = path_on_its_filesystem_in(&self.root, path);
         let depth = inside
             .components()
             .filter(|c| matches!(c, std::path::Component::Normal(_)))
             .count();
-        self.config_path
-            .ancestors()
+        path.ancestors()
             .nth(depth)
             .map_or_else(|| self.root.clone(), Path::to_path_buf)
     }
 
-    /// `path` (a host path) as Limine names it: from its partition's root,
+    /// `path` (a host path) as Limine names it: its partition, `boot()` for
+    /// the configuration's own and `guid(<PARTUUID>)` for another (an
+    /// XBOOTLDR `/boot` beside the ESP), and the path from its root,
     /// followed by `#<BLAKE2B hash>` when the configuration is signed.
     fn limine_path(&self, path: &Path) -> Result<String> {
-        let shown = path_on_its_filesystem_in(&self.root, path)
-            .display()
-            .to_string();
+        let shown = path_on_its_filesystem_in(&self.root, path);
+        self.limine_path_shown(path, &shown)
+    }
+
+    /// [`Limine::limine_path`] for the file `path` (a host path) whose path
+    /// on its partition is `shown`.
+    fn limine_path_shown(&self, path: &Path, shown: &Path) -> Result<String> {
+        let resource = match self.other_partition(path) {
+            Some(uuid) => format!("guid({}):", uuid?),
+            None => "boot():".to_string()
+        };
+        let named = format!("{resource}{}", shown.display());
         if self.signing.is_none() {
-            return Ok(shown);
+            return Ok(named);
         }
         Ok(format!(
-            "{shown}#{}",
+            "{named}#{}",
             crate::secure_boot::blake2b_hex(path)?
         ))
+    }
+
+    /// The PARTUUID of the partition `path` is on, unless it is the
+    /// configuration's.
+    fn other_partition(&self, path: &Path) -> Option<Result<String>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let own = self
+                .config_path
+                .ancestors()
+                .skip(1)
+                .find_map(|dir| fs::metadata(dir).ok())?;
+            if fs::metadata(path).ok()?.dev() == own.dev() {
+                return None;
+            }
+            Some(partition_uuid(path))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
     }
 
     /// Enrolls the written configuration into Limine's executables and
@@ -1655,90 +1738,219 @@ impl Limine {
             .map(|p| Self::new(p, None).with_root(root))
     }
 
-    /// Reads the existing config so hand-written settings survive.
-    ///
-    /// Limine configs carry settings a user may legitimately have tuned
-    /// (`timeout`, `default_entry`, wallpaper, hand-written entries), so
-    /// everything before the Zoi marker is preserved verbatim.
-    fn preserved_preamble(&self) -> String {
-        let Ok(existing) = fs::read_to_string(&self.config_path) else {
-            return String::from(
-                "# Written by Zoi. Entries are regenerated on every kernel \
-                 update.\n"
-            );
-        };
-        split_limine_config(&existing).0
+    /// Reads the existing config so hand-written settings and entries
+    /// survive: Limine configs carry settings a user may legitimately have
+    /// tuned (`default_entry`, a wallpaper, other systems), which are
+    /// preserved verbatim.
+    fn read_config(&self) -> LimineConfig {
+        fs::read_to_string(&self.config_path).map_or_else(
+            |_| LimineConfig {
+                preamble: String::from(
+                    "# Written by Zoi. Entries are regenerated on every \
+                     kernel update.\n"
+                ),
+                ..LimineConfig::default()
+            },
+            |existing| split_limine_config(&existing)
+        )
     }
 
-    /// The snapshot block of the existing config, marker included, or an
-    /// empty string.
-    fn preserved_snapshot_block(&self) -> String {
-        fs::read_to_string(&self.config_path)
-            .ok()
-            .and_then(|existing| split_limine_config(&existing).2)
-            .map(|block| format!("\n{SNAPSHOT_MARKER}\n{block}"))
-            .unwrap_or_default()
+    /// The options Zoi sets itself, before the user's: the hidden menu
+    /// (`quiet`: Limine waits a second for a key) and the theme's, which an
+    /// option of the user's own replaces.
+    fn settings(&self, preamble: &str) -> Result<String> {
+        let mut settings = String::new();
+        if self.menu_hidden {
+            settings.push_str("timeout: 1\nquiet: yes\n");
+        }
+        if let Some(theme) =
+            crate::limine::theme(&self.root, self.theme.as_deref())?
+        {
+            let dir = self
+                .config_path
+                .with_file_name(crate::limine::THEME_COPY_DIR);
+            settings.push_str(&theme.install(
+                &dir,
+                &crate::limine::global_options(preamble),
+                |file| self.limine_path(file)
+            )?);
+        }
+        Ok(settings)
     }
 
-    /// Writes the config with `entries` after the marker.
-    fn write_config(&self, entries: &[BootEntry]) -> Result<()> {
-        use std::fmt::Write as _;
-
-        let mut config = self.preserved_preamble();
+    /// Writes `config` with Zoi's settings and the menu timeout.
+    fn write_parts(&self, config: &LimineConfig) -> Result<()> {
+        let mut preamble = config.preamble.clone();
         // Global options must come before the first entry, which a
         // hand-written one may already be: an existing `timeout:` is replaced
         // in place, and a new one goes first.
         if let Some(timeout) = self.timeout {
             let line = format!("timeout: {timeout}");
-            if config
+            if preamble
                 .lines()
                 .any(|l| l.trim_start().starts_with("timeout:"))
             {
-                config = set_config_line(&config, "timeout", &line);
+                preamble = set_config_line(&preamble, "timeout", &line);
             } else {
-                config = format!("{line}\n{config}");
+                preamble = format!("{line}\n{preamble}");
             }
         }
-        if !config.ends_with("\n\n") {
-            config.push('\n');
+        let settings = self.settings(&preamble)?;
+        let mut text = String::new();
+        if !settings.is_empty() {
+            text =
+                format!("{SETTINGS_MARKER}\n{settings}{SETTINGS_END_MARKER}\n");
         }
-        config.push_str(ZOI_MARKER);
-        config.push('\n');
+        text.push_str(&preamble);
+        for (marker, block) in [
+            (ZOI_MARKER, &config.kernels),
+            (SNAPSHOT_MARKER, &config.snapshots),
+            (OTHER_MARKER, &config.others)
+        ] {
+            let Some(block) = block else { continue };
+            if !text.ends_with("\n\n") {
+                text.push('\n');
+            }
+            text.push_str(marker);
+            text.push('\n');
+            text.push_str(block);
+        }
 
+        if let Some(parent) = self.config_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_if_changed(&self.config_path, &text)?;
+        self.enroll()
+    }
+
+    /// The menu title of `entry`.
+    fn title(&self, entry: &BootEntry) -> String {
+        entry.label.clone().unwrap_or_else(|| {
+            format!("{} {}", os_name(&self.root), entry.version)
+        })
+    }
+
+    /// The kernel block for `entries`: the first is the default.
+    fn kernel_block(&self, entries: &[BootEntry]) -> Result<String> {
+        use std::fmt::Write as _;
+
+        let mut block = String::new();
         for entry in entries {
-            let label = entry
-                .label
-                .clone()
-                .unwrap_or_else(|| format!("ZoiOS {}", entry.version));
-            // `boot():` is the partition holding limine.conf; the kernel is
-            // named from the root of the filesystem it is on, which is that
-            // partition when /boot is the FAT partition Limine reads.
             let _ = write!(
-                config,
-                "\n/{label}\n    protocol: linux\n    path: boot():{}\n    \
-                 module_path: boot():{}\n",
+                block,
+                "\n/{}\n    protocol: linux\n    path: {}\n    module_path: \
+                 {}\n",
+                self.title(entry),
                 self.limine_path(&entry.kernel)?,
                 self.limine_path(&entry.initrd)?
             );
             let cmdline = entry.cmdline.trim();
             if cmdline.is_empty() {
-                config.push_str("    cmdline: zoi.generation=current\n");
+                block.push_str("    cmdline: zoi.generation=current\n");
             } else {
                 let _ = writeln!(
-                    config,
+                    block,
                     "    cmdline: zoi.generation=current {cmdline}"
                 );
             }
         }
-        config.push_str(&self.preserved_snapshot_block());
+        Ok(block)
+    }
 
-        if let Some(parent) = self.config_path.parent() {
-            fs::create_dir_all(parent)?;
+    /// Adds `systems` (a title and an EFI loader on the ESP each) after
+    /// everything else in the menu, in place of those listed before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration cannot be written.
+    pub fn list_other_systems(
+        &self,
+        systems: &[(String, String)]
+    ) -> Result<()> {
+        use std::fmt::Write as _;
+
+        let mut config = self.read_config();
+        let mut block = String::new();
+        for (title, loader) in systems {
+            let _ = write!(
+                block,
+                "\n/{title}\n    protocol: efi\n    path: boot():{loader}\n"
+            );
         }
-        write_if_changed(&self.config_path, &config)?;
-        self.enroll()
+        config.others = (!block.is_empty()).then_some(block);
+        self.write_parts(&config)
+    }
+
+    /// Tries the newest of `entries` once when it is new since `before`
+    /// (the versions listed until now), on the running system with UEFI. A
+    /// `default_entry` or `remember_last_entry` of the user's own decides
+    /// what boots instead.
+    fn try_new_kernel(
+        &self,
+        before: &[String],
+        preamble: &str,
+        entries: &[BootEntry]
+    ) -> Result<()> {
+        if !self.trials
+            || self.root != Path::new("/")
+            || crate::limine::global_options(preamble)
+                .iter()
+                .any(|(k, _)| {
+                    k == "default_entry" || k == "remember_last_entry"
+                })
+        {
+            return Ok(());
+        }
+        let (Some(variables), Some(running)) = (
+            crate::limine::LoaderVariables::of_this_machine(),
+            crate::limine::running_kernel()
+        ) else {
+            return Ok(());
+        };
+        let titles: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| (e.version.clone(), self.title(e)))
+            .collect();
+        let Some((title, fallback)) =
+            crate::limine::trial(before, &titles, &running)
+        else {
+            return Ok(());
+        };
+        let version = titles.first().map_or("", |(v, _)| v.as_str());
+        crate::limine::start_trial(
+            &self.root, &variables, version, title, fallback
+        )
     }
 }
+
+/// The PARTUUID of the partition holding `path`.
+#[cfg(unix)]
+fn partition_uuid(path: &Path) -> Result<String> {
+    let out = Command::new("findmnt")
+        .args(["-n", "-o", "PARTUUID", "-T"])
+        .arg(path)
+        .output()
+        .context("Failed to run findmnt")?;
+    let uuid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if uuid.is_empty() {
+        bail!(
+            "cannot tell which partition {} is on, which Limine needs to find \
+             it",
+            path.display()
+        );
+    }
+    Ok(uuid)
+}
+
+/// Marker before the options Zoi sets, at the start of `limine.conf`.
+const SETTINGS_MARKER: &str = "# --- Zoi settings (managed) ---";
+
+/// Marker after them: what follows is the user's.
+const SETTINGS_END_MARKER: &str = "# --- end of Zoi settings ---";
+
+/// Marker of the other systems' entries, at the end. They are written once
+/// and then the user's to change.
+const OTHER_MARKER: &str = "# --- Other systems (yours to change) ---";
 
 /// Marker delimiting the block Limine entries live in inside `limine.conf`.
 const ZOI_MARKER: &str = "# --- Zoi entries (managed) ---";
@@ -1746,63 +1958,67 @@ const ZOI_MARKER: &str = "# --- Zoi entries (managed) ---";
 /// Marker of the block the snapshot entries live in, after the kernels.
 const SNAPSHOT_MARKER: &str = "# --- Zoi snapshots (managed) ---";
 
-/// A `limine.conf` split into what comes before Zoi's markers, Zoi's kernel
-/// block and Zoi's snapshot block (the blocks without their marker lines;
-/// `None` when the marker is absent).
-fn split_limine_config(
-    content: &str
-) -> (String, Option<String>, Option<String>) {
-    let mut preamble = String::new();
-    let mut kernels: Option<String> = None;
-    let mut snapshots: Option<String> = None;
-    let mut current = 0u8;
-    for line in content.lines() {
-        match line.trim() {
-            ZOI_MARKER => {
-                current = 1;
-                kernels.get_or_insert_with(String::new);
-                continue;
-            }
-            SNAPSHOT_MARKER => {
-                current = 2;
-                snapshots.get_or_insert_with(String::new);
-                continue;
-            }
-            _ => {}
-        }
-        let part = match current {
-            0 => Some(&mut preamble),
-            1 => kernels.as_mut(),
-            _ => snapshots.as_mut()
-        };
-        if let Some(part) = part {
-            part.push_str(line);
-            part.push('\n');
-        }
-    }
-    (preamble, kernels, snapshots)
+/// A `limine.conf` in parts. The blocks are without their marker lines, and
+/// `None` when the marker is absent. Zoi's settings are left out: they are
+/// written anew.
+#[derive(Debug, Default)]
+struct LimineConfig {
+    /// The user's settings and entries, before Zoi's entries.
+    preamble: String,
+    /// Zoi's kernel entries.
+    kernels: Option<String>,
+    /// Zoi's snapshot entries.
+    snapshots: Option<String>,
+    /// Other systems, after them.
+    others: Option<String>
 }
 
-/// The Limine snapshot block for `entries`: a collapsed `ZoiOS snapshots`
-/// directory with one sub-entry per snapshot. `hash` gives the suffix of a
-/// path (as Limine names it): `#<hash>` when the configuration is signed.
+/// Splits a `limine.conf` at Zoi's markers.
+fn split_limine_config(content: &str) -> LimineConfig {
+    let mut config = LimineConfig::default();
+    let mut settings = String::new();
+    let mut part = &mut config.preamble;
+    for line in content.lines() {
+        match line.trim() {
+            SETTINGS_MARKER => part = &mut settings,
+            SETTINGS_END_MARKER => part = &mut config.preamble,
+            ZOI_MARKER => {
+                part = config.kernels.get_or_insert_default();
+            }
+            SNAPSHOT_MARKER => {
+                part = config.snapshots.get_or_insert_default();
+            }
+            OTHER_MARKER => {
+                part = config.others.get_or_insert_default();
+            }
+            _ => {
+                part.push_str(line);
+                part.push('\n');
+            }
+        }
+    }
+    config
+}
+
+/// The Limine snapshot block for `entries`: a collapsed `<system> snapshots`
+/// directory with one sub-entry per snapshot. `name` gives a path (from the
+/// root of its partition) as Limine names it.
 fn limine_snapshot_block(
+    system: &str,
     entries: &[SnapshotBootEntry],
-    hash: impl Fn(&Path) -> Result<String>
+    name: impl Fn(&Path) -> Result<String>
 ) -> Result<String> {
     use std::fmt::Write as _;
 
-    let mut block = String::from("\n/ZoiOS snapshots\n");
+    let mut block = format!("\n/{system} snapshots\n");
     for entry in entries {
         let _ = write!(
             block,
-            "//{}\n    protocol: linux\n    path: boot():{}{}\n    \
-             module_path: boot():{}{}\n    cmdline: {}\n",
+            "//{}\n    protocol: linux\n    path: {}\n    module_path: \
+             {}\n    cmdline: {}\n",
             entry.label,
-            entry.kernel.display(),
-            hash(&entry.kernel)?,
-            entry.initrd.display(),
-            hash(&entry.initrd)?,
+            name(&entry.kernel)?,
+            name(&entry.initrd)?,
             entry.cmdline.trim()
         );
     }
@@ -1815,71 +2031,110 @@ impl BootloaderManager for Limine {
     }
 
     fn install_entries(&self, entries: &[BootEntry]) -> Result<Vec<String>> {
-        self.write_config(entries)?;
-        Ok(entries.iter().map(|e| e.version.clone()).collect())
+        // Limine starts the first entry: the newest kernel.
+        let mut newest_first = entries.to_vec();
+        newest_first.sort_by(|a, b| {
+            crate::kernel::compare_kernel_versions(&b.version, &a.version)
+        });
+        let before: Vec<String> = read_limine_entries(&self.config_path)
+            .into_iter()
+            .map(|e| e.version)
+            .collect();
+        let mut config = self.read_config();
+        config.kernels = Some(self.kernel_block(&newest_first)?);
+        self.write_parts(&config)?;
+        if let Err(e) =
+            self.try_new_kernel(&before, &config.preamble, &newest_first)
+        {
+            // The menu is written: the new kernel is just the default.
+            eprintln!(
+                "Warning: the new kernel starts without a way back if it \
+                 fails: {e:#}"
+            );
+        }
+        Ok(newest_first.into_iter().map(|e| e.version).collect())
     }
 
     fn remove_entry(&self, version: &str) -> Result<()> {
-        // Read back what is on disk, drop the entry, and rewrite.
-        let current = read_limine_entries(&self.config_path);
-        let remaining: Vec<BootEntry> = current
+        // The other entries are kept as they are written.
+        let mut config = self.read_config();
+        let Some(kernels) = &config.kernels else {
+            return Ok(());
+        };
+        let entries: Vec<String> = split_limine_entries(kernels);
+        let remaining: Vec<String> = entries
             .iter()
-            .filter(|e| e.version != version)
+            .filter(|text| {
+                parse_limine_entries(text)
+                    .first()
+                    .is_none_or(|e| e.version != version)
+            })
             .cloned()
             .collect();
 
         // Nothing matched, so rewriting would be a no-op. Skipping it keeps
         // mtime stable for a config nobody asked to change.
-        if remaining.len() == current.len() {
+        if remaining.len() == entries.len() {
             return Ok(());
         }
 
-        self.write_config(&remaining)
+        config.kernels = Some(remaining.concat());
+        self.write_parts(&config)
+    }
+
+    fn refresh(&self) -> Result<()> {
+        if self.config_path.is_file() {
+            self.write_parts(&self.read_config())?;
+        }
+        Ok(())
     }
 
     fn install_snapshot_entries(
         &self,
         entries: &[SnapshotBootEntry]
     ) -> Result<()> {
-        let existing = fs::read_to_string(&self.config_path).ok();
-        let (preamble, kernels, snapshots) =
-            split_limine_config(existing.as_deref().unwrap_or_default());
-        if entries.is_empty() && snapshots.is_none() {
+        let mut config = self.read_config();
+        if entries.is_empty() && config.snapshots.is_none() {
             return Ok(());
         }
-        let mut config = if existing.is_some() {
-            preamble
-        } else {
-            self.preserved_preamble()
-        };
-        if !config.ends_with("\n\n") {
-            config.push('\n');
-        }
-        config.push_str(ZOI_MARKER);
-        config.push('\n');
-        config.push_str(&kernels.unwrap_or_default());
+        config.kernels.get_or_insert_default();
+        config.snapshots = None;
         if !entries.is_empty() {
-            if !config.ends_with("\n\n") {
-                config.push('\n');
-            }
-            config.push_str(SNAPSHOT_MARKER);
-            config.push('\n');
-            let partition = self.partition_root();
-            config.push_str(&limine_snapshot_block(entries, |path| {
-                if self.signing.is_none() {
-                    return Ok(String::new());
+            // The kernels' partition, where `/boot` is another than the
+            // configuration's.
+            let boot = self.root.join("boot");
+            let partition = if boot.is_dir() {
+                self.partition_of(&boot)
+            } else {
+                self.partition_root()
+            };
+            config.snapshots = Some(limine_snapshot_block(
+                &os_name(&self.root),
+                entries,
+                |path| {
+                    let host =
+                        partition.join(path.strip_prefix("/").unwrap_or(path));
+                    self.limine_path_shown(&host, path)
                 }
-                let host =
-                    partition.join(path.strip_prefix("/").unwrap_or(path));
-                Ok(format!("#{}", crate::secure_boot::blake2b_hex(&host)?))
-            })?);
+            )?);
         }
-        if let Some(parent) = self.config_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        write_if_changed(&self.config_path, &config)?;
-        self.enroll()
+        self.write_parts(&config)
     }
+}
+
+/// The entries of a kernel block, each with the lines before its title that
+/// are not part of another.
+fn split_limine_entries(block: &str) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    for line in block.split_inclusive('\n') {
+        if line.starts_with('/') || entries.is_empty() {
+            entries.push(String::new());
+        }
+        if let Some(entry) = entries.last_mut() {
+            entry.push_str(line);
+        }
+    }
+    entries
 }
 
 /// Writes `content` to `path` only when it differs.
@@ -1926,10 +2181,14 @@ fn read_limine_entries(config_path: &Path) -> Vec<BootEntry> {
     let Ok(content) = fs::read_to_string(config_path) else {
         return Vec::new();
     };
-    let Some(managed) = split_limine_config(&content).1 else {
-        return Vec::new();
-    };
+    split_limine_config(&content)
+        .kernels
+        .map(|managed| parse_limine_entries(&managed))
+        .unwrap_or_default()
+}
 
+/// Parses the entries of a kernel block.
+fn parse_limine_entries(managed: &str) -> Vec<BootEntry> {
     let mut entries: Vec<BootEntry> = Vec::new();
     for line in managed.lines() {
         let line = line.trim();
@@ -1950,9 +2209,10 @@ fn read_limine_entries(config_path: &Path) -> Vec<BootEntry> {
             continue;
         };
         let value = value.trim();
-        // A path may end in `#<hash>` (a signed configuration).
+        // `boot():/path` or `guid(...):/path`, and it may end in `#<hash>`
+        // (a signed configuration).
         let path = || {
-            let path = value.strip_prefix("boot():").unwrap_or(value);
+            let path = value.split_once("):").map_or(value, |(_, p)| p);
             PathBuf::from(path.split_once('#').map_or(path, |(p, _)| p))
         };
         match key.trim().to_ascii_lowercase().as_str() {
@@ -2128,13 +2388,13 @@ fn is_entry_file(name: &str) -> bool {
 /// (anything starting with `zoios-`, or a systemd-boot entry file ending in
 /// `.conf` or `.efi`). GRUB gets
 /// `next_entry` in [`grub_oneshot_env`], cleared by the boot that uses it;
-/// systemd-boot gets `bootctl set-oneshot` (an EFI variable, so only on the
-/// running system). Returns what was done.
+/// systemd-boot gets `bootctl set-oneshot` and Limine `LoaderEntryOneShot`
+/// (EFI variables, so only on the running system). Returns what was done.
 ///
 /// # Errors
 ///
 /// Returns an error if no bootloader is found, it has no one-shot boot
-/// (Limine), or it cannot be set.
+/// (Limine on BIOS), or it cannot be set.
 pub fn boot_once(
     root: &Path,
     config: Option<&crate::config::BootloaderConfig>,
@@ -2193,6 +2453,34 @@ pub fn boot_once(
             }
             Ok(format!(
                 "The next boot starts '{id}' (bootctl set-oneshot)."
+            ))
+        }
+        "limine" => {
+            if root != Path::new("/") {
+                bail!(
+                    "Limine's one-shot entry is an EFI variable of the \
+                     running machine, not of {}",
+                    root.display()
+                );
+            }
+            let variables = crate::limine::LoaderVariables::of_this_machine()
+                .ok_or_else(|| {
+                anyhow!("Limine only has a one-shot entry with UEFI")
+            })?;
+            let version = id.strip_prefix(ENTRY_PREFIX).unwrap_or(&id);
+            let efi_dir = config.and_then(|c| c.efi_dir.as_deref());
+            let title = Limine::detect_in(root, efi_dir)
+                .map(|l| read_limine_entries(l.config_path()))
+                .unwrap_or_default()
+                .into_iter()
+                .find(|e| e.version == version)
+                .and_then(|e| e.label)
+                .ok_or_else(|| {
+                    anyhow!("Limine's menu has no kernel '{version}'")
+                })?;
+            variables.boot_once(&title)?;
+            Ok(format!(
+                "The next boot starts '{title}' (LoaderEntryOneShot)."
             ))
         }
         other => bail!("{other} has no one-shot boot entry")
@@ -2275,7 +2563,7 @@ pub fn detect_bootloader_in(
                         )
                         .with_root(root)
                     })
-                    .with_timeout(timeout)
+                    .as_loader(config)
                     .with_signing(configured_signing(root))
             )),
             other => bail!(
@@ -2305,7 +2593,7 @@ pub fn detect_bootloader_in(
     if let Some(limine) = Limine::detect_in(root, efi_dir) {
         return Ok(Box::new(
             limine
-                .with_timeout(timeout)
+                .as_loader(config)
                 .with_signing(configured_signing(root))
         ));
     }
@@ -2512,7 +2800,7 @@ mod tests {
     fn limine_config_round_trips_entries() {
         let dir = temp_dir();
         let config = dir.path().join("limine.conf");
-        let mgr = Limine::new(&config, Some(5));
+        let mgr = Limine::new(&config, Some(5)).with_root(dir.path());
 
         mgr.install_entries(&[entry("6.11.1"), entry("6.10.0")])
             .expect("install");
@@ -2628,7 +2916,7 @@ mod tests {
         )
         .expect("write limine config");
 
-        let mgr = Limine::new(&config, None);
+        let mgr = Limine::new(&config, None).with_root(dir.path());
         mgr.install_entries(&[entry("6.11.1")]).expect("install");
 
         let content = fs::read_to_string(&config).expect("config");
@@ -2643,6 +2931,7 @@ mod tests {
 
         // A timeout in system.lua replaces it, in place.
         Limine::new(&config, Some(9))
+            .with_root(dir.path())
             .install_entries(&[entry("6.11.1")])
             .expect("install");
         let content = fs::read_to_string(&config).expect("config");
@@ -2761,7 +3050,7 @@ mod tests {
     fn limine_removal_rewrites_without_the_entry() {
         let dir = temp_dir();
         let config = dir.path().join("limine.conf");
-        let mgr = Limine::new(&config, None);
+        let mgr = Limine::new(&config, None).with_root(dir.path());
 
         mgr.install_entries(&[entry("6.11.1"), entry("6.10.0")])
             .expect("install");
@@ -2776,7 +3065,7 @@ mod tests {
     fn limine_finds_a_retained_kernel_by_its_directory() {
         let dir = temp_dir();
         let config = dir.path().join("limine.conf");
-        let mgr = Limine::new(&config, None);
+        let mgr = Limine::new(&config, None).with_root(dir.path());
         let mut retained = entry("6.10.0");
         retained.kernel = PathBuf::from("/boot/zoi-retained/6.10.0/vmlinuz");
         retained.initrd =
@@ -2793,12 +3082,86 @@ mod tests {
     fn limine_removal_of_absent_entry_is_a_noop() {
         let dir = temp_dir();
         let config = dir.path().join("limine.conf");
-        let mgr = Limine::new(&config, None);
+        let mgr = Limine::new(&config, None).with_root(dir.path());
         mgr.install_entries(&[entry("6.11.1")]).expect("install");
 
         let before = fs::read_to_string(&config).expect("read config");
         mgr.remove_entry("1.0.0").expect("remove");
         assert_eq!(fs::read_to_string(&config).expect("read config"), before);
+    }
+
+    /// The newest kernel is first (Limine's default), the hidden menu and
+    /// the theme come before the user's settings, and the other systems
+    /// after the kernels and snapshots, through every rewrite.
+    #[test]
+    fn limine_menu_keeps_its_order() {
+        let dir = temp_dir();
+        let root = dir.path();
+        let theme = root.join("usr/share/limine/themes/parlex");
+        fs::create_dir_all(&theme).expect("mkdir");
+        fs::write(theme.join("theme.conf"), "term_font_scale: 2x2\n")
+            .expect("theme");
+        let config = root.join("boot/EFI/limine/limine.conf");
+        fs::create_dir_all(root.join("boot/EFI/limine")).expect("mkdir");
+        fs::write(&config, "editor_enabled: no\n").expect("limine.conf");
+        let mgr = Limine::new(&config, Some(3))
+            .with_root(root)
+            .with_menu_hidden(true);
+        mgr.install_entries(&[entry("6.9.0"), entry("6.11.1")])
+            .expect("install");
+        mgr.list_other_systems(&[(
+            "Windows Boot Manager".to_string(),
+            "/EFI/Microsoft/Boot/bootmgfw.efi".to_string()
+        )])
+        .expect("other systems");
+        mgr.install_snapshot_entries(&[SnapshotBootEntry {
+            number: 1,
+            label: "Before the update".to_string(),
+            kernel: "/vmlinuz-6.9.0".into(),
+            initrd: "/initramfs-6.9.0.img".into(),
+            cmdline: "ro".to_string()
+        }])
+        .expect("snapshots");
+        mgr.install_entries(&[entry("6.9.0"), entry("6.12.0")])
+            .expect("update");
+        mgr.refresh().expect("refresh");
+
+        let content = fs::read_to_string(&config).expect("config");
+        let places: Vec<usize> = [
+            "quiet: yes\n",
+            "term_font_scale: 2x2\n",
+            "editor_enabled: no\n",
+            "6.12.0\n",
+            "6.9.0\n",
+            "//Before the update\n",
+            "/Windows Boot Manager\n    protocol: efi\n    path: \
+             boot():/EFI/Microsoft/Boot/bootmgfw.efi\n"
+        ]
+        .iter()
+        .map(|part| {
+            assert_eq!(content.matches(part).count(), 1, "{part}\n{content}");
+            content.find(part).unwrap_or_default()
+        })
+        .collect();
+        assert!(places.is_sorted(), "{places:?}\n{content}");
+        assert!(!content.contains("6.11.1"), "{content}");
+
+        // Nothing changes without a reason.
+        mgr.refresh().expect("refresh again");
+        assert_eq!(fs::read_to_string(&config).expect("config"), content);
+    }
+
+    #[test]
+    fn limine_reads_paths_on_another_partition() {
+        let entries = parse_limine_entries(
+            "\n/Parlex 6.11.1\n    protocol: linux\n    path: \
+             guid(1b2c):/vmlinuz-6.11.1#ab12\n    module_path: \
+             guid(1b2c):/initramfs-6.11.1.img\n    cmdline: rw\n"
+        );
+        let first = entries.first().expect("an entry");
+        assert_eq!(first.kernel, Path::new("/vmlinuz-6.11.1"));
+        assert_eq!(first.initrd, Path::new("/initramfs-6.11.1.img"));
+        assert_eq!(first.version, "6.11.1");
     }
 
     /// The script is a program `grub-mkconfig` runs, whose output is the
@@ -2910,7 +3273,7 @@ mod tests {
         let config = dir.path().join("limine.conf");
         fs::write(&config, "timeout: 3\n\n/Windows\n    protocol: efi\n")
             .expect("limine.conf");
-        let mgr = Limine::new(&config, None);
+        let mgr = Limine::new(&config, None).with_root(dir.path());
         mgr.install_entries(&[entry("6.11.1")]).expect("kernels");
         mgr.install_snapshot_entries(&[snapshot_entry(5)])
             .expect("snapshots");

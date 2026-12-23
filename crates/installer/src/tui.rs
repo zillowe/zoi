@@ -1851,16 +1851,6 @@ impl Guided<'_> {
         } else {
             DiskConfig::WholeDisk(options)
         });
-        // Limine cannot share another system's ESP.
-        if mode == DiskMode::Beside
-            && self
-                .config
-                .bootloader
-                .as_ref()
-                .is_some_and(|b| b.kind == Bootloader::Limine)
-        {
-            self.config.bootloader = None;
-        }
         self.default_bootloader();
         Ok(())
     }
@@ -3362,9 +3352,9 @@ mod tests {
     fn a_profile_chosen_after_the_disk_sets_its_bootloader() {
         let distro = Distro::builtin().expect("distro");
         for (profile, uefi, encrypt, expected) in [
-            ("plasma", true, false, Bootloader::Grub),
-            ("plasma", false, false, Bootloader::Grub),
-            ("gnome", true, true, Bootloader::SystemdBoot),
+            ("plasma", true, false, Bootloader::Limine),
+            ("plasma", false, false, Bootloader::Limine),
+            ("gnome", true, true, Bootloader::Limine),
             ("gnome", false, true, Bootloader::Limine),
             ("minimal", true, false, Bootloader::SystemdBoot),
             ("minimal", false, false, Bootloader::Grub),

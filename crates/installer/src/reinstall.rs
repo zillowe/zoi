@@ -48,7 +48,8 @@ fn known(name: &str) -> Option<Filesystem> {
 
 /// The bootloader the system on the disk was installed with, as far as its
 /// partitions tell, so the new one fits them: GRUB when its directory (named
-/// `own`) is on the ESP, Limine when a BIOS machine has a FAT `/boot`.
+/// `own`) is on the ESP, Limine when it is on the ESP or a BIOS machine has
+/// a FAT `/boot`.
 #[must_use]
 pub fn previous_bootloader(
     details: &DiskDetails,
@@ -62,6 +63,10 @@ pub fn previous_bootloader(
             .iter()
             .any(|f| f.to_ascii_lowercase().starts_with(&grub))
             .then_some(Bootloader::Grub)
+            .or_else(|| {
+                crate::beside::holds_limine(&details.esp_files)
+                    .then_some(Bootloader::Limine)
+            })
     } else {
         (!of_type(details, XBOOTLDR).is_empty()).then_some(Bootloader::Limine)
     }
@@ -718,5 +723,10 @@ mod tests {
             Some(Bootloader::Grub)
         );
         assert_eq!(previous_bootloader(&details, false, "parlex"), None);
+        details.esp_files = vec!["EFI/limine/BOOTX64.EFI".to_string()];
+        assert_eq!(
+            previous_bootloader(&details, true, "parlex"),
+            Some(Bootloader::Limine)
+        );
     }
 }

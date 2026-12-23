@@ -1,0 +1,734 @@
+//! Limine beyond its boot entries: its theme, the EFI variables naming what
+//! the next boots start, and its own files on the boot partition.
+//!
+//! The entries themselves are written by [`crate::boot::Limine`].
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::secure_boot::{LIMINE_SHARE_DIR, blake2b_hex};
+
+/// Where themes are installed, each in a directory with a [`THEME_FILE`].
+pub const THEMES_DIR: &str = "/usr/share/limine/themes";
+
+/// A theme's options, as in `limine.conf`. Its files are named relative to
+/// it.
+pub const THEME_FILE: &str = "theme.conf";
+
+/// The directory beside `limine.conf` a theme's files are copied to, as
+/// Limine only reads the boot partition.
+pub const THEME_COPY_DIR: &str = "theme";
+
+/// The options of a theme that name a file.
+const FILE_OPTIONS: [&str; 2] = ["wallpaper", "term_font"];
+
+/// The kernel being tried, and the title of the one to go back to: a line
+/// each.
+const TRIAL_FILE: &str = "var/lib/zoi/limine-trial";
+
+/// The line added to it once the kernel is known not to have booted.
+const TRIAL_FAILED: &str = "failed";
+
+/// The BLAKE2B hashes of the Limine files the boot partition's were made
+/// from.
+const FILES_STAMP: &str = "var/lib/zoi/limine-files";
+
+/// The unit confirming that a kernel on trial booted.
+pub const CONFIRM_UNIT: &str = "zoi-limine-boot-success.service";
+
+/// The vendor GUID of the Boot Loader Interface's variables.
+const LOADER_GUID: &str = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+
+/// Non-volatile, readable by the bootloader and the running system.
+const EFI_ATTRIBUTES: u32 = 0x7;
+
+/// An installed theme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Theme {
+    /// Its directory (a host path).
+    pub dir: PathBuf,
+    /// Its options, in order.
+    pub options: Vec<(String, String)>
+}
+
+/// The theme `name` of the system under `root`: when unset the first
+/// installed one by name, when empty none.
+///
+/// # Errors
+///
+/// Returns an error if `name` is not installed, or a theme cannot be read.
+pub fn theme(root: &Path, name: Option<&str>) -> Result<Option<Theme>> {
+    let themes = root.join(THEMES_DIR.trim_start_matches('/'));
+    let dir = match name {
+        Some("") => return Ok(None),
+        Some(name) if name.contains('/') || name.starts_with('.') => {
+            bail!("'{name}' is not the name of a Limine theme")
+        }
+        Some(name) => {
+            let dir = themes.join(name);
+            if !dir.join(THEME_FILE).is_file() {
+                bail!("the Limine theme '{name}' is not in {THEMES_DIR}");
+            }
+            dir
+        }
+        None => {
+            let mut installed: Vec<PathBuf> = fs::read_dir(&themes)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|dir| dir.join(THEME_FILE).is_file())
+                .collect();
+            installed.sort();
+            match installed.into_iter().next() {
+                Some(dir) => dir,
+                None => return Ok(None)
+            }
+        }
+    };
+    let file = dir.join(THEME_FILE);
+    let text = fs::read_to_string(&file)
+        .with_context(|| format!("reading {}", file.display()))?;
+    Ok(Some(Theme {
+        options: global_options(&text),
+        dir
+    }))
+}
+
+/// The global options of a `limine.conf`: the `name: value` lines before
+/// its first entry.
+#[must_use]
+pub fn global_options(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .take_while(|line| !line.starts_with('/'))
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| {
+            (name.trim().to_ascii_lowercase(), value.trim().to_string())
+        })
+        .collect()
+}
+
+impl Theme {
+    /// Its options as `limine.conf` lines, without those in `set` (the
+    /// user's own). Its files are copied beside the configuration, into
+    /// `dir`, and named by `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file is missing or cannot be copied.
+    pub fn install(
+        &self,
+        dir: &Path,
+        set: &[(String, String)],
+        path: impl Fn(&Path) -> Result<String>
+    ) -> Result<String> {
+        let mut lines = String::new();
+        let mut kept = Vec::new();
+        for (name, value) in &self.options {
+            if set.iter().any(|(own, _)| own == name) {
+                continue;
+            }
+            // `boot():/...` names a file that is already in place.
+            if !FILE_OPTIONS.contains(&name.as_str()) || value.contains(':') {
+                let _ = writeln!(lines, "{name}: {value}");
+                continue;
+            }
+            let file = Path::new(value)
+                .file_name()
+                .ok_or_else(|| anyhow!("{name}: '{value}' is not a file"))?;
+            let copy = dir.join(file);
+            copy_if_changed(&self.dir.join(value), &copy)?;
+            let _ = writeln!(lines, "{name}: {}", path(&copy)?);
+            kept.push(copy);
+        }
+        // Another theme's files do not pile up on a small partition.
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !kept.contains(&entry.path()) && entry.path().is_file() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(lines)
+    }
+}
+
+/// Copies `from` to `to` unless they are the same, never leaving half a
+/// file at `to`. Returns whether it was copied.
+fn copy_if_changed(from: &Path, to: &Path) -> Result<bool> {
+    let new = fs::read(from)
+        .with_context(|| format!("reading {}", from.display()))?;
+    if fs::read(to).is_ok_and(|old| old == new) {
+        return Ok(false);
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let mut staged = to.as_os_str().to_owned();
+    staged.push(".zoi-new");
+    let staged = PathBuf::from(staged);
+    fs::write(&staged, new)
+        .and_then(|()| fs::File::open(&staged)?.sync_all())
+        .and_then(|()| fs::rename(&staged, to))
+        .with_context(|| format!("writing {}", to.display()))?;
+    Ok(true)
+}
+
+/// The Boot Loader Interface's EFI variables, which Limine reads.
+#[derive(Debug, Clone)]
+pub struct LoaderVariables {
+    /// Where efivarfs is mounted.
+    dir: PathBuf
+}
+
+impl LoaderVariables {
+    /// Those of this machine, when it booted with UEFI.
+    #[must_use]
+    pub fn of_this_machine() -> Option<Self> {
+        let dir = PathBuf::from("/sys/firmware/efi/efivars");
+        fs::read_dir(&dir)
+            .ok()?
+            .next()
+            .is_some()
+            .then_some(Self { dir })
+    }
+
+    /// Those in `dir`.
+    #[must_use]
+    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// The file of the variable `name`.
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}-{LOADER_GUID}"))
+    }
+
+    /// Makes `file` changeable: the kernel protects variables it does not
+    /// know from being changed by accident.
+    fn unprotect(file: &Path) {
+        if file.exists() {
+            let _ = Command::new("chattr")
+                .arg("-i")
+                .arg(file)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    /// Sets the variable `name` to the text `value`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it cannot be written.
+    pub fn set(&self, name: &str, value: &str) -> Result<()> {
+        use std::io::Write as _;
+
+        let file = self.file(name);
+        let mut data = EFI_ATTRIBUTES.to_le_bytes().to_vec();
+        for unit in value.encode_utf16().chain([0]) {
+            data.extend(unit.to_le_bytes());
+        }
+        Self::unprotect(&file);
+        // A variable is set by a single write of all of it.
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&file)
+            .and_then(|mut f| f.write_all(&data))
+            .with_context(|| format!("setting the EFI variable {name}"))
+    }
+
+    /// Removes the variable `name`, if it is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it cannot be removed.
+    pub fn clear(&self, name: &str) -> Result<()> {
+        let file = self.file(name);
+        Self::unprotect(&file);
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)
+                .with_context(|| format!("removing the EFI variable {name}")),
+            _ => Ok(())
+        }
+    }
+
+    /// Makes only the next boot start the entry titled `title`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Limine cannot find such a title through the
+    /// variable, or it cannot be set.
+    pub fn boot_once(&self, title: &str) -> Result<()> {
+        self.set("LoaderEntryOneShot", &entry_path(title)?)
+    }
+}
+
+/// How Limine's variables name the top-level entry titled `title`: `/`,
+/// `\` and `#` are escaped. Limine only takes ASCII there.
+///
+/// # Errors
+///
+/// Returns an error if `title` has other characters or is too long.
+pub fn entry_path(title: &str) -> Result<String> {
+    if !title.is_ascii() || title.len() > 200 {
+        bail!("Limine cannot be told to start '{title}'");
+    }
+    let mut path = String::new();
+    for c in title.chars() {
+        if matches!(c, '/' | '\\' | '#') {
+            path.push('\\');
+        }
+        path.push(c);
+    }
+    Ok(path)
+}
+
+/// The version the running kernel names itself (`uname -r`).
+#[must_use]
+pub fn running_kernel() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Whether the newest of `titles` (version and menu title, newest first) is
+/// new since `before` (versions) and gets a trial, with the `running`
+/// kernel to go back to. Returns the titles to try and to go back to.
+#[must_use]
+pub fn trial<'a>(
+    before: &[String],
+    titles: &'a [(String, String)],
+    running: &str
+) -> Option<(&'a str, &'a str)> {
+    let (newest, title) = titles.first()?;
+    if newest == running || before.is_empty() || before.contains(newest) {
+        return None;
+    }
+    let (_, fallback) = titles.iter().find(|(v, _)| v == running)?;
+    Some((title, fallback))
+}
+
+/// Tries the kernel `version` titled `title` at the next boot: the boots
+/// after it start `fallback`, unless [`confirm`] finds that it booted.
+///
+/// # Errors
+///
+/// Returns an error if a variable or file cannot be written.
+pub fn start_trial(
+    root: &Path,
+    variables: &LoaderVariables,
+    version: &str,
+    title: &str,
+    fallback: &str
+) -> Result<()> {
+    let record = root.join(TRIAL_FILE);
+    if let Some(parent) = record.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    install_confirm_unit(root)?;
+    fs::write(&record, format!("{version}\n{fallback}\n"))
+        .with_context(|| format!("writing {}", record.display()))?;
+    // The way back comes first: a failure in between is harmless.
+    variables.set("LoaderEntryDefault", &entry_path(fallback)?)?;
+    variables.boot_once(title)
+}
+
+/// What became of a kernel on trial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trial {
+    /// None was on trial, or its failure was already told.
+    None,
+    /// It booted, and is the default now.
+    Booted(String),
+    /// It is not the running one: this kernel stays the default.
+    Failed(String)
+}
+
+/// Judges a trial by `running`, the kernel that booted. A failed one is
+/// told once, and stays recorded: started again and booting, it becomes the
+/// default after all.
+///
+/// # Errors
+///
+/// Returns an error if the variable or the record cannot be changed.
+pub fn confirm(
+    root: &Path,
+    variables: &LoaderVariables,
+    running: &str
+) -> Result<Trial> {
+    let record = root.join(TRIAL_FILE);
+    let Ok(text) = fs::read_to_string(&record) else {
+        return Ok(Trial::None);
+    };
+    let version = text.lines().next().unwrap_or_default().to_string();
+    if version == running {
+        variables.clear("LoaderEntryDefault")?;
+        fs::remove_file(&record)
+            .with_context(|| format!("removing {}", record.display()))?;
+        return Ok(Trial::Booted(version));
+    }
+    if text.lines().any(|line| line == TRIAL_FAILED) {
+        return Ok(Trial::None);
+    }
+    fs::write(&record, format!("{text}{TRIAL_FAILED}\n"))
+        .with_context(|| format!("writing {}", record.display()))?;
+    Ok(Trial::Failed(version))
+}
+
+/// The unit running `zoi system boot confirm` once the system is up.
+#[must_use]
+pub fn confirm_unit() -> String {
+    format!(
+        "# Written by Zoi: makes a new kernel the default once it has \
+         booted.\n[Unit]\nDescription=Confirm that the new kernel \
+         booted\nAfter=multi-user.target graphical.target \
+         boot-complete.target\nConditionPathExists=/{TRIAL_FILE}\n\n[Service]\\
+         \
+         nType=oneshot\nExecStart=/usr/bin/zoi system boot \
+         confirm\n\n[Install]\nWantedBy=multi-user.target\n"
+    )
+}
+
+/// Writes and enables [`CONFIRM_UNIT`] in the system under `root`.
+fn install_confirm_unit(root: &Path) -> Result<()> {
+    let units = root.join("etc/systemd/system");
+    let wants = units.join("multi-user.target.wants");
+    fs::create_dir_all(&wants)
+        .with_context(|| format!("creating {}", wants.display()))?;
+    let unit = units.join(CONFIRM_UNIT);
+    fs::write(&unit, confirm_unit())
+        .with_context(|| format!("writing {}", unit.display()))?;
+    let link = wants.join(CONFIRM_UNIT);
+    if link.symlink_metadata().is_err() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            Path::new("/etc/systemd/system").join(CONFIRM_UNIT),
+            &link
+        )
+        .with_context(|| format!("enabling {CONFIRM_UNIT}"))?;
+    }
+    Ok(())
+}
+
+/// Whether the boot partition's copy of the packaged file `pristine` is
+/// recorded as made from it.
+#[must_use]
+pub fn is_current(root: &Path, pristine: &Path) -> bool {
+    let Some(line) = stamp_line(pristine) else {
+        return false;
+    };
+    fs::read_to_string(root.join(FILES_STAMP))
+        .is_ok_and(|stamp| stamp.lines().any(|l| l == line))
+}
+
+/// The record of `pristine`: its name and hash.
+fn stamp_line(pristine: &Path) -> Option<String> {
+    let name = pristine.file_name()?.to_string_lossy().into_owned();
+    Some(format!("{name} {}", blake2b_hex(pristine).ok()?))
+}
+
+/// Records that the boot partition's copy of `pristine` is made from it.
+///
+/// # Errors
+///
+/// Returns an error if the record cannot be written.
+pub fn record_current(root: &Path, pristine: &Path) -> Result<()> {
+    let line = stamp_line(pristine)
+        .ok_or_else(|| anyhow!("reading {}", pristine.display()))?;
+    let name = line.split(' ').next().unwrap_or_default().to_string();
+    let path = root.join(FILES_STAMP);
+    let mut stamp: String = fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.split(' ').next() != Some(name.as_str()))
+        .fold(String::new(), |all, l| all + l + "\n");
+    stamp.push_str(&line);
+    stamp.push('\n');
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, stamp)
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Brings Limine's own files on the boot partition up to the installed
+/// package: its EFI executables on the ESP at `esp`, unless `signed` (then
+/// [`crate::secure_boot::enroll_limine`] does), and on the running system
+/// its BIOS stages, beside `config`. Returns what was replaced.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be replaced, or `limine bios-install`
+/// fails.
+pub fn update_files(
+    root: &Path,
+    esp: Option<&Path>,
+    config: &Path,
+    signed: bool
+) -> Result<Vec<String>> {
+    let share = root.join(LIMINE_SHARE_DIR.trim_start_matches('/'));
+    let mut updated = Vec::new();
+    if let Some(esp) = esp.filter(|_| !signed) {
+        for binary in crate::secure_boot::limine_binaries(esp) {
+            let name = binary
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_uppercase())
+                .unwrap_or_default();
+            let pristine = share.join(&name);
+            if pristine.is_file() && copy_if_changed(&pristine, &binary)? {
+                updated.push(binary.display().to_string());
+            }
+        }
+    }
+    let stage = share.join("limine-bios.sys");
+    let Some(installed) = config
+        .parent()
+        .map(|dir| dir.join("limine-bios.sys"))
+        .filter(|file| file.is_file() && stage.is_file())
+    else {
+        return Ok(updated);
+    };
+    // The stages in the disk's first sectors only read their own version of
+    // this file: both are replaced, or neither.
+    if root != Path::new("/") || is_current(root, &stage) {
+        return Ok(updated);
+    }
+    let (disk, partition) = bios_disk(&installed)?;
+    copy_if_changed(&stage, &installed)?;
+    let mut command = Command::new("limine");
+    command.arg("bios-install").arg(&disk);
+    if let Some(number) = partition {
+        command.arg(number.to_string());
+    }
+    if !command.status().context("running limine")?.success() {
+        bail!(
+            "limine bios-install {disk} failed: run it again before the next \
+             boot"
+        );
+    }
+    record_current(root, &stage)?;
+    updated.push(format!("{} and {disk}", installed.display()));
+    Ok(updated)
+}
+
+/// The disk `file` is on, and the number of its BIOS boot partition when it
+/// has one.
+fn bios_disk(file: &Path) -> Result<(String, Option<u32>)> {
+    let query = |program: &str, args: &[&str]| -> Result<String> {
+        let out = Command::new(program)
+            .args(args)
+            .output()
+            .with_context(|| format!("running {program}"))?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let file = file.to_string_lossy();
+    let source = query("findmnt", &["-n", "-o", "SOURCE", "-T", &file])?;
+    let parent = query("lsblk", &["-n", "-d", "-o", "PKNAME", &source])?;
+    if parent.is_empty() {
+        bail!("cannot tell which disk {file} is on");
+    }
+    let disk = format!("/dev/{parent}");
+    let table = query("lsblk", &["-n", "-l", "-o", "PARTN,PARTTYPE", &disk])?;
+    Ok((disk, bios_boot_partition(&table)))
+}
+
+/// The number of the BIOS boot partition in `lsblk -nlo PARTN,PARTTYPE`
+/// output.
+fn bios_boot_partition(table: &str) -> Option<u32> {
+    table.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let number = fields.next()?.parse().ok()?;
+        fields
+            .next()?
+            .eq_ignore_ascii_case("21686148-6449-6e6f-744e-656564454649")
+            .then_some(number)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A root with the theme `parlex`.
+    fn themed() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("usr/share/limine/themes/parlex");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join(THEME_FILE),
+            "# Colours\nwallpaper: parlex.png\nBackdrop: \
+             232530\nterm_font_scale: 2x2\n/Entry\nquiet: yes\n"
+        )
+        .expect("theme.conf");
+        fs::write(dir.join("parlex.png"), "image").expect("image");
+        root
+    }
+
+    #[test]
+    fn a_theme_is_found_named_or_turned_off() {
+        let root = themed();
+        let found = theme(root.path(), None).expect("theme").expect("one");
+        assert_eq!(found.options.len(), 3, "{found:?}");
+        assert_eq!(
+            theme(root.path(), Some("parlex")).expect("theme"),
+            Some(found)
+        );
+        assert_eq!(theme(root.path(), Some("")).expect("none"), None);
+        assert!(theme(root.path(), Some("other")).is_err());
+        assert!(theme(root.path(), Some("../parlex")).is_err());
+        let empty = tempfile::tempdir().expect("temp dir");
+        assert_eq!(theme(empty.path(), None).expect("none"), None);
+    }
+
+    #[test]
+    fn a_themes_files_are_copied_and_the_users_options_win() {
+        let root = themed();
+        let found = theme(root.path(), None).expect("theme").expect("one");
+        let dir = root.path().join("boot/theme");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("old.png"), "old").expect("old");
+        let own = global_options("backdrop: 000000\n");
+        let lines = found
+            .install(&dir, &own, |p| {
+                Ok(format!(
+                    "boot():/theme/{}",
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                ))
+            })
+            .expect("install");
+        assert_eq!(
+            lines,
+            "wallpaper: boot():/theme/parlex.png\nterm_font_scale: 2x2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("parlex.png")).expect("copy"),
+            "image"
+        );
+        assert!(!dir.join("old.png").exists());
+    }
+
+    #[test]
+    fn variables_hold_attributes_and_utf16() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let variables = LoaderVariables::in_dir(dir.path());
+        variables.boot_once("A #1").expect("set");
+        let data =
+            fs::read(variables.file("LoaderEntryOneShot")).expect("file");
+        assert_eq!(
+            data, b"\x07\0\0\0A\0 \0\\\0#\x001\0\0\0",
+            "attributes, then the escaped title"
+        );
+        variables.clear("LoaderEntryOneShot").expect("clear");
+        variables.clear("LoaderEntryOneShot").expect("clear again");
+        assert!(variables.boot_once("Pärlex").is_err());
+    }
+
+    #[test]
+    fn only_a_new_kernel_is_tried_with_the_running_one_to_go_back_to() {
+        let titles = [("7.2-1", "P 7.2-1"), ("7.1-1", "P 7.1-1")]
+            .map(|(v, t)| (v.to_string(), t.to_string()));
+        let before = ["7.1-1".to_string()];
+        assert_eq!(
+            trial(&before, &titles, "7.1-1"),
+            Some(("P 7.2-1", "P 7.1-1"))
+        );
+        // Not new, no way back, the first installation.
+        assert_eq!(trial(&["7.2-1".to_string()], &titles, "7.1-1"), None);
+        assert_eq!(trial(&before, &titles, "7.2-1"), None);
+        assert_eq!(trial(&before, &titles, "6.0-1"), None);
+        assert_eq!(trial(&[], &titles, "7.1-1"), None);
+    }
+
+    #[test]
+    fn a_trial_ends_with_the_kernel_that_booted() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let vars = tempfile::tempdir().expect("temp dir");
+        let variables = LoaderVariables::in_dir(vars.path());
+        let start = || {
+            start_trial(root.path(), &variables, "7.2-1", "P 7.2", "P 7.1")
+                .expect("trial");
+        };
+        assert_eq!(
+            confirm(root.path(), &variables, "7.1-1").expect("none"),
+            Trial::None
+        );
+        start();
+        assert!(variables.file("LoaderEntryOneShot").is_file());
+        assert_eq!(
+            confirm(root.path(), &variables, "7.2-1").expect("booted"),
+            Trial::Booted("7.2-1".to_string())
+        );
+        assert!(!variables.file("LoaderEntryDefault").exists());
+        start();
+        assert_eq!(
+            confirm(root.path(), &variables, "7.1-1").expect("failed"),
+            Trial::Failed("7.2-1".to_string())
+        );
+        // The kernel that works stays the default.
+        assert!(variables.file("LoaderEntryDefault").is_file());
+        // Told once; started again and booting, it is the default.
+        assert_eq!(
+            confirm(root.path(), &variables, "7.1-1").expect("told"),
+            Trial::None
+        );
+        assert_eq!(
+            confirm(root.path(), &variables, "7.2-1").expect("later"),
+            Trial::Booted("7.2-1".to_string())
+        );
+        assert!(!variables.file("LoaderEntryDefault").exists());
+        assert!(!root.path().join(TRIAL_FILE).exists());
+        let unit = root.path().join("etc/systemd/system").join(CONFIRM_UNIT);
+        let unit = fs::read_to_string(unit).expect("unit");
+        assert!(
+            unit.contains("ConditionPathExists=/var/lib/zoi/limine-trial\n"),
+            "{unit}"
+        );
+        assert!(unit.contains("\n\n[Service]\nType=oneshot\n"), "{unit}");
+    }
+
+    #[test]
+    fn the_executable_follows_the_package() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let share = root.path().join("usr/share/limine");
+        let esp = root.path().join("boot");
+        fs::create_dir_all(&share).expect("mkdir");
+        fs::create_dir_all(esp.join("EFI/limine")).expect("mkdir");
+        fs::write(share.join("BOOTX64.EFI"), "Limine 2").expect("new");
+        let installed = esp.join("EFI/limine/BOOTX64.EFI");
+        fs::write(&installed, "Limine 1").expect("old");
+        let config = esp.join("EFI/limine/limine.conf");
+        let update = |signed| {
+            update_files(root.path(), Some(&esp), &config, signed)
+                .expect("update")
+        };
+        assert_eq!(update(true).len(), 0, "enrolling replaces a signed one");
+        assert_eq!(update(false).len(), 1);
+        assert_eq!(fs::read_to_string(&installed).expect("file"), "Limine 2");
+        assert_eq!(update(false), Vec::<String>::new());
+
+        let pristine = share.join("BOOTX64.EFI");
+        assert!(!is_current(root.path(), &pristine));
+        record_current(root.path(), &pristine).expect("record");
+        assert!(is_current(root.path(), &pristine));
+        fs::write(&pristine, "Limine 3").expect("newer");
+        assert!(!is_current(root.path(), &pristine));
+    }
+
+    #[test]
+    fn the_bios_boot_partition_is_found() {
+        let table = "\n1 21686148-6449-6E6F-744E-656564454649\n2 \
+                     c12a7328-f81f-11d2-ba4b-00a0c93ec93b\n";
+        assert_eq!(bios_boot_partition(table), Some(1));
+        assert_eq!(bios_boot_partition("1 0x83\n"), None);
+    }
+}

@@ -61,12 +61,14 @@ _/mnt_, an installation:
   partition is formatted, moved or resized (make room beforehand, as with
   Windows' Disk Management). The disk's EFI system partition is shared: as
   _/boot_ when it has 1 GiB free, else at _/efi_ beside a new 1 GiB XBOOTLDR
-  _/boot_ (systemd-boot), or at _/boot/efi_ with _/boot_ on the root
-  filesystem (GRUB; Limine is not offered). The other systems' EFI loaders
+  _/boot_ (systemd-boot, Limine), or at _/boot/efi_ with _/boot_ on the
+  root filesystem (GRUB). Limine is refused when another system on the ESP
+  already starts with it. The other systems' EFI loaders
   found on it go into the boot menu: systemd-boot lists Windows by itself
   and gets an entry (_loader/entries/other-*.conf_ on the ESP) for each
   other one; GRUB gets a chainloading entry for each in
-  _/etc/grub.d/30_zoios_other_. The review lists every partition kept and
+  _/etc/grub.d/30_zoios_other_, and Limine one for each at the end of
+  _limine.conf_. The review lists every partition kept and
   added, and the disk's name must be typed as for erasing it. Alternatively,
   filesystems partitioned and mounted at the target beforehand are used as
   they are. A swap file is _/swapfile_, or on btrfs
@@ -84,9 +86,8 @@ _/mnt_, an installation:
   system: systemd-boot (UEFI only; the ESP is _/boot_), GRUB (BIOS, or UEFI
   with the ESP at _/boot/efi_) or Limine (BIOS or UEFI, with a FAT _/boot_).
 
-Unless another is chosen, the bootloader is the profile's (Parlex's
-desktops use GRUB unless the disk is encrypted), else systemd-boot on
-UEFI and GRUB on BIOS. An encrypted disk needs systemd-boot or Limine.
+Unless another is chosen, the bootloader is the profile's (Limine for
+Parlex's desktops), else systemd-boot on UEFI and GRUB on BIOS. An encrypted disk needs systemd-boot or Limine.
 When the installation fails, the target is left mounted to look at.
 
 == Options
@@ -298,7 +299,7 @@ _/boot/efi_, _/home_, swap or none, a filesystem for _/_ and _/home_, and
 whether to format it. The uses are guessed from the partition types, and
 cfdisk can be opened again. The layout is then checked: exactly one _/_;
 on UEFI the "EFI System" partition at _/boot_ (systemd-boot, Limine),
-_/efi_ (systemd-boot, with a "Linux extended boot" _/boot_) or _/boot/efi_
+_/efi_ (systemd-boot, Limine, with a "Linux extended boot" _/boot_) or _/boot/efi_
 (GRUB), FAT, with room for kernels at _/boot_, and never formatted while
 it holds other systems' loaders unless that is confirmed; a "BIOS boot"
 partition for GRUB or Limine in BIOS mode; sizes; no partition used
@@ -369,8 +370,8 @@ definition. Its keys:
   (`systemd-boot`, `grub` or `limine`), the bootloader chosen unless the
   user picks one (unset: systemd-boot on UEFI, GRUB on BIOS). It yields
   when it cannot boot the machine: systemd-boot needs UEFI, an encrypted
-  disk gets systemd-boot (UEFI) or Limine (BIOS) instead of GRUB, and
-  Limine is not used beside other systems. *screenshots* is a list of
+  disk gets systemd-boot (UEFI) or Limine (BIOS) instead of GRUB.
+  *screenshots* is a list of
   `{image, caption}`, pictures of what the profile installs (WebP, PNG or
   JPEG files on the live system), which the graphical installer shows.
 *default_profile*::
