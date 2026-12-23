@@ -15,7 +15,10 @@ use zoios_installer::config::{Credentials, InstallConfig, Network};
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
 use zoios_installer_gui::facts::Facts;
+use zoios_installer_gui::pages::finish::After;
+use zoios_installer_gui::pages::progress::Progress;
 use zoios_installer_gui::summary::{self, Page};
+use zoios_installer_gui::worker::Message;
 use zoios_installer_gui::{testing, theme};
 
 /// The built-in distribution (Parlex Linux).
@@ -350,6 +353,25 @@ fn dns_servers_of_ones_own_are_checked(cx: &mut TestAppContext) {
         opened.read(cx, |i| i.config.dns.clone()),
         Some(Dns::Cloudflare)
     );
+}
+
+#[gpui_kit::test]
+fn the_recovery_key_has_to_be_kept_before_leaving(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, _, cx| {
+        let mut progress = Progress::new(None);
+        let key = ["cbdefghi"; 8].join("-");
+        progress.apply(Message::Done(None, Ok(Some(key))));
+        i.progress = Some(progress);
+        i.screen = Screen::Finish;
+        cx.notify();
+    });
+    assert!(!opened.read(cx, |i| i.key_kept));
+    opened.click(cx, "key-kept");
+    assert!(opened.read(cx, |i| i.key_kept));
+    // Then what to do next is asked, as without a key.
+    opened.click(cx, "after-poweroff");
+    assert_eq!(opened.read(cx, |i| i.after), After::PowerOff);
 }
 
 #[gpui_kit::test]

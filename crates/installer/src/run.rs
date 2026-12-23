@@ -278,6 +278,50 @@ impl Runner {
         }
     }
 
+    /// Runs `program` with `args`, the environment variables `env` and
+    /// `secret` on standard input, and returns what it prints, which is
+    /// secret as well: only the command itself is shown and logged. Empty in
+    /// a dry run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it cannot be started or fails, with what it
+    /// printed on standard error.
+    pub fn run_for_secret(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        secret: &str
+    ) -> Result<String> {
+        let line = command_line(program, args);
+        self.announce(&line);
+        if self.dry_run {
+            return Ok(String::new());
+        }
+        let mut child = Command::new(program)
+            .args(args)
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("starting {program}"))?;
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(secret.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            self.log(&format!("   failed: {}", output.status));
+            return Err(anyhow!(
+                "`{line}` failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
     /// Runs a command that only reads (`lsblk`, `blkid`), also in a dry
     /// run, and returns its standard output.
     ///

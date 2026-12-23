@@ -109,6 +109,11 @@ pub struct InstallConfig {
     /// [`crate::secureboot`]). Unset leaves it as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secure_boot: Option<SecureBootSetup>,
+    /// Also make a recovery key for the encrypted disks: a long random
+    /// passphrase, shown once when the installation is done (see
+    /// [`crate::recovery`]). Without encryption it means nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovery_key: bool,
     /// Enforce `AppArmor`. Unset: on when the distribution has the
     /// `apparmor` feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -909,6 +914,7 @@ impl InstallConfig {
             custom_commands: Vec::new(),
             offline_packages: None,
             secure_boot: None,
+            recovery_key: false,
             apparmor: None
         }
     }
@@ -962,6 +968,17 @@ impl InstallConfig {
                 .dns
                 .clone()
                 .unwrap_or_else(|| distro.defaults.dns.clone())
+        }
+    }
+
+    /// Whether the installer encrypts the disk, or opens and keeps one
+    /// encrypted before, so that it can add a recovery key.
+    #[must_use]
+    pub fn encrypts(&self) -> bool {
+        match &self.disk {
+            Some(DiskConfig::Manual(m)) => m.encrypt,
+            Some(d) => d.layout().is_some_and(|w| w.encrypt),
+            None => false
         }
     }
 

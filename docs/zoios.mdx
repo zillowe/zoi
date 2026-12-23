@@ -231,6 +231,19 @@ The **Secure Boot** step shows the firmware's state. In setup mode (its keys cle
 
 An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. When the distribution definition declares `tpm2` or `fido2` features, the disk can also be unlocked by the machine's TPM2 (sealed to PCR 7) or a FIDO2 key, enrolled with `systemd-cryptenroll`; the passphrase stays as a fallback. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only, and optionally encrypted with a password: Argon2id and AES-256-GCM, as archinstall offers), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
 
+With a **recovery key** (since Zoi 1.40.0, off unless you choose it, or
+`"recovery_key": true` in a saved configuration), the last step of the
+installation makes a second passphrase for the encrypted disk with
+`systemd-cryptenroll --recovery-key`: 64 random letters that are typed the same on every
+keyboard layout. The installer shows it once, with a QR code, and neither logs nor
+stores it; a silent installation prints it at the end. Type it, dashes included,
+wherever the passphrase is asked. Whoever has it and the disk can read
+everything on it. To make one later, or to replace a lost one:
+
+```sh
+sudo systemd-cryptenroll --wipe-slot=recovery --recovery-key /dev/nvme0n1p2
+```
+
 ### Offline installation
 
 Parlex can be installed without a network, from a package set prepared on any machine with Zoi (a Fedora laptop, say) and carried on a USB stick next to the ISO.
@@ -431,6 +444,27 @@ The URL is os-release's `ZOIOS_RELEASE_NOTES_URL`, else its `HOME_URL`. The vers
 first check only records it, and a distribution without a `VERSION_ID`
 (rolling, before its first version) announces its first one. A change that
 needs migrating ships as the packages' own upgrade hooks.
+
+### Update notices
+
+Zoi never installs updates by itself. On the desktops, Discover and GNOME
+Software notify when there are some. For the other systems, since Zoi 1.40.0,
+`zoi-update-notice.timer` syncs the registries five minutes after the start and
+then daily, and writes how many updates there are, and how many of them fix a
+known security problem, to `/run/motd.d/60-zoi-updates`, which is shown at
+login:
+
+```text
+  12 updates are available, 2 of them for known security problems.
+  Install with: sudo zoi update --all
+```
+
+Packages held by `zoi pin` are not counted. `zoi update --all` removes the
+notice. The installer enables the timer in the `minimal`, `server`,
+`development` and `gnome` profiles (GNOME Software shows the updates the sync
+finds; Discover looks for them itself); `sudo systemctl disable --now zoi-update-notice.timer`,
+or `["zoi-update-notice.timer"] = { enable = false }` in `services({...})`,
+turns it off.
 
 ### Offline updates
 

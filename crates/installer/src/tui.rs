@@ -957,11 +957,16 @@ impl Guided<'_> {
             Item::Encryption => (
                 "Disk encryption",
                 match c.disk.as_ref().and_then(DiskConfig::layout) {
-                    Some(d) if d.encrypt => match d.unlock {
-                        Unlock::Passphrase => "LUKS2".to_string(),
-                        Unlock::Tpm2 => "LUKS2, TPM2 unlock".to_string(),
-                        Unlock::Fido2 => "LUKS2, FIDO2 unlock".to_string()
-                    },
+                    Some(d) if d.encrypt => {
+                        let unlock = match d.unlock {
+                            Unlock::Passphrase => "LUKS2",
+                            Unlock::Tpm2 => "LUKS2, TPM2 unlock",
+                            Unlock::Fido2 => "LUKS2, FIDO2 unlock"
+                        };
+                        let key =
+                            if c.recovery_key { ", recovery key" } else { "" };
+                        format!("{unlock}{key}")
+                    }
                     Some(_) => "none".to_string(),
                     None => match &c.disk {
                         Some(DiskConfig::Manual(m))
@@ -2498,7 +2503,31 @@ impl Guided<'_> {
 
     /// Asks what else unlocks the disk, of what the distribution supports
     /// (the passphrase only, when it supports neither TPM2 nor FIDO2).
+    /// Then whether to make a recovery key.
     fn choose_unlock(&mut self, screen: &mut Screen) -> Result<Unlock> {
+        let unlock = self.choose_unlock_method(screen)?;
+        let options = [
+            "No recovery key".to_string(),
+            "Make a recovery key, shown once when the installation is done"
+                .to_string()
+        ];
+        let picked = select(
+            screen,
+            "Recovery key",
+            "A long random key that also opens the disk, for when the \
+             passphrase is forgotten. Write it down and keep it safe: whoever \
+             has it and the disk can read everything.",
+            &options,
+            usize::from(self.config.recovery_key)
+        )?;
+        if let Some(i) = picked {
+            self.config.recovery_key = i == 1;
+        }
+        Ok(unlock)
+    }
+
+    /// Asks what else unlocks the disk, of what the distribution supports.
+    fn choose_unlock_method(&mut self, screen: &mut Screen) -> Result<Unlock> {
         let mut kinds = vec![Unlock::Passphrase];
         for kind in [Unlock::Tpm2, Unlock::Fido2] {
             if kind
@@ -3077,6 +3106,64 @@ pub enum AfterInstall {
     Chroot,
     /// Leave the installer, the new system still mounted.
     Exit
+}
+
+/// Shows the recovery key `key`, with its QR code beside it, until the user
+/// says it is kept somewhere.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be used.
+pub fn show_recovery_key(key: &str) -> Result<()> {
+    let mut screen = Screen::open()?;
+    let code = crate::recovery::qr(key)
+        .map(|rows| crate::recovery::qr_text(&rows))
+        .unwrap_or_default();
+    let width = code.lines().next().map_or(0, |l| l.chars().count());
+    let text = format!(
+        "{}\n\nThis opens the encrypted disk when the passphrase is forgotten \
+         or another key stops working.\n\nWrite it down, dashes included, or \
+         scan the code, and keep it away from this computer. It is not shown \
+         again.\n\nPress Enter when you have it.",
+        crate::recovery::in_lines(key).join("-\n")
+    );
+    loop {
+        screen.terminal.draw(|f| {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title("Your recovery key");
+            let inner = block.inner(f.area());
+            f.render_widget(block, f.area());
+            let columns = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Min(36),
+                    Constraint::Length(u16::try_from(width).unwrap_or(0))
+                ])
+                .split(inner);
+            if let Some(area) = columns.first() {
+                f.render_widget(
+                    Paragraph::new(text.as_str()).wrap(Wrap { trim: true }),
+                    *area
+                );
+            }
+            if let Some(area) = columns.get(1) {
+                // White on black whatever the terminal's colours: scanners
+                // need the light modules light.
+                f.render_widget(
+                    Paragraph::new(code.as_str()).style(
+                        Style::default().fg(Color::White).bg(Color::Black)
+                    ),
+                    *area
+                );
+            }
+        })?;
+        if next_key()?.code == KeyCode::Enter
+            && confirm(&mut screen, "Have you kept the recovery key?")?
+        {
+            return Ok(());
+        }
+    }
 }
 
 /// Asks what to do after installing `distro_name`, as archinstall does.

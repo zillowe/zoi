@@ -425,6 +425,25 @@ mod tests {
     }
 
     #[test]
+    fn every_profile_guards_its_memory_and_tells_about_updates() {
+        let distro = Distro::builtin().expect("distro");
+        for profile in &distro.profiles {
+            let has = |unit: &str| profile.services.iter().any(|s| s == unit);
+            let name = &profile.name;
+            assert!(has("systemd-oomd.service"), "{name}");
+            // Discover looks for updates itself.
+            assert_eq!(
+                has("zoi-update-notice.timer"),
+                name != "plasma",
+                "{name}"
+            );
+            assert_eq!(has("auditd.service"), name == "server", "{name}");
+            // It listens on the network.
+            assert!(!has("cups-browsed.service"), "{name}");
+        }
+    }
+
+    #[test]
     fn desktop_profiles_have_captioned_screenshots() {
         let distro = Distro::builtin().expect("distro");
         for name in ["plasma", "gnome"] {

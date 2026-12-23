@@ -35,8 +35,9 @@ pub enum Message {
     Stage(String),
     /// A line for the log view.
     Line(LineKind, String),
-    /// It is over: the log's path, and why it failed if it did.
-    Done(Option<PathBuf>, Result<(), String>)
+    /// It is over: the log's path, and the recovery key it made, if any, or
+    /// why it failed.
+    Done(Option<PathBuf>, Result<Option<String>, String>)
 }
 
 /// Sends a runner's events to the window.

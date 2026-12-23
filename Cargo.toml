@@ -267,6 +267,8 @@ aes-gcm = { version = "0.11.1", default-features = false, features = [
     "aes",
     "alloc",
 ] }
+# Draws the disk encryption recovery key as a QR code.
+qrcode = { version = "0.15.0", default-features = false }
 rand = { version = "0.10.5", default-features = false, features = [
     "std",
     "std_rng",

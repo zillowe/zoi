@@ -150,6 +150,10 @@ fn on_disk(partition: &str, disk: &str) -> bool {
     })
 }
 
+/// What a recovery key is, in the review.
+const RECOVERY_KEY: &str = "Recovery key: made and shown once when the \
+                            installation is done; keep it somewhere safe";
+
 /// Why the disk cannot be unlocked with a TPM2.
 const NO_TPM2: &str = "this machine has no TPM 2.0 to unlock the disk with \
                        (is it turned on in the firmware settings?)";
@@ -704,7 +708,7 @@ fn disk_section(
             ));
         }
         Some(DiskConfig::Manual(manual)) => {
-            lines.extend(manual_lines(manual, machine));
+            lines.extend(manual_lines(config, manual, machine));
         }
         None => lines.push("(not chosen)".to_string())
     }
@@ -716,6 +720,7 @@ fn disk_section(
 
 /// What happens to each partition of a disk partitioned by hand.
 fn manual_lines(
+    config: &InstallConfig,
     manual: &crate::config::ManualLayout,
     machine: &Machine
 ) -> Vec<String> {
@@ -817,6 +822,9 @@ fn manual_lines(
             "Encryption: / in LUKS2, unlocked at boot by {}",
             manual.unlock.label()
         ));
+    }
+    if manual.encrypt && config.recovery_key {
+        lines.push(RECOVERY_KEY.to_string());
     }
     lines
 }
@@ -1033,6 +1041,9 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
                     "Encryption: LUKS2, unlocked at boot by {}",
                     whole.unlock.label()
                 ));
+                if config.recovery_key {
+                    lines.push(RECOVERY_KEY.to_string());
+                }
             }
         }
     }

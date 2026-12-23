@@ -376,6 +376,25 @@ fn run(dir: PathBuf) {
             i.screen = Screen::Finish;
         }
     );
+    shots.shot(
+        "08b-recovery-key",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, _, _| {
+            let mut progress = Progress::new(None);
+            progress.apply(Message::Done(
+                None,
+                Ok(Some(
+                    "cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-cbdefghi-jklnrtuv-\
+                     cbdefghi-jklnrtuv"
+                        .to_string()
+                ))
+            ));
+            i.progress = Some(progress);
+            i.screen = Screen::Finish;
+        }
+    );
     let mut manual = config.clone();
     manual.disk = None;
     shots.shot(

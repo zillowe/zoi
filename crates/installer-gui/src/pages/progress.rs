@@ -31,8 +31,9 @@ pub struct Progress {
     pub seen: Vec<String>,
     /// The log.
     pub log: Vec<(LineKind, String)>,
-    /// How it ended, once it has.
-    pub result: Option<Result<(), String>>,
+    /// How it ended, once it has: the recovery key it made, if any, or why
+    /// it failed.
+    pub result: Option<Result<Option<String>, String>>,
     /// Where the log is.
     pub log_path: Option<PathBuf>,
     /// The log view's scrolling.
@@ -53,6 +54,15 @@ impl Progress {
             log_path: None,
             scroll: ScrollHandle::new(),
             messages
+        }
+    }
+
+    /// The recovery key to show, once it is installed.
+    #[must_use]
+    pub fn recovery_key(&self) -> Option<&str> {
+        match &self.result {
+            Some(Ok(key)) => key.as_deref(),
+            _ => None
         }
     }
 
@@ -96,7 +106,7 @@ impl Progress {
     #[must_use]
     pub fn finished(&self) -> usize {
         let stages = self.stages();
-        if let Some(Ok(())) = &self.result {
+        if let Some(Ok(_)) = &self.result {
             stages.len()
         } else {
             let current = self.seen.last();
@@ -164,7 +174,7 @@ impl Installer {
             cx.notify();
         }
         match &progress.result {
-            Some(Ok(())) => {
+            Some(Ok(_)) => {
                 self.screen = Screen::Finish;
                 cx.notify();
                 false

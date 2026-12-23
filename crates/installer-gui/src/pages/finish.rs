@@ -13,7 +13,9 @@ use zoios_installer::secureboot::Plan;
 use crate::app::Installer;
 use crate::pages::grid;
 use crate::theme;
-use crate::widgets::{any, button, column, icon, icon_well, radio_card};
+use crate::widgets::{
+    any, button, check_row, column, hint, icon, icon_well, panel, radio_card
+};
 
 /// What to do once the system is installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +137,16 @@ impl Installer {
                     )
             );
         }
-        if !dry_run {
+        let key = self
+            .progress
+            .as_ref()
+            .and_then(|p| p.recovery_key())
+            .map(str::to_string);
+        // The key first, by itself: it is not shown again.
+        let waiting = key.is_some() && !self.key_kept;
+        if let Some(key) = key.filter(|_| waiting) {
+            content = content.child(Self::recovery_key(&key, cx));
+        } else if !dry_run {
             content = content.child(div().mt(px(24.)).w(px(610.)).child(grid(
                 2,
                 10.,
@@ -185,10 +196,80 @@ impl Installer {
             vec![any(button("finish", label)
                 .variant(ButtonVariant::Default)
                 .icon(name)
-                .disabled(self.terminal_open)
+                .disabled(self.terminal_open || waiting)
                 .on_click(cx.listener(|this, _, _, cx| this.finish(cx))))]
         );
         (content.into_any_element(), footer)
+    }
+
+    /// The recovery key and its QR code, with the check box that says it is
+    /// kept.
+    fn recovery_key(key: &str, cx: &mut Context<Self>) -> AnyElement {
+        /// The width of a module of the code.
+        const MODULE: f32 = 4.;
+        let code = zoios_installer::recovery::qr(key).unwrap_or_default();
+        let picture = column()
+            .flex_none()
+            // Not as tall as the words beside it.
+            .self_start()
+            .bg(gpui_kit::white())
+            .children(code.into_iter().map(|line| {
+                div().flex().flex_row().h(px(MODULE)).children(
+                    line.into_iter().map(|dark| {
+                        div()
+                            .w(px(MODULE))
+                            .h(px(MODULE))
+                            .when(dark, |m| m.bg(gpui_kit::black()))
+                    })
+                )
+            }));
+        let words = column()
+            .flex_1()
+            .min_w_0()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(theme::semibold())
+                    .child("Your recovery key")
+            )
+            .child(
+                column()
+                    .id("recovery-key-text")
+                    .aria_label(key.to_string())
+                    .font_family(theme::mono())
+                    .text_size(px(13.5))
+                    .text_color(theme::white())
+                    .children(zoios_installer::recovery::in_lines(key))
+                    .test_support()
+            )
+            .child(hint(
+                "It opens the encrypted disk when the passphrase is \
+                 forgotten. Write it down, dashes included, or scan the code, \
+                 and keep it away from this computer. It is not shown again."
+            ))
+            .child(
+                check_row(
+                    "key-kept",
+                    "I have kept the recovery key",
+                    "",
+                    false
+                )
+                .on_change(cx.listener(|this, on, _, cx| {
+                    this.key_kept = *on;
+                    cx.notify();
+                }))
+            );
+        panel()
+            .mt(px(20.))
+            .w(px(610.))
+            .p(px(16.))
+            .flex()
+            .flex_row()
+            .gap(px(18.))
+            .child(picture)
+            .child(words)
+            .into_any_element()
     }
 
     /// Does what was chosen after installing.

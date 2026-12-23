@@ -430,6 +430,16 @@ fn destination(config: &InstallConfig, facts: &Facts) -> String {
 
 /// The encryption tile.
 fn encryption(config: &InstallConfig) -> String {
+    let what = encryption_kind(config);
+    if config.recovery_key && config.encrypts() {
+        format!("{what} · recovery key")
+    } else {
+        what
+    }
+}
+
+/// What encrypts the disk, and what unlocks it.
+fn encryption_kind(config: &InstallConfig) -> String {
     let unlock = |u: Unlock| match u {
         Unlock::Passphrase => "LUKS2 · passphrase",
         Unlock::Tpm2 => "LUKS2 · TPM2 or passphrase",

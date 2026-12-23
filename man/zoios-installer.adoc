@@ -220,6 +220,10 @@ and enrolled), and fwupd. The new system's _system.lua_ gets
 With Secure Boot on with other keys (the manufacturer's) the keys are only
 made: the system starts once Secure Boot is turned off, or once the keys
 are enrolled from setup mode (*sbctl enroll-keys --microsoft*).
+*recovery_key* (default false; with an encrypted disk) also makes a recovery
+key with *systemd-cryptenroll*(1): a long random passphrase, shown once when the
+installation is done (a silent installation prints it), and neither logged nor
+stored.
 *apparmor* (absent: on when the distribution has an *apparmor* feature)
 enforces AppArmor: its packages are installed and the new _system.lua_
 gets `security({ apparmor = true, lockdown = "auto" })` (kernel lockdown

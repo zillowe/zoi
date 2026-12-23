@@ -204,6 +204,8 @@ pub struct Installer {
     pub progress: Option<Progress>,
     /// What to do after installing.
     pub after: After,
+    /// The user has the recovery key (the finish page).
+    pub key_kept: bool,
     /// The network and power.
     pub status: LiveStatus,
     /// The language list's search (welcome and language pages).
@@ -258,6 +260,7 @@ impl Installer {
             review: None,
             progress: None,
             after: After::Reboot,
+            key_kept: false,
             status,
             search: None,
             welcome_language: language,

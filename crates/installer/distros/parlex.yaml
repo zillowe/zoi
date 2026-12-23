@@ -28,16 +28,31 @@ profiles:
       - "@main/chrony"
     services:
       - firewalld.service
+      # Stops what uses up the memory before the machine freezes.
+      - systemd-oomd.service
+      # Says at login how many updates there are; it installs nothing.
+      - zoi-update-notice.timer
   - name: server
     description: OpenSSH server running at boot, and console tools
     packages:
       - "@main/firewalld"
       - "@main/chrony"
+      - "@core/smartmontools"
+      - "@core/audit"
+      - "@core/audit:rules"
       - "@main/tmux"
       - "@main/htop"
     services:
       - firewalld.service
+      # Stops what uses up the memory before the machine freezes.
+      - systemd-oomd.service
+      # Says at login how many updates there are; it installs nothing.
+      - zoi-update-notice.timer
       - sshd.service
+      # Warns about disks that are about to fail, and logs what matters for
+      # security (logins, privileges, AppArmor's refusals).
+      - smartd.service
+      - auditd.service
   - name: development
     description: The build toolchain (GCC, make, autotools, pkgconf) and Git
     packages:
@@ -47,6 +62,10 @@ profiles:
       - "@main/chrony"
     services:
       - firewalld.service
+      # Stops what uses up the memory before the machine freezes.
+      - systemd-oomd.service
+      # Says at login how many updates there are; it installs nothing.
+      - zoi-update-notice.timer
   # The desktops, as Fedora's KDE Plasma and Workstation editions install
   # them (Wayland only). They boot quietly behind Plymouth's splash, which
   # only shows with `splash`: Fedora's flicker-free boot (`rhgb quiet`,
@@ -60,7 +79,8 @@ profiles:
   # chrony keeps the clock (with NTS), kmscon runs on the virtual consoles,
   # Avahi resolves .local names, and firewalld guards them with the
   # parlex-desktop zone (SSH, KDE Connect, .local names and the Samba
-  # client only). They boot with GRUB,
+  # client only). Discover and GNOME Software notify about updates. They
+  # boot with GRUB,
   # themed by parlex-desktop's Parlex GRUB theme, unless the disk is
   # encrypted (GRUB cannot read /boot inside it): then systemd-boot on
   # UEFI and Limine on BIOS. The other profiles use systemd-boot on UEFI
@@ -96,12 +116,15 @@ profiles:
       - power-profiles-daemon.service
       - kmsconvt@.service
       # Fedora's maintenance timers: TRIM weekly, firmware metadata
-      # (fwupd's LVFS) daily; printers shared on the network as queues;
-      # thermald on Intel CPUs (it skips other machines).
+      # (fwupd's LVFS) daily; thermald on Intel CPUs (it skips other
+      # machines).
       - fstrim.timer
       - fwupd-refresh.timer
-      - cups-browsed.service
       - thermald.service
+      # Warnings about failing disks, and stopping what uses up the memory
+      # before the machine freezes.
+      - smartd.service
+      - systemd-oomd.service
   - name: gnome
     description: The GNOME desktop, with LibreOffice and GNOME's applications
     network: networkmanager
@@ -131,12 +154,18 @@ profiles:
       - power-profiles-daemon.service
       - kmsconvt@.service
       # Fedora's maintenance timers: TRIM weekly, firmware metadata
-      # (fwupd's LVFS) daily; printers shared on the network as queues;
-      # thermald on Intel CPUs (it skips other machines).
+      # (fwupd's LVFS) daily; thermald on Intel CPUs (it skips other
+      # machines).
       - fstrim.timer
       - fwupd-refresh.timer
-      - cups-browsed.service
       - thermald.service
+      # Warnings about failing disks, and stopping what uses up the memory
+      # before the machine freezes.
+      - smartd.service
+      - systemd-oomd.service
+      # GNOME Software tells about updates but does not look for them while
+      # it may not download them by itself.
+      - zoi-update-notice.timer
 default_profile: minimal
 
 # Graphics drivers, installed for the display controllers they match,

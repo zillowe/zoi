@@ -30,6 +30,8 @@ pub mod manual;
 pub mod offline;
 /// GPT partition types.
 pub mod parttype;
+/// The recovery key of the encrypted disks.
+pub mod recovery;
 /// Installing again over an old system, keeping `/home`.
 pub mod reinstall;
 /// What an installation will do, and the checks before it starts.

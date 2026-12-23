@@ -556,6 +556,26 @@ impl Installer {
         cx.notify();
     }
 
+    /// Whether to make a recovery key for the encrypted disk.
+    fn recovery_key_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.draft.as_ref().is_some_and(|d| d.config.recovery_key);
+        check_row(
+            "recovery-key",
+            "Make a recovery key",
+            "A long random key that also opens the disk, for a forgotten \
+             passphrase. It is shown once, when the installation is done, to \
+             be written down.",
+            on
+        )
+        .on_change(cx.listener(|this, on, _, cx| {
+            if let Some(draft) = &mut this.draft {
+                draft.config.recovery_key = *on;
+                cx.notify();
+            }
+        }))
+        .into_any_element()
+    }
+
     /// The passphrase panel: the switch, two passphrase inputs, their
     /// strength and what else unlocks.
     fn passphrase_panel(
@@ -637,6 +657,7 @@ impl Installer {
                 .when(self.unlock_kinds().len() > 1, |c| {
                     c.child(self.select_field("unlock"))
                 })
+                .child(self.recovery_key_row(cx))
             })
             .into_any_element()
     }
@@ -849,8 +870,9 @@ impl Installer {
                 content = content.child(self.render_layout_options(&ui, cx));
             }
             DiskMode::Reinstall => {
-                content = content
-                    .child(div().mt(px(12.)).child(self.render_reinstall(&ui)));
+                content = content.child(
+                    div().mt(px(12.)).child(self.render_reinstall(&ui, cx))
+                );
             }
             DiskMode::Manual => {
                 content = content.child(div().mt(px(12.)).child(info_box(
@@ -878,7 +900,11 @@ impl Installer {
 
     /// What replacing the system keeps, and the passphrase of an encrypted
     /// one.
-    fn render_reinstall(&self, ui: &DiskUi) -> AnyElement {
+    fn render_reinstall(
+        &self,
+        ui: &DiskUi,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         if ui.device.is_none() {
             return div().into_any_element();
         }
@@ -914,6 +940,7 @@ impl Installer {
                     .when(self.unlock_kinds().len() > 1, |p| {
                         p.child(self.select_field("unlock"))
                     })
+                    .child(self.recovery_key_row(cx))
             )
             .into_any_element()
     }
@@ -1692,6 +1719,7 @@ impl Installer {
                                 .child(self.select_field("unlock"))
                         )
                     })
+                    .child(div().mt(px(12.)).child(self.recovery_key_row(cx)))
                     .into_any_element()
                 } else {
                     body.child(info_box(

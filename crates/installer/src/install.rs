@@ -562,7 +562,8 @@ fn package_available(zoi: &str, package: &str, offline: Option<&str>) -> bool {
     })
 }
 
-/// Installs the system `config` describes.
+/// Installs the system `config` describes. Returns the recovery key it made
+/// for the encrypted disks, if `config` asks for one, to be shown once.
 ///
 /// # Errors
 ///
@@ -574,7 +575,7 @@ pub fn install(
     config: &InstallConfig,
     credentials: &Credentials,
     options: &Options
-) -> Result<()> {
+) -> Result<Option<String>> {
     let problems = config.problems(credentials, distro, options.uefi);
     if !problems.is_empty() {
         return Err(anyhow!(
@@ -755,12 +756,23 @@ pub fn install(
 
     run_custom_commands(runner, zoi, config, &target)?;
 
+    // Last: the key exists only in this process until it is shown.
+    let recovery_key = if config.recovery_key {
+        crate::recovery::enroll(
+            runner,
+            &layout,
+            credentials.encryption_password.as_deref()
+        )?
+    } else {
+        None
+    };
+
     if let Some(log) = runner.log_path().map(Path::to_path_buf) {
         let to = in_target(&target, "/var/log/zoios-installer/install.log");
         runner.copy(&log, &to)?;
     }
     runner.stage(&format!("{} is installed", distro.name));
-    Ok(())
+    Ok(recovery_key)
 }
 
 #[cfg(test)]

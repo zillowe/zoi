@@ -280,19 +280,31 @@ fn run(args: &Args) -> Result<()> {
         .log_path()
         .map_or_else(String::new, |p| format!(" The log is {}.", p.display()));
     match result {
-        Ok(()) if args.dry_run => {
+        Ok(_) if args.dry_run => {
             println!(
                 "\nThat is what an installation would do; nothing was \
                  changed.{log}"
             );
             Ok(())
         }
-        Ok(()) => {
+        Ok(recovery_key) => {
             println!(
                 "\n{} {} is installed.{log}",
                 "Done:".green().bold(),
                 distro.name
             );
+            if let Some(key) = recovery_key {
+                if args.silent {
+                    println!(
+                        "\n{} It opens the encrypted disks when the \
+                         passphrase is lost. Keep it away from this computer; \
+                         it is not shown again.\n\n  {key}",
+                        "Recovery key:".yellow().bold()
+                    );
+                } else {
+                    tui::show_recovery_key(&key)?;
+                }
+            }
             if args.silent {
                 print_next_steps(&args.target);
                 Ok(())
