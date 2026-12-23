@@ -109,6 +109,8 @@ pub mod uninstall;
 pub mod unpin;
 /// The `update` command.
 pub mod update;
+/// The login message about updates.
+pub mod update_notice;
 /// The `upgrade` command.
 pub mod upgrade;
 /// The `utils` command.

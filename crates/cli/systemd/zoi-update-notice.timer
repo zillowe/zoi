@@ -1,0 +1,13 @@
+[Unit]
+Description=Look for package updates daily
+Documentation=man:zoi(1)
+
+[Timer]
+# The notice is in /run, so every start needs a new one.
+OnBootSec=5min
+OnUnitActiveSec=1d
+# Not every machine at once.
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

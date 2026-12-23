@@ -2524,12 +2524,13 @@ fn apply_upgrades(
             &problems
         ));
     }
+    crate::cmd::update_notice::clear();
     Ok(())
 }
 
 /// Calculates the number of security advisories that affect a package at two
 /// builds, the installed one (`old`) and the update (`new`).
-fn advisory_counts(
+pub(crate) fn advisory_counts(
     registry_handle: &str,
     package: &str,
     sub_package: Option<&str>,

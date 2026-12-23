@@ -1,0 +1,12 @@
+[Unit]
+Description=Look for package updates and say so at login
+Documentation=man:zoi(1)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Syncs the registries and counts; it downloads and installs no package.
+ExecStart=/usr/bin/zoi sync --no-pm --notice /run/motd.d/60-zoi-updates
+Nice=19
+IOSchedulingClass=idle

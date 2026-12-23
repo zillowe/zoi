@@ -516,6 +516,10 @@ the latest commit; `--pure` builds use it to find a package's last
 published version. *--local*:: Sync into ./.zoi/pkgs/db
 from zoi.lua. *--frozen*:: With *--local*, use zoi.lock.
 *--scope*=_user|system_:: Sync scope (conflicts with *--local*).
+*--notice* _FILE_:: Write how many updates there are to _FILE_, for the login
+  message (or remove it when there are none), instead of listing them. It
+  installs nothing. _zoi-update-notice.timer_ runs it daily, for
+  _/run/motd.d/60-zoi-updates_.
 *--no-outdated*:: Do not list, after the sync, the installed packages that
 have updates (as *list --outdated* does), which it does by default.
 +

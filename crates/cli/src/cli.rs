@@ -458,6 +458,17 @@ enum Commands {
         #[arg(long, conflicts_with = "local")]
         no_outdated: bool,
 
+        /// Write how many updates there are to FILE, for the login message
+        /// (or remove it when there are none), instead of listing them:
+        /// what zoi-update-notice.timer runs
+        #[arg(
+            long,
+            value_name = "FILE",
+            value_hint = ValueHint::FilePath,
+            conflicts_with_all = ["local", "output"]
+        )]
+        notice: Option<PathBuf>,
+
         /// Write the synced registries (database, snapshots and their
         /// signatures, keys) into DIR, an offline package set, instead of
         /// this machine's database, which is left untouched
@@ -1528,6 +1539,7 @@ pub fn run() -> anyhow::Result<()> {
                 frozen,
                 scope,
                 no_outdated,
+                notice,
                 output
             } => {
                 if let Some(dir) = output {
@@ -1565,10 +1577,13 @@ pub fn run() -> anyhow::Result<()> {
                     plugin_manager.trigger_hook_nonfatal("on_post_sync", None);
                     // What the new index offers for what is installed, as
                     // `zoi list --outdated` shows it.
-                    if res.is_ok() && !no_outdated {
+                    res?;
+                    if let Some(file) = notice {
+                        cmd::update_notice::write(&file)?;
+                    } else if !no_outdated {
                         cmd::list::show_outdated_after_sync();
                     }
-                    res
+                    Ok(())
                 }
             }
             Commands::List {
