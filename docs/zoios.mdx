@@ -253,7 +253,7 @@ Also since Zoi 1.40.0:
 - The keyboard layout follows the language until you choose one.
 - **Hostname** suggests a name from the first user's name and the machine's model (`alex-thinkpad-x1`). Every network you join sees it, so it is only used when you accept it.
 - **Timezone** can be found from the network. That asks the service the distribution names (`geoip_url`; for Parlex Linux `geoip.kde.org`), which sees the machine's network address, and only happens when you choose it.
-- With **Hibernate** in the swap choices (`"hibernate": true`), the new system gets a swap file as large as the RAM (beside zram, when that is the swap), `resume=` and `resume_offset=` on its kernel command line, and dracut's `resume` module. `systemctl hibernate` then works. Secure Boot locks the kernel down, which forbids hibernation, so the installers refuse both together.
+- With **Hibernate** in the swap choices (`"hibernate": true`), the new system gets a swap file as large as the RAM (beside zram, when that is the swap), `resume=` and `resume_offset=` on its kernel command line, and dracut's `resume` module. `systemctl hibernate` then works. Secure Boot locks the kernel down, which forbids hibernation, so the installers refuse both together. They also refuse it with `/` on F2FS, which moves the swap file when it is turned on, and on thin LVM volumes, whose pool would change while the memory is saved.
 - On a desktop profile, a user can be logged in automatically at every start (`"autologin": "alex"`).
 - Groups of applications can be added to the profile: drawing and photos, video, programming, containers (`"app_groups": ["graphics"]`). Each is a collection, so `zoi install @main/parlex-apps:graphics` adds it later. For an [offline installation](#offline-installation), add the collection to the package set.
 - With NetworkManager, the networks joined in the live system (Wi-Fi and its passwords) are known to the new one, as with iwd.
@@ -295,8 +295,16 @@ Since Zoi 1.40.0. When a disk has too little free space, the installers can shri
 
 - NTFS (Windows), ext2, ext3, ext4 and btrfs (unless it spans several disks) can be shrunk. XFS and F2FS cannot, and encrypted partitions (BitLocker, LUKS) have to be shrunk from their own system.
 - The installer asks the filesystem's own tool how small it can get, and leaves 10% and 2 GiB more than that. The files stay, as do the partition's start, type, name and PARTUUID.
-- Nothing is changed when Windows is hibernated, which its Fast Startup does at each shutdown, or has errors, or when a Linux on the disk is hibernated. Turn Fast Startup off with `powercfg /h off` as administrator, then shut Windows down.
+- Nothing is changed when Windows is hibernated, which its Fast Startup does at each shutdown, or has errors, or when a Linux on the disk is hibernated, in a swap partition or a swap file. Turn Fast Startup off with `powercfg /h off` as administrator, then shut Windows down.
 - The filesystem is shrunk before its partition. Have a backup, and keep a laptop plugged in: turning the computer off in the middle can damage the files. Windows checks its disk at the next start.
+
+Shrinking or not, the installers refuse to go beside:
+
+- a Linux hibernated in a swap partition, which would find the shared EFI system partition changed when it wakes up;
+- another system of the same distribution on that disk, as both would use the same boot files. Replace it, keeping `/home`, or use another disk;
+- with systemd-boot and a small EFI system partition, a system that has an XBOOTLDR `/boot`, the only one systemd-boot looks at. Choose GRUB or Limine.
+
+The partition table as it was before any change is written to the installer's log, `/var/log/zoios-installer/install.log`, in the form `sfdisk` reads.
 
 ### Drivers and a newer installer from a USB stick
 

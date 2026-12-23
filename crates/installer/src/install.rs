@@ -462,6 +462,7 @@ fn make_swap_file(
                 &format!("of={path}"),
                 "bs=1M",
                 &format!("count={}", gib.saturating_mul(1024)),
+                "conv=fsync",
                 "status=progress"
             ]
         )?;
@@ -486,6 +487,10 @@ fn set_up_hibernation(
     layout: &Layout,
     target: &Path
 ) -> Result<String> {
+    // One mounted by hand is only known now.
+    if layout.root_fstype == "f2fs" {
+        return Err(anyhow!(crate::config::F2FS_HIBERNATION));
+    }
     runner.stage("Setting up hibernation");
     let file = layout
         .filesystems
@@ -500,7 +505,7 @@ fn set_up_hibernation(
             vec!["inspect-internal", "map-swapfile", "-r", &path]
         )
     } else {
-        ("filefrag", vec!["-b4096", "-e", &path])
+        ("filefrag", vec!["-s", "-b4096", "-e", &path])
     };
     let offset = if runner.dry_run() {
         runner.note(&format!(
@@ -1192,7 +1197,7 @@ mod tests {
         let log = std::fs::read_to_string(dir.path().join("log/install.log"))
             .expect("log");
         for step in [
-            "$ wipefs --all --force /dev/vdz",
+            "$ wipefs --all /dev/vdz",
             "mkfs.ext4 -F -L root /dev/vdz2",
             "system distro build --target",
             "grub-install --target=i386-pc /dev/vdz",
@@ -1556,8 +1561,8 @@ mod tests {
             false
         );
         for step in [
-            "$ wipefs --all --force /dev/vdy",
-            "$ wipefs --all --force /dev/vdz",
+            "$ wipefs --all /dev/vdy",
+            "$ wipefs --all /dev/vdz",
             "type=A19D880F-05FC-4D3B-A006-743F0F84911E, name=\"root\"",
             "mdadm --create /dev/md/root --run --level=1 --raid-devices=2 \
              --metadata=1.2 --name=root /dev/vdy2 /dev/vdz2",

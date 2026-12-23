@@ -69,11 +69,13 @@ _/mnt_, an installation:
   the disk's largest free space with *sfdisk --append*, and no existing
   partition is formatted or moved. One of them (NTFS, ext4 or btrfs) can be
   shrunk first to make room (*shrink*), its filesystem before the partition;
-  a hibernated or damaged Windows is refused. The disk's EFI system partition is shared: as
+  a hibernated or damaged Windows, and a hibernated Linux, are refused, as
+  is a second system of the same distribution on the disk. The disk's EFI system partition is shared: as
   _/boot_ when it has 1 GiB free, else at _/efi_ beside a new 1 GiB XBOOTLDR
   _/boot_ (systemd-boot, Limine), or at _/boot/efi_ with _/boot_ on the
   root filesystem (GRUB). Limine is refused when another system on the ESP
-  already starts with it. The other systems' EFI loaders
+  already starts with it, and systemd-boot when it would need a second
+  XBOOTLDR partition. The other systems' EFI loaders
   found on it go into the boot menu: systemd-boot lists Windows by itself
   and gets an entry (_loader/entries/other-*.conf_ on the ESP) for each
   other one; GRUB gets a chainloading entry for each in
@@ -175,7 +177,8 @@ When the installation fails, the target is left mounted to look at.
   *lzo-rle*), *firewall* (*firewalld*, the default, or *ufw*, which refuses
   what comes in but SSH when *sshd.service* is enabled), *hibernate* (default
   false: also make a swap file as large as the RAM and set the kernel and
-  the initramfs up to resume from it; not with *secure_boot*), *network*, *profile*, *firmware*
+  the initramfs up to resume from it; not with *secure_boot*, _/_ on F2FS or
+  thin LVM volumes), *network*, *profile*, *firmware*
   (*detect*, the default, *all* or *none*), *users*, *root_ssh_keys* (SSH public keys that
   may log in as root, with or without a root password), *packages*, *services*
   (extra systemd units to enable), *registries* (extra registry URLs) and

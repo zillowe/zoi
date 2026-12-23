@@ -143,13 +143,78 @@ fn ext_minimum(node: &str) -> Result<u64> {
     Ok(blocks.saturating_mul(block))
 }
 
-/// Runs `with` on the btrfs of `node`, mounted.
-fn mounted<T>(node: &str, with: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Where Linux systems keep a swap file, from the top of their filesystem
+/// (the subvolumes of btrfs are directories there).
+const SWAP_FILES: &[&str] = &[
+    "swapfile",
+    "swap.img",
+    "swap/swapfile",
+    "@swap/swapfile",
+    "@swapfile/swapfile",
+    "@/swapfile",
+    "@/swap.img",
+    "@/swap/swapfile",
+    "root/swapfile",
+    "root/swap/swapfile"
+];
+
+/// Whether the swap area starting with `page` (its first 4 KiB) holds a
+/// hibernated system: the kernel changes its signature then.
+fn is_hibernation(page: &[u8]) -> bool {
+    page.get(4086..4096).is_some_and(|signature| {
+        [&b"S1SUSPEND"[..], b"S2SUSPEND", b"ULSUSPEND", b"LINHIB0001"]
+            .iter()
+            .any(|s| signature.starts_with(s))
+    })
+}
+
+/// Whether a Linux whose filesystem is mounted at `top` is hibernated in a
+/// swap file.
+fn hibernated_in(top: &Path) -> bool {
+    use std::io::Read;
+    SWAP_FILES.iter().any(|name| {
+        let path = top.join(name);
+        // Not a link, which could lead out of it.
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let mut page = [0; 4096];
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_exact(&mut page))
+            .is_ok_and(|()| is_hibernation(&page))
+    })
+}
+
+/// Runs `with` on the filesystem of `node`, mounted without changing
+/// anything on it: not even its journal is replayed, which would damage a
+/// hibernated system's.
+fn mounted<T>(
+    node: &str,
+    fstype: &str,
+    with: impl FnOnce() -> Result<T>
+) -> Result<T> {
+    let options = if fstype == "btrfs" {
+        "ro,rescue=nologreplay,subvolid=5"
+    } else {
+        "ro,noload"
+    };
     std::fs::create_dir_all(MOUNT)?;
-    Runner::query("mount", &["-t", "btrfs", "-o", "subvolid=5", node, MOUNT])?;
+    Runner::query("mount", &["-t", fstype, "-o", options, node, MOUNT])?;
     let result = with();
-    Runner::query("umount", &[MOUNT])?;
-    result
+    let unmounted = Runner::query("umount", &[MOUNT]);
+    let result = result?;
+    unmounted?;
+    Ok(result)
+}
+
+/// Checks that no Linux on `node` is hibernated in a swap file.
+fn check_awake(node: &str, fstype: &str) -> Result<()> {
+    // The driver of ext4 is the one for the older ones too.
+    let driver = if fstype == "btrfs" { fstype } else { "ext4" };
+    if mounted(node, driver, || Ok(hibernated_in(Path::new(MOUNT))))? {
+        bail!("the Linux on it is hibernated: start it and shut it down");
+    }
+    Ok(())
 }
 
 /// The bytes a btrfs on `node` needs.
@@ -159,7 +224,7 @@ fn btrfs_minimum(node: &str) -> Result<u64> {
         bail!("its btrfs is on several disks");
     }
     let id = btrfs_device(&show)?;
-    let min = mounted(node, || {
+    let min = mounted(node, "btrfs", || {
         Runner::query(
             "btrfs",
             &["inspect-internal", "min-dev-size", "--id", &id, MOUNT]
@@ -212,10 +277,13 @@ fn minimum(details: &DiskDetails, node: &str) -> Result<u64> {
         Some(Err(why)) => bail!("{node} is {why}"),
         None => bail!("{node} has no filesystem that can be shrunk")
     }
-    if fstype != "ntfs"
-        && details.filesystems.iter().any(|(_, f, _)| f == "swsuspend")
-    {
-        bail!("a Linux on this disk is hibernated: start it and shut it down");
+    if fstype != "ntfs" {
+        if crate::beside::hibernated(details).is_some() {
+            bail!(
+                "a Linux on this disk is hibernated: start it and shut it down"
+            );
+        }
+        check_awake(node, fstype)?;
     }
     match fstype {
         "ntfs" => ntfs_minimum(node),
@@ -462,6 +530,26 @@ mod tests {
         assert_eq!(btrfs_device(show).expect("id"), "3");
         assert_eq!(number_after(show, "Total devices"), Some(1));
         assert_eq!(with_room(100 * GIB), 112);
+    }
+
+    #[test]
+    fn a_hibernated_swap_file_is_found() {
+        let dir = tempfile::tempdir().expect("dir");
+        let write = |name: &str, signature: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().expect("parent"))
+                .expect("directory");
+            let mut page = vec![0; 4086];
+            page.extend_from_slice(signature);
+            page.resize(8192, 0);
+            std::fs::write(path, page).expect("file");
+        };
+        assert!(!hibernated_in(dir.path()));
+        write("@swap/swapfile", b"SWAPSPACE2");
+        assert!(!hibernated_in(dir.path()));
+        write("@swap/swapfile", b"S1SUSPEND\0");
+        assert!(hibernated_in(dir.path()));
+        assert!(!is_hibernation(b"S1SUSPEND"));
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub struct Machine {
     /// The LVM volume groups already on the machine, with a physical
     /// volume of each (`vgs -o vg_name,pv_name`).
     pub volume_groups: Vec<(String, String)>,
+    /// The ZFS pools already on the machine ([`crate::zfs::pools`]).
+    pub zfs_pools: Vec<(String, String)>,
     /// It has a TPM 2.0.
     pub tpm2: bool,
     /// It can make ZFS pools ([`crate::zfs::usable`]).
@@ -96,6 +98,7 @@ impl Machine {
                 "/sys/class/tpm/tpm0/tpm_version_major"
             )
             .is_ok_and(|v| v.trim() == "2"),
+            zfs_pools: crate::zfs::pools(),
             zfs: crate::zfs::usable(),
             stratis: crate::stratis::usable(),
             secure_boot: zoi_system::secure_boot::firmware_state(),
@@ -265,8 +268,7 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                     ))),
                     (Some(Ok(details)), Some(boot)) => {
                         if let Err(e) = crate::beside::check_shared_esp(
-                            boot.kind,
-                            &details.esp_files
+                            boot.kind, details, own
                         )
                         .and_then(|()| {
                             crate::beside::plan(
@@ -352,17 +354,33 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                     .to_string()
                 ));
             }
-            // One on the disks themselves goes with them.
+            // One on the disks themselves goes with them, if they are erased.
+            let stays = |partition: &str| {
+                beside || !whole.disks().iter().any(|d| on_disk(partition, d))
+            };
             if whole.lvm
-                && machine.volume_groups.iter().any(|(vg, pv)| {
-                    vg == disk::VOLUME_GROUP
-                        && !whole.disks().iter().any(|d| on_disk(pv, d))
-                })
+                && let Some((_, pv)) = machine
+                    .volume_groups
+                    .iter()
+                    .find(|(vg, pv)| vg == disk::VOLUME_GROUP && stays(pv))
             {
                 found.push(Finding::error(format!(
-                    "a volume group named {0} is already on another disk: \
-                     remove it (vgremove {0}) or install without LVM",
+                    "a volume group named {} is already on {pv}: rename it \
+                     (vgrename) or install without LVM",
                     disk::VOLUME_GROUP
+                )));
+            }
+            if whole.filesystem == Filesystem::Zfs
+                && let Some((_, part)) = machine
+                    .zfs_pools
+                    .iter()
+                    .find(|(pool, p)| pool == crate::zfs::POOL && stays(p))
+            {
+                found.push(Finding::error(format!(
+                    "a ZFS pool named {} is already on {part}, and the new \
+                     system could not tell them apart: rename it (zpool \
+                     import with a new name) or choose another filesystem",
+                    crate::zfs::POOL
                 )));
             }
             if whole.raid.is_some() && machine.uefi {
@@ -382,6 +400,22 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
             }
             match (&machine.details, bootloader) {
                 (Some(Ok(details)), Some(boot)) => {
+                    if let Some(node) = crate::beside::hibernated(details)
+                        && !manual.partitions.iter().any(|p| {
+                            p.format
+                                && crate::manual::device_of(
+                                    details,
+                                    &p.partition
+                                ) == node
+                        })
+                    {
+                        found.push(Finding::error(format!(
+                            "a Linux on this disk is hibernated (in {node}), \
+                             and would damage what changes while it sleeps: \
+                             start it and shut it down, or have {node} \
+                             formatted"
+                        )));
+                    }
                     found.extend(crate::manual::validate(
                         manual,
                         details,
@@ -507,7 +541,8 @@ fn check_disk<'a>(
     if !d.holders.is_empty() {
         found.push(Finding::error(format!(
             "{device} is in use by {}: close them first (cryptsetup close, \
-             vgchange -an, mdadm --stop, stratis pool stop)",
+             vgchange -an, mdadm --stop, stratis pool stop, zpool export, \
+             umount)",
             d.holders.join(", ")
         )));
     }
@@ -1580,6 +1615,7 @@ mod tests {
             target_free: None,
             memory_kib: 4 << 20,
             volume_groups: Vec::new(),
+            zfs_pools: Vec::new(),
             tpm2: false,
             zfs: true,
             stratis: true,
@@ -1735,7 +1771,7 @@ mod tests {
         machine.volume_groups =
             parse_vgs("  zoios /dev/vdab2\n  data /dev/sdb\n");
         let found = preflight(&config, &machine);
-        assert!(found.iter().any(|f| f.text.contains("another disk")));
+        assert!(found.iter().any(|f| f.text.contains("on /dev/vdab2")));
         assert!(on_disk("/dev/nvme0n1p2", "/dev/nvme0n1"));
         assert!(!on_disk("/dev/sdab1", "/dev/sda"));
     }
@@ -1805,6 +1841,21 @@ mod tests {
         ] {
             assert!(text.contains(wanted), "{wanted}\n{text}");
         }
+        // An old volume group or pool on the disk stays there.
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.lvm = true;
+            d.filesystem = Filesystem::Ext4;
+        }
+        machine.volume_groups = parse_vgs("  zoios /dev/nvme0n1p2\n");
+        assert!(has_errors(&preflight(&config, &machine)));
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.lvm = false;
+            d.filesystem = Filesystem::Zfs;
+        }
+        assert!(!has_errors(&preflight(&config, &machine)));
+        machine.zfs_pools =
+            vec![("zoios".to_string(), "/dev/nvme0n1p2".to_string())];
+        assert!(has_errors(&preflight(&config, &machine)));
         // Not read: no installing.
         machine.details = Some(Err("no such disk".to_string()));
         assert!(has_errors(&preflight(&config, &machine)));

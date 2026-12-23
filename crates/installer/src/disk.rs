@@ -142,8 +142,32 @@ pub struct DiskUse {
     pub read_only: bool,
     /// Where it or something on it is mounted (`[SWAP]` for swap in use).
     pub mountpoints: Vec<String>,
-    /// Opened LUKS volumes, LVM volumes and RAID arrays on it.
+    /// Opened LUKS volumes, LVM volumes and RAID arrays on it, and what
+    /// else keeps it busy ([`HELD`]).
     pub holders: Vec<String>
+}
+
+/// The holder of a disk the kernel says is in use, where lsblk names none:
+/// it shows a btrfs on several disks as mounted from one of them, and an
+/// imported ZFS pool not at all.
+pub const HELD: &str = "a filesystem or pool on several disks";
+
+/// Whether something in the kernel holds the disk `device`, or a partition
+/// of it: it cannot be opened exclusively then. Without root it cannot tell.
+#[cfg(target_os = "linux")]
+fn held(device: &str) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_EXCL)
+        .open(device)
+        .is_err_and(|e| e.raw_os_error() == Some(nix::libc::EBUSY))
+}
+
+/// Only Linux is asked.
+#[cfg(not(target_os = "linux"))]
+fn held(_device: &str) -> bool {
+    false
 }
 
 impl DiskUse {
@@ -226,7 +250,13 @@ fn lsblk_json() -> Result<String> {
 ///
 /// Returns an error if `lsblk` fails.
 pub fn disk_use() -> Result<Vec<DiskUse>> {
-    parse_disk_use(&lsblk_json()?)
+    let mut disks = parse_disk_use(&lsblk_json()?)?;
+    for disk in &mut disks {
+        if disk.is_free() && held(&disk.disk.path) {
+            disk.holders.push(HELD.to_string());
+        }
+    }
+    Ok(disks)
 }
 
 /// The disks an installation can go to.
@@ -235,7 +265,48 @@ pub fn disk_use() -> Result<Vec<DiskUse>> {
 ///
 /// Returns an error if `lsblk` fails.
 pub fn list_disks() -> Result<Vec<Disk>> {
-    parse_disks(&lsblk_json()?)
+    Ok(disk_use()?
+        .into_iter()
+        .filter(DiskUse::is_free)
+        .map(|d| d.disk)
+        .collect())
+}
+
+/// Checks, right before `devices` are changed, that each is a writable disk
+/// nothing uses.
+///
+/// # Errors
+///
+/// Returns an error if one is not, or if that cannot be found out.
+pub(crate) fn ensure_free(runner: &Runner, devices: &[&str]) -> Result<()> {
+    if runner.dry_run() {
+        return Ok(());
+    }
+    let free = list_disks().context("finding out which disks are in use")?;
+    for device in devices {
+        if !free.iter().any(|d| d.path == *device) {
+            return Err(anyhow!(
+                "{device} is in use (something on it is mounted or open) or \
+                 is not a writable disk"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Writes the partition table of `device` to the log before it is changed:
+/// `sfdisk` can put it back from that.
+pub(crate) fn log_table(runner: &mut Runner, device: &str) {
+    if runner.dry_run() {
+        return;
+    }
+    // A disk without a table has nothing to keep.
+    if let Ok(dump) = Runner::query("sfdisk", &["--dump", device]) {
+        runner.log(&format!("the partition table of {device} until now:"));
+        for line in dump.lines() {
+            runner.log(&format!("   | {line}"));
+        }
+    }
 }
 
 /// The path of partition `number` on `disk`: `/dev/sda2`, but
@@ -824,17 +895,9 @@ pub fn set_up_whole_disk(
     swap_file: bool,
     target: &Path
 ) -> Result<Layout> {
-    let free = list_disks().ok();
+    ensure_free(runner, &disk.disks())?;
     for device in disk.disks() {
-        let in_use = free
-            .as_ref()
-            .is_some_and(|d| !d.iter().any(|d| d.path == device));
-        if in_use && !runner.dry_run() {
-            return Err(anyhow!(
-                "{device} is in use (something on it is mounted) or is not a \
-                 writable disk"
-            ));
-        }
+        log_table(runner, device);
     }
     let plan = partition_plan(disk, uefi, bootloader);
     // The RAID set's disks, each laid out as the first.
@@ -845,7 +908,8 @@ pub fn set_up_whole_disk(
     }
     for device in &members {
         runner.stage(&format!("Partitioning {device}"));
-        runner.run("wipefs", &["--all", "--force", device])?;
+        // Without --force it refuses a disk that is in use after all.
+        runner.run("wipefs", &["--all", device])?;
         runner.run_with_input(
             "sfdisk",
             &["--wipe", "always", "--wipe-partitions", "always", device],
@@ -854,7 +918,7 @@ pub fn set_up_whole_disk(
     }
     if let Some(home) = &disk.home_disk {
         runner.stage(&format!("Partitioning {home} for /home"));
-        runner.run("wipefs", &["--all", "--force", home])?;
+        runner.run("wipefs", &["--all", home])?;
         runner.run_with_input(
             "sfdisk",
             &["--wipe", "always", "--wipe-partitions", "always", home],

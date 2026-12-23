@@ -348,6 +348,18 @@ fn judge(
     } else {
         top.to_path_buf()
     };
+    // Another system's btrfs, without the subvolume of /. What is left of an
+    // interrupted installation has only the installer's (@home, @log).
+    if btrfs
+        && !root.is_dir()
+        && std::fs::read_dir(top)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| !e.file_name().to_string_lossy().starts_with('@'))
+    {
+        return Err(format!("it does not hold {own}"));
+    }
     match os_id(&root) {
         Some(id) if id == own => {}
         Some(id) => return Err(format!("it holds {id}, not {own}")),
@@ -671,6 +683,9 @@ mod tests {
         // unknown files are left alone.
         std::fs::remove_dir_all(top.join("@")).expect("remove");
         assert_eq!(judge(top, true, false, "parlex"), Ok(()));
+        std::fs::create_dir(top.join("root")).expect("subvolume");
+        assert!(judge(top, true, true, "parlex").is_err());
+        std::fs::remove_dir(top.join("root")).expect("remove");
         std::fs::create_dir_all(top.join("@/etc/zoi")).expect("directory");
         assert_eq!(judge(top, true, false, "parlex"), Ok(()));
         std::fs::remove_dir(top.join("@/etc/zoi")).expect("remove");

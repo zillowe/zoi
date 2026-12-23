@@ -124,6 +124,7 @@ pub fn machine() -> Machine {
         target_free: None,
         memory_kib: 16 << 20,
         volume_groups: Vec::new(),
+        zfs_pools: Vec::new(),
         tpm2: true,
         zfs: true,
         stratis: true,

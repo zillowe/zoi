@@ -1238,6 +1238,33 @@ pub fn default_swap_gib(memory_kib: u64) -> u64 {
     memory_kib.div_ceil(1024 * 1024).clamp(1, 8)
 }
 
+/// Why a system on F2FS cannot hibernate.
+pub(crate) const F2FS_HIBERNATION: &str =
+    "hibernation does not work with / on F2FS, which moves the swap file when \
+     it is turned on: choose another filesystem";
+
+/// Why a system on `disk` cannot hibernate, if so. It has to find its swap
+/// file where it was, and the disk as it left it.
+fn no_hibernation(disk: &DiskConfig) -> Option<&'static str> {
+    let filesystem = match disk {
+        DiskConfig::Manual(manual) => {
+            manual.at(ManualMount::Root).and_then(|p| p.filesystem)
+        }
+        _ => disk.layout().map(|d| d.filesystem)
+    };
+    if filesystem == Some(Filesystem::F2fs) {
+        return Some(F2FS_HIBERNATION);
+    }
+    // Writing the image to a swap file that a snapshot shares changes the
+    // pool's metadata after the memory was saved.
+    disk.layout()
+        .is_some_and(|d| d.lvm && d.lvm_thin)
+        .then_some(
+            "hibernation does not work on thin LVM volumes, whose pool would \
+             change while the memory is saved: turn one of them off"
+        )
+}
+
 /// The swap file size in GiB to hibernate with `memory_kib` of RAM: all of
 /// it, so that a machine with its memory full still can.
 #[must_use]
@@ -1765,6 +1792,11 @@ impl InstallConfig {
                  lockdown forbids it: choose one of them"
                     .to_string()
             );
+        }
+        if self.hibernate
+            && let Some(why) = self.disk.as_ref().and_then(no_hibernation)
+        {
+            problems.push(why.to_string());
         }
         if self.has_swap_file()
             && self
@@ -2397,6 +2429,29 @@ mod tests {
         assert_eq!(config.snapshots, None);
         let text = serde_json::to_string(&config).expect("json");
         assert!(!text.contains("snapshots"), "{text}");
+    }
+
+    #[test]
+    fn hibernation_needs_a_swap_file_that_stays_put() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        config.hibernate = true;
+        let problems = |config: &InstallConfig| {
+            config.problems(&credentials, &distro, true).join("\n")
+        };
+        assert!(!problems(&config).contains("hibernation"));
+        let set = |config: &mut InstallConfig, filesystem, thin| {
+            let disk = config.disk.as_mut().and_then(DiskConfig::layout_mut);
+            let disk = disk.expect("a disk");
+            disk.filesystem = filesystem;
+            (disk.lvm, disk.lvm_thin) = (thin, thin);
+        };
+        set(&mut config, Filesystem::F2fs, false);
+        assert!(problems(&config).contains("F2FS"));
+        set(&mut config, Filesystem::Ext4, true);
+        assert!(problems(&config).contains("thin LVM"));
+        config.hibernate = false;
+        assert!(!problems(&config).contains("thin LVM"));
     }
 
     #[test]

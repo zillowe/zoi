@@ -660,6 +660,7 @@ pub fn set_up(
     let root_partition = device_of(details, &root.partition);
     let mut result = Layout::default();
 
+    disk::ensure_free(runner, &[&layout.device])?;
     // Nothing is changed before the system to replace was looked at.
     let previous = if layout.keep_home {
         runner.stage("Checking the system to replace");

@@ -37,6 +37,18 @@ pub const DATASETS: [(&str, &str); 4] = [
     ("cache", "/var/cache")
 ];
 
+/// The ZFS pools on the machine's disks, each with a partition of it.
+#[must_use]
+pub fn pools() -> Vec<(String, String)> {
+    Runner::query("lsblk", &["-J", "-l", "-o", "PATH,FSTYPE,LABEL"])
+        .and_then(|json| crate::beside::parse_filesystems(&json))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, fstype, _)| fstype == "zfs_member")
+        .map(|(path, _, pool)| (pool, path))
+        .collect()
+}
+
 /// Whether this (live) system can make a pool: it has the programs and its
 /// kernel the module.
 #[must_use]

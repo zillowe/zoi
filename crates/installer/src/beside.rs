@@ -440,16 +440,79 @@ pub fn holds_limine(files: &[String]) -> bool {
     })
 }
 
-/// Checks that installing `bootloader` leaves the other systems on the ESP
-/// (holding `files`) theirs.
+/// The partition of `details`'s disk that holds a hibernated Linux, if any.
+#[must_use]
+pub fn hibernated(details: &DiskDetails) -> Option<&str> {
+    details
+        .filesystems
+        .iter()
+        .find(|(_, fstype, _)| fstype == "swsuspend")
+        .map(|(node, _, _)| node.as_str())
+}
+
+/// Whether `files` (paths on the ESP) has boot files of a system installed
+/// with Zoi: the distribution `own`'s EFI directory, or boot entries and
+/// kernel images, which are named alike on all of them.
+fn holds_own(files: &[String], own: &str) -> bool {
+    let directory = format!("efi/{}/", own.to_ascii_lowercase());
+    files.iter().any(|file| {
+        let file = file.trim_start_matches('/').to_ascii_lowercase();
+        (!own.is_empty() && file.starts_with(&directory))
+            || file.starts_with("efi/linux/zoios-")
+            || file.starts_with("loader/entries/zoios-")
+    })
+}
+
+/// Checks that installing `bootloader` beside the systems `details`
+/// describes leaves each its own boot files, and that the new one's are
+/// found. `own` is the distribution's id.
 ///
 /// # Errors
 ///
-/// Returns an error when Limine would replace another system's.
+/// Returns an error, saying what to do, when it would not.
 pub fn check_shared_esp(
     bootloader: Bootloader,
-    files: &[String]
+    details: &DiskDetails,
+    own: &str
 ) -> Result<()> {
+    let files = &details.esp_files;
+    let has = |kind| {
+        details
+            .table
+            .partitions
+            .iter()
+            .find(|p| parttype::is(&p.kind, kind))
+    };
+    if let Some(node) = hibernated(details) {
+        bail!(
+            "a Linux on this disk is hibernated (in {node}), and would find \
+             the shared EFI system partition changed when it wakes up: start \
+             it and shut it down"
+        );
+    }
+    // Files alone may be left of one whose partitions are gone.
+    if let Some(root) = has(parttype::ROOT).or_else(|| has(parttype::LVM))
+        && holds_own(files, own)
+    {
+        bail!(
+            "a system like this one is already on this disk ({}), and both \
+             would use the same boot files: replace it, keeping /home, or use \
+             another disk (if it is gone, delete its files from the EFI \
+             system partition)",
+            root.node
+        );
+    }
+    if bootloader == Bootloader::SystemdBoot
+        && details.esp_free < ESP_BOOT_ROOM
+        && let Some(boot) = has(parttype::XBOOTLDR)
+    {
+        bail!(
+            "another system on this disk has a \"Linux extended boot\" \
+             partition ({}), the only one systemd-boot would look at: choose \
+             GRUB or Limine",
+            boot.node
+        );
+    }
     if bootloader == Bootloader::Limine && holds_limine(files) {
         bail!(
             "another system on this disk already starts with Limine, which \
@@ -595,7 +658,8 @@ pub struct DiskDetails {
     pub filesystems: Vec<(String, String, String)>,
     /// Free bytes on the ESP.
     pub esp_free: u64,
-    /// The files under the ESP's `EFI` directory (`EFI/x/y.efi`).
+    /// The files under the ESP's `EFI` directory (`EFI/x/y.efi`), and its
+    /// boot entries (`loader/entries/x.conf`).
     pub esp_files: Vec<String>
 }
 
@@ -640,10 +704,14 @@ pub fn parse_filesystems(json: &str) -> Result<Vec<(String, String, String)>> {
         .collect())
 }
 
-/// Lists the files under `dir/EFI`, three levels deep, as `EFI/...`.
+/// Lists the files under `dir/EFI`, three levels deep, as `EFI/...`, and
+/// those in `dir/loader/entries`.
 fn list_efi(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
-    let mut stack = vec![(dir.join("EFI"), "EFI".to_string(), 0)];
+    let mut stack = vec![
+        (dir.join("EFI"), "EFI".to_string(), 0),
+        (dir.join("loader/entries"), "loader/entries".to_string(), 3),
+    ];
     while let Some((path, shown, depth)) = stack.pop() {
         for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -739,8 +807,10 @@ pub fn set_up(
     own: &str,
     target: &Path
 ) -> Result<crate::disk::Layout> {
-    check_shared_esp(bootloader, &details.esp_files)?;
+    check_shared_esp(bootloader, details, own)?;
     let plan = plan(&details.table, disk, bootloader, details.esp_free)?;
+    crate::disk::ensure_free(runner, &[&disk.device])?;
+    crate::disk::log_table(runner, &disk.device);
     if let Some(shrink) = &disk.shrink {
         crate::shrink::apply(runner, details, shrink)?;
     }
@@ -748,9 +818,18 @@ pub fn set_up(
         "Adding partitions to {} (the others are kept as they are)",
         disk.device
     ));
+    // What a deleted partition left in the free space goes: the kernel or
+    // udev could take a new partition there for an old volume.
     runner.run_with_input(
         "sfdisk",
-        &["--append", &disk.device],
+        &[
+            "--wipe",
+            "never",
+            "--wipe-partitions",
+            "always",
+            "--append",
+            &disk.device
+        ],
         &plan.script
     )?;
     runner.run("udevadm", &["settle"])?;
@@ -884,13 +963,52 @@ mod tests {
     #[test]
     fn what_cannot_be_shared_is_refused() {
         let mut table = windows_disk();
+        let mut details = DiskDetails {
+            table: windows_disk(),
+            filesystems: Vec::new(),
+            esp_free: 70 << 20,
+            esp_files: vec!["EFI/Limine/BOOTX64.EFI".to_string()]
+        };
+        let check = |boot, details: &DiskDetails| {
+            check_shared_esp(boot, details, "parlex").map_err(|e| e.to_string())
+        };
         // Another system's Limine is not replaced.
-        let files = ["EFI/Limine/BOOTX64.EFI".to_string()];
-        let err =
-            check_shared_esp(Bootloader::Limine, &files).expect_err("limine");
-        assert!(err.to_string().contains("Limine"), "{err}");
-        check_shared_esp(Bootloader::Grub, &files).expect("GRUB fits");
-        check_shared_esp(Bootloader::Limine, &[]).expect("no Limine yet");
+        let err = check(Bootloader::Limine, &details).expect_err("limine");
+        assert!(err.contains("Limine"), "{err}");
+        check(Bootloader::Grub, &details).expect("GRUB fits");
+        details.esp_files.clear();
+        check(Bootloader::Limine, &details).expect("no Limine yet");
+        // Nor are this distribution's own files, unless its system is gone.
+        for file in [
+            "EFI/parlex/grubx64.efi",
+            "EFI/Linux/zoios-6.12.1.efi",
+            "loader/entries/zoios-6.12.1.conf"
+        ] {
+            details.esp_files = vec![file.to_string()];
+            details.table = windows_disk();
+            check(Bootloader::SystemdBoot, &details).expect("only files");
+            if let Some(p) = details.table.partitions.last_mut() {
+                p.kind = parttype::ROOT.to_string();
+            }
+            let err = check(Bootloader::SystemdBoot, &details)
+                .expect_err("the same system");
+            assert!(err.contains("already on this disk"), "{err}");
+        }
+        details.esp_files.clear();
+        // systemd-boot would only find the other system's kernels.
+        if let Some(p) = details.table.partitions.last_mut() {
+            p.kind = parttype::XBOOTLDR.to_string();
+        }
+        assert!(check(Bootloader::SystemdBoot, &details).is_err());
+        check(Bootloader::Grub, &details).expect("GRUB has its own");
+        // The ESP is not changed under a hibernated system.
+        details.filesystems = vec![(
+            "/dev/nvme0n1p4".to_string(),
+            "swsuspend".to_string(),
+            String::new()
+        )];
+        let err = check(Bootloader::Grub, &details).expect_err("hibernated");
+        assert!(err.contains("/dev/nvme0n1p4"), "{err}");
         // Little free space left.
         if let Some(p) = table.partitions.last_mut() {
             p.size = 1_073_741_790 - 419_670_016 - 4 * 2048 * 1024;
@@ -986,7 +1104,8 @@ mod tests {
         let log = std::fs::read_to_string(dir.path().join("install.log"))
             .expect("log");
         for step in [
-            "$ sfdisk --append /dev/nvme0n1",
+            "$ sfdisk --wipe never --wipe-partitions always --append \
+             /dev/nvme0n1",
             "mkfs.fat -F 32 -n BOOT /dev/nvme0n1p5",
             "mkfs.btrfs -f -L root /dev/nvme0n1p6",
             "mount -o umask=0077 /dev/nvme0n1p1"
