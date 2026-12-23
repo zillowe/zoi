@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Credentials, DiskConfig, InstallConfig, Network};
-use crate::run::{Event, Progress, Runner};
+use crate::run::Runner;
 
 /// How to write them, for the installers' fields.
 pub const HELP: &str =
@@ -320,17 +320,6 @@ pub fn problem(
         })
 }
 
-/// Shows nothing, for attaching disks while a screen is open.
-struct Silent;
-
-impl Progress for Silent {
-    fn event(&mut self, _: Event<'_>, _: bool) {}
-
-    fn captures_output(&self) -> bool {
-        true
-    }
-}
-
 /// Attaches `disks` to the live system without printing anything, for the
 /// guided installers.
 ///
@@ -342,7 +331,7 @@ pub fn attach_quietly(
     initiator: Option<&str>,
     password: Option<&str>
 ) -> Result<()> {
-    let mut runner = Runner::new(false, None).with_progress(Box::new(Silent));
+    let mut runner = Runner::silent();
     attach(&mut runner, disks, initiator, password)
 }
 

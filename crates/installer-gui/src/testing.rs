@@ -250,6 +250,21 @@ pub fn facts() -> Facts {
                 .chain(found)
                 .collect())
         }),
+        load_drivers: Arc::new(|spec| {
+            if spec.contains("empty") {
+                Err(format!("{spec} has no drivers"))
+            } else {
+                Ok(self::disks()
+                    .into_iter()
+                    .map(|disk| DiskInfo {
+                        holds: String::new(),
+                        opal: false,
+                        disk
+                    })
+                    .collect())
+            }
+        }),
+        drivers: None,
         drives: Arc::new(|| {
             Ok(vec![Drive {
                 device: "/dev/sdb1".to_string(),

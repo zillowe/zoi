@@ -149,6 +149,11 @@ pub struct InstallConfig {
     /// [`crate::offline`]). Unset downloads from the registries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_packages: Option<String>,
+    /// A folder of firmware and kernel modules this machine needs, as
+    /// [`InstallConfig::offline_packages`] names one (see
+    /// [`crate::drivers`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drivers: Option<String>,
     /// Set up UEFI Secure Boot with the owner's own keys (see
     /// [`crate::secureboot`]). Unset leaves it as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1040,6 +1045,7 @@ impl InstallConfig {
             log_server: None,
             autologin: None,
             offline_packages: None,
+            drivers: None,
             secure_boot: None,
             recovery_key: false,
             recovery_key_certificate: None,
@@ -1521,6 +1527,14 @@ impl InstallConfig {
         {
             problems.push(format!(
                 "'{spec}' names no package folder: give an absolute path, or \
+                 LABEL=<label>[/<folder>]"
+            ));
+        }
+        if let Some(spec) = &self.drivers
+            && !crate::offline::valid_spec(spec)
+        {
+            problems.push(format!(
+                "'{spec}' names no driver folder: give an absolute path, or \
                  LABEL=<label>[/<folder>]"
             ));
         }

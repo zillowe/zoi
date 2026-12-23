@@ -41,6 +41,11 @@ struct Args {
     #[arg(long, conflicts_with = "config")]
     no_answers: bool,
 
+    /// Update this installer first, from an offline package set (a folder,
+    /// or LABEL=<volume label>[/<folder>])
+    #[arg(long, value_name = "FOLDER")]
+    updates: Option<String>,
+
     /// Install the --config and --creds without asking anything
     #[arg(long, requires = "config")]
     silent: bool,
@@ -187,8 +192,52 @@ fn after_install(distro: &Distro, zoi: &str, target: &Path) -> Result<()> {
     }
 }
 
+/// Loads the extra drivers `config` or the boot options name, or those on
+/// a labelled USB stick once that is confirmed.
+fn load_drivers(args: &Args, config: &mut InstallConfig) -> Result<()> {
+    use zoios_installer::drivers;
+    if config.drivers.is_none() {
+        config.drivers = answers::BootOptions::running().drivers;
+    }
+    if args.dry_run {
+        return Ok(());
+    }
+    if config.drivers.is_none() && !args.silent {
+        let Some(found) = drivers::detect() else {
+            return Ok(());
+        };
+        if !tui::ask(&format!(
+            "There is a volume labelled {} with drivers. Load them, and copy \
+             them into the new system?",
+            drivers::LABEL
+        ))? {
+            return Ok(());
+        }
+        config.drivers = Some(found);
+    }
+    let Some(spec) = &config.drivers else {
+        return Ok(());
+    };
+    match drivers::load(&mut Runner::new(false, None), spec) {
+        Err(e) if args.silent => Err(e),
+        Err(e) => {
+            config.drivers = None;
+            tui::tell("Extra drivers", &format!("{e:#}"))
+        }
+        Ok(()) => Ok(())
+    }
+}
+
 /// Runs the installer.
 fn run(mut args: Args) -> Result<()> {
+    let zoi = args
+        .zoi
+        .clone()
+        .or_else(|| std::env::var("ZOI").ok())
+        .unwrap_or_else(|| "zoi".to_string());
+    if !args.dry_run {
+        zoios_installer::updates::apply(args.updates.as_deref(), &zoi)?;
+    }
     if args.list_disks {
         for disk in disk::list_disks()? {
             println!("{}", disk.describe());
@@ -248,6 +297,7 @@ fn run(mut args: Args) -> Result<()> {
     }
     let uefi = hardware::uefi();
     // Before the disks are looked at.
+    load_drivers(args, &mut config)?;
     if !args.dry_run
         && let Err(e) = zoios_installer::netdisk::attach(
             &mut Runner::new(false, None),
@@ -287,11 +337,6 @@ fn run(mut args: Args) -> Result<()> {
         }
     }
 
-    let zoi = args
-        .zoi
-        .clone()
-        .or_else(|| std::env::var("ZOI").ok())
-        .unwrap_or_else(|| "zoi".to_string());
     let log_dir = if zoi_core::utils::is_effective_root() && !args.dry_run {
         PathBuf::from(LOG_DIR)
     } else {

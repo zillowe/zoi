@@ -49,6 +49,10 @@ pub type AttachFn = dyn Fn(
     + Send
     + Sync;
 
+/// Loads the drivers in a folder, and lists the disks again.
+pub type DriversFn =
+    dyn Fn(&str) -> Result<Vec<DiskInfo>, String> + Send + Sync;
+
 /// Reads the live system's network and power.
 pub type StatusFn = dyn Fn() -> LiveStatus + Send + Sync;
 
@@ -103,6 +107,10 @@ pub struct Facts {
     pub drives: Arc<DrivesFn>,
     /// Attaches network disks.
     pub attach: Arc<AttachFn>,
+    /// Loads extra drivers.
+    pub load_drivers: Arc<DriversFn>,
+    /// The volume with drivers that is plugged in, as the setting names it.
+    pub drivers: Option<String>,
     /// Reads the network and power.
     pub status: Arc<StatusFn>
 }
@@ -231,6 +239,12 @@ impl Facts {
                 .map_err(|e| format!("{e:#}"))?;
                 Ok(disks())
             }),
+            load_drivers: Arc::new(|spec| {
+                zoios_installer::drivers::load_quietly(spec)
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok(disks())
+            }),
+            drivers: zoios_installer::drivers::detect(),
             status: Arc::new(live_status)
         }
     }

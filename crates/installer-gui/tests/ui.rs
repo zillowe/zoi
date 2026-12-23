@@ -822,6 +822,26 @@ fn more_can_open_the_encrypted_disk(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn drivers_are_loaded_from_a_stick(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Firmware, window, cx);
+        i.set_value("drivers", "/run/media/empty", window, cx);
+    });
+    opened.click(cx, "load-drivers");
+    let notice = opened.read(cx, |i| i.notice.clone()).unwrap_or_default();
+    assert!(notice.contains("has no drivers"), "{notice}");
+    opened.update(cx, |i, window, cx| {
+        i.set_value("drivers", "LABEL=ZOIOS-DRV", window, cx);
+    });
+    opened.click(cx, "load-drivers");
+    opened.read(cx, |i| {
+        assert_eq!(i.notice, None);
+        assert_eq!(i.config.drivers.as_deref(), Some("LABEL=ZOIOS-DRV"));
+    });
+}
+
+#[gpui_kit::test]
 fn a_host_name_is_only_suggested(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     let before = opened.read(cx, |i| i.config.hostname.clone());

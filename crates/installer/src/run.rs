@@ -155,6 +155,24 @@ impl Runner {
         self
     }
 
+    /// A runner that shows and logs nothing, for steps taken while a screen
+    /// is open.
+    #[must_use]
+    pub fn silent() -> Self {
+        /// Shows nothing.
+        struct Silent;
+
+        impl Progress for Silent {
+            fn event(&mut self, _: Event<'_>, _: bool) {}
+
+            fn captures_output(&self) -> bool {
+                true
+            }
+        }
+
+        Self::new(false, None).with_progress(Box::new(Silent))
+    }
+
     /// Whether this is a dry run.
     #[must_use]
     pub fn dry_run(&self) -> bool {

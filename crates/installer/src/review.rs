@@ -1327,6 +1327,9 @@ pub fn review(
             Firmware::None => "none"
         }
     ));
+    if let Some(spec) = &config.drivers {
+        software.push(format!("Extra drivers from {spec}"));
+    }
     sections.push(Section {
         title: "Software".to_string(),
         lines: software

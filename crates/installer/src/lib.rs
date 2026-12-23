@@ -26,6 +26,8 @@ pub mod disk;
 pub mod distro;
 /// Joining an Active Directory domain.
 pub mod domain;
+/// Firmware and kernel modules from a USB stick.
+pub mod drivers;
 /// Leaving the first user to the first start.
 pub mod first_boot;
 /// The time zone, asked from the network.
@@ -72,3 +74,5 @@ pub mod strength;
 pub mod system_lua;
 /// The guided, menu-driven installer.
 pub mod tui;
+/// A newer installer from a USB stick.
+pub mod updates;

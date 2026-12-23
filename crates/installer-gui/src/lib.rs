@@ -123,6 +123,11 @@ pub struct Args {
     #[arg(long, conflicts_with = "config")]
     pub no_answers: bool,
 
+    /// Update this installer first, from an offline package set (a folder,
+    /// or LABEL=<volume label>[/<folder>])
+    #[arg(long, value_name = "FOLDER")]
+    pub updates: Option<String>,
+
     /// Show every step of the installation without changing anything
     #[arg(long)]
     pub dry_run: bool,
@@ -148,6 +153,14 @@ pub struct Args {
     /// Where "Save configuration" writes by default
     #[arg(long, value_name = "DIR")]
     pub save_dir: Option<PathBuf>
+}
+
+/// The Zoi `args` name.
+fn zoi_program(args: &Args) -> String {
+    args.zoi
+        .clone()
+        .or_else(|| std::env::var("ZOI").ok())
+        .unwrap_or_else(|| "zoi".to_string())
 }
 
 /// What starting with `args` gives: the options, the configuration and
@@ -201,11 +214,7 @@ pub fn prepare(
         .clone()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let zoi = args
-        .zoi
-        .clone()
-        .or_else(|| std::env::var("ZOI").ok())
-        .unwrap_or_else(|| "zoi".to_string());
+    let zoi = zoi_program(args);
     let options = Options {
         distro,
         distro_source: source,
@@ -230,6 +239,12 @@ pub const APP_ID: &str = "org.zillowe.ZoiosInstaller";
 ///
 /// Returns an error if the distribution or a configuration cannot be read.
 pub fn run(args: &Args) -> Result<()> {
+    if !args.dry_run {
+        zoios_installer::updates::apply(
+            args.updates.as_deref(),
+            &zoi_program(args)
+        )?;
+    }
     let mut args = args.clone();
     let mut origin = None;
     if args.config.is_none()
@@ -246,6 +261,22 @@ pub fn run(args: &Args) -> Result<()> {
             Some(warning) => format!("{origin} {warning}"),
             None => origin
         });
+    }
+    // Before the disks are looked at.
+    if config.drivers.is_none() {
+        config.drivers =
+            zoios_installer::answers::BootOptions::running().drivers;
+    }
+    if !options.dry_run
+        && let Some(spec) = &config.drivers
+        && let Err(e) = zoios_installer::drivers::load_quietly(spec)
+    {
+        let problem = format!("The extra drivers were not loaded: {e:#}.");
+        options.warning = Some(match options.warning {
+            Some(warning) => format!("{warning} {problem}"),
+            None => problem
+        });
+        config.drivers = None;
     }
     let facts = Facts::detect(&options.distro, &options.target);
     // Firmware in setup mode is an offer to enroll this machine's keys.

@@ -13,7 +13,9 @@ use zoios_installer::config::Firmware;
 use crate::app::Installer;
 use crate::pages::grid;
 use crate::summary::Page;
-use crate::widgets::{check_row, column, field, hint, info_box, radio_card};
+use crate::widgets::{
+    button, check_row, column, field, hint, info_box, radio_card, row
+};
 
 impl Installer {
     /// Sets up a software page.
@@ -41,6 +43,22 @@ impl Installer {
                     "registries",
                     &list,
                     "https://example.org/registry.git",
+                    false,
+                    window,
+                    cx
+                );
+            }
+            Page::Firmware => {
+                let spec = self
+                    .config
+                    .drivers
+                    .clone()
+                    .or_else(|| self.facts.drivers.clone())
+                    .unwrap_or_default();
+                self.input(
+                    "drivers",
+                    &spec,
+                    "/run/media/stick/drivers or LABEL=ZOIOS-DRV",
                     false,
                     window,
                     cx
@@ -297,9 +315,101 @@ impl Installer {
                                 cx
                             ))
                     )
+                    .child(self.render_drivers(cx))
                     .into_any_element()
             }
         }
+    }
+
+    /// The field loading drivers from a USB stick.
+    fn render_drivers(&self, cx: &mut Context<Self>) -> AnyElement {
+        let loading = self.draft.as_ref().is_some_and(|d| d.attaching);
+        let loaded = self.config.drivers.as_ref();
+        column()
+            .mt(px(18.))
+            .gap(px(6.))
+            .child(field(
+                "Extra drivers from a USB stick",
+                row()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.text_field("drivers"))
+                    )
+                    .child(
+                        button(
+                            "load-drivers",
+                            if loading { "Loading…" } else { "Load" }
+                        )
+                        .on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.load_drivers(window, cx);
+                            }
+                        ))
+                    )
+            ))
+            .child(hint(loaded.map_or_else(
+                || zoios_installer::drivers::HELP.to_string(),
+                |spec| {
+                    format!(
+                        "Loaded from {spec}, and copied into the new system."
+                    )
+                }
+            )))
+            .into_any_element()
+    }
+
+    /// Loads the drivers in the folder typed, in the background, and lists
+    /// the disks again. An empty field forgets them.
+    pub fn load_drivers(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let spec = self.value("drivers", cx).trim().to_string();
+        let Some(draft) = &mut self.draft else { return };
+        if draft.attaching {
+            return;
+        }
+        self.notice = None;
+        cx.notify();
+        if spec.is_empty() {
+            draft.config.drivers = None;
+            self.config.drivers = None;
+            return;
+        }
+        if !zoios_installer::offline::valid_spec(&spec) {
+            self.notice = Some(format!("'{spec}' names no folder."));
+            return;
+        }
+        draft.attaching = true;
+        let load = self.facts.load_drivers.clone();
+        let wanted = spec.clone();
+        let work = cx.background_executor().spawn(async move { load(&wanted) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(disks) => {
+                        this.facts.disks = disks;
+                        // They stay loaded whatever becomes of the page.
+                        this.config.drivers = Some(spec.clone());
+                        if let Some(draft) = &mut this.draft {
+                            draft.config.drivers = Some(spec);
+                        }
+                    }
+                    Err(e) => this.notice = Some(format!("{e}."))
+                }
+                if let Some(draft) = &mut this.draft {
+                    draft.attaching = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The package source page.

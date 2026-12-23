@@ -178,7 +178,7 @@ pub struct Draft {
     pub ssh_keys: Vec<String>,
     /// SSH keys are being read from an account, a URL or a file.
     pub reading_keys: bool,
-    /// Network disks are being attached.
+    /// Network disks are being attached, or drivers loaded.
     pub attaching: bool,
     /// The option selected on pages that choose among options that are not
     /// one configuration value (the package source, Secure Boot).

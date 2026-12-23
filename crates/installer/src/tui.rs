@@ -1814,13 +1814,21 @@ impl Guided<'_> {
                     ),
                     "All firmware (for a disk that moves between machines)"
                         .to_string(),
-                    "None (a virtual machine)".to_string()
+                    "None (a virtual machine)".to_string(),
+                    format!(
+                        "Extra drivers from a USB stick: {}",
+                        self.config.drivers.as_deref().unwrap_or("none")
+                    )
                 ];
                 if let Some(i) = select(screen, "Firmware", "", &options, 0)? {
                     self.config.firmware = match i {
                         0 => Firmware::Detect,
                         1 => Firmware::All,
-                        _ => Firmware::None
+                        2 => Firmware::None,
+                        _ => {
+                            self.edit_drivers(screen)?;
+                            return Ok(None);
+                        }
                     };
                 }
             }
@@ -3367,6 +3375,43 @@ impl Guided<'_> {
         Ok(())
     }
 
+    /// Asks for a folder of drivers and loads them.
+    fn edit_drivers(&mut self, screen: &mut Screen) -> Result<()> {
+        let mut text = self
+            .config
+            .drivers
+            .clone()
+            .or_else(crate::drivers::detect)
+            .unwrap_or_default();
+        let mut help = crate::drivers::HELP.to_string();
+        loop {
+            let Some(typed) =
+                input(screen, "Extra drivers", &help, &text, false)?
+            else {
+                return Ok(());
+            };
+            text = typed.trim().to_string();
+            if text.is_empty() {
+                self.config.drivers = None;
+                return Ok(());
+            }
+            let loaded = if crate::offline::valid_spec(&text) {
+                crate::drivers::load_quietly(&text)
+            } else {
+                Err(anyhow!("'{text}' names no folder"))
+            };
+            match loaded {
+                Ok(()) => {
+                    self.config.drivers = Some(text);
+                    return Ok(());
+                }
+                Err(e) => {
+                    help = format!("{e:#}. {}", crate::drivers::HELP);
+                }
+            }
+        }
+    }
+
     /// Asks for disks on the network and attaches them.
     fn edit_network_disks(&mut self, screen: &mut Screen) -> Result<()> {
         let title = "Network disks";
@@ -3685,6 +3730,15 @@ pub fn guided(
 /// Returns an error if the terminal cannot be used.
 pub fn tell(title: &str, text: &str) -> Result<()> {
     message(&mut Screen::open()?, title, text)
+}
+
+/// Asks a yes or no question on a screen of its own.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be used.
+pub fn ask(question: &str) -> Result<bool> {
+    confirm(&mut Screen::open()?, question)
 }
 
 /// Asks for a secret (shown as `*`) on a screen of its own; `None` on Esc.

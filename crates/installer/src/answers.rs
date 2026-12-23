@@ -7,6 +7,8 @@
 //!   `zoios-install.json`, and `zoios-credentials.json` beside it if there is
 //!   one, is mounted read-only and read (as Anaconda reads a kickstart from
 //!   `OEMDRV`);
+//! - `zoios.drivers=` names a folder of drivers ([`crate::drivers`]) and
+//!   `zoios.updates=` a newer installer ([`crate::updates`]);
 //! - `zoios.silent` installs them without asking anything. A stick alone only
 //!   fills in the answers: a machine is never erased because of what is plugged
 //!   into it.
@@ -42,6 +44,10 @@ pub struct BootOptions {
     pub config: Option<String>,
     /// `zoios.creds=`.
     pub creds: Option<String>,
+    /// `zoios.drivers=`.
+    pub drivers: Option<String>,
+    /// `zoios.updates=`.
+    pub updates: Option<String>,
     /// `zoios.silent`.
     pub silent: bool
 }
@@ -58,12 +64,18 @@ impl BootOptions {
                 found.config = Some(value.to_string());
             } else if let Some(value) = word.strip_prefix("zoios.creds=") {
                 found.creds = Some(value.to_string());
+            } else if let Some(value) = word.strip_prefix("zoios.drivers=") {
+                found.drivers = Some(value.to_string());
+            } else if let Some(value) = word.strip_prefix("zoios.updates=") {
+                found.updates = Some(value.to_string());
             } else if matches!(word, "zoios.silent" | "zoios.silent=1") {
                 found.silent = true;
             }
         }
         found.config = found.config.filter(|v| !v.is_empty());
         found.creds = found.creds.filter(|v| !v.is_empty());
+        found.drivers = found.drivers.filter(|v| !v.is_empty());
+        found.updates = found.updates.filter(|v| !v.is_empty());
         found
     }
 
@@ -146,12 +158,15 @@ mod tests {
     fn boot_options_name_the_answers() {
         let boot = BootOptions::parse(
             "quiet zoios.config=https://example.org/a.json zoios.silent \
-             zoios.creds=/run/creds.json"
+             zoios.creds=/run/creds.json zoios.drivers=LABEL=ZOIOS-DRV \
+             zoios.updates=/run/new"
         );
         assert_eq!(boot.config.as_deref(), Some("https://example.org/a.json"));
         assert_eq!(boot.creds.as_deref(), Some("/run/creds.json"));
+        assert_eq!(boot.drivers.as_deref(), Some("LABEL=ZOIOS-DRV"));
+        assert_eq!(boot.updates.as_deref(), Some("/run/new"));
         assert!(boot.silent);
-        let none = BootOptions::parse("quiet zoios.config= zoios.silentish");
+        let none = BootOptions::parse("quiet zoios.config= zoios.drivers=");
         assert_eq!(none, BootOptions::default());
         let answers = choose(boot, || panic!("no volume is needed"))
             .expect("the boot options'");

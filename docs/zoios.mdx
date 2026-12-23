@@ -278,6 +278,19 @@ Started without `--config`, both installers look for answers (since Zoi 1.40.0):
 
 They fill in the menu, and you still confirm the installation. To install without anyone at the machine, also add `zoios.silent` to the boot options: `zoios-installer` then behaves as with `--silent`. A stick alone never starts an installation, so plugging one in cannot erase a disk.
 
+### Drivers and a newer installer from a USB stick
+
+Since Zoi 1.40.0. When the live system lacks firmware or a kernel module that the disks or the network need, put them in a folder:
+
+```text
+firmware/            files as in /usr/lib/firmware
+modules/<release>/   modules (.ko, .ko.xz, .ko.zst) for the kernel `uname -r` names
+```
+
+On a volume labelled `ZOIOS-DRV`, `zoios-installer` finds the folder by itself and asks before loading it. Otherwise name it under **Firmware**, in the configuration (`"drivers": "LABEL=ZOIOS-DRV/laptop"`, or a path) or in the boot options (`zoios.drivers=`). The drivers are loaded before the disks are listed, and copied into the new system, to the `updates` folders the kernel looks in first. Zoi does not rebuild the modules when the kernel is updated, and with Secure Boot on the kernel only loads modules signed with a key it trusts. Drivers run as part of the kernel: only load those you trust.
+
+To install with a newer installer than the live system's, make an [offline package set](#offline-installation) with it (`zoi download --deps --for parlex --db <set> zoi zoios-installer zoios-installer-gui`) and start either installer with `--updates LABEL=PARLEX-PKGS/parlex-set`, or the live system with `zoios.updates=`. Zoi verifies the packages as it does for any installation, and the installer starts again as the new one.
+
 ### Offline installation
 
 Parlex can be installed without a network, from a package set prepared on any machine with Zoi (a Fedora laptop, say) and carried on a USB stick next to the ISO.

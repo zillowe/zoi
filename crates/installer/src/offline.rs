@@ -304,10 +304,9 @@ pub fn valid_spec(spec: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error if the volume cannot be mounted or the folder holds
-/// nothing to install from.
-pub fn resolve(runner: &mut Runner, spec: &str) -> Result<PathBuf> {
-    let dir = match spec.strip_prefix("LABEL=") {
+/// Returns an error if the volume cannot be mounted.
+pub fn folder(runner: &mut Runner, spec: &str) -> Result<PathBuf> {
+    Ok(match spec.strip_prefix("LABEL=") {
         Some(rest) => {
             let (label, sub) = rest.split_once('/').unwrap_or((rest, ""));
             let mount = PathBuf::from(MOUNT_ROOT).join(label);
@@ -342,7 +341,17 @@ pub fn resolve(runner: &mut Runner, spec: &str) -> Result<PathBuf> {
             }
         }
         None => PathBuf::from(spec)
-    };
+    })
+}
+
+/// [`folder`], holding packages.
+///
+/// # Errors
+///
+/// Returns an error if the volume cannot be mounted or the folder holds
+/// nothing to install from.
+pub fn resolve(runner: &mut Runner, spec: &str) -> Result<PathBuf> {
+    let dir = folder(runner, spec)?;
     if runner.dry_run() {
         return Ok(dir);
     }

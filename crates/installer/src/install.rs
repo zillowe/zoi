@@ -897,6 +897,9 @@ fn install_steps(
             0o644
         )?;
     }
+    if let Some(spec) = &config.drivers {
+        crate::drivers::install(runner, spec, &target)?;
+    }
     add_users_to_groups(runner, config, &target)?;
     set_snapshot_policy(runner, config, &layout, &target)?;
     crate::autologin::set_up(runner, distro, config, &target)?;
