@@ -422,6 +422,7 @@ follow the registry, and its version (`VERSION_ID` in os-release, which one of
 its packages installs) is a milestone every installation reaches by updating,
 with no separate upgrade command. When a system transaction changes it, Zoi
 says so once: `Parlex Linux is now 1.1 Beta (was 1.0 Beta). What is new:
+
 <url>`, the URL being os-release's `ZOIOS_RELEASE_NOTES_URL`, else its
 `HOME_URL`. The version last seen is kept in `/var/lib/zoi/os-version`; the
 first check only records it, and a distribution without a `VERSION_ID`
@@ -446,7 +447,7 @@ through `zoid`'s PackageKit interface:
    ([systemd.offline-updates(7)](https://www.freedesktop.org/software/systemd/man/systemd.offline-updates.html)),
    where `zoi-offline-update.service` runs `zoid offline-update`: it removes the
    trigger first (a failed update is not retried at every boot), runs `zoi
-   --offline update` over the cached archives, with Plymouth's update screen
+--offline update` over the cached archives, with Plymouth's update screen
    showing the progress, records the result for the desktop to show, and
    reboots or powers off.
 
