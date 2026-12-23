@@ -88,6 +88,9 @@ pub fn packages(
     if layout.lvm {
         add_all(&mut list, distro.feature("lvm"));
     }
+    if layout.lvm_thin {
+        add_all(&mut list, distro.feature("lvm-thin"));
+    }
     if !layout.md_uuids.is_empty() {
         add_all(&mut list, distro.feature("mdadm"));
     }
@@ -524,6 +527,7 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: false,
+            lvm_thin: false,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

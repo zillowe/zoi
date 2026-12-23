@@ -353,6 +353,11 @@ pub struct WholeDisk {
     /// physical volume filling the disk (inside LUKS when encrypted).
     #[serde(default)]
     pub lvm: bool,
+    /// Make the logical volumes thin: they take room from a shared pool as
+    /// it is written, and can be snapshotted cheaply. Only with
+    /// [`WholeDisk::lvm`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lvm_thin: bool,
     /// What else unlocks the LUKS volumes at boot, besides the passphrase.
     #[serde(default)]
     pub unlock: Unlock,
@@ -376,6 +381,12 @@ pub enum RaidLevel {
     Raid0,
     /// mdadm RAID1: mirrored.
     Raid1,
+    /// mdadm RAID4: striped, with a disk of parity (one may fail).
+    Raid4,
+    /// mdadm RAID5: striped, parity spread over the disks (one may fail).
+    Raid5,
+    /// mdadm RAID6: striped, with double parity (two may fail).
+    Raid6,
     /// mdadm RAID10: striped mirrors (four disks or more).
     Raid10,
     /// btrfs's own RAID1 of data and metadata (btrfs only).
@@ -384,14 +395,22 @@ pub enum RaidLevel {
 
 impl RaidLevel {
     /// Every level, in the order offered.
-    pub const ALL: [Self; 4] =
-        [Self::Raid1, Self::Raid0, Self::Raid10, Self::BtrfsRaid1];
+    pub const ALL: [Self; 7] = [
+        Self::Raid1,
+        Self::Raid5,
+        Self::Raid6,
+        Self::Raid10,
+        Self::Raid0,
+        Self::Raid4,
+        Self::BtrfsRaid1
+    ];
 
     /// The least disks it takes.
     #[must_use]
     pub fn min_disks(self) -> usize {
         match self {
-            Self::Raid10 => 4,
+            Self::Raid6 | Self::Raid10 => 4,
+            Self::Raid4 | Self::Raid5 => 3,
             _ => 2
         }
     }
@@ -408,6 +427,9 @@ impl RaidLevel {
         match self {
             Self::Raid0 => "0",
             Self::Raid1 | Self::BtrfsRaid1 => "1",
+            Self::Raid4 => "4",
+            Self::Raid5 => "5",
+            Self::Raid6 => "6",
             Self::Raid10 => "10"
         }
     }
@@ -418,6 +440,9 @@ impl RaidLevel {
         match self {
             Self::Raid0 => "RAID0 (striped, no redundancy)",
             Self::Raid1 => "RAID1 (mirrored)",
+            Self::Raid4 => "RAID4 (one disk of parity)",
+            Self::Raid5 => "RAID5 (parity: one disk may fail)",
+            Self::Raid6 => "RAID6 (double parity: two disks may fail)",
             Self::Raid10 => "RAID10 (striped mirrors)",
             Self::BtrfsRaid1 => "btrfs RAID1 (btrfs mirrors data and metadata)"
         }
@@ -592,6 +617,9 @@ impl WholeDisk {
                 problems.push("choose a RAID level for the disks".to_string());
             }
             None => {}
+        }
+        if self.lvm_thin && !self.lvm {
+            problems.push("thin volumes need LVM".to_string());
         }
         if self.home_disk.is_some() && self.separate_home {
             problems.push(
@@ -1654,6 +1682,7 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: false,
+            lvm_thin: false,
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

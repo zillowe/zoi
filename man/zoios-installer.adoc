@@ -196,7 +196,7 @@ When the installation fails, the target is left mounted to look at.
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
 "ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
-"encrypt": false, "compress": true, "lvm": false, "raid": null,
+"encrypt": false, "compress": true, "lvm": false, "lvm_thin": false, "raid": null,
 "raid_disks": [], "home_disk": null}`, `{"mode": "beside",
 ...}` with the same fields, `{"mode": "manual", ...}` (see *Partitioning
 manually*), or `{"mode": "pre_mounted"}`; *compress* (default true) mounts btrfs with
@@ -204,9 +204,11 @@ manually*), or `{"mode": "pre_mounted"}`; *compress* (default true) mounts btrfs
 LVM physical volume (inside LUKS when encrypted, as *cryptlvm*) in the
 volume group *zoios*, with the logical volumes *root* and, for a separate
 _/home_, *home*; the kernel command line gets *rd.lvm.lv=zoios/root*.
-*raid* (*raid1*, *raid0*, *raid10* or *btrfs-raid1*) makes *device* and
+With *lvm_thin* too, both are thin volumes in the thin pool *pool*, never
+together larger than it.
+*raid* (*raid1*, *raid5*, *raid6*, *raid10*, *raid0*, *raid4* or *btrfs-raid1*) makes *device* and
 *raid_disks* one: each is erased and laid out alike. With mdadm levels
-(*raid10* takes four disks or more), the partitions for _/_ (and a separate
+(*raid4* and *raid5* take three disks or more, *raid6* and *raid10* four), the partitions for _/_ (and a separate
 _/home_) become the arrays _/dev/md/root_ (and _/dev/md/home_), with LUKS
 and LVM on top as chosen; the new system gets _/etc/mdadm.conf_ and
 *rd.md.uuid=* for each array, as dracut assembles only those it is told
@@ -437,7 +439,7 @@ definition. Its keys:
   The kernel chosen unless another is picked (else the first).
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
-  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *mdadm*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
+  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh* (installed when
   *sshd.service* is enabled), *secureboot* (sbctl and a signing tool),
   *apparmor* (AppArmor and its profiles).

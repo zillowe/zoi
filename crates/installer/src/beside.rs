@@ -778,6 +778,7 @@ mod tests {
             encrypt: false,
             compress: true,
             lvm: false,
+            lvm_thin: false,
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

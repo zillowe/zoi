@@ -434,7 +434,11 @@ fn destination(config: &InstallConfig, facts: &Facts) -> String {
                 text.push_str(" · RAID");
             }
             if d.lvm {
-                text.push_str(" · LVM");
+                text.push_str(if d.lvm_thin {
+                    " · thin LVM"
+                } else {
+                    " · LVM"
+                });
             }
             text
         }

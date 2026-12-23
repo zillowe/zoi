@@ -296,6 +296,8 @@ pub struct Layout {
     pub bios_boot_partition: Option<u32>,
     /// A filesystem is on LVM.
     pub lvm: bool,
+    /// The logical volumes are thin.
+    pub lvm_thin: bool,
     /// The logical volume holding `/` (`zoios/root`), when the installer
     /// created it.
     pub lvm_root: Option<String>,
@@ -677,6 +679,83 @@ pub(crate) fn enroll(
     runner.run_with_secret("systemd-cryptenroll", &args, passphrase)
 }
 
+/// The thin pool in [`VOLUME_GROUP`] holding thin logical volumes.
+const THIN_POOL: &str = "pool";
+
+/// How large the thin `/` and `/home` are, of a pool of `pool` bytes: `/`
+/// as asked and `/home` the rest, or all for `/`. Together they are never
+/// larger than the pool, which would stop the system when it fills.
+fn thin_sizes(
+    pool: u64,
+    root_gib: u64,
+    separate_home: bool
+) -> Result<(u64, Option<u64>)> {
+    if !separate_home {
+        return Ok((pool, None));
+    }
+    let root = root_gib.saturating_mul(1 << 30);
+    pool.checked_sub(root)
+        .filter(|home| *home > 0)
+        .map(|home| (root, Some(home)))
+        .ok_or_else(|| {
+            anyhow!("the thin pool has no room for /home beside {root_gib} GiB")
+        })
+}
+
+/// Makes the thin pool and the thin volumes `root` and `home` in
+/// [`VOLUME_GROUP`]. A little of the group stays free, for the pool's
+/// metadata to grow.
+fn thin_volumes(
+    runner: &mut Runner,
+    disk: &WholeDisk,
+    separate_home: bool
+) -> Result<()> {
+    runner.run(
+        "lvcreate",
+        &[
+            "--yes",
+            "--type",
+            "thin-pool",
+            "-l",
+            "95%FREE",
+            "-n",
+            THIN_POOL,
+            VOLUME_GROUP
+        ]
+    )?;
+    let pool = format!("{VOLUME_GROUP}/{THIN_POOL}");
+    let size = if runner.dry_run() {
+        (disk.root_size_gib + 1) << 30
+    } else {
+        let out = Runner::query(
+            "lvs",
+            &[
+                "--noheadings",
+                "--nosuffix",
+                "--units",
+                "b",
+                "-o",
+                "lv_size",
+                &pool
+            ]
+        )?;
+        out.trim()
+            .parse()
+            .with_context(|| format!("the size of {pool}: '{out}'"))?
+    };
+    let (root, home) = thin_sizes(size, disk.root_size_gib, separate_home)?;
+    for (name, bytes) in [("root", Some(root)), ("home", home)] {
+        if let Some(bytes) = bytes {
+            let size = format!("{bytes}b");
+            runner.run(
+                "lvcreate",
+                &["--yes", "-V", &size, "--thinpool", &pool, "-n", name]
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Makes `pv` an LVM physical volume in [`VOLUME_GROUP`] holding the
 /// logical volume `root` and, with a separate `/home`, `home`. Returns
 /// their devices.
@@ -689,6 +768,12 @@ fn logical_volumes(
     runner.run("vgcreate", &["--yes", VOLUME_GROUP, pv])?;
     let separate_home =
         disk.separate_home && disk.filesystem != Filesystem::Btrfs;
+    let root_device = format!("/dev/{VOLUME_GROUP}/root");
+    let home_device = format!("/dev/{VOLUME_GROUP}/home");
+    if disk.lvm_thin {
+        thin_volumes(runner, disk, separate_home)?;
+        return Ok((root_device, separate_home.then_some(home_device)));
+    }
     let root_size = format!("{}G", disk.root_size_gib);
     let size: [&str; 2] = if separate_home {
         ["-L", &root_size]
@@ -704,11 +789,11 @@ fn logical_volumes(
             "lvcreate",
             &["--yes", "-l", "100%FREE", "-n", "home", VOLUME_GROUP]
         )?;
-        Some(format!("/dev/{VOLUME_GROUP}/home"))
+        Some(home_device)
     } else {
         None
     };
-    Ok((format!("/dev/{VOLUME_GROUP}/root"), home))
+    Ok((root_device, home))
 }
 
 /// Erases `disk` and lays it out, mounting the result at `target`. `uefi`
@@ -1002,6 +1087,7 @@ pub fn format_and_mount(
         root_device = root_lv;
         lvm_home = home_lv;
         layout.lvm = true;
+        layout.lvm_thin = disk.lvm_thin;
         layout.lvm_root = Some(format!("{VOLUME_GROUP}/root"));
     }
     let home_device = match (&home_partition, passphrase) {
@@ -1495,6 +1581,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thin_volumes_never_promise_more_than_the_pool_has() {
+        let gib = 1 << 30;
+        assert_eq!(
+            thin_sizes(100 * gib, 40, true).expect("sizes"),
+            (40 * gib, Some(60 * gib))
+        );
+        assert_eq!(
+            thin_sizes(100 * gib, 40, false).expect("sizes"),
+            (100 * gib, None)
+        );
+        assert!(thin_sizes(40 * gib, 40, true).is_err());
+    }
+
+    #[test]
     fn the_bios_boot_type_is_grubs() {
         // A GUID's first three fields are stored little-endian, the rest as
         // written: GRUB's BIOS boot partition type spells "Hah!IdontNeedEFI".
@@ -1572,6 +1672,7 @@ mod tests {
             encrypt: false,
             compress: true,
             lvm: false,
+            lvm_thin: false,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
@@ -1654,6 +1755,7 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: true,
+            lvm_thin: false,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

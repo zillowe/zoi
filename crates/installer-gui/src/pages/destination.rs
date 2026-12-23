@@ -77,6 +77,8 @@ pub struct DiskUi {
     pub unlock: Unlock,
     /// LVM.
     pub lvm: bool,
+    /// Thin logical volumes.
+    pub lvm_thin: bool,
     /// Other disks.
     pub more: More,
     /// The other disks of the RAID set.
@@ -106,6 +108,7 @@ impl Default for DiskUi {
             encrypt: false,
             unlock: Unlock::Passphrase,
             lvm: false,
+            lvm_thin: false,
             more: More::One,
             raid_disks: Vec::new(),
             raid: None,
@@ -136,6 +139,7 @@ impl DiskUi {
                 ui.encrypt = d.encrypt;
                 ui.unlock = d.unlock;
                 ui.lvm = d.lvm;
+                ui.lvm_thin = d.lvm_thin;
                 ui.raid = d.raid;
                 ui.raid_disks.clone_from(&d.raid_disks);
                 ui.home_disk.clone_from(&d.home_disk);
@@ -1190,8 +1194,8 @@ impl Installer {
                     self.select_field("raid-level")
                 )))
                 .child(hint(format!(
-                    "{} disks; RAID10 takes four or more, btrfs RAID1 needs \
-                     btrfs.",
+                    "{} disks; RAID4 and RAID5 take three or more, RAID6 and \
+                     RAID10 four, btrfs RAID1 needs btrfs.",
                     ui.raid_disks.len() + 1
                 )));
         }
@@ -1214,6 +1218,25 @@ impl Installer {
                     this.change_disk(|ui| ui.lvm = !ui.lvm, cx);
                 }))
             );
+            if ui.lvm {
+                body = body.child(
+                    check_row(
+                        "lvm-thin",
+                        "Thin volumes",
+                        "They take room from a shared pool as it is written, \
+                         for cheap snapshots.",
+                        ui.lvm_thin
+                    )
+                    .on_change(cx.listener(
+                        |this, _, _, cx| {
+                            this.change_disk(
+                                |ui| ui.lvm_thin = !ui.lvm_thin,
+                                cx
+                            );
+                        }
+                    ))
+                );
+            }
         }
         body.into_any_element()
     }
@@ -1403,6 +1426,10 @@ impl Installer {
             encrypt: ui.encrypt,
             compress: ui.compress,
             lvm: ui.lvm
+                && self.options.advanced
+                && ui.raid != Some(RaidLevel::BtrfsRaid1),
+            lvm_thin: ui.lvm
+                && ui.lvm_thin
                 && self.options.advanced
                 && ui.raid != Some(RaidLevel::BtrfsRaid1),
             unlock: if ui.encrypt {
@@ -1882,6 +1909,7 @@ pub fn beside_text(
         encrypt: false,
         compress: true,
         lvm: false,
+        lvm_thin: false,
         unlock: Unlock::Passphrase,
         raid: None,
         raid_disks: Vec::new(),

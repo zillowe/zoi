@@ -220,7 +220,7 @@ kernels:
 default_kernel: linux
 
 # The packages a choice in the installer needs. Keys the installer knows:
-# ext4, btrfs, xfs, f2fs, vfat, luks, lvm, mdadm, tpm2, fido2, uki, zram, wifi,
+# ext4, btrfs, xfs, f2fs, vfat, luks, lvm, lvm-thin, mdadm, tpm2, fido2, uki, zram, wifi,
 # networkmanager, grub, grub-efi, systemd-boot, limine, sudo, ssh, secureboot,
 # apparmor, domain.
 features:
@@ -231,6 +231,8 @@ features:
   vfat: ["@core/dosfstools"]
   luks: ["@core/cryptsetup"]
   lvm: ["@core/lvm2"]
+  # Checks and repairs thin pools, in the initramfs too.
+  lvm-thin: ["@core/thin-provisioning-tools"]
   mdadm: ["@core/mdadm"]
   # Unlocking LUKS with a TPM2 or a FIDO2 key: the libraries systemd
   # dlopens, and for dracut's tpm2-tss module its `tpm2` tool.

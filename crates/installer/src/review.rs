@@ -1000,6 +1000,12 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
     let fs = whole.filesystem.name();
     {
         {
+            if whole.lvm_thin {
+                lines.push(
+                    "    The volumes are thin, in a pool filling the group"
+                        .to_string()
+                );
+            }
             if whole.lvm {
                 let vg = disk::VOLUME_GROUP;
                 if whole.separate_home && whole.filesystem != Filesystem::Btrfs
@@ -1398,6 +1404,7 @@ mod tests {
             encrypt: true,
             compress: true,
             lvm: false,
+            lvm_thin: false,
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

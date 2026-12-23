@@ -1080,7 +1080,11 @@ impl Guided<'_> {
                         },
                         d.disks().join(" "),
                         d.filesystem.name(),
-                        if d.lvm { " on LVM" } else { "" },
+                        match (d.lvm, d.lvm_thin) {
+                            (true, true) => " on thin LVM",
+                            (true, false) => " on LVM",
+                            _ => ""
+                        },
                         d.raid.map_or_else(String::new, |r| format!(
                             ", {}",
                             r.label()
@@ -2188,6 +2192,12 @@ impl Guided<'_> {
                 "Put / (and /home) on LVM logical volumes, to resize or add \
                  disks later?"
             )?;
+        let lvm_thin = lvm
+            && confirm(
+                screen,
+                "Make the volumes thin? They take room from a shared pool as \
+                 it is written, for cheap snapshots."
+            )?;
         let encrypt = self.whole_disk().is_some_and(|d| d.encrypt);
         let unlock = self.whole_disk().map_or(Unlock::Passphrase, |d| d.unlock);
         let options = WholeDisk {
@@ -2198,6 +2208,7 @@ impl Guided<'_> {
             encrypt,
             compress,
             lvm,
+            lvm_thin,
             unlock,
             raid,
             raid_disks,
@@ -2262,6 +2273,7 @@ impl Guided<'_> {
             encrypt: false,
             compress: true,
             lvm: false,
+            lvm_thin: false,
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
@@ -3714,6 +3726,7 @@ mod tests {
             encrypt,
             compress: true,
             lvm: false,
+            lvm_thin: false,
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),

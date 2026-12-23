@@ -255,6 +255,7 @@ pub fn complete(distro: &Distro) -> (InstallConfig, Credentials) {
         encrypt: true,
         compress: true,
         lvm: false,
+        lvm_thin: false,
         unlock: Unlock::Tpm2,
         raid: None,
         raid_disks: Vec::new(),
