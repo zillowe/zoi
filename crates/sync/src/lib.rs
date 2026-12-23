@@ -3105,7 +3105,7 @@ mod tests {
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
             .args(["-c", "commit.gpgsign=false"])
             .args(args)
-            .env("GIT_COMMITTER_DATE", format!("{date} +0000"))
+            .env("GIT_COMMITTER_DATE", format!("@{date} +0000"))
             .status()
             .expect("git runs");
         assert!(status.success(), "git {args:?}");
