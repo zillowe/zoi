@@ -167,6 +167,16 @@ profiles:
       - zoi-update-notice.timer
 default_profile: minimal
 
+# What passwords should be: the installers warn about one that is not, and
+# take it all the same.
+passwords:
+  min_length: 8
+  min_strength: moderate
+
+# Asked for the time zone, when the user agrees (it sees the machine's
+# network address): KDE's service, which Calamares uses.
+geoip_url: https://geoip.kde.org/v1/calamares
+
 # Graphics drivers, installed for the display controllers they match,
 # whatever the firmware choice. NVIDIA's driver: the open kernel modules
 # (built with the kernel) and the user-space driver. The open modules

@@ -37,7 +37,13 @@ With *--silent*, the review and the checks are printed, a failed check
 stops the installation, and the countdown can be stopped with Ctrl-C.
 
 Passwords show their strength (very weak, weak, moderate, strong) as they
-are typed; a weak one is only taken after asking.
+are typed; one that falls short of the distribution's *passwords* rules is
+only taken after asking.
+
+Some answers are guessed or offered: the keyboard layout follows the locale
+until one is chosen, the host name starts from the first user's name and the
+machine's model, and the time zone can be asked from the network, which tells
+the distribution's *geoip_url* service this machine's network address.
 
 After a guided installation, a menu offers to reboot into the new system,
 power off (both unmount the target first), open a shell inside it
@@ -101,6 +107,10 @@ When the installation fails, the target is left mounted to look at.
   file is opened with *--creds-decryption-key*, else
   *$ZOIOS_CREDS_DECRYPTION_KEY*, else a password asked for (three tries).
 
+*--no-answers*::
+  Do not look for answers in the boot options or on a labelled volume (see
+  *Automatic answers*).
+
 *--creds-decryption-key* _PASSWORD_::
   The password of an encrypted *--creds* file. It stays in the shell's
   history; the environment variable or the prompt do not.
@@ -115,7 +125,8 @@ When the installation fails, the target is left mounted to look at.
 *--advanced*::
   Also offer the choices most installations do not need: LVM, extra
   registries,
-  custom commands run in the new system after installing,
+  custom commands run in the new system after installing, commands run when
+  the installation fails, another machine to send the log to,
   and on UEFI, installing the bootloader to the removable-media path
   (_EFI/BOOT/BOOTX64.EFI_) without an EFI boot entry.
 
@@ -161,7 +172,13 @@ When the installation fails, the target is left mounted to look at.
   live system, as root, before anything is changed; the first that fails stops
   the installation), *custom_commands* (shell command lines run in order inside the new system,
   as root, after the bootloader is installed; the first that fails stops the
-  installation).
+  installation), *error_commands* (shell command lines run in order in the
+  live system, as root, when the installation fails, with *ZOIOS_ERROR*
+  saying why and *ZOIOS_LOG* naming the log), *log_server* (optional:
+  `host[:port]`, a machine the log is also sent to as it is written, as
+  syslog messages over TCP, port 514 unless given; unencrypted, and never
+  waited for) and *autologin* (optional: the user a desktop logs in at every
+  start; ignored with a profile that has no login screen).
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
 "ext4|btrfs|xfs|f2fs", "separate_home": false, "root_size_gib": 40,
@@ -259,6 +276,22 @@ once the packages' hooks have run; others are created.
 
 An installation needs a disk setup, a bootloader, and a root password or a
 user who may use sudo.
+
+== Automatic answers
+
+Started without *--config*, the installers look for answers in two places:
+
+. The live system's kernel command line: *zoios.config=*_FILE|URL_ and
+  *zoios.creds=*_FILE|URL_. The configuration can hold commands run as root,
+  so use an *https* URL.
+. A volume labelled `ZOIOS-CFG` (a USB stick) with _zoios-install.json_, and
+  _zoios-credentials.json_ if there is one, in its top folder. It is mounted
+  read-only.
+
+They fill in the menu, and nothing is installed before it is confirmed. With
+*zoios.silent* on the kernel command line, *zoios-installer* installs them as
+with *--silent*, after the same countdown. A stick alone never does. The
+graphical installer only fills them in.
 
 == Offline installation
 
@@ -397,6 +430,14 @@ definition. Its keys:
   device id is at least *min_device* (when given), whatever the firmware
   choice. Parlex installs NVIDIA's open kernel modules and driver this way
   for Turing and later cards (`min_device: "0x1e00"`).
+*passwords*::
+  What passwords should be: *min_length* (default 0) and *min_strength*
+  (*very-weak*, *weak*, *moderate*, the default, or *strong*). The installers
+  warn about one that is not, and take it all the same.
+*geoip_url*::
+  An *https* service answering `{"time_zone": "Europe/Berlin"}` for the
+  address asking it. Without one, the installers do not offer to find the
+  time zone. Parlex names KDE's, as Calamares does.
 *defaults*::
   The starting answers: *hostname* (default `zoios`), *timezone* (`UTC`),
   *locale* (`en_US.UTF-8`), *keymap* (`us`) and *dns* (`network`; Parlex:

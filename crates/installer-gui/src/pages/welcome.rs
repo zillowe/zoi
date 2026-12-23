@@ -76,12 +76,46 @@ impl Installer {
     }
 
     /// Picks `locale`.
-    fn pick_locale(&mut self, locale: String, cx: &mut Context<Self>) {
-        match (&self.screen, &mut self.draft) {
-            (Screen::Detail(_), Some(draft)) => draft.config.locale = locale,
-            _ => self.config.locale = locale
+    fn pick_locale(
+        &mut self,
+        locale: String,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        if let (Screen::Detail(_), Some(draft)) =
+            (&self.screen, &mut self.draft)
+        {
+            draft.config.locale = locale;
+        } else {
+            self.config.locale = locale;
+            if self.guess_keymap() {
+                let keymap = self.config.keymap.clone();
+                self.keymap_choice(&keymap, window, cx);
+            }
         }
         cx.notify();
+    }
+
+    /// Takes the keymap people writing in the language mostly have, until
+    /// one is chosen. Whether it changed.
+    pub fn guess_keymap(&mut self) -> bool {
+        if self.keymap_chosen {
+            return false;
+        }
+        let guessed = zoios_installer::guess::keymap(
+            &self.config.locale,
+            &self.facts.keymaps
+        );
+        match guessed {
+            Some(keymap) if keymap != self.config.keymap => {
+                if self.options.live {
+                    crate::system::load_keymap(&keymap);
+                }
+                self.config.keymap = keymap;
+                true
+            }
+            _ => false
+        }
     }
 
     /// Shows the regions of `language`, picking its first locale unless
@@ -89,6 +123,7 @@ impl Installer {
     fn pick_language(
         &mut self,
         language: &lang::Language,
+        window: &mut Window,
         cx: &mut Context<Self>
     ) {
         let code = language.code.clone();
@@ -101,7 +136,7 @@ impl Installer {
         if lang::split(&self.chosen_locale()).0 != code
             && let Some(first) = language.locales.first()
         {
-            self.pick_locale(first.clone(), cx);
+            self.pick_locale(first.clone(), window, cx);
         }
         cx.notify();
     }
@@ -136,8 +171,8 @@ impl Installer {
                     },
                     language.code == shown
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick_language(&picked, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_language(&picked, window, cx);
                 }))
                 .into_any_element()
             })
@@ -156,8 +191,8 @@ impl Installer {
                     code.clone(),
                     code == locale
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick_locale(picked.clone(), cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_locale(picked.clone(), window, cx);
                 }))
                 .into_any_element()
             })

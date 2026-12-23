@@ -670,3 +670,53 @@ fn a_stopped_installation_saves_its_log(cx: &mut TestAppContext) {
     opened.click(cx, "dialog-ok");
     assert!(opened.read(cx, |i| i.dialog.is_none()));
 }
+
+#[gpui_kit::test]
+fn the_keyboard_follows_the_language_until_it_is_chosen(
+    cx: &mut TestAppContext
+) {
+    let opened = open_fresh(cx);
+    let choose = |i: &mut Installer, locale: &str| {
+        i.config.locale = locale.to_string();
+        i.guess_keymap();
+        i.config.keymap.clone()
+    };
+    assert_eq!(
+        opened.update(cx, |i, _, _| choose(i, "de_DE.UTF-8")),
+        "de-latin1"
+    );
+    assert_eq!(opened.update(cx, |i, _, _| choose(i, "fr_FR.UTF-8")), "fr");
+    opened.update(cx, |i, _, _| i.keymap_chosen = true);
+    assert_eq!(opened.update(cx, |i, _, _| choose(i, "it_IT.UTF-8")), "fr");
+}
+
+#[gpui_kit::test]
+fn a_desktop_s_user_can_be_logged_in_automatically(cx: &mut TestAppContext) {
+    let distro = distro();
+    let (mut config, credentials) = testing::complete(&distro);
+    config.profile = "plasma".to_string();
+    let user = config.users.first().map(|u| u.name.clone());
+    let opened =
+        open(cx, options(false), testing::facts(), config, credentials);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Users, window, cx));
+    opened.scroll_to_end(cx);
+    opened.click(cx, "autologin");
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.config.autologin.clone()), user);
+}
+
+#[gpui_kit::test]
+fn a_host_name_is_only_suggested(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    let before = opened.read(cx, |i| i.config.hostname.clone());
+    opened.update(cx, |i, window, cx| i.open_page(Page::Network, window, cx));
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.config.hostname.clone()), before);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Network, window, cx));
+    opened.click(cx, "use-hostname");
+    opened.click(cx, "done");
+    assert_eq!(
+        opened.read(cx, |i| i.config.hostname.clone()),
+        "thinkpad-x1"
+    );
+}

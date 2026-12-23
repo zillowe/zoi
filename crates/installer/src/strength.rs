@@ -6,8 +6,13 @@
 //! symbols, others). Repeats count once, and a few well-known passwords and
 //! the account's own name are very weak whatever their length.
 
+use serde::{Deserialize, Serialize};
+
 /// How strong a password is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum Strength {
     /// Guessed at once.
     VeryWeak,
@@ -30,11 +35,63 @@ impl Strength {
             Self::Strong => "strong"
         }
     }
+}
 
-    /// Whether to ask before accepting it.
+/// What a distribution wants of passwords. One that falls short can still
+/// be used, after a warning.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Rules {
+    /// The least characters.
+    #[serde(default)]
+    pub min_length: usize,
+    /// The least strength.
+    #[serde(default = "moderate")]
+    pub min_strength: Strength
+}
+
+/// [`Strength::Moderate`], as a serde default.
+fn moderate() -> Strength {
+    Strength::Moderate
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            min_length: 0,
+            min_strength: moderate()
+        }
+    }
+}
+
+impl Rules {
+    /// What to say about `password` for the account `account` before taking
+    /// it; `None` when it meets the rules.
     #[must_use]
-    pub fn is_weak(self) -> bool {
-        self <= Self::Weak
+    pub fn warning(
+        &self,
+        password: &str,
+        account: Option<&str>
+    ) -> Option<String> {
+        let level = strength(password, account);
+        if password.chars().count() < self.min_length {
+            Some(format!(
+                "This password is shorter than the {} characters recommended.",
+                self.min_length
+            ))
+        } else if level <= Strength::Weak && level < self.min_strength {
+            Some(format!(
+                "This password is {}: it is short, common or easy to guess.",
+                level.label()
+            ))
+        } else if level < self.min_strength {
+            Some(format!(
+                "This password is {}, and a {} one is recommended.",
+                level.label(),
+                self.min_strength.label()
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -132,7 +189,27 @@ mod tests {
         assert_eq!(strength("Password", None), Strength::VeryWeak);
         assert_eq!(strength("aaaaaaaaaaaaaaaaaaaa", None), Strength::VeryWeak);
         assert_eq!(strength("zaid1990!", Some("zaid")), Strength::VeryWeak);
-        assert!(Strength::Weak.is_weak());
-        assert!(!Strength::Moderate.is_weak());
+        let rules = Rules::default();
+        assert!(rules.warning("abc", None).is_some());
+        assert_eq!(rules.warning("correct horse battery", None), None);
+    }
+
+    #[test]
+    fn a_distribution_s_rules_only_change_the_warning() {
+        let rules = Rules {
+            min_length: 12,
+            min_strength: Strength::Strong
+        };
+        assert!(
+            rules
+                .warning("Xk9#pQ2!", None)
+                .is_some_and(|w| w.contains("12 characters"))
+        );
+        assert!(
+            rules
+                .warning("abcdefghijkl", None)
+                .is_some_and(|w| w.contains("strong one"))
+        );
+        assert_eq!(rules.warning("Xk9#pQ2!vB7$", None), None);
     }
 }

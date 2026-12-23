@@ -27,6 +27,7 @@ use ratatui::widgets::{
 use zoi_core::types::SnapshotPolicy;
 use zoi_system::dns::{Dns, DnsSetting};
 
+use crate::autologin::DisplayManager;
 use crate::config::{
     Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
     Firmware, InstallConfig, ManualMount, Network, RaidLevel, StaticNetwork,
@@ -34,7 +35,7 @@ use crate::config::{
 };
 use crate::distro::Distro;
 use crate::review::{self, Machine, Review, Severity};
-use crate::strength::strength;
+use crate::strength::{Rules, strength};
 use crate::{disk, hardware};
 
 /// The terminal, restored when dropped.
@@ -502,10 +503,12 @@ fn confirm(screen: &mut Screen, question: &str) -> Result<bool> {
 }
 
 /// Asks for a password (for the account `account`, if it is one) twice,
-/// showing how strong it is and asking before taking a weak one; `None` if
+/// showing how strong it is and asking before taking one that falls short
+/// of `rules`; `None` if
 /// left or not repeated the same.
 fn new_password(
     screen: &mut Screen,
+    rules: &Rules,
     what: &str,
     account: Option<&str>
 ) -> Result<Option<String>> {
@@ -525,16 +528,8 @@ fn new_password(
         message(screen, what, "The password is empty; nothing changed.")?;
         return Ok(None);
     }
-    let level = strength(&first, account);
-    if level.is_weak()
-        && !confirm(
-            screen,
-            &format!(
-                "This password is {}: it is short, common or easy to guess. \
-                 Use it anyway?",
-                level.label()
-            )
-        )?
+    if let Some(warning) = rules.warning(&first, account)
+        && !confirm(screen, &format!("{warning} Use it anyway?"))?
     {
         return Ok(None);
     }
@@ -659,6 +654,8 @@ enum Item {
     RootPassword,
     /// User accounts.
     Users,
+    /// The user logged in at every start (a desktop with users).
+    Autologin,
     /// Profile.
     Profile,
     /// Network.
@@ -679,6 +676,11 @@ enum Item {
     Registries,
     /// Commands run in the new system after installing (advanced).
     CustomCommands,
+    /// Commands run in the live system when the installation fails
+    /// (advanced).
+    ErrorCommands,
+    /// Another machine the log is sent to (advanced).
+    LogServer,
     /// Save the configuration.
     Save,
     /// Install.
@@ -772,6 +774,59 @@ fn choose_more_disks(
     }
 }
 
+/// How many `commands` there are, for the menu.
+fn count_commands(commands: &[String]) -> String {
+    match commands.len() {
+        0 => "none".to_string(),
+        1 => "1 command".to_string(),
+        n => format!("{n} commands")
+    }
+}
+
+/// Adds and removes `commands`, shown under `title` with `help`; `example`
+/// is one.
+fn edit_commands(
+    screen: &mut Screen,
+    commands: &mut Vec<String>,
+    title: &str,
+    help: &str,
+    example: &str
+) -> Result<()> {
+    loop {
+        let mut options: Vec<String> =
+            commands.iter().map(|c| format!("Remove: {c}")).collect();
+        options.push("Add a command".to_string());
+        options.push("Done".to_string());
+        let Some(i) = select(
+            screen,
+            title,
+            help,
+            &options,
+            options.len().saturating_sub(2)
+        )?
+        else {
+            return Ok(());
+        };
+        if i < commands.len() {
+            commands.remove(i);
+            continue;
+        }
+        if i > commands.len() {
+            return Ok(());
+        }
+        if let Some(command) = input(
+            screen,
+            "Add a command",
+            &format!("A shell command line, such as: {example}"),
+            "",
+            false
+        )? && !command.trim().is_empty()
+        {
+            commands.push(command.trim().to_string());
+        }
+    }
+}
+
 /// How the partition assignment screen ended.
 enum Assigned {
     /// With a valid layout.
@@ -824,7 +879,10 @@ struct Guided<'a> {
     target: PathBuf,
     /// The user chose the bootloader (or the configuration loaded had
     /// one): a change of profile or disk no longer replaces it.
-    bootloader_chosen: bool
+    bootloader_chosen: bool,
+    /// The user chose the keyboard layout (or the configuration loaded has
+    /// one): a change of locale no longer changes it.
+    keymap_chosen: bool
 }
 
 impl Guided<'_> {
@@ -849,6 +907,54 @@ impl Guided<'_> {
         }
     }
 
+    /// Uses `keymap` in the new system, and for the rest of this session.
+    fn set_keymap(&mut self, keymap: &str) {
+        self.config.keymap = keymap.to_string();
+        let _ = std::process::Command::new("loadkeys")
+            .arg(keymap)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    /// Offers to ask the distribution's service for the time zone, and does
+    /// when the user agrees. Whether the time zone is settled (or the user
+    /// went back).
+    fn ask_network_time_zone(&mut self, screen: &mut Screen) -> Result<bool> {
+        let Some(url) = &self.distro.geoip_url else {
+            return Ok(false);
+        };
+        let options = [
+            "Choose it from the list".to_string(),
+            "Find it from the network".to_string()
+        ];
+        let help = format!(
+            "Finding it asks {}, which sees this machine's network address.",
+            crate::geo::host(url)
+        );
+        match select(screen, "Timezone", &help, &options, 0)? {
+            None => Ok(true),
+            Some(0) => Ok(false),
+            Some(_) => match crate::geo::time_zone(url, &timezones()) {
+                Ok(zone) => {
+                    self.config.timezone = zone;
+                    Ok(true)
+                }
+                Err(e) => {
+                    message(
+                        screen,
+                        "Timezone",
+                        &format!(
+                            "It could not be found: {e:#}.\n\nChoose it from \
+                             the list instead."
+                        )
+                    )?;
+                    Ok(false)
+                }
+            }
+        }
+    }
+
     /// The menu's items, in order.
     fn items(&self) -> Vec<Item> {
         let mut items = vec![
@@ -864,6 +970,7 @@ impl Guided<'_> {
             Item::Hostname,
             Item::RootPassword,
             Item::Users,
+            Item::Autologin,
             Item::Profile,
             Item::Network,
             Item::Dns,
@@ -879,12 +986,19 @@ impl Guided<'_> {
         if !self.uefi || !self.distro.features.contains_key("secureboot") {
             items.retain(|i| *i != Item::SecureBoot);
         }
+        if self.config.users.is_empty()
+            || DisplayManager::installed(self.distro, self.config).is_none()
+        {
+            items.retain(|i| *i != Item::Autologin);
+        }
         if !self.distro.features.contains_key("apparmor") {
             items.retain(|i| *i != Item::AppArmor);
         }
         if self.advanced {
             items.push(Item::Registries);
             items.push(Item::CustomCommands);
+            items.push(Item::ErrorCommands);
+            items.push(Item::LogServer);
         }
         items.extend([Item::Save, Item::Install, Item::Abort]);
         items
@@ -1051,6 +1165,10 @@ impl Guided<'_> {
                         .join(", ")
                 }
             ),
+            Item::Autologin => (
+                "Log in automatically",
+                c.autologin.clone().unwrap_or_else(|| "no".to_string())
+            ),
             Item::Profile => ("Profile", c.profile.clone()),
             Item::Network => (
                 "Network",
@@ -1100,13 +1218,17 @@ impl Guided<'_> {
                     c.registries.join(" ")
                 }
             ),
-            Item::CustomCommands => (
-                "Custom commands",
-                match c.custom_commands.len() {
-                    0 => "none".to_string(),
-                    1 => "1 command".to_string(),
-                    n => format!("{n} commands")
-                }
+            Item::CustomCommands => {
+                ("Custom commands", count_commands(&c.custom_commands))
+            }
+            Item::ErrorCommands => {
+                ("Commands if it fails", count_commands(&c.error_commands))
+            }
+            Item::LogServer => (
+                "Send the log to",
+                c.log_server
+                    .clone()
+                    .unwrap_or_else(|| "no other machine".to_string())
             ),
             Item::Save => ("Save configuration", String::new()),
             Item::Install => ("Install", String::new()),
@@ -1133,13 +1255,8 @@ impl Guided<'_> {
                     select(screen, "Keyboard layout", "", &options, current)?
                     && let Some(keymap) = options.get(i)
                 {
-                    self.config.keymap.clone_from(keymap);
-                    // Also for the rest of this session.
-                    let _ = std::process::Command::new("loadkeys")
-                        .arg(keymap)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                    self.keymap_chosen = true;
+                    self.set_keymap(keymap);
                 }
             }
             Item::Locale => {
@@ -1153,6 +1270,12 @@ impl Guided<'_> {
                     && let Some(locale) = options.get(i)
                 {
                     self.config.locale.clone_from(locale);
+                    if !self.keymap_chosen
+                        && let Some(keymap) =
+                            crate::guess::keymap(locale, &keymaps())
+                    {
+                        self.set_keymap(&keymap);
+                    }
                 }
             }
             Item::Disk => self.edit_disk(screen)?,
@@ -1187,6 +1310,7 @@ impl Guided<'_> {
                         if encrypt {
                             if let Some(passphrase) = new_password(
                                 screen,
+                                &self.distro.passwords,
                                 "Encryption passphrase",
                                 None
                             )? {
@@ -1361,11 +1485,23 @@ impl Guided<'_> {
                 }
             }
             Item::Hostname => {
+                // Until one is typed, offer one made of the first user's
+                // name and the machine's model.
+                let suggested = (self.config.hostname
+                    == self.distro.defaults.hostname)
+                    .then(|| crate::guess::suggested_hostname(self.config))
+                    .flatten();
                 if let Some(name) = input(
                     screen,
                     "Hostname",
-                    "Letters, digits and -.",
-                    &self.config.hostname,
+                    if suggested.is_some() {
+                        "A suggestion, from the first user's name and this \
+                         machine's model. The networks you join see it. \
+                         Letters, digits and -."
+                    } else {
+                        "Letters, digits and -. The networks you join see it."
+                    },
+                    suggested.as_ref().unwrap_or(&self.config.hostname),
                     false
                 )? {
                     self.config.hostname = name.trim().to_string();
@@ -1378,9 +1514,12 @@ impl Guided<'_> {
                 ];
                 match select(screen, "Root password", "", &options, 0)? {
                     Some(0) => {
-                        if let Some(password) =
-                            new_password(screen, "Root password", Some("root"))?
-                        {
+                        if let Some(password) = new_password(
+                            screen,
+                            &self.distro.passwords,
+                            "Root password",
+                            Some("root")
+                        )? {
                             self.credentials.root_password_hash = Some(
                                 zoi_system::secret::hash_password(&password)?
                             );
@@ -1391,6 +1530,27 @@ impl Guided<'_> {
                 }
             }
             Item::Users => self.edit_users(screen)?,
+            Item::Autologin => {
+                let mut names: Vec<String> =
+                    self.config.users.iter().map(|u| u.name.clone()).collect();
+                let current = names
+                    .iter()
+                    .position(|n| Some(n) == self.config.autologin.as_ref())
+                    .map_or(0, |i| i + 1);
+                names.insert(0, "No: ask for the password".to_string());
+                if let Some(i) = select(
+                    screen,
+                    "Log in automatically",
+                    "Whoever starts the computer is logged in as this user. \
+                     The password is still asked to unlock the screen and \
+                     saved passwords.",
+                    &names,
+                    current
+                )? {
+                    self.config.autologin =
+                        (i > 0).then(|| names.get(i).cloned()).flatten();
+                }
+            }
             Item::Profile => {
                 let profiles = &self.distro.profiles;
                 let options: Vec<String> = profiles
@@ -1486,6 +1646,9 @@ impl Guided<'_> {
             }
             Item::PackageSource => self.edit_package_source(screen)?,
             Item::Timezone => {
+                if self.ask_network_time_zone(screen)? {
+                    return Ok(None);
+                }
                 let options = timezones();
                 let current = options
                     .iter()
@@ -1540,7 +1703,38 @@ impl Guided<'_> {
                         list.split_whitespace().map(String::from).collect();
                 }
             }
-            Item::CustomCommands => self.edit_custom_commands(screen)?,
+            Item::CustomCommands => edit_commands(
+                screen,
+                &mut self.config.custom_commands,
+                "Custom commands",
+                "Run in order inside the new system, as root, once it is \
+                 installed.",
+                "systemctl enable fstrim.timer"
+            )?,
+            Item::ErrorCommands => edit_commands(
+                screen,
+                &mut self.config.error_commands,
+                "Commands if it fails",
+                "Run in order in this live system, as root, when the \
+                 installation stops. $ZOIOS_ERROR says why, $ZOIOS_LOG is the \
+                 log's path.",
+                "cp \"$ZOIOS_LOG\" /run/media/usb/"
+            )?,
+            Item::LogServer => {
+                if let Some(server) = input(
+                    screen,
+                    "Send the log to",
+                    "The name or address of a machine that takes syslog over \
+                     TCP, and maybe a port (logs.lan:514): the log is sent as \
+                     it is written, unencrypted. Empty for none.",
+                    self.config.log_server.as_deref().unwrap_or_default(),
+                    false
+                )? {
+                    let server = server.trim();
+                    self.config.log_server =
+                        (!server.is_empty()).then(|| server.to_string());
+                }
+            }
             Item::Save => {
                 let default = self.save_dir.to_string_lossy().into_owned();
                 if let Some(dir) = input(
@@ -1569,6 +1763,7 @@ impl Guided<'_> {
                     let password = if how == 1 {
                         match new_password(
                             screen,
+                            &self.distro.passwords,
                             "Credentials file password",
                             None
                         )? {
@@ -2068,8 +2263,12 @@ impl Guided<'_> {
             return Ok(());
         };
         let (encrypt, unlock) = if i == 1 {
-            let Some(passphrase) =
-                new_password(screen, "Encryption passphrase", None)?
+            let Some(passphrase) = new_password(
+                screen,
+                &self.distro.passwords,
+                "Encryption passphrase",
+                None
+            )?
             else {
                 return Ok(());
             };
@@ -2610,45 +2809,6 @@ impl Guided<'_> {
         Ok(())
     }
 
-    /// Adds and removes the commands run in the new system after installing.
-    fn edit_custom_commands(&mut self, screen: &mut Screen) -> Result<()> {
-        loop {
-            let commands = &mut self.config.custom_commands;
-            let mut options: Vec<String> =
-                commands.iter().map(|c| format!("Remove: {c}")).collect();
-            options.push("Add a command".to_string());
-            options.push("Done".to_string());
-            let Some(i) = select(
-                screen,
-                "Custom commands",
-                "Run in order inside the new system, as root, once it is \
-                 installed.",
-                &options,
-                options.len().saturating_sub(2)
-            )?
-            else {
-                return Ok(());
-            };
-            if i < commands.len() {
-                commands.remove(i);
-                continue;
-            }
-            if i > commands.len() {
-                return Ok(());
-            }
-            if let Some(command) = input(
-                screen,
-                "Add a command",
-                "A shell command line, such as: systemctl enable fstrim.timer",
-                "",
-                false
-            )? && !command.trim().is_empty()
-            {
-                commands.push(command.trim().to_string());
-            }
-        }
-    }
-
     /// Chooses when Zoi snapshots a btrfs `/`.
     fn edit_snapshots(&mut self, screen: &mut Screen) -> Result<()> {
         let choices = [
@@ -2716,6 +2876,9 @@ impl Guided<'_> {
             if i < self.config.users.len() {
                 let removed = self.config.users.remove(i);
                 self.credentials.users.remove(&removed.name);
+                if self.config.autologin.as_ref() == Some(&removed.name) {
+                    self.config.autologin = None;
+                }
                 continue;
             }
             if i > self.config.users.len() {
@@ -2762,6 +2925,7 @@ impl Guided<'_> {
             }
             let Some(password) = new_password(
                 screen,
+                &self.distro.passwords,
                 &format!("Password for {name}"),
                 Some(&name)
             )?
@@ -3051,6 +3215,7 @@ pub fn guided(
     save_dir: PathBuf,
     target: PathBuf
 ) -> Result<Outcome> {
+    let loaded = *config != InstallConfig::defaults(distro);
     // Firmware in setup mode is an offer to enroll this machine's keys.
     if config.secure_boot.is_none()
         && uefi
@@ -3086,9 +3251,19 @@ pub fn guided(
         advanced,
         save_dir,
         target,
-        bootloader_chosen
+        bootloader_chosen,
+        keymap_chosen: loaded
     };
     guided.run(&mut screen)
+}
+
+/// Shows `text` on a screen of its own until a key is pressed.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be used.
+pub fn tell(title: &str, text: &str) -> Result<()> {
+    message(&mut Screen::open()?, title, text)
 }
 
 /// Asks for a secret (shown as `*`) on a screen of its own; `None` on Esc.
@@ -3339,7 +3514,8 @@ mod tests {
             advanced: false,
             save_dir: PathBuf::new(),
             target: PathBuf::new(),
-            bootloader_chosen: chosen
+            bootloader_chosen: chosen,
+            keymap_chosen: false
         };
         // The disk was chosen first: its default is set.
         guided.default_bootloader();

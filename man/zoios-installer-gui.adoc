@@ -74,6 +74,9 @@ desktop's sans-serif and monospace fonts are used.
 *--creds* _FILE|URL_::
   Credentials to start from (_zoios-credentials.json_). An encrypted one
   asks for its password.
+*--no-answers*::
+  Do not look for answers in the boot options or on a volume labelled
+  `ZOIOS-CFG` (see *zoios-installer*(8)).
 *--creds-decryption-key* _PASSWORD_::
   The password of an encrypted *--creds* file (default:
   *ZOIOS_CREDS_DECRYPTION_KEY*, else asked).

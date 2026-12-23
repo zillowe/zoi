@@ -218,6 +218,35 @@ fn run_pre_commands(runner: &mut Runner, config: &InstallConfig) -> Result<()> {
     Ok(())
 }
 
+/// Runs the configuration's commands for a failed installation, in the live
+/// system and in order, telling them `error` and the log's path. One that
+/// fails is only noted: the installation's own error is what counts.
+fn run_error_commands(
+    runner: &mut Runner,
+    config: &InstallConfig,
+    error: &str
+) {
+    if config.error_commands.is_empty() {
+        return;
+    }
+    runner.stage("Running the commands for a failed installation");
+    let error = format!("ZOIOS_ERROR={error}");
+    let log = format!(
+        "ZOIOS_LOG={}",
+        runner
+            .log_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    );
+    for command in &config.error_commands {
+        if let Err(e) = runner
+            .run("/usr/bin/env", &[&error, &log, "/bin/sh", "-c", command])
+        {
+            runner.note(&format!("{e:#}"));
+        }
+    }
+}
+
 /// Runs the configuration's own commands inside the new system, in order;
 /// the first that fails stops the installation.
 fn run_custom_commands(
@@ -563,13 +592,38 @@ fn package_available(zoi: &str, package: &str, offline: Option<&str>) -> bool {
 }
 
 /// Installs the system `config` describes. Returns the recovery key it made
-/// for the encrypted disks, if `config` asks for one, to be shown once.
+/// for the encrypted disks, if `config` asks for one, to be shown once. When
+/// it fails, the configuration's `error_commands` run first.
 ///
 /// # Errors
 ///
 /// Returns an error if the configuration has problems or a step fails; the
 /// target is left mounted to look at.
 pub fn install(
+    runner: &mut Runner,
+    distro: &Distro,
+    config: &InstallConfig,
+    credentials: &Credentials,
+    options: &Options
+) -> Result<Option<String>> {
+    if let Some(server) = config
+        .log_server
+        .as_deref()
+        .filter(|s| crate::remote_log::valid_server(s))
+    {
+        runner.log_to(server);
+    }
+    let result = install_steps(runner, distro, config, credentials, options);
+    if let Err(e) = &result {
+        let error = format!("{e:#}");
+        runner.log(&format!("the installation stopped: {error}"));
+        run_error_commands(runner, config, &error);
+    }
+    result
+}
+
+/// The steps of [`install`].
+fn install_steps(
     runner: &mut Runner,
     distro: &Distro,
     config: &InstallConfig,
@@ -714,6 +768,7 @@ pub fn install(
     }
     add_users_to_groups(runner, config, &target)?;
     set_snapshot_policy(runner, config, &layout, &target)?;
+    crate::autologin::set_up(runner, distro, config, &target)?;
 
     // Keys first, then everything signed with them as the bootloader is
     // installed, and only then the TPM2 seal: PCR 7 measures the keys.
@@ -1419,5 +1474,38 @@ mod tests {
             assert!(log.contains(step), "{step}\n{log}");
         }
         assert!(!log.contains("secret"), "the passphrase is not logged");
+    }
+
+    #[test]
+    fn a_failed_installation_runs_its_commands() {
+        let distro = Distro::builtin().expect("distro");
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let told = dir.path().join("told");
+        let mut config = InstallConfig::defaults(&distro);
+        config.error_commands = vec![
+            "exit 3".to_string(),
+            format!("echo \"$ZOIOS_ERROR|$ZOIOS_LOG\" > '{}'", told.display()),
+        ];
+        let log = dir.path().join("log");
+        let mut runner = Runner::new(false, Some(&log));
+        // Nothing is chosen yet, so it stops before doing anything.
+        let error = install(
+            &mut runner,
+            &distro,
+            &config,
+            &Credentials::default(),
+            &Options {
+                target: dir.path().join("mnt"),
+                zoi: "zoi".to_string(),
+                uefi: false,
+                secure_boot:
+                    zoi_system::secure_boot::SecureBootState::Unsupported
+            }
+        )
+        .expect_err("incomplete");
+        assert!(format!("{error:#}").contains("not complete"));
+        let told = std::fs::read_to_string(told).expect("the second ran");
+        assert!(told.contains("not complete"), "{told}");
+        assert!(told.contains("install.log"), "{told}");
     }
 }

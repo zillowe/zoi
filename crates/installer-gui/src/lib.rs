@@ -118,6 +118,11 @@ pub struct Args {
     #[arg(long, value_name = "PASSWORD")]
     pub creds_decryption_key: Option<String>,
 
+    /// Do not look for answers in the boot options (zoios.config=,
+    /// zoios.creds=) or on a volume labelled ZOIOS-CFG
+    #[arg(long, conflicts_with = "config")]
+    pub no_answers: bool,
+
     /// Show every step of the installation without changing anything
     #[arg(long)]
     pub dry_run: bool,
@@ -225,7 +230,23 @@ pub const APP_ID: &str = "org.zillowe.ZoiosInstaller";
 ///
 /// Returns an error if the distribution or a configuration cannot be read.
 pub fn run(args: &Args) -> Result<()> {
-    let (options, mut config, credentials, sealed) = prepare(args)?;
+    let mut args = args.clone();
+    let mut origin = None;
+    if args.config.is_none()
+        && !args.no_answers
+        && let Some(found) = zoios_installer::answers::find()
+    {
+        origin = Some(format!("The answers are from {}.", found.origin));
+        args.config = Some(found.config);
+        args.creds = args.creds.or(found.creds);
+    }
+    let (mut options, mut config, credentials, sealed) = prepare(&args)?;
+    if let Some(origin) = origin {
+        options.warning = Some(match options.warning {
+            Some(warning) => format!("{origin} {warning}"),
+            None => origin
+        });
+    }
     let facts = Facts::detect(&options.distro, &options.target);
     // Firmware in setup mode is an offer to enroll this machine's keys.
     if config.secure_boot.is_none()

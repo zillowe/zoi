@@ -10,6 +10,10 @@
 //!
 //! The modules are usable on their own, to script an installation.
 
+/// Finding the answers on a USB stick or the kernel command line.
+pub mod answers;
+/// Logging a user in when the computer starts.
+pub mod autologin;
 /// Installing beside other systems, into a disk's free space.
 pub mod beside;
 /// The new system's bootloader, initramfs and kernel command line.
@@ -20,6 +24,10 @@ pub mod config;
 pub mod disk;
 /// The distribution being installed.
 pub mod distro;
+/// The time zone, asked from the network.
+pub mod geo;
+/// Guessing the keymap and a host name.
+pub mod guess;
 /// What the machine is: UEFI or BIOS, firmware, Wi-Fi.
 pub mod hardware;
 /// The installation itself.
@@ -34,6 +42,8 @@ pub mod parttype;
 pub mod recovery;
 /// Installing again over an old system, keeping `/home`.
 pub mod reinstall;
+/// Sending the log to another machine.
+pub mod remote_log;
 /// Saving the log to a USB drive when an installation stopped.
 pub mod report;
 /// What an installation needs of the machine.

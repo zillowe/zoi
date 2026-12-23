@@ -200,6 +200,7 @@ pub fn facts() -> Facts {
         memory_kib: 16 << 20,
         secure_boot: SecureBootState::SetupMode,
         release: "2026.12.19".to_string(),
+        product: Some("ThinkPad X1 Carbon".to_string()),
         inspect: Arc::new(inspect),
         replaceable: Arc::new(|_, _, passphrase| match passphrase {
             Some("wrong") => {

@@ -6,7 +6,7 @@ use gpui_kit::{
 
 use crate::app::Installer;
 use crate::summary::Page;
-use crate::widgets::{column, field, radio_card};
+use crate::widgets::{button, column, field, hint, radio_card, row};
 
 impl Installer {
     /// Sets up a localization page.
@@ -31,14 +31,8 @@ impl Installer {
             }
             Page::Language => self.setup_language_form(window, cx),
             _ => {
-                let options = self
-                    .facts
-                    .timezones
-                    .iter()
-                    .map(|t| (t.clone(), t.replace('_', " ")))
-                    .collect();
                 let current = self.config.timezone.clone();
-                self.choice("timezone", options, &current, true, window, cx);
+                self.zone_choice(&current, window, cx);
             }
         }
     }
@@ -96,6 +90,7 @@ impl Installer {
                         "Time zone",
                         self.select_field("timezone")
                     )))
+                    .children(self.render_find_zone(cx))
                     .child(
                         column()
                             .mt(px(16.))
@@ -138,6 +133,107 @@ impl Installer {
                     .into_any_element()
             }
         }
+    }
+
+    /// The button asking the network for the time zone, when the
+    /// distribution names a service, and what that tells it.
+    fn render_find_zone(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let url = self.distro().geoip_url.as_deref()?;
+        let finding = self.draft.as_ref().is_some_and(|d| d.finding_zone);
+        Some(
+            row()
+                .mt(px(10.))
+                .w(px(560.))
+                .gap(px(10.))
+                .items_center()
+                .child(
+                    button(
+                        "find-zone",
+                        if finding {
+                            "Finding…"
+                        } else {
+                            "Find it from the network"
+                        }
+                    )
+                    .on_click(cx.listener(
+                        |this, _, window, cx| this.find_zone(window, cx)
+                    ))
+                )
+                .child(div().flex_1().child(hint(format!(
+                    "Asks {}, which sees this machine's network address.",
+                    zoios_installer::geo::host(url)
+                ))))
+                .into_any_element()
+        )
+    }
+
+    /// Asks the network for the time zone, in the background.
+    fn find_zone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.distro().geoip_url.clone() else {
+            return;
+        };
+        let zones = self.facts.timezones.clone();
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        if std::mem::replace(&mut draft.finding_zone, true) {
+            return;
+        }
+        self.notice = None;
+        cx.notify();
+        let asked = cx.background_executor().spawn(async move {
+            zoios_installer::geo::time_zone(&url, &zones)
+                .map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = asked.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.take_zone(found, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Takes in the time zone found, if the page still waits for it.
+    fn take_zone(
+        &mut self,
+        found: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        if !std::mem::take(&mut draft.finding_zone) {
+            return;
+        }
+        match found {
+            Ok(zone) => {
+                draft.config.timezone.clone_from(&zone);
+                self.zone_choice(&zone, window, cx);
+            }
+            Err(e) => {
+                self.notice =
+                    Some(format!("The time zone could not be found: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Adds the time zone select, on `current`.
+    fn zone_choice(
+        &mut self,
+        current: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let options = self
+            .facts
+            .timezones
+            .iter()
+            .map(|t| (t.clone(), t.replace('_', " ")))
+            .collect();
+        self.choice("timezone", options, current, true, window, cx);
     }
 
     /// Keeps a localization page.

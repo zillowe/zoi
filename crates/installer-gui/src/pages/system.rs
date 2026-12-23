@@ -16,7 +16,7 @@ use crate::pages::{grid, section};
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
-    check_row, column, field, hint, info_box, radio_card, row
+    button, check_row, column, field, hint, info_box, radio_card, row
 };
 
 /// The Secure Boot choices on firmware in `state`: the TUI's.
@@ -522,6 +522,15 @@ impl Installer {
             .into_any_element()
     }
 
+    /// A host name made of the first user's name and the machine's model.
+    fn suggested_hostname(&self) -> Option<String> {
+        let user = self.config.users.first();
+        zoios_installer::guess::hostname(
+            user.map(|u| u.full_name.as_deref().unwrap_or(&u.name)),
+            self.facts.product.as_deref()
+        )
+    }
+
     /// The network page.
     fn render_network(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(draft) = &self.draft else {
@@ -627,6 +636,35 @@ impl Installer {
                                  ending with -."
                             )
                             .into_any_element()
+                        }
+                    )
+                    .when_some(
+                        self.suggested_hostname()
+                            .filter(|s| s != hostname.trim()),
+                        |c, suggested| {
+                            c.child(
+                                row()
+                                    .gap(px(10.))
+                                    .items_center()
+                                    .child(
+                                        button(
+                                            "use-hostname",
+                                            format!("Use {suggested}")
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                this.set_value(
+                                                    "hostname", &suggested,
+                                                    window, cx
+                                                );
+                                                cx.notify();
+                                            }
+                                        ))
+                                    )
+                                    .child(hint(
+                                        "The networks you join see the name."
+                                    ))
+                            )
                         }
                     )
             )

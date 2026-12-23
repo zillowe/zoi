@@ -6,11 +6,13 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px
 };
-use zoios_installer::config::{User, valid_username};
-use zoios_installer::strength::strength;
+use zoios_installer::autologin::DisplayManager;
+use zoios_installer::config::{InstallConfig, User, valid_username};
+use zoios_installer::strength::{Rules, strength};
 
 use crate::app::{Installer, Screen};
 use crate::pages::destination::strength_look;
+use crate::pages::section;
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
@@ -21,6 +23,7 @@ use crate::widgets::{
 /// What the password fields say: the strength meter, a mismatch, and a
 /// weak password's warning.
 fn password_feedback(
+    rules: &Rules,
     id: &str,
     first: &str,
     second: &str,
@@ -54,13 +57,12 @@ fn password_feedback(
                 "The two passwords differ."
             ))
         })
-        .when(level.is_weak() && !first.is_empty(), |c| {
-            c.child(hint(format!(
-                "This password is {}: it is short, common or easy to guess. \
-                 You can still use it.",
-                level.label()
-            )))
-        })
+        .when_some(
+            rules.warning(first, account).filter(|_| !first.is_empty()),
+            |c, warning| {
+                c.child(hint(format!("{warning} You can still use it.")))
+            }
+        )
         .into_any_element()
 }
 
@@ -82,6 +84,27 @@ fn add_new(keys: &mut Vec<String>, more: Vec<String>) {
         if !keys.contains(&key) {
             keys.push(key);
         }
+    }
+}
+
+/// The commands of `config` that input `key` adds to.
+fn commands<'a>(config: &'a InstallConfig, key: &str) -> &'a [String] {
+    if key == "error-command" {
+        &config.error_commands
+    } else {
+        &config.custom_commands
+    }
+}
+
+/// [`commands`], to change.
+fn commands_mut<'a>(
+    config: &'a mut InstallConfig,
+    key: &str
+) -> &'a mut Vec<String> {
+    if key == "error-command" {
+        &mut config.error_commands
+    } else {
+        &mut config.custom_commands
     }
 }
 
@@ -141,14 +164,16 @@ impl Installer {
                     self.load_user(first, window, cx);
                 }
             }
-            _ => self.input(
-                "command",
-                "",
-                "systemctl enable fstrim.timer",
-                false,
-                window,
-                cx
-            )
+            _ => {
+                let server = self.config.log_server.clone().unwrap_or_default();
+                for (key, value, example) in [
+                    ("command", "", "systemctl enable fstrim.timer"),
+                    ("error-command", "", "cp \"$ZOIOS_LOG\" /run/media/usb/"),
+                    ("log-server", server.as_str(), "logs.lan:514")
+                ] {
+                    self.input(key, value, example, false, window, cx);
+                }
+            }
         }
     }
 
@@ -183,6 +208,8 @@ impl Installer {
         self.set_value("user-ssh", "", window, cx);
         if let Some(draft) = &mut self.draft {
             draft.user = index;
+            draft.autologin = !name.is_empty()
+                && draft.config.autologin.as_ref() == Some(&name);
             draft.admin = admin;
             draft.ssh_keys = ssh_keys;
             draft.reading_keys = false;
@@ -266,6 +293,14 @@ impl Installer {
             draft.credentials.users.remove(&old.name);
         }
         draft.credentials.users.insert(name.clone(), hashed);
+        let was = old
+            .as_ref()
+            .is_some_and(|u| draft.config.autologin.as_ref() == Some(&u.name));
+        if draft.autologin {
+            draft.config.autologin = Some(name.clone());
+        } else if was {
+            draft.config.autologin = None;
+        }
         let user = User {
             name,
             sudo: draft.admin,
@@ -455,6 +490,9 @@ impl Installer {
         {
             let removed = draft.config.users.remove(index);
             draft.credentials.users.remove(&removed.name);
+            if draft.config.autologin.as_ref() == Some(&removed.name) {
+                draft.config.autologin = None;
+            }
         }
         let first = self
             .draft
@@ -506,6 +544,7 @@ impl Installer {
                 c.child(self.text_field("root1"))
                     .child(self.text_field("root2"))
                     .child(password_feedback(
+                        &self.distro().passwords,
                         "root",
                         &first,
                         &second,
@@ -569,6 +608,9 @@ impl Installer {
         };
         let selected = draft.user;
         let admin = draft.admin;
+        let autologin = draft.autologin;
+        let graphical =
+            DisplayManager::installed(self.distro(), &draft.config).is_some();
         let users: Vec<AnyElement> = draft
             .config
             .users
@@ -717,6 +759,7 @@ impl Installer {
                     )))
             )
             .child(password_feedback(
+                &self.distro().passwords,
                 "user",
                 &first,
                 &second,
@@ -739,6 +782,25 @@ impl Installer {
                     cx.notify();
                 }))
             )
+            .when(graphical, |c| {
+                c.child(
+                    check_row(
+                        "autologin",
+                        "Log in automatically",
+                        "Whoever starts the computer is logged in as this \
+                         user. The password still unlocks the screen.",
+                        autologin
+                    )
+                    .on_change(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(d) = &mut this.draft {
+                                d.autologin = !d.autologin;
+                            }
+                            cx.notify();
+                        }
+                    ))
+                )
+            })
             .child(
                 column()
                     .gap(px(6.))
@@ -781,14 +843,52 @@ impl Installer {
             .into_any_element()
     }
 
-    /// The custom commands page.
+    /// The custom commands page: the commands run in the new system, those
+    /// run when the installation fails, and where the log is sent.
     fn render_commands(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        column()
+            .child(Self::heading(
+                "Custom commands",
+                "Run as root, in order, during the installation."
+            ))
+            .child(section(
+                "In the new system, once it is installed",
+                self.command_list("command", cx)
+            ))
+            .child(section(
+                "In this live system, when the installation stops",
+                column()
+                    .gap(px(6.))
+                    .child(self.command_list("error-command", cx))
+                    .child(hint(
+                        "$ZOIOS_ERROR says why it stopped, $ZOIOS_LOG is the \
+                         log's path."
+                    ))
+            ))
+            .child(section(
+                "Send the log to another machine",
+                column()
+                    .gap(px(6.))
+                    .child(self.text_field("log-server"))
+                    .child(hint(
+                        "A machine that takes syslog over TCP, and maybe a \
+                         port. It is sent as it is written, unencrypted."
+                    ))
+            ))
+            .into_any_element()
+    }
+
+    /// The commands added with input `key` (`command` or `error-command`),
+    /// and the input.
+    fn command_list(
+        &self,
+        key: &'static str,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let Some(draft) = &self.draft else {
             return div().into_any_element();
         };
-        let rows: Vec<AnyElement> = draft
-            .config
-            .custom_commands
+        let rows: Vec<AnyElement> = commands(&draft.config, key)
             .iter()
             .enumerate()
             .map(|(i, command)| {
@@ -811,17 +911,18 @@ impl Installer {
                     )
                     .child(
                         button(
-                            SharedString::from(format!("remove-command-{i}")),
+                            SharedString::from(format!("remove-{key}-{i}")),
                             "Remove"
                         )
                         .ghost()
                         .icon(IconName::Trash)
                         .on_click(cx.listener(
                             move |this, _, _, cx| {
-                                if let Some(d) = &mut this.draft
-                                    && i < d.config.custom_commands.len()
-                                {
-                                    d.config.custom_commands.remove(i);
+                                if let Some(d) = &mut this.draft {
+                                    let list = commands_mut(&mut d.config, key);
+                                    if i < list.len() {
+                                        list.remove(i);
+                                    }
                                 }
                                 cx.notify();
                             }
@@ -831,14 +932,8 @@ impl Installer {
             })
             .collect();
         column()
-            .child(Self::heading(
-                "Custom commands",
-                "Run in order inside the new system, as root, once it is \
-                 installed."
-            ))
             .child(
                 panel()
-                    .mt(px(18.))
                     .when(rows.is_empty(), |p| {
                         p.child(
                             div()
@@ -853,40 +948,41 @@ impl Installer {
             )
             .child(
                 row()
-                    .mt(px(12.))
+                    .mt(px(8.))
                     .gap(px(10.))
-                    .items_end()
-                    .child(div().flex_1().child(field(
-                        "Add a command",
-                        self.text_field("command")
-                    )))
+                    .items_center()
+                    .child(div().flex_1().child(self.text_field(key)))
                     .child(
-                        button("add-command", "Add")
+                        button(SharedString::from(format!("add-{key}")), "Add")
                             .icon(IconName::Plus)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_command(window, cx);
-                            }))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.add_command(key, window, cx);
+                                }
+                            ))
                     )
             )
-            .child(div().mt(px(6.)).child(hint(
-                "A shell command line, such as: systemctl enable fstrim.timer"
-            )))
             .into_any_element()
     }
 
-    /// Adds the command typed.
-    pub fn add_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Adds the command typed in input `key`.
+    pub fn add_command(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         if self.screen != Screen::Detail(Page::Commands) {
             return;
         }
-        let command = self.value("command", cx).trim().to_string();
+        let command = self.value(key, cx).trim().to_string();
         if command.is_empty() {
             return;
         }
         if let Some(d) = &mut self.draft {
-            d.config.custom_commands.push(command);
+            commands_mut(&mut d.config, key).push(command);
         }
-        self.set_value("command", "", window, cx);
+        self.set_value(key, "", window, cx);
         cx.notify();
     }
 
@@ -901,7 +997,6 @@ impl Installer {
         window: &mut Window,
         cx: &mut Context<Self>
     ) -> Result<(), String> {
-        let _ = window;
         match page {
             Page::Root => self.apply_root(cx),
             Page::Users => {
@@ -909,11 +1004,20 @@ impl Installer {
                 self.apply_root(cx)
             }
             _ => {
-                let command = self.value("command", cx).trim().to_string();
-                if !command.is_empty()
-                    && let Some(d) = &mut self.draft
+                self.add_command("command", window, cx);
+                self.add_command("error-command", window, cx);
+                let server = self.value("log-server", cx).trim().to_string();
+                if !server.is_empty()
+                    && !zoios_installer::remote_log::valid_server(&server)
                 {
-                    d.config.custom_commands.push(command);
+                    return Err(format!(
+                        "'{server}' is not a machine's name or address, with \
+                         a port or without."
+                    ));
+                }
+                if let Some(d) = &mut self.draft {
+                    d.config.log_server =
+                        (!server.is_empty()).then_some(server);
                 }
                 Ok(())
             }

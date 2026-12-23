@@ -100,6 +100,19 @@ pub struct InstallConfig {
     /// order (archinstall's `custom_commands`).
     #[serde(default)]
     pub custom_commands: Vec<String>,
+    /// Shell commands run in the live system when the installation fails,
+    /// in order (kickstart's `%onerror`), with `ZOIOS_ERROR` saying why and
+    /// `ZOIOS_LOG` naming the log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_commands: Vec<String>,
+    /// Also send the log to this machine as it is written: `host[:port]`,
+    /// syslog over TCP (see [`crate::remote_log`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_server: Option<String>,
+    /// The user a desktop logs in when the computer starts, without asking
+    /// for the password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autologin: Option<String>,
     /// Install offline from this package set (or folder of archives): a
     /// path, or `LABEL=<label>[/<subdirectory>]` (see
     /// [`crate::offline`]). Unset downloads from the registries.
@@ -910,6 +923,9 @@ impl InstallConfig {
             snapshots: None,
             pre_commands: Vec::new(),
             custom_commands: Vec::new(),
+            error_commands: Vec::new(),
+            log_server: None,
+            autologin: None,
             offline_packages: None,
             secure_boot: None,
             recovery_key: false,
@@ -1194,6 +1210,21 @@ impl InstallConfig {
                         .to_string()
                 );
             }
+        }
+        if let Some(name) = &self.autologin
+            && !self.users.iter().any(|u| u.name == *name)
+        {
+            problems.push(format!(
+                "there is no user '{name}' to log in automatically"
+            ));
+        }
+        if let Some(server) = &self.log_server
+            && !crate::remote_log::valid_server(server)
+        {
+            problems.push(format!(
+                "'{server}' is not a machine to send the log to: give its \
+                 name or address, and maybe a port (logs.lan:514)"
+            ));
         }
         if !distro.profiles.is_empty()
             && distro.profile(&self.profile).is_none()

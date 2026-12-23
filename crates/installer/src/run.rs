@@ -97,6 +97,8 @@ pub struct Runner {
     log: Option<File>,
     /// Where the log is.
     log_path: Option<PathBuf>,
+    /// The log on another machine, when the configuration names one.
+    remote: Option<crate::remote_log::RemoteLog>,
     /// Where what it does is shown.
     progress: Box<dyn Progress>
 }
@@ -137,6 +139,7 @@ impl Runner {
             dry_run,
             log_path: log.as_ref().and(log_path),
             log,
+            remote: None,
             progress: Box::new(Terminal)
         }
     }
@@ -161,10 +164,21 @@ impl Runner {
         self.log_path.as_deref()
     }
 
+    /// Sends the log to `server` too from now on (not in a dry run): see
+    /// [`crate::remote_log`].
+    pub fn log_to(&mut self, server: &str) {
+        if !self.dry_run {
+            self.remote = Some(crate::remote_log::RemoteLog::start(server));
+        }
+    }
+
     /// Writes `line` to the log only.
     pub fn log(&mut self, line: &str) {
         if let Some(log) = &mut self.log {
             let _ = writeln!(log, "{line}");
+        }
+        if let Some(remote) = &self.remote {
+            remote.send(line);
         }
     }
 

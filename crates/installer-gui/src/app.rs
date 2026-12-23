@@ -188,7 +188,11 @@ pub struct Draft {
     /// The language whose regions are shown (welcome and language pages).
     pub language: String,
     /// The user in the editor is an administrator (users page).
-    pub admin: bool
+    pub admin: bool,
+    /// The user in the editor is logged in at every start (users page).
+    pub autologin: bool,
+    /// The network is being asked for the time zone (time page).
+    pub finding_zone: bool
 }
 
 /// The installer.
@@ -242,7 +246,10 @@ pub struct Installer {
     pub reread_pending: bool,
     /// The user chose the bootloader (or the configuration loaded had
     /// one): a change of profile or disk no longer replaces it.
-    pub bootloader_chosen: bool
+    pub bootloader_chosen: bool,
+    /// The user chose the keyboard layout (or the configuration loaded has
+    /// one): a change of language no longer changes it.
+    pub keymap_chosen: bool
 }
 
 impl Installer {
@@ -263,6 +270,11 @@ impl Installer {
         let status = (facts.status)();
         let language = crate::lang::split(&config.locale).0.to_string();
         let bootloader_chosen = config.bootloader.is_some();
+        let keymap_chosen = config
+            != InstallConfig {
+                secure_boot: config.secure_boot,
+                ..InstallConfig::defaults(&options.distro)
+            };
         crate::pages::screenshots::keep_existing(&mut options.distro);
         let mut installer = Self {
             options: Arc::new(options),
@@ -288,7 +300,8 @@ impl Installer {
             terminal_open: false,
             pending_device: None,
             reread_pending: false,
-            bootloader_chosen
+            bootloader_chosen,
+            keymap_chosen
         };
         if installer.screen == Screen::Welcome {
             installer.open_welcome(window, cx);
@@ -591,7 +604,9 @@ impl Installer {
         match key {
             "confirm-disk" => self.confirm_review(window, cx),
             "creds-password" => self.submit_credentials_password(window, cx),
-            "command" => self.add_command(window, cx),
+            "command" | "error-command" => {
+                self.add_command(key, window, cx);
+            }
             "user-ssh" => self.add_ssh_keys(window, cx),
             _ => {}
         }
@@ -607,6 +622,7 @@ impl Installer {
     ) {
         match self.screen {
             Screen::Welcome if key == "keymap" => {
+                self.keymap_chosen = true;
                 self.config.keymap = value.to_string();
                 if self.options.live {
                     crate::system::load_keymap(value);
@@ -678,7 +694,9 @@ impl Installer {
             candidates: Vec::new(),
             root_password: self.credentials.root_password_hash.is_some(),
             language,
-            admin: true
+            admin: true,
+            autologin: false,
+            finding_zone: false
         });
         self.screen = Screen::Detail(page);
         self.setup_page(page, window, cx);
@@ -701,6 +719,13 @@ impl Installer {
                 }
                 if page == Page::Bootloader {
                     self.bootloader_chosen = true;
+                }
+                match page {
+                    Page::Keyboard => self.keymap_chosen = true,
+                    Page::Language => {
+                        self.guess_keymap();
+                    }
+                    _ => {}
                 }
                 self.open_hub(cx);
             }

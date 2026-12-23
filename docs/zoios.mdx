@@ -214,6 +214,7 @@ Options:
 - `--zoi <path>`: the `zoi` binary to run (default: `$ZOI`, else `zoi` from `PATH`).
 - `--save-dir <dir>`: where **Save configuration** writes by default.
 - `--list-disks`: list the disks an installation can go to, and exit.
+- `--no-answers`: do not look for [automatic answers](#automatic-answers).
 - Offline: see [Offline installation](#offline-installation).
 
 The [`zoios-installer(8)`](/zds/zoidberg/man?page=zoios-installer.8) man page describes every option, the fields of `zoios-install.json` and `zoios-credentials.json`, and the distribution YAML.
@@ -246,6 +247,24 @@ everything on it. To make one later, or to replace a lost one:
 ```sh
 sudo systemd-cryptenroll --wipe-slot=recovery --recovery-key /dev/nvme0n1p2
 ```
+
+Since Zoi 1.41.0:
+
+- The keyboard layout follows the language until you choose one.
+- **Hostname** suggests a name from the first user's name and the machine's model (`alex-thinkpad-x1`). Every network you join sees it, so it is only used when you accept it.
+- **Timezone** can be found from the network. That asks the service the distribution names (`geoip_url`; for Parlex Linux `geoip.kde.org`), which sees the machine's network address, and only happens when you choose it.
+- On a desktop profile, a user can be logged in automatically at every start (`"autologin": "alex"`).
+- `error_commands` run in the live system when the installation fails, with `$ZOIOS_ERROR` and `$ZOIOS_LOG`. `log_server` (`logs.lan:514`) also sends the log to another machine as it is written, as unencrypted syslog over TCP. `--advanced` offers both.
+- A distribution can set what passwords should be (`passwords`). The installers still only warn.
+
+### Automatic answers
+
+Started without `--config`, both installers look for answers (since Zoi 1.41.0):
+
+1. In the live system's boot options: `zoios.config=<file|url>` and `zoios.creds=<file|url>`. Use `https`, as a configuration can hold commands run as root.
+2. On a volume labelled `ZOIOS-CFG`, such as a USB stick, holding `zoios-install.json` and, if you like, `zoios-credentials.json`. It is only read.
+
+They fill in the menu, and you still confirm the installation. To install without anyone at the machine, also add `zoios.silent` to the boot options: `zoios-installer` then behaves as with `--silent`. A stick alone never starts an installation, so plugging one in cannot erase a disk.
 
 ### Offline installation
 
@@ -325,7 +344,7 @@ Zoi's own releases do not ship it; distributions package it (see `PACKAGING.md`)
 
 ### Other ZoiOS distributions
 
-What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles (each with its packages, services, network, and optionally `kernel_params`, a list added to the kernel command line, `boot_menu: hidden`, and `bootloader`: `systemd-boot`, `grub` or `limine`, the default unless the user picks one; it yields when it cannot boot the machine, so systemd-boot needs UEFI, an encrypted disk gets systemd-boot or Limine instead of GRUB; and `screenshots`, since Zoi 1.39.0 a list of `{image, caption}` with pictures of what the profile installs, WebP, PNG or JPEG files on the live system, which the graphical installer shows and enlarges on a click, leaving out files that do not exist), the kernels to choose from, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, and default answers. `zoios-installer` reads `--distro`, `/etc/zoios-installer/distro.yaml` or `/usr/share/zoios-installer/distro.yaml`, and otherwise uses the built-in Parlex Linux definition ([`crates/installer/distros/parlex.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/installer/distros/parlex.yaml)) as an example to start from.
+What is specific to a distribution lives in a YAML file: its name and id, base packages, profiles (each with its packages, services, network, and optionally `kernel_params`, a list added to the kernel command line, `boot_menu: hidden`, and `bootloader`: `systemd-boot`, `grub` or `limine`, the default unless the user picks one; it yields when it cannot boot the machine, so systemd-boot needs UEFI, an encrypted disk gets systemd-boot or Limine instead of GRUB; and `screenshots`, since Zoi 1.39.0 a list of `{image, caption}` with pictures of what the profile installs, WebP, PNG or JPEG files on the live system, which the graphical installer shows and enlarges on a click, leaving out files that do not exist), the kernels to choose from, extra registries, the packages each installer choice needs, the firmware for each PCI and CPU vendor, what passwords should be (`passwords`), a service that names the time zone (`geoip_url`), and default answers. `zoios-installer` reads `--distro`, `/etc/zoios-installer/distro.yaml` or `/usr/share/zoios-installer/distro.yaml`, and otherwise uses the built-in Parlex Linux definition ([`crates/installer/distros/parlex.yaml`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/installer/distros/parlex.yaml)) as an example to start from.
 
 ## Declarative Configuration
 

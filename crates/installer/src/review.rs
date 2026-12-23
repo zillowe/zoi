@@ -1167,6 +1167,11 @@ pub fn review(
             accounts.push(format!("  SSH key: {}", short_key(key)));
         }
     }
+    if let Some(name) = &config.autologin
+        && crate::autologin::DisplayManager::installed(distro, config).is_some()
+    {
+        accounts.push(format!("{name} is logged in at every start"));
+    }
     sections.push(Section {
         title: "Accounts".to_string(),
         lines: accounts
@@ -1262,6 +1267,22 @@ pub fn review(
                 .iter()
                 .map(|c| format!("$ {c}"))
                 .collect()
+        });
+    }
+    if !config.error_commands.is_empty() {
+        sections.push(Section {
+            title: "Commands run in the live system if it fails".to_string(),
+            lines: config
+                .error_commands
+                .iter()
+                .map(|c| format!("$ {c}"))
+                .collect()
+        });
+    }
+    if let Some(server) = &config.log_server {
+        sections.push(Section {
+            title: "Log".to_string(),
+            lines: vec![format!("Also sent to {server}, unencrypted")]
         });
     }
     if !config.custom_commands.is_empty() {

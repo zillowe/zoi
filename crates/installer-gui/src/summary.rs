@@ -378,7 +378,10 @@ pub fn value(
                     .join(", ")
             }
         }
-        Page::Commands => match config.custom_commands.len() {
+        Page::Commands => match config.pre_commands.len()
+            + config.custom_commands.len()
+            + config.error_commands.len()
+        {
             0 => "None".to_string(),
             1 => "1 command".to_string(),
             n => format!("{n} commands")

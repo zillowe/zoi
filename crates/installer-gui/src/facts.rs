@@ -76,6 +76,8 @@ pub struct Facts {
     /// The live system's release (`2026.12.19`), from `/etc/os-release`;
     /// empty when it names none.
     pub release: String,
+    /// What the machine is called (its model), if its firmware says.
+    pub product: Option<String>,
     /// Reads a disk's partition table.
     pub inspect: Arc<InspectFn>,
     /// Checks that a system can be replaced, keeping `/home`.
@@ -179,6 +181,9 @@ impl Facts {
             memory_kib: zoios_installer::hardware::memory_kib(),
             secure_boot: zoi_system::secure_boot::firmware_state(),
             release: release(),
+            product: zoios_installer::guess::product(Path::new(
+                "/sys/class/dmi/id"
+            )),
             inspect: Arc::new(|device| {
                 zoios_installer::beside::inspect(device, true)
                     .map_err(|e| format!("{e:#}"))

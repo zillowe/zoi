@@ -17,7 +17,7 @@ use zoios_installer::install::{self, Options};
 use zoios_installer::review::{self, Machine, Severity};
 use zoios_installer::run::{LOG_DIR, Runner};
 use zoios_installer::tui::{self, AfterInstall, Outcome};
-use zoios_installer::{disk, hardware};
+use zoios_installer::{answers, disk, hardware};
 
 /// Install a `ZoiOS` distribution, guided or from a saved configuration.
 #[derive(Parser, Debug)]
@@ -35,6 +35,11 @@ struct Args {
     /// `$ZOIOS_CREDS_DECRYPTION_KEY`, else asked)
     #[arg(long, value_name = "PASSWORD")]
     creds_decryption_key: Option<String>,
+
+    /// Do not look for answers in the boot options (zoios.config=,
+    /// zoios.creds=, zoios.silent) or on a volume labelled ZOIOS-CFG
+    #[arg(long, conflicts_with = "config")]
+    no_answers: bool,
 
     /// Install the --config and --creds without asking anything
     #[arg(long, requires = "config")]
@@ -183,13 +188,31 @@ fn after_install(distro: &Distro, zoi: &str, target: &Path) -> Result<()> {
 }
 
 /// Runs the installer.
-fn run(args: &Args) -> Result<()> {
+fn run(mut args: Args) -> Result<()> {
     if args.list_disks {
         for disk in disk::list_disks()? {
             println!("{}", disk.describe());
         }
         return Ok(());
     }
+    if args.config.is_none()
+        && !args.no_answers
+        && let Some(found) = answers::find()
+    {
+        let text = format!(
+            "The answers are filled in from {}: {}",
+            found.origin, found.config
+        );
+        if found.silent {
+            println!("{text}");
+        } else {
+            tui::tell("Answers found", &text)?;
+        }
+        args.config = Some(found.config);
+        args.creds = args.creds.or(found.creds);
+        args.silent = found.silent;
+    }
+    let args = &args;
     let (distro, source) = Distro::load(args.distro.as_deref())?;
     let mut config = match &args.config {
         Some(source) => read_json::<InstallConfig>(source)?,
@@ -334,7 +357,7 @@ fn run(args: &Args) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(&Args::parse()) {
+    match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{} {e:#}", "Error:".red().bold());

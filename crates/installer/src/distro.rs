@@ -64,7 +64,16 @@ pub struct Distro {
     pub drivers: Vec<GpuDriver>,
     /// Default answers.
     #[serde(default)]
-    pub defaults: Defaults
+    pub defaults: Defaults,
+    /// What it wants of passwords. The installers only warn about one that
+    /// falls short.
+    #[serde(default)]
+    pub passwords: crate::strength::Rules,
+    /// The service naming the time zone of a network address (`https://`,
+    /// answering `{"time_zone": "Europe/Berlin"}`), which the installers
+    /// offer to ask. Without one they do not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip_url: Option<String>
 }
 
 /// A set of packages and services for a kind of machine.
