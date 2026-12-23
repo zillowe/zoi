@@ -178,6 +178,8 @@ pub struct Draft {
     pub ssh_keys: Vec<String>,
     /// SSH keys are being read from an account, a URL or a file.
     pub reading_keys: bool,
+    /// Network disks are being attached.
+    pub attaching: bool,
     /// The option selected on pages that choose among options that are not
     /// one configuration value (the package source, Secure Boot).
     pub option: usize,
@@ -690,6 +692,7 @@ impl Installer {
             user: None,
             ssh_keys: Vec::new(),
             reading_keys: false,
+            attaching: false,
             option: 0,
             candidates: Vec::new(),
             root_password: self.credentials.root_password_hash.is_some(),

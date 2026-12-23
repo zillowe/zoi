@@ -38,6 +38,8 @@ pub mod hardware;
 pub mod install;
 /// Partitioning by hand in cfdisk, and giving the partitions a use.
 pub mod manual;
+/// Disks on the network.
+pub mod netdisk;
 /// VLANs, bonds, bridges and the proxy.
 pub mod netlink;
 /// Installing offline, from a package set on a volume.

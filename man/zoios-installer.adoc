@@ -190,7 +190,12 @@ When the installation fails, the target is left mounted to look at.
   whoever starts the computer first; not together with *users*), *domain*
   (optional: the Active Directory domain to join, as `{"name":
   "ad.example.org", "user": "Administrator", "computer_ou": null}`; the
-  account's password is *domain_password* in the credentials) and *autologin*
+  account's password is *domain_password* in the credentials),
+  *network_disks* (optional: iSCSI and NVMe over TCP disks to attach first, as
+  `iscsi://[user@]host[:port]/target` and `nvme://host[:port]/subsystem`; the
+  user's password is *network_disk_password* in the credentials),
+  *iscsi_initiator* (optional: the name iSCSI servers know the computer by) and
+  *autologin*
   (optional: the user a desktop logs in at every start; ignored with a
   profile that has no login screen).
 +
@@ -439,7 +444,7 @@ definition. Its keys:
   The kernel chosen unless another is picked (else the first).
 *features*::
   The packages each installer choice needs, by key: *ext4*, *btrfs*,
-  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
+  *xfs*, *f2fs*, *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *iscsi*, *nvme*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *sudo*, *ssh* (installed when
   *sshd.service* is enabled), *secureboot* (sbctl and a signing tool),
   *apparmor* (AppArmor and its profiles).

@@ -782,6 +782,12 @@ fn install_steps(
     ));
 
     run_pre_commands(runner, config)?;
+    crate::netdisk::attach(
+        runner,
+        &config.network_disks,
+        config.iscsi_initiator.as_deref(),
+        credentials.network_disk_password.as_deref()
+    )?;
 
     // Offline, the package set brings the registries (verified by Zoi when
     // the build opens it) and the archives: the network is never used.
@@ -887,6 +893,7 @@ fn install_steps(
     add_users_to_groups(runner, config, &target)?;
     set_snapshot_policy(runner, config, &layout, &target)?;
     crate::autologin::set_up(runner, distro, config, &target)?;
+    crate::netdisk::set_up(runner, config, credentials, &target)?;
     crate::domain::join(runner, distro, config, credentials, zoi, &target)?;
 
     // Keys first, then everything signed with them as the bootloader is

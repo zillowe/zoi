@@ -247,6 +247,20 @@ fn run(mut args: Args) -> Result<()> {
         );
     }
     let uefi = hardware::uefi();
+    // Before the disks are looked at.
+    if !args.dry_run
+        && let Err(e) = zoios_installer::netdisk::attach(
+            &mut Runner::new(false, None),
+            &config.network_disks,
+            config.iscsi_initiator.as_deref(),
+            credentials.network_disk_password.as_deref()
+        )
+    {
+        if args.silent {
+            return Err(e);
+        }
+        tui::tell("Network disks", &format!("{e:#}"))?;
+    }
 
     if args.silent {
         silent_checks(args, &distro, &config, &credentials, uefi)?;

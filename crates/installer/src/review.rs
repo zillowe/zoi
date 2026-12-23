@@ -231,6 +231,14 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
             _ => {}
         }
     }
+    if crate::netdisk::holds_system(config) {
+        found.push(Finding::warning(
+            "the new system is on a network disk: this computer's firmware \
+             has to start from it too (iSCSI or NVMe boot in its settings), \
+             unless /boot is on a disk of its own"
+                .to_string()
+        ));
+    }
     // The distribution's own EFI directory is not another system's.
     let own = config.distro.as_str();
     match &config.disk {
@@ -718,6 +726,12 @@ fn disk_section(
         }
         None => lines.push("(not chosen)".to_string())
     }
+    lines.extend(
+        config
+            .network_disks
+            .iter()
+            .map(|d| format!("Attached at every start: {d}"))
+    );
     Section {
         title: "Disk".to_string(),
         lines

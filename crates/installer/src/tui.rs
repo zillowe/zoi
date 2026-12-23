@@ -9,7 +9,7 @@ use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -654,6 +654,8 @@ enum Item {
     RootPassword,
     /// User accounts.
     Users,
+    /// Disks on the network.
+    NetworkDisks,
     /// Leaving the user to the first start.
     FirstBootUser,
     /// The company domain to join.
@@ -1021,6 +1023,9 @@ impl Guided<'_> {
             if self.distro.features.contains_key("domain") {
                 items.push(Item::Domain);
             }
+            if self.distro.features.contains_key("iscsi") {
+                items.insert(0, Item::NetworkDisks);
+            }
             items.push(Item::Links);
             items.push(Item::Proxy);
             items.push(Item::Registries);
@@ -1272,6 +1277,13 @@ impl Guided<'_> {
             Item::FirstBootUser => (
                 "Ask for the user at the first start",
                 if c.first_boot_user { "yes" } else { "no" }.to_string()
+            ),
+            Item::NetworkDisks => (
+                "Network disks",
+                match c.network_disks.len() {
+                    0 => "none".to_string(),
+                    n => format!("{n} attached")
+                }
             ),
             Item::Domain => (
                 "Join a domain",
@@ -1851,6 +1863,7 @@ impl Guided<'_> {
                 }
             }
             Item::Domain => self.edit_domain(screen)?,
+            Item::NetworkDisks => self.edit_network_disks(screen)?,
             Item::Links => {
                 let mut text = crate::netlink::text(&self.config.links);
                 let mut help = crate::netlink::HELP.to_string();
@@ -3228,6 +3241,53 @@ impl Guided<'_> {
             text = answer;
         }
         Ok(())
+    }
+
+    /// Asks for disks on the network and attaches them.
+    fn edit_network_disks(&mut self, screen: &mut Screen) -> Result<()> {
+        let title = "Network disks";
+        let mut text = crate::netdisk::text(&self.config.network_disks);
+        let mut help = crate::netdisk::HELP.to_string();
+        loop {
+            let Some(answer) = input(screen, title, &help, &text, false)?
+            else {
+                return Ok(());
+            };
+            text = answer;
+            let disks = match crate::netdisk::parse(&text) {
+                Ok(disks) => disks,
+                Err(e) => {
+                    help = format!("{e}. {}", crate::netdisk::HELP);
+                    continue;
+                }
+            };
+            let password = if disks.iter().any(|d| d.user.is_some()) {
+                let Some(password) =
+                    input(screen, title, "The disks' password.", "", true)?
+                else {
+                    return Ok(());
+                };
+                Some(password)
+            } else {
+                None
+            };
+            let done =
+                match crate::netdisk::problem(&disks, password.as_deref()) {
+                    Some(problem) => Err(anyhow!(problem)),
+                    None => crate::netdisk::attach_quietly(
+                        &disks,
+                        self.config.iscsi_initiator.as_deref(),
+                        password.as_deref()
+                    )
+                };
+            if let Err(e) = done {
+                help = format!("{e:#}. {}", crate::netdisk::HELP);
+                continue;
+            }
+            self.config.network_disks = disks;
+            self.credentials.network_disk_password = password;
+            return Ok(());
+        }
     }
 
     /// Asks for the domain to join, and who may add computers to it.

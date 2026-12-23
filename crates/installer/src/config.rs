@@ -102,6 +102,13 @@ pub struct InstallConfig {
     /// The Active Directory domain to join ([`crate::domain`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<crate::domain::Domain>,
+    /// Disks on the network, attached before the disks are looked at
+    /// ([`crate::netdisk`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_disks: Vec<crate::netdisk::NetworkDisk>,
+    /// The name iSCSI servers know this computer by; unset: a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iscsi_initiator: Option<String>,
     /// Extra packages.
     #[serde(default)]
     pub packages: Vec<String>,
@@ -943,7 +950,10 @@ pub struct Credentials {
     pub encryption_password: Option<String>,
     /// The password of the account joining the domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domain_password: Option<String>
+    pub domain_password: Option<String>,
+    /// The password of the user names in [`InstallConfig::network_disks`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_disk_password: Option<String>
 }
 
 impl InstallConfig {
@@ -985,6 +995,8 @@ impl InstallConfig {
             users: Vec::new(),
             first_boot_user: false,
             domain: None,
+            network_disks: Vec::new(),
+            iscsi_initiator: None,
             packages: Vec::new(),
             services: Vec::new(),
             registries: Vec::new(),
@@ -1292,6 +1304,35 @@ impl InstallConfig {
             problems.push(
                 "the first user is made at the first start, so there is none \
                  to add now"
+                    .to_string()
+            );
+        }
+        problems.extend(crate::netdisk::problem(
+            &self.network_disks,
+            credentials.network_disk_password.as_deref()
+        ));
+        for protocol in [
+            crate::netdisk::Protocol::Iscsi,
+            crate::netdisk::Protocol::Nvme
+        ] {
+            let feature = protocol.name();
+            if self.network_disks.iter().any(|d| d.protocol == protocol)
+                && !distro.features.contains_key(feature)
+            {
+                problems.push(format!(
+                    "{} does not support network disks over {feature}",
+                    distro.name
+                ));
+            }
+        }
+        if self.iscsi_initiator.as_deref().is_some_and(|name| {
+            name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+        }) {
+            problems.push(
+                "the iSCSI name must be one, as iqn.2026-01.org.example:box"
                     .to_string()
             );
         }

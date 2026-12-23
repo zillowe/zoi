@@ -16,6 +16,7 @@ use zoios_installer::config::{InstallConfig, ManualLayout};
 use zoios_installer::disk::Disk;
 use zoios_installer::distro::Distro;
 pub use zoios_installer::hardware::{LiveStatus, live_status};
+use zoios_installer::netdisk::NetworkDisk;
 use zoios_installer::offline::Candidate;
 use zoios_installer::report::Drive;
 use zoios_installer::review::Machine;
@@ -37,6 +38,16 @@ pub type OfflineFn = dyn Fn() -> Vec<Candidate> + Send + Sync;
 
 /// Finds the removable drives the log can be saved to.
 pub type DrivesFn = dyn Fn() -> Result<Vec<Drive>, String> + Send + Sync;
+
+/// Attaches the network disks to the live system (under the iSCSI name and
+/// with the password given), and lists the disks again.
+pub type AttachFn = dyn Fn(
+        &[NetworkDisk],
+        Option<&str>,
+        Option<&str>
+    ) -> Result<Vec<DiskInfo>, String>
+    + Send
+    + Sync;
 
 /// Reads the live system's network and power.
 pub type StatusFn = dyn Fn() -> LiveStatus + Send + Sync;
@@ -88,6 +99,8 @@ pub struct Facts {
     pub offline: Arc<OfflineFn>,
     /// Finds the removable drives the log can be saved to.
     pub drives: Arc<DrivesFn>,
+    /// Attaches network disks.
+    pub attach: Arc<AttachFn>,
     /// Reads the network and power.
     pub status: Arc<StatusFn>
 }
@@ -126,6 +139,18 @@ fn holds(device: &str) -> String {
     found.join(", ")
 }
 
+/// The disks an installation can go to, with what they hold.
+fn disks() -> Vec<DiskInfo> {
+    zoios_installer::disk::list_disks()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|disk| DiskInfo {
+            holds: holds(&disk.path),
+            disk
+        })
+        .collect()
+}
+
 /// The release of the live system, from its `/etc/os-release`: `VERSION`,
 /// else the image's `IMAGE_VERSION` (a rolling distribution's live image
 /// names only its build, `2026.12.19`); empty when it has neither. The
@@ -157,14 +182,6 @@ impl Facts {
     #[must_use]
     pub fn detect(distro: &Distro, target: &Path) -> Self {
         let uefi = zoios_installer::hardware::uefi();
-        let disks = zoios_installer::disk::list_disks()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|disk| DiskInfo {
-                holds: holds(&disk.path),
-                disk
-            })
-            .collect();
         let target: PathBuf = target.to_path_buf();
         let offline_target = target.clone();
         let drives_target = target.clone();
@@ -172,7 +189,7 @@ impl Facts {
         Self {
             uefi,
             root: zoi_core::utils::is_effective_root(),
-            disks,
+            disks: disks(),
             keymaps: zoios_installer::tui::keymaps(),
             locales: zoios_installer::tui::locales(),
             timezones: zoios_installer::tui::timezones(),
@@ -203,6 +220,13 @@ impl Facts {
             drives: Arc::new(move || {
                 zoios_installer::report::drives(&drives_target)
                     .map_err(|e| format!("{e:#}"))
+            }),
+            attach: Arc::new(|network, initiator, password| {
+                zoios_installer::netdisk::attach_quietly(
+                    network, initiator, password
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                Ok(disks())
             }),
             status: Arc::new(live_status)
         }

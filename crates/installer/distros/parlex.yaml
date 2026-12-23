@@ -220,7 +220,7 @@ kernels:
 default_kernel: linux
 
 # The packages a choice in the installer needs. Keys the installer knows:
-# ext4, btrfs, xfs, f2fs, vfat, luks, lvm, lvm-thin, mdadm, tpm2, fido2, uki, zram, wifi,
+# ext4, btrfs, xfs, f2fs, vfat, luks, lvm, lvm-thin, mdadm, iscsi, nvme, tpm2, fido2, uki, zram, wifi,
 # networkmanager, grub, grub-efi, systemd-boot, limine, sudo, ssh, secureboot,
 # apparmor, domain.
 features:
@@ -255,6 +255,9 @@ features:
   secureboot: ["@core/sbctl", "@core/sbsigntools"]
   # Enforced AppArmor: the parser and apparmor.service, and the profiles.
   apparmor: ["@core/apparmor", "@core/apparmor:profiles"]
+  # Disks on the network, attached in the initramfs too.
+  iscsi: ["@core/open-iscsi"]
+  nvme: ["@core/nvme-cli"]
   # Joining an Active Directory domain: realmd brings adcli and SSSD.
   domain: ["@main/realmd"]
 

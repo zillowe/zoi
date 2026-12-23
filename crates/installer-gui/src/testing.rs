@@ -224,6 +224,29 @@ pub fn facts() -> Facts {
             machine
         }),
         offline: Arc::new(Vec::new),
+        attach: Arc::new(|network, _, password| {
+            if password == Some("wrong") {
+                return Err("The server refused the login.".to_string());
+            }
+            let found = network.iter().map(|n| DiskInfo {
+                holds: String::new(),
+                disk: Disk {
+                    path: "/dev/sdx".to_string(),
+                    size: 500_000_000_000,
+                    model: "Network disk".to_string(),
+                    removable: false,
+                    transport: n.protocol.name().to_string()
+                }
+            });
+            Ok(self::disks()
+                .into_iter()
+                .map(|disk| DiskInfo {
+                    holds: String::new(),
+                    disk
+                })
+                .chain(found)
+                .collect())
+        }),
         drives: Arc::new(|| {
             Ok(vec![Drive {
                 device: "/dev/sdb1".to_string(),

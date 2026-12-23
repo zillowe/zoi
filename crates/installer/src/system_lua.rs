@@ -94,6 +94,9 @@ pub fn packages(
     if !layout.md_uuids.is_empty() {
         add_all(&mut list, distro.feature("mdadm"));
     }
+    for disk in &config.network_disks {
+        add_all(&mut list, distro.feature(disk.protocol.name()));
+    }
     if let Some(feature) = layout.unlock.feature() {
         add_all(&mut list, distro.feature(feature));
     }

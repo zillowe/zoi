@@ -18,16 +18,16 @@ use zoios_installer::config::{
     RaidLevel, Unlock, WholeDisk
 };
 use zoios_installer::disk::{self, PartitionRole};
-use zoios_installer::reinstall;
 use zoios_installer::strength::{Strength, strength};
+use zoios_installer::{netdisk, reinstall};
 
 use crate::app::Installer;
 use crate::pages::{grid, section};
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
-    self, check_row, column, field, hint, icon, icon_well, info_box, label,
-    meter, panel, radio_card, row, switch
+    self, button, check_row, column, field, hint, icon, icon_well, info_box,
+    label, meter, panel, radio_card, row, switch
 };
 
 /// How the disk is used.
@@ -342,6 +342,23 @@ impl Installer {
             cx
         );
         self.setup_passphrase(ui.unlock, window, cx);
+        let network = netdisk::text(&self.config.network_disks);
+        self.input(
+            "network-disks",
+            &network,
+            "iscsi://10.0.0.5/iqn.2026-01.org.example:disk",
+            false,
+            window,
+            cx
+        );
+        self.input(
+            "network-disk-password",
+            "",
+            "Password, if it needs one",
+            true,
+            window,
+            cx
+        );
         let others: Vec<(String, String)> = self
             .facts
             .disks
@@ -868,6 +885,12 @@ impl Installer {
                 )
             ))
             .child(section("Disk", disk_section))
+            .when(self.can_attach(), |c| {
+                c.child(section(
+                    "Network disks",
+                    self.render_network_disks(draft.attaching, cx)
+                ))
+            })
             .child(section("How to use it", grid(2, 8., modes)));
         match ui.mode {
             DiskMode::Whole | DiskMode::Beside => {
@@ -900,6 +923,118 @@ impl Installer {
             }
         }
         content.into_any_element()
+    }
+
+    /// Whether network disks are offered.
+    fn can_attach(&self) -> bool {
+        self.options.advanced && self.distro().features.contains_key("iscsi")
+    }
+
+    /// The fields attaching network disks.
+    fn render_network_disks(
+        &self,
+        attaching: bool,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        column()
+            .gap(px(6.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.text_field("network-disks"))
+                    )
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .child(self.text_field("network-disk-password"))
+                    )
+                    .child(
+                        button(
+                            "attach-disks",
+                            if attaching { "Attaching…" } else { "Attach" }
+                        )
+                        .on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.attach_disks(window, cx);
+                            }
+                        ))
+                    )
+            )
+            .child(hint(netdisk::HELP))
+            .into_any_element()
+    }
+
+    /// Attaches the network disks in the field, in the background, and
+    /// lists the disks again.
+    pub fn attach_disks(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let text = self.value("network-disks", cx);
+        let password = Some(self.value("network-disk-password", cx))
+            .filter(|p| !p.is_empty())
+            .or_else(|| self.credentials.network_disk_password.clone());
+        let Some(draft) = &mut self.draft else { return };
+        if draft.attaching {
+            return;
+        }
+        self.notice = None;
+        cx.notify();
+        let disks = match netdisk::parse(&text) {
+            Ok(disks) => disks,
+            Err(e) => {
+                self.notice = Some(format!("{e}."));
+                return;
+            }
+        };
+        if let Some(problem) = netdisk::problem(&disks, password.as_deref()) {
+            self.notice = Some(format!("{problem}."));
+            return;
+        }
+        let password =
+            password.filter(|_| disks.iter().any(|d| d.user.is_some()));
+        draft.attaching = true;
+        let attach = self.facts.attach.clone();
+        let initiator = self.config.iscsi_initiator.clone();
+        let (wanted, secret) = (disks.clone(), password.clone());
+        let work = cx.background_executor().spawn(async move {
+            attach(&wanted, initiator.as_deref(), secret.as_deref())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(draft) = &mut this.draft {
+                    draft.attaching = false;
+                }
+                match result {
+                    Ok(found) => {
+                        this.facts.disks = found;
+                        // They stay attached whatever becomes of the page.
+                        for (config, credentials) in
+                            [(&mut this.config, &mut this.credentials)]
+                                .into_iter()
+                                .chain(this.draft.as_mut().map(|d| {
+                                    (&mut d.config, &mut d.credentials)
+                                }))
+                        {
+                            config.network_disks.clone_from(&disks);
+                            credentials
+                                .network_disk_password
+                                .clone_from(&password);
+                        }
+                    }
+                    Err(e) => this.notice = Some(e)
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// What replacing the system keeps, and the passphrase of an encrypted

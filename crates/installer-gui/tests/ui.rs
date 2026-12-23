@@ -739,6 +739,42 @@ fn the_first_user_can_be_left_to_the_first_start(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn attached_network_disks_are_offered(cx: &mut TestAppContext) {
+    let distro = distro();
+    let mut options = options(false);
+    options.advanced = true;
+    let opened = open(
+        cx,
+        options,
+        testing::facts(),
+        InstallConfig::defaults(&distro),
+        Credentials::default()
+    );
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+    });
+    opened.type_into(cx, "network-disks", "iscsi://bob@10.0.0.5/iqn.a:disk");
+    opened.click(cx, "attach-disks");
+    let notice = opened.read(cx, |i| i.notice.clone()).unwrap_or_default();
+    assert!(notice.contains("needs the password of bob"), "{notice}");
+    opened.type_into(cx, "network-disk-password", "secret");
+    opened.click(cx, "attach-disks");
+    opened.click(cx, "disk-sdx");
+    opened.read(cx, |i| {
+        assert_eq!(i.notice, None);
+        assert_eq!(i.config.network_disks.len(), 1);
+        assert_eq!(
+            i.credentials.network_disk_password.as_deref(),
+            Some("secret")
+        );
+        assert_eq!(
+            i.draft.as_ref().and_then(|d| d.disk.device.as_deref()),
+            Some("/dev/sdx")
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn a_host_name_is_only_suggested(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     let before = opened.read(cx, |i| i.config.hostname.clone());
