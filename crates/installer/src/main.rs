@@ -113,6 +113,9 @@ fn silent_checks(
     }
     let what = match &config.disk {
         Some(DiskConfig::WholeDisk(d)) => format!("Erasing {}", d.device),
+        Some(DiskConfig::Beside(d)) if d.shrink.is_some() => {
+            format!("Shrinking a partition of {}", d.device)
+        }
         Some(DiskConfig::Beside(d)) => {
             format!("Adding partitions to {}", d.device)
         }

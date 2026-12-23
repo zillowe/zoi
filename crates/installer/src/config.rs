@@ -391,7 +391,44 @@ pub struct WholeDisk {
     pub raid_disks: Vec<String>,
     /// Another disk, erased, holding `/home` (one partition).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home_disk: Option<String>
+    pub home_disk: Option<String>,
+    /// Shrink a partition first, to install into the room behind it. Only
+    /// with [`DiskConfig::Beside`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrink: Option<Shrink>
+}
+
+impl WholeDisk {
+    /// `device` with one plain ext4 `/`.
+    #[must_use]
+    pub fn plain(device: &str) -> Self {
+        Self {
+            device: device.to_string(),
+            filesystem: Filesystem::Ext4,
+            separate_home: false,
+            root_size_gib: default_root_gib(),
+            encrypt: false,
+            compress: true,
+            lvm: false,
+            lvm_thin: false,
+            opal: None,
+            unlock: Unlock::Passphrase,
+            raid: None,
+            raid_disks: Vec::new(),
+            home_disk: None,
+            shrink: None
+        }
+    }
+}
+
+/// A partition of another system, made smaller to make room (see
+/// [`crate::shrink`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Shrink {
+    /// `PARTUUID=<uuid>` or a device path (`/dev/sda3`).
+    pub partition: String,
+    /// Its new size in GiB.
+    pub size_gib: u64
 }
 
 /// What part a drive that encrypts itself (TCG OPAL) has in the encryption.
@@ -1207,6 +1244,15 @@ impl InstallConfig {
                             .to_string()
                     );
                 }
+                if matches!(config, DiskConfig::WholeDisk(_))
+                    && disk.shrink.is_some()
+                {
+                    problems.push(
+                        "a partition is only shrunk to install beside it: \
+                         erasing the disk needs no room"
+                            .to_string()
+                    );
+                }
                 problems.extend(disk.multi_disk_problems());
                 if !disk.device.starts_with("/dev/")
                     || !plain_path(&disk.device)
@@ -1798,7 +1844,8 @@ mod tests {
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,

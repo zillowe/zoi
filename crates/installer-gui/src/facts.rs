@@ -53,6 +53,11 @@ pub type AttachFn = dyn Fn(
 pub type DriversFn =
     dyn Fn(&str) -> Result<Vec<DiskInfo>, String> + Send + Sync;
 
+/// Looks at how small the partitions of a disk can get.
+pub type ShrinkFn = dyn Fn(&DiskDetails) -> Vec<zoios_installer::shrink::Candidate>
+    + Send
+    + Sync;
+
 /// Reads the live system's network and power.
 pub type StatusFn = dyn Fn() -> LiveStatus + Send + Sync;
 
@@ -107,6 +112,8 @@ pub struct Facts {
     pub drives: Arc<DrivesFn>,
     /// Attaches network disks.
     pub attach: Arc<AttachFn>,
+    /// The partitions that can be shrunk to make room.
+    pub shrinkable: Arc<ShrinkFn>,
     /// Loads extra drivers.
     pub load_drivers: Arc<DriversFn>,
     /// The volume with drivers that is plugged in, as the setting names it.
@@ -239,6 +246,7 @@ impl Facts {
                 .map_err(|e| format!("{e:#}"))?;
                 Ok(disks())
             }),
+            shrinkable: Arc::new(zoios_installer::shrink::candidates),
             load_drivers: Arc::new(|spec| {
                 zoios_installer::drivers::load_quietly(spec)
                     .map_err(|e| format!("{e:#}"))?;

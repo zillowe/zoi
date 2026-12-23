@@ -30,8 +30,8 @@ use zoi_system::dns::{Dns, DnsSetting};
 use crate::autologin::DisplayManager;
 use crate::config::{
     Bootloader, BootloaderConfig, Credentials, DiskConfig, Filesystem,
-    Firmware, InstallConfig, ManualMount, Network, RaidLevel, StaticNetwork,
-    Swap, Unlock, User, WholeDisk
+    Firmware, InstallConfig, ManualMount, Network, RaidLevel, Shrink,
+    StaticNetwork, Swap, Unlock, User, WholeDisk
 };
 use crate::distro::Distro;
 use crate::review::{self, Machine, Review, Severity};
@@ -310,6 +310,97 @@ fn input_with_hint(
             }
             KeyCode::Char(c) => text.push(c),
             _ => {}
+        }
+    }
+}
+
+/// Shows `text` while something takes a moment.
+fn working(screen: &mut Screen, title: &str, text: &str) -> Result<()> {
+    screen.terminal.draw(|f| {
+        f.render_widget(
+            Paragraph::new(text.to_string())
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(title.to_string())
+                ),
+            f.area()
+        );
+    })?;
+    Ok(())
+}
+
+/// Asks which partition of the disk to shrink, and to what size, until the
+/// new system fits; `None` when none is.
+fn choose_shrink(
+    screen: &mut Screen,
+    details: &crate::beside::DiskDetails
+) -> Result<Option<Shrink>> {
+    let title = "Shrink a partition";
+    working(
+        screen,
+        title,
+        "Looking at how small each partition can get. On a large disk this \
+         takes a while."
+    )?;
+    let found = crate::shrink::candidates(details);
+    if found.is_empty() {
+        message(
+            screen,
+            title,
+            "The disk has no partition of 10 GiB or more with NTFS, ext4 or \
+             btrfs."
+        )?;
+        return Ok(None);
+    }
+    let names: Vec<String> = found
+        .iter()
+        .map(crate::shrink::Candidate::describe)
+        .collect();
+    let mut current = 0;
+    loop {
+        let Some(i) = select(
+            screen,
+            title,
+            "Its files stay. Have a backup of them all the same.",
+            &names,
+            current
+        )?
+        else {
+            return Ok(None);
+        };
+        current = i;
+        let Some(chosen) = found.get(i) else {
+            return Ok(None);
+        };
+        if let Err(why) = &chosen.min_gib {
+            message(screen, title, &format!("{}: {why}.", chosen.node))?;
+            continue;
+        }
+        let Some(size) = input(
+            screen,
+            &format!("New size of {} (GiB)", chosen.node),
+            &format!("{}. The rest is for the new system.", chosen.describe()),
+            &chosen.suggested_gib().to_string(),
+            false
+        )?
+        else {
+            continue;
+        };
+        let checked = size
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("'{size}' is not a number of GiB"))
+            .and_then(|size| chosen.to(size))
+            .and_then(|shrink| {
+                crate::beside::probe(details, Some(&shrink))
+                    .map(|_| shrink)
+                    .map_err(|e| format!("{e:#}"))
+            });
+        match checked {
+            Ok(shrink) => return Ok(Some(shrink)),
+            Err(why) => message(screen, title, &format!("{why}."))?
         }
     }
 }
@@ -2054,6 +2145,9 @@ impl Guided<'_> {
             Some((device, review::Destruction::AddPartitions)) => {
                 format!("Adding partitions to {device} and installing")
             }
+            Some((device, review::Destruction::Shrink)) => {
+                format!("Shrinking a partition of {device} and installing")
+            }
             Some((device, review::Destruction::Format)) => {
                 format!("Formatting partitions of {device} and installing")
             }
@@ -2155,11 +2249,14 @@ impl Guided<'_> {
         let Some(chosen) = disks.get(i) else {
             return Ok(());
         };
-        if mode == DiskMode::Beside
-            && !self.show_free_space(screen, &chosen.path)?
-        {
-            return Ok(());
-        }
+        let shrink = if mode == DiskMode::Beside {
+            match self.show_free_space(screen, &chosen.path)? {
+                Some(shrink) => shrink,
+                None => return Ok(())
+            }
+        } else {
+            None
+        };
         let fs_names: Vec<String> = Filesystem::ALL
             .iter()
             .map(|f| match f {
@@ -2247,7 +2344,8 @@ impl Guided<'_> {
             unlock,
             raid,
             raid_disks,
-            home_disk
+            home_disk,
+            shrink
         };
         self.config.disk = Some(if mode == DiskMode::Beside {
             DiskConfig::Beside(options)
@@ -2258,18 +2356,19 @@ impl Guided<'_> {
         Ok(())
     }
 
-    /// Shows what is on `device` and the free space the new system would
-    /// take; `false` when it cannot go there.
+    /// Shows what is on `device`, and asks whether the new system goes into
+    /// its free space or a partition is shrunk for it; `None` when neither.
+    #[allow(clippy::option_option)]
     fn show_free_space(
         &mut self,
         screen: &mut Screen,
         device: &str
-    ) -> Result<bool> {
+    ) -> Result<Option<Option<Shrink>>> {
         let details = match crate::beside::inspect(device, true) {
             Ok(details) => details,
             Err(e) => {
                 message(screen, "Install beside", &format!("{e:#}"))?;
-                return Ok(false);
+                return Ok(None);
             }
         };
         let table = &details.table;
@@ -2299,33 +2398,13 @@ impl Guided<'_> {
                     .join(", ")
             }
         );
-        // Checked with systemd-boot, GRUB's needs being smaller.
-        let probe = WholeDisk {
-            device: device.to_string(),
-            filesystem: Filesystem::Ext4,
-            separate_home: false,
-            root_size_gib: 40,
-            encrypt: false,
-            compress: true,
-            lvm: false,
-            lvm_thin: false,
-            opal: None,
-            unlock: Unlock::Passphrase,
-            raid: None,
-            raid_disks: Vec::new(),
-            home_disk: None
-        };
-        match crate::beside::plan(
-            table,
-            &probe,
-            Bootloader::SystemdBoot,
-            details.esp_free
-        ) {
+        let free = crate::beside::probe(&details, None);
+        let keep = match &free {
             Ok(plan) => {
                 let _ = write!(
                     text,
-                    "\nThe new system goes into that free space{}. Nothing \
-                     else on the disk is changed; the review before \
+                    "\nThe new system can go into that free space{}. Nothing \
+                     else on the disk is changed then; the review before \
                      installing lists every partition.",
                     if plan.xbootldr.is_some() {
                         ", with a 1 GiB /boot of its own as the EFI system \
@@ -2334,15 +2413,27 @@ impl Guided<'_> {
                         ""
                     }
                 );
-                message(screen, "Install beside", &text)?;
-                Ok(true)
+                Some("Install into the free space".to_string())
             }
             Err(e) => {
                 let _ = write!(text, "\n{e:#}");
-                message(screen, "Install beside", &text)?;
-                Ok(false)
+                None
             }
-        }
+        };
+        message(screen, "Install beside", &text)?;
+        let mut options: Vec<String> = keep.into_iter().collect();
+        let into_free = !options.is_empty();
+        options.push(
+            "Shrink a partition to make room (Windows, ext4 or btrfs)"
+                .to_string()
+        );
+        Ok(
+            match select(screen, "Room for the new system", "", &options, 0)? {
+                None => None,
+                Some(0) if into_free => Some(None),
+                Some(_) => choose_shrink(screen, &details)?.map(Some)
+            }
+        )
     }
 
     /// Chooses the disk whose system is replaced, keeping `/home`: its
@@ -3969,7 +4060,8 @@ mod tests {
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         })
     }
 

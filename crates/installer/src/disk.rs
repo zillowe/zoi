@@ -1707,7 +1707,8 @@ mod tests {
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         };
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         let script = &plan.script;
@@ -1791,7 +1792,8 @@ mod tests {
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         };
         let plan = partition_plan(&disk, true, Bootloader::SystemdBoot);
         assert_eq!((plan.root, plan.home), (2, None));

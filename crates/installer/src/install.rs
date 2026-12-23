@@ -1110,7 +1110,8 @@ mod tests {
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Grub,
@@ -1177,7 +1178,8 @@ mod tests {
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Grub,
@@ -1238,7 +1240,8 @@ mod tests {
             unlock: crate::config::Unlock::Tpm2,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::SystemdBoot,
@@ -1314,7 +1317,8 @@ mod tests {
             unlock: crate::config::Unlock::Tpm2,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }));
         // uki is turned on by Secure Boot.
         config.bootloader = Some(crate::config::BootloaderConfig {
@@ -1390,7 +1394,8 @@ mod tests {
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Grub,
@@ -1498,7 +1503,8 @@ mod tests {
                 unlock: crate::config::Unlock::Passphrase,
                 raid: Some(crate::config::RaidLevel::Raid1),
                 raid_disks: vec!["/dev/vdz".to_string()],
-                home_disk: None
+                home_disk: None,
+                shrink: None
             },
             crate::config::Bootloader::Grub,
             false
@@ -1540,7 +1546,8 @@ mod tests {
                 unlock: crate::config::Unlock::Passphrase,
                 raid: Some(crate::config::RaidLevel::BtrfsRaid1),
                 raid_disks: vec!["/dev/vdy".to_string()],
-                home_disk: Some("/dev/vdz".to_string())
+                home_disk: Some("/dev/vdz".to_string()),
+                shrink: None
             },
             crate::config::Bootloader::SystemdBoot,
             true
@@ -1581,7 +1588,8 @@ mod tests {
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }));
         config.bootloader = Some(crate::config::BootloaderConfig {
             kind: crate::config::Bootloader::Limine,

@@ -367,6 +367,11 @@ impl Installer {
                                             "The new partitions are added; the \
                                              others are kept."
                                         }
+                                        Destruction::Shrink => {
+                                            "A partition is made smaller. Have \
+                                             a backup, and do not turn the \
+                                             computer off meanwhile."
+                                        }
                                         Destruction::Replace => {
                                             "The old system is replaced; /home \
                                              is kept. This cannot be undone."
@@ -391,6 +396,7 @@ impl Installer {
             Some(Destruction::AddPartitions) => {
                 ("Add partitions and install", true)
             }
+            Some(Destruction::Shrink) => ("Shrink and install", true),
             Some(Destruction::Format) => ("Format and install", true),
             Some(Destruction::Replace) => ("Replace and install", true),
             None => ("Install", false)
@@ -465,6 +471,12 @@ impl Installer {
             Some((device, Destruction::AddPartitions)) => {
                 format!(
                     "Adding partitions to {} and installing",
+                    review::confirmation_word(device)
+                )
+            }
+            Some((device, Destruction::Shrink)) => {
+                format!(
+                    "Shrinking a partition of {} and installing",
                     review::confirmation_word(device)
                 )
             }

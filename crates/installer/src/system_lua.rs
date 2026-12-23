@@ -535,7 +535,8 @@ mod tests {
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,

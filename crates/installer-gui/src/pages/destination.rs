@@ -15,9 +15,10 @@ use zoi_core::types::SnapshotPolicy;
 use zoios_installer::beside::DiskDetails;
 use zoios_installer::config::{
     Bootloader, BootloaderConfig, DiskConfig, Filesystem, ManualLayout, Opal,
-    RaidLevel, Unlock, WholeDisk
+    RaidLevel, Shrink, Unlock, WholeDisk
 };
 use zoios_installer::disk::{self, PartitionRole};
+use zoios_installer::shrink::Candidate;
 use zoios_installer::strength::{Strength, strength};
 use zoios_installer::{netdisk, reinstall};
 
@@ -89,6 +90,10 @@ pub struct DiskUi {
     pub raid: Option<RaidLevel>,
     /// The `/home` disk.
     pub home_disk: Option<String>,
+    /// The partition to shrink first, beside other systems.
+    pub shrink: Option<Shrink>,
+    /// The partitions that can be, once they were looked at.
+    pub shrinkable: Option<Vec<Candidate>>,
     /// The other disks' panel is open.
     pub advanced_open: bool,
     /// The disk to install beside (or partitioned by hand), as read.
@@ -116,6 +121,8 @@ impl Default for DiskUi {
             raid_disks: Vec::new(),
             raid: None,
             home_disk: None,
+            shrink: None,
+            shrinkable: None,
             advanced_open: false,
             details: None,
             manual: None,
@@ -147,6 +154,7 @@ impl DiskUi {
                 ui.raid = d.raid;
                 ui.raid_disks.clone_from(&d.raid_disks);
                 ui.home_disk.clone_from(&d.home_disk);
+                ui.shrink.clone_from(&d.shrink);
                 ui.more = if d.raid.is_some() {
                     More::Raid
                 } else if d.home_disk.is_some() {
@@ -561,7 +569,12 @@ impl Installer {
                 IconName::Info,
                 theme::muted_foreground(),
                 format!(
-                    "Partitions are added to {}; the systems on it are kept.",
+                    "{} {}; the systems on it are kept.",
+                    if ui.shrink.is_some() {
+                        "A partition is shrunk, and others are added to"
+                    } else {
+                        "Partitions are added to"
+                    },
                     self.disk_name(device)
                 )
             ),
@@ -616,6 +629,8 @@ impl Installer {
             && let Some(draft) = &mut self.draft
         {
             draft.disk.details = None;
+            draft.disk.shrink = None;
+            draft.disk.shrinkable = None;
             draft
                 .disk
                 .raid_disks
@@ -1037,6 +1052,13 @@ impl Installer {
             .child(section("How to use it", grid(2, 8., modes)));
         match ui.mode {
             DiskMode::Whole | DiskMode::Beside => {
+                if ui.mode == DiskMode::Beside {
+                    content = content.child(
+                        div()
+                            .mt(px(12.))
+                            .child(self.render_beside_info(&ui, cx))
+                    );
+                }
                 content = content.child(self.render_layout_options(&ui, cx));
             }
             DiskMode::Reinstall => {
@@ -1319,9 +1341,6 @@ impl Installer {
                     .child(filesystem_panel)
                     .child(encryption_panel)
             )
-            .when(ui.mode == DiskMode::Beside, |c| {
-                c.child(div().mt(px(12.)).child(self.render_beside_info(ui)))
-            })
             .when(show_more && ui.advanced_open, |c| {
                 c.child(self.render_more_disks(ui, cx))
             })
@@ -1521,7 +1540,11 @@ impl Installer {
 
     /// What is on the disk to install beside, and whether the new system
     /// fits in its free space.
-    fn render_beside_info(&self, ui: &DiskUi) -> AnyElement {
+    fn render_beside_info(
+        &self,
+        ui: &DiskUi,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let Some(device) = &ui.device else {
             return info_box("Choose the disk to install beside its systems.")
                 .into_any_element();
@@ -1536,9 +1559,13 @@ impl Installer {
             )
             .into_any_element(),
             Some(Ok(details)) => {
-                let (text, fits) =
-                    beside_text(device, details, &self.distro().id);
-                match fits {
+                let (text, fits) = beside_text(
+                    device,
+                    details,
+                    &self.distro().id,
+                    ui.shrink.as_ref()
+                );
+                let what = match fits {
                     Ok(()) => info_box(text).into_any_element(),
                     Err(e) => crate::widgets::findings_box(
                         "beside-error",
@@ -1547,9 +1574,185 @@ impl Installer {
                         true
                     )
                     .into_any_element()
-                }
+                };
+                column()
+                    .gap(px(12.))
+                    .child(what)
+                    .child(self.render_shrink(ui, cx))
+                    .into_any_element()
             }
         }
+    }
+
+    /// Making room by shrinking a partition: a button looking at them, then
+    /// which one and its new size.
+    fn render_shrink(&self, ui: &DiskUi, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.draft.as_ref().is_some_and(|d| d.attaching);
+        let Some(found) = &ui.shrinkable else {
+            let text = if busy {
+                "Looking at the partitions…"
+            } else if ui.shrink.is_some() {
+                "Change the partition to shrink"
+            } else {
+                "Make room by shrinking a partition"
+            };
+            return row()
+                .child(button("find-shrinkable", text).on_click(cx.listener(
+                    |this, _, window, cx| this.find_shrinkable(window, cx)
+                )))
+                .into_any_element();
+        };
+        if !found.iter().any(|c| c.min_gib.is_ok()) {
+            let mut lines: Vec<String> =
+                found.iter().map(Candidate::describe).collect();
+            if lines.is_empty() {
+                lines.push(
+                    "None of 10 GiB or more holds NTFS, ext4 or btrfs."
+                        .to_string()
+                );
+            }
+            return crate::widgets::findings_box(
+                "shrink-none",
+                "No partition can be made smaller",
+                &lines,
+                false
+            )
+            .into_any_element();
+        }
+        column()
+            .gap(px(6.))
+            .child(field(
+                "Shrink a partition to",
+                row()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.select_field("shrink"))
+                    )
+                    .child(
+                        div().w(px(110.)).child(self.text_field("shrink-size"))
+                    )
+                    .child(div().text_size(px(12.5)).child("GiB"))
+                    .child(button("use-shrink", "Use").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let result = this.use_shrink(cx);
+                            this.notice = result.err();
+                            cx.notify();
+                        }
+                    )))
+            ))
+            .children(
+                found
+                    .iter()
+                    .filter(|c| c.min_gib.is_err())
+                    .map(|c| hint(c.describe()))
+            )
+            .child(hint(
+                "Its files stay. Have a backup of them all the same, and do \
+                 not turn the computer off while it is done."
+            ))
+            .into_any_element()
+    }
+
+    /// Looks at how small the disk's partitions can get, in the background.
+    pub fn find_shrinkable(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let Some(draft) = &mut self.draft else { return };
+        let Some(Ok(details)) = draft.disk.details.clone() else {
+            return;
+        };
+        if draft.attaching {
+            return;
+        }
+        draft.attaching = true;
+        self.notice = None;
+        cx.notify();
+        let look = self.facts.shrinkable.clone();
+        let device = details.table.device.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { look(&details) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(draft) = &mut this.draft else { return };
+                draft.attaching = false;
+                cx.notify();
+                // Another disk may have been chosen meanwhile.
+                if draft.disk.device.as_ref() != Some(&device) {
+                    return;
+                }
+                let mut options =
+                    vec![(String::new(), "None: use the free space".into())];
+                options.extend(
+                    found
+                        .iter()
+                        .filter(|c| c.min_gib.is_ok())
+                        .map(|c| (c.reference.clone(), c.describe()))
+                );
+                // Shrinking is only chosen for them when nothing fits else.
+                let fits = draft.disk.details.as_ref().is_some_and(|d| {
+                    d.as_ref().is_ok_and(|d| {
+                        zoios_installer::beside::probe(d, None).is_ok()
+                    })
+                });
+                let first = found.iter().find(|c| c.min_gib.is_ok());
+                let size = draft.disk.shrink.as_ref().map_or_else(
+                    || first.map_or(0, Candidate::suggested_gib),
+                    |s| s.size_gib
+                );
+                let chosen = match (&draft.disk.shrink, first) {
+                    (Some(s), _) => s.partition.clone(),
+                    (None, Some(c)) if !fits => c.reference.clone(),
+                    _ => String::new()
+                };
+                draft.disk.shrinkable = Some(found);
+                this.choice("shrink", options, &chosen, false, window, cx);
+                this.input(
+                    "shrink-size",
+                    &size.to_string(),
+                    "100",
+                    false,
+                    window,
+                    cx
+                );
+                this.notice = this.use_shrink(cx).err();
+            });
+        })
+        .detach();
+    }
+
+    /// Takes the partition to shrink and its new size from their fields.
+    fn use_shrink(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let chosen = self.chosen("shrink", cx).unwrap_or_default();
+        let size = self.value("shrink-size", cx);
+        let Some(draft) = &mut self.draft else {
+            return Ok(());
+        };
+        draft.disk.shrink = None;
+        if chosen.is_empty() {
+            return Ok(());
+        }
+        let size = size
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("'{size}' is not a number of GiB."))?;
+        let candidate = draft
+            .disk
+            .shrinkable
+            .iter()
+            .flatten()
+            .find(|c| c.reference == chosen)
+            .ok_or("Choose the partition to shrink.")?;
+        draft.disk.shrink =
+            Some(candidate.to(size).map_err(|e| format!("{e}."))?);
+        Ok(())
     }
 
     /// The bar showing the new layout.
@@ -1603,7 +1806,10 @@ impl Installer {
             let Some(Ok(details)) = &ui.details else {
                 return div().into_any_element();
             };
-            let table = &details.table;
+            let shrunk = ui.shrink.as_ref().and_then(|shrink| {
+                zoios_installer::shrink::shrunk(&details.table, shrink).ok()
+            });
+            let table = shrunk.as_ref().unwrap_or(&details.table);
             let kept: u64 = table
                 .partitions
                 .iter()
@@ -1619,7 +1825,7 @@ impl Installer {
                 false
             ));
             if let Ok(plan) = zoios_installer::beside::plan(
-                table,
+                &details.table,
                 &whole,
                 bootloader,
                 details.esp_free
@@ -1735,6 +1941,11 @@ impl Installer {
                 ui.home_disk.clone()
             } else {
                 None
+            },
+            shrink: if ui.mode == DiskMode::Beside {
+                ui.shrink.clone()
+            } else {
+                None
             }
         }
     }
@@ -1773,6 +1984,17 @@ impl Installer {
         &mut self,
         cx: &mut Context<Self>
     ) -> Result<Option<Page>, String> {
+        // What is in its fields counts without pressing Use, too.
+        if self.draft.as_ref().is_some_and(|d| {
+            d.disk.mode == DiskMode::Beside
+                && d.disk
+                    .shrinkable
+                    .iter()
+                    .flatten()
+                    .any(|c| c.min_gib.is_ok())
+        }) {
+            self.use_shrink(cx)?;
+        }
         let Some(ui) = self.draft.as_ref().map(|d| d.disk.clone()) else {
             return Ok(None);
         };
@@ -1834,8 +2056,12 @@ impl Installer {
         if ui.mode == DiskMode::Beside {
             match &ui.details {
                 Some(Ok(details)) => {
-                    let (_, fits) =
-                        beside_text(&device, details, &self.distro().id);
+                    let (_, fits) = beside_text(
+                        &device,
+                        details,
+                        &self.distro().id,
+                        whole.shrink.as_ref()
+                    );
                     fits?;
                 }
                 Some(Err(e)) => return Err(e.clone()),
@@ -2178,7 +2404,8 @@ fn role_label(
 pub fn beside_text(
     device: &str,
     details: &DiskDetails,
-    own: &str
+    own: &str,
+    shrink: Option<&Shrink>
 ) -> (String, Result<(), String>) {
     let table = &details.table;
     let free = table.largest_free().map_or(0, |r| table.bytes(r.sectors));
@@ -2200,34 +2427,17 @@ pub fn beside_text(
                 .join(", ")
         }
     );
-    let probe = WholeDisk {
-        device: device.to_string(),
-        filesystem: Filesystem::Ext4,
-        separate_home: false,
-        root_size_gib: 40,
-        encrypt: false,
-        compress: true,
-        lvm: false,
-        lvm_thin: false,
-        opal: None,
-        unlock: Unlock::Passphrase,
-        raid: None,
-        raid_disks: Vec::new(),
-        home_disk: None
-    };
-    // Checked with systemd-boot, GRUB's needs being smaller.
-    match zoios_installer::beside::plan(
-        table,
-        &probe,
-        Bootloader::SystemdBoot,
-        details.esp_free
-    ) {
+    match zoios_installer::beside::probe(details, shrink) {
         Ok(plan) => {
             let _ = write!(
                 text,
-                " The new system goes into that free space{}. Nothing else on \
-                 the disk is changed; the review before installing lists \
-                 every partition.",
+                " The new system goes into {}{}. Nothing else on the disk is \
+                 changed; the review before installing lists every partition.",
+                if shrink.is_some() {
+                    "the room made"
+                } else {
+                    "that free space"
+                },
                 if plan.xbootldr.is_some() {
                     ", with a 1 GiB /boot of its own as the EFI system \
                      partition is small"

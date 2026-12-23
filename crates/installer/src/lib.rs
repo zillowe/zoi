@@ -68,6 +68,8 @@ pub mod run;
 pub mod seal;
 /// UEFI Secure Boot: the owner's keys, enrolled and signing the boot chain.
 pub mod secureboot;
+/// Shrinking a partition to make room.
+pub mod shrink;
 /// How strong a password is.
 pub mod strength;
 /// The new system's `system.lua`.

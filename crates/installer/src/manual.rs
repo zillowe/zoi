@@ -15,7 +15,7 @@ use std::path::Path;
 
 use anyhow::{Result, anyhow};
 
-use crate::beside::{DiskDetails, TablePartition};
+use crate::beside::{DiskDetails, PartitionTable, TablePartition};
 use crate::config::{
     Bootloader, Filesystem, ManualLayout, ManualMount, ManualPartition
 };
@@ -249,7 +249,16 @@ pub fn find<'a>(
     details: &'a DiskDetails,
     reference: &str
 ) -> Option<&'a TablePartition> {
-    details.table.partitions.iter().find(|p| {
+    find_in(&details.table, reference)
+}
+
+/// [`find`], in a partition table.
+#[must_use]
+pub fn find_in<'a>(
+    table: &'a PartitionTable,
+    reference: &str
+) -> Option<&'a TablePartition> {
+    table.partitions.iter().find(|p| {
         match reference.strip_prefix("PARTUUID=") {
             Some(uuid) => p
                 .uuid
@@ -876,7 +885,7 @@ fn is_fat(part: &ManualPartition, table: Option<&TablePartition>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::beside::{PartitionTable, parse_sfdisk};
+    use crate::beside::parse_sfdisk;
 
     /// A GPT disk the user laid out in cfdisk: ESP, root, home, swap.
     fn laid_out() -> DiskDetails {

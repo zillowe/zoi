@@ -533,10 +533,20 @@ fn run(dir: PathBuf) {
     shots.shot(
         "28-destination-beside",
         options(distro.clone()),
+        beside.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Destination, window, cx);
+        }
+    );
+    shots.shot(
+        "28b-destination-shrink",
+        options(distro.clone()),
         beside,
         credentials.clone(),
         |i, window, cx| {
             i.open_page(Page::Destination, window, cx);
+            i.find_shrinkable(window, cx);
         }
     );
     let mut not_root = options(distro.clone());

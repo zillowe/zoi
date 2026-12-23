@@ -11,7 +11,9 @@ use gpui_kit::{
     WindowHandle, point, px, size
 };
 use zoi_system::dns::Dns;
-use zoios_installer::config::{Credentials, InstallConfig, Network};
+use zoios_installer::config::{
+    Credentials, DiskConfig, InstallConfig, Network
+};
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
 use zoios_installer_gui::facts::{Facts, LiveStatus};
@@ -771,6 +773,52 @@ fn attached_network_disks_are_offered(cx: &mut TestAppContext) {
             i.draft.as_ref().and_then(|d| d.disk.device.as_deref()),
             Some("/dev/sdx")
         );
+    });
+}
+
+#[gpui_kit::test]
+fn a_partition_is_shrunk_to_make_room(cx: &mut TestAppContext) {
+    let distro = distro();
+    let (mut config, credentials) = testing::complete(&distro);
+    if let Some(DiskConfig::WholeDisk(whole)) = config.disk.clone() {
+        config.disk = Some(DiskConfig::Beside(whole));
+    }
+    let mut facts = testing::facts();
+    // The disk without its free space.
+    facts.inspect = std::sync::Arc::new(|device| {
+        let mut details = testing::inspect(device)?;
+        let table = &mut details.table;
+        if let Some(end) =
+            table.partitions.iter().map(|p| p.start + p.size).max()
+        {
+            table.lastlba = end;
+        }
+        Ok(details)
+    });
+    let opened = open(cx, options(false), facts, config, credentials);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+    });
+    opened.click(cx, "find-shrinkable");
+    opened.update(cx, |i, window, cx| {
+        i.set_value("shrink-size", "20", window, cx);
+    });
+    opened.click(cx, "use-shrink");
+    let notice = opened.read(cx, |i| i.notice.clone()).unwrap_or_default();
+    assert!(notice.contains("at least 90 GiB"), "{notice}");
+    opened.update(cx, |i, window, cx| {
+        i.set_value("shrink-size", "120", window, cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        assert_eq!(i.notice, None);
+        let shrink = i
+            .config
+            .disk
+            .as_ref()
+            .and_then(DiskConfig::layout)
+            .and_then(|d| d.shrink.as_ref());
+        assert_eq!(shrink.map(|s| s.size_gib), Some(120));
     });
 }
 

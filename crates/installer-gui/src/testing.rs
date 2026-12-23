@@ -17,6 +17,7 @@ use zoios_installer::disk::{Disk, DiskUse};
 use zoios_installer::distro::Distro;
 use zoios_installer::report::Drive;
 use zoios_installer::review::Machine;
+use zoios_installer::shrink::Candidate;
 
 use crate::facts::{DiskInfo, Facts, LiveStatus};
 
@@ -250,6 +251,20 @@ pub fn facts() -> Facts {
                 .chain(found)
                 .collect())
         }),
+        shrinkable: Arc::new(|details| {
+            details
+                .filesystems
+                .iter()
+                .filter(|(_, fstype, _)| fstype == "ntfs")
+                .map(|(node, fstype, label)| Candidate {
+                    node: node.clone(),
+                    reference: node.clone(),
+                    what: format!("{fstype} \"{label}\""),
+                    size_gib: 475,
+                    min_gib: Ok(90)
+                })
+                .collect()
+        }),
         load_drivers: Arc::new(|spec| {
             if spec.contains("empty") {
                 Err(format!("{spec} has no drivers"))
@@ -301,7 +316,8 @@ pub fn complete(distro: &Distro) -> (InstallConfig, Credentials) {
         unlock: Unlock::Tpm2,
         raid: None,
         raid_disks: Vec::new(),
-        home_disk: None
+        home_disk: None,
+        shrink: None
     }));
     config.bootloader = Some(BootloaderConfig {
         kind: Bootloader::SystemdBoot,

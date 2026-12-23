@@ -512,6 +512,8 @@ pub struct Review {
     /// The disk whose partition table it changes (adding partitions beside
     /// the others), if it does.
     pub changes: Option<String>,
+    /// The disk with a partition it shrinks to add others, if it does.
+    pub shrinks: Option<String>,
     /// The disk some of whose partitions it formats (partitioned by hand),
     /// if it does.
     pub formats: Option<String>,
@@ -526,6 +528,8 @@ pub enum Destruction {
     Erase,
     /// Adding partitions beside the others.
     AddPartitions,
+    /// Shrinking a partition and adding others.
+    Shrink,
     /// Formatting some of its partitions.
     Format,
     /// Replacing the system on it, keeping `/home`.
@@ -539,6 +543,7 @@ impl Destruction {
         match self {
             Self::Erase => "erase it",
             Self::AddPartitions => "add partitions to it",
+            Self::Shrink => "shrink a partition of it and add others",
             Self::Format => "format the partitions listed",
             Self::Replace => "replace the system on it"
         }
@@ -557,6 +562,9 @@ impl Review {
                 self.changes
                     .as_deref()
                     .map(|d| (d, Destruction::AddPartitions))
+            })
+            .or_else(|| {
+                self.shrinks.as_deref().map(|d| (d, Destruction::Shrink))
             })
             .or_else(|| {
                 self.formats.as_deref().map(|d| (d, Destruction::Format))
@@ -950,12 +958,31 @@ fn beside_lines(
         lines.push("(the new system does not fit: see the checks)".to_string());
         return lines;
     };
-    lines.push(
-        "Its partitions are kept: none is formatted, moved or resized. New \
-         partitions go into its largest free space:"
-            .to_string()
-    );
     let table = &details.table;
+    let shrunk = whole
+        .shrink
+        .as_ref()
+        .and_then(|shrink| crate::shrink::target(table, shrink).ok());
+    if let Some((part, sectors)) = shrunk {
+        lines.push(format!(
+            "SHRINK {} from {} to {}: have a backup of what is on it. Do not \
+             turn the computer off while it is done.",
+            part.node,
+            gib(table.bytes(part.size)),
+            gib(table.bytes(sectors))
+        ));
+        lines.push(
+            "Its partitions are kept: none is formatted or moved. New \
+             partitions go into the room that makes:"
+                .to_string()
+        );
+    } else {
+        lines.push(
+            "Its partitions are kept: none is formatted, moved or resized. \
+             New partitions go into its largest free space:"
+                .to_string()
+        );
+    }
     for part in &table.partitions {
         let (fstype, label) = details
             .filesystems
@@ -978,10 +1005,16 @@ fn beside_lines(
                 boot.label()
             );
         }
+        let (word, size) = match shrunk {
+            Some((target, sectors)) if target.node == part.node => {
+                ("LESS", sectors)
+            }
+            _ => ("kept", part.size)
+        };
         lines.push(format!(
-            "  kept {:<16} {:>10}  {what}",
+            "  {word} {:<16} {:>10}  {what}",
             part.node,
-            gib(table.bytes(part.size))
+            gib(table.bytes(size))
         ));
     }
     let fs = whole.filesystem.name();
@@ -1379,7 +1412,15 @@ pub fn review(
             _ => None
         },
         changes: match &config.disk {
-            Some(DiskConfig::Beside(beside)) => Some(beside.device.clone()),
+            Some(DiskConfig::Beside(beside)) if beside.shrink.is_none() => {
+                Some(beside.device.clone())
+            }
+            _ => None
+        },
+        shrinks: match &config.disk {
+            Some(DiskConfig::Beside(beside)) if beside.shrink.is_some() => {
+                Some(beside.device.clone())
+            }
             _ => None
         },
         formats: match &config.disk {
@@ -1440,7 +1481,8 @@ mod tests {
             unlock: crate::config::Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }));
         config.bootloader = Some(BootloaderConfig {
             kind: Bootloader::SystemdBoot,

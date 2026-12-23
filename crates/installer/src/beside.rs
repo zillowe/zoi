@@ -4,7 +4,8 @@
 //! archinstall (which erases or takes a layout as given), the installer
 //! reads the disk's GPT, takes its largest free region and appends the new
 //! system's partitions there with `sfdisk --append`; no existing partition
-//! is moved, resized or formatted. Only UEFI machines are handled: every
+//! is moved or formatted, and one is only resized when asked, to make that
+//! room (see [`crate::shrink`]). Only UEFI machines are handled: every
 //! system then starts from the EFI system partition, which is shared.
 //!
 //! The ESP is reused: as `/boot` when it has room for kernels (1 GiB free),
@@ -281,9 +282,27 @@ pub fn plan(
         }
         Bootloader::SystemdBoot | Bootloader::Limine => ("/efi", true)
     };
+    let shrunk = disk
+        .shrink
+        .as_ref()
+        .map(|shrink| crate::shrink::shrunk(table, shrink))
+        .transpose()?;
+    let table = shrunk.as_ref().unwrap_or(table);
     let region = table
         .largest_free()
         .ok_or_else(|| anyhow!("{} has no free space", table.device))?;
+    if let Some(shrink) = &disk.shrink
+        && let Some(part) = crate::manual::find_in(table, &shrink.partition)
+        && region.start.abs_diff(part.start + part.size) > table.align()
+    {
+        bail!(
+            "{} has more free space elsewhere ({}) than shrinking {} makes: \
+             install into that, or make it smaller",
+            table.device,
+            crate::review::gib(table.bytes(region.sectors)),
+            part.node
+        );
+    }
 
     let separate_home =
         disk.separate_home && disk.filesystem != Filesystem::Btrfs;
@@ -324,8 +343,7 @@ pub fn plan(
     if region.sectors < needed {
         bail!(
             "the largest free space on {} is {}, but the installation needs \
-             {}: make room first (shrink Windows in its Disk Management, or \
-             another system with its own tools), then start again",
+             {}: shrink a partition for it, or make room another way",
             table.device,
             crate::review::gib(table.bytes(region.sectors)),
             crate::review::gib(table.bytes(needed))
@@ -373,6 +391,27 @@ pub fn plan(
         esp: esp.node.clone(),
         esp_mount
     })
+}
+
+/// How a small system would go beside those on `details`'s disk, with
+/// `shrink` done: whether there is room at all. Checked with systemd-boot,
+/// GRUB's needs being smaller.
+///
+/// # Errors
+///
+/// As [`plan`].
+pub fn probe(
+    details: &DiskDetails,
+    shrink: Option<&crate::config::Shrink>
+) -> Result<BesidePlan> {
+    let mut disk = WholeDisk::plain(&details.table.device);
+    disk.shrink = shrink.cloned();
+    plan(
+        &details.table,
+        &disk,
+        Bootloader::SystemdBoot,
+        details.esp_free
+    )
 }
 
 impl BesidePlan {
@@ -703,6 +742,9 @@ pub fn set_up(
 ) -> Result<crate::disk::Layout> {
     check_shared_esp(bootloader, &details.esp_files)?;
     let plan = plan(&details.table, disk, bootloader, details.esp_free)?;
+    if let Some(shrink) = &disk.shrink {
+        crate::shrink::apply(runner, details, shrink)?;
+    }
     runner.stage(&format!(
         "Adding partitions to {} (the others are kept as they are)",
         disk.device
@@ -783,7 +825,8 @@ mod tests {
             unlock: Unlock::Passphrase,
             raid: None,
             raid_disks: Vec::new(),
-            home_disk: None
+            home_disk: None,
+            shrink: None
         }
     }
 
@@ -855,7 +898,7 @@ mod tests {
         }
         let err = plan(&table, &options(), Bootloader::SystemdBoot, 0)
             .expect_err("too small");
-        assert!(err.to_string().contains("make room first"), "{err}");
+        assert!(err.to_string().contains("shrink a partition"), "{err}");
         let mut dos = windows_disk();
         dos.label = "dos".to_string();
         assert!(plan(&dos, &options(), Bootloader::Grub, 1 << 30).is_err());
