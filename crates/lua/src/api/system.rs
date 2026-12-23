@@ -399,6 +399,33 @@ impl CmdOptions {
     }
 }
 
+/// How many of the last output lines of a failed quiet command are shown.
+const QUIET_FAILURE_LINES: usize = 100;
+
+/// The message of the Lua error a failed checked command raises. The output
+/// of a quiet command has not been shown, so its last lines are included:
+/// many tools (Meson, Ninja) report their errors on stdout.
+fn failure_message(
+    exit_code: i32,
+    quiet: bool,
+    stdout: &str,
+    stderr: &str
+) -> String {
+    let mut message = format!("command failed with exit code {exit_code}");
+    if quiet && !stdout.trim().is_empty() {
+        let lines: Vec<&str> = stdout.trim_end().lines().collect();
+        let skipped = lines.len().saturating_sub(QUIET_FAILURE_LINES);
+        message.push_str("\nlast lines of its output:");
+        for line in lines.iter().skip(skipped) {
+            message.push('\n');
+            message.push_str(line);
+        }
+    }
+    message.push('\n');
+    message.push_str(stderr.trim_end());
+    message
+}
+
 /// Exposes system command and patching utilities to the Lua environment.
 ///
 /// `cmd(script, opts)` runs `script` in a shell session that persists for the
@@ -533,9 +560,11 @@ pub fn add_cmd_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
 
             if exit_code != 0 {
                 if options.check {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "command failed with exit code {exit_code}\n{}",
-                        stderr.trim_end()
+                    return Err(mlua::Error::RuntimeError(failure_message(
+                        exit_code,
+                        cmd_quiet,
+                        &stdout_accum,
+                        &stderr
                     )));
                 }
                 if !cmd_quiet {

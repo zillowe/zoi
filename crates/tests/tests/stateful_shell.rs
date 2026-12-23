@@ -322,6 +322,35 @@ fn checked_cmd_stops_at_the_first_failure_and_raises() {
 
 #[test]
 #[cfg(unix)]
+fn a_failed_quiet_command_shows_the_end_of_its_output() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let lua = shell_env(tmp.path());
+
+    let err = lua
+        .load(
+            r#"cmd("seq -f 'line-%g.' 150; echo oops >&2; false",
+                { check = true, quiet = true })"#
+        )
+        .exec()
+        .expect_err("a failing checked command must raise")
+        .to_string();
+    assert!(err.contains("exit code 1"), "{err}");
+    assert!(err.contains("line-150."), "the end is shown: {err}");
+    assert!(err.contains("line-51."), "the last 100 lines: {err}");
+    assert!(!err.contains("line-50."), "the start is not: {err}");
+
+    // Output that was already printed is not repeated.
+    let err = lua
+        .load(r#"cmd("echo shown; false", { check = true, quiet = false })"#)
+        .exec()
+        .expect_err("a failing checked command must raise")
+        .to_string();
+    assert!(!err.contains("shown"), "{err}");
+}
+
+#[test]
+#[cfg(unix)]
 fn cmd_env_applies_to_one_call_only() {
     let _ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("tempdir");
