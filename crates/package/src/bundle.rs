@@ -644,7 +644,11 @@ pub fn run_excluding(
 
         let meta = fs::symlink_metadata(entry.path())?;
         if meta.is_dir() {
-            // We'll add directories as we encounter their files or empty dirs
+            // Unpacking makes the directories of the files; an empty one
+            // (which a makefile may write into) needs its own entry.
+            if fs::read_dir(entry.path())?.next().is_none() {
+                tar_builder.append_dir(rel_path, entry.path())?;
+            }
             continue;
         }
 

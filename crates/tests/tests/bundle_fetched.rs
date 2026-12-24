@@ -45,6 +45,7 @@ function prepare()
             done
         done
         ln -s registry/crate-1/src/f1.rs cargo-home/first.rs
+        mkdir -p empty/inner
     ]], { check = true })
 end
 
@@ -64,9 +65,14 @@ end
 
     let mut fetched = BTreeSet::new();
     let mut link_target = None;
+    let mut directories = Vec::new();
     for entry in archive.entries().expect("entries") {
         let entry = entry.expect("entry");
         let path = entry.path().expect("path").to_string_lossy().into_owned();
+        if entry.header().entry_type().is_dir() {
+            directories.push(path.trim_end_matches('/').to_string());
+            continue;
+        }
         if path == "cargo-home/first.rs" {
             link_target = entry
                 .link_name()
@@ -86,4 +92,6 @@ end
         Some("registry/crate-1/src/f1.rs"),
         "the symlink should be bundled as a link"
     );
+    // Only the empty directory needs an entry of its own.
+    assert_eq!(directories, ["empty/inner"]);
 }
