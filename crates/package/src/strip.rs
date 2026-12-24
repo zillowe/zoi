@@ -8,7 +8,10 @@
 //! - shared libraries: `--strip-unneeded`, which keeps the symbols the dynamic
 //!   linker needs
 //! - static libraries (`.a`) and object files: `--strip-debug`, which keeps
-//!   their symbol tables and LTO data usable for linking
+//!   their symbol tables usable for linking. GCC's link-time optimisation data
+//!   is removed as well when ordinary code is there beside it (`-flto
+//!   -ffat-lto-objects`): only the same version of GCC can read it. Objects
+//!   that hold nothing else keep it
 //!
 //! When the package asks for a debug sub-package, the debug information of
 //! each executable and shared library is first copied out with `objcopy
@@ -128,6 +131,50 @@ pub fn strip_flags(
             Some(&["--strip-debug", "--enable-deterministic-archives"])
         }
         (StripMode::Debug | StripMode::Full, _) => Some(&["--strip-debug"])
+    }
+}
+
+/// The flags that remove GCC's link-time optimisation data, as makepkg and
+/// Fedora's `brp-strip-lto` do.
+const STRIP_LTO: &[&str] = &[
+    "-R",
+    ".gnu.lto_*",
+    "-R",
+    ".gnu.debuglto_*",
+    "-N",
+    "__gnu_lto_v1"
+];
+
+/// Whether the static library or object `path` has link-time optimisation
+/// data it links without: some, and no object made of nothing else (which
+/// GCC marks with the symbol `__gnu_lto_slim`).
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read.
+pub fn has_removable_lto(path: &Path) -> Result<bool> {
+    /// The start of the names of the sections holding the data.
+    const SECTION: &[u8] = b".gnu.lto_";
+    /// The symbol of an object with nothing but that data.
+    const SLIM: &[u8] = b"__gnu_lto_slim";
+
+    let mut file = File::open(path)?;
+    let mut has_lto = false;
+    // Read in blocks: a static library can be hundreds of megabytes. The end
+    // of each block is kept, for a name that crosses into the next.
+    let mut window = Vec::new();
+    loop {
+        let read = file.by_ref().take(1 << 20).read_to_end(&mut window)?;
+        if read == 0 {
+            return Ok(has_lto);
+        }
+        let found =
+            |name: &[u8]| window.windows(name.len()).any(|part| part == name);
+        if found(SLIM) {
+            return Ok(false);
+        }
+        has_lto = has_lto || found(SECTION);
+        window.drain(..window.len().saturating_sub(SLIM.len()));
     }
 }
 
@@ -286,6 +333,14 @@ fn strip_one(
     let Some(flags) = strip_flags(info.kind, mode) else {
         return Ok(false);
     };
+    let lto: &[&str] =
+        if matches!(info.kind, StripKind::StaticLibrary | StripKind::Object)
+            && has_removable_lto(path)?
+        {
+            STRIP_LTO
+        } else {
+            &[]
+        };
     let original = fs::metadata(path)?.permissions();
     let result = with_writable(path, &original, || {
         let mut wrote_debug = false;
@@ -301,7 +356,9 @@ fn strip_one(
             wrote_debug = true;
         }
 
-        if let Err(e) = run(Command::new(&tools.strip).args(flags).arg(path)) {
+        if let Err(e) =
+            run(Command::new(&tools.strip).args(flags).args(lto).arg(path))
+        {
             // The file stays unstripped, so its debug information must not
             // ship separately as well.
             if let Some(target) = debug_target.filter(|_| wrote_debug) {

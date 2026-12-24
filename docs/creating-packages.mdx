@@ -703,7 +703,7 @@ When a package is built for Linux, Zoi strips the ELF files that `package()` sta
 
 - **Executables:** `--strip-all`.
 - **Shared libraries:** `--strip-unneeded`, which keeps the symbols the dynamic linker needs.
-- **Static libraries (`.a`) and object files:** `--strip-debug`, which keeps their symbol tables and LTO data, so they still link.
+- **Static libraries (`.a`) and object files:** `--strip-debug`, which keeps their symbol tables, so they still link. GCC's link-time optimisation data is removed too when ordinary code is there beside it (`-flto -ffat-lto-objects`), as only the same version of GCC can read it; objects compiled with `-flto` alone keep it.
 
 Files that are already stripped are left alone. Stripping needs `strip` and `objcopy` from binutils on the build machine (pure builds get them from `@core/base:dev`); the `STRIP` and `OBJCOPY` environment variables select other tools, for example a cross toolchain. Without them, Zoi prints a warning and packages the files unstripped. Mach-O (macOS) and PE (Windows) files are not stripped.
 

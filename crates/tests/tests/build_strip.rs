@@ -116,6 +116,28 @@ fn strip_flags_depend_on_file_kind_and_level() {
     assert_eq!(flags(Executable, StripMode::None), None);
 }
 
+#[test]
+fn lto_data_is_only_removable_beside_ordinary_code() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("lib.a");
+    let removable = |data: &[u8]| {
+        fs::write(&path, data).expect("write");
+        strip::has_removable_lto(&path).expect("read")
+    };
+    assert!(!removable(b""));
+    assert!(!removable(b"!<arch>\nordinary code"));
+    assert!(removable(b"!<arch>\n.gnu.lto_.decls"));
+    assert!(!removable(b"!<arch>\n.gnu.lto_.decls\0__gnu_lto_slim\0"));
+
+    // Names on both sides of a block's end.
+    let mut large = vec![b'x'; (1 << 20) - 4];
+    large.extend_from_slice(b".gnu.lto_.decls");
+    assert!(removable(&large));
+    large.resize((2 << 20) - 5, b'x');
+    large.extend_from_slice(b"__gnu_lto_slim");
+    assert!(!removable(&large));
+}
+
 /// Builds a minimal little-endian ELF64 shared object with a section-name
 /// table, a GNU build-id note and, optionally, a `.debug_info` section.
 fn synthetic_elf(build_id: &[u8], with_debug: bool) -> Vec<u8> {
