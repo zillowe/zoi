@@ -123,7 +123,6 @@ pub fn remove_dropped(
             }
         }
         if fs::remove_file(&path).is_ok() {
-            utils::remove_empty_package_dirs(&path);
             result.removed.push(path);
         }
     }
@@ -136,6 +135,10 @@ pub fn remove_dropped(
         {
             result.removed.push(dir);
         }
+    }
+    // Then the directories no package listed that are empty now.
+    for path in &result.removed {
+        utils::remove_empty_package_dirs(path);
     }
 
     if !quiet {
