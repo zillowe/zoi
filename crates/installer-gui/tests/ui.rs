@@ -1037,6 +1037,24 @@ fn ufw_can_be_chosen_as_the_firewall(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn privacy_and_security_options_are_turned_on(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Hardening, window, cx));
+    opened.window(cx, |window, _| {
+        // It needs NetworkManager, which the minimal profile is without.
+        assert!(window.try_find("hardening-network").is_none());
+    });
+    opened.click(cx, "hardening-kernel");
+    opened.click(cx, "hardening-usbguard");
+    opened.click(cx, "hardening-kernel");
+    opened.click(cx, "done");
+    assert_eq!(
+        opened.read(cx, |i| i.config.hardening.clone()),
+        ["usbguard"]
+    );
+}
+
+#[gpui_kit::test]
 fn root_can_have_ssh_keys(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     let [key, _] = SSH_KEYS;

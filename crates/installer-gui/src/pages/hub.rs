@@ -32,6 +32,7 @@ fn page_icon(page: Page) -> IconName {
         Page::Bootloader => IconName::Power,
         Page::SecureBoot => IconName::ShieldCheck,
         Page::AppArmor => IconName::Shield,
+        Page::Hardening => IconName::EyeOff,
         Page::Firewall => IconName::BrickWallShield,
         Page::Network => IconName::Network,
         Page::Root => IconName::KeyRound,

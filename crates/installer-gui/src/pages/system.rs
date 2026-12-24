@@ -3,7 +3,8 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
+    Window, div, px
 };
 use zoi_system::dns::{Dns, DnsSetting};
 use zoi_system::secure_boot::SecureBootState;
@@ -321,6 +322,39 @@ impl Installer {
             .into_any_element()
     }
 
+    /// The privacy and security page.
+    fn render_hardening(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = &self.draft else {
+            return div().into_any_element();
+        };
+        let rows: Vec<AnyElement> = draft
+            .config
+            .hardening_offered(self.distro())
+            .into_iter()
+            .map(|option| {
+                let name = option.name.clone();
+                check_row(
+                    SharedString::from(format!("hardening-{name}")),
+                    option.title().to_string(),
+                    option.description.clone(),
+                    draft.config.hardening.contains(&name)
+                )
+                .on_change(cx.listener(move |this, _, _, cx| {
+                    this.change_draft(|d| d.config.toggle_hardening(&name), cx);
+                }))
+                .into_any_element()
+            })
+            .collect();
+        column()
+            .child(Self::heading(
+                "Privacy & security",
+                "Stricter than most computers need, and each has a cost. They \
+                 can be changed later as well."
+            ))
+            .child(column().mt(px(18.)).gap(px(14.)).children(rows))
+            .into_any_element()
+    }
+
     /// The firewall page.
     fn render_firewall(
         current: Firewall,
@@ -578,6 +612,7 @@ impl Installer {
                     )
                     .into_any_element()
             }
+            Page::Hardening => self.render_hardening(cx),
             Page::Firewall => Self::render_firewall(
                 draft.config.firewall,
                 draft.config.runs_ssh(self.distro()),

@@ -53,6 +53,9 @@ pub struct Distro {
     /// Groups of applications to add to a profile, each on its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_groups: Vec<AppGroup>,
+    /// Privacy and security options, each on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hardening: Vec<crate::hardening::Hardening>,
     /// The kernels to choose from (none: the base packages bring one).
     #[serde(default)]
     pub kernels: Vec<Kernel>,
@@ -376,13 +379,34 @@ impl Distro {
             .or_else(|| self.kernels.first())
     }
 
+    /// `package`, for a system with the kernel `chosen` (a configuration's
+    /// choice): a sub-package of the default kernel, such as a driver built
+    /// with it (`@core/linux:zfs`), is the chosen kernel's own
+    /// (`@core/linux/hardened:zfs`).
+    #[must_use]
+    pub fn for_kernel(&self, package: &str, chosen: Option<&str>) -> String {
+        let name = |kernel: Option<&Kernel>| {
+            kernel.and_then(|k| k.packages.first()).cloned()
+        };
+        let (Some(default), Some(chosen)) = (
+            name(self.chosen_kernel(None)),
+            name(self.chosen_kernel(chosen))
+        ) else {
+            return package.to_string();
+        };
+        package
+            .strip_prefix(&default)
+            .filter(|rest| rest.starts_with(':'))
+            .map_or_else(|| package.to_string(), |sub| format!("{chosen}{sub}"))
+    }
+
     /// Every package an installation of this distribution may need, for an
     /// offline package set (`zoi download --deps --distro`): the base
     /// packages, every kernel, the packages of `profiles` (its default
     /// profile when empty), every installer feature's (filesystems,
-    /// bootloaders, encryption, networking, ...), and all firmware, so any
-    /// choice in the installer can be made offline. All but ZFS and
-    /// Stratis, which have to be added by name.
+    /// bootloaders, encryption, networking, ...), every privacy and security
+    /// option's, and all firmware, so any choice in the installer can be made
+    /// offline. All but ZFS and Stratis, which have to be added by name.
     ///
     /// # Errors
     ///
@@ -427,6 +451,9 @@ impl Distro {
             if feature != "zfs" && feature != "stratis" {
                 add(packages);
             }
+        }
+        for option in &self.hardening {
+            add(&option.packages);
         }
         add(&self.firmware.all);
         for packages in self
@@ -537,6 +564,23 @@ mod tests {
         assert_ne!(distro.feature("luks"), [] as [std::string::String; 0]);
         let kernel = distro.chosen_kernel(None).expect("a kernel");
         assert_eq!(kernel.packages, ["@core/linux"]);
+        assert!(distro.kernel("linux-hardened").is_some());
+    }
+
+    #[test]
+    fn drivers_follow_the_kernel() {
+        let distro = Distro::builtin().expect("distro");
+        let hardened = Some("linux-hardened");
+        let zfs = "@core/linux:zfs";
+        assert_eq!(distro.for_kernel(zfs, None), zfs);
+        assert_eq!(
+            distro.for_kernel(zfs, hardened),
+            "@core/linux/hardened:zfs"
+        );
+        // Other packages below @core/linux are not the kernel's.
+        for other in ["@core/linux/firmware:intel", "@extra/zfs"] {
+            assert_eq!(distro.for_kernel(other, hardened), other);
+        }
     }
 
     #[test]
@@ -666,14 +710,19 @@ mod tests {
             assert!(!profile.hides_boot_menu(), "{name}");
             assert_eq!(profile.bootloader, None, "{name}");
         }
-        let params = crate::boot::with_profile_params(
+        let mut config = crate::config::InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "gnome");
+        config.toggle_hardening("signed-drivers");
+        let params = crate::boot::with_chosen_params(
             "root=UUID=x quiet rw",
-            distro.profile("gnome")
+            &config,
+            &distro
         );
         assert_eq!(
             params,
             "root=UUID=x quiet rw splash loglevel=3 rd.udev.log_level=3 \
-             systemd.show_status=auto vt.global_cursor_default=0"
+             systemd.show_status=auto vt.global_cursor_default=0 \
+             module.sig_enforce=1"
         );
         let bad = "name: X\nid: x\nprofiles:\n  - name: d\n    boot_menu: \
                    sometimes\n";

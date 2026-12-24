@@ -49,6 +49,8 @@ pub enum Page {
     SecureBoot,
     /// `AppArmor`.
     AppArmor,
+    /// Privacy and security options.
+    Hardening,
     /// Which firewall.
     Firewall,
     /// The network and host name.
@@ -82,6 +84,7 @@ impl Page {
             Self::Bootloader => "Bootloader",
             Self::SecureBoot => "Secure Boot",
             Self::AppArmor => "AppArmor",
+            Self::Hardening => "Privacy & security",
             Self::Firewall => "Firewall",
             Self::Network => "Network & hostname",
             Self::Root => "Root account",
@@ -110,6 +113,7 @@ impl Page {
             Self::Bootloader => "tile-bootloader",
             Self::SecureBoot => "tile-secure-boot",
             Self::AppArmor => "tile-apparmor",
+            Self::Hardening => "tile-hardening",
             Self::Firewall => "tile-firewall",
             Self::Network => "tile-network",
             Self::Root => "tile-root",
@@ -155,6 +159,9 @@ pub fn groups(distro: &Distro, facts: &Facts, advanced: bool) -> Vec<Group> {
     }
     if Firewall::offered(distro) {
         system.push(Page::Firewall);
+    }
+    if !distro.hardening.is_empty() {
+        system.push(Page::Hardening);
     }
     system.push(Page::Network);
     let mut users = vec![Page::Root, Page::Users];
@@ -362,6 +369,13 @@ pub fn value(
             "Off"
         }
         .to_string(),
+        Page::Hardening => {
+            if config.hardening.is_empty() {
+                "The usual settings".to_string()
+            } else {
+                config.hardening_titles(distro).join(" · ")
+            }
+        }
         Page::Firewall => config.firewall.name().to_string(),
         Page::Network => format!(
             "{} · {}{}",

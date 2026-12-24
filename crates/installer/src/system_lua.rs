@@ -203,6 +203,13 @@ pub fn packages(
             add_all(&mut list, group.packages.iter().cloned());
         }
     }
+    for option in config.hardening_chosen(distro) {
+        add_all(&mut list, option.packages.iter().cloned());
+    }
+    // Drivers built with the kernel (ZFS, NVIDIA's) come from the one chosen.
+    for package in &mut list {
+        *package = distro.for_kernel(package, config.kernel.as_deref());
+    }
     add_all(&mut list, config.packages.iter().cloned());
     list
 }
@@ -253,6 +260,9 @@ pub fn services(
             ]
         ),
         _ => {}
+    }
+    for option in config.hardening_chosen(distro) {
+        add_all(&mut list, option.services.iter().cloned());
     }
     add_all(&mut list, config.services.iter().cloned());
     // Never two firewalls.
@@ -642,6 +652,35 @@ mod tests {
         let root = read.users.get("root").expect("root");
         assert_eq!(root.password_hash, None);
         assert_eq!(root.ssh_keys, Some(config.root_ssh_keys));
+    }
+
+    #[test]
+    fn privacy_and_security_options_reach_system_lua() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "plasma");
+        config.kernel = Some("linux-hardened".to_string());
+        config.toggle_hardening("usbguard");
+        config.packages = vec!["@core/linux:headers".to_string()];
+        let extras = Extras {
+            detected_drivers: vec!["@core/linux:nvidia-open".to_string()],
+            ..Default::default()
+        };
+        let list = packages(&config, &distro, &layout(), &extras);
+        for wanted in [
+            "@core/linux/hardened",
+            "@core/linux/hardened:nvidia-open",
+            "@main/parlex/hardening:usbguard",
+            // Asked for by name: as it is.
+            "@core/linux:headers"
+        ] {
+            assert!(list.contains(&wanted.to_string()), "{wanted}: {list:?}");
+        }
+        for other in ["@core/linux", "@core/linux:nvidia-open"] {
+            assert!(!list.contains(&other.to_string()), "{other}: {list:?}");
+        }
+        let units = services(&config, &distro, &layout(), &extras);
+        assert!(units.contains(&"usbguard.service".to_string()));
     }
 
     #[test]

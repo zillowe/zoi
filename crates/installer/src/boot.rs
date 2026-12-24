@@ -54,15 +54,21 @@ pub fn kernel_params(layout: &Layout) -> String {
     params.join(" ")
 }
 
-/// `params` (the kernel command line) followed by `profile`'s parameters
-/// that it does not have yet.
+/// `params` (the kernel command line) followed by the parameters of `config`'s
+/// profile and of its privacy and security options that it does not have yet.
 #[must_use]
-pub fn with_profile_params(
+pub fn with_chosen_params(
     params: &str,
-    profile: Option<&crate::distro::Profile>
+    config: &crate::config::InstallConfig,
+    distro: &Distro
 ) -> String {
     let mut words: Vec<&str> = params.split_whitespace().collect();
-    for param in profile.iter().flat_map(|p| p.kernel_params.iter()) {
+    let profile = distro.profile(&config.profile);
+    for param in profile.iter().flat_map(|p| p.kernel_params.iter()).chain(
+        config
+            .hardening_chosen(distro)
+            .flat_map(|h| &h.kernel_params)
+    ) {
         if !words.contains(&param.as_str()) {
             words.push(param);
         }

@@ -1268,6 +1268,12 @@ pub fn review(
             }
         ));
     }
+    if !config.hardening.is_empty() {
+        boot.push(format!(
+            "Privacy and security: {}",
+            config.hardening_titles(distro).join(", ")
+        ));
+    }
     if let Some(kernel) = distro.chosen_kernel(config.kernel.as_deref()) {
         boot.push(format!(
             "Kernel: {}{}",

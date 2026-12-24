@@ -93,6 +93,10 @@ pub struct InstallConfig {
     /// offers with the profile.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_groups: Vec<String>,
+    /// Privacy and security options turned on, by name, from those the
+    /// distribution offers ([`crate::hardening`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hardening: Vec<String>,
     /// Which firmware to install.
     #[serde(default)]
     pub firmware: Firmware,
@@ -1413,6 +1417,7 @@ impl InstallConfig {
                 .or_else(|| distro.profiles.first().map(|p| p.name.clone()))
                 .unwrap_or_default(),
             app_groups: Vec::new(),
+            hardening: Vec::new(),
             firmware: Firmware::default(),
             users: Vec::new(),
             root_ssh_keys: Vec::new(),
@@ -1440,7 +1445,8 @@ impl InstallConfig {
     }
 
     /// Chooses `profile`: with the network it wants, and without the
-    /// application groups that are not for it.
+    /// application groups and the privacy and security options that are not
+    /// for it.
     pub fn choose_profile(&mut self, distro: &Distro, profile: &str) {
         self.profile = profile.to_string();
         if let Some(network) = distro.profile(profile).and_then(|p| p.network) {
@@ -1449,6 +1455,15 @@ impl InstallConfig {
         self.app_groups.retain(|name| {
             distro.app_groups_for(profile).any(|g| g.name == *name)
         });
+        let mut hardening = std::mem::take(&mut self.hardening);
+        hardening.retain(|name| {
+            distro
+                .hardening
+                .iter()
+                .find(|h| h.name == *name)
+                .is_none_or(|h| h.obstacle(self, distro).is_none())
+        });
+        self.hardening = hardening;
     }
 
     /// Adds the application group `name`, or takes it out.
@@ -1995,6 +2010,7 @@ impl InstallConfig {
                 Some(_) => {}
             }
         }
+        problems.extend(self.hardening_problems(distro));
         if let Some(spec) = &self.offline_packages
             && !crate::offline::valid_spec(spec)
         {

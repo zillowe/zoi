@@ -219,7 +219,9 @@ When the installation fails, the target is left mounted to look at.
   address that names them), *proxy* (optional: `http://host:port`, the HTTP
   proxy for the installation and the new system), *app_groups* (the names of
   the distribution's application groups to add; each must be offered with the
-  profile), *first_boot_user* (default false: the first user is made by
+  profile), *hardening* (the names of the distribution's privacy and security
+  options to turn on, see *hardening* under the distribution file; one that
+  cannot work with the other choices is an error), *first_boot_user* (default false: the first user is made by
   whoever starts the computer first; not together with *users*), *domain*
   (optional: the Active Directory domain to join, as `{"name":
   "ad.example.org", "user": "Administrator", "computer_ou": null}`; the
@@ -501,9 +503,21 @@ definition. Its keys:
   them when none is). Best a single collection package each, which can be
   installed later as well. An offline package set has a group's packages
   only when they were added to it.
+*hardening*::
+  Privacy and security options, all off unless chosen: a list of `{name,
+  title, description, packages, services, kernel_params, profiles, needs}`.
+  The installers show *title* (else the name) and *description*, which should
+  say what the option costs. One turned on adds its *packages*, enables its
+  *services* and puts its *kernel_params* on the kernel command line. It is
+  only offered with the *profiles* listed (all of them when none is) and when
+  what it *needs* is chosen: *firewalld*, *networkmanager* or
+  *no-ssh-server*. An offline package set has the packages of all of them.
 *kernels*::
   A list of `{name, description, packages}`: the kernels to choose from.
-  With more than one, the menu has a *Kernel* choice.
+  With more than one, the menu has a *Kernel* choice. The first package is
+  the kernel itself. Sub-packages of the default kernel's that *features*,
+  *drivers* or profiles name (`@core/linux:zfs`) are taken from the chosen
+  kernel (`@core/linux/hardened:zfs`), which has to have them too.
 *default_kernel*::
   The kernel chosen unless another is picked (else the first).
 *features*::

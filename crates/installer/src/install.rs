@@ -892,9 +892,10 @@ fn install_steps(
         // The profile's parameters (a desktop's quiet boot with a splash)
         // after the ones the disks need, then the swap's.
         kernel_params: boot::with_swap_params(
-            &boot::with_profile_params(
+            &boot::with_chosen_params(
                 format!("{} {resume}", boot::kernel_params(&layout)).trim_end(),
-                distro.profile(&config.profile)
+                config,
+                distro
             ),
             config.swap
         ),

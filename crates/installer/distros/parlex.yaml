@@ -198,6 +198,69 @@ app_groups:
     description: Podman, Distrobox, Toolbx and Skopeo
     packages: ["@main/parlex/apps:containers"]
 
+# Privacy and security options, all off unless chosen. The settings that cost
+# nothing are on in every installation (@core/filesystem's sysctl file,
+# private Wi-Fi addresses, the kernel's own protections). Each says what it
+# costs; most can be added later (zoi install @main/parlex/hardening:kernel).
+hardening:
+  - name: kernel
+    title: Stricter kernel settings
+    description: >-
+      Hides more of the kernel, clears memory when it is freed, and leaves
+      out drivers few computers need. Debuggers cannot attach to running
+      programs, and crashes leave no memory dump.
+    packages: ["@main/parlex/hardening:kernel"]
+    kernel_params: [init_on_free=1, debugfs=off]
+  - name: devices
+    title: Protect memory from devices
+    description: >-
+      Devices such as graphics and Thunderbolt cards only reach the memory
+      meant for them. A few older laptops show no picture with it.
+    kernel_params: [intel_iommu=on, iommu.passthrough=0, iommu.strict=1]
+  - name: signed-drivers
+    title: Only load signed drivers
+    description: >-
+      The kernel refuses drivers that did not come with it. Those built on
+      the computer, such as with DKMS, do not work.
+    kernel_params: [module.sig_enforce=1]
+  - name: smt
+    title: One thread per processor core
+    description: >-
+      Where a processor leaks data between the two threads of a core, one is
+      turned off. Slower on those processors.
+    kernel_params: ["mitigations=auto,nosmt"]
+  - name: network
+    title: A new network address for every connection
+    description: >-
+      Networks cannot recognise the computer, nor learn its name. Hotels and
+      offices may ask to log in again each time.
+    packages: ["@main/parlex/hardening:network"]
+    needs: [networkmanager]
+  - name: firewall
+    title: Let nothing in
+    description: >-
+      The firewall refuses every connection from other computers. KDE
+      Connect, finding printers and shared folders on the network do not
+      work.
+    packages: ["@main/parlex/hardening:firewall"]
+    needs: [firewalld, no-ssh-server]
+  - name: usbguard
+    title: Block new USB devices
+    description: >-
+      Only the USB devices plugged in at the first start work. Others have
+      to be allowed with the usbguard command, a new keyboard too.
+    packages: ["@main/parlex/hardening:usbguard"]
+    services: [usbguard.service]
+  - name: audit
+    title: Security log
+    description: >-
+      Keeps a log of logins, uses of administrator rights and what AppArmor
+      refused.
+    packages: ["@core/audit", "@core/audit:rules"]
+    services: [auditd.service]
+    # The server has it.
+    profiles: [minimal, development, plasma, gnome]
+
 # What passwords should be: the installers warn about one that is not, and
 # take it all the same.
 passwords:
@@ -226,6 +289,11 @@ kernels:
   - name: linux
     description: The latest stable Linux kernel
     packages: ["@core/linux"]
+  # Drivers built with the kernel (NVIDIA's, ZFS) come from the chosen one:
+  # its sub-packages have the same names.
+  - name: linux-hardened
+    description: The Linux kernel with more protection against attacks, a little slower
+    packages: ["@core/linux/hardened"]
 default_kernel: linux
 
 # The packages a choice in the installer needs. Keys the installer knows:
@@ -237,7 +305,6 @@ features:
   btrfs: ["@core/btrfs-progs"]
   xfs: ["@core/xfsprogs"]
   f2fs: ["@core/f2fs-tools"]
-  # The kernel modules are for @core/linux only.
   zfs: ["@extra/zfs", "@core/linux:zfs"]
   stratis: ["@extra/stratisd", "@extra/stratis-cli"]
   vfat: ["@core/dosfstools"]

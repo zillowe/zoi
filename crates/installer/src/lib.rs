@@ -35,6 +35,7 @@ pub mod geo;
 /// Guessing the keymap and a host name.
 pub mod guess;
 /// What the machine is: UEFI or BIOS, firmware, Wi-Fi.
+pub mod hardening;
 pub mod hardware;
 /// The installation itself.
 pub mod install;

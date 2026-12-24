@@ -512,6 +512,7 @@ fn run(dir: PathBuf) {
         ("20-swap", Page::Swap),
         ("21-bootloader", Page::Bootloader),
         ("22-apparmor", Page::AppArmor),
+        ("22b-hardening", Page::Hardening),
         ("23-root", Page::Root)
     ];
     for (name, page) in pages {

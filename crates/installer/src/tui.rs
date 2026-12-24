@@ -144,6 +144,19 @@ fn select(
     options: &[String],
     current: usize
 ) -> Result<Option<usize>> {
+    select_explained(screen, title, help, options, &[], current)
+}
+
+/// Like [`select`], with the text in `details` of the option the cursor is
+/// on in the box below the list, where all of it can be read.
+fn select_explained(
+    screen: &mut Screen,
+    title: &str,
+    help: &str,
+    options: &[String],
+    details: &[String],
+    current: usize
+) -> Result<Option<usize>> {
     let mut filter = String::new();
     let mut state = ListState::default();
     state.select(Some(current.min(options.len().saturating_sub(1))));
@@ -159,10 +172,18 @@ fn select(
         if state.selected().is_none_or(|s| s >= shown.len()) {
             state.select((!shown.is_empty()).then_some(0));
         }
+        let about = state
+            .selected()
+            .and_then(|s| shown.get(s))
+            .and_then(|&i| details.get(i))
+            .filter(|text| !text.is_empty())
+            .map(|text| format!("{text}\n\n"))
+            .unwrap_or_default();
         screen.terminal.draw(|f| {
             let footer = if filter.is_empty() {
                 format!(
-                    "{help}  Type to filter, Enter to choose, Esc to go back."
+                    "{about}{help}  Type to filter, Enter to choose, Esc to \
+                     go back."
                 )
             } else {
                 format!(
@@ -741,6 +762,8 @@ enum Item {
     SecureBoot,
     /// `AppArmor` (when the distribution packages it).
     AppArmor,
+    /// Privacy and security options (when the distribution has some).
+    Hardening,
     /// Kernel (when the distribution offers several).
     Kernel,
     /// Host name.
@@ -1075,6 +1098,7 @@ impl Guided<'_> {
             Item::Bootloader,
             Item::SecureBoot,
             Item::AppArmor,
+            Item::Hardening,
             Item::Kernel,
             Item::Hostname,
             Item::Root,
@@ -1116,6 +1140,9 @@ impl Guided<'_> {
         }
         if !self.distro.features.contains_key("apparmor") {
             items.retain(|i| *i != Item::AppArmor);
+        }
+        if self.distro.hardening.is_empty() {
+            items.retain(|i| *i != Item::Hardening);
         }
         if !Firewall::offered(self.distro) {
             items.retain(|i| *i != Item::Firewall);
@@ -1278,6 +1305,14 @@ impl Guided<'_> {
                     "off"
                 }
                 .to_string()
+            ),
+            Item::Hardening => (
+                "Privacy and security",
+                if c.hardening.is_empty() {
+                    "the usual settings".to_string()
+                } else {
+                    c.hardening_titles(self.distro).join(", ")
+                }
             ),
             Item::Kernel => (
                 "Kernel",
@@ -1671,6 +1706,41 @@ impl Guided<'_> {
                     "Enforce AppArmor (programs with a profile are confined \
                      to what it allows)?"
                 )?);
+            }
+            Item::Hardening => {
+                let mut current = 0;
+                loop {
+                    let offered = self.config.hardening_offered(self.distro);
+                    let mut options: Vec<String> = offered
+                        .iter()
+                        .map(|h| {
+                            let on = self.config.hardening.contains(&h.name);
+                            format!(
+                                "[{}] {}",
+                                if on { 'x' } else { ' ' },
+                                h.title()
+                            )
+                        })
+                        .collect();
+                    options.push("Done".to_string());
+                    let details: Vec<String> =
+                        offered.iter().map(|h| h.description.clone()).collect();
+                    let Some(i) = select_explained(
+                        screen,
+                        "Privacy and security",
+                        "Stricter than most computers need. Enter turns one \
+                         on or off. They can be changed later as well.",
+                        &options,
+                        &details,
+                        current
+                    )?
+                    else {
+                        break;
+                    };
+                    let Some(option) = offered.get(i) else { break };
+                    self.config.toggle_hardening(&option.name);
+                    current = i;
+                }
             }
             Item::Kernel => {
                 let kernels = &self.distro.kernels;

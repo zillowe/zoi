@@ -54,6 +54,7 @@ impl Installer {
             | Page::Bootloader
             | Page::SecureBoot
             | Page::AppArmor
+            | Page::Hardening
             | Page::Firewall
             | Page::Network => {
                 self.setup_system(page, window, cx);
@@ -88,6 +89,7 @@ impl Installer {
             | Page::Bootloader
             | Page::SecureBoot
             | Page::AppArmor
+            | Page::Hardening
             | Page::Firewall
             | Page::Network => self.render_system(page, cx),
             Page::Root | Page::Users | Page::Commands => {
@@ -126,6 +128,7 @@ impl Installer {
             | Page::Bootloader
             | Page::SecureBoot
             | Page::AppArmor
+            | Page::Hardening
             | Page::Firewall
             | Page::Network => self.commit_system(page, cx).map(|()| None),
             Page::Root | Page::Users | Page::Commands => {
