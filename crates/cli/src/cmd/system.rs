@@ -91,7 +91,31 @@ pub enum SystemSubcommands {
         /// Boot subcommands.
         #[command(subcommand)]
         command: BootSubcommands
+    },
+    /// Fix the running kernel without a reboot
+    #[command(alias = "live-patch")]
+    Livepatch {
+        /// Live patching subcommands.
+        #[command(subcommand)]
+        command: LivepatchSubcommands
     }
+}
+
+/// Commands for kernel live patches.
+#[derive(Subcommand, Debug)]
+pub enum LivepatchSubcommands {
+    /// Show whether the running kernel is patched, and what that fixes
+    Status,
+    /// Load the live patch installed for the running kernel, and keep live
+    /// patches on
+    Load {
+        /// Do nothing if live patches were turned off (used at boot by
+        /// zoi-livepatch.service)
+        #[arg(long)]
+        boot: bool
+    },
+    /// Turn live patches off until `load`
+    Disable
 }
 
 /// Commands for the boot files Zoi writes.
@@ -845,6 +869,7 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
             }
         },
         SystemSubcommands::Boot { command } => run_boot(command)?,
+        SystemSubcommands::Livepatch { command } => run_livepatch(&command)?,
         SystemSubcommands::Apply { file } => {
             #[cfg(unix)]
             {
@@ -1204,6 +1229,113 @@ fn run_boot(command: BootSubcommands) -> Result<()> {
         BootSubcommands::Confirm => confirm_boot(&root)?
     }
     Ok(())
+}
+
+/// `zoi system livepatch`: shows, loads or turns off kernel live patches.
+///
+/// # Errors
+///
+/// Returns an error if a change is not made as root, or the kernel refuses
+/// it.
+#[cfg(target_os = "linux")]
+fn run_livepatch(command: &LivepatchSubcommands) -> Result<()> {
+    use zoi_system::livepatch::{Outcome, disable, load, status};
+
+    // Live patches belong to the kernel that is running, whatever `--root`
+    // says.
+    let root = std::path::Path::new("/");
+    if !matches!(command, LivepatchSubcommands::Status)
+        && !zoi_core::utils::is_effective_root()
+    {
+        return Err(anyhow!("changing live patches needs root"));
+    }
+    match command {
+        LivepatchSubcommands::Status => print_livepatch_status(&status(root)?),
+        LivepatchSubcommands::Load { boot } => {
+            let outcome = load(root, *boot)?;
+            outcome.print();
+            if *boot || outcome.message().is_some() {
+                return Ok(());
+            }
+            println!(
+                "{}",
+                if matches!(outcome, Outcome::AlreadyActive(_)) {
+                    "The live patch is already in use."
+                } else {
+                    "No live patch is installed for the running kernel."
+                }
+            );
+        }
+        LivepatchSubcommands::Disable => {
+            let modules = disable(root)?;
+            println!(
+                "{} Live patches are off until 'zoi system livepatch load'{}.",
+                "Success:".green(),
+                if modules.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (was using {})", modules.join(", "))
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Live patches exist on Linux only.
+///
+/// # Errors
+///
+/// Always returns an error.
+#[cfg(not(target_os = "linux"))]
+fn run_livepatch(_command: &LivepatchSubcommands) -> Result<()> {
+    Err(anyhow!("live patches are only available on Linux"))
+}
+
+/// Prints what `zoi system livepatch status` shows.
+#[cfg(target_os = "linux")]
+fn print_livepatch_status(status: &zoi_system::livepatch::Status) {
+    let line = |label: &str, value: &str| {
+        println!("{:<13}{value}", format!("{label}:").bold());
+    };
+    let list = |label: &str, fixes: &[zoi_system::livepatch::Fix]| {
+        if fixes.is_empty() {
+            return;
+        }
+        println!("{}", format!("{label}:").bold());
+        for fix in fixes {
+            println!("  {}  {}", fix.id, fix.summary);
+        }
+    };
+    line("Kernel", &status.kernel);
+    line("Build ID", status.build_id.as_deref().unwrap_or("unknown"));
+    let transition = status.loaded.iter().any(|l| l.transition);
+    let module = status.available.as_ref().and_then(|d| d.module.as_ref());
+    let state = if !status.supported {
+        "not supported by this kernel"
+    } else if transition {
+        "switching over"
+    } else if status.active() {
+        "patched"
+    } else if status.disabled {
+        "turned off"
+    } else if module.is_some() {
+        "available, not loaded (sudo zoi system livepatch load)"
+    } else {
+        "no live patch installed for this kernel"
+    };
+    line("Live patch", state);
+    if let Some(patch) = &status.available {
+        list(
+            if status.active() {
+                "Fixed"
+            } else {
+                "Would fix"
+            },
+            &patch.fixes
+        );
+        list("Needs a reboot into a newer kernel", &patch.needs_reboot);
+    }
 }
 
 /// `zoi system boot confirm`: ends a new kernel's trial with Limine.

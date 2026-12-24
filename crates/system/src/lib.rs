@@ -31,6 +31,8 @@ pub mod generation;
 pub mod home;
 pub mod kernel;
 pub mod limine;
+#[cfg(target_os = "linux")]
+pub mod livepatch;
 /// Mount point.
 pub mod mount;
 /// Offline updates (systemd's `system-update.target`): the files zoid and

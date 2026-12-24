@@ -159,6 +159,36 @@ sudo zoi system boot regenerate
 sudo zoi system boot once 6.12.1-1 && sudo reboot
 ```
 
+### `zoi system livepatch`
+
+Fixes the running kernel without a reboot, with the live patches a package installs (`@core/linux/livepatch` on Parlex Linux). Since Zoi 1.40.0.
+
+- **`zoi system livepatch status`**: shows the running kernel and its build ID, whether it is patched, what that fixes, and which fixes need a reboot into a newer kernel.
+- **`zoi system livepatch load`**: loads the live patch installed for the running kernel, and turns live patches on again after `disable`. Needs root. `zoi-livepatch.service` runs it with `--boot`, which does nothing while live patches are turned off.
+- **`zoi system livepatch disable`**: goes back to the kernel's own functions, and keeps live patches off at later boots and updates until `load`. Needs root.
+
+An update that brings a live patch for the running kernel loads it at once. A live patch fits one kernel build only: Zoi finds it by the kernel's build ID, since two builds can have the same version, and refuses one whose version is not the running kernel's. Under Secure Boot, the kernel itself only accepts live patches signed with a key it trusts. Each live patch holds every earlier fix for its kernel and replaces the previous one.
+
+Live patches keep a kernel safe until the next reboot; they do not replace it. The newer kernel is installed as usual and starts at the next boot.
+
+A package of live patches installs, for each kernel build it covers:
+
+| File                                            | Contents                                                |
+| ----------------------------------------------- | ------------------------------------------------------- |
+| `/usr/lib/livepatch/<build ID>/livepatch.json`  | What the live patch is for, as below                    |
+| `/usr/lib/livepatch/<build ID>/<module>.ko.zst` | The live patch module (`.ko.xz` and `.ko` are read too) |
+
+```json
+{
+  "kernel": "7.3.10-parlex.1",
+  "module": "livepatch_7_3_10_parlex_1_2",
+  "fixes": [{ "id": "CVE-2026-0001", "summary": "Use after free in ..." }],
+  "needs_reboot": [{ "id": "CVE-2026-0002", "summary": "..." }]
+}
+```
+
+`kernel` is the version `uname -r` prints and `module` the module's name, with underscores. `needs_reboot` lists what cannot be live patched; when nothing can, leave `module` out, and Zoi recommends a reboot.
+
 ### `zoi system secret`
 
 Manage sensitive information like passwords, API keys, and ZoiSEC master keys.

@@ -664,6 +664,8 @@ synced as a Git clone with full history, `zoi sync --full-history`).
 *--no-zsa*:: Skip writing the .zsa source bundle; `prepare()` and
 `build()` still run once.
 *--keep-zsa*:: Keep the .zsa source bundle in the output directory
+*--secret*=_NAME_=_FILE_:: Give a *--pure* build a secret such as a signing
+key, readable at /run/zoi-secrets/_NAME_ during the build only (repeatable)
 instead of discarding it (not with *--no-zsa*).
 +
 Packages with `zpa = false` (or `no_zpa = true`) are only distributed as
@@ -931,6 +933,14 @@ variable *LoaderEntryOneShot*. Both accept *--root* (*once*: GRUB only).
 *boot confirm*:: Make the running kernel the default if it was on trial
 with Limine, which tries a new kernel once; run at boot by
 *zoi-limine-boot-success.service*.
+*livepatch status*:: Show whether the running kernel is live patched, what
+that fixes, and which fixes need a reboot.
+*livepatch load* [*--boot*]:: Load the live patch installed for the running
+kernel build and turn live patches on, as root. Updates load a new one by
+themselves; *zoi-livepatch.service* loads it at boot, with *--boot*, which
+does nothing after *livepatch disable*.
+*livepatch disable*:: Stop using live patches until *livepatch load*, as
+root.
 *secret hash* _PASSWORD_ [*-a*, *--algorithm*=*yescrypt*|*argon2*]::
 One-way password hash for system.lua. The default, *yescrypt*, is what PAM
 (through libxcrypt) checks at login; *argon2* hashes cannot be used for

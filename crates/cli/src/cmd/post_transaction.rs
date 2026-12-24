@@ -567,9 +567,36 @@ fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
             }
         }
         problems.extend(refresh_boot_setup());
+        problems.extend(load_livepatch(&modified_files));
         announce_reboot(targets);
         announce_os_version();
     }
+    problems
+}
+
+/// On the running system, as root: loads the live patch for the running
+/// kernel when the transaction changed the installed ones
+/// ([`zoi_system::livepatch`]). Returns what failed (printed).
+fn load_livepatch(modified_files: &[String]) -> Vec<String> {
+    let mut problems = Vec::new();
+    #[cfg(target_os = "linux")]
+    if zoi_core::sysroot::get_sysroot().is_none()
+        && zoi_core::utils::is_effective_root()
+        && zoi_system::livepatch::transaction_touched_livepatches(
+            modified_files
+        )
+    {
+        let root = std::path::Path::new("/");
+        match zoi_system::livepatch::load(root, true) {
+            Ok(outcome) => outcome.print(),
+            Err(e) => add(
+                &mut problems,
+                format!("could not live patch the running kernel: {e:#}")
+            )
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (modified_files, &mut problems);
     problems
 }
 
