@@ -517,7 +517,7 @@ impl Installer {
                             .child(
                                 div()
                                     .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .text_color(theme::white())
+                                    .text_color(theme::strong())
                                     .child(state.label())
                             )
                             .child(".")

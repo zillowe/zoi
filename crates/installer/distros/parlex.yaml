@@ -5,7 +5,9 @@
 name: Parlex Linux
 # Used for the bootloader's EFI directory and boot menu entries.
 id: parlex
-# The logo the graphical installer shows (light text, for its dark theme).
+# The logo the graphical installer shows (light text, for its dark themes).
+# Its light theme shows the name: there is no logo with dark text yet
+# (logo_light).
 logo: /usr/share/pixmaps/parlex-logo-text-dark.svg
 
 # Always installed.

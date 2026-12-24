@@ -8,27 +8,30 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px
 };
+use napled::ThemeMode;
 use napled::prelude::{ButtonVariant, Toggle, ToggleGroup};
 
 use crate::app::{Installer, Screen};
 use crate::widgets::{any, button, column, field, label, list_row, panel, row};
 use crate::{lang, theme};
 
-/// The choice between the dark theme and Night, for OLED screens.
+/// The choice between the light theme, the dark one and Night, for OLED
+/// screens.
 fn theme_choice() -> ToggleGroup {
-    let choice = |id: &'static str, label: &'static str, night: bool| {
+    let choice = |id: &'static str, label: &'static str, mode: ThemeMode| {
         Toggle::new(id)
             .outline()
             .label(label)
-            .pressed(theme::is_night() == night)
+            .pressed(theme::mode() == mode)
             .on_change(move |_, _, cx| {
-                theme::set_night(night, cx);
+                theme::set_mode(mode, cx);
                 cx.refresh_windows();
             })
     };
     ToggleGroup::new()
-        .toggle(choice("theme-dark", "Dark", false))
-        .toggle(choice("theme-night", "Night", true))
+        .toggle(choice("theme-light", "Light", ThemeMode::Light))
+        .toggle(choice("theme-dark", "Dark", ThemeMode::Dark))
+        .toggle(choice("theme-night", "Night", ThemeMode::Night))
         .joined()
 }
 
@@ -281,9 +284,8 @@ impl Installer {
                     .gap(px(20.))
                     .child(div().flex_1().min_w_0().child(Self::heading(
                         format!("Welcome to {name}"),
-                        "Choose the language for the installation and the new \
-                         system. Nothing is changed on this computer until \
-                         you confirm it at the end."
+                        "Choose your language. Nothing is changed on this \
+                         computer until you confirm it at the end."
                     )))
                     .child(div().flex_shrink_0().child(theme_choice()))
             )

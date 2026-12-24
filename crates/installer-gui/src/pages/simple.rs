@@ -322,9 +322,8 @@ impl Installer {
         } else {
             (
                 "Choose your desktop",
-                "How the system looks and works. All of them run the same \
-                 applications. If you are not sure, keep the one that is \
-                 chosen."
+                "How the system looks and works. If you are not sure, keep \
+                 the one that is chosen."
             )
         };
         let heading = if desktops.is_empty() {
@@ -464,7 +463,7 @@ impl Installer {
                 Some(Ok(details)) => {
                     other_loaders(&details.esp_files, &self.distro().id)
                         .into_iter()
-                        .map(|o| o.title)
+                        .map(|o| o.system().to_string())
                         .collect()
                 }
                 _ => Vec::new()

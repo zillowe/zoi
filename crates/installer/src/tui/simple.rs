@@ -421,7 +421,7 @@ impl Guided<'_> {
         let others: Vec<String> =
             other_loaders(&details.esp_files, &self.distro.id)
                 .into_iter()
-                .map(|o| o.title)
+                .map(|o| o.system().to_string())
                 .collect();
         let again = reinstall::layout(details, Bootloader::SystemdBoot).is_ok();
         let (places, current) =

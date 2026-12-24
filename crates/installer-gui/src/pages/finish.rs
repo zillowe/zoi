@@ -88,7 +88,7 @@ impl Installer {
                     .mt(px(10.))
                     .text_size(px(23.))
                     .font_weight(theme::heading())
-                    .text_color(theme::white())
+                    .text_color(theme::strong())
                     .child(if dry_run {
                         "That is what an installation would do".to_string()
                     } else {
@@ -239,7 +239,7 @@ impl Installer {
                     .aria_label(key.to_string())
                     .font_family(theme::mono())
                     .text_size(px(13.5))
-                    .text_color(theme::white())
+                    .text_color(theme::strong())
                     .children(zoios_installer::recovery::in_lines(key))
                     .test_support()
             )

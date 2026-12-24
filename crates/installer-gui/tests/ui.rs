@@ -10,6 +10,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, ScrollDelta, TestAppContext, Window,
     WindowHandle, point, px, size
 };
+use napled::ThemeMode;
 use zoi_system::dns::Dns;
 use zoios_installer::config::{
     Credentials, DiskConfig, Filesystem, Firewall, InstallConfig, Network
@@ -202,14 +203,20 @@ fn open_complete(cx: &mut TestAppContext) -> Opened {
 }
 
 #[gpui_kit::test]
-fn the_welcome_screen_turns_night_on(cx: &mut TestAppContext) {
+fn the_welcome_screen_changes_the_theme(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
-    assert!(!theme::is_night());
+    assert_eq!(theme::mode(), ThemeMode::Dark);
     opened.click(cx, "theme-night");
-    assert!(theme::is_night());
+    assert_eq!(theme::mode(), ThemeMode::Night);
     assert_eq!(theme::background(), gpui_kit::black());
+    opened.click(cx, "theme-light");
+    assert_eq!(theme::mode(), ThemeMode::Light);
+    assert_eq!(theme::background(), gpui_kit::white());
+    // Text on the primary colour stays white; other text does not.
+    assert_eq!(theme::on_primary(), gpui_kit::white());
+    assert!(theme::strong().l < 0.2);
     opened.click(cx, "theme-dark");
-    assert!(!theme::is_night());
+    assert_eq!(theme::mode(), ThemeMode::Dark);
 }
 
 #[gpui_kit::test]
@@ -1137,6 +1144,7 @@ fn the_simple_installation_asks_little(cx: &mut TestAppContext) {
     assert_eq!(opened.read(cx, |i| i.screen), Screen::Review);
     opened.read(cx, |i| {
         assert_eq!(i.config.profile, "gnome");
+        assert_eq!(i.config.timezone, "America/New_York");
         let user = i.config.users.first().expect("a user");
         assert_eq!(user.name, "alex");
         assert!(user.sudo);

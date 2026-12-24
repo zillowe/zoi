@@ -200,11 +200,13 @@ pub fn facts() -> Facts {
             "Europe/Berlin",
             "UTC"
         ]),
-        zone_tab: "DE\t+5230+01322\tEurope/Berlin\tmost of \
-                   Germany\nJO\t+3157+03556\tAsia/Amman\nJP\t+353916+1394441\\
-                   tAsia/Tokyo\nUS\t+404251-0740023\tAmerica/New_York\\
-                   tEastern\n"
-            .to_string(),
+        zone_tab: [
+            "DE\t+5230+01322\tEurope/Berlin\tmost of Germany",
+            "JO\t+3157+03556\tAsia/Amman",
+            "JP\t+353916+1394441\tAsia/Tokyo",
+            "US\t+404251-0740023\tAmerica/New_York\tEastern"
+        ]
+        .join("\n"),
         desktop: Some("KDE".to_string()),
         interfaces: strings(&["enp5s0", "wlan0"]),
         firmware: strings(&["@core/intel-ucode", "@core/linux-firmware:intel"]),

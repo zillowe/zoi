@@ -222,7 +222,7 @@ impl Installer {
                         m.bg(theme::primary()).child(icon(
                             IconName::LoaderCircle,
                             13.,
-                            theme::white()
+                            theme::on_primary()
                         ))
                     } else if broken {
                         m.bg(theme::destructive_tint(0.2)).child(icon(

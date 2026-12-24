@@ -687,7 +687,7 @@ impl Installer {
                                     .justify_center()
                                     .text_size(px(12.))
                                     .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .text_color(theme::white())
+                                    .text_color(theme::on_primary())
                                     .child(initial)
                             )
                             .child(

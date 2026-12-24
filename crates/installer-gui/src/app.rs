@@ -868,7 +868,7 @@ impl Installer {
                     } else if active {
                         n.bg(theme::primary())
                             .border_color(theme::primary())
-                            .text_color(theme::white())
+                            .text_color(theme::on_primary())
                             .child(format!("{}", i + 1))
                     } else {
                         n.border_color(theme::border())
@@ -886,7 +886,7 @@ impl Installer {
                 .rounded(theme::radius())
                 .text_size(px(13.5))
                 .text_color(if active {
-                    theme::white()
+                    theme::strong()
                 } else if done {
                     theme::secondary_foreground()
                 } else {
@@ -898,8 +898,7 @@ impl Installer {
         });
         let distro = self.distro();
         let brand = match distro
-            .logo
-            .as_deref()
+            .logo_on(!theme::mode().is_dark())
             .filter(|p| std::path::Path::new(p).is_file())
         {
             Some(path) => div()
@@ -909,7 +908,7 @@ impl Installer {
             None => div()
                 .text_size(px(19.))
                 .font_weight(theme::heading())
-                .text_color(theme::white())
+                .text_color(theme::strong())
                 .child(distro.name.clone())
                 .into_any_element()
         };
@@ -1039,7 +1038,7 @@ impl Installer {
                     })
                     .text_size(px(23.))
                     .font_weight(theme::heading())
-                    .text_color(theme::white())
+                    .text_color(theme::strong())
                     .child(title.into())
             )
             .child(
@@ -1172,7 +1171,7 @@ impl Installer {
                     .mt(px(10.))
                     .text_size(px(23.))
                     .font_weight(theme::heading())
-                    .text_color(theme::white())
+                    .text_color(theme::strong())
                     .child("The installer needs root")
                     .test_support()
             )
@@ -1353,7 +1352,7 @@ impl Installer {
                 div()
                     .text_size(px(16.))
                     .font_weight(theme::heading())
-                    .text_color(theme::white())
+                    .text_color(theme::strong())
                     .child(title.to_string())
             )
             .child(body)

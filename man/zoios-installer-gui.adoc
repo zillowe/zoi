@@ -98,7 +98,8 @@ desktop's sans-serif and monospace fonts are used.
   removable-media fallback path, extra registries and custom commands.
 *--distro* _FILE_::
   The distribution definition (see *zoios-installer*(8)). Its *name* titles
-  the window, its *logo* is shown in the sidebar, and a profile's
+  the window, its *logo* (*logo_light* in the light theme) is
+  shown in the sidebar, and a profile's
   *screenshots* are shown when it is picked.
 *--target* _DIR_::
   Where the new system is mounted while installing (default _/mnt_).

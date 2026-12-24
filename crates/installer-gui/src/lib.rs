@@ -47,6 +47,7 @@ mod icons {
             BatteryFull,
             BatteryMedium,
             Boxes,
+            BrickWallShield,
             Check,
             ChevronDown,
             ChevronRight,

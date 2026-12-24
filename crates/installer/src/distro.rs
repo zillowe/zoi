@@ -31,9 +31,13 @@ pub struct Distro {
     /// A short identifier: the bootloader's EFI directory and menu entries.
     pub id: String,
     /// Its logo, an image file (SVG or PNG) on the live system, for the
-    /// graphical installer; without one, the name is shown instead.
+    /// graphical installer's dark themes; without one, the name is shown
+    /// instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
+    /// The same for its light theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_light: Option<String>,
     /// Packages every installation gets.
     #[serde(default)]
     pub base_packages: Vec<String>,
@@ -448,6 +452,13 @@ impl Distro {
     #[must_use]
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// The logo to show on a light background, or on a dark one. One made
+    /// for the other could not be read.
+    #[must_use]
+    pub fn logo_on(&self, light: bool) -> Option<&str> {
+        if light { &self.logo_light } else { &self.logo }.as_deref()
     }
 
     /// The profiles as the simple installation lists them: the desktops

@@ -802,8 +802,11 @@ impl Installer {
                 row()
                     .justify_between()
                     .items_center()
+                    .gap(px(16.))
                     .child(
                         column()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_size(px(13.5))
@@ -921,7 +924,7 @@ impl Installer {
                             },
                             38.,
                             theme::primary(),
-                            theme::white()
+                            theme::on_primary()
                         )
                     } else {
                         icon_well(
@@ -1938,7 +1941,11 @@ impl Installer {
                         } else {
                             theme::kept_partition()
                         })
-                        .text_color(theme::white())
+                        .text_color(if main {
+                            theme::on_primary()
+                        } else {
+                            theme::strong()
+                        })
                         .min_w(px(74.))
                         .when(main, gpui_kit::Styled::flex_1)
                         .when(!main, |d| d.w(relative(fraction)))

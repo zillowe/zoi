@@ -281,12 +281,15 @@ mod tests {
 
     #[test]
     fn a_time_zone_follows_the_country() {
-        let tab = "# comment\nDE\t+5230+01322\tEurope/Berlin\tmost of \
-                   Germany\nDE\t+4742+00841\tEurope/Busingen\tBusingen\nJO\\
-                   \
-                   t+3157+03556\tAsia/Amman\nRU\t+5443+02030\tEurope/\
-                   Kaliningrad\tMSK-01\nRU\t+554521+0373704\tEurope/Moscow\\
-                   tMSK+00\n";
+        let tab = [
+            "# comment",
+            "DE\t+5230+01322\tEurope/Berlin\tmost of Germany",
+            "DE\t+4742+00841\tEurope/Busingen\tBusingen",
+            "JO\t+3157+03556\tAsia/Amman",
+            "RU\t+5443+02030\tEurope/Kaliningrad\tMSK-01",
+            "RU\t+554521+0373704\tEurope/Moscow\tMSK+00"
+        ]
+        .join("\n");
         let zones: Vec<String> = [
             "Asia/Amman",
             "Europe/Berlin",
@@ -305,7 +308,7 @@ mod tests {
             ("C.UTF-8", None),
             ("eo", None)
         ] {
-            assert_eq!(time_zone(locale, tab, &zones).as_deref(), expected);
+            assert_eq!(time_zone(locale, &tab, &zones).as_deref(), expected);
         }
     }
 

@@ -401,6 +401,16 @@ pub struct OtherLoader {
     pub found_by_systemd_boot: bool
 }
 
+impl OtherLoader {
+    /// The system it starts, as people call it (`Windows`).
+    #[must_use]
+    pub fn system(&self) -> &str {
+        self.title
+            .strip_suffix(" Boot Manager")
+            .unwrap_or(&self.title)
+    }
+}
+
 /// The UUID of the filesystem or LUKS header on `device`; a placeholder in
 /// a dry run, where nothing was created.
 pub(crate) fn uuid_of(runner: &Runner, device: &str) -> Result<String> {

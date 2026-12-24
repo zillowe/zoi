@@ -237,7 +237,7 @@ impl Installer {
                             .min_w_0()
                             .text_size(px(14.))
                             .font_weight(theme::semibold())
-                            .text_color(theme::white())
+                            .text_color(theme::strong())
                             .child(title)
                     )
                     .children(buttons)

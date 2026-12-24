@@ -1,5 +1,5 @@
-//! The installer's look: Napled's dark theme, which is the Zillowe website's,
-//! or its Night, which is dark on pure black.
+//! The installer's look: Napled's themes, which are the Zillowe website's:
+//! light, dark, and Night, which is dark on pure black.
 //!
 //! The colours come from Napled; the few shades it has no name for are made
 //! from its own.
@@ -10,33 +10,37 @@ use gpui_kit::{App, FontWeight, Hsla, Pixels, px};
 use napled::{Napled, Palette, ThemeMode};
 
 thread_local! {
-    /// Whether Night is on.
-    static NIGHT: Cell<bool> = const { Cell::new(false) };
+    /// Which theme is on.
+    static MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::Dark) };
 }
 
-/// Whether Night is on, not the dark theme. There is no light one.
-pub fn is_night() -> bool {
-    NIGHT.get()
+/// Which theme is on.
+pub fn mode() -> ThemeMode {
+    MODE.get()
 }
 
-/// Turns Night on, or the dark theme.
-pub fn set_night(night: bool, cx: &mut App) {
-    NIGHT.set(night);
-    let mode = if night {
-        ThemeMode::Night
-    } else {
-        ThemeMode::Dark
-    };
+/// Turns the theme `mode` on.
+pub fn set_mode(mode: ThemeMode, cx: &mut App) {
+    MODE.set(mode);
     Napled::set_mode(mode, cx);
 }
 
 /// Napled's colours, of the theme that is on.
 fn palette() -> Palette {
-    if is_night() {
-        Palette::night()
-    } else {
-        Palette::dark()
+    match mode() {
+        ThemeMode::Light => Palette::light(),
+        ThemeMode::Dark => Palette::dark(),
+        ThemeMode::Night => Palette::night()
     }
+}
+
+/// [`strong`] at the opacity of the theme that is on, for hairlines.
+fn hairline(light: f32, dark: f32, night: f32) -> Hsla {
+    strong().opacity(match mode() {
+        ThemeMode::Light => light,
+        ThemeMode::Dark => dark,
+        ThemeMode::Night => night
+    })
 }
 
 /// The window's background.
@@ -49,9 +53,14 @@ pub fn foreground() -> Hsla {
     palette().foreground
 }
 
-/// Text on the primary colour, and emphasis.
-pub fn white() -> Hsla {
+/// Headings and emphasis: white on dark, near black on light.
+pub fn strong() -> Hsla {
     palette().accent_foreground
+}
+
+/// Text and icons on the primary colour.
+pub fn on_primary() -> Hsla {
+    palette().primary_foreground
 }
 
 /// Cards and panels.
@@ -91,10 +100,10 @@ pub fn muted_foreground() -> Hsla {
 
 /// The sidebar, title bar and input fields.
 pub fn sidebar() -> Hsla {
-    if is_night() {
-        background()
-    } else {
-        palette().accent
+    match mode() {
+        ThemeMode::Light => palette().sidebar,
+        ThemeMode::Dark => palette().accent,
+        ThemeMode::Night => background()
     }
 }
 
@@ -105,30 +114,30 @@ pub fn border() -> Hsla {
 
 /// The faint outline of cards.
 pub fn outline() -> Hsla {
-    if is_night() {
+    if mode() == ThemeMode::Night {
         palette().card_border
     } else {
-        white().opacity(0.06)
+        hairline(0.1, 0.06, 0.06)
     }
 }
 
 /// The outline of dialogs.
 pub fn popover_outline() -> Hsla {
-    if is_night() {
+    if mode() == ThemeMode::Night {
         palette().popover_border
     } else {
-        white().opacity(0.08)
+        hairline(0.12, 0.08, 0.08)
     }
 }
 
 /// The outline of a hovered card.
 pub fn outline_hover() -> Hsla {
-    white().opacity(if is_night() { 0.3 } else { 0.12 })
+    hairline(0.25, 0.12, 0.3)
 }
 
 /// Row separators in lists.
 pub fn separator() -> Hsla {
-    white().opacity(if is_night() { 0.1 } else { 0.04 })
+    hairline(0.08, 0.04, 0.1)
 }
 
 /// Destruction: erasing a disk.
@@ -235,7 +244,7 @@ pub fn install(cx: &mut App) {
             fonts.sans.get_or_insert_with(|| family.into());
         });
     }
-    set_night(false, cx);
+    set_mode(ThemeMode::Dark, cx);
 }
 
 /// The interface's typeface: Zeno, Parlex's own.

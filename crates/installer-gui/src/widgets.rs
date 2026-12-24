@@ -526,7 +526,7 @@ pub fn list_row(
         .cursor_pointer()
         .when(selected, |r| {
             r.bg(theme::primary_tint(0.16))
-                .text_color(theme::white())
+                .text_color(theme::strong())
                 .border_l(px(3.))
                 .border_color(theme::primary())
                 .pl(px(9.))

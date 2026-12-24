@@ -12,6 +12,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Window, px,
     size
 };
+use napled::ThemeMode;
 use zoios_installer::config::{
     Credentials, DiskConfig, Filesystem, InstallConfig
 };
@@ -194,39 +195,57 @@ fn run(dir: PathBuf) {
         none.clone(),
         |_, _, _| {}
     );
-    shots.cx.update(|cx| theme::set_night(true, cx));
-    shots.shot(
-        "01-welcome-night",
-        options(distro.clone()),
-        fresh.clone(),
-        none.clone(),
-        |_, _, _| {}
-    );
-    shots.shot(
-        "02b-hub-ready-night",
-        options(distro.clone()),
-        config.clone(),
-        credentials.clone(),
-        |i, _, cx| i.open_hub(cx)
-    );
-    shots.shot(
-        "03-destination-night",
-        options(distro.clone()),
-        config.clone(),
-        credentials.clone(),
-        |i, window, cx| i.open_page(Page::Destination, window, cx)
-    );
-    shots.shot(
-        "10-quit-night",
-        options(distro.clone()),
-        config.clone(),
-        credentials.clone(),
-        |i, _, cx| {
-            i.open_hub(cx);
-            i.ask_quit(cx);
-        }
-    );
-    shots.cx.update(|cx| theme::set_night(false, cx));
+    for (theme, mode) in
+        [("night", ThemeMode::Night), ("light", ThemeMode::Light)]
+    {
+        shots.cx.update(|cx| theme::set_mode(mode, cx));
+        shots.shot(
+            &format!("01-welcome-{theme}"),
+            options(distro.clone()),
+            fresh.clone(),
+            none.clone(),
+            |_, _, _| {}
+        );
+        shots.shot(
+            &format!("02b-hub-ready-{theme}"),
+            options(distro.clone()),
+            config.clone(),
+            credentials.clone(),
+            |i, _, cx| i.open_hub(cx)
+        );
+        shots.shot(
+            &format!("03-destination-{theme}"),
+            options(distro.clone()),
+            config.clone(),
+            credentials.clone(),
+            |i, window, cx| i.open_page(Page::Destination, window, cx)
+        );
+        shots.shot(
+            &format!("04-users-{theme}"),
+            options(distro.clone()),
+            config.clone(),
+            credentials.clone(),
+            |i, window, cx| i.open_page(Page::Users, window, cx)
+        );
+        shots.shot(
+            &format!("05-review-{theme}"),
+            options(distro.clone()),
+            config.clone(),
+            credentials.clone(),
+            Installer::open_review
+        );
+        shots.shot(
+            &format!("10-quit-{theme}"),
+            options(distro.clone()),
+            config.clone(),
+            credentials.clone(),
+            |i, _, cx| {
+                i.open_hub(cx);
+                i.ask_quit(cx);
+            }
+        );
+    }
+    shots.cx.update(|cx| theme::set_mode(ThemeMode::Dark, cx));
     shots.shot(
         "02-hub",
         options(distro.clone()),
