@@ -83,11 +83,23 @@ pub fn add_zcp(lua: &Lua) -> Result<(), mlua::Error> {
 /// name, or `<name>-<sub>` for a sub-package other than `main`, so two
 /// sub-packages of one package never ship the same file (as Arch names its
 /// split packages, e.g. `systemd-libs`).
+///
+/// A package in a nested repository gets the last part of that repository in
+/// front, as `main/fcitx5/anthy` and `main/ibus/anthy` share a name: these
+/// use `fcitx5-anthy` and `ibus-anthy`. A name that already starts with it
+/// (`main/gnome/gnome-shell`) stays as it is.
 fn staging_dir_name(lua: &Lua) -> Result<String, mlua::Error> {
     let pkg_table: Table = lua.globals().get("PKG")?;
     let pkg_name: String = pkg_table
         .get("name")
         .unwrap_or_else(|_| "unknown".to_string());
+    let repo: String = pkg_table.get("repo").unwrap_or_default();
+    let pkg_name = match repo.trim_matches('/').rsplit_once('/') {
+        Some((_, parent)) if !pkg_name.starts_with(parent) => {
+            format!("{parent}-{pkg_name}")
+        }
+        _ => pkg_name
+    };
     let sub: Option<String> = lua.globals().get("SUBPKG").ok();
     Ok(match sub.as_deref() {
         Some(sub) if !sub.is_empty() && sub != "main" => {

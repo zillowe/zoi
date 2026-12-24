@@ -300,14 +300,14 @@ function set_quiet(quiet) end
 function zcp(source, destination) end
 
 --- Stages a license file: /usr/share/licenses/<pkg>/<name> in system scope
---- (<pkg>-<sub> for a sub-package other than "main"), else ${pkgstore}/<name>.
+--- (<pkg>-<sub> for a sub-package other than "main", <parent>-<pkg> in a
+--- nested repository <repo>/<parent>), else ${pkgstore}/<name>.
 ---@param source string Path relative to BUILD_DIR or ${pkgluadir}.
 ---@param name? string File name to install it as (default: the source's).
 function zlicense(source, name) end
 
 --- Stages a documentation file: /usr/share/doc/<pkg>/<name> in system scope
---- (<pkg>-<sub> for a sub-package other than "main"), else
---- ${pkgstore}/doc/<name>.
+--- (named as for zlicense), else ${pkgstore}/doc/<name>.
 ---@param source string Path relative to BUILD_DIR or ${pkgluadir}.
 ---@param name? string File name to install it as (default: the source's).
 function zdoc(source, name) end

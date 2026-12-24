@@ -118,6 +118,16 @@ fn test_lua_zdoc_records_zcp_operation() {
 /// The destinations `zlicense`/`zdoc` record for a system-scope build of
 /// package `demo`, optionally as sub-package `sub`.
 fn system_staging_destinations(sub: Option<&str>, code: &str) -> Vec<String> {
+    staging_destinations_of("main", "demo", sub, code)
+}
+
+/// As `system_staging_destinations`, for the package `name` in `repo`.
+fn staging_destinations_of(
+    repo: &str,
+    name: &str,
+    sub: Option<&str>,
+    code: &str
+) -> Vec<String> {
     let lua = Lua::new();
     functions::setup_lua_environment(
         &lua,
@@ -134,7 +144,8 @@ fn system_staging_destinations(sub: Option<&str>, code: &str) -> Vec<String> {
     )
     .expect("lua environment");
     let pkg = lua.create_table().expect("table");
-    pkg.set("name", "demo").expect("set name");
+    pkg.set("name", name).expect("set name");
+    pkg.set("repo", repo).expect("set repo");
     lua.globals().set("PKG", pkg).expect("set PKG");
     lua.load(code).exec().expect("staging call");
     let ops: Table = lua
@@ -178,6 +189,29 @@ fn zlicense_and_zdoc_give_each_sub_package_its_own_directory() {
             "${usrroot}/usr/share/doc/demo-libs/NEWS"
         ]
     );
+}
+
+#[test]
+fn zlicense_and_zdoc_name_the_nested_repository() {
+    for (repo, name, sub, dir) in [
+        ("main/fcitx5", "anthy", None, "fcitx5-anthy"),
+        ("main/ibus", "anthy", None, "ibus-anthy"),
+        ("main/kde/qt6", "base", Some("dev"), "qt6-base-dev"),
+        ("main/gnome", "gnome-shell", None, "gnome-shell")
+    ] {
+        assert_eq!(
+            staging_destinations_of(
+                repo,
+                name,
+                sub,
+                r#"zlicense("COPYING"); zdoc("NEWS")"#
+            ),
+            [
+                format!("${{usrroot}}/usr/share/licenses/{dir}/COPYING"),
+                format!("${{usrroot}}/usr/share/doc/{dir}/NEWS")
+            ]
+        );
+    }
 }
 
 #[test]

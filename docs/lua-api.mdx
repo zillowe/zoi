@@ -114,6 +114,8 @@ Stages a license file for the package. The destination path is determined by the
 
 `<dir>` is the package name, or `<name>-<sub>` while packaging a sub-package other than `main` (for example `systemd-libs`), so sub-packages of one package never install the same file.
 
+A package in a nested repository gets the last part of the repository in front: `anthy` in `main/fcitx5` uses `fcitx5-anthy`, and `anthy` in `main/ibus` uses `ibus-anthy`. A name that already starts with it (`gnome-shell` in `main/gnome`) stays as it is.
+
 ### `zdoc(source, [name])`
 
 Stages a documentation file for the package. The destination path is determined by the installation scope:
