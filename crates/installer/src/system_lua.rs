@@ -694,7 +694,7 @@ mod tests {
             .users
             .insert("zaid".to_string(), "$y$j9T$zaid".to_string());
         let extras = Extras {
-            detected_firmware: vec!["@core/linux-firmware:intel".to_string()],
+            detected_firmware: vec!["@core/linux/firmware:intel".to_string()],
             detected_drivers: vec!["@extra/nvidia-utils".to_string()],
             wifi: true,
             kernel_params: "rd.luks.name=1234=root root=/dev/mapper/root rw"
@@ -729,7 +729,7 @@ mod tests {
             "@core/systemd:ukify",
             "@core/iwd",
             "@core/sudo",
-            "@core/linux-firmware:intel",
+            "@core/linux/firmware:intel",
             "@extra/nvidia-utils",
             // The server profile enables sshd.service.
             "@core/openssh",

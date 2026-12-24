@@ -41,11 +41,11 @@ system({
 packages({
 	"@core/parlex",
 	-- Firmware for real hardware; a QEMU VM needs none. Use
-	-- "@core/linux-firmware" for every common vendor, or only the vendors
+	-- "@core/linux/firmware" for every common vendor, or only the vendors
 	-- the machine has:
-	-- "@core/linux-firmware:intel",
-	-- "@core/linux-firmware:amdgpu",
-	-- "@core/linux-firmware:amd_ucode",
+	-- "@core/linux/firmware:intel",
+	-- "@core/linux/firmware:amdgpu",
+	-- "@core/linux/firmware:amd_ucode",
 })
 ```
 

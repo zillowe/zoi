@@ -209,7 +209,7 @@ pub fn facts() -> Facts {
         .join("\n"),
         desktop: Some("KDE".to_string()),
         interfaces: strings(&["enp5s0", "wlan0"]),
-        firmware: strings(&["@core/intel-ucode", "@core/linux-firmware:intel"]),
+        firmware: strings(&["@core/intel-ucode", "@core/linux/firmware:intel"]),
         memory_kib: 16 << 20,
         secure_boot: SecureBootState::SetupMode,
         release: "2026.12.19".to_string(),

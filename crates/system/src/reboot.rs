@@ -55,11 +55,20 @@ pub fn files_hold_kernel(files: &[String]) -> bool {
     crate::kernel::transaction_touched_kernel(files)
 }
 
+/// Whether a package's files hold device firmware, which drivers load when
+/// they start.
+#[must_use]
+pub fn files_hold_firmware(files: &[String]) -> bool {
+    files.iter().any(|f| f.contains("/usr/lib/firmware/"))
+}
+
 /// Whether installing or upgrading the package `name` (with `files`, its
 /// recorded files) needs a reboot to take effect.
 #[must_use]
 pub fn package_needs_reboot(name: &str, files: &[String]) -> bool {
-    REBOOT_PACKAGES.contains(&name) || files_hold_kernel(files)
+    REBOOT_PACKAGES.contains(&name)
+        || files_hold_kernel(files)
+        || files_hold_firmware(files)
 }
 
 /// What needs a reboot after a transaction.
@@ -68,7 +77,9 @@ pub struct RebootNeed {
     /// The packages that need it, sorted.
     pub packages: Vec<String>,
     /// A kernel (or kernel modules) was installed or upgraded.
-    pub kernel: bool
+    pub kernel: bool,
+    /// Device firmware was installed or upgraded.
+    pub firmware: bool
 }
 
 impl RebootNeed {
@@ -85,14 +96,15 @@ impl RebootNeed {
         needing.dedup();
         Self {
             packages: needing,
-            kernel: files_hold_kernel(files)
+            kernel: files_hold_kernel(files),
+            firmware: files_hold_firmware(files)
         }
     }
 
     /// Whether nothing needs a reboot.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.packages.is_empty() && !self.kernel
+        self.packages.is_empty() && !self.kernel && !self.firmware
     }
 
     /// Whether `systemctl soft-reboot` applies everything: no kernel,
@@ -100,6 +112,7 @@ impl RebootNeed {
     #[must_use]
     pub fn soft_reboot_suffices(&self) -> bool {
         !self.kernel
+            && !self.firmware
             && !self
                 .packages
                 .iter()
@@ -107,12 +120,15 @@ impl RebootNeed {
     }
 
     /// The names written to [`MARKER_PACKAGES`]: the packages, and `kernel`
-    /// for a kernel no listed package accounts for.
+    /// or `firmware` for a kernel or firmware no listed package accounts for.
     #[must_use]
     pub fn marker_names(&self) -> Vec<String> {
         let mut names = self.packages.clone();
         if self.kernel && !names.iter().any(|p| p.starts_with("linux")) {
             names.push("kernel".to_string());
+        }
+        if self.firmware && !names.iter().any(|p| p == "linux-firmware") {
+            names.push("firmware".to_string());
         }
         names
     }
@@ -207,6 +223,18 @@ mod tests {
         assert!(!need.soft_reboot_suffices());
         assert_eq!(need.marker_names(), strings(&["kernel"]));
         assert!(need.hint().starts_with("Reboot"));
+    }
+
+    #[test]
+    fn firmware_is_found_by_its_files() {
+        // `@core/linux/firmware` is called `firmware`.
+        let files = strings(&["${usrroot}/usr/lib/firmware/i915/a.bin.zst"]);
+        let need = RebootNeed::of(&strings(&["firmware"]), &files);
+        assert!(!need.is_empty());
+        assert!(!need.soft_reboot_suffices());
+        assert_eq!(need.marker_names(), strings(&["firmware"]));
+        assert!(package_needs_reboot("firmware", &files));
+        assert!(!package_needs_reboot("firmware", &[]));
     }
 
     #[test]

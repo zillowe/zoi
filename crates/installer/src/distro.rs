@@ -691,8 +691,8 @@ mod tests {
             "@core/cryptsetup",
             "@core/grub",
             "@core/limine",
-            "@core/linux-firmware",
-            "@core/linux-firmware:intel",
+            "@core/linux/firmware",
+            "@core/linux/firmware:intel",
             "@core/intel-ucode"
         ] {
             assert!(all.contains(&wanted.to_string()), "{wanted}: {all:?}");

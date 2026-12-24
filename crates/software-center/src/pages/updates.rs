@@ -18,17 +18,18 @@ use crate::widgets::{
 
 /// Whether `update` only takes effect once the computer starts again.
 fn needs_restart(update: &Update) -> bool {
-    let name = update
-        .source
-        .rsplit('/')
+    let mut parts = update.source.rsplit('/');
+    let name = parts
         .next()
         .and_then(|name| name.split(':').next())
         .unwrap_or_default();
+    let in_linux = parts.next() == Some("linux");
     update.scope == Scope::System
         && (name == "linux"
             || name.starts_with("linux-")
                 && !name.starts_with("linux-firmware")
                 && !name.starts_with("linux-pam")
+            || in_linux && name == "hardened"
             || matches!(name, "systemd" | "glibc" | "dbus"))
 }
 
@@ -275,8 +276,9 @@ mod tests {
         for (source, restart) in [
             ("#zoidberg@core/linux", true),
             ("#zoidberg@core/linux-lts", true),
+            ("#zoidberg@core/linux/hardened", true),
             ("#zoidberg@core/systemd:libs", true),
-            ("#zoidberg@core/linux-firmware", false),
+            ("#zoidberg@core/linux/firmware", false),
             ("#zoidberg@main/okular", false)
         ] {
             assert_eq!(

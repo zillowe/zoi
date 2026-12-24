@@ -98,7 +98,7 @@ profiles:
     boot_menu: hidden
     bootloader: limine
     packages:
-      - "@main/parlex-desktop:plasma"
+      - "@main/parlex/desktop:plasma"
     # Shown by the graphical installer, when the live system has them.
     screenshots:
       - image: /usr/share/zoios-installer/screenshots/plasma-desktop.webp
@@ -140,7 +140,7 @@ profiles:
     boot_menu: hidden
     bootloader: limine
     packages:
-      - "@main/parlex-desktop:gnome"
+      - "@main/parlex/desktop:gnome"
     # Shown by the graphical installer, when the live system has them.
     screenshots:
       - image: /usr/share/zoios-installer/screenshots/gnome-desktop.webp
@@ -177,26 +177,26 @@ profiles:
 default_profile: minimal
 
 # Applications to add, each group a collection which can also be installed
-# later (zoi install @main/parlex-apps:graphics).
+# later (zoi install @main/parlex/apps:graphics).
 app_groups:
   - name: graphics
     title: Drawing and photos
     description: GIMP, Krita, Inkscape and digiKam
-    packages: ["@main/parlex-apps:graphics"]
+    packages: ["@main/parlex/apps:graphics"]
     profiles: [plasma, gnome]
   - name: video
     title: Video and streaming
     description: Kdenlive, OBS Studio and VLC
-    packages: ["@main/parlex-apps:video"]
+    packages: ["@main/parlex/apps:video"]
     profiles: [plasma, gnome]
   - name: development
     title: Programming
     description: The build toolchain, Git, CMake, Meson, GDB, Python, Node.js and Neovim
-    packages: ["@main/parlex-apps:development"]
+    packages: ["@main/parlex/apps:development"]
   - name: containers
     title: Containers
     description: Podman, Distrobox, Toolbx and Skopeo
-    packages: ["@main/parlex-apps:containers"]
+    packages: ["@main/parlex/apps:containers"]
 
 # What passwords should be: the installers warn about one that is not, and
 # take it all the same.
@@ -278,27 +278,27 @@ features:
 
 # Firmware: everything, or what the machine's devices need.
 firmware:
-  all: ["@core/linux-firmware"]
+  all: ["@core/linux/firmware"]
   # PCI vendor IDs (from /sys/bus/pci/devices/*/vendor).
   pci_vendors:
-    "0x8086": ["@core/linux-firmware:intel"]
-    "0x1002": ["@core/linux-firmware:amdgpu", "@core/linux-firmware:radeon"]
-    "0x1022": ["@core/linux-firmware:amd"]
-    "0x10de": ["@core/linux-firmware:nvidia"]
-    "0x10ec": ["@core/linux-firmware:realtek"]
-    "0x168c": ["@core/linux-firmware:atheros"]
-    "0x17cb": ["@core/linux-firmware:qcom"]
-    "0x14e4": ["@core/linux-firmware:broadcom"]
-    "0x14c3": ["@core/linux-firmware:mediatek"]
-    "0x11ab": ["@core/linux-firmware:marvell"]
-    "0x1b4b": ["@core/linux-firmware:marvell"]
-    "0x15b3": ["@core/linux-firmware:mellanox"]
-    "0x1077": ["@core/linux-firmware:qlogic"]
-    "0x1013": ["@core/linux-firmware:cirrus"]
-    "0x104c": ["@core/linux-firmware:ti"]
+    "0x8086": ["@core/linux/firmware:intel"]
+    "0x1002": ["@core/linux/firmware:amdgpu", "@core/linux/firmware:radeon"]
+    "0x1022": ["@core/linux/firmware:amd"]
+    "0x10de": ["@core/linux/firmware:nvidia"]
+    "0x10ec": ["@core/linux/firmware:realtek"]
+    "0x168c": ["@core/linux/firmware:atheros"]
+    "0x17cb": ["@core/linux/firmware:qcom"]
+    "0x14e4": ["@core/linux/firmware:broadcom"]
+    "0x14c3": ["@core/linux/firmware:mediatek"]
+    "0x11ab": ["@core/linux/firmware:marvell"]
+    "0x1b4b": ["@core/linux/firmware:marvell"]
+    "0x15b3": ["@core/linux/firmware:mellanox"]
+    "0x1077": ["@core/linux/firmware:qlogic"]
+    "0x1013": ["@core/linux/firmware:cirrus"]
+    "0x104c": ["@core/linux/firmware:ti"]
   # CPU vendors (vendor_id in /proc/cpuinfo): microcode.
   cpu_vendors:
-    AuthenticAMD: ["@core/linux-firmware:amd_ucode"]
+    AuthenticAMD: ["@core/linux/firmware:amd_ucode"]
     GenuineIntel: ["@core/intel-ucode"]
 
 defaults:

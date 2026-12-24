@@ -345,9 +345,9 @@ mod tests {
         assert_eq!(
             firmware,
             [
-                "@core/linux-firmware:amd_ucode",
-                "@core/linux-firmware:intel",
-                "@core/linux-firmware:nvidia"
+                "@core/linux/firmware:amd_ucode",
+                "@core/linux/firmware:intel",
+                "@core/linux/firmware:nvidia"
             ]
         );
     }
