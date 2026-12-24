@@ -62,7 +62,7 @@ We encourage researchers and users to report security issues in Zoi packages.
 
 Zoidberg's CI also looks for advisories itself: it regularly checks the current version of every package against public databases (OSV.dev, Alpine Linux, Debian, CISA) and lists what the registry lacks in the "Security Advisories Dashboard" [issue](https://gitlab.com/zillowe/zillwen/zusty/zoidberg/-/issues). A maintainer picks from there what is added.
 
-The advisories in the registry can be searched on [the website](/zds/zoidberg/advisories).
+The advisories in the registry can be searched on [the website](/zds/zoidberg/advisories). The search also shows what a daily check of the public security databases found and the registry has no advisory for, marked "Not in registry yet"; `zoi audit` does not know those.
 
 ### Advisory Schema
 
