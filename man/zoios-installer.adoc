@@ -505,10 +505,12 @@ definition. Its keys:
   only when they were added to it.
 *hardening*::
   Privacy and security options, all off unless chosen: a list of `{name,
-  title, description, packages, services, kernel_params, profiles, needs}`.
+  title, description, packages, services, groups, kernel_params, profiles,
+  needs}`.
   The installers show *title* (else the name) and *description*, which should
   say what the option costs. One turned on adds its *packages*, enables its
-  *services* and puts its *kernel_params* on the kernel command line. It is
+  *services*, adds the users to its *groups* and puts its *kernel_params* on
+  the kernel command line. It is
   only offered with the *profiles* listed (all of them when none is) and when
   what it *needs* is chosen: *firewalld*, *networkmanager* or
   *no-ssh-server*. An offline package set has the packages of all of them.

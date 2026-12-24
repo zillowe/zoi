@@ -1319,7 +1319,7 @@ pub fn review(
         accounts.push(format!("  SSH key: {}", short_key(key)));
     }
     for user in &config.users {
-        let groups = crate::system_lua::user_groups(user);
+        let groups = crate::system_lua::user_groups(config, distro, user);
         let mut notes = Vec::new();
         notes.extend(user.full_name.clone());
         if !groups.is_empty() {

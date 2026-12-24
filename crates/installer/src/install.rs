@@ -145,18 +145,37 @@ fn group_names(group: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The users' own groups (beside `wheel`) that `/etc/group` (as text)
-/// does not have yet.
+/// The users' groups (beside `wheel`) that `/etc/group` (as text) does not
+/// have yet.
 #[must_use]
-pub fn missing_groups(config: &InstallConfig, group: &str) -> Vec<String> {
+pub fn missing_groups(
+    config: &InstallConfig,
+    distro: &Distro,
+    group: &str
+) -> Vec<String> {
     let existing = group_names(group);
     let mut missing: Vec<String> = Vec::new();
-    for name in config.users.iter().flat_map(|u| &u.groups) {
-        if !existing.contains(&name.as_str()) && !missing.contains(name) {
-            missing.push(name.clone());
+    for name in config
+        .users
+        .iter()
+        .flat_map(|user| groups_beside_wheel(config, distro, user))
+    {
+        if !existing.contains(&name.as_str()) && !missing.contains(&name) {
+            missing.push(name);
         }
     }
     missing
+}
+
+/// The groups of `user` other than `wheel`, which is there from the start.
+fn groups_beside_wheel(
+    config: &InstallConfig,
+    distro: &Distro,
+    user: &crate::config::User
+) -> Vec<String> {
+    let mut groups = crate::system_lua::user_groups(config, distro, user);
+    groups.retain(|group| group != "wheel");
+    groups
 }
 
 /// Adds the users to their own groups once the packages' hooks (which run
@@ -167,17 +186,24 @@ pub fn missing_groups(config: &InstallConfig, group: &str) -> Vec<String> {
 fn add_users_to_groups(
     runner: &mut Runner,
     config: &InstallConfig,
+    distro: &Distro,
     target: &Path
 ) -> Result<()> {
-    if config.users.iter().all(|u| u.groups.is_empty()) {
+    let users: Vec<(&str, Vec<String>)> = config
+        .users
+        .iter()
+        .map(|u| (u.name.as_str(), groups_beside_wheel(config, distro, u)))
+        .filter(|(_, groups)| !groups.is_empty())
+        .collect();
+    if users.is_empty() {
         return Ok(());
     }
     runner.stage("Adding the users to their groups");
     let group = std::fs::read_to_string(in_target(target, "/etc/group"))
         .unwrap_or_default();
-    let missing = missing_groups(config, &group);
-    for user in config.users.iter().filter(|u| !u.groups.is_empty()) {
-        runner.note(&format!("{}: {}", user.name, user.groups.join(", ")));
+    let missing = missing_groups(config, distro, &group);
+    for (name, groups) in &users {
+        runner.note(&format!("{name}: {}", groups.join(", ")));
     }
     if !missing.is_empty() {
         runner.note(&format!("creating {}", missing.join(", ")));
@@ -948,7 +974,7 @@ fn install_steps(
     if let Some(spec) = &config.drivers {
         crate::drivers::install(runner, spec, &target)?;
     }
-    add_users_to_groups(runner, config, &target)?;
+    add_users_to_groups(runner, config, distro, &target)?;
     set_snapshot_policy(runner, config, &layout, &target)?;
     crate::autologin::set_up(runner, distro, config, &target)?;
     crate::netdisk::set_up(runner, config, credentials, &target)?;
@@ -1072,7 +1098,14 @@ mod tests {
             });
         }
         let group = "root:x:0:\nvideo:x:985:\naudio:x:984:\n";
-        assert_eq!(missing_groups(&config, group), ["devs"]);
+        assert_eq!(missing_groups(&config, &distro, group), ["devs"]);
+        // Those a privacy and security option adds the users to, too.
+        config.choose_profile(&distro, "plasma");
+        config.toggle_hardening("sandbox");
+        assert_eq!(
+            missing_groups(&config, &distro, group),
+            ["devs", "firejail"]
+        );
     }
 
     #[test]

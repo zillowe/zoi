@@ -274,14 +274,21 @@ pub fn services(
 }
 
 /// The supplementary groups of `user`: `wheel` when it may use sudo, then
-/// its own.
+/// its own and those of the privacy and security options.
 #[must_use]
-pub fn user_groups(user: &User) -> Vec<String> {
+pub fn user_groups(
+    config: &InstallConfig,
+    distro: &Distro,
+    user: &User
+) -> Vec<String> {
     let mut groups = Vec::new();
     if user.sudo {
         groups.push("wheel".to_string());
     }
     add_all(&mut groups, user.groups.iter().cloned());
+    for option in config.hardening_chosen(distro) {
+        add_all(&mut groups, option.groups.iter().cloned());
+    }
     groups
 }
 
@@ -425,7 +432,7 @@ pub fn render(
                     writeln!(lua, "\t\tfull_name = {},", lua_string(full_name));
             }
             push_ssh_keys(&mut lua, &user.ssh_keys);
-            let groups = user_groups(user);
+            let groups = user_groups(config, distro, user);
             if !groups.is_empty() {
                 let quoted: Vec<String> =
                     groups.iter().map(|g| lua_string(g)).collect();

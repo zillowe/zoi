@@ -24,6 +24,9 @@ pub struct Hardening {
     /// The systemd units it enables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<String>,
+    /// The groups it adds the users to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// The kernel command line parameters it adds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kernel_params: Vec<String>,
@@ -198,13 +201,18 @@ mod tests {
         let mut config = InstallConfig::defaults(&distro);
         config.choose_profile(&distro, "plasma");
         let desktop = offered(&config, &distro);
-        for name in ["kernel", "network", "firewall", "usbguard", "audit"] {
+        for name in [
+            "kernel", "network", "firewall", "usbguard", "sandbox", "outgoing",
+            "audit", "notify", "checkup"
+        ] {
             assert!(desktop.contains(&name.to_string()), "{name}");
         }
         // The server logs already, and its SSH server has to be reached.
         config.choose_profile(&distro, "server");
         let server = offered(&config, &distro);
-        for name in ["network", "firewall", "audit"] {
+        for name in [
+            "network", "firewall", "sandbox", "outgoing", "audit", "notify"
+        ] {
             assert!(!server.contains(&name.to_string()), "{name}");
         }
         assert!(server.contains(&"kernel".to_string()));

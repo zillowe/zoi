@@ -253,15 +253,50 @@ hardening:
       to be allowed with the usbguard command, a new keyboard too.
     packages: ["@main/parlex/hardening:usbguard"]
     services: [usbguard.service]
+  - name: sandbox
+    title: Run programs in a sandbox
+    description: >-
+      Browsers, media players and many other programs only see the files
+      and devices they need (Firejail). Some cannot open files in folders
+      they do not expect, or work together with other programs.
+    packages: ["@main/parlex/hardening:sandbox"]
+    # Only its members can use Firejail.
+    groups: [firejail]
+    profiles: [development, plasma, gnome]
+  - name: outgoing
+    title: Block programs from the internet
+    description: >-
+      Only programs started with the proxify command, or set to use the
+      proxy at 127.0.0.1:8080, reach other computers. Everything else, the
+      browser and downloads too, has to be set up for it first.
+    packages: ["@main/parlex/hardening:outgoing"]
+    services: [parlex-outgoing.service, parlex-proxy.service]
+    profiles: [minimal, development, plasma, gnome]
   - name: audit
     title: Security log
     description: >-
-      Keeps a log of logins, uses of administrator rights and what AppArmor
-      refused.
-    packages: ["@core/audit", "@core/audit:rules"]
+      Keeps a log of logins, uses of administrator rights, changes to
+      accounts and what AppArmor refused.
+    packages: ["@main/parlex/hardening:audit"]
     services: [auditd.service]
     # The server has it.
     profiles: [minimal, development, plasma, gnome]
+  - name: notify
+    title: Security notifications
+    description: >-
+      Shows on the desktop when a program was refused something, a service
+      failed or a security check found something. Now and then one that does
+      not matter.
+    packages: ["@main/parlex/hardening:notify"]
+    profiles: [plasma, gnome]
+  - name: checkup
+    title: Weekly security check
+    description: >-
+      Looks for files everyone can change, accounts without a password,
+      known vulnerabilities and other mistakes. What it finds is in the
+      system's log.
+    packages: ["@main/parlex/hardening:checkup"]
+    services: [parlex-checkup.timer]
 
 # What passwords should be: the installers warn about one that is not, and
 # take it all the same.
