@@ -1147,64 +1147,6 @@ pub fn archive_detected_deps(
         .find_map(|key| manifest.mappings.get(*key)?.detected_deps.clone())
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::{
-        persist_rebuilt_archive, sidecar_signature,
-        validate_signature_requirements
-    };
-
-    #[test]
-    fn a_detached_signature_sits_next_to_its_archive() {
-        assert_eq!(
-            sidecar_signature(Path::new("/media/usb/archives/a-1-1.zpa")),
-            Path::new("/media/usb/archives/a-1-1.zpa.sig")
-        );
-    }
-
-    #[test]
-    fn signature_enforcement_requires_a_signature_url() {
-        assert!(validate_signature_requirements(true, false, true).is_err());
-    }
-
-    #[test]
-    fn signature_enforcement_requires_trusted_keys() {
-        assert!(validate_signature_requirements(true, true, false).is_err());
-    }
-
-    #[test]
-    fn disabled_signature_enforcement_allows_missing_metadata() {
-        assert!(validate_signature_requirements(false, false, false).is_ok());
-    }
-
-    #[test]
-    fn persist_rebuilt_archive_moves_content_to_target() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let src = dir.path().join("rebuilt-1.6.3.zpa");
-        let dst = dir.path().join("zbsdiff-1.6.3-linux-amd64.zpa");
-        std::fs::write(&src, b"rebuilt-archive-bytes").expect("write src");
-        persist_rebuilt_archive(&src, &dst).expect("persist");
-        assert!(!src.exists(), "source should be moved away");
-        assert_eq!(
-            std::fs::read(&dst).expect("read dst"),
-            b"rebuilt-archive-bytes"
-        );
-    }
-
-    #[test]
-    fn persist_rebuilt_archive_overwrites_stale_target() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let src = dir.path().join("rebuilt-1.6.3.zpa");
-        let dst = dir.path().join("zbsdiff-1.6.3-linux-amd64.zpa");
-        std::fs::write(&src, b"new-bytes").expect("write src");
-        std::fs::write(&dst, b"stale-bytes").expect("write dst");
-        persist_rebuilt_archive(&src, &dst).expect("persist");
-        assert_eq!(std::fs::read(&dst).expect("read dst"), b"new-bytes");
-    }
-}
-
 /// Information about a package that has been prepared for installation.
 #[derive(Clone)]
 pub struct PreparedNode {
@@ -2161,4 +2103,62 @@ pub fn install_node(
     let prepared =
         prepare_node(node, action, m, build_type, verbose, force_redownload)?;
     install_prepared_node(node, &prepared, m, yes, record, link_bins, verbose)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{
+        persist_rebuilt_archive, sidecar_signature,
+        validate_signature_requirements
+    };
+
+    #[test]
+    fn a_detached_signature_sits_next_to_its_archive() {
+        assert_eq!(
+            sidecar_signature(Path::new("/media/usb/archives/a-1-1.zpa")),
+            Path::new("/media/usb/archives/a-1-1.zpa.sig")
+        );
+    }
+
+    #[test]
+    fn signature_enforcement_requires_a_signature_url() {
+        assert!(validate_signature_requirements(true, false, true).is_err());
+    }
+
+    #[test]
+    fn signature_enforcement_requires_trusted_keys() {
+        assert!(validate_signature_requirements(true, true, false).is_err());
+    }
+
+    #[test]
+    fn disabled_signature_enforcement_allows_missing_metadata() {
+        assert!(validate_signature_requirements(false, false, false).is_ok());
+    }
+
+    #[test]
+    fn persist_rebuilt_archive_moves_content_to_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("rebuilt-1.6.3.zpa");
+        let dst = dir.path().join("zbsdiff-1.6.3-linux-amd64.zpa");
+        std::fs::write(&src, b"rebuilt-archive-bytes").expect("write src");
+        persist_rebuilt_archive(&src, &dst).expect("persist");
+        assert!(!src.exists(), "source should be moved away");
+        assert_eq!(
+            std::fs::read(&dst).expect("read dst"),
+            b"rebuilt-archive-bytes"
+        );
+    }
+
+    #[test]
+    fn persist_rebuilt_archive_overwrites_stale_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("rebuilt-1.6.3.zpa");
+        let dst = dir.path().join("zbsdiff-1.6.3-linux-amd64.zpa");
+        std::fs::write(&src, b"new-bytes").expect("write src");
+        std::fs::write(&dst, b"stale-bytes").expect("write dst");
+        persist_rebuilt_archive(&src, &dst).expect("persist");
+        assert_eq!(std::fs::read(&dst).expect("read dst"), b"new-bytes");
+    }
 }
