@@ -3133,7 +3133,9 @@ mod tests {
             git(&origin, 1_000_000, &["add", "a"]);
             git(&origin, 1_000_000, &["commit", "-qm", "one"]);
             let url = format!("file://{}", origin.display());
-            sync(&url, &copy).expect("clone");
+            // With git, as libgit2 makes no shallow clone from a local path.
+            let copied = copy.to_str().expect("a path in UTF-8");
+            git(dir.path(), 1_000_000, &["clone", "-q", &url, copied]);
             assert_eq!(read(), "one");
 
             write("two");
