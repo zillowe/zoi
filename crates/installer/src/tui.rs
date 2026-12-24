@@ -760,8 +760,8 @@ enum Item {
     Bootloader,
     /// UEFI Secure Boot (when the distribution supports it).
     SecureBoot,
-    /// `AppArmor` (when the distribution packages it).
-    AppArmor,
+    /// `SELinux` or `AppArmor` (when the distribution packages one).
+    AccessControl,
     /// Privacy and security options (when the distribution has some).
     Hardening,
     /// Kernel (when the distribution offers several).
@@ -1097,7 +1097,7 @@ impl Guided<'_> {
             Item::Swap,
             Item::Bootloader,
             Item::SecureBoot,
-            Item::AppArmor,
+            Item::AccessControl,
             Item::Hardening,
             Item::Kernel,
             Item::Hostname,
@@ -1138,8 +1138,8 @@ impl Guided<'_> {
         if !self.config.users.is_empty() {
             items.retain(|i| *i != Item::FirstBootUser);
         }
-        if !self.distro.features.contains_key("apparmor") {
-            items.retain(|i| *i != Item::AppArmor);
+        if self.distro.access_controls().is_empty() {
+            items.retain(|i| *i != Item::AccessControl);
         }
         if self.distro.hardening.is_empty() {
             items.retain(|i| *i != Item::Hardening);
@@ -1297,14 +1297,9 @@ impl Guided<'_> {
                 .summary()
                 .to_string()
             ),
-            Item::AppArmor => (
-                "AppArmor",
-                if c.apparmor_enabled(self.distro) {
-                    "enforced"
-                } else {
-                    "off"
-                }
-                .to_string()
+            Item::AccessControl => (
+                "Access control",
+                c.access_control(self.distro).label().to_string()
             ),
             Item::Hardening => (
                 "Privacy and security",
@@ -1700,12 +1695,29 @@ impl Guided<'_> {
                 }
             }
             Item::SecureBoot => self.edit_secure_boot(screen)?,
-            Item::AppArmor => {
-                self.config.apparmor = Some(confirm(
+            Item::AccessControl => {
+                let offered = self.distro.access_controls();
+                let options: Vec<String> =
+                    offered.iter().map(|c| c.label().to_string()).collect();
+                let details: Vec<String> = offered
+                    .iter()
+                    .map(|c| {
+                        crate::config::access_control_help(*c).to_string()
+                    })
+                    .collect();
+                let current = self.config.access_control(self.distro);
+                if let Some(picked) = select_explained(
                     screen,
-                    "Enforce AppArmor (programs with a profile are confined \
-                     to what it allows)?"
-                )?);
+                    "What confines programs",
+                    "",
+                    &options,
+                    &details,
+                    offered.iter().position(|c| *c == current).unwrap_or(0)
+                )?
+                .and_then(|i| offered.get(i))
+                {
+                    self.config.access_control = Some(*picked);
+                }
             }
             Item::Hardening => {
                 let mut current = 0;

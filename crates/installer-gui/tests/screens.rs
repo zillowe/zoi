@@ -511,7 +511,7 @@ fn run(dir: PathBuf) {
         ("19-encryption", Page::Encryption),
         ("20-swap", Page::Swap),
         ("21-bootloader", Page::Bootloader),
-        ("22-apparmor", Page::AppArmor),
+        ("22-access-control", Page::AccessControl),
         ("22b-hardening", Page::Hardening),
         ("23-root", Page::Root)
     ];

@@ -1,4 +1,4 @@
-//! System: swap, the bootloader, Secure Boot, `AppArmor`, and the network
+//! System: swap, the bootloader, Secure Boot, access control, and the network
 //! and host name.
 
 use gpui_kit::prelude::*;
@@ -564,52 +564,40 @@ impl Installer {
                     .child(column().mt(px(14.)).gap(px(8.)).children(cards))
                     .into_any_element()
             }
-            Page::AppArmor => {
-                let on = draft.config.apparmor_enabled(self.distro());
+            Page::AccessControl => {
+                let current = draft.config.access_control(self.distro());
+                let cards: Vec<AnyElement> = self
+                    .distro()
+                    .access_controls()
+                    .into_iter()
+                    .map(|choice| {
+                        radio_card(
+                            gpui_kit::SharedString::from(format!(
+                                "access-control-{}",
+                                choice.name()
+                            )),
+                            choice.label(),
+                            zoios_installer::config::access_control_help(
+                                choice
+                            ),
+                            choice == current
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.change_draft(
+                                |d| d.config.access_control = Some(choice),
+                                cx
+                            );
+                        }))
+                        .into_any_element()
+                    })
+                    .collect();
                 column()
                     .child(Self::heading(
-                        "AppArmor",
-                        "Confines programs to what their profiles allow."
+                        "Access control",
+                        "Limits what programs can reach, even when someone \
+                         breaks into one."
                     ))
-                    .child(
-                        column()
-                            .mt(px(18.))
-                            .gap(px(8.))
-                            .child(
-                                radio_card(
-                                    "apparmor-on",
-                                    "Enforce AppArmor",
-                                    "Programs with a profile are confined to \
-                                     what it allows; lockdown when Secure \
-                                     Boot is on.",
-                                    on
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.change_draft(
-                                            |d| d.config.apparmor = Some(true),
-                                            cx
-                                        );
-                                    })
-                                )
-                            )
-                            .child(
-                                radio_card(
-                                    "apparmor-off",
-                                    "Off",
-                                    "Programs are not confined.",
-                                    !on
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.change_draft(
-                                            |d| d.config.apparmor = Some(false),
-                                            cx
-                                        );
-                                    })
-                                )
-                            )
-                    )
+                    .child(column().mt(px(18.)).gap(px(8.)).children(cards))
                     .into_any_element()
             }
             Page::Hardening => self.render_hardening(cx),

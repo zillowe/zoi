@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use zoi_core::types::SnapshotPolicy;
+use zoi_system::config::AccessControl;
 
 use crate::config::{
     CONFIG_FILE, Credentials, DiskConfig, Filesystem, Firewall, InstallConfig,
@@ -709,34 +710,74 @@ fn set_up_disks(
     }
 }
 
-/// When `AppArmor` is on only by default (the distribution's `apparmor`
-/// feature, not asked for in the configuration), checks that its packages
-/// can be installed: from the synced registries, or the offline package
-/// set. If one cannot (a registry that does not carry it yet), returns a
-/// copy of `config` with `AppArmor` off, after a note; `None` otherwise. An
-/// installation never fails over a default.
-fn defaulted_apparmor_checked(
+/// When `SELinux` (or `AppArmor`) is on only by default, not asked for in the
+/// configuration, checks that its packages can be installed: from the synced
+/// registries, or the offline package set. If one cannot (a registry that
+/// does not carry it yet), returns a copy of `config` with the next choice
+/// that can, after a note; `None` otherwise. An installation never fails
+/// over a default.
+fn defaulted_access_control_checked(
     runner: &mut Runner,
     distro: &Distro,
     config: &InstallConfig,
     zoi: &str,
     offline: Option<&str>
 ) -> Option<InstallConfig> {
-    if config.apparmor.is_some() || runner.dry_run() {
+    if config.chosen_access_control().is_some() || runner.dry_run() {
         return None;
     }
-    let packages = distro.feature("apparmor");
-    let missing = packages
-        .iter()
-        .find(|p| !package_available(zoi, p, offline))?;
-    runner.note(&format!(
-        "AppArmor is left off: {missing} is not in the package registries; \
-         turn it on later with security({{ apparmor = true }}) in \
-         /etc/zoi/system.lua"
-    ));
-    let mut off = config.clone();
-    off.apparmor = Some(false);
-    Some(off)
+    let mut replaced = false;
+    for choice in distro.access_controls() {
+        let packages = distro.feature(choice.name());
+        let missing = packages
+            .iter()
+            .find(|p| !package_available(zoi, p, offline));
+        let Some(missing) = missing else {
+            return replaced.then(|| {
+                let mut config = config.clone();
+                config.access_control = Some(choice);
+                config
+            });
+        };
+        runner.note(&format!(
+            "{} is left off: {missing} is not in the package registries; turn \
+             it on later with security({{ access_control = \"{}\" }}) in \
+             /etc/zoi/system.lua",
+            choice.label(),
+            choice.name()
+        ));
+        replaced = true;
+    }
+    None
+}
+
+/// Gives every file of the new system its `SELinux` label, when it starts
+/// with `SELinux`: also those written after its packages were installed. If
+/// that fails, its first start does it.
+fn label_files(
+    runner: &mut Runner,
+    distro: &Distro,
+    config: &InstallConfig,
+    target: &Path
+) {
+    if config.access_control(distro) != AccessControl::Selinux {
+        return;
+    }
+    runner.stage("Labelling the files for SELinux");
+    if runner.dry_run() {
+        return;
+    }
+    if let Err(e) = zoi_system::security::label_every_file(target) {
+        runner.note(&format!(
+            "{e:#}. The first start of the new system labels them, and starts \
+             it once more"
+        ));
+        if let Err(e) =
+            runner.write(&in_target(target, "/.autorelabel"), "", 0o644)
+        {
+            runner.note(&format!("{e:#}"));
+        }
+    }
 }
 
 /// Whether `package` (`@repo/name`, or `@repo/name:sub`) can be installed:
@@ -873,7 +914,7 @@ fn install_steps(
         runner.run(zoi, &["sync"])?;
         None
     };
-    let checked = defaulted_apparmor_checked(
+    let checked = defaulted_access_control_checked(
         runner,
         distro,
         config,
@@ -998,7 +1039,7 @@ fn install_steps(
         config.secure_boot.as_ref()
     )?;
     // The kernel command line as the installed system's pipeline makes it:
-    // with the security({...}) parameters (AppArmor, lockdown).
+    // with the security({...}) parameters (SELinux, lockdown).
     let cmdline = if runner.dry_run() {
         extras.kernel_params.clone()
     } else {
@@ -1038,6 +1079,7 @@ fn install_steps(
         let to = in_target(&target, "/var/log/zoios-installer/install.log");
         runner.copy(&log, &to)?;
     }
+    label_files(runner, distro, config, &target);
     runner.stage(&format!("{} is installed", distro.name));
     Ok(recovery_key)
 }

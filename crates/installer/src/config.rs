@@ -12,6 +12,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use zoi_core::types::SnapshotPolicy;
+use zoi_system::config::AccessControl;
 use zoi_system::dns::Dns;
 
 use crate::distro::Distro;
@@ -180,8 +181,11 @@ pub struct InstallConfig {
     /// certificate's private key (see [`crate::recovery::escrow`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_key_certificate: Option<String>,
-    /// Enforce `AppArmor`. Unset: on when the distribution has the
-    /// `apparmor` feature.
+    /// What confines programs. Unset: `SELinux`, or else `AppArmor`, when
+    /// the distribution has the feature of that name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_control: Option<AccessControl>,
+    /// `AppArmor` on or off: `access_control` before Zoi 1.40, which wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apparmor: Option<bool>,
     /// The firewall guarding the new system.
@@ -1440,6 +1444,7 @@ impl InstallConfig {
             firewall: Firewall::default(),
             recovery_key: false,
             recovery_key_certificate: None,
+            access_control: None,
             apparmor: None
         }
     }
@@ -1515,12 +1520,31 @@ impl InstallConfig {
         }
     }
 
-    /// Whether the installed system enforces `AppArmor`: as configured,
-    /// else when `distro` has the `apparmor` feature.
+    /// The access control asked for, if any.
     #[must_use]
-    pub fn apparmor_enabled(&self, distro: &Distro) -> bool {
-        self.apparmor
-            .unwrap_or_else(|| distro.features.contains_key("apparmor"))
+    pub fn chosen_access_control(&self) -> Option<AccessControl> {
+        self.access_control.or_else(|| {
+            self.apparmor.map(|on| {
+                if on {
+                    AccessControl::Apparmor
+                } else {
+                    AccessControl::Off
+                }
+            })
+        })
+    }
+
+    /// What confines programs in the installed system: as configured, else
+    /// the first that `distro` has.
+    #[must_use]
+    pub fn access_control(&self, distro: &Distro) -> AccessControl {
+        self.chosen_access_control().unwrap_or_else(|| {
+            distro
+                .access_controls()
+                .first()
+                .copied()
+                .unwrap_or(AccessControl::Off)
+        })
     }
 
     /// Who answers the installed system's DNS queries: as configured, else
@@ -1786,13 +1810,15 @@ impl InstallConfig {
                 ));
             }
         }
-        if self.apparmor == Some(true)
-            && !distro.features.contains_key("apparmor")
+        if let Some(chosen) = self.chosen_access_control()
+            && chosen != AccessControl::Off
+            && !distro.features.contains_key(chosen.name())
         {
             problems.push(format!(
-                "{} does not package AppArmor (its definition has no \
-                 'apparmor' feature)",
-                distro.name
+                "{} does not package {} (its definition has no '{}' feature)",
+                distro.name,
+                chosen.label(),
+                chosen.name()
             ));
         }
         if self.hibernate && self.swap == Swap::None {
@@ -2267,6 +2293,25 @@ pub fn valid_username(name: &str) -> bool {
         })
 }
 
+/// What the installers say about an access control.
+#[must_use]
+pub fn access_control_help(choice: AccessControl) -> &'static str {
+    match choice {
+        AccessControl::Selinux => {
+            "Every service can only reach the files and ports made for it. The \
+             most thorough, as on Fedora and Android; your own programs are \
+             not limited."
+        }
+        AccessControl::Apparmor => {
+            "Programs that have a profile are limited to what it lists, as on \
+             Ubuntu. Simpler to change, and covers fewer programs."
+        }
+        AccessControl::Off => {
+            "A service someone breaks into can do everything its user can."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2471,11 +2516,11 @@ mod tests {
     }
 
     #[test]
-    fn secure_boot_and_apparmor_are_read_and_checked() {
+    fn secure_boot_and_access_control_are_read_and_checked() {
         let mut distro = Distro::builtin().expect("distro");
         let (mut config, credentials) = complete(&distro);
         assert_eq!(config.secure_boot, None);
-        assert!(config.apparmor_enabled(&distro), "Parlex enforces AppArmor");
+        assert_eq!(config.access_control(&distro), AccessControl::Selinux);
         let read: InstallConfig = serde_json::from_str(
             r#"{"hostname": "h", "timezone": "UTC", "locale": "C.UTF-8",
                 "keymap": "us", "profile": "minimal",
@@ -2489,13 +2534,21 @@ mod tests {
                 microsoft: false
             })
         );
-        assert!(!read.apparmor_enabled(&distro));
+        assert_eq!(read.access_control(&distro), AccessControl::Off);
+        let read: InstallConfig = serde_json::from_str(
+            r#"{"hostname": "h", "timezone": "UTC", "locale": "C.UTF-8",
+                "keymap": "us", "profile": "minimal",
+                "access_control": "apparmor"}"#
+        )
+        .expect("parses");
+        assert_eq!(read.access_control(&distro), AccessControl::Apparmor);
         config.secure_boot = Some(SecureBootSetup::default());
         let all = config.problems(&credentials, &distro, false).join("\n");
         assert!(all.contains("Secure Boot needs a machine started"), "{all}");
         distro.features.remove("secureboot");
         distro.features.remove("apparmor");
-        config.apparmor = Some(true);
+        assert_eq!(config.access_control(&distro), AccessControl::Selinux);
+        config.access_control = Some(AccessControl::Apparmor);
         let all = config.problems(&credentials, &distro, true).join("\n");
         assert!(all.contains("does not support Secure Boot"), "{all}");
         assert!(all.contains("does not package AppArmor"), "{all}");

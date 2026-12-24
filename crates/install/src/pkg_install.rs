@@ -12,8 +12,8 @@ use walkdir::WalkDir;
 use zoi_core::hash::{
     HashAlgorithm, calculate_file_hash, calculate_reader_hash
 };
-use zoi_core::types;
 use zoi_core::utils::{self, copy_dir_all};
+use zoi_core::{selinux, types};
 use zoi_db as db;
 use zoi_resolver::local;
 use zstd::stream::read::Decoder as ZstdDecoder;
@@ -1695,6 +1695,7 @@ fn place_symlink(
         .make_in(&parent, |path| utils::symlink_file(target, path))?
         .into_temp_path();
     if !in_store {
+        selinux::label_as(&temp, dest);
         changes.before_write(dest);
     }
     persist(temp, dest)
@@ -1711,6 +1712,7 @@ fn place_tree(
 ) -> Result<()> {
     if fs::symlink_metadata(root).is_err() {
         fs::create_dir_all(root)?;
+        selinux::label(root);
         changes.created_dir(root);
     }
     for entry in fs::read_dir(src)? {
@@ -1734,6 +1736,7 @@ fn place_tree(
                 let _ =
                     file.set_times(fs::FileTimes::new().set_modified(mtime));
             }
+            selinux::label_as(&temp, &dest);
             changes.before_write(&dest);
             persist(temp, &dest)?;
         }
@@ -1893,6 +1896,7 @@ fn place_pool_object(
     {
         apply_owner_and_mode(&temp, placement)?;
         if !placement.in_store {
+            selinux::label_as(&temp, target);
             ctx.changes.before_write(target);
         }
         persist(temp, target)?;
@@ -2331,6 +2335,7 @@ fn extract_pooled_zpa(
         let existed = fs::symlink_metadata(&dest_path).is_ok();
         fs::create_dir_all(&dest_path)?;
         if !existed && !mapped_dir.path.starts_with("${pkgstore}") {
+            selinux::label(&dest_path);
             changes.created_dir(&dest_path);
         }
 

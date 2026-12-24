@@ -296,7 +296,7 @@ pub fn system_lua() -> Value {
             "timeout": 3,
             "uki": true
         },
-        "security": {"apparmor": true, "lockdown": "auto"},
+        "security": {"access_control": "selinux", "lockdown": "auto"},
         "users": {
             "ada": {
                 "full_name": "Ada Lovelace",

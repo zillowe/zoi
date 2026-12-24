@@ -17,7 +17,7 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 use colored::Colorize;
 
-use crate::config::{KeyboardConfig, SystemConfig};
+use crate::config::{AccessControl, KeyboardConfig, SystemConfig};
 use crate::dns::{DNS_FILE, Dns, DnsSetting};
 
 /// First line of a block Zoi manages inside a shared file.
@@ -250,7 +250,7 @@ pub fn apply_settings(
     if let Some(setting) = &system.dns {
         check(apply_dns(&mut w, setting, &mut services));
     }
-    apparmor_service(&mut w, config, &mut services);
+    access_control_service(&mut w, config, &mut services);
     for (name, service) in &config.services {
         services.insert(name.clone(), service.enable);
     }
@@ -328,30 +328,21 @@ fn ntp_services(root: &Path, ntp: bool, services: &mut BTreeMap<String, bool>) {
 
 /// Adds `apparmor.service` to `services` as `security({...})` asks (see
 /// [`crate::security`]): enabled when `AppArmor` is on, so its profiles are
-/// loaded at boot, and disabled when it is turned off. `AppArmor` on
-/// without the service installed is a warning naming the package.
-fn apparmor_service(
+/// loaded at boot, and disabled when something else is asked for. `AppArmor`
+/// without the service, or `SELinux` without a policy, is a warning naming
+/// the package.
+fn access_control_service(
     w: &mut Writer,
     config: &SystemConfig,
     services: &mut BTreeMap<String, bool>
 ) {
     let security = config.security.as_ref();
-    let installed = [
-        "usr/lib/systemd/system",
-        "etc/systemd/system",
-        "lib/systemd/system"
-    ]
-    .iter()
-    .any(|dir| {
-        w.root
-            .join(dir)
-            .join(crate::security::APPARMOR_SERVICE)
-            .is_file()
-    });
-    if crate::security::apparmor_enabled(w.root, security) {
+    let service = crate::security::APPARMOR_SERVICE.to_string();
+    let installed = crate::security::has_apparmor(w.root);
+    let chosen = crate::security::access_control(w.root, security);
+    if chosen == Some(AccessControl::Apparmor) {
         if installed {
-            services
-                .insert(crate::security::APPARMOR_SERVICE.to_string(), true);
+            services.insert(service, true);
         } else {
             w.warn(
                 "AppArmor is on (security({...})), but apparmor.service is \
@@ -360,8 +351,20 @@ fn apparmor_service(
                     .to_string()
             );
         }
-    } else if installed && security.and_then(|s| s.apparmor) == Some(false) {
-        services.insert(crate::security::APPARMOR_SERVICE.to_string(), false);
+        return;
+    }
+    if chosen == Some(AccessControl::Selinux)
+        && zoi_core::selinux::file_contexts(w.root).is_none()
+    {
+        w.warn(
+            "SELinux is on (security({...})), but it has no policy, or \
+             /etc/selinux/config turns it off: add the selinux-policy package \
+             to packages({...})"
+                .to_string()
+        );
+    }
+    if installed && chosen.is_some() {
+        services.insert(service, false);
     }
 }
 
@@ -531,6 +534,7 @@ impl Writer<'_> {
             }
             fs::write(&path, content)
                 .with_context(|| format!("Failed to write {guest}"))?;
+            zoi_core::selinux::label(&path);
         }
         self.report.changed(guest);
         Ok(())
@@ -552,6 +556,7 @@ impl Writer<'_> {
             }
             make_symlink(target, &path)
                 .with_context(|| format!("Failed to link {guest}"))?;
+            zoi_core::selinux::label(&path);
         }
         self.report.changed(guest);
         Ok(())

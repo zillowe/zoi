@@ -1,22 +1,22 @@
-//! The `security({...})` block of `system.lua`: `AppArmor` and kernel
-//! lockdown, which reach the kernel command line and the services.
+//! The `security({...})` block of `system.lua`: `SELinux` or `AppArmor`, and
+//! kernel lockdown, which reach the kernel command line and the services.
 //!
 //! ```lua
 //! security({
-//!     apparmor = true,       -- unset: on for Parlex Linux, off elsewhere
-//!     lockdown = "auto",     -- "off", "integrity", "confidentiality"
+//!     access_control = "selinux", -- "apparmor", "none"
+//!     lockdown = "auto",          -- "off", "integrity", "confidentiality"
 //! })
 //! ```
 //!
-//! `AppArmor` on puts `lsm=` with `apparmor` on the command line
-//! ([`LSM_WITH_APPARMOR`]) and enables `apparmor.service` (which loads the
-//! profiles); off puts `apparmor=0` there and disables the service. The
-//! explicit `lsm=` list is used rather than the kernel's built-in
-//! `CONFIG_LSM`: it turns `AppArmor` on with any kernel that has it built
-//! in (Arch's configuration, for one, leaves it out of `CONFIG_LSM`), and
-//! names the kernel does not know are skipped, so it is harmless with a
-//! kernel built without one of them. Parameters already in `kernel_params`
-//! win: an `lsm=`, `apparmor=` or `lockdown=` there is never doubled.
+//! `SELinux` and `AppArmor` are chosen with an explicit `lsm=` list on the
+//! command line ([`LSM_WITH_SELINUX`], [`LSM_WITH_APPARMOR`]) rather than
+//! the kernel's built-in `CONFIG_LSM`: it turns the one asked for on with
+//! any kernel that has it built in, and names the kernel does not know are
+//! skipped. `AppArmor` also needs `apparmor.service`, which loads its
+//! profiles; `SELinux`'s policy is loaded by systemd, and every file needs a
+//! label ([`prepare_selinux`]). `"none"` puts `apparmor=0 selinux=0` there.
+//! Parameters already in `kernel_params` win: an `lsm=`, `apparmor=`,
+//! `selinux=` or `lockdown=` there is never doubled.
 //!
 //! `lockdown = "auto"` is `lockdown=integrity` exactly when Secure Boot is
 //! enforced for the system ([`crate::secure_boot::Policy::enforced`]);
@@ -24,27 +24,49 @@
 //! cannot undo. Lockdown disables hibernation.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use crate::config::{Lockdown, SecurityConfig, SystemConfig};
+use anyhow::{Context, Result, anyhow};
+use zoi_core::selinux;
 
-/// The LSMs, in order, when `AppArmor` is on: the kernel's usual stack
-/// with `AppArmor` as the one major (exclusive) LSM.
+use crate::config::{AccessControl, Lockdown, SecurityConfig, SystemConfig};
+
+/// The LSMs, in order, when `SELinux` is on: the kernel's usual stack with
+/// it as the one major (exclusive) LSM.
+pub const LSM_WITH_SELINUX: &str =
+    "landlock,lockdown,yama,integrity,selinux,bpf";
+
+/// The LSMs, in order, when `AppArmor` is on.
 pub const LSM_WITH_APPARMOR: &str =
     "landlock,lockdown,yama,integrity,apparmor,bpf";
 
 /// The unit loading the `AppArmor` profiles at boot.
 pub const APPARMOR_SERVICE: &str = "apparmor.service";
 
-/// Whether `AppArmor` is on by default in the system under `root`: on
-/// Parlex Linux (`ID` or `ID_LIKE` in its `os-release` name `parlex`),
-/// where it is the distribution's policy, and off elsewhere.
-#[must_use]
-pub fn apparmor_default(root: &Path) -> bool {
+/// The file, relative to the system root, that has the next start with
+/// `SELinux` label every file.
+const AUTORELABEL: &str = ".autorelabel";
+
+/// Whether the system under `root` is Parlex Linux (`ID` or `ID_LIKE` in its
+/// `os-release` name `parlex`).
+fn is_parlex(root: &Path) -> bool {
     ["etc/os-release", "usr/lib/os-release"]
         .iter()
         .find_map(|path| fs::read_to_string(root.join(path)).ok())
         .is_some_and(|text| os_release_is_parlex(&text))
+}
+
+/// Whether `apparmor.service` is installed under `root`.
+#[must_use]
+pub fn has_apparmor(root: &Path) -> bool {
+    [
+        "usr/lib/systemd/system",
+        "etc/systemd/system",
+        "lib/systemd/system"
+    ]
+    .iter()
+    .any(|dir| root.join(dir).join(APPARMOR_SERVICE).is_file())
 }
 
 /// Whether an `os-release` text describes Parlex Linux or a derivative.
@@ -62,16 +84,34 @@ fn os_release_is_parlex(text: &str) -> bool {
     })
 }
 
-/// Whether `AppArmor` is on for the system under `root` configured with
-/// `security`.
+/// What confines programs in the system under `root` configured with
+/// `security`. `None` when nothing is asked for and the distribution is not
+/// Parlex Linux, whose default is `SELinux` (`AppArmor` on a system that has
+/// only that installed).
 #[must_use]
-pub fn apparmor_enabled(
+pub fn access_control(
     root: &Path,
     security: Option<&SecurityConfig>
-) -> bool {
+) -> Option<AccessControl> {
+    let old = |on| {
+        if on {
+            AccessControl::Apparmor
+        } else {
+            AccessControl::Off
+        }
+    };
     security
-        .and_then(|s| s.apparmor)
-        .unwrap_or_else(|| apparmor_default(root))
+        .and_then(|s| s.access_control.or_else(|| s.apparmor.map(old)))
+        .or_else(|| {
+            is_parlex(root).then(|| {
+                if selinux::file_contexts(root).is_none() && has_apparmor(root)
+                {
+                    AccessControl::Apparmor
+                } else {
+                    AccessControl::Selinux
+                }
+            })
+        })
 }
 
 /// The `lockdown=` mode for `setting`, given whether the boot chain is
@@ -103,17 +143,33 @@ fn has_param(cmdline: &str, key: &str) -> bool {
 #[must_use]
 pub fn kernel_cmdline(
     user: &str,
-    apparmor: bool,
+    access_control: Option<AccessControl>,
     lockdown: Option<&str>
 ) -> String {
     let mut params: Vec<String> =
         user.split_whitespace().map(str::to_string).collect();
-    if apparmor {
-        if !has_param(user, "lsm") && !has_param(user, "security") {
-            params.push(format!("lsm={LSM_WITH_APPARMOR}"));
+    let lsm_chosen = has_param(user, "lsm");
+    let mut lsm = |list: &str| {
+        if !lsm_chosen && !has_param(user, "security") {
+            params.push(format!("lsm={list}"));
         }
-    } else if !has_param(user, "apparmor") && !has_param(user, "lsm") {
-        params.push("apparmor=0".to_string());
+    };
+    match access_control {
+        Some(AccessControl::Selinux) => lsm(LSM_WITH_SELINUX),
+        Some(AccessControl::Apparmor) => lsm(LSM_WITH_APPARMOR),
+        off => {
+            // Unset leaves SELinux as the distribution has it.
+            let keys: &[&str] = if off.is_some() {
+                &["apparmor", "selinux"]
+            } else {
+                &["apparmor"]
+            };
+            for key in keys {
+                if !lsm_chosen && !has_param(user, key) {
+                    params.push(format!("{key}=0"));
+                }
+            }
+        }
     }
     if let Some(mode) = lockdown
         && !has_param(user, "lockdown")
@@ -135,12 +191,154 @@ pub fn cmdline_for(root: &Path, config: &SystemConfig) -> String {
         crate::secure_boot::Policy::for_root(root, config.secure_boot.as_ref());
     kernel_cmdline(
         user,
-        apparmor_enabled(root, security),
+        access_control(root, security),
         lockdown_mode(
             security.and_then(|s| s.lockdown).unwrap_or_default(),
             policy.enforced
         )
     )
+}
+
+/// Gets the system under `root` ready to start with `SELinux`, when `config`
+/// has it on and its policy is installed: gives every file its label.
+///
+/// The running system needs this only when it does not run with `SELinux`
+/// yet; what is written until it starts with it is labelled at that start,
+/// which then starts it once more. Returns what to tell the user, if
+/// anything.
+///
+/// # Errors
+///
+/// Returns an error if files could not be labelled. The next start then
+/// labels them.
+pub fn prepare_selinux(
+    root: &Path,
+    config: &SystemConfig
+) -> Result<Option<String>> {
+    let host = root == Path::new("/");
+    if access_control(root, config.security.as_ref())
+        != Some(AccessControl::Selinux)
+        || selinux::file_contexts(root).is_none()
+        || (host && (selinux::running() || in_container()))
+    {
+        return Ok(None);
+    }
+    let marker = root.join(AUTORELABEL);
+    if host {
+        if marker.exists() {
+            return Ok(None);
+        }
+        fs::write(&marker, "")
+            .with_context(|| format!("Failed to write {}", marker.display()))?;
+    }
+    if let Err(error) = label_every_file(root) {
+        if !host {
+            let _ = fs::write(&marker, "");
+        }
+        return Err(error);
+    }
+    Ok(host.then(|| {
+        "SELinux is on from the next start, which labels the files written \
+         until then and starts the computer once more"
+            .to_string()
+    }))
+}
+
+/// Whether Zoi runs in a container, whose kernel is not the system's own.
+fn in_container() -> bool {
+    std::env::var_os("container").is_some()
+        || [
+            "/run/.containerenv",
+            "/.dockerenv",
+            "/run/systemd/container"
+        ]
+        .iter()
+        .any(|path| Path::new(path).exists())
+}
+
+/// Gives every file of the system under `root` the label its policy has for
+/// it, with its own `setfiles`.
+///
+/// # Errors
+///
+/// Returns an error without a policy, when `setfiles` cannot be run, or when
+/// it could not label a file.
+pub fn label_every_file(root: &Path) -> Result<()> {
+    let contexts = selinux::file_contexts(root)
+        .ok_or_else(|| anyhow!("no SELinux policy is installed"))?;
+    let contexts = Path::new("/").join(contexts.strip_prefix(root)?);
+    let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    let listed =
+        fs::read_to_string(root.join("etc/selinux/fixfiles_exclude_dirs"))
+            .unwrap_or_default();
+
+    let mut command = if root == Path::new("/") {
+        Command::new("setfiles")
+    } else {
+        let mut command = Command::new("chroot");
+        command.arg(root).arg("setfiles");
+        command
+    };
+    command.args(["-F", "-T", "0"]);
+    for dir in unlabelled_mounts(root, &mounts)
+        .into_iter()
+        .chain(listed.lines().map(|line| PathBuf::from(line.trim())))
+    {
+        // setfiles refuses one that does not exist.
+        if dir.is_absolute()
+            && dir
+                .strip_prefix("/")
+                .is_ok_and(|below| root.join(below).is_dir())
+        {
+            command.arg("-e").arg(dir);
+        }
+    }
+    let output = command
+        .arg(contexts)
+        .arg("/")
+        .output()
+        .context("Failed to run setfiles")?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let errors = String::from_utf8_lossy(&output.stderr);
+    Err(anyhow!(
+        "Not every file could be labelled for SELinux: {}",
+        errors
+            .lines()
+            .rfind(|line| !line.trim().is_empty())
+            .unwrap_or("setfiles failed")
+    ))
+}
+
+/// The mount points in the system under `root`, as paths in it, whose
+/// filesystem keeps no labels (or gets them from the kernel), from a
+/// `/proc/mounts`: `setfiles` only tells them apart with `SELinux` running.
+fn unlabelled_mounts(root: &Path, mounts: &str) -> Vec<PathBuf> {
+    const LABELLED: &[&str] = &[
+        "bcachefs", "btrfs", "ext2", "ext3", "ext4", "f2fs", "jfs", "overlay",
+        "xfs", "zfs"
+    ];
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(1);
+            let (dir, kind) = (fields.next()?, fields.next()?);
+            let options = fields.next().unwrap_or_default();
+            let writable = options.split(',').any(|option| option == "rw");
+            if LABELLED.contains(&kind) && writable {
+                return None;
+            }
+            // As the kernel writes the characters it escapes.
+            let dir = dir
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\");
+            let below = Path::new(&dir).strip_prefix(root).ok()?;
+            (!below.as_os_str().is_empty()).then(|| Path::new("/").join(below))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -150,14 +348,22 @@ mod tests {
     #[test]
     fn apparmor_adds_the_lsm_list_and_lockdown() {
         assert_eq!(
-            kernel_cmdline("root=UUID=x rw", true, Some("integrity")),
+            kernel_cmdline(
+                "root=UUID=x rw",
+                Some(AccessControl::Apparmor),
+                Some("integrity")
+            ),
             "root=UUID=x rw lsm=landlock,lockdown,yama,integrity,apparmor,bpf \
              lockdown=integrity"
         );
-        assert_eq!(kernel_cmdline("", false, None), "apparmor=0");
+        assert_eq!(kernel_cmdline("", None, None), "apparmor=0");
         assert_eq!(
-            kernel_cmdline("  quiet  ", true, None),
-            format!("quiet lsm={LSM_WITH_APPARMOR}")
+            kernel_cmdline("", Some(AccessControl::Off), None),
+            "apparmor=0 selinux=0"
+        );
+        assert_eq!(
+            kernel_cmdline("  quiet  ", Some(AccessControl::Selinux), None),
+            "quiet lsm=landlock,lockdown,yama,integrity,selinux,bpf"
         );
     }
 
@@ -166,14 +372,21 @@ mod tests {
         assert_eq!(
             kernel_cmdline(
                 "lsm=landlock,apparmor lockdown=none",
-                true,
+                Some(AccessControl::Selinux),
                 Some("integrity")
             ),
             "lsm=landlock,apparmor lockdown=none"
         );
-        assert_eq!(kernel_cmdline("apparmor=1", false, None), "apparmor=1");
+        assert_eq!(kernel_cmdline("apparmor=1", None, None), "apparmor=1");
+        assert_eq!(
+            kernel_cmdline("lsm=landlock", Some(AccessControl::Off), None),
+            "lsm=landlock"
+        );
         // `lsmfoo=` is not `lsm=`.
-        assert!(kernel_cmdline("lsmfoo=1", true, None).contains(" lsm="));
+        assert!(
+            kernel_cmdline("lsmfoo=1", Some(AccessControl::Selinux), None)
+                .contains(" lsm=")
+        );
     }
 
     #[test]
@@ -199,7 +412,7 @@ mod tests {
             &path,
             r#"
 system({ kernel_params = "root=UUID=x rw" })
-security({ apparmor = true, lockdown = "auto" })
+security({ access_control = "apparmor", lockdown = "auto" })
 secure_boot({ enabled = true, keys = "/etc/keys", microsoft = false })
 "#
         )
@@ -228,29 +441,89 @@ secure_boot({ enabled = true, keys = "/etc/keys", microsoft = false })
         let config = crate::config::load_system_lua(&path).expect("parse");
         assert_eq!(
             cmdline_for(dir.path(), &config),
-            "apparmor=0 lockdown=confidentiality"
+            "apparmor=0 selinux=0 lockdown=confidentiality"
         );
+        fs::write(&path, "security({ access_control = \"none\" })\n")
+            .expect("write");
+        let config = crate::config::load_system_lua(&path).expect("parse");
+        assert_eq!(cmdline_for(dir.path(), &config), "apparmor=0 selinux=0");
+        fs::write(&path, "security({ access_control = \"smack\" })\n")
+            .expect("write");
+        assert!(crate::config::load_system_lua(&path).is_err());
         fs::write(&path, "security({ lockdown = \"sometimes\" })\n")
             .expect("write");
         assert!(crate::config::load_system_lua(&path).is_err());
     }
 
     #[test]
-    fn apparmor_is_on_by_default_on_parlex_only() {
+    fn selinux_is_the_default_on_parlex_only() {
         assert!(os_release_is_parlex("NAME=\"Parlex Linux\"\nID=parlex\n"));
         assert!(os_release_is_parlex("ID=\"parlex-gaming\"\nID_LIKE=parlex"));
         assert!(!os_release_is_parlex("ID=arch\nID_LIKE=\"archlinux\"\n"));
         let root = tempfile::tempdir().expect("tempdir");
-        assert!(!apparmor_default(root.path()));
-        fs::create_dir_all(root.path().join("usr/lib")).expect("mkdir");
+        assert_eq!(access_control(root.path(), None), None);
+        let units = root.path().join("usr/lib/systemd/system");
+        fs::create_dir_all(&units).expect("mkdir");
         fs::write(root.path().join("usr/lib/os-release"), "ID=parlex\n")
             .expect("write");
-        assert!(apparmor_default(root.path()));
-        let off = SecurityConfig {
+        assert_eq!(
+            access_control(root.path(), None),
+            Some(AccessControl::Selinux)
+        );
+        // A system from before it had SELinux keeps AppArmor.
+        fs::write(units.join(APPARMOR_SERVICE), "").expect("unit");
+        assert_eq!(
+            access_control(root.path(), None),
+            Some(AccessControl::Apparmor)
+        );
+        let mut asked = SecurityConfig {
             apparmor: Some(false),
-            lockdown: None
+            ..Default::default()
         };
-        assert!(!apparmor_enabled(root.path(), Some(&off)));
-        assert!(apparmor_enabled(root.path(), None));
+        assert_eq!(
+            access_control(root.path(), Some(&asked)),
+            Some(AccessControl::Off)
+        );
+        asked.access_control = Some(AccessControl::Selinux);
+        assert_eq!(
+            access_control(root.path(), Some(&asked)),
+            Some(AccessControl::Selinux)
+        );
+    }
+
+    #[test]
+    fn mounts_without_labels_are_left_out() {
+        let mounts = "/dev/sda2 /mnt btrfs rw,relatime 0 0\n/dev/sda2 \
+                      /mnt/home btrfs rw 0 0\n/dev/sda1 /mnt/boot vfat rw 0 \
+                      0\nproc /mnt/proc proc rw 0 0\n/dev/sr0 /mnt/a\\040disc \
+                      iso9660 ro 0 0\n/dev/sdb1 /mnt/old ext4 ro 0 0\nproc \
+                      /proc proc rw 0 0\n";
+        let found = |root: &str| {
+            unlabelled_mounts(Path::new(root), mounts)
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("/mnt"), ["/boot", "/proc", "/a disc", "/old"]);
+        assert!(found("/").contains(&"/mnt/proc".to_string()));
+        assert!(found("/").contains(&"/proc".to_string()));
+    }
+
+    #[test]
+    fn a_system_without_the_policy_is_not_labelled() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = SystemConfig {
+            security: Some(SecurityConfig {
+                access_control: Some(AccessControl::Selinux),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            prepare_selinux(root.path(), &config).expect("nothing to do"),
+            None
+        );
+        assert!(!root.path().join(AUTORELABEL).exists());
+        assert!(label_every_file(root.path()).is_err());
     }
 }

@@ -179,30 +179,48 @@ bootloader({
 
 ### `security(table)`
 
-Mandatory access control and kernel lockdown.
+Mandatory access control (what limits programs, even those running as root) and
+kernel lockdown.
 
-| Field      | Type      | Description                                                                                                                                                    |
-| :--------- | :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apparmor` | `boolean` | Enforce AppArmor. Optional: on for Parlex Linux (`ID=parlex` in `os-release`), off elsewhere.                                                                  |
-| `lockdown` | `string`  | `"auto"` (the default): `lockdown=integrity` when Secure Boot is enforced, nothing otherwise. `"off"`, `"integrity"` or `"confidentiality"` set it explicitly. |
+| Field            | Type      | Description                                                                                                                                                    |
+| :--------------- | :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `access_control` | `string`  | `"selinux"`, `"apparmor"` or `"none"` (since Zoi 1.40). Optional: `"selinux"` for Parlex Linux (`ID=parlex` in `os-release`), nothing elsewhere.               |
+| `apparmor`       | `boolean` | The setting before Zoi 1.40, still read when `access_control` is not there: `true` is `"apparmor"`, `false` is `"none"`.                                       |
+| `lockdown`       | `string`  | `"auto"` (the default): `lockdown=integrity` when Secure Boot is enforced, nothing otherwise. `"off"`, `"integrity"` or `"confidentiality"` set it explicitly. |
 
 ```lua
 security({
-    apparmor = true,
+    access_control = "selinux",
     lockdown = "auto",
 })
 ```
 
-With AppArmor on, the kernel command line gets
-`lsm=landlock,lockdown,yama,integrity,apparmor,bpf` and `apparmor.service`
-(which loads the profiles at boot) is enabled; the profiles come from packages
-(on Parlex, `@core/apparmor` and `@core/apparmor:profiles`), and applying a
-configuration with AppArmor on but without `apparmor.service` installed warns.
+The choice reaches the kernel command line, and is in use from the next start:
+
+| `access_control` | Kernel command line                                 | Needs, on Parlex                               |
+| :--------------- | :-------------------------------------------------- | :--------------------------------------------- |
+| `"selinux"`      | `lsm=landlock,lockdown,yama,integrity,selinux,bpf`  | `@core/selinux-policy`                         |
+| `"apparmor"`     | `lsm=landlock,lockdown,yama,integrity,apparmor,bpf` | `@core/apparmor` and `@core/apparmor:profiles` |
+| `"none"`         | `apparmor=0 selinux=0`                              |                                                |
+| not set          | `apparmor=0`, outside Parlex                        |                                                |
+
 The `lsm=` list is given explicitly rather than relying on the kernel's built-in
-`CONFIG_LSM`, so AppArmor is active with any kernel that has it built in (Arch's
-configuration, for one, does not list it); names a kernel does not know are
-skipped. With AppArmor off the command line gets `apparmor=0` and the service is
-disabled.
+`CONFIG_LSM`, so the choice works with any kernel that has it built in; names a
+kernel does not know are skipped. A Parlex system without the setting that has
+AppArmor installed and no SELinux policy keeps AppArmor. Applying a
+configuration whose packages are missing warns.
+
+**AppArmor** loads its profiles with `apparmor.service`, which is enabled with
+it and disabled with the other choices.
+
+**SELinux** loads its policy at boot, by `/etc/selinux/config`
+(`SELINUX=permissive` there only logs what would be refused). Every file needs
+a label, so `zoi system apply` that turns it on labels the whole system, which
+can take minutes, and leaves `/.autorelabel`: the next start labels what was
+written in the meantime and starts the computer once more. A system built with
+`zoi system distro build` is labelled at the end of the build. On a system with
+an SELinux policy, Zoi gives every file it installs or writes its label before
+it is put in place.
 
 Lockdown keeps root from changing the running kernel (`integrity`: no unsigned
 modules, no `/dev/mem`, no kexec of unsigned kernels, no hibernation) or also
@@ -211,7 +229,7 @@ Boot, which keeps the kernel and its command line from being replaced, so
 `"auto"` turns it on exactly when Secure Boot is enforced (see below).
 Hibernation does not work under lockdown.
 
-Parameters already in `kernel_params` win: an `lsm=`, `apparmor=` or
+Parameters already in `kernel_params` win: an `lsm=`, `apparmor=`, `selinux=` or
 `lockdown=` there is never doubled or overridden.
 
 ---

@@ -624,6 +624,7 @@ fn write_file(path: &Path, content: &str) -> Result<bool> {
     }
     fs::write(path, content)
         .with_context(|| format!("Failed to write {}", path.display()))?;
+    zoi_core::selinux::label(path);
     Ok(true)
 }
 
@@ -1059,6 +1060,8 @@ fn create_home(
             })?;
         chown_tree(&home_path, name, db)?;
     }
+
+    zoi_core::selinux::label_tree(&home_path);
 
     report.created_homes.push(home.to_string());
     Ok(())

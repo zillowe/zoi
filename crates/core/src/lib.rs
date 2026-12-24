@@ -46,6 +46,8 @@ pub mod pin;
 pub mod pkgdir;
 /// Transaction recording and playback.
 pub mod recorder;
+/// `SELinux` labels for installed files.
+pub mod selinux;
 /// Background services of packages, on systemd, OpenRC, launchd and
 /// Windows.
 pub mod service;

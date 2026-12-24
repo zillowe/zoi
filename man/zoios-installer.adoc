@@ -305,10 +305,13 @@ stored.
 *recovery_key_certificate* (a PEM certificate's path or URL) makes one too and
 leaves it in the new system's _/root/recovery-key.cms_, encrypted for the
 certificate's owner (*openssl cms -decrypt -inform PEM*).
-*apparmor* (absent: on when the distribution has an *apparmor* feature)
-enforces AppArmor: its packages are installed and the new _system.lua_
-gets `security({ apparmor = true, lockdown = "auto" })` (kernel lockdown
-when Secure Boot is on).
+*access_control* (*selinux*, *apparmor* or *none*; absent: the first of them the
+distribution has a feature for, SELinux on Parlex) is what limits programs: its
+packages are installed and the new _system.lua_ gets
+`security({ access_control = "selinux", lockdown = "auto" })` (kernel lockdown
+when Secure Boot is on). With SELinux every file is labelled at the end of the
+installation. *apparmor* (true or false), its name before Zoi 1.40, is still
+read.
 *network* is `{"type": "networkd"}` (the default: DHCP, iwd for Wi-Fi),
 `{"type": "network_manager"}`, `{"type": "none"}`, or `{"type": "static",
 "interface": ..., "address": "192.168.1.15/24", "gateway": ..., "dns":
@@ -527,7 +530,8 @@ definition. Its keys:
   *xfs*, *f2fs*, *zfs* and *stratis* (only offered with them), *vfat*, *luks*, *lvm*, *lvm-thin*, *mdadm*, *iscsi*, *nvme*, *tpm2*, *fido2*, *uki*, *zram*, *wifi*, *networkmanager*, *grub*,
   *grub-efi*, *systemd-boot*, *limine*, *firewalld* and *ufw* (the choice is only offered with both), *sudo*, *ssh* (installed when
   *sshd.service* is enabled), *secureboot* (sbctl and a signing tool),
-  *apparmor* (AppArmor and its profiles), *domain* (joining an Active
+  *selinux* and *apparmor* (each with its policy; the choice is only offered
+  with one of them), *domain* (joining an Active
   Directory domain; only offered with it).
 *domain_logins*::
   The command, run inside the new system, that lets the users of a domain it

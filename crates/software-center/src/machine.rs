@@ -286,7 +286,8 @@ pub fn system(now: &Value) -> Vec<Group> {
             text(&["system", "kernel_params"], "Kernel parameters", "Added to the kernel's command line."),
         ]),
         group("Security", "", vec![
-            make.field(&["security", "apparmor"], "AppArmor", "Limits what programs can reach.", Takes::maybe()),
+            make.field(&["security", "access_control"], "Access control", "Limits what programs can reach, even when someone breaks into one.",
+                Takes::one_of(&[("", "Automatic"), ("selinux", "SELinux"), ("apparmor", "AppArmor"), ("none", "None")])),
             make.field(&["security", "lockdown"], "Kernel lockdown", "Stops even the administrator from changing the running kernel.",
                 Takes::one_of(&[("auto", "Automatic"), ("off", "Off"), ("integrity", "Integrity"), ("confidentiality", "Confidentiality")])),
             make.field(&["secure_boot", "enabled"], "Sign for Secure Boot", "On, a file that cannot be signed is an error.", Takes::maybe()),

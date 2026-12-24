@@ -179,7 +179,7 @@ Zoidberg's dracut hook leaves the work to it. The pipeline is:
   last applied (or of
   `/etc/zoi/system.lua`), or detected from the filesystem, with the kernel
   command line of `kernel_params` and `security({...})` (*lsm=* with
-  AppArmor or *apparmor=0*, and *lockdown=*). With `uki = true` (with
+  SELinux or AppArmor, or *apparmor=0*, and *lockdown=*). With `uki = true` (with
   *systemd-boot*, or GRUB on UEFI), build a unified kernel image per kernel
   with *ukify* instead, into `EFI/Linux/zoios-<version>.efi` on the ESP, and
   delete the images of kernels that are gone. *systemd-boot* counts the

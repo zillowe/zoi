@@ -254,6 +254,17 @@ pub fn apply_configuration(
         settings::reload_resolver(&mut settings_report);
     }
 
+    // --- SELinux labels, after everything was written ---
+    if !dry_run {
+        match crate::security::prepare_selinux(root, config) {
+            Ok(note) => outcome.warnings.extend(note),
+            Err(e) => outcome.warnings.push(format!(
+                "{e:#}. The next start labels every file, and starts the \
+                 computer once more"
+            ))
+        }
+    }
+
     if let Some(desktop) = &config.system.desktop {
         outcome.warnings.push(format!(
             "system.desktop = \"{desktop}\" is not acted on: list the \

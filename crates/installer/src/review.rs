@@ -1258,14 +1258,12 @@ pub fn review(
             plan.describe(machine.secure_boot)
         ));
     }
-    if distro.features.contains_key("apparmor") || config.apparmor.is_some() {
+    if !distro.access_controls().is_empty()
+        || config.chosen_access_control().is_some()
+    {
         boot.push(format!(
-            "AppArmor: {}",
-            if config.apparmor_enabled(distro) {
-                "enforced, lockdown when Secure Boot is on"
-            } else {
-                "off"
-            }
+            "Access control: {}, lockdown when Secure Boot is on",
+            config.access_control(distro).label()
         ));
     }
     if !config.hardening.is_empty() {

@@ -47,8 +47,8 @@ pub enum Page {
     Bootloader,
     /// Secure Boot.
     SecureBoot,
-    /// `AppArmor`.
-    AppArmor,
+    /// `SELinux` or `AppArmor`.
+    AccessControl,
     /// Privacy and security options.
     Hardening,
     /// Which firewall.
@@ -83,7 +83,7 @@ impl Page {
             Self::Swap => "Swap",
             Self::Bootloader => "Bootloader",
             Self::SecureBoot => "Secure Boot",
-            Self::AppArmor => "AppArmor",
+            Self::AccessControl => "Access control",
             Self::Hardening => "Privacy & security",
             Self::Firewall => "Firewall",
             Self::Network => "Network & hostname",
@@ -112,7 +112,7 @@ impl Page {
             Self::Swap => "tile-swap",
             Self::Bootloader => "tile-bootloader",
             Self::SecureBoot => "tile-secure-boot",
-            Self::AppArmor => "tile-apparmor",
+            Self::AccessControl => "tile-access-control",
             Self::Hardening => "tile-hardening",
             Self::Firewall => "tile-firewall",
             Self::Network => "tile-network",
@@ -154,8 +154,8 @@ pub fn groups(distro: &Distro, facts: &Facts, advanced: bool) -> Vec<Group> {
     if facts.uefi && distro.features.contains_key("secureboot") {
         system.push(Page::SecureBoot);
     }
-    if distro.features.contains_key("apparmor") {
-        system.push(Page::AppArmor);
+    if !distro.access_controls().is_empty() {
+        system.push(Page::AccessControl);
     }
     if Firewall::offered(distro) {
         system.push(Page::Firewall);
@@ -363,12 +363,9 @@ pub fn value(
                 firmware_mode(facts.secure_boot)
             )
         }
-        Page::AppArmor => if config.apparmor_enabled(distro) {
-            "Enforced"
-        } else {
-            "Off"
+        Page::AccessControl => {
+            config.access_control(distro).label().to_string()
         }
-        .to_string(),
         Page::Hardening => {
             if config.hardening.is_empty() {
                 "The usual settings".to_string()

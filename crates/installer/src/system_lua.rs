@@ -139,9 +139,10 @@ pub fn packages(
     if signs {
         add_all(&mut list, distro.feature("secureboot"));
     }
-    if config.apparmor_enabled(distro) {
-        add_all(&mut list, distro.feature("apparmor"));
-    }
+    add_all(
+        &mut list,
+        distro.feature(config.access_control(distro).name())
+    );
     match config.bootloader.as_ref().map(|b| b.kind) {
         Some(Bootloader::SystemdBoot) => {
             add_all(&mut list, distro.feature("systemd-boot"));
@@ -386,11 +387,14 @@ pub fn render(
         lua.push_str("})\n\n");
     }
 
-    if distro.features.contains_key("apparmor") || config.apparmor.is_some() {
+    if !distro.access_controls().is_empty()
+        || config.chosen_access_control().is_some()
+    {
         let _ = writeln!(
             lua,
-            "security({{\n\tapparmor = {},\n\tlockdown = \"auto\",\n}})\n",
-            config.apparmor_enabled(distro)
+            "security({{\n\taccess_control = \"{}\",\n\tlockdown = \
+             \"auto\",\n}})\n",
+            config.access_control(distro).name()
         );
     }
     lua.push_str(&crate::secureboot::system_lua_block(
@@ -485,6 +489,8 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
+    use zoi_system::config::AccessControl;
+
     use super::*;
     use crate::config::{BootloaderConfig, DiskConfig, WholeDisk};
     use crate::disk::{LuksVolume, MountedFs};
@@ -803,15 +809,17 @@ mod tests {
         );
         assert!(read.services.get("iwd.service").is_some_and(|s| s.enable));
         assert_eq!(read.filesystems.len(), 2);
-        // Parlex enforces AppArmor, and the keys were enrolled.
-        for wanted in ["@core/apparmor", "@core/sbctl", "@core/sbsigntools"] {
+        // Parlex has SELinux on, and the keys were enrolled.
+        for wanted in
+            ["@core/selinux-policy", "@core/sbctl", "@core/sbsigntools"]
+        {
             assert!(
                 read.packages.contains(&wanted.to_string()),
                 "{wanted}\n{lua}"
             );
         }
         let security = read.security.expect("security");
-        assert_eq!(security.apparmor, Some(true));
+        assert_eq!(security.access_control, Some(AccessControl::Selinux));
         let secure_boot = read.secure_boot.expect("secure_boot");
         assert_eq!(secure_boot.enabled, Some(true));
         assert_eq!(secure_boot.keys.as_deref(), Some("sbctl"));

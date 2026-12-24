@@ -34,7 +34,7 @@ and the live system's keyboard layout, network and power. The summary shows
 every choice as a tile, grouped as Localization (keyboard, language, time
 and date), Software (profile, kernel, additional packages, installation
 source, firmware), System (installation destination and its encryption,
-swap, bootloader, Secure Boot, AppArmor, network and host name) and User
+swap, bootloader, Secure Boot, access control, network and host name) and User
 settings (root account, user creation). A tile still needed is marked
 *Required*, and *Review* stays disabled until
 none is. Each tile opens a page whose changes are kept with *Done* and

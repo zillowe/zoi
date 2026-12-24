@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+use zoi_system::config::AccessControl;
 use zoi_system::dns::Dns;
 
 /// The Parlex Linux definition, used when no other is found.
@@ -355,6 +356,20 @@ impl Distro {
             }
             None => Ok((Self::builtin()?, None))
         }
+    }
+
+    /// What can confine programs in this distribution, its default first;
+    /// empty when it packages neither `SELinux` nor `AppArmor`.
+    #[must_use]
+    pub fn access_controls(&self) -> Vec<AccessControl> {
+        let mut found: Vec<_> = AccessControl::ALL
+            .into_iter()
+            .filter(|c| self.features.contains_key(c.name()))
+            .collect();
+        if !found.is_empty() {
+            found.push(AccessControl::Off);
+        }
+        found
     }
 
     /// The packages `feature` needs (none if the distribution lists none).

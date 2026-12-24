@@ -149,12 +149,53 @@ pub enum Lockdown {
     Confidentiality
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+/// What confines programs to what they need, even as root (`access_control`
+/// in `security({...})`).
+pub enum AccessControl {
+    /// `SELinux`.
+    Selinux,
+    /// `AppArmor`.
+    Apparmor,
+    /// Neither.
+    #[serde(rename = "none")]
+    Off
+}
+
+impl AccessControl {
+    /// Every choice, in the order to offer them.
+    pub const ALL: [Self; 3] = [Self::Selinux, Self::Apparmor, Self::Off];
+
+    /// The name `system.lua` has for it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Selinux => "selinux",
+            Self::Apparmor => "apparmor",
+            Self::Off => "none"
+        }
+    }
+
+    /// What it is called.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Selinux => "SELinux",
+            Self::Apparmor => "AppArmor",
+            Self::Off => "None"
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 /// The `security({...})` block.
 pub struct SecurityConfig {
-    /// Enforce `AppArmor` (the LSM on the command line, `apparmor.service`
-    /// enabled). Unset: on for Parlex Linux, off elsewhere (see
-    /// [`crate::security::apparmor_default`]).
+    /// `SELinux`, `AppArmor` or neither. Unset: see
+    /// [`crate::security::access_control`].
+    #[serde(default)]
+    pub access_control: Option<AccessControl>,
+    /// `AppArmor` on or off: `access_control` before Zoi 1.40, which wins.
     #[serde(default)]
     pub apparmor: Option<bool>,
     /// Kernel lockdown. Unset is [`Lockdown::Auto`].
