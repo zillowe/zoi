@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use tempfile::tempdir;
+use zoi_core::pgp::sequoia_openpgp as openpgp;
 use zoi_core::types::Scope;
 use zoi_install::archive_trust;
 
@@ -373,5 +374,128 @@ fn definitions_bound_by_older_archives_still_verify() {
         )
         .is_err(),
         "a definition that does not match must be refused"
+    );
+}
+
+/// Generates a certificate able to sign.
+fn signing_cert(uid: &str) -> openpgp::Cert {
+    openpgp::cert::CertBuilder::general_purpose([uid])
+        .generate()
+        .expect("certificate should generate")
+        .0
+}
+
+/// A detached signature of `data` by `cert`.
+fn sign(cert: &openpgp::Cert, data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+
+    use openpgp::serialize::stream::{Message, Signer};
+
+    let policy = openpgp::policy::StandardPolicy::new();
+    let keypair = cert
+        .keys()
+        .unencrypted_secret()
+        .with_policy(&policy, None)
+        .supported()
+        .alive()
+        .revoked(false)
+        .for_signing()
+        .next()
+        .expect("signing key")
+        .key()
+        .clone()
+        .into_keypair()
+        .expect("keypair");
+    let mut out = Vec::new();
+    let mut signer = Signer::new(Message::new(&mut out), keypair)
+        .expect("signer")
+        .detached()
+        .build()
+        .expect("build signer");
+    signer.write_all(data).expect("sign");
+    signer.finalize().expect("finish signature");
+    out
+}
+
+#[test]
+fn embedded_signature_states_are_told_apart() {
+    use archive_trust::{EmbeddedSignature, check_embedded_signature};
+
+    let tmp = tempdir().expect("tempdir");
+    let signer = signing_cert("Signer <signer@example.org>");
+    let stranger = signing_cert("Stranger <stranger@example.org>");
+    let definition = b"metadata({ name = \"signed\" })".as_slice();
+    let manifest = |version: &str| {
+        let mut fields = serde_json::Map::new();
+        fields.insert("version".to_string(), version.into());
+        fields.insert(
+            archive_trust::LEGACY_PKG_LUA_HASH_KEY.to_string(),
+            format!(
+                "sha256-{}",
+                archive_trust::sha256_hex(definition).expect("hash")
+            )
+            .into()
+        );
+        serde_json::Value::Object(fields).to_string().into_bytes()
+    };
+    let manifest_bytes = manifest("1.0.0");
+    let changed = manifest("6.6.6");
+    let sig = sign(&signer, &manifest_bytes);
+    let check = |entries: &[(&str, &[u8])], cert: &openpgp::Cert| {
+        let archive = tmp.path().join("signed.zpa");
+        write_archive(&archive, entries);
+        check_embedded_signature(&archive, std::slice::from_ref(cert))
+            .expect("archive should be readable")
+    };
+
+    let intact = [
+        ("signed.pkg.lua", definition),
+        ("manifest.json", manifest_bytes.as_slice()),
+        ("manifest.sig", sig.as_slice())
+    ];
+    assert_eq!(
+        check(&intact, &signer),
+        EmbeddedSignature::Valid {
+            signer: signer.fingerprint().to_hex()
+        }
+    );
+    assert_eq!(check(&intact, &stranger), EmbeddedSignature::Unchecked);
+    assert_eq!(
+        check(
+            &[
+                ("signed.pkg.lua", definition),
+                ("manifest.json", manifest_bytes.as_slice())
+            ],
+            &signer
+        ),
+        EmbeddedSignature::Absent
+    );
+    assert!(
+        matches!(
+            check(
+                &[
+                    ("signed.pkg.lua", definition),
+                    ("manifest.json", changed.as_slice()),
+                    ("manifest.sig", sig.as_slice())
+                ],
+                &signer
+            ),
+            EmbeddedSignature::Invalid(_)
+        ),
+        "a manifest changed after signing must be invalid"
+    );
+    assert!(
+        matches!(
+            check(
+                &[
+                    ("signed.pkg.lua", b"-- swapped".as_slice()),
+                    ("manifest.json", manifest_bytes.as_slice()),
+                    ("manifest.sig", sig.as_slice())
+                ],
+                &signer
+            ),
+            EmbeddedSignature::Invalid(_)
+        ),
+        "a definition swapped under a signed manifest must be invalid"
     );
 }
