@@ -113,7 +113,48 @@ pub struct BuildCommand {
     /// Keep the intermediate source bundle (.zsa) in the output directory
     /// instead of discarding it after the build.
     #[arg(long, conflicts_with = "no_zsa")]
-    pub keep_zsa: bool
+    pub keep_zsa: bool,
+
+    /// Give a --pure build a secret, such as a key it signs with: the
+    /// contents of FILE, readable at /run/zoi-secrets/NAME during the build
+    /// only. Can be specified multiple times.
+    #[arg(long, value_name = "NAME=FILE", requires = "pure")]
+    pub secret: Vec<String>
+}
+
+/// Reads the `NAME=FILE` arguments of `--secret`: the names and the files,
+/// which must exist.
+///
+/// # Errors
+///
+/// Returns an error if an argument has another form, a name has characters
+/// other than letters, digits, `_`, `-` and `.`, or a file is missing.
+pub fn parse_secrets(secrets: &[String]) -> Result<Vec<(String, PathBuf)>> {
+    secrets
+        .iter()
+        .map(|secret| {
+            let (name, file) = secret.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!("--secret needs NAME=FILE, not '{secret}'")
+            })?;
+            if name.is_empty()
+                || name.starts_with('.')
+                || !name.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+                })
+            {
+                return Err(anyhow::anyhow!(
+                    "'{name}' is not a valid name for a secret"
+                ));
+            }
+            let path = PathBuf::from(file);
+            if !path.is_file() {
+                return Err(anyhow::anyhow!(
+                    "The file of the secret '{name}' does not exist: {file}"
+                ));
+            }
+            Ok((name.to_string(), path.canonicalize()?))
+        })
+        .collect()
 }
 
 /// Run the package build command.
@@ -128,6 +169,8 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
     if let Some(keys) = &args.sign {
         zoi_core::pgp::check_signing_keys(keys)?;
     }
+
+    let secrets = parse_secrets(&args.secret)?;
 
     // A package distributed only as its package file (`zpa = false`) has no
     // archives to publish: whoever installs it builds it on their own
@@ -245,7 +288,8 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
                 fakeroot: args.fakeroot,
                 test: args.test,
                 no_zsa: args.no_zsa,
-                keep_zsa: args.keep_zsa
+                keep_zsa: args.keep_zsa,
+                secrets: &secrets
             }
         );
     } else if args.install_deps {

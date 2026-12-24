@@ -158,7 +158,8 @@ fn test_build_command_bundles_zsa_then_builds_from_it() {
         pure: false,
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
-        keep_zsa: false
+        keep_zsa: false,
+        secret: Vec::new()
     };
 
     zoi::cmd::package::build::run(args).expect("two-stage build failed");
@@ -214,7 +215,8 @@ fn test_build_command_no_zsa_skips_bundling() {
         pure: false,
         root_package: "@core/base:dev".to_string(),
         no_zsa: true,
-        keep_zsa: false
+        keep_zsa: false,
+        secret: Vec::new()
     };
 
     zoi::cmd::package::build::run(args)
@@ -260,7 +262,8 @@ fn test_build_command_keep_zsa_keeps_bundle() {
         pure: false,
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
-        keep_zsa: true
+        keep_zsa: true,
+        secret: Vec::new()
     };
 
     zoi::cmd::package::build::run(args)

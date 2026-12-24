@@ -633,6 +633,7 @@ Build, create, and manage Zoi packages.
   - `--image <IMAGE>`: The Docker image to use for the build (required for `--method docker`).
   - `--fakeroot`: Force root ownership (UID/GID 0) in the built archive: every file is recorded as `root:root`. Without it, only files given an owner with `zchown` record one.
   - `--pure`: Build in a clean, isolated sysroot (implies `bwrap`). The base package (`--root-package`) and the package's build dependencies are installed into the sysroot, and everything that runs package code (bundling the `.zsa`, so `prepare()`, the tests and the build) runs inside it. Only `zoi:` dependencies are allowed, including nested ones; host package managers are rejected.
+  - `--secret <NAME=FILE>`: Give a `--pure` build a secret such as a signing key, readable at `/run/zoi-secrets/NAME` during the build only.
   - `--root-package <PACKAGE>`: The base package to install into the sysroot when using `--pure` (default: `@core/base:dev`).
 - `bundle <package_file>`: Bundle a package into a source archive (`.zsa`): the `.pkg.lua`, the files next to it, what it references through `INCLUDE`, `IMPORT` and `${pkgluadir}`, and what its `prepare()` fetches. Hidden files, `.zoiignore`d paths, and archives and sidecars of earlier builds (`.zpa`, `.zsa`, `.zdelta`, `.files`, `.hash`, `.size`, `.sig`) are left out.
   - `-o`, `--output-dir <DIR>`: Directory to write the bundle to.

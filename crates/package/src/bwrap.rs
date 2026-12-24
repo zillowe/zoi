@@ -373,8 +373,15 @@ pub struct PureBuild<'a> {
     /// Build directly from the `.pkg.lua`, without a `.zsa` bundle.
     pub no_zsa: bool,
     /// Keep the `.zsa` bundle in the output directory.
-    pub keep_zsa: bool
+    pub keep_zsa: bool,
+    /// Secrets the build may read: their names in [`SECRETS_DIR`] and their
+    /// files on the host.
+    pub secrets: &'a [(String, PathBuf)]
 }
+
+/// Where a `--pure` build finds the secrets it was given: in the sandbox's
+/// own `/run`, so they are never part of the sysroot or an archive.
+pub const SECRETS_DIR: &str = "/run/zoi-secrets";
 
 /// Runs a whole `--pure` build inside the sysroot: bundling the source
 /// archive (which runs `prepare()`, so fetching, patching and vendoring) as
@@ -466,12 +473,16 @@ pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
             abs_output_dir.clone(),
             PathBuf::from(container_output_dir)
         ));
+        let mut ro_binds = layout.ro.clone();
+        ro_binds.extend(opts.secrets.iter().map(|(name, file)| {
+            (file.clone(), Path::new(SECRETS_DIR).join(name))
+        }));
         let status = run_in_sysroot(
             &root,
             &home_dir,
             &build_args,
             &extra_binds,
-            &layout.ro,
+            &ro_binds,
             &zoi_exe,
             opts.fakeroot
         )?;

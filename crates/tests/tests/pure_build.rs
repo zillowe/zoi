@@ -86,7 +86,8 @@ fn pure_args(package_file: PathBuf) -> BuildCommand {
         pure: true,
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
-        keep_zsa: false
+        keep_zsa: false,
+        secret: Vec::new()
     }
 }
 
@@ -315,7 +316,8 @@ fn run_pure_requires_a_prepared_sysroot() {
             fakeroot: false,
             test: false,
             no_zsa: false,
-            keep_zsa: true
+            keep_zsa: true,
+            secrets: &[]
         }
     )
     .expect_err("a pure build without its sysroot must be refused");
@@ -327,4 +329,33 @@ fn run_pure_requires_a_prepared_sysroot() {
         msg.contains("sysroot") || msg.contains("only supported on Linux"),
         "unexpected error: {msg}"
     );
+}
+
+#[test]
+fn secrets_need_a_name_and_an_existing_file() {
+    use zoi::cmd::package::build::parse_secrets;
+
+    let tmp = tempdir().expect("temp dir");
+    let key = tmp.path().join("key.pem");
+    fs::write(&key, "secret").expect("write key");
+    let parse = |arg: String| parse_secrets(&[arg]);
+
+    let secrets = parse(format!("livepatch.pem={}", key.display()))
+        .expect("a valid secret");
+    assert_eq!(
+        secrets,
+        [(
+            "livepatch.pem".to_string(),
+            key.canonicalize().expect("canonical path")
+        )]
+    );
+    for wrong in [
+        key.display().to_string(),
+        format!("={}", key.display()),
+        format!("../key={}", key.display()),
+        format!("a/b={}", key.display()),
+        format!("key={}", tmp.path().join("missing").display())
+    ] {
+        assert!(parse(wrong.clone()).is_err(), "{wrong}");
+    }
 }

@@ -684,7 +684,8 @@ end
         pure: false,
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
-        keep_zsa: false
+        keep_zsa: false,
+        secret: Vec::new()
     })
     .expect("build");
     let platform = zoi_core::utils::get_platform().expect("platform");

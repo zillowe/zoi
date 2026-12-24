@@ -36,7 +36,8 @@ fn build_args(
         pure: false,
         root_package: "@core/base:dev".to_string(),
         no_zsa,
-        keep_zsa: false
+        keep_zsa: false,
+        secret: Vec::new()
     }
 }
 

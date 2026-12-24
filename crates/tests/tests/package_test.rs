@@ -61,7 +61,8 @@ fn test_args(package_file: PathBuf) -> zoi::cmd::package::build::BuildCommand {
         pure: false,
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
-        keep_zsa: false
+        keep_zsa: false,
+        secret: Vec::new()
     }
 }
 
