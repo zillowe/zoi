@@ -308,6 +308,48 @@ fn manifest_label(manifest: &types::InstallManifest) -> String {
     }
 }
 
+/// The installed builds in `scope` that a request to update `new_pkg` from
+/// the registry `handle` means: the sub-package it names (`sub`), or, when
+/// it names none, the package itself. For a split package that is its
+/// default sub-package if installed, else any installed one: an upgrade
+/// takes the other installed sub-packages along (see [`upgrade_targets`]).
+///
+/// # Errors
+///
+/// Returns an error if the installed packages of the scope cannot be read.
+pub fn installed_to_update(
+    sub: Option<&str>,
+    new_pkg: &types::Package,
+    handle: &str,
+    scope: types::Scope
+) -> Result<Vec<types::InstallManifest>> {
+    let mut installed = local::get_installed_manifests_in_scope(scope)?;
+    installed.retain(|m| {
+        m.name.eq_ignore_ascii_case(&new_pkg.name)
+            && m.repo.eq_ignore_ascii_case(&new_pkg.repo)
+            && m.registry_handle.eq_ignore_ascii_case(handle)
+    });
+    let of_sub = |wanted: Option<&str>| -> Vec<types::InstallManifest> {
+        installed
+            .iter()
+            .filter(|m| m.sub_package.as_deref() == wanted)
+            .cloned()
+            .collect()
+    };
+    if sub.is_some() {
+        return Ok(of_sub(sub));
+    }
+    for wanted in [None, new_pkg.effective_sub_package(None)] {
+        let found = of_sub(wanted);
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    installed.sort_by(|a, b| a.sub_package.cmp(&b.sub_package));
+    installed.truncate(1);
+    Ok(installed)
+}
+
 /// The installations an upgrade of the installed package `manifest`
 /// replaces: `manifest` itself and, for a sub-package of a split package,
 /// every other sub-package of that package installed in the same scope that
@@ -1084,23 +1126,7 @@ fn run_update_single_logic(
         return Ok(UpdateOutcome::Skipped);
     }
 
-    let installed_source = if let Some(sub) = &new_pkg.sub_package {
-        format!(
-            "#{}@{}/{}:{}",
-            registry_handle.as_deref().unwrap_or("local"),
-            new_pkg.repo,
-            new_pkg.name,
-            sub
-        )
-    } else {
-        format!(
-            "#{}@{}/{}",
-            registry_handle.as_deref().unwrap_or("local"),
-            new_pkg.repo,
-            new_pkg.name
-        )
-    };
-    let installed_request = resolve::parse_source_string(&installed_source)?;
+    let request = resolve::parse_source_string(package_name)?;
     let search_scopes: &[types::Scope] = match scope {
         Some(types::Scope::User) => &[types::Scope::User],
         Some(types::Scope::System) => &[types::Scope::System],
@@ -1109,8 +1135,10 @@ fn run_update_single_logic(
     };
     let mut candidates = Vec::new();
     for search_scope in search_scopes {
-        candidates.extend(local::find_installed_manifests_matching(
-            &installed_request,
+        candidates.extend(installed_to_update(
+            request.sub_package.as_deref(),
+            &new_pkg,
+            registry_handle.as_deref().unwrap_or("local"),
             *search_scope
         )?);
     }
@@ -1158,7 +1186,20 @@ fn run_update_single_logic(
     }
 
     let targets = upgrade_targets(&old_manifest, &new_pkg, &new_version)?;
-    let sources: Vec<String> = std::iter::once(package_name.to_string())
+    // A split package named without a sub-package: the installed one is
+    // asked for, not the ones a new install would bring.
+    let first_source = if request.sub_package.is_none()
+        && old_manifest.sub_package.is_some()
+    {
+        let source = unversioned_source(&old_manifest);
+        match &request.version_spec {
+            Some(version) => format!("{source}@{version}"),
+            None => source
+        }
+    } else {
+        package_name.to_string()
+    };
+    let sources: Vec<String> = std::iter::once(first_source)
         .chain(targets.iter().skip(1).map(unversioned_source))
         .collect();
     let (mut graph, non_zoi_deps) =

@@ -194,6 +194,52 @@ fn split_package_upgrades_take_their_installed_siblings() {
     );
 }
 
+/// `zoi update name:sub` (which installing another sub-package runs for its
+/// older siblings) said the sub-package was not installed.
+#[test]
+fn updating_a_split_package_finds_its_installed_sub_packages() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+
+    for sub in ["libs", "docs"] {
+        local::write_manifest(&manifest("multi", Some(sub), "1.0.0", "1"))
+            .expect("write");
+    }
+    let new_pkg = types::Package {
+        name: "multi".to_string(),
+        repo: "core".to_string(),
+        revision: "2".to_string(),
+        sub_packages: Some(vec![
+            "main".to_string(),
+            "libs".to_string(),
+            "docs".to_string(),
+        ]),
+        ..Default::default()
+    };
+    let found = |sub: Option<&str>, handle: &str| -> Vec<Option<String>> {
+        zoi::cmd::update::installed_to_update(
+            sub,
+            &new_pkg,
+            handle,
+            types::Scope::User
+        )
+        .expect("installed")
+        .into_iter()
+        .map(|m| m.sub_package)
+        .collect()
+    };
+
+    assert_eq!(found(Some("libs"), "local"), [Some("libs".to_string())]);
+    assert_eq!(found(Some("main"), "local"), Vec::<Option<String>>::new());
+    assert_eq!(found(Some("libs"), "other"), Vec::<Option<String>>::new());
+    // Without a sub-package: the default one, or else an installed one.
+    assert_eq!(found(None, "local"), [Some("docs".to_string())]);
+    local::write_manifest(&manifest("multi", Some("main"), "1.0.0", "1"))
+        .expect("write");
+    assert_eq!(found(None, "local"), [Some("main".to_string())]);
+}
+
 #[test]
 fn upgrades_keep_the_install_reason() {
     let mut ctx = common::TestContextGuard::acquire();
