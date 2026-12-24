@@ -22,6 +22,7 @@ registries: []
 # answer enables it.
 profiles:
   - name: minimal
+    title: Minimal
     description: The base system only
     packages:
       - "@main/firewalld"
@@ -33,6 +34,7 @@ profiles:
       # Says at login how many updates there are; it installs nothing.
       - zoi-update-notice.timer
   - name: server
+    title: Server
     description: OpenSSH server running at boot, and console tools
     packages:
       - "@main/firewalld"
@@ -54,6 +56,7 @@ profiles:
       - smartd.service
       - auditd.service
   - name: development
+    title: Development tools
     description: The build toolchain (GCC, make, autotools, pkgconf) and Git
     packages:
       - "@core/base:dev"
@@ -85,6 +88,8 @@ profiles:
   # GRUB, or Limine when the disk is encrypted (GRUB cannot read /boot
   # inside it).
   - name: plasma
+    title: KDE Plasma
+    desktop: KDE
     description: The KDE Plasma desktop, with LibreOffice and KDE's applications
     network: networkmanager
     kernel_params: [quiet, splash, loglevel=3, rd.udev.log_level=3, systemd.show_status=auto, vt.global_cursor_default=0]
@@ -125,6 +130,8 @@ profiles:
       - smartd.service
       - systemd-oomd.service
   - name: gnome
+    title: GNOME
+    desktop: GNOME
     description: The GNOME desktop, with LibreOffice and GNOME's applications
     network: networkmanager
     kernel_params: [quiet, splash, loglevel=3, rd.udev.log_level=3, systemd.show_status=auto, vt.global_cursor_default=0]

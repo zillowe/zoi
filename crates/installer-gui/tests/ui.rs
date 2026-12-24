@@ -17,6 +17,7 @@ use zoios_installer::config::{
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
 use zoios_installer_gui::facts::{Facts, LiveStatus};
+use zoios_installer_gui::pages::destination::DiskMode;
 use zoios_installer_gui::pages::finish::After;
 use zoios_installer_gui::pages::progress::Progress;
 use zoios_installer_gui::summary::{self, Page};
@@ -120,8 +121,23 @@ impl Opened {
     }
 }
 
-/// Opens the installer on `facts` with `config` and `credentials`.
+/// Opens the installer on `facts` with `config` and `credentials`, with the
+/// summary of every choice.
 fn open(
+    cx: &mut TestAppContext,
+    options: Options,
+    facts: Facts,
+    config: InstallConfig,
+    credentials: Credentials
+) -> Opened {
+    let opened = open_as_started(cx, options, facts, config, credentials);
+    opened.update(cx, |i, _, _| i.simple = false);
+    opened
+}
+
+/// Opens the installer as it starts: with the simple installation, unless a
+/// configuration is loaded.
+fn open_as_started(
     cx: &mut TestAppContext,
     options: Options,
     facts: Facts,
@@ -154,6 +170,29 @@ fn open_fresh(cx: &mut TestAppContext) -> Opened {
         InstallConfig::defaults(&distro),
         Credentials::default()
     )
+}
+
+/// Opens the installer as root as someone new to it finds it, on the first
+/// step after the welcome screen.
+fn open_simple(cx: &mut TestAppContext) -> Opened {
+    let opened = open_as_started(
+        cx,
+        options(false),
+        testing::facts(),
+        InstallConfig::defaults(&distro()),
+        Credentials::default()
+    );
+    opened.click(cx, "continue");
+    opened
+}
+
+/// Goes from the first step to the account, on the empty disk.
+fn simple_account(cx: &mut TestAppContext, opened: &Opened) {
+    opened.click(cx, "next");
+    opened.update(cx, |i, _, cx| {
+        i.pick_simple_disk("/dev/nvme1n1".to_string(), cx);
+    });
+    opened.click(cx, "next");
 }
 
 /// Opens the installer as root with every item done.
@@ -1062,4 +1101,165 @@ fn the_configuration_is_saved_on_a_drive(cx: &mut TestAppContext) {
     for name in ["zoios-install.json", "zoios-credentials.json"] {
         assert!(stick.path().join(name).is_file(), "{name}");
     }
+}
+
+#[gpui_kit::test]
+fn the_simple_installation_asks_little(cx: &mut TestAppContext) {
+    let opened = open_simple(cx);
+    // The live system runs Plasma.
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Profile));
+    opened.read(cx, |i| {
+        let draft = i.draft.as_ref().expect("a draft");
+        assert_eq!(draft.config.profile, "plasma");
+    });
+    opened.click(cx, "profile-gnome");
+    opened.click(cx, "next");
+    assert_eq!(
+        opened.read(cx, |i| i.screen),
+        Screen::Detail(Page::Destination)
+    );
+    // Two disks: none is chosen for the user.
+    opened.click(cx, "next");
+    assert_eq!(
+        opened.read(cx, |i| i.screen),
+        Screen::Detail(Page::Destination)
+    );
+    assert!(opened.read(cx, |i| i.notice.is_some()));
+    opened.update(cx, |i, _, cx| {
+        i.pick_simple_disk("/dev/nvme1n1".to_string(), cx);
+    });
+    opened.click(cx, "next");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Users));
+    opened.type_into(cx, "user-full-name", "Alex Doe");
+    opened.type_into(cx, "user-pass1", "correct horse battery");
+    opened.type_into(cx, "user-pass2", "correct horse battery");
+    opened.click(cx, "next");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Review);
+    opened.read(cx, |i| {
+        assert_eq!(i.config.profile, "gnome");
+        let user = i.config.users.first().expect("a user");
+        assert_eq!(user.name, "alex");
+        assert!(user.sudo);
+        assert!(matches!(
+            &i.config.disk,
+            Some(DiskConfig::WholeDisk(d))
+                if d.device == "/dev/nvme1n1"
+                    && d.filesystem == Filesystem::Btrfs
+                    && !d.encrypt
+        ));
+        assert!(i.config.bootloader.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_disk_with_windows_is_not_erased_by_default(cx: &mut TestAppContext) {
+    let opened = open_simple(cx);
+    opened.click(cx, "next");
+    opened.update(cx, |i, _, cx| {
+        i.pick_simple_disk("/dev/nvme0n1".to_string(), cx);
+    });
+    let mode = |i: &Installer| i.draft.as_ref().map(|d| d.disk.mode);
+    assert_eq!(opened.read(cx, mode), Some(DiskMode::Beside));
+    opened.click(cx, "mode-whole");
+    assert_eq!(opened.read(cx, mode), Some(DiskMode::Whole));
+    // An empty disk has nothing to keep.
+    opened.update(cx, |i, _, cx| {
+        i.pick_simple_disk("/dev/nvme1n1".to_string(), cx);
+    });
+    assert_eq!(opened.read(cx, mode), Some(DiskMode::Whole));
+}
+
+#[gpui_kit::test]
+fn advanced_keeps_the_answers(cx: &mut TestAppContext) {
+    let opened = open_simple(cx);
+    opened.click(cx, "profile-gnome");
+    opened.click(cx, "advanced");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+    opened.read(cx, |i| {
+        assert!(i.advanced && !i.simple);
+        assert_eq!(i.config.profile, "gnome");
+    });
+    // And back, where the profile stays.
+    opened.click(cx, "simple");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Profile));
+    opened.read(cx, |i| {
+        assert!(i.simple && !i.advanced);
+        assert_eq!(i.config.profile, "gnome");
+    });
+}
+
+#[gpui_kit::test]
+fn back_goes_through_the_steps(cx: &mut TestAppContext) {
+    let opened = open_simple(cx);
+    simple_account(cx, &opened);
+    opened.click(cx, "back");
+    assert_eq!(
+        opened.read(cx, |i| i.screen),
+        Screen::Detail(Page::Destination)
+    );
+    assert_eq!(
+        opened
+            .read(cx, |i| i.draft.as_ref().and_then(|d| d.disk.device.clone())),
+        Some("/dev/nvme1n1".to_string())
+    );
+    opened.click(cx, "back");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Profile));
+    opened.click(cx, "back");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Welcome);
+}
+
+#[gpui_kit::test]
+fn a_user_name_is_suggested_until_one_is_typed(cx: &mut TestAppContext) {
+    let opened = open_simple(cx);
+    simple_account(cx, &opened);
+    // Without a user it goes no further.
+    opened.click(cx, "next");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Users));
+    assert!(opened.read(cx, |i| i.notice.is_some()));
+    opened.type_into(cx, "user-full-name", "Sam");
+    let name = |cx: &mut TestAppContext| {
+        opened.update(cx, |i, _, cx| i.value("user-name", cx))
+    };
+    assert_eq!(name(cx), "sam");
+    opened.update(cx, |i, window, cx| {
+        i.set_value("user-name", "boss", window, cx);
+    });
+    opened.type_into(cx, "user-full-name", " Doe");
+    assert_eq!(name(cx), "boss");
+}
+
+#[gpui_kit::test]
+fn the_time_zone_follows_the_country_until_it_is_chosen(
+    cx: &mut TestAppContext
+) {
+    let opened = open_fresh(cx);
+    let choose = |i: &mut Installer, locale: &str| {
+        i.config.locale = locale.to_string();
+        i.guess_timezone();
+        i.config.timezone.clone()
+    };
+    assert_eq!(
+        opened.update(cx, |i, _, _| choose(i, "de_DE.UTF-8")),
+        "Europe/Berlin"
+    );
+    opened.update(cx, |i, _, _| i.timezone_chosen = true);
+    assert_eq!(
+        opened.update(cx, |i, _, _| choose(i, "ar_JO.UTF-8")),
+        "Europe/Berlin"
+    );
+}
+
+#[gpui_kit::test]
+fn a_loaded_configuration_opens_the_summary(cx: &mut TestAppContext) {
+    let (config, credentials) = testing::complete(&distro());
+    let opened = open_as_started(
+        cx,
+        options(false),
+        testing::facts(),
+        config,
+        credentials
+    );
+    opened.click(cx, "continue");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+    assert!(!opened.read(cx, |i| i.advanced));
 }

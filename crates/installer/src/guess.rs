@@ -1,9 +1,10 @@
-//! Answers the installer can guess: the console keymap of a language, and
-//! a host name from the person's name and the machine's model.
+//! Answers the installer can guess: the console keymap of a language, the
+//! time zone of its country, and a login and a host name from the person's
+//! name (and the machine's model).
 //!
-//! A guess is only offered: a keymap the user (or a configuration) chose is
-//! never replaced, and a host name is suggested, not set, since every
-//! network the machine joins sees it.
+//! A guess is only offered: a keymap or time zone the user (or a
+//! configuration) chose is never replaced, and a host name is suggested, not
+//! set, since every network the machine joins sees it.
 
 use std::path::Path;
 
@@ -94,6 +95,57 @@ pub fn keymap(locale: &str, available: &[String]) -> Option<String> {
         .iter()
         .find(|k| available.iter().any(|a| a == *k))
         .map(|k| (*k).to_string())
+}
+
+/// The time zones by country, on the live system.
+pub const ZONE_TAB: &str = "/usr/share/zoneinfo/zone.tab";
+
+/// The zone most people live in, for the countries whose first one in
+/// `zone.tab` is another.
+const MAIN_ZONES: &[(&str, &str)] = &[
+    ("AU", "Australia/Sydney"),
+    ("BR", "America/Sao_Paulo"),
+    ("CA", "America/Toronto"),
+    ("RU", "Europe/Moscow"),
+    ("UA", "Europe/Kyiv")
+];
+
+/// The time zone most people of `locale`'s country are in, from the text of
+/// [`ZONE_TAB`], if it is one of `available`. `None` for a locale without a
+/// country (`C.UTF-8`).
+#[must_use]
+pub fn time_zone(
+    locale: &str,
+    zone_tab: &str,
+    available: &[String]
+) -> Option<String> {
+    let base = locale.split(['.', '@']).next().unwrap_or(locale);
+    let country = base.split_once('_')?.1;
+    let main = MAIN_ZONES
+        .iter()
+        .filter(|(c, _)| *c == country)
+        .map(|(_, zone)| *zone);
+    let listed = zone_tab
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let code = fields.next()?;
+            let zone = fields.nth(1)?;
+            (code == country).then_some(zone)
+        });
+    main.chain(listed)
+        .find(|zone| available.iter().any(|a| a == zone))
+        .map(str::to_string)
+}
+
+/// A login name for the person `full_name`: the first name in lowercase
+/// letters (`alex`). `None` when it has others than the ones a login name
+/// takes.
+#[must_use]
+pub fn username(full_name: &str) -> Option<String> {
+    let name = full_name.split_whitespace().next()?.to_lowercase();
+    (crate::config::valid_username(&name) && name != "root").then_some(name)
 }
 
 /// Product names firmware makers leave unfilled.
@@ -225,6 +277,45 @@ mod tests {
         let us = ["us".to_string()];
         assert_eq!(keymap("de_DE.UTF-8", &us).as_deref(), Some("us"));
         assert_eq!(keymap("de_DE.UTF-8", &[]), None);
+    }
+
+    #[test]
+    fn a_time_zone_follows_the_country() {
+        let tab = "# comment\nDE\t+5230+01322\tEurope/Berlin\tmost of \
+                   Germany\nDE\t+4742+00841\tEurope/Busingen\tBusingen\nJO\\
+                   \
+                   t+3157+03556\tAsia/Amman\nRU\t+5443+02030\tEurope/\
+                   Kaliningrad\tMSK-01\nRU\t+554521+0373704\tEurope/Moscow\\
+                   tMSK+00\n";
+        let zones: Vec<String> = [
+            "Asia/Amman",
+            "Europe/Berlin",
+            "Europe/Kaliningrad",
+            "Europe/Moscow"
+        ]
+        .iter()
+        .map(|z| (*z).to_string())
+        .collect();
+        for (locale, expected) in [
+            ("de_DE.UTF-8", Some("Europe/Berlin")),
+            ("de_DE@euro", Some("Europe/Berlin")),
+            ("ar_JO.UTF-8", Some("Asia/Amman")),
+            ("ru_RU.UTF-8", Some("Europe/Moscow")),
+            ("en_AU.UTF-8", None),
+            ("C.UTF-8", None),
+            ("eo", None)
+        ] {
+            assert_eq!(time_zone(locale, tab, &zones).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn a_login_name_is_the_first_name() {
+        assert_eq!(username("Alex Doe").as_deref(), Some("alex"));
+        assert_eq!(username("  sam ").as_deref(), Some("sam"));
+        for name in ["", "Zoë Doe", "زيد", "Root", "3PO", "O'Neil"] {
+            assert_eq!(username(name), None, "{name}");
+        }
     }
 
     #[test]

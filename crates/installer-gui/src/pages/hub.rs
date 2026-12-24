@@ -47,8 +47,7 @@ impl Installer {
         cx: &mut Context<Self>
     ) -> (AnyElement, AnyElement) {
         let name = self.distro().name.clone();
-        let groups =
-            summary::groups(self.distro(), &self.facts, self.options.advanced);
+        let groups = summary::groups(self.distro(), &self.facts, self.advanced);
         let mut any_required = false;
         let mut content = column().child(Self::heading(
             "Installation summary",
@@ -121,26 +120,33 @@ impl Installer {
                 format!("Still to do: {}", problems.join("; "))
             )
         };
-        let footer = Self::footer(
-            left,
-            vec![
-                any(button("save", "Save configuration")
-                    .ghost()
-                    .icon(IconName::Save)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_save(window, cx);
-                    }))),
-                any(button("quit", "Quit")
-                    .on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
-                any(button("review", "Review installation")
-                    .variant(ButtonVariant::Default)
-                    .icon_end(IconName::ChevronRight)
-                    .disabled(!problems.is_empty())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_review(window, cx);
-                    }))),
-            ]
-        );
+        let mut buttons = Vec::new();
+        if self.fits_simple() {
+            buttons.push(any(button("simple", "Simple installation")
+                .ghost()
+                .icon(IconName::ArrowLeft)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.to_simple(window, cx);
+                }))));
+        }
+        buttons.extend([
+            any(button("save", "Save configuration")
+                .ghost()
+                .icon(IconName::Save)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_save(window, cx);
+                }))),
+            any(button("quit", "Quit")
+                .on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
+            any(button("review", "Review installation")
+                .variant(ButtonVariant::Default)
+                .icon_end(IconName::ChevronRight)
+                .disabled(!problems.is_empty())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_review(window, cx);
+                })))
+        ]);
+        let footer = Self::footer(left, buttons);
         (content.into_any_element(), footer)
     }
 }

@@ -1,8 +1,11 @@
-//! The guided installer: a menu of every choice, like archinstall's.
+//! The guided installer: a few questions ([`simple`]), or a menu of every
+//! choice, like archinstall's.
 //!
 //! Each line of the main menu is a choice and what is chosen; Enter changes
 //! it. Lists filter as you type. Nothing is written to a disk until
 //! "Install" is confirmed.
+
+mod simple;
 
 use std::fmt::Write as _;
 use std::io::{self, Stdout};
@@ -984,7 +987,11 @@ struct Guided<'a> {
     bootloader_chosen: bool,
     /// The user chose the keyboard layout (or the configuration loaded has
     /// one): a change of locale no longer changes it.
-    keymap_chosen: bool
+    keymap_chosen: bool,
+    /// The same for the time zone, or the distribution has its own.
+    timezone_chosen: bool,
+    /// The user chose the profile: no desktop is suggested any more.
+    profile_chosen: bool
 }
 
 impl Guided<'_> {
@@ -2500,8 +2507,22 @@ impl Guided<'_> {
         .map(|d| d.path.clone()) else {
             return Ok(());
         };
+        self.reinstall_on(screen, &device, true)?;
+        Ok(())
+    }
+
+    /// Replaces the system on `device`, keeping `/home`, after asking for
+    /// the passphrase when it is encrypted (and with `ask_unlock`, what
+    /// opens it at boot). Whether it can be done, and was not left.
+    fn reinstall_on(
+        &mut self,
+        screen: &mut Screen,
+        device: &str,
+        ask_unlock: bool
+    ) -> Result<bool> {
+        let title = "Install again, keeping /home";
         let own = self.distro.id.clone();
-        let found = crate::beside::inspect(&device, true)
+        let found = crate::beside::inspect(device, true)
             .map_err(|e| format!("{e:#}"))
             .and_then(|details| {
                 let layout = crate::reinstall::layout(
@@ -2512,7 +2533,10 @@ impl Guided<'_> {
             });
         let (details, mut layout) = match found {
             Ok(found) => found,
-            Err(e) => return message(screen, title, &e)
+            Err(e) => {
+                message(screen, title, &e)?;
+                return Ok(false);
+            }
         };
         let mut passphrase = None;
         if layout.encrypt {
@@ -2524,7 +2548,7 @@ impl Guided<'_> {
                 true
             )?;
             if passphrase.is_none() {
-                return Ok(());
+                return Ok(false);
             }
         }
         if let Err(e) = crate::reinstall::check(
@@ -2533,9 +2557,10 @@ impl Guided<'_> {
             passphrase.as_deref(),
             &own
         ) {
-            return message(screen, title, &format!("{e:#}"));
+            message(screen, title, &format!("{e:#}"))?;
+            return Ok(false);
         }
-        if layout.encrypt {
+        if layout.encrypt && ask_unlock {
             layout.unlock = self.choose_unlock(screen)?;
         }
         self.credentials.encryption_password = passphrase;
@@ -2561,7 +2586,7 @@ impl Guided<'_> {
             layout.unlock = unlock;
             self.config.disk = Some(DiskConfig::Manual(layout));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Changes what unlocks a kept encrypted disk at boot.
@@ -3904,7 +3929,12 @@ pub fn guided(
     save_dir: PathBuf,
     target: PathBuf
 ) -> Result<Outcome> {
-    let loaded = *config != InstallConfig::defaults(distro);
+    // Drivers loaded from a stick are not a configuration.
+    let loaded = *config
+        != InstallConfig {
+            drivers: config.drivers.clone(),
+            ..InstallConfig::defaults(distro)
+        };
     // Firmware in setup mode is an offer to enroll this machine's keys.
     if config.secure_boot.is_none()
         && uefi
@@ -3941,8 +3971,17 @@ pub fn guided(
         save_dir,
         target,
         bootloader_chosen,
-        keymap_chosen: loaded
+        keymap_chosen: loaded,
+        timezone_chosen: loaded || distro.defaults.timezone != "UTC",
+        profile_chosen: loaded
     };
+    // A configuration may have what the simple installation lacks.
+    if !loaded && !advanced {
+        if let Some(outcome) = guided.run_simple(&mut screen)? {
+            return Ok(outcome);
+        }
+        guided.advanced = true;
+    }
     guided.run(&mut screen)
 }
 
@@ -4216,7 +4255,9 @@ mod tests {
             save_dir: PathBuf::new(),
             target: PathBuf::new(),
             bootloader_chosen: chosen,
-            keymap_chosen: false
+            keymap_chosen: false,
+            timezone_chosen: false,
+            profile_chosen: false
         };
         // The disk was chosen first: its default is set.
         guided.default_bootloader();

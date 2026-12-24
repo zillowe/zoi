@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, TestSupportExt as _, div, px
+    SharedString, Styled, TestSupportExt as _, Window, div, px
 };
 use napled::prelude::ButtonVariant;
 use zoios_installer::requirements::{Check, Found, checks, met};
@@ -26,13 +26,17 @@ impl Installer {
         ))
     }
 
-    /// Continues from the welcome screen: to the summary, or first to what
+    /// Continues from the welcome screen: to the choices, or first to what
     /// the machine lacks.
-    pub fn leave_welcome(&mut self, cx: &mut Context<Self>) {
+    pub fn leave_welcome(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
         self.package_set =
             !self.status.online && !(self.facts.offline)().is_empty();
         if met(&self.requirements()) {
-            self.open_hub(cx);
+            self.configure(window, cx);
             return;
         }
         self.form = crate::app::Form::default();
@@ -131,7 +135,11 @@ impl Installer {
                 )
                 .variant(ButtonVariant::Default)
                 .icon_end(IconName::ChevronRight)
-                .on_click(cx.listener(|this, _, _, cx| this.open_hub(cx)))),
+                .on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.configure(window, cx);
+                    }
+                ))),
             ]
         );
         (content, footer)

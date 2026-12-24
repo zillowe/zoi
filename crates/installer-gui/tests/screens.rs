@@ -107,6 +107,7 @@ impl Shots {
             &mut gpui_kit::Context<Installer>
         ) + 'static
     ) {
+        let simple = name.starts_with("01-") || name.starts_with("40");
         let opening = self.cx.update(|cx| {
             gpui_kit::open_window(
                 gpui_kit::WindowOptions {
@@ -140,7 +141,14 @@ impl Shots {
             ready(opening).expect("the window opens");
         self.cx
             .update_window(handle, |_, window, cx| {
-                view.update(cx, |installer, cx| drive(installer, window, cx));
+                view.update(cx, |installer, cx| {
+                    // The welcome screens and the simple steps are shown as
+                    // they start; the rest is the summary's.
+                    if !simple {
+                        installer.simple = false;
+                    }
+                    drive(installer, window, cx);
+                });
                 window.render_frame(cx);
             })
             .expect("the window updates");
@@ -269,11 +277,11 @@ fn run(dir: PathBuf) {
         options(distro.clone()),
         fresh.clone(),
         none.clone(),
-        |i, _, cx| {
+        |i, window, cx| {
             i.facts.memory_kib = 1 << 20;
             i.status.online = false;
             i.status.network = "Not connected".to_string();
-            i.leave_welcome(cx);
+            i.leave_welcome(window, cx);
         }
     );
     shots.shot(
@@ -597,6 +605,52 @@ fn run(dir: PathBuf) {
                 i.open_page(Page::Profile, window, cx);
                 if large {
                     i.open_screenshot("plasma", 0, window, cx);
+                }
+            }
+        );
+    }
+    for (name, disk) in [
+        ("40-simple-desktop", None),
+        ("40b-simple-disk", Some("/dev/nvme1n1")),
+        ("40c-simple-disk-windows", Some("/dev/nvme0n1"))
+    ] {
+        shots.shot(
+            name,
+            options(distro.clone()),
+            fresh.clone(),
+            none.clone(),
+            move |i, window, cx| {
+                i.configure(window, cx);
+                if let Some(disk) = disk {
+                    i.page_done(window, cx);
+                    i.pick_simple_disk(disk.to_string(), cx);
+                }
+            }
+        );
+    }
+    for (name, review) in
+        [("40d-simple-account", false), ("40e-simple-review", true)]
+    {
+        shots.shot(
+            name,
+            options(distro.clone()),
+            fresh.clone(),
+            none.clone(),
+            move |i, window, cx| {
+                i.configure(window, cx);
+                i.page_done(window, cx);
+                i.pick_simple_disk("/dev/nvme1n1".to_string(), cx);
+                i.page_done(window, cx);
+                for (field, text) in [
+                    ("user-full-name", "Alex Doe"),
+                    ("user-name", "alex"),
+                    ("user-pass1", "correct horse battery"),
+                    ("user-pass2", "correct horse battery")
+                ] {
+                    i.set_value(field, text, window, cx);
+                }
+                if review {
+                    i.page_done(window, cx);
                 }
             }
         );

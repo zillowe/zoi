@@ -42,7 +42,8 @@ pub struct Options {
     pub distro: Distro,
     /// Where its definition came from (none: built in).
     pub distro_source: Option<PathBuf>,
-    /// Offer the choices most installations do not need.
+    /// Start with every choice instead of the simple installation, with
+    /// those most installations do not need.
     pub advanced: bool,
     /// Show every step of the installation without changing anything.
     pub dry_run: bool,
@@ -257,7 +258,21 @@ pub struct Installer {
     pub bootloader_chosen: bool,
     /// The user chose the keyboard layout (or the configuration loaded has
     /// one): a change of language no longer changes it.
-    pub keymap_chosen: bool
+    pub keymap_chosen: bool,
+    /// The same for the time zone, or the distribution has its own.
+    pub timezone_chosen: bool,
+    /// A few questions one after the other ([`crate::pages::simple`])
+    /// instead of the summary of every choice.
+    pub simple: bool,
+    /// The summary has the choices most installations do not need too.
+    pub advanced: bool,
+    /// A step of the simple installation was opened from the review, and
+    /// goes back there.
+    pub changing: bool,
+    /// The simple installation suggested a desktop.
+    pub desktop_suggested: bool,
+    /// The user name the simple installation made of the full name.
+    pub suggested_name: String
 }
 
 impl Installer {
@@ -281,8 +296,14 @@ impl Installer {
         let keymap_chosen = config
             != InstallConfig {
                 secure_boot: config.secure_boot,
+                drivers: config.drivers.clone(),
                 ..InstallConfig::defaults(&options.distro)
             };
+        // A configuration may have what the simple installation lacks.
+        let simple = !options.advanced && !keymap_chosen;
+        let advanced = options.advanced;
+        let timezone_chosen =
+            keymap_chosen || options.distro.defaults.timezone != "UTC";
         crate::pages::screenshots::keep_existing(&mut options.distro);
         let mut installer = Self {
             options: Arc::new(options),
@@ -309,8 +330,15 @@ impl Installer {
             pending_device: None,
             reread_pending: false,
             bootloader_chosen,
-            keymap_chosen
+            keymap_chosen,
+            timezone_chosen,
+            simple,
+            advanced,
+            changing: false,
+            desktop_suggested: false,
+            suggested_name: String::new()
         };
+        installer.guess_timezone();
         if installer.screen == Screen::Welcome {
             installer.open_welcome(window, cx);
         }
@@ -587,7 +615,9 @@ impl Installer {
         window: &mut Window,
         cx: &mut Context<Self>
     ) {
-        let _ = window;
+        if key == "user-full-name" && self.simple {
+            self.suggest_username(window, cx);
+        }
         if key == "search" {
             cx.notify();
         }
@@ -636,6 +666,10 @@ impl Installer {
                     crate::system::load_keymap(value);
                 }
             }
+            Screen::Welcome if key == "timezone" => {
+                self.timezone_chosen = true;
+                self.config.timezone = value.to_string();
+            }
             Screen::Detail(page) => {
                 self.on_page_choice(page, key, value, window, cx);
             }
@@ -660,6 +694,8 @@ impl Installer {
         self.setup_language_form(window, cx);
         let keymap = self.config.keymap.clone();
         self.keymap_choice(&keymap, window, cx);
+        let timezone = self.config.timezone.clone();
+        self.zone_choice(&timezone, window, cx);
         self.input(
             "try",
             "",
@@ -722,26 +758,35 @@ impl Installer {
                 self.open_page(next, window, cx);
             }
             Ok(None) => {
-                if let Some(draft) = self.draft.take() {
-                    self.config = draft.config;
-                    self.credentials = draft.credentials;
+                self.keep_draft(page);
+                if self.simple {
+                    self.next_step(page, window, cx);
+                } else {
+                    self.open_hub(cx);
                 }
-                if page == Page::Bootloader {
-                    self.bootloader_chosen = true;
-                }
-                match page {
-                    Page::Keyboard => self.keymap_chosen = true,
-                    Page::Language => {
-                        self.guess_keymap();
-                    }
-                    _ => {}
-                }
-                self.open_hub(cx);
             }
             Err(message) => {
                 self.notice = Some(message);
                 cx.notify();
             }
+        }
+    }
+
+    /// Makes the draft of `page`, which accepted it, the configuration.
+    pub fn keep_draft(&mut self, page: Page) {
+        if let Some(draft) = self.draft.take() {
+            self.config = draft.config;
+            self.credentials = draft.credentials;
+        }
+        match page {
+            Page::Bootloader => self.bootloader_chosen = true,
+            Page::Keyboard => self.keymap_chosen = true,
+            Page::Time => self.timezone_chosen = true,
+            Page::Language => {
+                self.guess_keymap();
+                self.guess_timezone();
+            }
+            _ => {}
         }
     }
 
@@ -797,8 +842,7 @@ impl Installer {
 
     /// The sidebar: the logo, the stages, and the live system's status.
     fn render_sidebar(&self) -> AnyElement {
-        let stage = self.screen.stage();
-        let names = ["Welcome", "Configure", "Review", "Install", "Finish"];
+        let (names, stage) = self.stages();
         let steps = names.iter().enumerate().map(|(i, name)| {
             let done = i < stage;
             let active = i == stage;
@@ -1051,6 +1095,7 @@ impl Installer {
             Screen::Welcome => self.render_welcome(window, cx),
             Screen::Requirements => self.render_requirements(cx),
             Screen::Hub => self.render_hub(cx),
+            Screen::Detail(page) if self.simple => self.render_step(page, cx),
             Screen::Detail(page) => {
                 let content = self.render_page(page, window, cx);
                 let left = match &self.notice {

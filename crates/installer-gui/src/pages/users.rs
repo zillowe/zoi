@@ -22,7 +22,7 @@ use crate::widgets::{
 
 /// What the password fields say: the strength meter, a mismatch, and a
 /// weak password's warning.
-fn password_feedback(
+pub fn password_feedback(
     rules: &Rules,
     id: &str,
     first: &str,
@@ -178,6 +178,17 @@ impl Installer {
                     );
                     let first = (!self.config.users.is_empty()).then_some(0);
                     self.load_user(first, window, cx);
+                    if self.simple {
+                        let host = self.config.hostname.clone();
+                        self.input(
+                            "hostname",
+                            &host,
+                            "Computer name",
+                            false,
+                            window,
+                            cx
+                        );
+                    }
                 } else if let Some(draft) = &mut self.draft {
                     draft.ssh_keys.clone_from(&draft.config.root_ssh_keys);
                 }
@@ -1059,6 +1070,9 @@ impl Installer {
                 Ok(())
             }
             Page::Users => {
+                if self.simple {
+                    self.check_simple_account(cx)?;
+                }
                 self.apply_user(cx)?;
                 if let Some(d) = &mut self.draft
                     && !d.config.users.is_empty()

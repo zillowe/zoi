@@ -54,7 +54,8 @@ struct Args {
     #[arg(long)]
     dry_run: bool,
 
-    /// Offer choices most installations do not need
+    /// Start with every choice instead of the simple installation, with
+    /// those most installations do not need
     #[arg(long)]
     advanced: bool,
 

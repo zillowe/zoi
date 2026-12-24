@@ -183,7 +183,13 @@ impl DiskUi {
 }
 
 /// The disk chosen in `ui`, and the layout replacing the system on it.
-fn reinstall_plan(ui: &DiskUi) -> Result<(DiskDetails, ManualLayout), String> {
+///
+/// # Errors
+///
+/// Returns why the system on it cannot be replaced.
+pub fn reinstall_plan(
+    ui: &DiskUi
+) -> Result<(DiskDetails, ManualLayout), String> {
     let details = match &ui.details {
         Some(details) => details.clone()?,
         None => return Err("The disk was not read.".to_string())
@@ -300,7 +306,7 @@ impl Installer {
             window,
             cx
         );
-        if !self.options.advanced {
+        if !self.advanced {
             return;
         }
         let opal = DiskUi::from_config(self.config.disk.as_ref()).opal;
@@ -429,10 +435,13 @@ impl Installer {
         if needs_details {
             self.read_details();
         }
+        if self.simple {
+            self.suggest_disk(cx);
+        }
     }
 
     /// Reads the chosen disk's table, to install beside its systems.
-    fn read_details(&mut self) {
+    pub fn read_details(&mut self) {
         let inspect = self.facts.inspect.clone();
         if let Some(draft) = &mut self.draft
             && let Some(device) = &draft.disk.device
@@ -608,7 +617,7 @@ impl Installer {
     }
 
     /// Changes the destination page's choices with `change`.
-    fn change_disk(
+    pub fn change_disk(
         &mut self,
         change: impl FnOnce(&mut DiskUi),
         cx: &mut Context<Self>
@@ -627,9 +636,15 @@ impl Installer {
         if before != after
             && let Some(draft) = &mut self.draft
         {
-            draft.disk.details = None;
-            draft.disk.shrink = None;
-            draft.disk.shrinkable = None;
+            // The simple installation offers what suits the disk, so it
+            // keeps what was read of it.
+            if !self.simple
+                || before.is_none_or(|(_, device)| device != draft.disk.device)
+            {
+                draft.disk.details = None;
+                draft.disk.shrink = None;
+                draft.disk.shrinkable = None;
+            }
             draft
                 .disk
                 .raid_disks
@@ -638,6 +653,7 @@ impl Installer {
                 draft.disk.home_disk = None;
             }
             if matches!(draft.disk.mode, DiskMode::Beside | DiskMode::Reinstall)
+                && draft.disk.details.is_none()
             {
                 self.read_details();
             }
@@ -671,7 +687,7 @@ impl Installer {
         column()
             .gap(px(10.))
             .child(self.recovery_key_row(cx))
-            .when(self.options.advanced, |c| {
+            .when(self.advanced, |c| {
                 c.child(field(
                     "Backup passphrase",
                     row()
@@ -699,7 +715,7 @@ impl Installer {
     ///
     /// Returns what is wrong with them, for the page's footer.
     fn keep_more_keys(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        if !self.options.advanced {
+        if !self.advanced {
             return Ok(());
         }
         let backup = self.value("backup1", cx);
@@ -736,7 +752,7 @@ impl Installer {
 
     /// Whether the disk `device` can encrypt itself, and that is offered.
     fn offers_opal(&self, device: Option<&str>) -> bool {
-        self.options.advanced
+        self.advanced
             && self
                 .facts
                 .disks
@@ -746,7 +762,7 @@ impl Installer {
 
     /// The passphrase panel: the switch, two passphrase inputs, their
     /// strength and what else unlocks.
-    fn passphrase_panel(
+    pub fn passphrase_panel(
         &self,
         title: &str,
         description: &str,
@@ -822,7 +838,7 @@ impl Installer {
                         "A passphrase is set; leave these empty to keep it."
                     ))
                 })
-                .when(self.unlock_kinds().len() > 1, |c| {
+                .when(!self.simple && self.unlock_kinds().len() > 1, |c| {
                     c.child(self.select_field("unlock"))
                 })
                 .when(
@@ -840,20 +856,16 @@ impl Installer {
             .into_any_element()
     }
 
-    /// The destination page.
-    pub fn render_destination(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(draft) = &self.draft else {
-            return div().into_any_element();
-        };
-        let ui = draft.disk.clone();
-        let name = self.distro().name.clone();
+    /// The disks to choose from, as cards.
+    pub fn disk_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chosen = self.draft.as_ref().and_then(|d| d.disk.device.clone());
         let disks: Vec<AnyElement> = self
             .facts
             .disks
             .iter()
             .map(|info| {
                 let d = &info.disk;
-                let selected = ui.device.as_deref() == Some(d.path.as_str());
+                let selected = chosen.as_deref() == Some(d.path.as_str());
                 let usb = d.removable || d.transport == "usb";
                 let path = d.path.clone();
                 let mut second =
@@ -942,13 +954,17 @@ impl Installer {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let path = path.clone();
-                        this.change_disk(|ui| ui.device = Some(path), cx);
+                        if this.simple {
+                            this.pick_simple_disk(path, cx);
+                        } else {
+                            this.change_disk(|ui| ui.device = Some(path), cx);
+                        }
                     }))
                     .test_support()
                     .into_any_element()
             })
             .collect();
-        let disk_section = if disks.is_empty() {
+        if disks.is_empty() {
             info_box(
                 "No free disk was found (disks with something mounted are not \
                  offered)."
@@ -956,7 +972,17 @@ impl Installer {
             .into_any_element()
         } else {
             grid(3, 8., disks)
+        }
+    }
+
+    /// The destination page.
+    pub fn render_destination(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = &self.draft else {
+            return div().into_any_element();
         };
+        let ui = draft.disk.clone();
+        let name = self.distro().name.clone();
+        let disk_section = self.disk_cards(cx);
         let mode_card = |id: &'static str,
                          mode: DiskMode,
                          title: String,
@@ -1091,7 +1117,7 @@ impl Installer {
 
     /// Whether network disks are offered.
     fn can_attach(&self) -> bool {
-        self.options.advanced && self.distro().features.contains_key("iscsi")
+        self.advanced && self.distro().features.contains_key("iscsi")
     }
 
     /// The fields attaching network disks.
@@ -1203,7 +1229,7 @@ impl Installer {
 
     /// What replacing the system keeps, and the passphrase of an encrypted
     /// one.
-    fn render_reinstall(
+    pub fn render_reinstall(
         &self,
         ui: &DiskUi,
         cx: &mut Context<Self>
@@ -1240,7 +1266,7 @@ impl Installer {
                         self.text_field("pass1")
                     ))
                     .child(hint("It opens the disk now, and stays as it is."))
-                    .when(self.unlock_kinds().len() > 1, |p| {
+                    .when(!self.simple && self.unlock_kinds().len() > 1, |p| {
                         p.child(self.select_field("unlock"))
                     })
                     .child(self.more_keys(cx))
@@ -1342,9 +1368,9 @@ impl Installer {
             .filter(|d| Some(&d.disk.path) != ui.device.as_ref())
             .count();
         let show_more =
-            ui.mode == DiskMode::Whole && (others > 0 || self.options.advanced);
+            ui.mode == DiskMode::Whole && (others > 0 || self.advanced);
         let device = ui.device.clone().unwrap_or_default();
-        let link_text = if self.options.advanced {
+        let link_text = if self.advanced {
             "Advanced layout: RAID, LVM, /home on another disk"
         } else {
             "More disks: RAID, /home on another disk"
@@ -1528,7 +1554,7 @@ impl Installer {
                 self.select_field("home-disk")
             )));
         }
-        if self.options.advanced
+        if self.advanced
             && !ui.filesystem.is_pool()
             && ui.raid != Some(RaidLevel::BtrfsRaid1)
         {
@@ -1569,7 +1595,7 @@ impl Installer {
 
     /// What is on the disk to install beside, and whether the new system
     /// fits in its free space.
-    fn render_beside_info(
+    pub fn render_beside_info(
         &self,
         ui: &DiskUi,
         cx: &mut Context<Self>
@@ -1933,7 +1959,7 @@ impl Installer {
         let zfs = ui.filesystem == Filesystem::Zfs;
         let lvm = ui.lvm
             && !ui.filesystem.is_pool()
-            && self.options.advanced
+            && self.advanced
             && ui.raid != Some(RaidLevel::BtrfsRaid1);
         WholeDisk {
             device: ui.device.clone().unwrap_or_default(),

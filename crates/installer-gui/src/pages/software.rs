@@ -148,26 +148,7 @@ impl Installer {
                         .into_any_element()
                     })
                     .collect();
-                let groups: Vec<AnyElement> = self
-                    .distro()
-                    .app_groups_for(&draft.config.profile)
-                    .map(|group| {
-                        let name = group.name.clone();
-                        check_row(
-                            SharedString::from(format!("apps-{name}")),
-                            group.title().to_string(),
-                            group.description.clone(),
-                            draft.config.app_groups.contains(&name)
-                        )
-                        .on_change(cx.listener(move |this, _, _, cx| {
-                            this.change_draft(
-                                |d| d.config.toggle_app_group(&name),
-                                cx
-                            );
-                        }))
-                        .into_any_element()
-                    })
-                    .collect();
+                let apps = self.app_groups(cx);
                 let screenshots =
                     self.render_screenshots(&draft.config.profile, cx);
                 column()
@@ -178,12 +159,7 @@ impl Installer {
                     ))
                     .child(div().mt(px(18.)).child(grid(2, 8., cards)))
                     .children(screenshots)
-                    .when(!groups.is_empty(), |c| {
-                        c.child(column().mt(px(18.)).gap(px(10.)).child(field(
-                            "Applications to add",
-                            grid(2, 10., groups)
-                        )))
-                    })
+                    .children(apps)
                     .into_any_element()
             }
             Page::Kernel => {
@@ -319,6 +295,35 @@ impl Installer {
                     .into_any_element()
             }
         }
+    }
+
+    /// The groups of applications to add to the profile, if it has any.
+    pub fn app_groups(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let draft = self.draft.as_ref()?;
+        let groups: Vec<AnyElement> = self
+            .distro()
+            .app_groups_for(&draft.config.profile)
+            .map(|group| {
+                let name = group.name.clone();
+                check_row(
+                    SharedString::from(format!("apps-{name}")),
+                    group.title().to_string(),
+                    group.description.clone(),
+                    draft.config.app_groups.contains(&name)
+                )
+                .on_change(cx.listener(move |this, _, _, cx| {
+                    this.change_draft(|d| d.config.toggle_app_group(&name), cx);
+                }))
+                .into_any_element()
+            })
+            .collect();
+        (!groups.is_empty()).then(|| {
+            column()
+                .mt(px(18.))
+                .gap(px(10.))
+                .child(field("Applications to add", grid(2, 10., groups)))
+                .into_any_element()
+        })
     }
 
     /// The field loading drivers from a USB stick.

@@ -16,6 +16,7 @@ pub mod review;
 pub mod save;
 pub mod save_log;
 pub mod screenshots;
+pub mod simple;
 pub mod software;
 pub mod system;
 pub mod users;

@@ -92,6 +92,10 @@ impl Installer {
                 let keymap = self.config.keymap.clone();
                 self.keymap_choice(&keymap, window, cx);
             }
+            if self.guess_timezone() {
+                let timezone = self.config.timezone.clone();
+                self.zone_choice(&timezone, window, cx);
+            }
         }
         cx.notify();
     }
@@ -112,6 +116,26 @@ impl Installer {
                     crate::system::load_keymap(&keymap);
                 }
                 self.config.keymap = keymap;
+                true
+            }
+            _ => false
+        }
+    }
+
+    /// Takes the time zone of the locale's country, until one is chosen.
+    /// Whether it changed.
+    pub fn guess_timezone(&mut self) -> bool {
+        if self.timezone_chosen {
+            return false;
+        }
+        let guessed = zoios_installer::guess::time_zone(
+            &self.config.locale,
+            &self.facts.zone_tab,
+            &self.facts.timezones
+        );
+        match guessed {
+            Some(zone) if zone != self.config.timezone => {
+                self.config.timezone = zone;
                 true
             }
             _ => false
@@ -258,8 +282,8 @@ impl Installer {
                     .child(div().flex_1().min_w_0().child(Self::heading(
                         format!("Welcome to {name}"),
                         "Choose the language for the installation and the new \
-                         system. Everything can be changed later in the \
-                         summary."
+                         system. Nothing is changed on this computer until \
+                         you confirm it at the end."
                     )))
                     .child(div().flex_shrink_0().child(theme_choice()))
             )
@@ -280,32 +304,38 @@ impl Installer {
                     .mt(px(14.))
                     .gap(px(12.))
                     .items_end()
-                    .child(div().w(px(330.)).child(field(
+                    .child(div().flex_1().min_w_0().child(field(
+                        "Time zone",
+                        self.select_field("timezone")
+                    )))
+                    .child(div().flex_1().min_w_0().child(field(
                         "Keyboard layout",
                         self.select_field("keymap")
                     )))
-                    .child(div().flex_1().child(field(
+                    .child(div().flex_1().min_w_0().child(field(
                         "Try your keyboard",
                         self.text_field("try")
                     )))
             )
             .into_any_element();
+        let mut buttons = vec![any(button("quit", "Quit")
+            .on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx))))];
+        if self.simple {
+            buttons.insert(0, Self::advanced_button(cx));
+        }
+        buttons.push(any(button("continue", "Continue")
+            .variant(ButtonVariant::Default)
+            .icon_end(IconName::ChevronRight)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.leave_welcome(window, cx);
+            }))));
         let footer = Self::footer(
             Self::footer_note(
                 IconName::Info,
                 theme::muted_foreground(),
                 "The live system switches to this keyboard layout right away."
             ),
-            vec![
-                any(button("quit", "Quit")
-                    .on_click(cx.listener(|this, _, _, cx| this.ask_quit(cx)))),
-                any(button("continue", "Continue")
-                    .variant(ButtonVariant::Default)
-                    .icon_end(IconName::ChevronRight)
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.leave_welcome(cx))
-                    )),
-            ]
+            buttons
         );
         (content, footer)
     }

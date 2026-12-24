@@ -87,6 +87,11 @@ pub struct Facts {
     pub locales: Vec<String>,
     /// The time zones.
     pub timezones: Vec<String>,
+    /// The time zones by country: the text of
+    /// [`zoios_installer::guess::ZONE_TAB`].
+    pub zone_tab: String,
+    /// The desktop the live system runs (`XDG_CURRENT_DESKTOP`).
+    pub desktop: Option<String>,
     /// The network interfaces.
     pub interfaces: Vec<String>,
     /// The firmware packages this machine needs.
@@ -211,6 +216,9 @@ impl Facts {
             keymaps: zoios_installer::tui::keymaps(),
             locales: zoios_installer::tui::locales(),
             timezones: zoios_installer::tui::timezones(),
+            zone_tab: std::fs::read_to_string(zoios_installer::guess::ZONE_TAB)
+                .unwrap_or_default(),
+            desktop: std::env::var("XDG_CURRENT_DESKTOP").ok(),
             interfaces: zoios_installer::hardware::interfaces(),
             firmware: zoios_installer::hardware::detect_firmware(distro),
             memory_kib: zoios_installer::hardware::memory_kib(),

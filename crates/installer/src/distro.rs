@@ -89,9 +89,18 @@ pub struct Distro {
 pub struct Profile {
     /// The name the user picks (`server`).
     pub name: String,
+    /// What the simple installation calls it (`KDE Plasma`; unset: its
+    /// name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// What it is for.
     #[serde(default)]
     pub description: String,
+    /// The desktop it installs, as `XDG_CURRENT_DESKTOP` names it (`KDE`).
+    /// The simple installation shows desktops first, and suggests the one
+    /// the live system runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<String>,
     /// Packages it adds.
     #[serde(default)]
     pub packages: Vec<String>,
@@ -135,6 +144,12 @@ pub struct Screenshot {
 }
 
 impl Profile {
+    /// What the simple installation calls it.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.name)
+    }
+
     /// Whether its systems hide the boot menu.
     #[must_use]
     pub fn hides_boot_menu(&self) -> bool {
@@ -434,11 +449,72 @@ impl Distro {
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
     }
+
+    /// The profiles as the simple installation lists them: the desktops
+    /// first.
+    #[must_use]
+    pub fn profiles_desktops_first(&self) -> Vec<&Profile> {
+        let (desktops, others): (Vec<_>, Vec<_>) =
+            self.profiles.iter().partition(|p| p.desktop.is_some());
+        desktops.into_iter().chain(others).collect()
+    }
+
+    /// The profile the simple installation suggests on a live system whose
+    /// `XDG_CURRENT_DESKTOP` is `running`: the same desktop, else the
+    /// default profile when it is a desktop, else the first desktop. `None`
+    /// without any desktop.
+    #[must_use]
+    pub fn suggested_desktop(&self, running: Option<&str>) -> Option<&Profile> {
+        let mut names = running.unwrap_or_default().split(':');
+        names
+            .find_map(|name| {
+                self.profiles.iter().find(|p| {
+                    p.desktop
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(name))
+                })
+            })
+            .or_else(|| {
+                self.profile(self.default_profile.as_deref()?)
+                    .filter(|p| p.desktop.is_some())
+            })
+            .or_else(|| self.profiles.iter().find(|p| p.desktop.is_some()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_live_systems_desktop_is_suggested() {
+        let mut distro = Distro::builtin().expect("built-in parses");
+        let name = |distro: &Distro, running: Option<&str>| {
+            distro.suggested_desktop(running).map(|p| p.name.clone())
+        };
+        for (running, expected) in [
+            (Some("KDE"), "plasma"),
+            (Some("GNOME"), "gnome"),
+            (Some("parlex:GNOME"), "gnome"),
+            (Some("COSMIC"), "plasma"),
+            (Some(""), "plasma"),
+            (None, "plasma")
+        ] {
+            assert_eq!(name(&distro, running).as_deref(), Some(expected));
+        }
+        let names: Vec<&str> = distro
+            .profiles_desktops_first()
+            .iter()
+            .map(|p| p.title())
+            .collect();
+        assert_eq!(names.first(), Some(&"KDE Plasma"));
+        assert_eq!(names.get(1), Some(&"GNOME"));
+        assert_eq!(names.len(), distro.profiles.len());
+        distro.default_profile = Some("gnome".to_string());
+        assert_eq!(name(&distro, None).as_deref(), Some("gnome"));
+        distro.profiles.retain(|p| p.desktop.is_none());
+        assert_eq!(name(&distro, Some("KDE")), None);
+    }
 
     #[test]
     fn builtin_definition_parses() {

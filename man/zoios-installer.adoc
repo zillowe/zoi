@@ -18,7 +18,20 @@ zoios-installer - install a ZoiOS distribution from its live system
 == Description
 
 *zoios-installer* is the guided installer of a ZoiOS live system (Parlex
-Linux unless another distribution is configured). It shows a menu of every
+Linux unless another distribution is configured). It starts with a simple
+installation or, with *Advanced*, a menu of every choice.
+
+The simple installation asks for the language, time zone, keyboard layout,
+desktop, disk and one user (an administrator; root has no password), and
+uses defaults for everything else: btrfs with compression, the
+distribution's host name, and the desktop's network and bootloader. The time
+zone and keyboard layout are guessed from the language's country. When the
+disk holds something, it can be kept (the new system goes beside it, on
+UEFI), replaced keeping _/home_ (a system of the same distribution), or
+erased. Esc goes back one question. After the review, *Advanced* opens the
+menu with the answers given.
+
+The menu shows every
 choice: keyboard layout, locale, disk layout and encryption, swap,
 bootloader, host name, root password, users, profile, network, extra
 packages, time zone, network time and firmware. *Save configuration* writes
@@ -134,7 +147,9 @@ When the installation fails, the target is left mounted to look at.
   Show every step of the installation without changing anything.
 
 *--advanced*::
-  Also offer the choices most installations do not need: LVM, extra
+  Start with the menu of every choice instead of the simple installation,
+  as a configuration to start from does. As *Advanced* in the installer, it
+  also offers the choices most installations do not need: LVM, extra
   registries,
   custom commands run in the new system after installing, commands run when
   the installation fails, another machine to send the log to,
@@ -463,7 +478,10 @@ definition. Its keys:
   Registry URLs added before installing, beside the official one.
 *profiles*::
   A list of `{name, description, packages, services}`; *services* are
-  systemd units the profile enables. Optional keys: *network*,
+  systemd units the profile enables. Optional keys: *title*, what the
+  simple installation calls it; *desktop*, the desktop it installs as
+  *XDG_CURRENT_DESKTOP* names it (`KDE`), listed first and suggested on a
+  live system running it; *network*,
   *kernel_params*, *boot_menu* (`hidden`) and *bootloader*
   (`systemd-boot`, `grub` or `limine`), the bootloader chosen unless the
   user picks one (unset: systemd-boot on UEFI, GRUB on BIOS). It yields

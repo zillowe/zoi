@@ -81,6 +81,15 @@ fn section_look(title: &str) -> (IconName, Option<Page>) {
     }
 }
 
+/// The step of the simple installation that changes what `page` does.
+fn simple_page(page: Page) -> Option<Page> {
+    match page {
+        Page::Destination | Page::Profile | Page::Users => Some(page),
+        Page::Network => Some(Page::Users),
+        _ => None
+    }
+}
+
 /// A line of the review.
 fn review_line(line: &str) -> AnyElement {
     for word in ["ERASE", "CHANGE", "FORMAT"] {
@@ -165,6 +174,7 @@ impl Installer {
             wrong: false
         });
         self.notice = None;
+        self.changing = false;
         self.screen = Screen::Review;
         cx.notify();
     }
@@ -173,9 +183,13 @@ impl Installer {
     fn review_card(
         title: &str,
         sections: &[&Section],
+        simple: bool,
         cx: &mut Context<Self>
     ) -> AnyElement {
-        let (name, page) = section_look(title);
+        let (name, mut page) = section_look(title);
+        if simple {
+            page = page.and_then(simple_page);
+        }
         panel()
             .px(px(14.))
             .py(px(12.))
@@ -206,6 +220,7 @@ impl Installer {
                                 .child("Change")
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
+                                        this.changing = this.simple;
                                         this.open_page(page, window, cx);
                                     }
                                 ))
@@ -256,6 +271,7 @@ impl Installer {
         let confirmed =
             confirm.is_none_or(|(device, _)| review::confirms(&typed, device));
         let blocked = !state.errors.is_empty();
+        let simple = self.simple;
         let mut content = column()
             .child(Self::heading(
                 "Review the installation",
@@ -268,31 +284,28 @@ impl Installer {
                     .gap(px(10.))
                     .items_start()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Self::review_card("Disk", &disk, cx))
+                        div().flex_1().min_w_0().child(Self::review_card(
+                            "Disk", &disk, simple, cx
+                        ))
                     )
                     .child(
                         column()
                             .flex_1()
                             .min_w_0()
                             .gap(px(10.))
-                            .child(Self::review_card("Boot", &boot, cx))
+                            .child(Self::review_card("Boot", &boot, simple, cx))
                             .child(Self::review_card(
                                 "System and accounts",
                                 &system,
+                                simple,
                                 cx
                             ))
                     )
             );
         for section in rest {
-            content =
-                content.child(div().mt(px(10.)).child(Self::review_card(
-                    &section.title,
-                    &[section],
-                    cx
-                )));
+            content = content.child(div().mt(px(10.)).child(
+                Self::review_card(&section.title, &[section], simple, cx)
+            ));
         }
         if blocked {
             content = content.child(div().mt(px(12.)).child(findings_box(
@@ -425,15 +438,22 @@ impl Installer {
             ),
             None => div().into_any_element()
         };
-        let footer = Self::footer(
-            left,
-            vec![
-                any(button("back", "Back")
-                    .icon(IconName::ArrowLeft)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_hub(cx)))),
-                any(install),
-            ]
-        );
+        let mut buttons = vec![
+            any(button("back", "Back").icon(IconName::ArrowLeft).on_click(
+                cx.listener(|this, _, window, cx| {
+                    if this.simple {
+                        this.open_last_step(window, cx);
+                    } else {
+                        this.open_hub(cx);
+                    }
+                })
+            )),
+            any(install),
+        ];
+        if simple {
+            buttons.insert(0, Self::advanced_button(cx));
+        }
+        let footer = Self::footer(left, buttons);
         (content.into_any_element(), footer)
     }
 

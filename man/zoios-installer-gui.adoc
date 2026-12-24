@@ -21,7 +21,15 @@ zoios-installer-gui - install a ZoiOS distribution from its live desktop
 the configuration, its checks, the review and the installation itself are
 the text installer's.
 
-A sidebar shows the stages (Welcome, Configure, Review, Install, Finish)
+It starts with a simple installation: after the welcome screen (language,
+time zone and keyboard layout), one step each for the desktop, the disk and
+the account, then the review, with defaults for everything else (see
+*zoios-installer*(8)). *Advanced*, on every step, opens the summary of every
+choice with the answers given so far; *Simple installation* goes back, unless
+the disk has a layout the simple installation does not offer. With
+*--advanced* or a configuration to start from, the summary comes first.
+
+A sidebar shows the stages
 and the live system's keyboard layout, network and power. The summary shows
 every choice as a tile, grouped as Localization (keyboard, language, time
 and date), Software (profile, kernel, additional packages, installation
@@ -85,8 +93,9 @@ desktop's sans-serif and monospace fonts are used.
   Show every step of the installation without changing anything. Needs no
   root.
 *--advanced*::
-  Also offer LVM, the removable-media fallback path, extra registries and
-  custom commands.
+  Start with the summary of every choice instead of the simple
+  installation. As *Advanced* in the installer, it also offers LVM, the
+  removable-media fallback path, extra registries and custom commands.
 *--distro* _FILE_::
   The distribution definition (see *zoios-installer*(8)). Its *name* titles
   the window, its *logo* is shown in the sidebar, and a profile's

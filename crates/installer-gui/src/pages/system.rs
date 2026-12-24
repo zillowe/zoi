@@ -696,7 +696,7 @@ impl Installer {
                             )
                         )
                     })
-                    .when(uefi && self.options.advanced, |c| {
+                    .when(uefi && self.advanced, |c| {
                         c.child(
                             check_row(
                                 "removable",
@@ -920,7 +920,7 @@ impl Installer {
                          with a fixed address are used instead."
                     )))
             })
-            .when(self.options.advanced, |c| {
+            .when(self.advanced, |c| {
                 c.child(section(
                     "Advanced",
                     column()

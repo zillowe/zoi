@@ -221,7 +221,7 @@ impl Installer {
     }
 
     /// Adds the time zone select, on `current`.
-    fn zone_choice(
+    pub fn zone_choice(
         &mut self,
         current: &str,
         window: &mut Window,
