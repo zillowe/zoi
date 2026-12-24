@@ -393,7 +393,7 @@ Or by hand, on any machine with Zoi:
 ```sh
 sudo zoi --archives /run/media/live/PARLEX-PKGS/parlex-set \
   system distro build --target /mnt --config ./system.lua
-zoi install --archives /run/media/live/PARLEX-PKGS/parlex-set @main/htop
+zoi install --archives /run/media/live/PARLEX-PKGS/parlex-set htop
 ```
 
 **The set's layout:**
@@ -461,7 +461,7 @@ The desktops are sets on top of `@core/parlex`, in `@main/parlex/desktop`, follo
 - Otherwise list only your hardware's vendors, for example `@core/linux/firmware:intel` for an Intel laptop's Wi-Fi, Bluetooth and graphics, or `@core/linux/firmware:amdgpu` for an AMD Radeon GPU. Add `@core/linux/firmware:amd_ucode` on AMD CPUs for microcode updates.
 - A virtual machine needs no firmware at all.
 
-The sub-packages are `amd` (non-GPU AMD devices), `amd_ucode`, `amdgpu`, `atheros`, `broadcom`, `cirrus`, `intel`, `liquidio`, `marvell`, `mediatek`, `mellanox`, `nfp`, `nvidia`, `other`, `qcom`, `qlogic`, `radeon`, `realtek` and `ti`. They are listed as optional dependencies of `@core/parlex`, so an interactive `zoi install @core/parlex` offers them; `system.lua` (and anything run with `--yes`) installs only what it lists.
+The sub-packages are `amd` (non-GPU AMD devices), `amd_ucode`, `amdgpu`, `atheros`, `broadcom`, `cirrus`, `intel`, `liquidio`, `marvell`, `mediatek`, `mellanox`, `nfp`, `nvidia`, `other`, `qcom`, `qlogic`, `radeon`, `realtek` and `ti`. They are listed as optional dependencies of `@core/parlex`, so an interactive `zoi install parlex` offers them; `system.lua` (and anything run with `--yes`) installs only what it lists.
 
 Without the firmware a device needs, the kernel still boots but that device stays unavailable (`dmesg` shows `failed to load firmware`). Installing the missing sub-package and rebooting fixes it.
 

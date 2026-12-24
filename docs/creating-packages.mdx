@@ -732,7 +732,7 @@ The debug sub-package:
 
 - **Archive:** `<pkgname>-<full_version>-<platform>.debug.zpa`, next to the regular archives. A split package gets one `:debug` for all of its sub-packages.
 - **Layout:** debug files are installed under `/usr/lib/debug/.build-id/xx/yyyy.debug` (or `${pkgstore}/lib/debug/...` for files in the package store), where gdb and debuginfod look them up by the binary's build-id. Binaries without a build-id get `/usr/lib/debug/<path>.debug` and a `.gnu_debuglink` section pointing at it.
-- **Installation:** it is never installed by default, and never part of `main_subs`. Install it explicitly, for example `zoi install @core/gcc:debug`, or let `zoi debuginfo <build-id|file>` (or `zoi debuginfo serve`, for debuginfod clients such as gdb) fetch only the one debug file a debugger asks for.
+- **Installation:** it is never installed by default, and never part of `main_subs`. Install it explicitly, for example `zoi install gcc:debug`, or let `zoi debuginfo <build-id|file>` (or `zoi debuginfo serve`, for debuginfod clients such as gdb) fetch only the one debug file a debugger asks for.
 - **Naming:** the name `debug` is reserved: a package with `sub_package = true` cannot also declare a `debug` entry in `sub_packages`.
 
 ### Build Flags

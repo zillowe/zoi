@@ -92,6 +92,8 @@ Note: Packages from `community`, `test`, and `archive` may carry higher risk. Zo
 
 The `zoi repo` command manages which repositories from the package database are active. Active repositories are searched during package operations like `install` and `search`.
 
+A package directly in an active repository can be named without it: `zoi install linux` finds `@core/linux`. One in a nested repository always needs its full name, also when the repository it is nested in is active: `zoi install @core/python/six`.
+
 | Command                       | Description                                                                                       |
 | ----------------------------- | ------------------------------------------------------------------------------------------------- |
 | `zoi repo add`                | Add an official repo by name or a git repo by URL (interactive if no args).                       |
@@ -187,15 +189,15 @@ You can specify which repository or registry to install a package from using spe
   This installs the `headers` sub-package from the `linux` package in the `core` repository.
 
   ```sh
-  zoi install @core/linux:headers
+  zoi install linux:headers
   ```
 
 - **From a nested repository path:**
 
-  This is useful for platform-specific packages.
+  A package in a nested repository always needs its full name.
 
   ```sh
-  zoi install @core/linux/amd64/nvidia-driver
+  zoi install @core/python/six
   ```
 
   The last component is the package name and the rest is its repository: this is `nvidia-driver` from `core/linux/amd64` (its recipe is `core/linux/amd64/nvidia-driver/nvidia-driver.pkg.lua`, with `repo = "core/linux/amd64"`). Packages in different repositories may share a name, such as `@core/python/build` and another `build` elsewhere; Zoi tells them apart by repository.

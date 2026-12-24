@@ -55,10 +55,10 @@ While `zoi transaction undo` reverts an entire transaction, `zoi rollback` rever
 
 ```sh
 # Roll back a package to its previously installed version
-zoi rollback @core/curl
+zoi rollback curl
 
 # Roll back a specific sub-package
-zoi rollback @core/linux:headers
+zoi rollback linux:headers
 ```
 
 This is useful when you want to undo a single package upgrade without affecting other packages installed in the same transaction.
@@ -75,7 +75,7 @@ For jumping back multiple versions, use `zoi downgrade`:
 
 ```sh
 # Interactive version selection
-zoi downgrade @core/curl
+zoi downgrade curl
 ```
 
 This command scans your local installation store, archive cache, and registry metadata to find every version of the package that has ever been on your system. You can then select which version to install.
