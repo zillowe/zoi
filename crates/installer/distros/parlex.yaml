@@ -236,6 +236,8 @@ hardening:
       offices may ask to log in again each time.
     packages: ["@main/parlex/hardening:network"]
     needs: [networkmanager]
+    # Not a server, whose address has to stay the same.
+    profiles: [minimal, development, plasma, gnome]
   - name: firewall
     title: Let nothing in
     description: >-

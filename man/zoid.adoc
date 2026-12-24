@@ -231,8 +231,9 @@ packages, with the options of their `packages({...})` table entries. If that
 fails, nothing else is changed. It then updates listed packages installed at
 another version than their entry resolves to (it does not downgrade), and
 removes system packages that you installed directly and that the
-configuration no longer lists (packages installed as dependencies are left
-alone). It then applies the declared users and groups, the `system({...})`
+configuration no longer lists, with the dependencies nothing needs any more
+(unless _clean_requirements_on_remove_ is off). One that a package which stays
+still needs is kept, as a dependency. It then applies the declared users and groups, the `system({...})`
 settings (hostname, time zone, locales, console and keyboard layout, network
 time, systemd-networkd networking), regenerates `/etc/fstab` from the declared
 filesystems (only when any are declared), enables the declared services and

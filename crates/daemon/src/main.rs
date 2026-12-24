@@ -759,28 +759,7 @@ fn apply_system_config(
     // longer lists are removed, now that everything it does list is in
     // place. Each removal is a transaction of its own, recorded in the
     // generation so a rollback restores the package.
-    for manifest in zoi::cmd::system::undeclared_system_packages(config) {
-        let source = zoi_resolver::local::installed_manifest_source(&manifest);
-        println!("Removing package no longer in configuration: {source}...");
-        if let Err(e) = zoi::cmd::uninstall::run(
-            std::slice::from_ref(&source),
-            Some(zoi::cli::InstallScope::System),
-            false,
-            false,
-            false,
-            true,
-            false,
-            None,
-            false,
-            false,
-            false
-        ) {
-            problems.push(format!(
-                "Failed to remove {source}, which system.lua no longer lists: \
-                 {e:#}"
-            ));
-        }
-    }
+    problems.extend(zoi::cmd::system::remove_undeclared_packages(config));
     problems.extend(hooks.finish());
     // A kernel pipeline that failed leaves a generation that may not boot.
     let mut boot_failed = problems

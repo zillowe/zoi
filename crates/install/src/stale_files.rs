@@ -123,6 +123,7 @@ pub fn remove_dropped(
             }
         }
         if fs::remove_file(&path).is_ok() {
+            utils::remove_empty_package_dirs(&path);
             result.removed.push(path);
         }
     }

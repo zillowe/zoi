@@ -4,15 +4,17 @@ use anyhow::Result;
 
 use crate::pkg::{local, resolve};
 
-/// The installed sub-packages of the split package `request` names
-/// (without a sub-package), when no whole package of that name is
-/// installed; empty otherwise.
+/// The installed sub-packages, in `scope` when one is given, of the split
+/// package `request` names (without a sub-package), when no whole package of
+/// that name is installed; empty otherwise.
 fn installed_sub_packages(
     request: &resolve::PackageRequest,
+    scope: Option<zoi_core::types::Scope>,
     installed: &[zoi_core::types::InstallManifest]
 ) -> Vec<String> {
     let same = |m: &&zoi_core::types::InstallManifest| {
         m.name.eq_ignore_ascii_case(&request.name)
+            && scope.is_none_or(|scope| m.scope == scope)
             && request
                 .repo
                 .as_ref()
@@ -39,7 +41,7 @@ fn installed_sub_packages(
 }
 
 /// Expands split packages into their individual sub-packages if they are
-/// installed.
+/// installed, looking only in `scope` when one is given.
 ///
 /// # Errors
 ///
@@ -49,7 +51,8 @@ fn installed_sub_packages(
 /// - A package cannot be resolved to a specific version.
 pub fn expand_split_packages(
     package_names: &[String],
-    action: &str
+    action: &str,
+    scope: Option<zoi_core::types::Scope>
 ) -> Result<Vec<String>> {
     let mut expanded_names = Vec::new();
     let installed_packages = local::get_installed_packages()?;
@@ -57,12 +60,13 @@ pub fn expand_split_packages(
     for name in package_names {
         let request = resolve::parse_source_string(name)?;
         let installed_subs =
-            installed_sub_packages(&request, &installed_packages);
+            installed_sub_packages(&request, scope, &installed_packages);
 
         // Found from what is installed, not from a registry: a package
         // installed from a local recipe or archive is in none.
         if request.sub_package.is_none() && !installed_subs.is_empty() {
-            println!(
+            // Not on standard output, which `--plan-json` keeps for the plan.
+            eprintln!(
                 "'{}' is a split package. {} all installed sub-packages: {}",
                 name,
                 action,

@@ -13,6 +13,8 @@ use serde_json::json;
 use crate::cmd::{utils as cmd_utils, ux};
 use crate::pkg::install::pipeline;
 use crate::pkg::merge::handle_backup_files;
+use crate::pkg::uninstall::plan::Installed;
+use crate::pkg::uninstall::unversioned_manifest_source;
 use crate::pkg::{
     config, db, hooks, install, local, pin, resolve, transaction, types
 };
@@ -133,7 +135,12 @@ fn apply_moves_and_obsoletes(
                     .unwrap_or_default(),
                 obsolete.reason
             );
-            let dependents = local::get_dependents(&package_dir)?;
+            let dependents: Vec<String> =
+                Installed::new(local::get_installed_packages()?)?
+                    .needed_by(&m, &[])
+                    .iter()
+                    .map(local::installed_manifest_source)
+                    .collect();
             if !dependents.is_empty() {
                 println!(
                     "   Kept, as other packages depend on it: {}",
@@ -146,7 +153,7 @@ fn apply_moves_and_obsoletes(
                 yes
             ) {
                 crate::pkg::uninstall::run(
-                    &local::installed_manifest_source(&m),
+                    &unversioned_manifest_source(&m),
                     Some(m.scope),
                     yes,
                     false,
@@ -944,7 +951,7 @@ pub fn run_scoped(
     // `upgrade_targets`), so one is enough per package.
     let mut seen_split_packages = HashSet::new();
     let expanded_package_names: Vec<String> =
-        cmd_utils::expand_split_packages(package_names, "Updating")?
+        cmd_utils::expand_split_packages(package_names, "Updating", None)?
             .into_iter()
             .filter(|name| {
                 let Ok(request) = resolve::parse_source_string(name) else {

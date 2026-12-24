@@ -836,6 +836,37 @@ pub fn legacy_completions_dirs(
     dirs
 }
 
+/// Removes the directories that removing the installed file `path` left empty:
+/// its own, then the one above, and so on.
+///
+/// Manifests do not record the directories an install created. Only those
+/// inside `/usr/{include,lib,lib64,libexec,share,src}` and `/opt` go, never
+/// these themselves: an empty directory elsewhere may be there on purpose
+/// (`/etc/sudoers.d`, `/var/lib/...`), and one in a home directory may be the
+/// user's.
+pub fn remove_empty_package_dirs(path: &Path) {
+    let root = crate::sysroot::apply_sysroot(PathBuf::from("/"));
+    let roots = [
+        "usr/include",
+        "usr/lib",
+        "usr/lib64",
+        "usr/libexec",
+        "usr/share",
+        "usr/src",
+        "opt"
+    ]
+    .map(|dir| root.join(dir));
+    for dir in path.ancestors().skip(1) {
+        let inside = roots
+            .iter()
+            .any(|root| dir != root && dir.starts_with(root));
+        // Fails on a directory that is not empty, which ends the walk.
+        if !inside || fs::remove_dir(dir).is_err() {
+            return;
+        }
+    }
+}
+
 /// The form a path a package installs is recorded in (`installed_files`, the
 /// file index): `${usrroot}/...` for a path in the (sys)root in system
 /// scope, `${usrhome}/...` for one in the user's home, otherwise the

@@ -17,6 +17,8 @@ use zoi_system::config::load_system_lua;
 use zoi_system::dns::DnsSetting;
 #[cfg(unix)]
 use zoi_system::protocol::{Request, Response};
+use zoi_uninstall::plan::{Installed, asks_for};
+use zoi_uninstall::unversioned_manifest_source;
 
 /// The root system management command.
 #[derive(Parser, Debug)]
@@ -1052,6 +1054,8 @@ pub fn reconcile_installed_versions(
 
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
+    let installed =
+        zoi_resolver::local::get_installed_packages().unwrap_or_default();
     for spec in &config.packages {
         let Ok(request) = zoi_resolver::resolve::parse_source_string(spec)
         else {
@@ -1061,12 +1065,10 @@ pub fn reconcile_installed_versions(
             version_spec: None,
             ..request
         };
-        let installed = zoi_resolver::local::find_installed_manifests_matching(
-            &request,
-            Scope::System
-        )
-        .unwrap_or_default();
-        let Some(current) = installed.first() else {
+        let Some(current) = installed
+            .iter()
+            .find(|m| m.scope == Scope::System && asks_for(&request, m))
+        else {
             continue;
         };
         let (pkg, version, ..) =
@@ -1148,17 +1150,95 @@ pub fn undeclared_system_packages(
         .filter(|m| m.scope == Scope::System)
         .filter(|m| matches!(m.reason, InstallReason::Direct))
         .filter(|manifest| {
-            !requests.iter().any(|request| {
-                request.name == manifest.name
-                    && request.sub_package == manifest.sub_package
-                    && request.repo.as_ref().is_none_or(|r| r == &manifest.repo)
-                    && request
-                        .handle
-                        .as_ref()
-                        .is_none_or(|h| h == &manifest.registry_handle)
-            })
+            !requests.iter().any(|request| asks_for(request, manifest))
         })
         .collect()
+}
+
+/// Removes the packages `config` does not list (see
+/// [`undeclared_system_packages`]), each as a transaction of its own, those
+/// that need others first. One that a package which stays still needs is
+/// kept, and becomes a dependency: it goes once nothing needs it.
+///
+/// Returns what failed.
+#[must_use]
+pub fn remove_undeclared_packages(
+    config: &zoi_system::config::SystemConfig
+) -> Vec<String> {
+    remove_packages(undeclared_system_packages(config))
+        .into_iter()
+        .map(|(source, e)| {
+            format!(
+                "Failed to remove {source}, which system.lua no longer lists: \
+                 {e:#}"
+            )
+        })
+        .collect()
+}
+
+/// Removes `packages`, which a configuration no longer lists, as
+/// [`remove_undeclared_packages`] describes. Returns the source and error
+/// of each that failed.
+pub(crate) fn remove_packages(
+    mut packages: Vec<zoi_core::types::InstallManifest>
+) -> Vec<(String, anyhow::Error)> {
+    if packages.is_empty() {
+        return Vec::new();
+    }
+    let installed = match zoi_resolver::local::get_installed_packages()
+        .and_then(Installed::new)
+    {
+        Ok(installed) => installed,
+        Err(e) => return vec![("packages".to_string(), e)]
+    };
+    let mut failed = Vec::new();
+    // Keeping one can mean that another it needs has to stay as well.
+    while let Some((index, needed_by)) =
+        packages.iter().enumerate().find_map(|(index, manifest)| {
+            let needed_by = installed.needed_by(manifest, &packages);
+            needed_by.first().cloned().map(|first| (index, first))
+        })
+    {
+        let manifest = packages.remove(index);
+        let source = unversioned_manifest_source(&manifest);
+        let parent = zoi_resolver::local::installed_manifest_source(&needed_by);
+        println!("Keeping {source}, which {parent} needs, as a dependency.");
+        let reason = zoi_core::types::InstallReason::Dependency { parent };
+        if let Err(e) = crate::cmd::mark::set_reason(&manifest, &reason) {
+            failed.push((source, e));
+        }
+    }
+
+    for manifest in installed.removal_order(packages) {
+        // Without the version: with it, an older stored build would be
+        // activated instead.
+        let source = unversioned_manifest_source(&manifest);
+        println!("Removing package no longer in configuration: {source}...");
+        if let Err(e) = crate::cmd::uninstall::run(
+            std::slice::from_ref(&source),
+            Some(match manifest.scope {
+                zoi_core::types::Scope::User => crate::cli::InstallScope::User,
+                zoi_core::types::Scope::System => {
+                    crate::cli::InstallScope::System
+                }
+                zoi_core::types::Scope::Project => {
+                    crate::cli::InstallScope::Project
+                }
+            }),
+            false,
+            false,
+            false,
+            true,
+            crate::cmd::uninstall::args::cleans_requirements(),
+            None,
+            false,
+            false,
+            false
+        ) {
+            failed.push((source, e));
+        }
+    }
+    failed
 }
 
 /// The ids of every recorded package transaction (unfinished and

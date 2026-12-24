@@ -91,6 +91,7 @@ use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant};
+use zoi::pkg::uninstall::plan::same_package;
 
 // ---------------------------------------------------------------------------
 // Enumerations, transcribed from PackageKit's pk-enum.h
@@ -1551,9 +1552,11 @@ fn do_remove(
     }
     reporter.set_status(status::DEP_RESOLVE);
     let plan = removal_plan(ids, allow_deps)?;
+    // Without the version, which would only remove that build and activate an
+    // older stored one.
     let sources: Vec<String> = plan
         .iter()
-        .map(zoi_resolver::local::installed_manifest_source)
+        .map(zoi::pkg::uninstall::unversioned_manifest_source)
         .collect();
     validate_package_names(&sources)?;
 
@@ -1691,18 +1694,6 @@ fn depends_on_name(
         .any(|dep| dependency_name(dep).as_deref() == Some(name))
 }
 
-/// Whether two installed manifests are the same installed package.
-fn same_manifest(
-    a: &zoi_core::types::InstallManifest,
-    b: &zoi_core::types::InstallManifest
-) -> bool {
-    a.name == b.name
-        && a.sub_package == b.sub_package
-        && a.repo == b.repo
-        && a.registry_handle == b.registry_handle
-        && a.scope == b.scope
-}
-
 /// What removing `ids` removes: the packages themselves and, with
 /// `allow_deps`, every installed package depending on them. Without
 /// `allow_deps` a package something else needs is refused, as the
@@ -1725,33 +1716,34 @@ fn removal_plan(
             }
             .into());
         };
-        if !targets.iter().any(|t| same_manifest(t, manifest)) {
+        if !targets.iter().any(|t| same_package(t, manifest)) {
             targets.push(manifest.clone());
         }
     }
+    let installed = zoi::pkg::uninstall::plan::Installed::new(installed)?;
     loop {
-        let dependent = installed.iter().find(|m| {
-            !targets.iter().any(|t| same_manifest(t, m))
-                && targets.iter().any(|t| depends_on_name(m, &t.name))
+        let needed = targets.iter().find_map(|target| {
+            let dependents = installed.needed_by(target, &targets);
+            (!dependents.is_empty()).then(|| (target.name.clone(), dependents))
         });
-        let Some(dependent) = dependent else {
+        let Some((needed, dependents)) = needed else {
             break;
         };
         if !allow_deps {
-            let needed = targets
-                .iter()
-                .find(|t| depends_on_name(dependent, &t.name))
-                .map_or_else(String::new, |t| t.name.clone());
             return Err(PkError {
                 code: error_code::DEP_RESOLUTION_FAILED,
                 message: format!(
                     "{needed} is required by {}; removing it needs allow_deps",
-                    dependent.name
+                    dependents
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )
             }
             .into());
         }
-        targets.push(dependent.clone());
+        targets.extend(dependents);
     }
     Ok(targets)
 }

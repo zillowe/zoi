@@ -14,6 +14,8 @@ use serde_json::json;
 use walkdir::WalkDir;
 
 use crate::cmd::{utils, ux};
+use crate::pkg::uninstall::plan::{Installed, same_package};
+use crate::pkg::uninstall::{needed_error, unversioned_manifest_source};
 use crate::pkg::{self, transaction, types};
 
 /// Runs the `uninstall` command to remove one or more packages.
@@ -76,8 +78,11 @@ pub fn run(
     let mut version_pinned: HashSet<String> = HashSet::new();
     let mut failed_resolution = false;
 
-    let expanded_names =
-        utils::expand_split_packages(package_names, "Uninstalling")?;
+    let expanded_names = utils::expand_split_packages(
+        package_names,
+        "Uninstalling",
+        scope_override
+    )?;
 
     for name in &expanded_names {
         if !plan_json {
@@ -106,11 +111,27 @@ pub fn run(
         ));
     }
 
+    let installed = Installed::new(installed_packages)?;
+    // Removing a pinned version may only go back to an older one: such a
+    // package stays, and so does what it needs.
+    let going = |manifests: &[types::InstallManifest]| {
+        manifests
+            .iter()
+            .filter(|m| !version_pinned.contains(&unversioned_key(m)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     if recursive {
-        collect_recursive_uninstalls(
-            &mut manifests_to_uninstall,
-            &installed_packages
-        )?;
+        let unneeded =
+            installed.unneeded_without(&going(&manifests_to_uninstall));
+        for manifest in unneeded {
+            if !manifests_to_uninstall
+                .iter()
+                .any(|m| same_package(m, &manifest))
+            {
+                manifests_to_uninstall.push(manifest);
+            }
+        }
     }
 
     if manifests_to_uninstall.is_empty() {
@@ -126,37 +147,11 @@ pub fn run(
         return Ok(());
     }
 
-    // The order packages were collected in puts each package before the
-    // dependencies `--recursive` added for it: a dependency cannot be
-    // removed while what needs it is still installed.
-    let collected_order: Vec<String> =
-        manifests_to_uninstall.iter().map(unversioned_key).collect();
-    manifests_to_uninstall.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then_with(|| scope_rank(a.scope).cmp(&scope_rank(b.scope)))
-            .then_with(|| a.registry_handle.cmp(&b.registry_handle))
-            .then_with(|| a.repo.cmp(&b.repo))
-            .then_with(|| a.sub_package.cmp(&b.sub_package))
-            .then_with(|| a.version.cmp(&b.version))
-    });
-    manifests_to_uninstall.dedup_by(|a, b| {
-        a.name == b.name
-            && a.sub_package == b.sub_package
-            && a.repo == b.repo
-            && a.registry_handle == b.registry_handle
-            && a.scope == b.scope
-            && a.version == b.version
-    });
-    if recursive {
-        manifests_to_uninstall.sort_by_key(|m| {
-            let key = unversioned_key(m);
-            collected_order
-                .iter()
-                .position(|k| *k == key)
-                .unwrap_or(usize::MAX)
-        });
-    }
+    // Whatever order they were named in, each package goes before those it
+    // needs.
+    let manifests_to_uninstall =
+        installed.removal_order(manifests_to_uninstall);
+    let removing = going(&manifests_to_uninstall);
 
     let mut total_size_freed_bytes: u64 = 0;
     for manifest in &manifests_to_uninstall {
@@ -218,28 +213,20 @@ pub fn run(
         );
     }
 
-    let removal_ids: std::collections::HashSet<String> = manifests_to_uninstall
-        .iter()
-        .map(removal_identity)
-        .collect();
+    // Packages that others, which stay, still need.
     let mut dangerous = Vec::new();
     let mut impact_json = Vec::new();
     for manifest in &manifests_to_uninstall {
-        let package_dir = pkg::local::get_package_dir(
-            manifest.scope,
-            &manifest.registry_handle,
-            &manifest.repo,
-            &manifest.name
-        )?;
-        let external_dependents = collect_external_dependents(
-            &removal_ids,
-            pkg::local::get_dependents(&package_dir)?
-        );
+        let needed_by = installed.needed_by(manifest, &removing);
+        let external_dependents: Vec<String> = needed_by
+            .iter()
+            .map(pkg::local::installed_manifest_source)
+            .collect();
 
         let source = uninstall_source_str(manifest, &version_pinned);
 
-        if !external_dependents.is_empty() {
-            dangerous.push((source.clone(), external_dependents.clone()));
+        if !needed_by.is_empty() {
+            dangerous.push((manifest, needed_by));
         }
         impact_json.push(json!({
             "source": source,
@@ -262,7 +249,7 @@ pub fn run(
         )
         .row("Recursive", recursive.to_string())
         .row("Packages", manifests_to_uninstall.len().to_string())
-        .row("Dangerous removals", dangerous.len().to_string())
+        .row("Still needed by others", dangerous.len().to_string())
         .row(
             "Estimated freed size",
             crate::pkg::utils::format_bytes(total_size_freed_bytes)
@@ -282,12 +269,17 @@ pub fn run(
             );
         }
         if !dangerous.is_empty() {
-            for (source, deps) in &dangerous {
+            for (manifest, deps) in &dangerous {
                 report = report.item(
-                    source.clone(),
+                    unversioned_manifest_source(manifest),
                     format!("blocks {} dependent(s)", deps.len()),
                     deps.iter()
-                        .map(|dep| format!("dependent: {dep}"))
+                        .map(|dep| {
+                            format!(
+                                "dependent: {}",
+                                pkg::local::installed_manifest_source(dep)
+                            )
+                        })
                         .collect::<Vec<_>>()
                 );
             }
@@ -310,29 +302,16 @@ pub fn run(
         return Ok(());
     }
 
+    // Refused before anything changes: removing them would leave the
+    // packages that need them broken.
     if !dangerous.is_empty() {
-        println!(
-            "\n{} Removing these packages will break dependents:",
-            "Warning".yellow().bold()
-        );
-        for (source, deps) in &dangerous {
-            println!("  - {}", source.cyan());
-            for dep in deps {
-                println!("    * {dep}");
-            }
+        for (manifest, needed_by) in &dangerous {
+            eprintln!("\n{}", needed_error(manifest, needed_by));
         }
-        if !crate::utils::ask_for_confirmation(
-            "Dangerous removal detected. Continue anyway?",
-            yes
-        ) {
-            ux::print_transaction_summary(&ux::TransactionSummary {
-                command: "uninstall".to_string(),
-                success: 0,
-                failed: 0,
-                skipped: manifests_to_uninstall.len()
-            });
-            return Ok(());
-        }
+        return Err(anyhow!(
+            "Nothing was removed: other packages need {} of the packages.",
+            dangerous.len()
+        ));
     }
 
     if dry_run {
@@ -356,6 +335,38 @@ pub fn run(
         return Ok(());
     }
 
+    remove_all(
+        &manifests_to_uninstall,
+        &version_pinned,
+        scope_override.unwrap_or_default(),
+        save,
+        yes,
+        plugin_manager,
+        "uninstall"
+    )
+}
+
+/// Removes `manifests`, in the order given and already confirmed, as one
+/// transaction: a snapshot when configured, the hooks before and after, and
+/// everything put back if one of them cannot be removed. `command` names
+/// the command for the summary.
+///
+/// Packages in `version_pinned` (see [`uninstall_source_str`]) go back to
+/// their previous stored version if there is one.
+///
+/// # Errors
+///
+/// Returns an error if a package cannot be removed, or a step after the
+/// removal fails.
+pub(crate) fn remove_all(
+    manifests_to_uninstall: &[types::InstallManifest],
+    version_pinned: &HashSet<String>,
+    scope: types::Scope,
+    save: bool,
+    yes: bool,
+    plugin_manager: Option<&crate::pkg::plugin::PluginManager>,
+    command: &str
+) -> Result<()> {
     // A snapshot of `/` before system packages go, when the `snapshots`
     // setting asks for one (held until the removal ends).
     let _snapshot = manifests_to_uninstall
@@ -370,7 +381,7 @@ pub fn run(
             names.dedup();
             crate::cmd::snapshot::PreSnapshot::take(
                 zoi_system::snapshot::Trigger::Uninstall,
-                &format!("zoi uninstall {}", names.join(" "))
+                &format!("zoi {command} {}", names.join(" "))
             )
         });
 
@@ -381,17 +392,17 @@ pub fn run(
     crate::cmd::post_transaction::run_pre_transaction_hooks(
         &manifests_to_uninstall.iter().collect::<Vec<_>>(),
         "remove",
-        scope_override.unwrap_or_default()
+        scope
     );
 
     let mut failed_packages = Vec::new();
     let mut successfully_uninstalled = Vec::new();
 
     if let Some(pm) = plugin_manager {
-        pm.set_context(scope_override.unwrap_or_default())?;
+        pm.set_context(scope)?;
     }
 
-    for manifest in &manifests_to_uninstall {
+    for manifest in manifests_to_uninstall {
         let mut pkg_val = None;
         if let Some(pm) = plugin_manager {
             let v = pm
@@ -402,7 +413,7 @@ pub fn run(
             pkg_val = Some(v);
         }
 
-        let source_str = uninstall_source_str(manifest, &version_pinned);
+        let source_str = uninstall_source_str(manifest, version_pinned);
 
         println!(
             "{} Uninstalling package '{}'...",
@@ -415,13 +426,18 @@ pub fn run(
         let pending = transaction::removal_pending(manifest)?;
         transaction::record_pending(&mut transaction, pending.clone())?;
 
-        match pkg::uninstall::run(
-            &source_str,
-            scope_override,
-            yes,
-            false,
-            false
-        ) {
+        let removed = if version_pinned.contains(&unversioned_key(manifest)) {
+            pkg::uninstall::run(
+                &source_str,
+                Some(manifest.scope),
+                yes,
+                false,
+                false
+            )
+        } else {
+            pkg::uninstall::remove_planned(manifest, yes, false)
+        };
+        match removed {
             Ok(uninstalled_manifest) => {
                 if let Err(e) = transaction::record_operation(
                     &mut transaction,
@@ -453,6 +469,8 @@ pub fn run(
                 {
                     eprintln!("Failed to update the transaction log: {e}");
                 }
+                // Everything is put back, so there is no point in going on.
+                break;
             }
         }
     }
@@ -480,7 +498,7 @@ pub fn run(
             println!("\n{} Rollback successful.", "Success:".green().bold());
         }
         ux::print_transaction_summary(&ux::TransactionSummary {
-            command: "uninstall".to_string(),
+            command: command.to_string(),
             success: successfully_uninstalled.len(),
             failed: failed_packages.len(),
             skipped: 0
@@ -493,10 +511,8 @@ pub fn run(
 
     // Global hooks, alternatives and, for a removed kernel, its boot entry
     // and module index.
-    let mut problems = crate::cmd::post_transaction::run(
-        &transaction.id,
-        scope_override.unwrap_or_default()
-    );
+    let mut problems =
+        crate::cmd::post_transaction::run(&transaction.id, scope);
 
     if let Err(e) = transaction::commit(&transaction.id) {
         eprintln!("{} Failed to commit transaction: {e}", "Error:".red());
@@ -515,7 +531,7 @@ pub fn run(
         );
     }
     ux::print_transaction_summary(&ux::TransactionSummary {
-        command: "uninstall".to_string(),
+        command: command.to_string(),
         success: successfully_uninstalled.len(),
         failed: 0,
         skipped: 0
@@ -527,38 +543,6 @@ pub fn run(
         ));
     }
     Ok(())
-}
-
-/// Generates a unique string identity for a package to be removed.
-fn removal_identity(manifest: &types::InstallManifest) -> String {
-    if let Some(sub) = &manifest.sub_package {
-        format!("{}@{}:{}", manifest.name, manifest.version, sub)
-    } else {
-        format!("{}@{}", manifest.name, manifest.version)
-    }
-}
-
-/// Returns a rank for the scope to prioritize removal order.
-fn scope_rank(scope: types::Scope) -> u8 {
-    match scope {
-        types::Scope::Project => 0,
-        types::Scope::User => 1,
-        types::Scope::System => 2
-    }
-}
-
-/// Filters a list of dependents to find those that are NOT part of the current
-/// removal set.
-fn collect_external_dependents(
-    removal_ids: &std::collections::HashSet<String>,
-    dependents: Vec<String>
-) -> Vec<String> {
-    let mut external = dependents
-        .into_iter()
-        .filter(|dep| !removal_ids.contains(dep))
-        .collect::<Vec<_>>();
-    external.sort();
-    external
 }
 
 /// Identity key for a manifest without the version, used to track
@@ -583,22 +567,37 @@ fn uninstall_source_str(
     manifest: &types::InstallManifest,
     version_pinned: &HashSet<String>
 ) -> String {
-    let mut source = if let Some(sub) = &manifest.sub_package {
-        format!(
-            "#{}@{}/{}:{}",
-            manifest.registry_handle, manifest.repo, manifest.name, sub
-        )
-    } else {
-        format!(
-            "#{}@{}/{}",
-            manifest.registry_handle, manifest.repo, manifest.name
-        )
-    };
+    let mut source = unversioned_manifest_source(manifest);
     if version_pinned.contains(&unversioned_key(manifest)) {
         use std::fmt::Write as _;
         let _ = write!(source, "@{}", manifest.version);
     }
     source
+}
+
+/// The error for `name`, which is not installed in the scope looked at. Says
+/// so when it is installed in another one.
+fn not_installed(
+    request: &pkg::resolve::PackageRequest,
+    name: &str,
+    installed_packages: &[types::InstallManifest]
+) -> String {
+    let elsewhere = installed_packages.iter().find(|m| {
+        m.name.eq_ignore_ascii_case(&request.name)
+            && (request.sub_package.is_none()
+                || m.sub_package == request.sub_package)
+    });
+    elsewhere.map_or_else(
+        || format!("Error: Package '{name}' is not installed."),
+        |m| {
+            let scope = format!("{:?}", m.scope).to_lowercase();
+            format!(
+                "Error: Package '{name}' is not installed here, but '{}' is \
+                 in the {scope} scope. Add --scope {scope} to remove it.",
+                unversioned_manifest_source(m)
+            )
+        }
+    )
 }
 
 /// Resolves a package source string and adds the matching installed manifest to
@@ -630,41 +629,40 @@ fn resolve_and_add_manifest(
     let mut candidates: Vec<_> = installed_packages
         .iter()
         .filter(|m| {
-            let name_matches = m.name == request.name;
+            let name_matches = m.name.eq_ignore_ascii_case(&request.name);
             let sub_matches = m.sub_package == request.sub_package;
             let scope_matches =
                 scope_override.is_none_or(|scope| m.scope == scope);
-            let version_matches = request
-                .version_spec
-                .as_ref()
-                .is_none_or(|version| m.version == *version);
+            let version_matches =
+                request.version_spec.as_ref().is_none_or(|version| {
+                    m.version == *version || m.store_version() == *version
+                });
             name_matches && sub_matches && scope_matches && version_matches
         })
         .collect();
 
     if let Some(repo) = &request.repo {
-        candidates.retain(|m| m.repo == *repo);
+        candidates.retain(|m| m.repo.eq_ignore_ascii_case(repo));
     }
     if let Some(handle) = &request.handle {
-        candidates.retain(|m| m.registry_handle == *handle);
+        candidates.retain(|m| m.registry_handle.eq_ignore_ascii_case(handle));
     }
 
     // A pinned version that is no longer active lives only in the store.
     if candidates.is_empty()
-        && let Some(pinned) = request.version_spec.as_deref()
+        && request.version_spec.is_some()
         && let Some((stored, _)) = pkg::uninstall::find_stored_version_anywhere(
             &request,
             scope_override
         )
     {
-        debug_assert_eq!(stored.version, pinned);
         version_pinned.insert(unversioned_key(&stored));
         manifests_to_uninstall.push(stored);
         return Ok(());
     }
 
     match candidates.len() {
-        0 => Err(format!("Error: Package '{name}' is not installed.")),
+        0 => Err(not_installed(&request, name, installed_packages)),
         1 => {
             if let Some(first) = candidates.first() {
                 if request.version_spec.is_some() {
@@ -708,219 +706,5 @@ fn resolve_and_add_manifest(
             }
             Ok(())
         }
-    }
-}
-
-/// Whether the installed manifest `m` is the package `request` names,
-/// whatever its version.
-fn manifest_is(
-    m: &types::InstallManifest,
-    request: &pkg::resolve::PackageRequest
-) -> bool {
-    m.name.eq_ignore_ascii_case(&request.name)
-        && m.sub_package == request.sub_package
-        && request
-            .repo
-            .as_ref()
-            .is_none_or(|repo| m.repo.eq_ignore_ascii_case(repo))
-        && request
-            .handle
-            .as_ref()
-            .is_none_or(|handle| m.registry_handle.eq_ignore_ascii_case(handle))
-}
-
-/// Whether `a` and `b` are the same installed (sub-)package.
-fn same_package(
-    a: &types::InstallManifest,
-    b: &types::InstallManifest
-) -> bool {
-    a.name == b.name
-        && a.sub_package == b.sub_package
-        && a.repo == b.repo
-        && a.registry_handle == b.registry_handle
-        && a.scope == b.scope
-}
-
-/// Whether the installed dependency `dm` is still needed by an installed
-/// package that is not being removed (`removing` and `adding`): one whose
-/// installed manifest lists it as a dependency, or one a dependent link in
-/// its store directory names. What the registry says depends on it does not
-/// matter: only what is installed can need it.
-///
-/// # Errors
-///
-/// Returns an error if the package's store directory cannot be read.
-fn still_needed(
-    dm: &types::InstallManifest,
-    removing: &[types::InstallManifest],
-    adding: &[&types::InstallManifest],
-    installed: &[types::InstallManifest]
-) -> Result<bool> {
-    let is_removed = |m: &types::InstallManifest| {
-        removing.iter().any(|r| same_package(r, m))
-            || adding.iter().any(|r| same_package(r, m))
-    };
-    let names_dm = |dep_str: &str| {
-        pkg::dependencies::parse_dependency_string(dep_str)
-            .ok()
-            .filter(|dep| dep.manager == "zoi")
-            .and_then(|dep| pkg::resolve::parse_source_string(dep.package).ok())
-            .is_some_and(|request| manifest_is(dm, &request))
-    };
-    let needed_by_manifest = installed.iter().any(|m| {
-        !same_package(m, dm)
-            && !is_removed(m)
-            && m.installed_dependencies.iter().any(|d| names_dm(d))
-    });
-    if needed_by_manifest {
-        return Ok(true);
-    }
-
-    let pkg_dir = pkg::local::get_package_dir(
-        dm.scope,
-        &dm.registry_handle,
-        &dm.repo,
-        &dm.name
-    )?;
-    Ok(pkg::local::get_dependents(&pkg_dir)?.iter().any(|id| {
-        let Ok(request) = pkg::resolve::parse_source_string(id) else {
-            return true;
-        };
-        // A link to a package that is not installed (anymore) names
-        // nothing; one to a package being removed goes with it.
-        let installed_dependent = installed
-            .iter()
-            .filter(|m| manifest_is(m, &request))
-            .collect::<Vec<_>>();
-        !installed_dependent.is_empty()
-            && !installed_dependent.iter().all(|m| is_removed(m))
-    }))
-}
-
-/// Recursively finds dependency-reason packages that would become orphaned if
-/// the target packages were removed.
-///
-/// # Errors
-///
-/// Returns an error if package dependencies cannot be parsed.
-fn collect_recursive_uninstalls(
-    manifests_to_uninstall: &mut Vec<types::InstallManifest>,
-    installed_packages: &[types::InstallManifest]
-) -> Result<()> {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut new_to_add = Vec::new();
-
-        for manifest in manifests_to_uninstall.iter() {
-            for dep_str in &manifest.installed_dependencies {
-                if let Ok(dep) =
-                    pkg::dependencies::parse_dependency_string(dep_str)
-                    && dep.manager == "zoi"
-                {
-                    let Ok(dep_req) =
-                        pkg::resolve::parse_source_string(dep.package)
-                    else {
-                        continue;
-                    };
-
-                    let matching_dep_manifests = installed_packages
-                        .iter()
-                        .filter(|m| {
-                            m.name == dep_req.name
-                                && m.sub_package == dep_req.sub_package
-                                && dep_req
-                                    .repo
-                                    .as_ref()
-                                    .is_none_or(|repo| m.repo == *repo)
-                                && dep_req.handle.as_ref().is_none_or(
-                                    |handle| m.registry_handle == *handle
-                                )
-                                && dep_req
-                                    .version_spec
-                                    .as_ref()
-                                    .is_none_or(|version| m.version == *version)
-                        })
-                        .collect::<Vec<_>>();
-
-                    if let [dm] = matching_dep_manifests.as_slice() {
-                        if !matches!(
-                            dm.reason,
-                            types::InstallReason::Dependency { .. }
-                        ) {
-                            continue;
-                        }
-
-                        if manifests_to_uninstall.iter().any(|m| {
-                            m.name == dm.name && m.sub_package == dm.sub_package
-                        }) || new_to_add.iter().any(
-                            |m: &&types::InstallManifest| {
-                                m.name == dm.name
-                                    && m.sub_package == dm.sub_package
-                            }
-                        ) {
-                            continue;
-                        }
-
-                        if still_needed(
-                            dm,
-                            manifests_to_uninstall,
-                            &new_to_add,
-                            installed_packages
-                        )? {
-                            continue;
-                        }
-
-                        new_to_add.push(dm);
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        for nm in new_to_add {
-            manifests_to_uninstall.push(nm.clone());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use super::collect_external_dependents;
-
-    #[test]
-    fn dangerous_removal_ignores_dependents_in_same_removal_set() {
-        let mut removal_ids = HashSet::new();
-        removal_ids.insert("foo@1.0.0".to_string());
-
-        let external = collect_external_dependents(
-            &removal_ids,
-            vec![
-                "foo@1.0.0".to_string(),
-                "bar@2.0.0".to_string(),
-                "baz@3.0.0".to_string(),
-            ]
-        );
-
-        assert_eq!(
-            external,
-            vec!["bar@2.0.0".to_string(), "baz@3.0.0".to_string()]
-        );
-    }
-
-    #[test]
-    fn dangerous_removal_dependents_are_sorted_for_stable_output() {
-        let removal_ids = HashSet::new();
-        let external = collect_external_dependents(
-            &removal_ids,
-            vec!["c@1".to_string(), "a@1".to_string(), "b@1".to_string()]
-        );
-        assert_eq!(
-            external,
-            vec!["a@1".to_string(), "b@1".to_string(), "c@1".to_string()]
-        );
     }
 }

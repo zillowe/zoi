@@ -33,7 +33,8 @@ pub fn run(
         // A split package's name stands for its installed sub-packages.
         let subs = crate::cmd::utils::expand_split_packages(
             &[package_name.to_string()],
-            "Rolling back"
+            "Rolling back",
+            None
         )?;
         if subs.len() > 1 || subs.first().is_some_and(|s| s != package_name) {
             for sub in &subs {

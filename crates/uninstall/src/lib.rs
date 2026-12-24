@@ -5,6 +5,8 @@
 
 /// Logic for automatically removing unused dependencies.
 pub mod autoremove;
+/// Decides what a removal takes along and in which order.
+pub mod plan;
 
 use std::fs;
 use std::io::Write;
@@ -109,7 +111,14 @@ fn find_dependency_manifest(
 
 /// Returns the source string of an installed manifest without its version
 /// pin (`#handle@repo/name[:sub]`).
-fn unversioned_manifest_source(manifest: &types::InstallManifest) -> String {
+///
+/// This is what to pass to [`run`] to remove a package: with its version it
+/// means "remove this version", which activates an older stored one if there
+/// is any.
+#[must_use]
+pub fn unversioned_manifest_source(
+    manifest: &types::InstallManifest
+) -> String {
     match &manifest.sub_package {
         Some(sub) => format!(
             "#{}@{}/{}:{}",
@@ -119,150 +128,6 @@ fn unversioned_manifest_source(manifest: &types::InstallManifest) -> String {
             "#{}@{}/{}",
             manifest.registry_handle, manifest.repo, manifest.name
         )
-    }
-}
-
-/// Handles a collection's dependencies before the collection itself is
-/// removed.
-///
-/// With `cascade` (a normal uninstall) the collection's `zoi:` dependencies
-/// are uninstalled, except those other packages still need. Without it
-/// (transaction rollback) only the collection's own dependent links are
-/// dropped: rollback removes exactly the packages the transaction installed,
-/// each as its own step, and must never remove one installed before it.
-///
-/// The collection itself is then removed like any other package, so its
-/// other sub-packages and stored versions are left alone.
-fn remove_collection_dependencies(
-    manifest: &types::InstallManifest,
-    scope: types::Scope,
-    yes: bool,
-    quiet: bool,
-    cascade: bool
-) {
-    let dependencies_to_uninstall = &manifest.installed_dependencies;
-
-    if !cascade {
-        drop_collection_links(manifest, scope, quiet);
-    } else if dependencies_to_uninstall.is_empty() {
-        if !quiet {
-            println!("Collection has no dependencies to uninstall.");
-        }
-    } else {
-        if !quiet {
-            println!("Uninstalling dependencies of the collection...");
-        }
-        let collection_id = local::installed_manifest_source(manifest);
-        for dep_str in dependencies_to_uninstall {
-            let Ok(dep) = dependencies::parse_dependency_string(dep_str) else {
-                continue;
-            };
-
-            if dep.manager != "zoi" {
-                // The install manifest does not record whether Zoi installed
-                // a native package or it was already present on the host, so
-                // removing it could take out a package the user (or another
-                // program) relies on. Leave native packages alone.
-                if !quiet {
-                    println!(
-                        "{} Keeping native dependency {} ({}): Zoi does not \
-                         record whether it installed it, so it is not \
-                         removed. Remove it with your system package manager \
-                         if it is no longer needed.",
-                        "Note:".yellow(),
-                        dep.package.cyan(),
-                        dep.manager.yellow()
-                    );
-                }
-                continue;
-            }
-
-            if !quiet {
-                println!(
-                    "\n{} Uninstalling zoi dependency: {}...",
-                    "::".bold().blue(),
-                    dep_str.bold()
-                );
-            }
-
-            let dep_source = zoi_dependency_source(dep_str).unwrap_or(dep_str);
-            let dep_manifest = find_dependency_manifest(dep_source, scope);
-
-            // Drop the collection's own dependent link first, otherwise the
-            // dependency always looks "in use" (by this collection) and the
-            // uninstall below is refused. Links held by other packages stay,
-            // so shared dependencies are still protected.
-            if let Some(dep_manifest) = &dep_manifest
-                && let Err(e) = local::get_package_dir(
-                    dep_manifest.scope,
-                    &dep_manifest.registry_handle,
-                    &dep_manifest.repo,
-                    &dep_manifest.name
-                )
-                .and_then(|dep_dir| {
-                    local::remove_dependent(&dep_dir, &collection_id)
-                })
-                && !quiet
-            {
-                eprintln!(
-                    "{} failed to remove dependent link for {}: {}",
-                    "Warning:".yellow(),
-                    dep_source,
-                    e
-                );
-            }
-
-            // Uninstall by identity without the version pin: a pinned
-            // uninstall of the active version would re-activate an older
-            // stored version instead of removing the dependency.
-            let target = dep_manifest.as_ref().map_or_else(
-                || dep_source.to_string(),
-                unversioned_manifest_source
-            );
-            if let Err(e) = run(&target, Some(scope), yes, quiet, false)
-                && !quiet
-            {
-                eprintln!(
-                    "{} Could not uninstall dependency '{dep_str}': {e}",
-                    "Warning:".yellow()
-                );
-            }
-        }
-    }
-}
-
-/// Removes the dependent links a collection holds on its `zoi:`
-/// dependencies, without uninstalling them.
-fn drop_collection_links(
-    manifest: &types::InstallManifest,
-    scope: types::Scope,
-    quiet: bool
-) {
-    let collection_id = local::installed_manifest_source(manifest);
-    for dep_str in &manifest.installed_dependencies {
-        let Some(dep_source) = zoi_dependency_source(dep_str) else {
-            continue;
-        };
-        let Some(dep_manifest) = find_dependency_manifest(dep_source, scope)
-        else {
-            continue;
-        };
-        if let Err(e) = local::get_package_dir(
-            dep_manifest.scope,
-            &dep_manifest.registry_handle,
-            &dep_manifest.repo,
-            &dep_manifest.name
-        )
-        .and_then(|dep_dir| local::remove_dependent(&dep_dir, &collection_id))
-            && !quiet
-        {
-            eprintln!(
-                "{} failed to remove dependent link for {}: {}",
-                "Warning:".yellow(),
-                dep_source,
-                e
-            );
-        }
     }
 }
 
@@ -306,7 +171,7 @@ pub fn rollback_install(
         quiet,
         false,
         &RunOptions {
-            keep_dependents: true,
+            planned: true,
             activate_version: None
         }
     )
@@ -559,6 +424,21 @@ fn load_stored_package(
     pkg.description.clone_from(&manifest.description);
     pkg.registry_handle = Some(manifest.registry_handle.clone());
     pkg
+}
+
+/// The sub-packages the split package of `manifest` installs when none is
+/// named (`main_subs`), from the recipe kept with the install.
+fn main_subs(manifest: &types::InstallManifest) -> Vec<String> {
+    local::get_package_version_dir(
+        manifest.scope,
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        &manifest.store_version()
+    )
+    .ok()
+    .and_then(|dir| load_stored_package(&dir, manifest).main_subs)
+    .unwrap_or_default()
 }
 
 /// Re-creates binary shims for a stored manifest being re-activated: its
@@ -1103,7 +983,7 @@ pub fn rollback_to_stored_version(
         quiet,
         false,
         &RunOptions {
-            keep_dependents: true,
+            planned: true,
             activate_version: Some(target_version)
         }
     )?;
@@ -1125,26 +1005,16 @@ pub fn remove_replaced(
     yes: bool,
     quiet: bool
 ) -> anyhow::Result<()> {
-    run_with_options(
-        &local::installed_manifest_source(manifest),
-        Some(manifest.scope),
-        yes,
-        quiet,
-        false,
-        &RunOptions {
-            keep_dependents: true,
-            activate_version: None
-        }
-    )
-    .map(|_| ())
+    remove_planned(manifest, yes, quiet).map(|_| ())
 }
 
 /// Internal knobs for [`run_with_options`].
 #[derive(Debug, Default)]
 struct RunOptions<'a> {
-    /// Do not refuse when other packages depend on this one. Used by
-    /// rollback, where the package stays installed.
-    keep_dependents: bool,
+    /// The caller has worked out what goes and what stays: do not refuse
+    /// when other packages depend on this one, and remove nothing but it.
+    /// Used by rollback, where the package stays installed or never was.
+    planned: bool,
     /// After removing the active version, activate exactly this stored
     /// version instead of the newest remaining one. Fails if it is missing.
     activate_version: Option<&'a str>
@@ -1474,15 +1344,8 @@ fn run_with_options(
             if dry_run {
                 return Ok(manifest);
             }
-            let dependents = local::get_dependents(&package_dir)?;
-            if !dependents.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "Cannot uninstall '{}' because other packages depend on \
-                     it:\n  -{}\n\nPlease uninstall these packages first.",
-                    manifest.name,
-                    dependents.join("\n  - ")
-                ));
-            }
+            // Dependents use the active version, so none of them needs this
+            // one.
             let removed = remove_stored_version_dir(
                 &package_dir,
                 &version,
@@ -1534,35 +1397,22 @@ fn run_with_options(
     let package_dir =
         local::get_package_dir(scope, handle, &pkg.repo, &pkg.name)?;
 
-    // Checked before a collection touches its dependencies, so a refused
-    // uninstall leaves everything as it was.
-    // A link left by an install that failed before its package was
-    // installed names nothing and does not count.
-    let dependents: Vec<String> = local::get_dependents(&package_dir)?
-        .into_iter()
-        .filter(|id| local::dependent_is_installed(id, scope))
-        .collect();
-    if !opts.keep_dependents && !dependents.is_empty() {
-        return Err(anyhow::anyhow!(
-            "Cannot uninstall '{}' because other packages depend on it:\n  \
-             -{}\n\nPlease uninstall these packages first.",
-            pkg.name,
-            dependents.join("\n  - ")
-        ));
-    }
-
-    // A collection installs no files of its own. After its dependencies are
-    // handled it goes through the same removal as any package, which keeps
-    // its other sub-packages and stored versions (it used to delete the
-    // whole package directory).
-    if is_collection {
-        remove_collection_dependencies(
-            &manifest,
-            scope,
-            yes,
-            quiet,
-            !opts.keep_dependents
-        );
+    // Checked before anything is removed, so a refused uninstall leaves
+    // everything as it was.
+    let mut unneeded = Vec::new();
+    if !opts.planned {
+        let installed = plan::Installed::new(local::get_installed_packages()?)?;
+        let dependents = installed.needed_by(&manifest, &[]);
+        if !dependents.is_empty() {
+            return Err(needed_error(&manifest, &dependents));
+        }
+        // A collection stands for what it brought in, which goes with it
+        // unless another package needs it or the user installed it.
+        if is_collection {
+            unneeded = installed.removal_order(
+                installed.unneeded_without(std::slice::from_ref(&manifest))
+            );
+        }
     }
 
     // Decided before anything is removed, so a missing target leaves the
@@ -1593,6 +1443,8 @@ fn run_with_options(
         {
             println!("{} telemetry queued", "Info:".green());
         }
+        // An older version of the collection stays, and with it what the
+        // collection brought in.
         return Ok(manifest);
     }
 
@@ -1632,7 +1484,63 @@ fn run_with_options(
         println!("{} telemetry queued", "Info:".green());
     }
 
+    for dependency in unneeded {
+        if let Err(e) = remove_planned(&dependency, yes, quiet)
+            && !quiet
+        {
+            eprintln!(
+                "{} Could not uninstall '{}', which the collection brought \
+                 in: {e}",
+                "Warning:".yellow(),
+                unversioned_manifest_source(&dependency)
+            );
+        }
+    }
+
     Ok(manifest)
+}
+
+/// The error for a package that `dependents` still need.
+#[must_use]
+pub fn needed_error(
+    manifest: &types::InstallManifest,
+    dependents: &[types::InstallManifest]
+) -> anyhow::Error {
+    let names: Vec<String> = dependents
+        .iter()
+        .map(local::installed_manifest_source)
+        .collect();
+    anyhow!(
+        "Cannot uninstall '{}' because other packages depend on it:\n  - \
+         {}\n\nUninstall these packages too, or first.",
+        unversioned_manifest_source(manifest),
+        names.join("\n  - ")
+    )
+}
+
+/// Removes a package completely, with all its stored versions, as one step
+/// of a removal worked out with [`plan::Installed`]: what needs it is not
+/// checked again, and what a collection brought in is left to the plan.
+///
+/// # Errors
+///
+/// Returns an error if the package cannot be removed.
+pub fn remove_planned(
+    manifest: &types::InstallManifest,
+    yes: bool,
+    quiet: bool
+) -> anyhow::Result<types::InstallManifest> {
+    run_with_options(
+        &unversioned_manifest_source(manifest),
+        Some(manifest.scope),
+        yes,
+        quiet,
+        false,
+        &RunOptions {
+            planned: true,
+            activate_version: None
+        }
+    )
 }
 
 /// The stored version to activate once the active version of `manifest` is
@@ -2159,6 +2067,7 @@ fn remove_active_version(
         } else {
             let _ = fs::remove_file(&file_path);
         }
+        core_utils::remove_empty_package_dirs(&file_path);
     }
 
     let manifest_path = version_dir.join(local::manifest_filename(sub_package));

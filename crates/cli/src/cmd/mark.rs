@@ -80,9 +80,7 @@ pub fn run(
                 }
             };
 
-        local::update_manifest_reason(&manifest, new_reason.clone())?;
-        record_reason_in_db(&manifest, &new_reason);
-        let _ = recorder::update_package_reason(&manifest, &new_reason);
+        set_reason(&manifest, &new_reason)?;
 
         println!(
             "Successfully marked '{}' as {}.",
@@ -97,6 +95,22 @@ pub fn run(
             package_names.len()
         ));
     }
+    Ok(())
+}
+
+/// Records `reason` as why the installed package `manifest` is installed: in
+/// its manifest, the database and the lockfile.
+///
+/// # Errors
+///
+/// Returns an error if the manifest cannot be written.
+pub(crate) fn set_reason(
+    manifest: &types::InstallManifest,
+    reason: &types::InstallReason
+) -> Result<()> {
+    local::update_manifest_reason(manifest, reason.clone())?;
+    record_reason_in_db(manifest, reason);
+    let _ = recorder::update_package_reason(manifest, reason);
     Ok(())
 }
 

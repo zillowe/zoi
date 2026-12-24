@@ -251,7 +251,7 @@ Scans installed packages for known security vulnerabilities. It can also be used
 
 ### `zoi autoremove`
 
-Removes packages that were installed as dependencies but are no longer needed. The removals are recorded as one transaction, so `zoi transaction undo` brings them back.
+Removes packages that were installed as dependencies but that no package you installed needs any more, directly or through others. The removals of each scope are recorded as one transaction, so `zoi transaction undo` brings them back.
 
 **Options:**
 
@@ -1064,6 +1064,10 @@ Uninstalls one or more packages. To uninstall a sub-package, use the `package:su
 
 - `<PACKAGES>...`: One or more packages to uninstall.
 
+A package that another installed package needs is not removed: Zoi names what needs it and changes nothing. Name those packages too to remove them together. Only the sub-package that is needed counts, so `foo:dev` can go while something needs `foo:main`.
+
+`foo@1.2.0` removes only that version: when it is the active one and an older version is still stored, that one becomes active again. Without a version the package goes completely. Directories inside `/usr/include`, `/usr/lib`, `/usr/lib64`, `/usr/libexec`, `/usr/share`, `/usr/src` and `/opt` that this leaves empty go too.
+
 If multiple installed packages match the same name, Zoi will prompt you to choose the exact installed package. For non-interactive use, pass an explicit source such as `#handle@repo/name[:sub]@version`.
 
 **Options:**
@@ -1075,7 +1079,7 @@ If multiple installed packages match the same name, Zoi will prompt you to choos
 With no scope flag, the scope is resolved the same way `zoi install` resolves it: a directory containing a `zoi.lua` uses the project scope, otherwise the user scope.
 
 - `--save`: Remove the package from the project's `zoi.lua`. Only applies to project-scoped uninstalls. Works with both plain entries and keyed entries such as `["@core/fzf"] = { version = "0.44.1" }`. Removing a base package also removes its sub-package entries; removing `name:sub` removes only that sub-package.
-  By default an uninstall also removes the dependencies nothing needs any more, as dnf's `clean_requirements_on_remove` does: packages installed as dependencies that no installed package outside the removal still needs (by its install manifest or the dependency's store links), recursively. What the registry says depends on a package does not count, and packages you installed yourself are never removed this way. If `pkg1` needs `lib1` and `pkg2` needs `lib1` and `lib2`, uninstalling `pkg2` removes `lib2` and keeps `lib1`. Dependents are removed before their dependencies. Set [`clean_requirements_on_remove: false`](/docs/zds/zoi/config) to keep them unless asked, and run `zoi autoremove` to remove them later.
+  By default an uninstall also removes the dependencies nothing needs any more, as dnf's `clean_requirements_on_remove` does: packages installed as dependencies that no installed package outside the removal still needs (by its install manifest or the dependency's store links), recursively. What the registry says depends on a package does not count, and packages you installed yourself are never removed this way. If `pkg1` needs `lib1` and `pkg2` needs `lib1` and `lib2`, uninstalling `pkg2` removes `lib2` and keeps `lib1`. Packages are removed before what they need, in whatever order you name them, and packages that only need each other go together. The same goes for a collection: what it brought in goes with it, unless something else needs it or you installed it yourself. Set [`clean_requirements_on_remove: false`](/docs/zds/zoi/config) to keep them unless asked, and run `zoi autoremove` to remove them later.
 
 - `-r`, `--recursive`: Remove the dependencies nothing needs any more, even when `clean_requirements_on_remove` is off.
 - `--keep-deps` (alias `--noautoremove`): Keep them this time.

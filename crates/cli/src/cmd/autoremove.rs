@@ -1,43 +1,23 @@
 //! Command for removing unused packages (orphans).
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 use colored::Colorize;
 
-use crate::pkg::{self, local, transaction, types};
-
-/// Whether `a` and `b` are the same install (package, sub-package, build
-/// and scope).
-fn same_install(
-    a: &types::InstallManifest,
-    b: &types::InstallManifest
-) -> bool {
-    a.name == b.name
-        && a.sub_package == b.sub_package
-        && a.repo == b.repo
-        && a.registry_handle == b.registry_handle
-        && a.scope == b.scope
-        && a.store_version() == b.store_version()
-}
-
-/// The installs in `before` that are not in `after`.
-fn removed_installs(
-    before: Vec<types::InstallManifest>,
-    after: &[types::InstallManifest]
-) -> Vec<types::InstallManifest> {
-    before
-        .into_iter()
-        .filter(|m| !after.iter().any(|a| same_install(a, m)))
-        .collect()
-}
+use crate::pkg::uninstall::plan::Installed;
+use crate::pkg::{self, local, types};
 
 /// Runs the autoremove command.
 ///
-/// The packages it removes are recorded as one transaction, like an
-/// uninstall, so `zoi transaction undo` can bring them back.
+/// The packages it removes go as one transaction per scope, as `zoi
+/// uninstall` removes them: with its hooks, and so that `zoi transaction
+/// undo` can bring them back.
 ///
 /// # Errors
 ///
-/// Returns an error if the autoremove operation fails.
+/// Returns an error if the installed packages cannot be read or a removal
+/// fails.
 pub fn run(yes: bool, dry_run: bool) -> Result<()> {
     if dry_run {
         println!(
@@ -48,56 +28,48 @@ pub fn run(yes: bool, dry_run: bool) -> Result<()> {
     }
     println!("{} Autoremoving unused packages...", "::".bold().blue());
 
-    let before = local::get_installed_packages()?;
-    let result = pkg::autoremove::run(yes, dry_run);
-    let after = local::get_installed_packages()?;
-    let removed = removed_installs(before, &after);
+    let installed = Installed::new(local::get_installed_packages()?)?;
+    let unused = installed.removal_order(installed.unused());
+    if unused.is_empty() {
+        println!("{}", "No unused dependencies to remove.".green());
+        return Ok(());
+    }
+    println!("\nThe following packages will be REMOVED:");
+    for package in &unused {
+        println!(
+            "    - {} ({:?})",
+            local::installed_manifest_source(package).yellow(),
+            package.scope
+        );
+    }
+    if !crate::utils::ask_for_confirmation("\nDo you want to continue?", yes) {
+        println!("Operation aborted.");
+        return Ok(());
+    }
 
-    if !removed.is_empty() {
-        let mut tx = transaction::begin()?;
-        for manifest in removed {
-            transaction::record_operation(
-                &mut tx,
-                types::TransactionOperation::Uninstall {
-                    manifest: Box::new(manifest)
-                }
+    for scope in [
+        types::Scope::Project,
+        types::Scope::User,
+        types::Scope::System
+    ] {
+        let packages: Vec<types::InstallManifest> = unused
+            .iter()
+            .filter(|m| m.scope == scope)
+            .cloned()
+            .collect();
+        if !packages.is_empty() {
+            crate::cmd::uninstall::remove_all(
+                &packages,
+                &HashSet::new(),
+                scope,
+                false,
+                yes,
+                None,
+                "autoremove"
             )?;
         }
-        transaction::commit(&tx.id)?;
     }
-    result?;
 
     println!("\n{}", "Cleanup complete.".green());
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An installed `name` at `version`.
-    fn manifest(name: &str, version: &str) -> types::InstallManifest {
-        serde_json::from_value(serde_json::json!({
-            "name": name,
-            "version": version,
-            "repo": "core",
-            "registry_handle": "zoidberg",
-            "scope": "user",
-            "reason": "Direct",
-            "package_type": "package",
-            "description": "",
-            "platform": "linux-amd64",
-            "installed_files": []
-        }))
-        .expect("test manifest should deserialize")
-    }
-
-    #[test]
-    fn only_installs_that_are_gone_count_as_removed() {
-        let before = vec![manifest("tree", "2.1.0"), manifest("jq", "1.7")];
-        let after = vec![manifest("jq", "1.7")];
-        let removed = removed_installs(before, &after);
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed.first().map(|m| m.name.as_str()), Some("tree"));
-    }
 }

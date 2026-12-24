@@ -16,6 +16,7 @@ use serde_json::Value;
 use zoi_core::types::Scope;
 use zoi_system::edit::{self, Change, File, same_package};
 use zoi_system::home::{HomeConfig, apply_home_config, parse_home_lua};
+use zoi_uninstall::plan::asks_for;
 
 /// What `zoi home` writes at the top of a `home.lua` it creates.
 const NEW_HOME: &str = "-- This user's packages, dotfiles and \
@@ -404,17 +405,11 @@ pub fn run_home(command: DeclareSubcommands) -> Result<()> {
             }
         });
     }
-    let dropped: Vec<&String> = before
-        .packages
-        .iter()
-        .filter(|p| !after.packages.iter().any(|q| same_package(p, q)))
-        .collect();
-    let mut problems = Vec::new();
-    for package in dropped {
-        if let Err(e) = uninstall_user_package(package) {
-            problems.push(format!("Failed to remove {package}: {e:#}"));
-        }
-    }
+    let mut problems: Vec<String> =
+        crate::cmd::system::remove_packages(dropped_packages(&before, &after)?)
+            .into_iter()
+            .map(|(package, e)| format!("Failed to remove {package}: {e:#}"))
+            .collect();
     if before.dotfiles != after.dotfiles || before.env != after.env {
         problems.extend(
             unlink_dotfiles(&before, &after)
@@ -492,32 +487,31 @@ pub fn install_user_packages(
     )
 }
 
-/// Uninstalls `package` for the user, if it is installed.
-fn uninstall_user_package(package: &str) -> Result<()> {
-    let request = zoi_resolver::resolve::PackageRequest {
-        version_spec: None,
-        ..zoi_resolver::resolve::parse_source_string(package)?
-    };
-    let installed = zoi_resolver::local::find_installed_manifests_matching(
-        &request,
-        Scope::User
-    )?;
-    let Some(manifest) = installed.first() else {
-        return Ok(());
-    };
-    crate::cmd::uninstall::run(
-        &[zoi_resolver::local::installed_manifest_source(manifest)],
-        Some(crate::cli::InstallScope::User),
-        false,
-        false,
-        false,
-        true,
-        false,
-        None,
-        false,
-        false,
-        false
-    )
+/// This user's installed packages that `before` lists and `after` does not.
+/// Only those the user installed: a dependency goes with what needs it.
+fn dropped_packages(
+    before: &HomeConfig,
+    after: &HomeConfig
+) -> Result<Vec<zoi_core::types::InstallManifest>> {
+    let listed =
+        |config: &HomeConfig, manifest: &zoi_core::types::InstallManifest| {
+            config
+                .packages
+                .iter()
+                .filter_map(|p| {
+                    zoi_resolver::resolve::parse_source_string(p).ok()
+                })
+                .any(|request| asks_for(&request, manifest))
+        };
+    Ok(zoi_resolver::local::get_installed_packages()?
+        .into_iter()
+        .filter(|m| {
+            m.scope == Scope::User
+                && matches!(m.reason, zoi_core::types::InstallReason::Direct)
+                && listed(before, m)
+                && !listed(after, m)
+        })
+        .collect())
 }
 
 /// Removes the links of the dotfiles `after` no longer has. Only a link

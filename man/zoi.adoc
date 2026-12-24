@@ -158,7 +158,8 @@ sets `local = false`), otherwise the user scope.
   sub-package entries, while removing _package:sub_ removes only that one.
 By default the packages installed as dependencies that nothing installed
 needs any more go too, recursively (dnf's _clean_requirements_on_remove_);
-packages installed directly never do.
+packages installed directly never do. A package that another one needs is not
+removed unless that one is named too.
 *-r*, *--recursive*:: Remove those dependencies even when
   _clean_requirements_on_remove_ is off in the configuration.
 *--keep-deps*, *--noautoremove*:: Keep them; *autoremove* removes them
@@ -260,8 +261,8 @@ distribution (os-release's *VERSION_ID*, last seen in
   entry), so packages no longer in any registry can be marked too.
 
 *autoremove* [*--dry-run*]::
-  Remove packages that were installed as dependencies and are no longer
-  needed.
+  Remove packages that were installed as dependencies and that no package
+  you installed needs any more.
 
 *download*, *dl* _PACKAGES_... [_OPTIONS_]::
   Download package archives or source bundles without installing them.

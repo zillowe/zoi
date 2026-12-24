@@ -65,6 +65,14 @@ impl Runnable for UninstallArgs {
     }
 }
 
+/// The `clean_requirements_on_remove` setting: on unless the configuration
+/// turns it off or cannot be read.
+pub(crate) fn cleans_requirements() -> bool {
+    crate::pkg::config::read_config()
+        .ok()
+        .is_none_or(|c| c.clean_requirements_on_remove)
+}
+
 impl UninstallArgs {
     /// Whether this uninstall also removes the dependencies nothing needs
     /// any more: `--recursive` and `--keep-deps` decide, else the
@@ -74,10 +82,7 @@ impl UninstallArgs {
         if self.keep_deps {
             return false;
         }
-        self.recursive
-            || crate::pkg::config::read_config()
-                .ok()
-                .is_none_or(|c| c.clean_requirements_on_remove)
+        self.recursive || cleans_requirements()
     }
 
     /// Runs the uninstall with the plugins already loaded, so their

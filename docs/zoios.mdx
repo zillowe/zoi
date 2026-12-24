@@ -24,7 +24,7 @@ Reads a `system.lua` file (default `/etc/zoi/system.lua`) and applies its state 
 
 1. Installs the listed packages in system scope, with the options their `packages({...})` table entries give (`version`, `options`, `optionals`, `sub_packages`). If this fails it is rolled back and nothing else is changed.
 2. Updates listed packages that are installed at another version than their entry resolves to (a newer registry version, or a changed `version`). Zoi does not downgrade: an installed build newer than the one asked for is reported as a warning.
-3. **Declarative State Enforcement**: removes system-scope packages you installed directly that the configuration no longer lists. Packages installed as dependencies are left alone.
+3. **Declarative State Enforcement**: removes system-scope packages you installed directly that the configuration no longer lists, and the dependencies nothing needs any more with them (unless [`clean_requirements_on_remove`](/docs/zds/zoi/config) is off). One that a package which stays still needs is kept, as a dependency. An entry for a split package without a sub-package stands for its `main_subs`.
 4. Applies users, groups, the `system({...})` settings, `/etc/fstab` and services, and undoes what an earlier apply did that the configuration no longer declares (see [Removing things from system.lua](/docs/zds/zoi/guides/system-lua#removing-things-from-systemlua)).
 5. Runs the kernel pipeline with the configuration's `kernel_params` and `bootloader({...})`.
 6. Records a new **System Generation** with every package transaction it ran (install, updates, removals) and a copy of the configuration.
