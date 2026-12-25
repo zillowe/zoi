@@ -42,7 +42,7 @@ struct EvaluatorState {
 
 /// Lexical category of a token in a Lua configuration file.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum TokenKind {
+pub(crate) enum TokenKind {
     /// An identifier token.
     Identifier,
     /// A string token.
@@ -52,13 +52,34 @@ enum TokenKind {
 }
 
 /// A token extracted from a Lua configuration file.
-struct Token {
+pub(crate) struct Token {
     /// Source text represented by the token.
-    text: String,
+    pub(crate) text: String,
     /// Lexical category of the token.
-    kind: TokenKind,
+    pub(crate) kind: TokenKind,
     /// One-based source line containing the token.
-    line: usize
+    line: usize,
+    /// Where the token starts in the source, in bytes.
+    pub(crate) start: usize,
+    /// Where the token ends in the source, in bytes.
+    pub(crate) end: usize
+}
+
+impl Token {
+    /// Whether the token is the symbol `symbol`, not a string with that
+    /// content.
+    pub(crate) fn is_symbol(&self, symbol: &str) -> bool {
+        self.kind == TokenKind::Symbol && self.text == symbol
+    }
+
+    /// The symbol the token is; empty for any other token.
+    fn symbol(&self) -> &str {
+        if self.kind == TokenKind::Symbol {
+            &self.text
+        } else {
+            ""
+        }
+    }
 }
 
 /// Registers the declarative configuration functions in the Lua environment.
@@ -326,6 +347,8 @@ fn long_bracket(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
         return None;
     }
     let content_start = equals.checked_add(1)?;
+    // Only a closing bracket with as many `=` ends it.
+    let level = equals.checked_sub(start)?.checked_sub(1)?;
     let mut close = content_start;
     while close < bytes.len() {
         if bytes.get(close) == Some(&b']') {
@@ -333,7 +356,8 @@ fn long_bracket(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
             while bytes.get(cursor) == Some(&b'=') {
                 cursor = cursor.checked_add(1)?;
             }
-            if bytes.get(cursor) == Some(&b']') {
+            let equals = cursor.checked_sub(close)?.checked_sub(1)?;
+            if equals == level && bytes.get(cursor) == Some(&b']') {
                 return Some((content_start, close, cursor.checked_add(1)?));
             }
         }
@@ -343,7 +367,7 @@ fn long_bracket(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
 }
 
 /// Splits Lua configuration source into the tokens used for validation.
-fn tokenize(content: &str) -> Vec<Token> {
+pub(crate) fn tokenize(content: &str) -> Vec<Token> {
     let bytes = content.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -377,7 +401,7 @@ fn tokenize(content: &str) -> Vec<Token> {
                     index += 1;
                 }
             }
-        } else if byte == b'\'' || byte == b'"' {
+        } else if matches!(byte, b'\'' | b'"' | b'`') {
             let quote = byte;
             let token_line = line;
             let start = index;
@@ -415,7 +439,9 @@ fn tokenize(content: &str) -> Vec<Token> {
             tokens.push(Token {
                 text,
                 kind: TokenKind::String,
-                line: token_line
+                line: token_line,
+                start,
+                end
             });
         } else if let Some((content_start, close, after)) =
             long_bracket(bytes, index)
@@ -433,7 +459,9 @@ fn tokenize(content: &str) -> Vec<Token> {
                     .unwrap_or_default()
                     .to_string(),
                 kind: TokenKind::String,
-                line: token_line
+                line: token_line,
+                start: index,
+                end: after
             });
             index = after;
         } else if byte.is_ascii_alphabetic() || byte == b'_' {
@@ -449,14 +477,18 @@ fn tokenize(content: &str) -> Vec<Token> {
             tokens.push(Token {
                 text: content.get(start..index).unwrap_or_default().to_string(),
                 kind: TokenKind::Identifier,
-                line
+                line,
+                start,
+                end: index
             });
         } else {
             let symbol = bytes.get(index..index + 1).unwrap_or_default();
             tokens.push(Token {
                 text: String::from_utf8_lossy(symbol).into_owned(),
                 kind: TokenKind::Symbol,
-                line
+                line,
+                start: index,
+                end: index + 1
             });
             index += 1;
         }
@@ -466,7 +498,7 @@ fn tokenize(content: &str) -> Vec<Token> {
 }
 
 /// Finds the matching closing delimiter for a token range.
-fn matching_delimiter(
+pub(crate) fn matching_delimiter(
     tokens: &[Token],
     open: usize,
     opening: char,
@@ -474,9 +506,9 @@ fn matching_delimiter(
 ) -> Option<usize> {
     let mut depth = 0usize;
     for (offset, token) in tokens.iter().enumerate().skip(open) {
-        if token.text.chars().eq(std::iter::once(opening)) {
+        if token.symbol().chars().eq(std::iter::once(opening)) {
             depth += 1;
-        } else if token.text.chars().eq(std::iter::once(closing)) {
+        } else if token.symbol().chars().eq(std::iter::once(closing)) {
             depth = depth.checked_sub(1)?;
             if depth == 0 {
                 return Some(offset);
@@ -490,7 +522,7 @@ fn matching_delimiter(
 fn entry_key(tokens: &[Token], start: usize, end: usize) -> Option<&Token> {
     let mut depth = 0usize;
     for index in start..end {
-        let text = tokens.get(index)?.text.as_str();
+        let text = tokens.get(index)?.symbol();
         match text {
             "{" | "[" | "(" => depth = depth.checked_add(1)?,
             "}" | "]" | ")" => depth = depth.checked_sub(1)?,
@@ -522,7 +554,7 @@ fn validate_table_duplicates(
     let mut depth = 0usize;
 
     for index in open.checked_add(1).unwrap_or(close)..close {
-        let text = tokens.get(index).map(|token| token.text.as_str());
+        let text = tokens.get(index).map(Token::symbol);
         match text {
             Some("{" | "[" | "(") => {
                 depth += 1;
@@ -584,61 +616,18 @@ fn validate_duplicate_keys(content: &str) -> Result<()> {
         {
             continue;
         }
-        let Some(paren) = tokens
-            .get(index.checked_add(1).unwrap_or(tokens.len()))
-            .filter(|token| token.text == "(")
-            .map(|_| index.checked_add(1).unwrap_or(index))
-        else {
+        let is_symbol = |at: usize, symbol: &str| {
+            tokens.get(at).is_some_and(|token| token.is_symbol(symbol))
+        };
+        // Only a table written out in the call can be checked here; for
+        // anything else the function checks what it is given.
+        let open = index + 2;
+        if !is_symbol(index + 1, "(") || !is_symbol(open, "{") {
             continue;
-        };
-        let call_close = matching_delimiter(&tokens, paren, '(', ')')
-            .ok_or_else(|| anyhow!("zoi.lua contains an unterminated table"))?;
-        let table_open = (paren + 1..call_close).find(|candidate| {
-            tokens
-                .get(*candidate)
-                .is_some_and(|candidate| candidate.text == "{")
-        });
-        let Some(table_open) = table_open else {
-            if token.text == "package"
-                && (paren + 1..call_close).any(|candidate| {
-                    tokens.get(candidate).is_some_and(|candidate| {
-                        candidate.kind == TokenKind::String
-                    })
-                })
-            {
-                continue;
-            }
-            return Err(anyhow!(
-                "{}() expects a table",
-                if token.text == "imports" {
-                    "imports"
-                } else {
-                    "package"
-                }
-            ));
-        };
-
-        let mut nested = table_open;
-        while nested < call_close {
-            if tokens
-                .get(nested)
-                .is_some_and(|candidate| candidate.text == "{")
-            {
-                let nested_close =
-                    matching_delimiter(&tokens, nested, '{', '}').ok_or_else(
-                        || anyhow!("zoi.lua contains an unterminated table")
-                    )?;
-                validate_table_duplicates(
-                    &tokens,
-                    nested,
-                    nested_close,
-                    &token.text
-                )?;
-                nested = nested_close.checked_add(1).unwrap_or(call_close);
-            } else {
-                nested += 1;
-            }
         }
+        let close = matching_delimiter(&tokens, open, '{', '}')
+            .ok_or_else(|| anyhow!("zoi.lua contains an unterminated table"))?;
+        validate_table_duplicates(&tokens, open, close, &token.text)?;
     }
     Ok(())
 }
@@ -656,12 +645,20 @@ fn evaluate_zoi_lua<S: ::std::hash::BuildHasher>(
     validate_duplicate_keys(&content)?;
 
     let lua = Lua::new();
+    zoi_lua::limits::limit_evaluation(&lua)
+        .map_err(|error| anyhow!(error.to_string()))?;
+    // Luau's own `require` would run files outside the project.
+    lua.globals()
+        .set("require", Value::Nil)
+        .map_err(|error| anyhow!(error.to_string()))?;
     let state = Arc::new(Mutex::new(EvaluatorState::default()));
     register_functions(&lua, env, state.clone())
         .map_err(|error| anyhow!(error.to_string()))?;
     // Named after the file, so an error points at its line.
     lua.load(&content)
         .set_name(format!("@{}", path.display()))
+        // Never compiled code, which Luau runs unchecked.
+        .set_mode(mlua::chunk::ChunkMode::Text)
         .exec()
         .map_err(|error| anyhow!("Failed to execute zoi.lua: {error}"))?;
     state
@@ -764,7 +761,9 @@ pub fn load_zoi_lua<S: ::std::hash::BuildHasher>(
 /// Evaluates `zoi.lua` and returns only repository imports and package exports.
 ///
 /// The loader accepts repository metadata files that omit `project()` and do
-/// not require `project.name`.
+/// not require `project.name`. They come from other people's repositories, so
+/// their `ENV` is empty: an import's URL could otherwise carry the user's
+/// tokens away.
 ///
 /// # Errors
 ///
@@ -773,7 +772,6 @@ pub fn load_zoi_lua<S: ::std::hash::BuildHasher>(
 pub fn load_repo_zoi_lua(
     path: &Path
 ) -> Result<(BTreeMap<String, ImportSpec>, Option<PackageExportSpec>)> {
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let state = evaluate_zoi_lua(path, &env)?;
+    let state = evaluate_zoi_lua(path, &HashMap::<String, String>::new())?;
     Ok((state.imports, state.package_export))
 }

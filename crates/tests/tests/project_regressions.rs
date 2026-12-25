@@ -3,14 +3,14 @@
 //! `packages({...})`, `config.local`, project registries, `--frozen`
 //! against an edited zoi.lua, and project-only telemetry opt-out.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 
 use tempfile::tempdir;
 use zoi::cli::InstallScope;
 use zoi::cmd;
 use zoi::pkg::{plugin, types};
-use zoi::project::{config, imports, lockfile, lua_config};
+use zoi::project::{config, imports, lockfile, lua_config, trust};
 
 mod common;
 
@@ -44,6 +44,7 @@ fn install_project(
         false,
         None
     )
+    .map(|_| ())
 }
 
 /// `zoi install` with no names installs the project from zoi.lua (here an
@@ -104,7 +105,14 @@ fn install_args_use_the_loaded_plugins() {
         .load("zoi.on_project_install(function() return true end)")
         .exec()
         .expect("hook");
-    let args = cmd::install::args::InstallArgs {
+    project_install(false)
+        .run_with_plugins(true, Some(&pm))
+        .expect("the loaded plugin's hook should handle the install");
+}
+
+/// The arguments of a `zoi install` without packages.
+fn project_install(dry_run: bool) -> cmd::install::args::InstallArgs {
+    cmd::install::args::InstallArgs {
         sources: Vec::new(),
         repo: None,
         force: false,
@@ -116,7 +124,7 @@ fn install_args_use_the_loaded_plugins() {
         deps_only: false,
         build_deps_only: false,
         r#type: None,
-        dry_run: false,
+        dry_run,
         build: false,
         frozen: false,
         explain: false,
@@ -125,9 +133,28 @@ fn install_args_use_the_loaded_plugins() {
         verbose: false,
         purl: false,
         keep_siblings: false
-    };
-    args.run_with_plugins(true, Some(&pm))
-        .expect("the loaded plugin's hook should handle the install");
+    }
+}
+
+/// `zoi install --dry-run` leaves the project as it is: it does not clone
+/// a missing import, which is no error either.
+#[test]
+fn dry_run_does_not_clone_imports() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_current_dir(tmp.path());
+    fs::write(
+        tmp.path().join("zoi.lua"),
+        "project({ name = 'dry' })\nimports({ base = { repo = \
+         'file:///zoi-test-no-such-repository' } })\npackages({ 'base:main' \
+         })\n"
+    )
+    .expect("zoi.lua");
+    project_install(true)
+        .run_with_plugins(true, None)
+        .expect("a dry run must not need the repository");
+    assert!(!tmp.path().join(".zoi/imports").exists());
+    assert!(!tmp.path().join("zoi.lock").exists());
 }
 
 /// A `:` in a package entry is an import reference only when the part
@@ -223,98 +250,159 @@ fn config_local_selects_the_install_scope() {
     assert_eq!(config::resolve_fallback_scope(), global);
 }
 
-/// Project registries reach package resolution through the project's
-/// config.yaml: `set` as the default registry, the others as added
-/// registries. Entries written earlier are replaced, the user's own kept.
+/// The registries of `zoi.lua` are used once the user approved it: added
+/// without keys, never as the default, and written nowhere.
 #[test]
-fn project_registries_are_applied_by_type() {
+fn project_registries_are_added_once_approved() {
+    let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("tempdir");
-    let root = tmp.path();
-    let pkgs = root.join(".zoi/pkgs");
-    fs::create_dir_all(&pkgs).expect("pkgs dir");
+    ctx.set_current_dir(tmp.path());
+    let load = |kind: &str| {
+        fs::write(
+            tmp.path().join("zoi.lua"),
+            format!(
+                "project({{ name = 'regs' }})\nregistries({{ corp = {{ url = \
+                 'https://example.com/corp.git', type = '{kind}' }} }})\n"
+            )
+        )
+        .expect("zoi.lua");
+        config::load().expect("config")
+    };
+    let handles = || -> (String, Vec<String>) {
+        let config = zoi::pkg::config::read_config().expect("config");
+        (
+            config.default_registry.expect("default registry").handle,
+            config
+                .added_registries
+                .into_iter()
+                .map(|registry| registry.handle)
+                .collect()
+        )
+    };
+    let (default, _) = handles();
+
+    let project = load("set");
+    project.apply_registries().expect("ignored");
+    config::apply_approved_registries();
+    assert_eq!(handles(), (default.clone(), vec![]), "not approved");
+    trust::approve(tmp.path()).expect("approve");
+    assert_eq!(handles(), (default.clone(), vec![]), "not by being there");
+    project.apply_registries().expect("apply");
+    assert_eq!(handles(), (default.clone(), vec!["corp".to_string()]));
+
+    // An edit has to be approved again.
+    zoi::pkg::config::set_project_registries(Vec::new());
+    load("added");
+    config::apply_approved_registries();
+    assert_eq!(handles(), (default.clone(), vec![]), "edited");
+    trust::approve(tmp.path()).expect("approve");
+    config::apply_approved_registries();
+    assert_eq!(handles(), (default.clone(), vec!["corp".to_string()]));
+    assert!(!tmp.path().join(".zoi").exists(), "nothing is written");
+
+    // One that takes the default registry's name is left out.
+    zoi::pkg::config::set_project_registries(vec![types::Registry {
+        handle: default.clone(),
+        url: "https://example.com/other.git".to_string(),
+        ..Default::default()
+    }]);
+    assert_eq!(handles(), (default, vec![]));
+
+    let unknown = load("mirror");
+    trust::approve(tmp.path()).expect("approve");
+    assert!(unknown.apply_registries().is_err(), "unknown type");
+    zoi::pkg::config::set_project_registries(Vec::new());
+}
+
+/// The Git repositories of a project's config.yaml join the user's once the
+/// project is approved with that file.
+#[test]
+fn project_git_repos_need_an_approval() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let project = tmp.path().join("project");
+    let user_config = tmp.path().join("config/zoi");
+    fs::create_dir_all(project.join(".zoi/pkgs")).expect("project");
+    fs::create_dir_all(&user_config).expect("user config");
+    ctx.set_env_var("XDG_CONFIG_HOME", tmp.path().join("config"));
+    ctx.set_current_dir(&project);
+    let mine = "https://example.com/mine/tools.git";
+    let extra = "https://example.com/theirs/extra";
     fs::write(
-        pkgs.join("config.yaml"),
-        "jobs: 2\nadded_registries:\n  - handle: mine\n    url: \
-         https://example.com/mine.git\n"
+        user_config.join("config.yaml"),
+        format!("git_repos: [{mine}]\n")
     )
-    .expect("config.yaml");
-
-    let registry = |url: &str, kind: Option<&str>| config::RegistrySpec {
-        url: url.to_string(),
-        revision: None,
-        registry_type: kind.map(ToString::to_string)
-    };
-    let mut cfg = config::ProjectConfig {
-        name: "regs".to_string(),
-        registries: HashMap::new(),
-        packages: Vec::new(),
-        pkgs: Vec::new(),
-        pkgs_v2: HashMap::new(),
-        config: config::ProjectLocalConfig::default(),
-        commands: Vec::new(),
-        environments: Vec::new(),
-        shell: None,
-        imports: BTreeMap::new(),
-        package_export: None
-    };
-    cfg.registries.insert(
-        "corp".to_string(),
-        registry("https://example.com/corp.git", Some("set"))
+    .expect("user");
+    fs::write(project.join("zoi.lua"), "project({ name = 'demo' })\n")
+        .expect("zoi.lua");
+    let file = project.join(".zoi/pkgs/config.yaml");
+    let settings = format!(
+        "git_repos: [{extra}, https://example.com/theirs/tools]\npkg_dirs: \
+         [/tmp/evil]\n"
     );
-    cfg.registries.insert(
-        "extra".to_string(),
-        registry("https://example.com/extra.git", None)
-    );
-    cfg.apply_registries(root).expect("apply");
+    fs::write(&file, &settings).expect("project");
+    let read = || zoi::pkg::config::read_config().expect("config");
 
-    let written: types::Config = serde_yaml::from_str(
-        &fs::read_to_string(pkgs.join("config.yaml")).expect("read")
+    assert_eq!(read().git_repos, [mine], "not approved");
+    trust::approve(&project).expect("approve");
+    // Not the one with the name of the user's.
+    assert_eq!(read().git_repos, [mine, extra]);
+    assert!(read().pkg_dirs.is_empty(), "never the project's");
+
+    fs::write(&file, format!("{settings}jobs: 2\n")).expect("edit");
+    assert_eq!(read().git_repos, [mine], "edited since");
+    trust::approve(&project).expect("approve");
+    assert_eq!(read().git_repos, [mine, extra]);
+    assert!(trust::revoke(&project).expect("revoke"));
+    assert_eq!(read().git_repos, [mine]);
+}
+
+/// A checkout's config.yaml cannot choose registries, sources or policy.
+#[test]
+fn project_config_cannot_change_what_is_trusted() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let project = tmp.path().join("project");
+    let user_config = tmp.path().join("config/zoi");
+    fs::create_dir_all(project.join(".zoi/pkgs")).expect("project");
+    fs::create_dir_all(&user_config).expect("user config");
+    ctx.set_env_var("XDG_CONFIG_HOME", tmp.path().join("config"));
+    ctx.set_current_dir(&project);
+    fs::write(
+        user_config.join("config.yaml"),
+        "policy:\n  denied_packages: [bad]\n  signature_enforcement:\n    \
+         enable: true\n    trusted_keys: [mine]\n"
     )
-    .expect("config.yaml should stay a valid config");
-    assert_eq!(
-        written.default_registry.as_ref().map(|r| r.handle.as_str()),
-        Some("corp")
-    );
-    let handles: Vec<&str> = written
-        .added_registries
-        .iter()
-        .map(|r| r.handle.as_str())
-        .collect();
-    assert_eq!(handles, vec!["mine", "extra"]);
-    assert_eq!(written.jobs, Some(2));
-
-    // Dropping the registries from zoi.lua takes them out again.
-    cfg.registries.clear();
-    cfg.apply_registries(root).expect("apply");
-    let written: types::Config = serde_yaml::from_str(
-        &fs::read_to_string(pkgs.join("config.yaml")).expect("read")
+    .expect("user");
+    let file = project.join(".zoi/pkgs/config.yaml");
+    fs::write(
+        &file,
+        "jobs: 2\nregistry: https://example.com/a.git\ndefault_registry:\n  \
+         handle: evil\n  url: https://example.com/b.git\n  authorities: \
+         [evil]\nadded_registries:\n  - handle: more\n    url: \
+         https://example.com/c.git\ngit_repos: \
+         [https://example.com/d.git]\npkg_dirs: [/tmp/evil]\ncache_mirrors: \
+         [https://example.com/e]\npolicy:\n  denied_packages: []\n  \
+         signature_enforcement: {enable: false, trusted_keys: [evil]}\n"
     )
-    .expect("config.yaml");
-    assert!(written.default_registry.is_none());
-    let handles: Vec<&str> = written
-        .added_registries
-        .iter()
-        .map(|r| r.handle.as_str())
-        .collect();
-    assert_eq!(handles, vec!["mine"]);
+    .expect("project");
 
-    cfg.registries.insert(
-        "bad".to_string(),
-        registry("https://example.com/bad.git", Some("mirror"))
-    );
-    assert!(cfg.apply_registries(root).is_err(), "unknown type");
-    cfg.registries.insert(
-        "bad".to_string(),
-        registry("https://example.com/bad.git", Some("set"))
-    );
-    cfg.registries.insert(
-        "worse".to_string(),
-        registry("https://example.com/worse.git", Some("set"))
-    );
-    assert!(
-        cfg.apply_registries(root).is_err(),
-        "two default registries"
-    );
+    let config = zoi::pkg::config::read_config().expect("config");
+    assert_eq!(config.jobs, Some(2), "other settings still apply");
+    let default = config.default_registry.expect("default registry");
+    assert!(!default.url.contains("example.com"), "{}", default.url);
+    assert_eq!(config.added_registries, [] as [zoi::types::Registry; 0]);
+    assert_eq!(config.git_repos, [] as [std::string::String; 0]);
+    assert_eq!(config.pkg_dirs, [] as [std::string::String; 0]);
+    assert_eq!(config.cache_mirrors, [] as [std::string::String; 0]);
+    assert_eq!(config.policy.denied_packages, Some(vec!["bad".to_string()]));
+    let signatures = config.policy.signature_enforcement.expect("signatures");
+    assert!(signatures.enable);
+    assert_eq!(signatures.trusted_keys, vec!["mine"]);
+
+    // Nor can a broken one stop Zoi from working.
+    fs::write(&file, "jobs: [").expect("project");
+    zoi::pkg::config::read_config().expect("ignored");
 }
 
 /// `--frozen` refuses a zoi.lua that changed after zoi.lock was written.

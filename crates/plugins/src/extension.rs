@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use mlua::LuaSerdeExt;
@@ -37,7 +38,11 @@ struct ExtensionState {
     /// The repositories active before the extension added any: what an
     /// empty user list was filled with when the first one was added.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_active_repos: Option<Vec<String>>
+    previous_active_repos: Option<Vec<String>>,
+    /// The names of the extension's PGP keys that were stored before it was
+    /// added: they are the user's and stay when it is removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_keys: Vec<String>
 }
 
 /// Returns the path to the extension state file for a given manifest.
@@ -76,26 +81,26 @@ fn read_extension_state(
     Ok(Some(serde_yaml::from_str(&content)?))
 }
 
-/// Restores the default registry to its previous state.
+/// Restores the default registry to its previous state, unless another one
+/// was chosen after the extension set `added_registry_url`.
 fn restore_default_registry(
     saved_state: Option<&ExtensionState>,
     added_registry_url: &str
 ) -> Result<()> {
-    if let Some(saved_state) = saved_state {
-        return config::set_user_default_registry(
-            saved_state.previous_default_registry.clone()
-        );
+    // A built-in registry can be named by its handle.
+    let still_set =
+        config::read_user_config()?
+            .default_registry
+            .is_some_and(|registry| {
+                registry.url == added_registry_url
+                    || registry.handle == added_registry_url
+            });
+    if !still_set {
+        return Ok(());
     }
-
-    let user_config = config::read_user_config()?;
-    let should_clear = user_config
-        .default_registry
-        .as_ref()
-        .is_some_and(|registry| registry.url == added_registry_url);
-    if should_clear {
-        config::set_user_default_registry(None)?;
-    }
-    Ok(())
+    config::set_user_default_registry(
+        saved_state.and_then(|state| state.previous_default_registry.clone())
+    )
 }
 
 /// Checks if the extension state contains any data that needs to be persisted.
@@ -140,6 +145,22 @@ fn validate_change_name(kind: &str, name: &str) -> Result<()> {
         return Err(anyhow!(
             "Invalid {kind} name '{name}' in extension: it must be a single \
              file name, without '/', '\\' or '..'."
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses to replace a plugin or hook the user already has.
+///
+/// # Errors
+///
+/// Returns an error if there is something at `path`.
+fn ensure_not_there(kind: &str, name: &str, path: &Path) -> Result<()> {
+    if path.symlink_metadata().is_ok() {
+        return Err(anyhow!(
+            "There already is a {kind} '{name}' ({}). Remove or rename it \
+             first.",
+            path.display()
         ));
     }
     Ok(())
@@ -235,7 +256,13 @@ fn revert_extension_change(
             }
         }
         types::ExtensionChange::Pgp { name, key: _ } => {
-            pgp::remove_key_by_name(name)?;
+            if saved_state
+                .is_some_and(|state| state.previous_keys.contains(name))
+            {
+                println!("Keeping PGP key '{name}': it was there before.");
+            } else {
+                pgp::remove_key_by_name(name)?;
+            }
         }
         types::ExtensionChange::Plugin { name, script: _ } => {
             validate_change_name("plugin", name)?;
@@ -257,13 +284,77 @@ fn revert_extension_change(
     Ok(())
 }
 
-/// Installs an extension, applying its declared changes to the system and
-/// registry configuration.
+/// What `change` does, for the user to read before it is made. What the
+/// extension names is quoted, so it cannot write to the terminal.
+fn describe_change(change: &types::ExtensionChange) -> String {
+    match change {
+        types::ExtensionChange::RepoGit { add } => {
+            format!("Add the git repository {add:?} as a source of packages")
+        }
+        types::ExtensionChange::RegistryRepo { add } => format!(
+            "Replace your default registry, where packages come from, by \
+             {add:?}"
+        ),
+        types::ExtensionChange::RegistryAdd { add } => {
+            format!("Add the registry {add:?}")
+        }
+        types::ExtensionChange::RepoAdd { add } => {
+            format!("Activate the repository {add:?}")
+        }
+        types::ExtensionChange::Project { add: _ } => {
+            "Create a zoi.lua in the current directory".to_string()
+        }
+        types::ExtensionChange::Pgp { name, key } => {
+            format!("Add the PGP key {name:?} from {key:?} to your keyring")
+        }
+        types::ExtensionChange::Plugin { name, script: _ } => {
+            format!("Install the plugin {name:?}, code that Zoi runs")
+        }
+        types::ExtensionChange::Hook { name, content: _ } => format!(
+            "Install the global hook {name:?}, which runs a command when \
+             packages change"
+        )
+    }
+}
+
+/// Lists what an extension from the recipe at `recipe` changes and asks
+/// whether to go on.
 ///
 /// # Errors
 ///
-/// Returns an error if the extension package cannot be resolved, if it's not an
-/// extension package, or if applying any of the changes fails.
+/// Returns an error if there is no terminal to ask on.
+fn confirm_changes(
+    changes: &[types::ExtensionChange],
+    recipe: &Path
+) -> Result<bool> {
+    println!("This extension makes these changes:");
+    for change in changes {
+        println!("  - {}", describe_change(change));
+    }
+    println!("They are written out in {}", recipe.display());
+    // The test suite has no terminal and answers "no".
+    if !std::io::stdin().is_terminal() && std::env::var_os("ZOI_TEST").is_none()
+    {
+        return Err(anyhow!(
+            "Adding an extension needs a confirmation, but there is no \
+             terminal to ask on. Nothing was changed. Use --yes (-y) to go on \
+             without being asked."
+        ));
+    }
+    Ok(zoi_core::utils::ask_for_confirmation(
+        "Add this extension?",
+        false
+    ))
+}
+
+/// Installs an extension, applying its declared changes to the system and
+/// registry configuration. Unless `yes` is set, it lists them and asks first.
+///
+/// # Errors
+///
+/// Returns an error if there is no terminal to ask on, if the extension
+/// package cannot be resolved, if it's not an extension package, or if
+/// applying any of the changes fails.
 pub fn add(
     ext_name: &str,
     yes: bool,
@@ -301,15 +392,7 @@ pub fn add(
         }
     }
 
-    if let Some(pm) = plugin_manager {
-        let v = pm
-            .lua
-            .to_value(&pkg)
-            .map_err(|e: mlua::Error| anyhow!(e.to_string()))?;
-        pm.trigger_hook("on_pre_extension_add", Some(&v))?;
-    }
-
-    let Some(extension_info) = pkg.extension else {
+    let Some(extension_info) = pkg.extension.clone() else {
         return Err(anyhow!(
             "'{ext_name}' is an extension package but contains no extension \
              data."
@@ -322,17 +405,45 @@ pub fn add(
         ));
     }
     // Checked before anything is applied, so a bad name changes nothing.
+    let mut previous_keys = Vec::new();
     for change in &extension_info.changes {
         match change {
             types::ExtensionChange::Plugin { name, .. } => {
                 validate_change_name("plugin", name)?;
+                let dir = crate::get_plugin_dir()?;
+                let path = dir.join(format!("{name}.lua"));
+                ensure_not_there("plugin", name, &path)?;
             }
             types::ExtensionChange::Hook { name, .. } => {
                 validate_change_name("hook", name)?;
+                let dir = hooks::global::get_user_hooks_dir()?;
+                let path = dir.join(format!("{name}.hook.yaml"));
+                ensure_not_there("hook", name, &path)?;
+            }
+            types::ExtensionChange::Pgp { name, .. } => {
+                pgp::validate_key_name(name)?;
+                if pgp::get_pgp_dir()?.join(format!("{name}.asc")).exists() {
+                    previous_keys.push(name.clone());
+                }
             }
             _ => {}
         }
     }
+    if !yes && !confirm_changes(&extension_info.changes, &pkg_lua_path)? {
+        println!("Nothing was changed.");
+        return Ok(());
+    }
+
+    // Only now: a plugin's hook can change things, and the checks and the
+    // user have agreed.
+    if let Some(pm) = plugin_manager {
+        let v = pm
+            .lua
+            .to_value(&pkg)
+            .map_err(|e: mlua::Error| anyhow!(e.to_string()))?;
+        pm.trigger_hook("on_pre_extension_add", Some(&v))?;
+    }
+
     let has_registry_repo_change =
         extension_info.changes.iter().any(|change| {
             matches!(change, types::ExtensionChange::RegistryRepo { .. })
@@ -380,7 +491,8 @@ pub fn add(
         project_file_hash,
         installed_extension: Some(extension_info.clone()),
         previous_user_repos,
-        previous_active_repos
+        previous_active_repos,
+        previous_keys
     };
 
     let manifest = types::InstallManifest {
@@ -461,7 +573,7 @@ pub fn add(
                 }
                 types::ExtensionChange::Pgp { name, key } => {
                     println!("Adding PGP key: {name} from {key}");
-                    if key.starts_with("http") {
+                    if zoi_lua::api::is_http_url(key) {
                         pgp::add_key_from_url(key, name, false)?;
                     } else {
                         pgp::add_key_from_fingerprint(key, name, false)?;

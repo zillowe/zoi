@@ -74,7 +74,9 @@ fn test_init_force_overwrites() {
 }
 
 // The generated file is a Lua script, so a directory name containing quotes or
-// newlines must not be able to break out of the string literal.
+// newlines must not be able to break out of the string literal. Windows allows
+// neither in a name.
+#[cfg(unix)]
 #[test]
 fn test_init_sanitizes_directory_name() {
     let mut ctx = common::TestContextGuard::acquire();

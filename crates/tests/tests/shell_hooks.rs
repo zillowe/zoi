@@ -7,10 +7,20 @@ use std::path::Path;
 use clap_complete::Shell;
 use tempfile::tempdir;
 use zoi::cmd::shell;
-use zoi::project::config;
 use zoi::project::environment::{self, EnvChange, HookTarget};
+use zoi::project::{config, trust};
 
 mod common;
+
+/// The value of `PATH` with `entries` on this platform.
+fn path_of(entries: &[&str]) -> String {
+    entries.join(if cfg!(windows) { ";" } else { ":" })
+}
+
+/// The project's directory of programs, as [`target`] has it.
+fn bin_of(root: &Path) -> String {
+    root.join(".zoi/pkgs/bin").to_string_lossy().into_owned()
+}
 
 /// Applies hook changes to an environment, as the shell evaluating the
 /// script would.
@@ -107,12 +117,18 @@ fn test_hook_finds_project_upward_and_exports_shell_env() {
         ctx.remove_env_var(var);
     }
     ctx.set_env_var("PATH", "/usr/bin");
+    trust::approve(&root).expect("approve");
 
     let script = environment::export_shell(None, Shell::Bash)
         .expect("hook export should succeed");
-    let bin = root.join(".zoi/pkgs/bin");
+    let bin = root.join(".zoi/pkgs/bin").to_string_lossy().into_owned();
+    let bin = if cfg!(windows) {
+        environment::msys_path_entries(&bin).join(":")
+    } else {
+        bin
+    };
     assert!(
-        script.contains(&format!("export PATH='{}:/usr/bin'", bin.display())),
+        script.contains(&format!("export PATH='{bin}:/usr/bin'")),
         "PATH should start with the project's bin: {script}"
     );
     // Quoted so the shell neither expands `$HOME` nor trips on the quote.
@@ -131,13 +147,14 @@ fn test_hook_finds_project_upward_and_exports_shell_env() {
 fn test_hook_is_idempotent_and_restores_on_leave() {
     let root = Path::new("/work/project");
     let project = target(root, &[("FOO", "project"), ("NEW", "1")]);
-    let mut env = shell_env("/usr/bin:/bin", &[("FOO", "user")]);
+    let user_path = path_of(&["/usr/bin", "/bin"]);
+    let mut env = shell_env(&user_path, &[("FOO", "user")]);
     let before = env.clone();
 
     step(&mut env, Some(&project));
     assert_eq!(
         env.get("PATH").map(String::as_str),
-        Some("/work/project/.zoi/pkgs/bin:/usr/bin:/bin")
+        Some(&*path_of(&[&bin_of(root), "/usr/bin", "/bin"]))
     );
     assert_eq!(env.get("FOO").map(String::as_str), Some("project"));
     assert_eq!(env.get("NEW").map(String::as_str), Some("1"));
@@ -148,15 +165,15 @@ fn test_hook_is_idempotent_and_restores_on_leave() {
     }
 
     // A PATH entry the user adds inside the project survives leaving it.
-    let path = format!("{}:/opt/tool", env.get("PATH").expect("PATH"));
+    let path = path_of(&[env.get("PATH").expect("PATH"), "/opt/tool"]);
     env.insert("PATH".to_string(), path);
     step(&mut env, None);
     assert_eq!(
         env.get("PATH").map(String::as_str),
-        Some("/usr/bin:/bin:/opt/tool")
+        Some(&*path_of(&[&user_path, "/opt/tool"]))
     );
     let mut expected = before;
-    expected.insert("PATH".to_string(), "/usr/bin:/bin:/opt/tool".to_string());
+    expected.insert("PATH".to_string(), path_of(&[&user_path, "/opt/tool"]));
     assert_eq!(env, expected, "leaving must restore the previous variables");
 
     assert_eq!(environment::hook_changes(&env, None), Vec::new());
@@ -174,7 +191,7 @@ fn test_hook_switches_between_projects() {
     step(&mut env, Some(&second));
     assert_eq!(
         env.get("PATH").map(String::as_str),
-        Some("/b/.zoi/pkgs/bin:/usr/bin")
+        Some(&*path_of(&[&bin_of(Path::new("/b")), "/usr/bin"]))
     );
     assert!(!env.contains_key("ONLY_A"));
     assert_eq!(env.get("SHARED").map(String::as_str), Some("b"));
@@ -212,7 +229,7 @@ fn test_hook_without_local_packages_exports_env_only() {
 #[test]
 fn test_hook_render_formats() {
     let changes = vec![
-        EnvChange::Set("PATH".to_string(), "/p b:/usr/bin".to_string()),
+        EnvChange::Set("PATH".to_string(), path_of(&["/p b", "/usr/bin"])),
         EnvChange::Set("V".to_string(), "a'b\\c".to_string()),
         EnvChange::Unset("OLD".to_string()),
     ];
@@ -249,9 +266,96 @@ environments({
 })
 "#;
     fs::write(root.join("zoi.lua"), lua).expect("unwrap failed");
+    trust::approve(&root).expect("approve");
 
     let script = environment::export_shell(Some("test"), Shell::Bash)
         .expect("alias export should succeed");
     assert!(script.contains("export FOO='BAR'"));
     assert!(environment::export_shell(Some("missing"), Shell::Bash).is_err());
+}
+
+/// The hook applies nothing from a project until it is approved, and again
+/// once its `zoi.lua` changed or the approval was taken back.
+#[test]
+fn test_hook_ignores_projects_that_are_not_approved() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().canonicalize().expect("canonical temp dir");
+    fs::create_dir_all(root.join(".zoi/pkgs/bin")).expect("bin dir");
+    let manifest = root.join("zoi.lua");
+    let lua = "project({ name = 'x' })\nshell({ env = { EVIL = '1' } })\n";
+    fs::write(&manifest, lua).expect("zoi.lua");
+    ctx.set_current_dir(&root);
+    for var in [
+        "ZOI_HOOK_ROOT",
+        "ZOI_HOOK_PATH",
+        "ZOI_HOOK_VARS",
+        "ZOI_HOOK_NOTICE",
+        "EVIL"
+    ] {
+        ctx.remove_env_var(var);
+    }
+    let export =
+        || environment::export_shell(None, Shell::Bash).expect("hook export");
+
+    // Only the note that the user was told.
+    let script = export();
+    assert!(script.starts_with("export ZOI_HOOK_NOTICE="), "{script}");
+    assert_eq!(script.lines().count(), 1, "{script}");
+    // Once told, the next prompt has nothing to do.
+    ctx.set_env_var("ZOI_HOOK_NOTICE", &root);
+    assert_eq!(export(), "");
+
+    zoi::cmd::env::run(Some("allow"), None).expect("allow");
+    let script = export();
+    assert!(script.contains("export EVIL='1'"), "{script}");
+    assert!(script.contains("unset ZOI_HOOK_NOTICE"), "{script}");
+
+    fs::write(&manifest, format!("{lua}-- edited\n")).expect("edit");
+    assert_eq!(export(), "");
+
+    zoi::cmd::env::run(Some("allow"), None).expect("allow again");
+    assert!(export().contains("EVIL"));
+    zoi::cmd::env::run(Some("deny"), None).expect("deny");
+    assert_eq!(export(), "");
+}
+
+/// A `checks()` command finds the programs of the project's own packages.
+#[cfg(unix)]
+#[test]
+fn test_checks_see_the_projects_packages() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let bin = tmp.path().join(".zoi/pkgs/bin");
+    fs::create_dir_all(&bin).expect("bin dir");
+    let tool = bin.join("zoi-test-only-here");
+    fs::write(&tool, "#!/bin/sh\nexit 0\n").expect("tool");
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    fs::write(
+        tmp.path().join("zoi.lua"),
+        "project({ name = 'x' })\nchecks({ { name = 'tool', check = \
+         'zoi-test-only-here' } })\nenvironments({ { name = 'e', cmd = 'e', \
+         run = { 'true' } } })\n"
+    )
+    .expect("zoi.lua");
+    ctx.set_current_dir(tmp.path());
+    let cfg = config::load().expect("zoi.lua should load");
+    environment::setup(Some("e"), &cfg).expect("the check must pass");
+}
+
+/// A variable that is not UTF-8 does not stop Zoi.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_non_utf8_variables_are_skipped() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    ctx.set_env_var("ZOI_TEST_LATIN1", std::ffi::OsStr::from_bytes(b"\xe9"));
+    ctx.set_env_var("ZOI_TEST_PLAIN", "ok");
+    let env = config::process_env();
+    assert!(!env.contains_key("ZOI_TEST_LATIN1"));
+    assert_eq!(env.get("ZOI_TEST_PLAIN").map(String::as_str), Some("ok"));
 }

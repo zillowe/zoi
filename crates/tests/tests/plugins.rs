@@ -219,6 +219,7 @@ fn test_plugin_load_all_uses_deterministic_sorted_order() {
     let root = tmp.path().to_path_buf();
 
     ctx.set_env_var("HOME", root.clone());
+    ctx.set_env_var("XDG_DATA_HOME", root.join(".local/share"));
 
     let plugin_dir = root.join(".local/share/zoi/plugins");
     fs::create_dir_all(&plugin_dir).expect("unwrap failed");
@@ -384,4 +385,150 @@ fn test_plugin_json_and_download_failures_return_documented_values() {
         .expect("a failed download must not raise");
     assert!(!downloaded);
     assert!(!dest.exists());
+}
+
+/// Extracts `archive` into `dest` with `zoi.archive.extract` and `strip` 1.
+#[cfg(unix)]
+fn extract_strip_one(
+    archive: &std::path::Path,
+    dest: &std::path::Path
+) -> mlua::Result<bool> {
+    let pm = plugin::PluginManager::new().expect("plugin manager");
+    pm.lua
+        .load(format!(
+            "return zoi.archive.extract([[{}]], [[{}]], 1)",
+            archive.display(),
+            dest.display()
+        ))
+        .eval()
+}
+
+/// Adds a file to a tar archive.
+#[cfg(unix)]
+fn add_tar_file<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    path: &str,
+    content: &str
+) {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, path, content.as_bytes())
+        .expect("tar entry");
+}
+
+/// With `strip`, links in an archive neither lead out of the destination
+/// nor break the extraction.
+#[cfg(unix)]
+#[test]
+fn test_plugin_archive_strip_handles_links() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).expect("outside");
+
+    let evil = tmp.path().join("evil.tar");
+    let mut tar = tar::Builder::new(fs::File::create(&evil).expect("tar"));
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    tar.append_link(&mut header, "top/l", &outside)
+        .expect("link");
+    add_tar_file(&mut tar, "top/l/planted", "x");
+    tar.finish().expect("finish");
+    let _ = extract_strip_one(&evil, &tmp.path().join("dest-evil"));
+    assert!(!outside.join("planted").exists());
+
+    let good = tmp.path().join("good.tar");
+    let mut tar = tar::Builder::new(fs::File::create(&good).expect("tar"));
+    add_tar_file(&mut tar, "top/deep/file", "content");
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Link);
+    header.set_size(0);
+    tar.append_link(&mut header, "top/hard", "top/deep/file")
+        .expect("hard link");
+    tar.finish().expect("finish");
+    let dest = tmp.path().join("dest-good");
+    assert!(extract_strip_one(&good, &dest).expect("extract"));
+    for name in ["deep/file", "hard"] {
+        assert_eq!(
+            fs::read_to_string(dest.join(name)).expect("read"),
+            "content"
+        );
+    }
+    assert_eq!(fs::read_dir(&dest).expect("dest").count(), 2);
+}
+
+/// Programs in a stripped `.zip` stay executable.
+#[cfg(unix)]
+#[test]
+fn test_plugin_zip_strip_keeps_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let path = tmp.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path).expect("zip"));
+    zip.start_file(
+        "top/tool",
+        zip::write::SimpleFileOptions::default().unix_permissions(0o755)
+    )
+    .expect("entry");
+    zip.finish().expect("finish");
+    let dest = tmp.path().join("dest");
+    extract_strip_one(&path, &dest).expect("extract");
+    let mode = fs::metadata(dest.join("tool"))
+        .expect("tool")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755);
+}
+
+/// An error page is not a result.
+#[test]
+fn test_plugin_http_error_status_is_nil() {
+    use std::io::{Read, Write};
+
+    let _ctx = common::TestContextGuard::acquire();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\
+                  Connection: close\r\n\r\npage"
+            );
+        }
+    });
+    let pm = plugin::PluginManager::new().expect("plugin manager");
+    let both_nil: bool = pm
+        .lua
+        .load(format!(
+            "return zoi.http.get('http://{address}/') == nil and \
+             zoi.http.post('http://{address}/', '') == nil"
+        ))
+        .eval()
+        .expect("eval");
+    server.join().expect("server");
+    assert!(both_nil);
+}
+
+/// Damaged plugin data is reported, not replaced by an empty set.
+#[test]
+fn test_plugin_set_data_keeps_a_damaged_state_file() {
+    let _ctx = common::TestContextGuard::acquire();
+    let dir = plugin::get_plugin_dir().expect("plugin directory");
+    fs::create_dir_all(&dir).expect("plugin directory");
+    let state = dir.join("state.json");
+    fs::write(&state, "{ \"a\": 1").expect("state");
+    let pm = plugin::PluginManager::new().expect("plugin manager");
+    pm.lua
+        .load("zoi.set_data('b', 2)")
+        .exec()
+        .expect_err("damaged state");
+    assert_eq!(fs::read_to_string(&state).expect("state"), "{ \"a\": 1");
 }

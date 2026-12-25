@@ -160,6 +160,30 @@ fn test_hook_path_trigger_still_matches_globs() {
     ));
 }
 
+/// systemd escapes `-` in unit names as `\x2d`: the backslash belongs to the
+/// name, and does not separate directories.
+#[cfg(not(windows))]
+#[test]
+fn hook_triggers_match_names_with_a_backslash() {
+    let name = r"usr/lib/systemd/system/system-systemd\x2dcryptsetup.slice";
+    let modified = [format!("${{usrroot}}/{name}")];
+    let matches = |path: &str| {
+        trigger_matches_modified_files(
+            &HookTrigger {
+                paths: vec![path.to_string()],
+                dirs: Vec::new(),
+                operation: Vec::new(),
+                packages: Vec::new()
+            },
+            &modified,
+            &[]
+        )
+    };
+    assert!(matches(name));
+    assert!(matches("usr/lib/systemd/system/*.slice"));
+    assert!(!matches("usr/lib/systemd/system/system-systemd/*"));
+}
+
 #[test]
 fn test_hook_placeholder_trigger_matches_placeholder_file() {
     // Regression test for builtin hooks never firing: manifests record
@@ -245,7 +269,8 @@ fn test_hook_loading_is_deterministic_by_name() {
     common::TestContextGuard::set_sysroot(root.clone());
 
     let user_hooks = get_user_hooks_dir().expect("user hooks dir should exist");
-    let system_hooks = root.join("etc").join("zoi").join("hooks");
+    let system_hooks =
+        get_system_hooks_dir().expect("system hooks dir should exist");
     fs::create_dir_all(&user_hooks).expect("user hooks dir should be created");
     fs::create_dir_all(&system_hooks)
         .expect("system hooks dir should be created");

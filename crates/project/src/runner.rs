@@ -19,12 +19,13 @@ use super::{config, executor};
 /// - Stage Grouping: Identifies independent tasks that can run in parallel.
 /// - Parallel Execution: Uses `rayon` to execute stages concurrently.
 /// - Incremental Builds: Uses file-based hashing (`cache_files`) to skip tasks
-///   if their inputs haven't changed.
+///   if their inputs haven't changed and their `outputs` are there.
 ///
 /// # Errors
 ///
 /// Returns an error if no commands are defined, task dependencies cannot be
-/// resolved, or if any task execution fails.
+/// resolved, a task has `outputs` without `cache_files`, or if any task
+/// execution fails.
 pub fn run(
     cmd_alias: Option<&str>,
     args: &[String],
@@ -81,6 +82,18 @@ pub fn run(
         &mut stack
     )?;
 
+    if let Some(task) = config.commands.iter().find(|task| {
+        !task.outputs.is_empty()
+            && task.cache_files.is_none()
+            && resolved_tasks.contains(&task.cmd)
+    }) {
+        return Err(anyhow!(
+            "Task '{}' has 'outputs' but no 'cache_files'. Without them it \
+             always runs, so its outputs are never looked at.",
+            task.cmd
+        ));
+    }
+
     let stages = group_tasks_into_stages(&resolved_tasks, config)?;
     let root = std::env::current_dir()?;
 
@@ -108,6 +121,7 @@ pub fn run(
 
             if let Some(hash) = &current_hash
                 && is_task_cached(&task_alias, hash)?
+                && missing_output(&root, &cmd_spec.outputs)?.is_none()
             {
                 println!(
                     "{} Task '{}' is up to date. Skipping.",
@@ -131,6 +145,14 @@ pub fn run(
 
             if let Some(hash) = &current_hash {
                 update_task_cache(&task_alias, hash)?;
+                if let Some(output) = missing_output(&root, &cmd_spec.outputs)?
+                {
+                    eprintln!(
+                        "{}: Task '{task_alias}' made no file that its output \
+                         '{output}' matches, so it will run every time.",
+                        "Warning".yellow().bold()
+                    );
+                }
             }
 
             Ok::<(), anyhow::Error>(())
@@ -294,14 +316,14 @@ fn resolve_task(
 pub fn append_args(command: &str, args: &[String]) -> String {
     let mut full_command = command.to_string();
     for arg in args {
-        let escaped = if cfg!(target_os = "windows") {
-            arg.replace('\'', "''")
+        full_command.push(' ');
+        if cfg!(target_os = "windows") {
+            full_command.push_str(&zoi_core::utils::powershell_quote(arg));
         } else {
-            arg.replace('\'', "'\\''")
-        };
-        full_command.push_str(" '");
-        full_command.push_str(&escaped);
-        full_command.push('\'');
+            full_command.push('\'');
+            full_command.push_str(&arg.replace('\'', "'\\''"));
+            full_command.push('\'');
+        }
     }
     full_command
 }
@@ -401,7 +423,7 @@ pub fn cache_input_files(
             .map(|g| glob::glob(g))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| {
-                anyhow!("Invalid cache_files pattern '{pattern}': {e}")
+                anyhow!("Invalid file pattern '{pattern}' in a task: {e}")
             })?;
         for entry in entries.into_iter().flatten() {
             let path = entry?;
@@ -420,6 +442,24 @@ pub fn cache_input_files(
                 .unwrap_or(path)
         })
         .collect())
+}
+
+/// The first of a task's `outputs` patterns that matches no file under `root`.
+///
+/// # Errors
+///
+/// Returns an error if a pattern is invalid or a matched path cannot be
+/// read.
+fn missing_output<'a>(
+    root: &Path,
+    outputs: &'a [String]
+) -> Result<Option<&'a String>> {
+    for output in outputs {
+        if cache_input_files(root, std::slice::from_ref(output))?.is_empty() {
+            return Ok(Some(output));
+        }
+    }
+    Ok(None)
 }
 
 /// The cache key of a task: a SHA-512 over its command line (arguments
