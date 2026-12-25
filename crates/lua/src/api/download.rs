@@ -4,15 +4,16 @@
 //! support for progress bars and hash verification of downloaded files.
 
 use std::fs;
-use std::io::{Read, Write};
 use std::path::Path;
 
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::ProgressBar;
 use zoi_core::utils;
 
 /// Downloads a file from the given URL to the destination path with a progress
-/// bar.
+/// bar, as Zoi downloads everything else: a lost connection is resumed and a
+/// server that is busy is asked again, within the retry setting. What is at
+/// `dest_path` is only replaced by a complete download.
 ///
 /// # Errors
 ///
@@ -23,128 +24,35 @@ pub fn download_with_progress(
     dest_path: &Path,
     quiet: bool
 ) -> Result<(), mlua::Error> {
-    if url.starts_with("http://") && !quiet {
-        println!(
-            "{}: downloading over insecure HTTP: {url}",
-            "Warning:".yellow()
-        );
-    }
-
-    let client = utils::get_http_client()
-        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-
-    let mut attempt = 0u32;
-    let mut response = loop {
-        attempt += 1;
-        match client.get(url).send() {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    let err_msg =
-                        format!("Failed to download {url}: {}", resp.status());
-                    eprintln!("{}: {err_msg}", "Error:".bold().red());
-                    return Err(mlua::Error::RuntimeError(err_msg));
-                }
-                break resp;
-            }
-            Err(e) => {
-                if attempt < 3 {
-                    if !quiet {
-                        eprintln!("Download failed ({e}). Retrying...");
-                    }
-                    zoi_core::utils::retry_backoff_sleep(attempt);
-                    continue;
-                }
-                let err_msg = format!("Failed to download {url}: {e}");
-                eprintln!("{}: {err_msg}", "Error:".bold().red());
-                return Err(mlua::Error::RuntimeError(err_msg));
-            }
-        }
+    let hidden = quiet.then(ProgressBar::hidden);
+    let download = || -> anyhow::Result<()> {
+        // Next to the destination, in a directory of its own: resuming needs
+        // a second file, and must not go on from an unrelated one.
+        let dir = dest_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let work = tempfile::Builder::new()
+            .prefix(".download-")
+            .tempdir_in(dir)?;
+        let partial = work.path().join("file");
+        zoi_core::download::download_file_with_progress(
+            url,
+            &partial,
+            hidden.as_ref(),
+            None
+        )?;
+        fs::rename(&partial, dest_path)?;
+        Ok(())
     };
-
-    let expected_size = response.content_length();
-    let total_size = expected_size.unwrap_or(0);
-
-    let pb = if quiet {
-        None
-    } else {
-        let pb = ProgressBar::new(total_size);
-        pb.set_style(
-            ProgressStyle::default_bar()
-                .template(
-                    "{spinner:.green} {msg:30.cyan} [{bar:40.cyan/blue}] \
-                     {bytes}/{total_bytes} ({bytes_per_sec}, \
-                     {elapsed_precise})"
-                )
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
-                .progress_chars("=>-")
-        );
-
-        let filename = url.split('/').next_back().unwrap_or("file");
-        pb.set_message(format!("Downloading {filename}"));
-        Some(pb)
-    };
-
-    let mut dest_file = fs::File::create(dest_path)
-        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-
-    let mut buffer = [0; 8192];
-    let mut downloaded: u64 = 0;
-
-    loop {
-        // A read error (e.g. the connection dropped mid-transfer) must fail
-        // the download instead of silently leaving a truncated file behind.
-        let n = match response.read(&mut buffer) {
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                drop(dest_file);
-                let _ = fs::remove_file(dest_path);
-                if let Some(p) = &pb {
-                    p.abandon();
-                }
-                let err_msg = format!("Failed to download {url}: {e}");
-                eprintln!("{}: {err_msg}", "Error:".bold().red());
-                return Err(mlua::Error::RuntimeError(err_msg));
-            }
-        };
-        if n == 0 {
-            break;
+    download().map_err(|e| {
+        let mut err_msg = format!("{e:#}");
+        if !err_msg.contains(url) {
+            err_msg = format!("Failed to download {url}: {err_msg}");
         }
-        dest_file
-            .write_all(buffer.get(..n).ok_or_else(|| {
-                mlua::Error::RuntimeError(
-                    "buffer slice out of bounds".to_string()
-                )
-            })?)
-            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-        downloaded += n as u64;
-        if let Some(ref p) = pb {
-            p.set_position(downloaded);
-        }
-    }
-
-    if let Some(p) = pb {
-        p.finish_and_clear();
-    }
-
-    dest_file
-        .flush()
-        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-    drop(dest_file);
-
-    if let Some(expected) = expected_size
-        && expected != downloaded
-    {
-        let _ = fs::remove_file(dest_path);
-        let err_msg = format!(
-            "Failed to download {url}: received {downloaded} bytes but the \
-             server announced {expected} bytes (truncated download)."
-        );
         eprintln!("{}: {err_msg}", "Error:".bold().red());
-        return Err(mlua::Error::RuntimeError(err_msg));
-    }
-
-    Ok(())
+        mlua::Error::RuntimeError(err_msg)
+    })
 }
 
 /// Registers the `UTILS.DOWNLOAD` function in the Lua environment.

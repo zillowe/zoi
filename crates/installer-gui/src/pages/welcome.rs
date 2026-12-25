@@ -5,14 +5,17 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px
+    AnyElement, App, Context, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    TestSupportExt as _, Window, div, px
 };
 use napled::ThemeMode;
 use napled::prelude::{ButtonVariant, Toggle, ToggleGroup};
 
 use crate::app::{Installer, Screen};
-use crate::widgets::{any, button, column, field, label, list_row, panel, row};
+use crate::widgets::{
+    any, button, column, field, label, list_row, panel, reachable, row
+};
 use crate::{lang, theme};
 
 /// The choice between the light theme, the dark one and Night, for OLED
@@ -33,6 +36,23 @@ fn theme_choice() -> ToggleGroup {
         .toggle(choice("theme-dark", "Dark", ThemeMode::Dark))
         .toggle(choice("theme-night", "Night", ThemeMode::Night))
         .joined()
+}
+
+/// Where the up or down key of `event` goes from `at` in a list of `count`
+/// (the first one without a place); `None` for another key, or an empty
+/// list.
+fn neighbour(
+    event: &KeyDownEvent,
+    at: Option<usize>,
+    count: usize
+) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    match (event.keystroke.key.as_str(), at) {
+        ("up" | "down", None) => Some(0),
+        ("up", Some(at)) => Some(at.saturating_sub(1)),
+        ("down", Some(at)) => Some((at + 1).min(last)),
+        _ => None
+    }
 }
 
 impl Installer {
@@ -59,6 +79,20 @@ impl Installer {
             .map(|k| (k.clone(), crate::summary::keymap_label(k)))
             .collect();
         self.choice("keymap", options, current, true, window, cx);
+    }
+
+    /// What choosing a keyboard layout does to the live system.
+    pub fn keymap_note(&self) -> AnyElement {
+        Self::footer_note(
+            IconName::Info,
+            theme::muted_foreground(),
+            if self.options.dry_run {
+                "Dry run: the keyboard layout of this computer stays as it is."
+            } else {
+                "The live system switches to this layout too. Try it before \
+                 you type a password."
+            }
+        )
     }
 
     /// The locale being chosen: the configuration's on the welcome screen,
@@ -115,9 +149,7 @@ impl Installer {
         );
         match guessed {
             Some(keymap) if keymap != self.config.keymap => {
-                if self.options.live {
-                    crate::system::load_keymap(&keymap);
-                }
+                self.want_keymap(&keymap);
                 self.config.keymap = keymap;
                 true
             }
@@ -168,6 +200,65 @@ impl Installer {
         cx.notify();
     }
 
+    /// The languages the search finds.
+    fn languages_found(&self, cx: &App) -> Vec<lang::Language> {
+        let needle = self.value("search", cx).to_lowercase();
+        let mut languages = lang::languages(&self.facts.locales);
+        languages.retain(|l| {
+            needle.is_empty()
+                || l.english.to_lowercase().contains(&needle)
+                || l.native.to_lowercase().contains(&needle)
+                || l.code.starts_with(&needle)
+        });
+        languages
+    }
+
+    /// The up and down keys in the list of languages: picks the one above
+    /// or below. With the search hiding the one picked, the first.
+    fn turn_language(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let languages = self.languages_found(cx);
+        let shown = self.shown_language();
+        let at = languages.iter().position(|l| l.code == shown);
+        let Some(to) = neighbour(event, at, languages.len()) else {
+            return;
+        };
+        cx.stop_propagation();
+        if let Some(language) = languages.get(to) {
+            self.pick_language(language, window, cx);
+            self.language_scroll.scroll_to_item(to);
+        }
+    }
+
+    /// The up and down keys in the list of regions.
+    fn turn_region(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let shown = self.shown_language();
+        let locale = self.chosen_locale();
+        let locales = lang::languages(&self.facts.locales)
+            .into_iter()
+            .find(|l| l.code == shown)
+            .map(|l| l.locales)
+            .unwrap_or_default();
+        let at = locales.iter().position(|l| *l == locale);
+        let Some(to) = neighbour(event, at, locales.len()) else {
+            return;
+        };
+        cx.stop_propagation();
+        if let Some(locale) = locales.get(to) {
+            self.pick_locale(locale.clone(), window, cx);
+            self.region_scroll.scroll_to_item(to);
+        }
+    }
+
     /// The two lists: languages (searchable) and the chosen one's regions.
     pub fn render_language_lists(
         &mut self,
@@ -175,17 +266,11 @@ impl Installer {
         cx: &mut Context<Self>
     ) -> AnyElement {
         let languages = lang::languages(&self.facts.locales);
-        let needle = self.value("search", cx).to_lowercase();
         let shown = self.shown_language();
         let locale = self.chosen_locale();
-        let language_rows: Vec<AnyElement> = languages
+        let language_rows: Vec<AnyElement> = self
+            .languages_found(cx)
             .iter()
-            .filter(|l| {
-                needle.is_empty()
-                    || l.english.to_lowercase().contains(&needle)
-                    || l.native.to_lowercase().contains(&needle)
-                    || l.code.starts_with(&needle)
-            })
             .map(|language| {
                 let picked = language.clone();
                 list_row(
@@ -236,12 +321,21 @@ impl Installer {
                     .overflow_hidden()
                     .child(div().p(px(10.)).child(self.text_field("search")))
                     .child(
-                        div()
-                            .id("languages")
+                        // One stop for Tab, where the arrows choose.
+                        reachable(div().id("languages"))
+                            .role(gpui_kit::Role::ListBox)
+                            .aria_label("Language")
+                            .track_scroll(&self.language_scroll)
+                            .on_key_down(cx.listener(
+                                |this, event, window, cx| {
+                                    this.turn_language(event, window, cx);
+                                }
+                            ))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                             .children(language_rows)
+                            .test_support()
                     )
             )
             .child(
@@ -260,12 +354,20 @@ impl Installer {
                             .child(label("Region and format"))
                     )
                     .child(
-                        div()
-                            .id("regions")
+                        reachable(div().id("regions"))
+                            .role(gpui_kit::Role::ListBox)
+                            .aria_label("Region and format")
+                            .track_scroll(&self.region_scroll)
+                            .on_key_down(cx.listener(
+                                |this, event, window, cx| {
+                                    this.turn_region(event, window, cx);
+                                }
+                            ))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                             .children(regions)
+                            .test_support()
                     )
             )
             .into_any_element()
@@ -296,6 +398,10 @@ impl Installer {
                     warning
                 )))
             })
+            .children(
+                self.drivers_offer(cx)
+                    .map(|offer| div().mt(px(12.)).child(offer))
+            )
             .child(
                 div()
                     .mt(px(20.))
@@ -328,17 +434,11 @@ impl Installer {
         buttons.push(any(button("continue", "Continue")
             .variant(ButtonVariant::Default)
             .icon_end(IconName::ChevronRight)
+            .disabled(self.leaving_welcome)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.leave_welcome(window, cx);
             }))));
-        let footer = Self::footer(
-            Self::footer_note(
-                IconName::Info,
-                theme::muted_foreground(),
-                "The live system switches to this keyboard layout right away."
-            ),
-            buttons
-        );
+        let footer = Self::footer(self.keymap_note(), buttons);
         (content, footer)
     }
 }

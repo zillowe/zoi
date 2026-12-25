@@ -8,7 +8,7 @@ use zoi::pkg::{config, db, install, resolve, types};
 mod common;
 
 fn test_split_source() -> String {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo"))
         .join("tests/assets")
         .join("test_sub_packages.pkg.lua")
         .to_string_lossy()

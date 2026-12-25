@@ -226,14 +226,19 @@ fn write_ukis(
             &zoi_system::uki::guest_path(
                 target,
                 &dir.join(zoi_system::uki::uki_name("<version>"))
-            ),
-            signing
+            )
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         runner.note(&format!(
             "would run in the new system, per kernel: {}",
             crate::run::command_line("ukify", &args)
         ));
+        if let Some(key) = signing {
+            runner.note(&format!(
+                "would sign each with {} for Secure Boot",
+                key.key.display()
+            ));
+        }
         return Ok(vec!["<version>".to_string()]);
     }
     let kernels = zoi_system::kernel::discover_kernels(target)?;
@@ -321,8 +326,82 @@ fn bios_boot_partition(disk: &str) -> Option<u32> {
     })
 }
 
+/// The numbers of the firmware's boot entries in `listing` (what
+/// `efibootmgr -v` prints) named `label` that start from one of the
+/// `partitions` (PARTUUIDs).
+fn old_boot_entries(
+    listing: &str,
+    label: &str,
+    partitions: &[String]
+) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            // `Boot0001* Parlex Linux\tHD(1,GPT,<PARTUUID>,0x800,...)/...`
+            let entry = line.strip_prefix("Boot")?;
+            let (number, rest) = entry.split_at_checked(4)?;
+            let (name, path) = rest.split_once('\t')?;
+            let path = path.to_ascii_lowercase();
+            (number.chars().all(|c| c.is_ascii_hexdigit())
+                && name.trim_start_matches('*').trim() == label
+                && partitions.iter().any(|uuid| {
+                    !uuid.is_empty()
+                        && path.contains(&uuid.to_ascii_lowercase())
+                }))
+            .then(|| number.to_string())
+        })
+        .collect()
+}
+
+/// Removes the firmware's entries `label` of the installation this one
+/// replaces: from the same FAT partition, or from partitions that were
+/// erased. One of the same system on another disk stays. What cannot be
+/// removed is only noted.
+fn remove_old_entries(
+    runner: &mut Runner,
+    zoi: &str,
+    target: &Path,
+    layout: &Layout,
+    label: &str
+) {
+    if runner.dry_run() {
+        return;
+    }
+    let mut partitions = layout.erased_partitions.clone();
+    if let Some(part) = &layout.fat_partition
+        && let Ok(uuid) = Runner::query("lsblk", &["-ndo", "PARTUUID", part])
+    {
+        partitions.push(uuid.trim().to_string());
+    }
+    let target_str = target.to_string_lossy();
+    let listing = Runner::query(
+        zoi,
+        &[
+            "system",
+            "distro",
+            "chroot",
+            &target_str,
+            "--run",
+            "efibootmgr -v"
+        ]
+    )
+    .unwrap_or_default();
+    for number in old_boot_entries(&listing, label, &partitions) {
+        if let Err(e) = in_target(
+            runner,
+            zoi,
+            target,
+            "efibootmgr",
+            &["--quiet", "--bootnum", &number, "--delete-bootnum"]
+        ) {
+            runner.note(&format!("the old boot entry stays: {e:#}"));
+        }
+    }
+}
+
 /// Adds an EFI boot entry `label` starting `loader` (a path on the ESP,
-/// with backslashes) from the FAT partition of `layout`.
+/// with backslashes) from the FAT partition of `layout`, in place of those
+/// of an installation it replaces.
 fn efi_boot_entry(
     runner: &mut Runner,
     zoi: &str,
@@ -331,6 +410,7 @@ fn efi_boot_entry(
     label: &str,
     loader: &str
 ) -> Result<()> {
+    remove_old_entries(runner, zoi, target, layout, label);
     let (disk, number) = match &layout.fat_partition {
         Some(part) if !runner.dry_run() => {
             disk_and_number(part).ok_or_else(|| {
@@ -352,6 +432,41 @@ fn efi_boot_entry(
             "--loader", loader
         ]
     )
+}
+
+/// Adds EFI boot entries for the copies of the EFI system partition on a
+/// mirror's other disks. systemd-boot needs none: it is also where firmware
+/// looks on a disk by itself. The new system starts from the first disk
+/// without them, so what fails is only told.
+fn add_copies_entries(
+    runner: &mut Runner,
+    zoi: &str,
+    target: &Path,
+    layout: &Layout,
+    distro: &Distro,
+    kind: Bootloader
+) {
+    let loader = match kind {
+        Bootloader::SystemdBoot => return,
+        Bootloader::Grub => format!("\\EFI\\{}\\grubx64.efi", distro.id),
+        Bootloader::Limine => "\\EFI\\limine\\BOOTX64.EFI".to_string()
+    };
+    for (i, copy) in layout.esp_copies.iter().enumerate().rev() {
+        let on_copy = Layout {
+            fat_partition: Some(copy.device.clone()),
+            ..layout.clone()
+        };
+        let label = format!("{} (disk {})", distro.name, i + 2);
+        if let Err(e) =
+            efi_boot_entry(runner, zoi, target, &on_copy, &label, &loader)
+        {
+            runner.warn(&format!(
+                "the firmware has no boot entry for {}, the copy of the EFI \
+                 system partition: {e:#}",
+                copy.device
+            ));
+        }
+    }
 }
 
 /// Installs GRUB for Secure Boot: signed unified kernel images on the ESP,
@@ -491,6 +606,10 @@ pub fn install(
     }
 
     runner.stage(&format!("Installing {}", boot.kind.label()));
+    // Before the first disk's entry, which then comes before them.
+    if uefi && !boot.removable {
+        add_copies_entries(runner, zoi, target, layout, distro, boot.kind);
+    }
     let timeout = boot.timeout.unwrap_or(3);
     let esp = layout.esp.as_deref();
     match boot.kind {
@@ -504,9 +623,11 @@ pub fn install(
             if let Some(arg) = &boot_arg {
                 args.push(arg);
             }
-            if boot.removable {
-                args.push("--no-variables");
-            }
+            // `zoi system distro chroot` has its own PID namespace, which
+            // bootctl takes for a container. There it does not look which
+            // partition the ESP is on, and an entry it is told to make names
+            // none: the firmware cannot start it. So it is made below.
+            args.push("--variables=no");
             if let Some(key) = signing {
                 // Into `systemd-boot<arch>.efi.signed`, which bootctl
                 // installs in its place.
@@ -519,6 +640,22 @@ pub fn install(
                 )?;
             }
             in_target(runner, zoi, target, "bootctl", &args)?;
+            // Firmware also finds systemd-boot by itself, as BOOTX64.EFI, but
+            // starts another system's entry first.
+            if !boot.removable
+                && let Err(e) = efi_boot_entry(
+                    runner,
+                    zoi,
+                    target,
+                    layout,
+                    "Linux Boot Manager",
+                    "\\EFI\\systemd\\systemd-bootx64.efi"
+                )
+            {
+                runner.warn(&format!(
+                    "the firmware has no boot entry for systemd-boot: {e:#}"
+                ));
+            }
             let esp_dir = target.join(esp.trim_start_matches('/'));
             let boot_dir = layout.xbootldr.as_ref().map_or_else(
                 || esp_dir.clone(),
@@ -527,7 +664,10 @@ pub fn install(
             runner.write(
                 &esp_dir.join("loader/loader.conf"),
                 &zoi_system::boot::loader_conf(
-                    "default zoios-*\neditor no\n",
+                    &format!(
+                        "{}\neditor no\n",
+                        zoi_system::boot::LOADER_DEFAULT
+                    ),
                     Some(timeout),
                     menu_hidden
                 ),
@@ -769,13 +909,21 @@ pub fn install(
                     &boot_dir.join("limine/limine-bios.sys")
                 )?;
                 let number = number.to_string();
-                in_target(
-                    runner,
-                    zoi,
-                    target,
-                    "limine",
-                    &["bios-install", &disk, &number]
-                )?;
+                // A mirror's other disks, divided alike, start too.
+                let others: &[String] = if layout.esp_copies.is_empty() {
+                    &[]
+                } else {
+                    &layout.extra_boot_disks
+                };
+                for disk in others.iter().chain([&disk]) {
+                    in_target(
+                        runner,
+                        zoi,
+                        target,
+                        "limine",
+                        &["bios-install", disk, &number]
+                    )?;
+                }
                 if !runner.dry_run() {
                     // Replaced again when the package changes.
                     zoi_system::limine::record_current(
@@ -815,6 +963,20 @@ pub fn install(
                 &limine,
                 &config
             )?;
+            // The keys are enrolled next: the firmware then starts nothing
+            // unsigned.
+            let binary = config.with_file_name("BOOTX64.EFI");
+            if uefi
+                && signing.is_some()
+                && !runner.dry_run()
+                && zoi_system::secure_boot::file_signature(&binary)
+                    != zoi_system::secure_boot::Signature::Signed
+            {
+                anyhow::bail!(
+                    "{} was not signed: it would not start with Secure Boot",
+                    binary.display()
+                );
+            }
             // The other systems' loaders on the shared ESP, after the
             // kernels.
             let others = crate::beside::limine_systems(&layout.other_systems);
@@ -961,7 +1123,8 @@ mod tests {
         let log = std::fs::read_to_string(dir.path().join("sd/install.log"))
             .expect("log");
         for step in [
-            "bootctl install --esp-path=/efi --boot-path=/boot",
+            "bootctl install --esp-path=/efi --boot-path=/boot --variables=no",
+            "--label 'Linux Boot Manager'",
             "mnt/efi/loader/loader.conf",
             "mnt/boot/loader/entries",
             "mnt/efi/loader/entries/other-fedora.conf"
@@ -1014,6 +1177,31 @@ mod tests {
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
+    }
+
+    #[test]
+    fn only_replaced_boot_entries_are_removed() {
+        let listing = concat!(
+            "BootCurrent: 0001\nTimeout: 1 seconds\n",
+            "BootOrder: 0001,0002,0003,0004,000A\n",
+            "Boot0001* Parlex Linux\tHD(1,GPT,AAAA-1,0x800,0x200000)/",
+            "File(\\EFI\\limine\\BOOTX64.EFI)\n",
+            "Boot0002* Parlex Linux\tHD(1,GPT,bbbb-2,0x800,0x200000)/",
+            "File(\\EFI\\limine\\BOOTX64.EFI)\n",
+            "Boot0003* Windows Boot Manager\tHD(1,GPT,aaaa-1,0x800,0x32000)\n",
+            "Boot0004  Parlex Linux Beta\tHD(1,GPT,aaaa-1,0x800,0x32000)\n",
+            "Boot000A  Parlex Linux\tHD(1,GPT,cccc-3,0x800,0x200000)\n"
+        );
+        let gone = ["aaaa-1", "cccc-3", ""].map(ToString::to_string).to_vec();
+        // The one on a disk that stays (bbbb-2) is another installation.
+        assert_eq!(
+            old_boot_entries(listing, "Parlex Linux", &gone),
+            ["0001", "000A"]
+        );
+        assert_eq!(
+            old_boot_entries(listing, "Parlex Linux", &[]),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

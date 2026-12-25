@@ -9,26 +9,71 @@ use anyhow::{Result, anyhow};
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::pkg::install::manifest;
+use crate::pkg::install::pkg_install::Placed;
 use crate::pkg::install::resolver::InstallNode;
 use crate::pkg::{local, types};
 
-/// Reads an internal input file after confining it to the system temp
-/// directory.
-pub(crate) fn read_temp_input(path: &Path) -> Result<String> {
-    let temp_root = std::env::temp_dir();
-    if !crate::pkg::utils::is_safe_path(&temp_root, path) {
+/// The user who started this process through sudo or doas.
+#[cfg(unix)]
+fn invoking_uid() -> Option<u32> {
+    if let Ok(uid) = std::env::var("SUDO_UID") {
+        return uid.parse().ok();
+    }
+    let user = std::env::var("DOAS_USER").ok()?;
+    nix::unistd::User::from_name(&user)
+        .ok()
+        .flatten()
+        .map(|user| user.uid.as_raw())
+}
+
+/// Reads an internal input file the caller of this helper wrote.
+///
+/// The file itself is checked rather than where it is: the caller's temp
+/// directory is often not this process's (sudo drops `TMPDIR`, and macOS
+/// has one per user).
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, is a link or not a regular
+/// file, belongs to someone other than root, this user or the one who
+/// started the helper, or can be written by others.
+pub fn read_temp_input(path: &Path) -> Result<String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Refuses a link, and does not wait for the writer of a FIFO.
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).map_err(|e| {
+        anyhow!("Could not open the helper input '{}': {e}", path.display())
+    })?;
+    // Of the opened file, so it cannot be swapped after the checks.
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(anyhow!(
-            "Temporary input path is outside the temp directory."
+            "The helper input '{}' is not a regular file.",
+            path.display()
         ));
     }
-    let root = temp_root.canonicalize()?;
-    let resolved = path.canonicalize()?;
-    if !resolved.starts_with(root) {
-        return Err(anyhow!(
-            "Temporary input path is outside the temp directory."
-        ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let owner = meta.uid();
+        let trusted = owner == 0
+            || owner == nix::unistd::geteuid().as_raw()
+            || Some(owner) == invoking_uid();
+        if !trusted || meta.mode() & 0o022 != 0 {
+            return Err(anyhow!(
+                "The helper input '{}' can be changed by other users.",
+                path.display()
+            ));
+        }
     }
-    Ok(std::fs::read_to_string(resolved)?)
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
 }
 
 /// Runs `zoi helper <subcommand> --input-json <file>` as root through
@@ -57,7 +102,7 @@ pub fn run_helper_as_root(
         .arg(subcommand)
         .arg("--input-json")
         .arg(temp_file.path());
-    if cmd.status()?.success() {
+    if zoi_core::process::helper_succeeded(cmd.status()?) {
         Ok(())
     } else {
         Err(anyhow!("zoi helper {subcommand} failed (see above)"))
@@ -75,6 +120,15 @@ pub fn elevate_install_node(
 ) -> Result<()> {
     let content = read_temp_input(&cmd.node_json)?;
     let node: InstallNode = serde_json::from_str(&content)?;
+
+    if let Some(claimed) = &cmd.claimed_json {
+        let files: Vec<std::path::PathBuf> =
+            serde_json::from_str(&read_temp_input(claimed)?)?;
+        crate::pkg::install::stale_files::claim_files(
+            "the caller's transaction".to_string(),
+            files.iter().map(std::path::PathBuf::as_path)
+        );
+    }
 
     let pkg = &node.pkg;
     let handle = &node.registry_handle;
@@ -119,10 +173,17 @@ pub fn elevate_install_node(
 
     // A ZoiOS-only library the host lacks: only its shared libraries, in the
     // private library directory.
-    let (installed_files, file_digests) = if pkg.install_private {
+    let Placed {
+        files: installed_files,
+        digests: file_digests,
+        mut journal
+    } = if pkg.install_private {
         crate::pkg::install::private_lib::install(&cmd.archive, &node)?
     } else {
-        crate::pkg::install::pkg_install::run(
+        if cmd.files_checked {
+            crate::pkg::install::file_conflicts::settle(&cmd.archive);
+        }
+        crate::pkg::install::pkg_install::place(
             &cmd.archive,
             Some(pkg.scope),
             handle,
@@ -133,18 +194,6 @@ pub fn elevate_install_node(
             None
         )?
     };
-
-    // Same linking as the non-elevated install path: record the display
-    // parent (never the "unknown" placeholder), then link this package as a
-    // dependent of every installed dependency it declares.
-    if let types::InstallReason::Dependency { ref parent } = node.reason
-        && parent != "unknown"
-    {
-        let package_dir =
-            local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name)?;
-        local::add_dependent(&package_dir, parent)?;
-    }
-    crate::pkg::install::installer::link_dependents(&node)?;
 
     let manifest = manifest::create_manifest(
         pkg,
@@ -165,11 +214,45 @@ pub fn elevate_install_node(
         &manifest,
         Path::new(&node.source)
     )?;
+    // Until here an error, a crash or a power loss undoes the install.
+    journal.commit();
+
+    // Same linking as the non-elevated install path: record the display
+    // parent (never the "unknown" placeholder), then link this package as a
+    // dependent of every installed dependency it declares.
+    if let types::InstallReason::Dependency { ref parent } = node.reason
+        && parent != "unknown"
+    {
+        let package_dir =
+            local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name)?;
+        local::add_dependent(&package_dir, parent)?;
+    }
+    crate::pkg::install::installer::link_dependents(&node)?;
+
     crate::pkg::install::stale_files::remove_dropped_after_install(
         previous_manifest.as_ref(),
         &manifest,
         false
     );
+    // The caller records the package in its own database. Later installs of
+    // system packages ask root's which package owns a file, so it has to be
+    // there too.
+    if let Err(e) = crate::pkg::db::open_connection("local").and_then(|conn| {
+        crate::pkg::db::record_installed_package(
+            &conn,
+            pkg,
+            handle,
+            pkg.scope,
+            node.sub_package.as_deref(),
+            &node.reason,
+            &manifest.installed_files
+        )
+    }) {
+        eprintln!(
+            "Warning: could not record the files of '{label}' in the system \
+             database: {e}"
+        );
+    }
 
     if let Some(hooks) = hooks {
         crate::pkg::hooks::run_hooks_for(
@@ -195,6 +278,11 @@ pub fn activate_services(
 ) -> Result<()> {
     let content = read_temp_input(&cmd.manifest_json)?;
     let manifest: types::InstallManifest = serde_json::from_str(&content)?;
+    if let Some(previous) = &cmd.previous_json {
+        let previous: types::InstallManifest =
+            serde_json::from_str(&read_temp_input(previous)?)?;
+        return zoi_core::service::upgrade(&manifest, &previous);
+    }
     zoi_core::service::activate(&manifest, cmd.fresh)
 }
 

@@ -21,12 +21,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use zoi_core::sysroot;
 
 use crate::config::{GroupConfig, SystemConfig, UserConfig};
+use crate::plan::{Change, described};
 
 /// A previous kernel kept around as a boot fallback.
 ///
@@ -104,11 +105,31 @@ const SSHD_DROP_IN_TEXT: &str =
 const SSH_KEYS_HEADER: &str =
     "# Managed by Zoi: edit users({...}) in /etc/zoi/system.lua instead.\n";
 
+/// The start of a home directory's name while it is being made: only a
+/// finished one gets the name the account has.
+const UNFINISHED_HOME: &str = ".zoi-home-";
+
+/// The groups whose members may use sudo, as distributions set it up.
+const ADMIN_GROUPS: &[&str] = &["wheel", "sudo", "admin"];
+
 /// First subordinate ID handed out (`SUB_UID_MIN` in shadow's `login.defs`).
 const SUB_ID_MIN: u64 = 100_000;
 
 /// Number of subordinate IDs per user (`SUB_UID_COUNT` in `login.defs`).
 const SUB_ID_COUNT: u64 = 65_536;
+
+/// How [`reconcile_accounts`] and [`remove_accounts`] work.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AccountOptions<'a> {
+    /// Say what would be done, and write nothing.
+    pub dry_run: bool,
+    /// Go on even if nobody can log in and administer the system after it.
+    pub allow_lockout: bool,
+    /// The configuration applied before this one. What it declared and the
+    /// new one does not is taken back, and a password it declared already
+    /// is not set again.
+    pub previous: Option<&'a SystemConfig>
+}
 
 /// Records what actually changed so the caller can report it.
 #[derive(Debug, Default)]
@@ -133,7 +154,9 @@ pub struct AccountReport {
     pub kept_groups: Vec<String>,
     /// Declarations that could not be fully honoured, such as a group
     /// membership naming a group that does not exist.
-    pub warnings: Vec<String>
+    pub warnings: Vec<String>,
+    /// In a dry run, each change in words, without password hashes.
+    pub changes: Vec<Change>
 }
 
 impl AccountReport {
@@ -206,18 +229,14 @@ impl PasswdEntry {
         let [name, password, uid, gid, gecos, home, shell, ..] =
             fields.as_slice()
         else {
-            bail!("Malformed passwd entry: {line}");
+            bail!("Malformed passwd entry");
         };
 
         Ok(Self {
             name: (*name).to_string(),
             password: (*password).to_string(),
-            uid: uid
-                .parse()
-                .with_context(|| format!("Bad UID in passwd line: {line}"))?,
-            gid: gid
-                .parse()
-                .with_context(|| format!("Bad GID in passwd line: {line}"))?,
+            uid: uid.parse().context("Bad UID in passwd entry")?,
+            gid: gid.parse().context("Bad GID in passwd entry")?,
             gecos: (*gecos).to_string(),
             home: (*home).to_string(),
             shell: (*shell).to_string()
@@ -288,7 +307,7 @@ impl ShadowEntry {
             ..
         ] = fields.as_slice()
         else {
-            bail!("Malformed shadow entry: {line}");
+            bail!("Malformed shadow entry");
         };
 
         // Every field but the hash is an ageing parameter, and all of them are
@@ -375,7 +394,7 @@ impl GroupEntry {
         let fields: Vec<&str> = line.split(':').collect();
 
         let [name, password, gid, members, ..] = fields.as_slice() else {
-            bail!("Malformed group entry: {line}");
+            bail!("Malformed group entry");
         };
 
         // A trailing empty field means "no members", which is spelled as an
@@ -392,9 +411,7 @@ impl GroupEntry {
         Ok(Self {
             name: (*name).to_string(),
             password: (*password).to_string(),
-            gid: gid
-                .parse()
-                .with_context(|| format!("Bad GID in group line: {line}"))?,
+            gid: gid.parse().context("Bad GID in group entry")?,
             members
         })
     }
@@ -434,7 +451,7 @@ impl GshadowEntry {
         let fields: Vec<&str> = line.split(':').collect();
 
         let [name, password, admins, members, ..] = fields.as_slice() else {
-            bail!("Malformed gshadow entry: {line}");
+            bail!("Malformed gshadow entry");
         };
         let split_list = |raw: &str| -> Vec<String> {
             if raw.is_empty() {
@@ -466,6 +483,7 @@ impl GshadowEntry {
 }
 
 /// The four account databases, parsed and ready to mutate.
+#[derive(Clone)]
 struct AccountDb {
     /// Password database entries.
     passwd: Vec<PasswdEntry>,
@@ -489,22 +507,12 @@ impl AccountDb {
         let passwd_path = root.join("etc/passwd");
         let is_new = !passwd_path.exists();
 
-        let passwd = read_optional(&passwd_path)?
-            .iter()
-            .map(|l| PasswdEntry::parse(l))
-            .collect::<Result<Vec<_>>>()?;
-        let shadow = read_optional(&root.join("etc/shadow"))?
-            .iter()
-            .map(|l| ShadowEntry::parse(l))
-            .collect::<Result<Vec<_>>>()?;
-        let groups = read_optional(&root.join("etc/group"))?
-            .iter()
-            .map(|l| GroupEntry::parse(l))
-            .collect::<Result<Vec<_>>>()?;
-        let gshadow = read_optional(&root.join("etc/gshadow"))?
-            .iter()
-            .map(|l| GshadowEntry::parse(l))
-            .collect::<Result<Vec<_>>>()?;
+        let passwd = read_entries(&passwd_path, PasswdEntry::parse)?;
+        let shadow =
+            read_entries(&root.join("etc/shadow"), ShadowEntry::parse)?;
+        let groups = read_entries(&root.join("etc/group"), GroupEntry::parse)?;
+        let gshadow =
+            read_entries(&root.join("etc/gshadow"), GshadowEntry::parse)?;
 
         Ok(Self {
             passwd,
@@ -700,6 +708,23 @@ fn read_optional(path: &Path) -> Result<Vec<String>> {
     }
 }
 
+/// Reads the entries of the database at `path`. An error says which entry it
+/// is and not what is in it: that may be a password hash.
+fn read_entries<T>(
+    path: &Path,
+    parse: fn(&str) -> Result<T>
+) -> Result<Vec<T>> {
+    read_optional(path)?
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            parse(line).with_context(|| {
+                format!("Cannot read entry {} of {}", index + 1, path.display())
+            })
+        })
+        .collect()
+}
+
 /// Joins rendered entries into file content, preserving declaration order.
 fn render<T>(entries: &[T], to_line: fn(&T) -> String) -> String {
     let mut out = String::new();
@@ -715,13 +740,16 @@ fn render<T>(entries: &[T], to_line: fn(&T) -> String) -> String {
 /// `apply` from touching mtimes, which would otherwise churn backups and trip
 /// `changed-files` tooling.
 fn write_file(path: &Path, content: &str, mode: u32) -> Result<bool> {
-    if let Ok(existing) = fs::read_to_string(path)
-        && existing == content
-    {
+    if has_text(path, content) {
         return Ok(false);
     }
     zoi_core::atomic::write(path, content, mode)?;
     Ok(true)
+}
+
+/// Whether the file at `path` holds exactly `content`.
+fn has_text(path: &Path, content: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text == content)
 }
 
 /// Applies a mode to a file that may not exist yet.
@@ -729,15 +757,8 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .with_context(|| format!("Failed to chmod {}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
-    Ok(())
+    zoi_core::utils::set_mode(path, mode)
+        .with_context(|| format!("Failed to chmod {}", path.display()))
 }
 
 /// Validates a login name against the portable subset of POSIX portable
@@ -761,6 +782,77 @@ fn validate_username(name: &str) -> Result<()> {
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
     {
         bail!("Username '{name}' contains an unsupported character");
+    }
+    Ok(())
+}
+
+/// The password hash `cfg` declares, as it is written in `system.lua`.
+fn declared_password(cfg: &UserConfig) -> Option<&str> {
+    cfg.password_hash.as_deref().filter(|hash| !hash.is_empty())
+}
+
+/// Whether `hash` can stand in `/etc/shadow`: a hash `crypt(3)` knows, or
+/// one of the marks of an account without a password (`!`, `*`). Plain text
+/// or an Argon2 hash would match no password, and a `:` or a line break
+/// would break the file.
+fn valid_password_hash(hash: &str) -> bool {
+    hash.starts_with(['$', '!', '*'])
+        && !hash.starts_with("$argon2")
+        && !hash
+            .chars()
+            .any(|c| c == ':' || c.is_whitespace() || c.is_control())
+}
+
+/// Whether a password can match `hash` from `/etc/shadow`: one of the forms
+/// `crypt(3)` makes, of the length it makes, or empty, which asks for none. A
+/// mistyped or cut off hash looks like a password and lets nobody in.
+fn matches_a_password(hash: &str) -> bool {
+    /// Whether `text` has only the characters of a hash.
+    fn is_plain(text: &str) -> bool {
+        text.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '/')
+    }
+    let Some(rest) = hash.strip_prefix('$') else {
+        // DES, plain and extended.
+        return hash.is_empty()
+            || (hash.len() == 13 && is_plain(hash))
+            || (hash.len() == 20
+                && hash.strip_prefix('_').is_some_and(is_plain));
+    };
+    let Some((method, rest)) = rest.split_once('$') else {
+        return false;
+    };
+    // bcrypt has its salt and hash in one, and Sun's MD5 its rounds in the
+    // method.
+    let (length, fields) = match method {
+        "1" => (22, 2..=2),
+        "2a" | "2b" | "2x" | "2y" => (53, 2..=2),
+        "5" | "sm3" => (43, 2..=3),
+        "6" => (86, 2..=3),
+        "7" => (43, 2..=2),
+        "y" | "gy" | "sm3y" => (43, 3..=3),
+        "sha1" => (28, 3..=3),
+        _ if method == "md5" || method.starts_with("md5,") => (22, 2..=3),
+        _ => return false
+    };
+    fields.contains(&rest.split('$').count())
+        && rest
+            .rsplit('$')
+            .next()
+            .is_some_and(|last| last.len() == length && is_plain(last))
+}
+
+/// Checks a `home` or `shell` (`what`) declared for user `name`: `:` or a
+/// line break in it would break `/etc/passwd`.
+fn check_user_path(what: &str, name: &str, path: &str) -> Result<()> {
+    if !path.starts_with('/')
+        || path.chars().any(|c| c == ':' || c.is_control())
+    {
+        bail!(
+            "The {what} '{}' of user '{name}' must be an absolute path \
+             without ':' or control characters",
+            path.escape_debug()
+        );
     }
     Ok(())
 }
@@ -869,6 +961,9 @@ fn home_owners(root: &Path) -> Vec<(String, u32, u32)> {
                 let meta =
                     entry.metadata().ok().filter(fs::Metadata::is_dir)?;
                 let name = entry.file_name().into_string().ok()?;
+                if name.starts_with(UNFINISHED_HOME) {
+                    return None;
+                }
                 Some((format!("/home/{name}"), meta.uid(), meta.gid()))
             })
             .collect()
@@ -884,6 +979,8 @@ fn home_owners(root: &Path) -> Vec<(String, u32, u32)> {
 ///
 /// `owners` are the home directories there already ([`home_owners`]): a new
 /// user gets the UID and GID its own belongs to, and no other user's.
+/// `previous` is what the last applied `system.lua` declared for the user.
+/// `dry_run` only changes the words of a warning.
 ///
 /// Returns `true` when the account is new, so the caller knows it also owns
 /// the home directory.
@@ -891,10 +988,26 @@ fn ensure_user(
     db: &mut AccountDb,
     name: &str,
     cfg: &UserConfig,
+    previous: Option<&UserConfig>,
     owners: &[(String, u32, u32)],
+    dry_run: bool,
     report: &mut AccountReport
 ) -> Result<bool> {
     validate_username(name)?;
+    if let Some(home) = cfg.home.as_deref().filter(|h| !h.is_empty()) {
+        check_user_path("home", name, home)?;
+        // `/home/alice/../../../etc` would lead back out of the sysroot, and
+        // let `system.lua` create directories on the build host.
+        if home.split('/').any(|part| part == "..") {
+            bail!(
+                "Home directory '{home}' for user '{name}' must not contain \
+                 '..' components"
+            );
+        }
+    }
+    if let Some(shell) = cfg.shell.as_deref().filter(|s| !s.is_empty()) {
+        check_user_path("shell", name, shell)?;
+    }
 
     let existing_entry = db.find_passwd(name).cloned();
     let is_new = existing_entry.is_none();
@@ -951,10 +1064,10 @@ fn ensure_user(
     };
 
     // --- Supplementary groups ---
-    // Union of the declared groups and whatever the account already has, so
-    // removing a group from system.lua does not strip a membership some
-    // package added on purpose. Nothing is implied: `wheel` (sudo) only when
-    // declared, so a user who may not administer the machine cannot.
+    // Union of the declared groups and whatever the account already has,
+    // except what only an earlier system.lua asked for: a membership some
+    // package or person added stays. Nothing is implied: `wheel` (sudo) only
+    // when declared, so a user who may not administer the machine cannot.
     let wanted_groups: Vec<String> = cfg.groups.clone().unwrap_or_default();
 
     let home = cfg
@@ -970,18 +1083,26 @@ fn ensure_user(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/sh".to_string());
 
-    // Resolve the password hash. A `ZOISEC:` value is decrypted first so an
-    // encrypted secret can be used directly as a password.
-    //
-    // `None` means "system.lua says nothing about this password", which is
-    // different from an empty string. Only an explicit value may overwrite the
-    // stored hash; otherwise a `passwd` field (always the literal `x`) would be
-    // copied over the real hash in `/etc/shadow` on the next apply.
-    let password_hash = match cfg.password_hash.as_deref() {
-        Some(value) if !value.is_empty() => {
-            Some(crate::secret::decrypt_secret(value).with_context(|| {
-                format!("Failed to decrypt password for user '{name}'")
-            })?)
+    // The declared password is the account's first one: it is written for a
+    // new account, and again only when the declared value itself changed.
+    // Otherwise every apply would put it back after `passwd`. A `ZOISEC:`
+    // value is decrypted first, so an encrypted secret can be used directly.
+    let set_password = is_new
+        || !db.shadow.iter().any(|e| e.name == name)
+        || previous.and_then(declared_password) != declared_password(cfg);
+    let password_hash = match declared_password(cfg) {
+        Some(value) if set_password => {
+            let hash =
+                crate::secret::decrypt_secret(value).with_context(|| {
+                    format!("Failed to decrypt password for user '{name}'")
+                })?;
+            if !valid_password_hash(&hash) {
+                bail!(
+                    "The password_hash of user '{name}' is not a hash a login \
+                     can check: make one with `zoi system secret hash`"
+                );
+            }
+            Some(hash)
         }
         _ => None
     };
@@ -1035,9 +1156,8 @@ fn ensure_user(
     }
 
     // --- Shadow ---
-    // A new account with no password is locked (`!`). An existing account with
-    // no declared password keeps whatever hash it already has, which is what
-    // makes `apply` safe to re-run after a user changes their own password.
+    // A new account with no password is locked (`!`). An existing account
+    // keeps the hash it has unless there is one to set, see above.
     // Located by mutable reference rather than by index: the update needs both
     // halves of a compare-and-set, and holding the slot across the comparison
     // avoids re-searching the table.
@@ -1054,10 +1174,8 @@ fn ensure_user(
             }
         }
         None => {
-            db.shadow.push(ShadowEntry::new(
-                name,
-                password_hash.as_deref().filter(|h| !h.is_empty())
-            ));
+            db.shadow
+                .push(ShadowEntry::new(name, password_hash.as_deref()));
         }
     }
 
@@ -1068,10 +1186,18 @@ fn ensure_user(
         // apply over it would be worse: we report it and carry on.
         let Some(entry) = db.groups.iter_mut().find(|e| e.name == *group)
         else {
-            report.warnings.push(format!(
-                "user '{name}' references group '{group}', which does not \
-                 exist; skipped"
-            ));
+            report.warnings.push(if dry_run {
+                format!(
+                    "group '{group}' does not exist now: user '{name}' is \
+                     added to it only if a package that is installed first \
+                     makes it"
+                )
+            } else {
+                format!(
+                    "user '{name}' references group '{group}', which does not \
+                     exist; skipped"
+                )
+            });
             continue;
         };
 
@@ -1097,69 +1223,120 @@ fn ensure_user(
         }
     }
 
+    let dropped = previous
+        .and_then(|p| p.groups.as_ref())
+        .into_iter()
+        .flatten()
+        .filter(|group| !wanted_groups.contains(group));
+    for group in dropped {
+        if let Some(entry) = db.groups.iter_mut().find(|e| e.name == *group)
+            && entry.members.iter().any(|m| m == name)
+        {
+            entry.members.retain(|m| m != name);
+            push_unique(&mut report.updated_users, name);
+        }
+        if let Some(gs) = db.gshadow.iter_mut().find(|e| e.name == *group) {
+            gs.members.retain(|m| m != name);
+        }
+    }
+
     Ok(is_new)
 }
 
-/// Creates a user's home directory from `/etc/skel` when it is missing.
+/// Creates a new user's home directory from `/etc/skel` when it is missing.
 ///
 /// Copying `skel` rather than creating an empty directory is what makes a
 /// `ZoiOS` account behave like a distro account: the administrator gets their
 /// `.bashrc` and `.profile` instead of a bare `$HOME`.
+///
+/// It gets its name only once it is complete and its user's. Stopped in the
+/// middle, it would otherwise look like a home that was there already, and
+/// stay root's. With `dry_run` it is only reported.
 fn create_home(
     db: &AccountDb,
     root: &Path,
     name: &str,
-    home: &str,
+    dry_run: bool,
     report: &mut AccountReport
 ) -> Result<()> {
-    // A home outside the sysroot is a configuration error, not something to
-    // silently create on the build host.
-    if !home.starts_with('/') {
-        bail!(
-            "Home directory '{home}' for user '{name}' must be an absolute \
-             path"
-        );
-    }
-    // `trim_start_matches('/')` alone is not enough: a home of
-    // `/home/alice/../../../etc` would resolve back out of the sysroot and let
-    // `system.lua` create directories on the build host. Reject parent
-    // components outright instead of trying to normalise them.
-    if Path::new(home)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        bail!(
-            "Home directory '{home}' for user '{name}' must not contain '..' \
-             components"
-        );
-    }
+    let Some(entry) = db.find_passwd(name) else {
+        return Ok(());
+    };
+    let home = entry.home.as_str();
     let home_path = root.join(home.trim_start_matches('/'));
     if home_path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let owner = fs::metadata(&home_path)?.uid();
+            if owner != entry.uid {
+                report.warnings.push(format!(
+                    "the home directory '{home}' of the new user '{name}' was \
+                     there already and belongs to UID {owner}, not to {}",
+                    entry.uid
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if dry_run {
+        report.created_homes.push(home.to_string());
         return Ok(());
     }
 
-    let skel = root.join("etc/skel");
-    if skel.is_dir() {
-        copy_dir(&skel, &home_path)?;
-    } else {
-        fs::create_dir_all(&home_path)?;
-    }
-
-    // A home directory must not be world-readable, or the next user to log in
-    // can read the previous one's private keys.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&home_path, fs::Permissions::from_mode(0o700))
-            .with_context(|| {
-                format!("Failed to chmod {}", home_path.display())
-            })?;
-        chown_tree(&home_path, name, db)?;
+    let parent = home_path.parent().unwrap_or(root);
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create {}", parent.display()))?;
+    let unfinished = parent.join(format!("{UNFINISHED_HOME}{name}"));
+    remove_any(&unfinished)?;
+    let made = fill_home(db, &root.join("etc/skel"), &unfinished, name)
+        .and_then(|()| Ok(fs::rename(&unfinished, &home_path)?));
+    if let Err(e) = made {
+        let _ = remove_any(&unfinished);
+        return Err(e).with_context(|| {
+            format!("Failed to create the home directory {home}")
+        });
     }
 
     zoi_core::selinux::label_tree(&home_path);
 
     report.created_homes.push(home.to_string());
+    Ok(())
+}
+
+/// Removes what is at `path`, if anything is.
+fn remove_any(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(_) => Ok(())
+    }
+    .with_context(|| format!("Failed to remove {}", path.display()))
+}
+
+/// Makes the directory `path` with a copy of `skel`, all of it `name`'s and
+/// closed to others from the start: the next user to log in must not be able
+/// to read the previous one's private keys.
+fn fill_home(
+    db: &AccountDb,
+    skel: &Path,
+    path: &Path,
+    name: &str
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)?;
+    if skel.is_dir() {
+        copy_dir(skel, path)?;
+    }
+    #[cfg(unix)]
+    chown_tree(path, name, db)?;
+    #[cfg(not(unix))]
+    let _ = (name, db);
     Ok(())
 }
 
@@ -1226,21 +1403,33 @@ fn is_managed_key_file(path: &Path) -> bool {
 }
 
 /// Writes `name`'s declared SSH `keys` under `root`, or removes the file Zoi
-/// wrote when there are none. Returns whether something changed.
-fn sync_ssh_keys(root: &Path, name: &str, keys: &[String]) -> Result<bool> {
+/// wrote when there are none. Returns whether something changed, or with
+/// `dry_run` would.
+fn sync_ssh_keys(
+    root: &Path,
+    name: &str,
+    keys: &[String],
+    dry_run: bool
+) -> Result<bool> {
     let path = root.join(SSH_KEYS_DIR).join(name);
     if keys.is_empty() {
         if !is_managed_key_file(&path) {
             return Ok(false);
         }
-        fs::remove_file(&path)
-            .with_context(|| format!("Failed to remove {}", path.display()))?;
+        if !dry_run {
+            fs::remove_file(&path).with_context(|| {
+                format!("Failed to remove {}", path.display())
+            })?;
+        }
         return Ok(true);
     }
     let mut text = SSH_KEYS_HEADER.to_string();
     for key in keys {
         text.push_str(key.trim());
         text.push('\n');
+    }
+    if dry_run {
+        return Ok(!has_text(&path, &text));
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)
@@ -1253,13 +1442,81 @@ fn sync_ssh_keys(root: &Path, name: &str, keys: &[String]) -> Result<bool> {
     Ok(changed)
 }
 
-/// Makes sshd read the declared keys while there are any: writes or removes
-/// [`SSHD_DROP_IN`]. Returns whether it changed.
-fn sync_sshd_drop_in(root: &Path) -> Result<bool> {
-    let any = fs::read_dir(root.join(SSH_KEYS_DIR))
-        .is_ok_and(|dir| dir.flatten().any(|e| is_managed_key_file(&e.path())));
+/// The users under `root` with a key file Zoi wrote, sorted.
+fn users_with_managed_keys(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root.join(SSH_KEYS_DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| is_managed_key_file(&entry.path()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The sshd configuration files under `root`, besides [`SSHD_DROP_IN`], that
+/// make sshd read keys from somewhere else than the usual place. sshd uses
+/// one `AuthorizedKeysFile` only, so those keys and Zoi's exclude each
+/// other.
+fn other_key_settings(root: &Path) -> Vec<String> {
+    let mut files = vec!["etc/ssh/sshd_config".to_string()];
+    files.extend(
+        fs::read_dir(root.join("etc/ssh/sshd_config.d"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .map(|name| format!("etc/ssh/sshd_config.d/{name}"))
+            .filter(|file| {
+                file != SSHD_DROP_IN
+                    && Path::new(file).extension().is_some_and(|e| e == "conf")
+            })
+    );
+    files.retain(|file| {
+        fs::read_to_string(root.join(file))
+            .is_ok_and(|text| sets_other_key_files(&text))
+    });
+    files.sort();
+    files
+}
+
+/// Whether the sshd configuration `text` sets an `AuthorizedKeysFile` for
+/// all users (before any `Match`) that [`SSHD_DROP_IN`] does not include.
+fn sets_other_key_files(text: &str) -> bool {
+    for line in text.lines() {
+        let mut words = line
+            .split(|c: char| c.is_whitespace() || c == '=' || c == '"')
+            .filter(|word| !word.is_empty());
+        let keyword = words.next().unwrap_or_default();
+        if keyword.eq_ignore_ascii_case("Match") {
+            return false;
+        }
+        if keyword.eq_ignore_ascii_case("AuthorizedKeysFile") {
+            return words.any(|path| {
+                ![
+                    ".ssh/authorized_keys",
+                    "%h/.ssh/authorized_keys",
+                    "/etc/ssh/authorized_keys.d/%u"
+                ]
+                .contains(&path)
+            });
+        }
+    }
+    false
+}
+
+/// Makes sshd read the declared keys while there are `any`: writes or removes
+/// [`SSHD_DROP_IN`]. Returns whether it changed, or with `dry_run` would.
+fn sync_sshd_drop_in(root: &Path, any: bool, dry_run: bool) -> Result<bool> {
     let path = root.join(SSHD_DROP_IN);
-    if any {
+    if dry_run {
+        Ok(if any {
+            !has_text(&path, SSHD_DROP_IN_TEXT)
+        } else {
+            path.exists()
+        })
+    } else if any {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).with_context(|| {
                 format!("Failed to create {}", dir.display())
@@ -1275,6 +1532,201 @@ fn sync_sshd_drop_in(root: &Path) -> Result<bool> {
     } else {
         Ok(false)
     }
+}
+
+/// Whether the file at `path` holds an SSH key.
+fn holds_ssh_key(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text.lines().any(valid_ssh_key))
+}
+
+/// Where `path`, a path inside the system under `root`, leads there: links
+/// are read as that system reads them. `None` when they lead in a circle.
+fn place_in(root: &Path, path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let parts = |path: &Path| -> Vec<_> {
+        path.components()
+            .rev()
+            .filter(|part| {
+                matches!(part, Component::Normal(_) | Component::ParentDir)
+            })
+            .map(|part| part.as_os_str().to_owned())
+            .collect()
+    };
+    let mut place = root.to_path_buf();
+    // The next one is at the end.
+    let mut left = parts(path);
+    let mut links = 0;
+    while let Some(part) = left.pop() {
+        if part == ".." {
+            if place != root {
+                place.pop();
+            }
+            continue;
+        }
+        let next = place.join(&part);
+        let Ok(target) = fs::read_link(&next) else {
+            place = next;
+            continue;
+        };
+        links += 1;
+        // As many as the kernel follows.
+        if links > 40 {
+            return None;
+        }
+        if target.has_root() {
+            place = root.to_path_buf();
+        }
+        left.extend(parts(&target));
+    }
+    Some(place)
+}
+
+/// Whether the login shell `shell` of `/etc/passwd` is a program the system
+/// under `root` has. Without one, `login` starts `/bin/sh`.
+fn is_shell_there(root: &Path, shell: &str) -> bool {
+    let shell = if shell.is_empty() { "/bin/sh" } else { shell };
+    place_in(root, Path::new(shell))
+        .and_then(|path| fs::metadata(path).ok())
+        .is_some_and(|meta| {
+            #[cfg(unix)]
+            let runs = {
+                use std::os::unix::fs::PermissionsExt as _;
+                meta.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let runs = true;
+            meta.is_file() && runs
+        })
+}
+
+/// Somebody who can log in and administer the system.
+#[derive(Debug)]
+struct Administrator {
+    /// The login name.
+    name: String,
+    /// Whether it is root itself, who needs no `sudo`.
+    is_root: bool,
+    /// Whether there is a password; else it is only an SSH key.
+    has_password: bool
+}
+
+/// Who in `db` can log in and administer the system: root and the members of
+/// an [`ADMIN_GROUPS`] group, with a shell that `can_start`, and with a
+/// password or an SSH key. `declared_key` says for a user whether their file
+/// in [`SSH_KEYS_DIR`] has one; their own `authorized_keys` is looked up.
+fn administrators(
+    db: &AccountDb,
+    root: &Path,
+    declared_key: impl Fn(&str) -> bool,
+    can_start: impl Fn(&str) -> bool
+) -> Vec<Administrator> {
+    let mut found = Vec::new();
+    for user in &db.passwd {
+        let is_root = user.uid == 0;
+        let admin = is_root
+            || db.groups.iter().any(|group| {
+                ADMIN_GROUPS.contains(&group.name.as_str())
+                    && (group.gid == user.gid
+                        || group.members.contains(&user.name))
+            });
+        let shell = user.shell.rsplit('/').next().unwrap_or_default();
+        if !admin
+            || matches!(shell, "nologin" | "false")
+            || !can_start(&user.shell)
+        {
+            continue;
+        }
+        let has_password = db.shadow.iter().any(|entry| {
+            entry.name == user.name && matches_a_password(&entry.hash)
+        });
+        let own_keys = root
+            .join(user.home.trim_start_matches('/'))
+            .join(".ssh/authorized_keys");
+        if has_password || declared_key(&user.name) || holds_ssh_key(&own_keys)
+        {
+            found.push(Administrator {
+                name: user.name.clone(),
+                is_root,
+                has_password
+            });
+        }
+    }
+    found
+}
+
+/// Refuses a change after which nobody can log in and administer the system
+/// any more. A system where nobody could `before` is not held back: it may
+/// be one just being built.
+fn check_lockout(
+    before: &[Administrator],
+    after: &[Administrator],
+    allowed: bool
+) -> Result<()> {
+    if before.is_empty() || !after.is_empty() || allowed {
+        return Ok(());
+    }
+    let names: Vec<&str> = before.iter().map(|a| a.name.as_str()).collect();
+    bail!(
+        "After this, nobody could log in and administer the system, so no \
+         account was changed by this step. Until now these accounts can: {}. \
+         In users({{...}}) in /etc/zoi/system.lua, leave one of them its \
+         password (a whole hash from `zoi system secret hash`) or SSH key, a \
+         login shell that is installed and the group wheel, and run `sudo zoi \
+         system apply`. If nobody is to administer the system (also when a \
+         rollback stopped here), declare that in system.lua and run `sudo zoi \
+         system apply --allow-lockout`",
+        names.join(", ")
+    )
+}
+
+/// [`administrators`] after a change to `db`. A preview runs before the
+/// packages are installed, so a shell that is not there may still come: when
+/// all depends on it, that is a warning in `report`.
+fn administrators_after(
+    db: &AccountDb,
+    root: &Path,
+    has_key: impl Fn(&str) -> bool,
+    dry_run: bool,
+    report: &mut AccountReport
+) -> Vec<Administrator> {
+    let there = |shell: &str| is_shell_there(root, shell);
+    let found = administrators(db, root, &has_key, there);
+    if !dry_run || !found.is_empty() {
+        return found;
+    }
+    let found = administrators(db, root, &has_key, |_| true);
+    if !found.is_empty() {
+        let shells: Vec<String> = found
+            .iter()
+            .filter_map(|admin| db.find_passwd(&admin.name))
+            .map(|user| format!("{} of {}", user.shell, user.name))
+            .collect();
+        report.warnings.push(format!(
+            "the login shells of all administrators are missing ({}). Unless \
+             a package in system.lua installs one, no account is changed",
+            shells.join(", ")
+        ));
+    }
+    found
+}
+
+/// A warning when administering the system takes `sudo`, and nobody has a
+/// password to answer it with.
+fn sudo_warning(administrators: &[Administrator]) -> Option<String> {
+    if administrators.is_empty()
+        || administrators.iter().any(|a| a.is_root || a.has_password)
+    {
+        return None;
+    }
+    let names: Vec<&str> =
+        administrators.iter().map(|a| a.name.as_str()).collect();
+    Some(format!(
+        "the only administrators ({}) log in with an SSH key and have no \
+         password, and sudo may ask for one. Give one of them a \
+         password_hash, or make sure sudo asks for none (NOPASSWD)",
+        names.join(", ")
+    ))
 }
 
 /// Recursively copies `src` into `dst`, creating `dst` as needed.
@@ -1294,10 +1746,9 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
         } else if file_type.is_symlink() {
             // Preserve symlinks from skel rather than resolving them, which is
             // how a real `useradd` behaves.
-            let link = fs::read_link(entry.path())?;
             let _ = fs::remove_file(&target);
             #[cfg(unix)]
-            std::os::unix::fs::symlink(link, &target)?;
+            std::os::unix::fs::symlink(fs::read_link(entry.path())?, &target)?;
             #[cfg(not(unix))]
             fs::copy(entry.path(), &target)?;
         } else {
@@ -1315,8 +1766,7 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
 /// same function serves both `zoi system apply` on a live machine and
 /// `zoi system distro build` against a mounted target.
 ///
-/// `dry_run` reports what would change without writing anything, which is what
-/// `--dry-run` on `distro build` uses.
+/// `dry_run` reports what would change without writing anything.
 ///
 /// # Errors
 ///
@@ -1331,7 +1781,8 @@ pub fn apply_accounts<S: std::hash::BuildHasher>(
     apply_accounts_in(&root, groups, users, dry_run)
 }
 
-/// The root-explicit form of [`apply_accounts`].
+/// The root-explicit form of [`apply_accounts`], for a system being built:
+/// nothing was applied to it before, and nobody can be locked out of it.
 ///
 /// The root is a parameter rather than read from the global sysroot so the
 /// reconciliation logic can be tested against a temporary directory without
@@ -1347,15 +1798,245 @@ pub fn apply_accounts_in<S: std::hash::BuildHasher>(
     users: &HashMap<String, UserConfig, S>,
     dry_run: bool
 ) -> Result<AccountReport> {
-    // From reading to writing. A dry run writes nothing, not even the lock.
+    reconcile_accounts(
+        root,
+        groups,
+        users,
+        AccountOptions {
+            dry_run,
+            allow_lockout: true,
+            previous: None
+        }
+    )
+}
+
+/// Makes the accounts under `root` what `groups` and `users` declare, as
+/// [`apply_accounts_in`] does, compared with the configuration applied
+/// before (see [`AccountOptions`]).
+///
+/// # Errors
+///
+/// Returns an error if a declaration is invalid, if a database is malformed
+/// or cannot be read or written under `root`, or if nobody could log in and
+/// administer the system afterwards and [`AccountOptions::allow_lockout`] is
+/// not set.
+pub fn reconcile_accounts<S: std::hash::BuildHasher>(
+    root: &Path,
+    groups: &HashMap<String, GroupConfig, S>,
+    users: &HashMap<String, UserConfig, S>,
+    options: AccountOptions<'_>
+) -> Result<AccountReport> {
+    if options.dry_run {
+        let (report, _) =
+            preview_accounts(root, groups, users, &[], &[], options)?;
+        return Ok(report);
+    }
+    // From reading to writing.
     #[cfg(unix)]
-    let _lock = if dry_run {
-        None
-    } else {
-        lock_accounts(root, ACCOUNTS_LOCK_TIMEOUT)?
-    };
+    let _lock = lock_accounts(root, ACCOUNTS_LOCK_TIMEOUT)?;
     let mut db = AccountDb::load(root)?;
     let mut report = AccountReport::default();
+    reconcile_in(&mut db, root, groups, users, options, &mut report)?;
+    Ok(report)
+}
+
+/// What [`reconcile_accounts`] and then [`remove_accounts`] (for
+/// `gone_users` and `gone_groups`) would do to the system under `root`, with
+/// [`AccountReport::changes`]. Nothing is written, not even the lock.
+///
+/// Both work on the same databases in memory: somebody who may only go
+/// because somebody new can administer the system is not refused.
+///
+/// The second value is why the accounts that are gone could not be removed,
+/// when that is so; the report then has the other changes.
+///
+/// # Errors
+///
+/// As [`reconcile_accounts`].
+pub(crate) fn preview_accounts<S: std::hash::BuildHasher>(
+    root: &Path,
+    groups: &HashMap<String, GroupConfig, S>,
+    users: &HashMap<String, UserConfig, S>,
+    gone_users: &[String],
+    gone_groups: &[String],
+    options: AccountOptions<'_>
+) -> Result<(AccountReport, Option<anyhow::Error>)> {
+    let options = AccountOptions {
+        dry_run: true,
+        ..options
+    };
+    let mut db = AccountDb::load(root)?;
+    let before = db.clone();
+    let mut report = AccountReport::default();
+    reconcile_in(&mut db, root, groups, users, options, &mut report)?;
+
+    let mut refused = None;
+    if !gone_users.is_empty() || !gone_groups.is_empty() {
+        let reconciled = db.clone();
+        let mut removed = AccountReport::default();
+        let has_key = |name: &str| will_have_key(root, users, name);
+        match remove_in(
+            &mut db,
+            root,
+            gone_users,
+            gone_groups,
+            &has_key,
+            options,
+            &mut removed
+        ) {
+            Ok(()) => {
+                report
+                    .updated_users
+                    .retain(|name| !removed.removed_users.contains(name));
+                report.removed_users = removed.removed_users;
+                report.removed_groups = removed.removed_groups;
+                report.kept_groups = removed.kept_groups;
+                for warning in &removed.warnings {
+                    push_unique(&mut report.warnings, warning);
+                }
+            }
+            Err(e) => {
+                db = reconciled;
+                refused = Some(e);
+            }
+        }
+    }
+
+    let mut changes = db_changes(&before, &db);
+    changes.extend(
+        report
+            .created_homes
+            .iter()
+            .map(|home| Change::add(&format!("home directory {home}")))
+    );
+    // What is not in the databases: keys and subordinate IDs.
+    changes.append(&mut report.changes);
+    report.changes = changes;
+    Ok((report, refused))
+}
+
+/// Whether user `name` can log in with a key once the declared `users` are
+/// applied: a file Zoi wrote stays only for a user with `ssh_keys`.
+fn will_have_key<S: std::hash::BuildHasher>(
+    root: &Path,
+    users: &HashMap<String, UserConfig, S>,
+    name: &str
+) -> bool {
+    let file = root.join(SSH_KEYS_DIR).join(name);
+    users
+        .get(name)
+        .and_then(|cfg| cfg.ssh_keys.as_ref())
+        .is_some_and(|keys| !keys.is_empty())
+        || (holds_ssh_key(&file) && !is_managed_key_file(&file))
+}
+
+/// How `after` differs from `before`, in words. A password is only said to
+/// change.
+fn db_changes(before: &AccountDb, after: &AccountDb) -> Vec<Change> {
+    let mut changes = Vec::new();
+    for group in &after.groups {
+        match before.find_group(&group.name) {
+            None => changes.push(Change::add(&format!(
+                "group {} (GID {})",
+                group.name, group.gid
+            ))),
+            Some(old) if old.gid != group.gid => {
+                changes.push(Change::update(&format!(
+                    "group {}: GID {} -> {}",
+                    group.name, old.gid, group.gid
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    let hash = |db: &AccountDb, name: &str| {
+        db.shadow
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.hash.clone())
+    };
+    let member_of = |db: &AccountDb, name: &str| -> Vec<String> {
+        db.groups
+            .iter()
+            .filter(|group| group.members.iter().any(|m| m == name))
+            .map(|group| group.name.clone())
+            .collect()
+    };
+    for user in &after.passwd {
+        let name = user.name.as_str();
+        let old = before.find_passwd(name);
+        let mut words = Vec::new();
+        if let Some(old) = old {
+            for (what, old, new) in [
+                ("GID", &old.gid.to_string(), &user.gid.to_string()),
+                ("name", &old.gecos, &user.gecos),
+                ("home", &old.home, &user.home),
+                ("shell", &old.shell, &user.shell)
+            ] {
+                if old != new {
+                    words.push(format!("{what} {old} -> {new}"));
+                }
+            }
+            if hash(before, name) != hash(after, name) {
+                words.push("the password changes".to_string());
+            }
+        } else {
+            words.push(format!("UID {}", user.uid));
+            words.push(format!("home {}", user.home));
+            words.push(format!("shell {}", user.shell));
+            if hash(after, name).is_none_or(|h| h.starts_with(['!', '*'])) {
+                words.push("no password".to_string());
+            }
+        }
+        let (was, is) = (member_of(before, name), member_of(after, name));
+        for group in is.iter().filter(|group| !was.contains(group)) {
+            words.push(format!("in group {group}"));
+        }
+        for group in was.iter().filter(|group| !is.contains(group)) {
+            words.push(format!("no longer in group {group}"));
+        }
+        let text = described(&format!("user {name}"), &words);
+        if old.is_none() {
+            changes.push(Change::add(&text));
+        } else if !words.is_empty() {
+            changes.push(Change::update(&text));
+        }
+    }
+    for user in &before.passwd {
+        if after.find_passwd(&user.name).is_none() {
+            changes.push(Change::remove(&format!(
+                "user {} ({} is kept)",
+                user.name, user.home
+            )));
+        }
+    }
+    for group in &before.groups {
+        if after.find_group(&group.name).is_none() {
+            changes.push(Change::remove(&format!("group {}", group.name)));
+        }
+    }
+    changes
+}
+
+/// The work of [`reconcile_accounts`] on the databases `db`, read from
+/// `root`. In a dry run only `db` changes, and what else would is added to
+/// the report's `changes`.
+fn reconcile_in<S: std::hash::BuildHasher>(
+    db: &mut AccountDb,
+    root: &Path,
+    groups: &HashMap<String, GroupConfig, S>,
+    users: &HashMap<String, UserConfig, S>,
+    options: AccountOptions<'_>,
+    report: &mut AccountReport
+) -> Result<()> {
+    let dry_run = options.dry_run;
+    let key_file = |name: &str| root.join(SSH_KEYS_DIR).join(name);
+    let administered = administrators(
+        db,
+        root,
+        |name| holds_ssh_key(&key_file(name)),
+        |shell| is_shell_there(root, shell)
+    );
 
     // A brand new sysroot has no shadow group. Create it so a later package
     // that needs group-shadow ownership (openssh, sudo) has somewhere to
@@ -1382,11 +2063,7 @@ pub fn apply_accounts_in<S: std::hash::BuildHasher>(
         groups.iter().collect();
 
     for (name, cfg) in &sorted_groups {
-        if dry_run {
-            println!("  [DRY-RUN] Would ensure group '{name}' exists");
-            continue;
-        }
-        ensure_group(&mut db, name, cfg, &mut report)?;
+        ensure_group(db, name, cfg, report)?;
     }
 
     let sorted_users: BTreeMap<&String, &UserConfig> = users.iter().collect();
@@ -1402,73 +2079,137 @@ pub fn apply_accounts_in<S: std::hash::BuildHasher>(
                 );
             }
         }
+        let file = key_file(name);
+        if cfg.ssh_keys.as_ref().is_some_and(|keys| !keys.is_empty())
+            && fs::symlink_metadata(&file).is_ok()
+            && !is_managed_key_file(&file)
+        {
+            bail!(
+                "User '{name}' has ssh_keys, but /{SSH_KEYS_DIR}/{name} was \
+                 not written by Zoi: move the keys in it to ssh_keys, and \
+                 delete it"
+            );
+        }
     }
 
     // Two passes: pass one resolves GIDs for every user so that a user who is
     // also declared as a group gets a deterministic UID even if their group
     // was only created moments ago. Pass two writes passwd/shadow.
     let owners = home_owners(root);
-    let mut planned: Vec<(&String, &UserConfig, bool)> = Vec::new();
+    let mut new_users: Vec<&String> = Vec::new();
     for (name, cfg) in &sorted_users {
-        if dry_run {
-            println!("  [DRY-RUN] Would ensure user '{name}' exists");
-            continue;
+        let before = options.previous.and_then(|c| c.users.get(*name));
+        if ensure_user(db, name, cfg, before, &owners, dry_run, report)? {
+            new_users.push(name);
         }
-        let is_new = ensure_user(&mut db, name, cfg, &owners, &mut report)?;
-        planned.push((name, cfg, is_new));
     }
 
-    for (name, cfg, is_new) in planned {
-        if !is_new {
-            continue;
-        }
-        let home = cfg.home.clone().unwrap_or_else(|| format!("/home/{name}"));
-        if dry_run {
-            continue;
-        }
-        create_home(&db, root, name, &home, &mut report)?;
+    let still_administered = administrators_after(
+        db,
+        root,
+        |name| will_have_key(root, users, name),
+        dry_run,
+        report
+    );
+    check_lockout(&administered, &still_administered, options.allow_lockout)?;
+    report.warnings.extend(sudo_warning(&still_administered));
+
+    for name in new_users {
+        create_home(db, root, name, dry_run, report)?;
     }
 
     if !dry_run {
         db.save(root)?;
+    }
 
-        for (name, cfg) in &sorted_users {
-            let keys = cfg.ssh_keys.as_deref().unwrap_or_default();
-            if sync_ssh_keys(root, name, keys)?
-                && !report.created_users.iter().any(|u| u == *name)
-            {
-                push_unique(&mut report.updated_users, name);
+    for (name, cfg) in &sorted_users {
+        let keys = cfg.ssh_keys.as_deref().unwrap_or_default();
+        if !sync_ssh_keys(root, name, keys, dry_run)? {
+            continue;
+        }
+        if dry_run {
+            report.changes.push(Change::update(&if keys.is_empty() {
+                format!("SSH keys of {name}: none")
+            } else {
+                format!("SSH keys of {name}: {}", keys.len())
+            }));
+        }
+        if !report.created_users.iter().any(|u| u == *name) {
+            push_unique(&mut report.updated_users, name);
+        }
+    }
+    // Also for accounts Zoi did not create (root), or that are gone: a
+    // key nothing declares any more must not log in.
+    for name in users_with_managed_keys(root) {
+        if !users.contains_key(&name)
+            && sync_ssh_keys(root, &name, &[], dry_run)?
+        {
+            if dry_run {
+                report
+                    .changes
+                    .push(Change::remove(&format!("SSH keys of {name}")));
+            }
+            if db.find_passwd(&name).is_some() {
+                push_unique(&mut report.updated_users, &name);
             }
         }
-        if sync_sshd_drop_in(root)? && root == Path::new("/") {
+    }
+    let any_keys = users
+        .values()
+        .any(|cfg| cfg.ssh_keys.as_ref().is_some_and(|keys| !keys.is_empty()));
+    if sync_sshd_drop_in(root, any_keys, dry_run)? {
+        if dry_run {
+            let file = format!("/{SSHD_DROP_IN}");
+            report.changes.push(if any_keys {
+                Change::add(&file)
+            } else {
+                Change::remove(&file)
+            });
+        }
+        if root == Path::new("/") {
             report.warnings.push(
                 "a running SSH server reads the new key settings after \
                  `systemctl reload sshd`"
                     .to_string()
             );
         }
-
-        // Subordinate ID ranges, as `useradd` gives every normal account.
-        // Without them rootless containers (podman, toolbox) cannot map
-        // any IDs besides the user's own.
-        for name in sorted_users.keys() {
-            let Some(entry) = db.find_passwd(name) else {
-                continue;
-            };
-            if entry.uid < FIRST_USER_UID {
-                continue;
-            }
-            let uid_range = ensure_subid(root, "etc/subuid", name)?;
-            let gid_range = ensure_subid(root, "etc/subgid", name)?;
-            if (uid_range || gid_range)
-                && !report.created_users.iter().any(|u| u == *name)
-            {
-                push_unique(&mut report.updated_users, name);
+        if any_keys {
+            for file in other_key_settings(root) {
+                report.warnings.push(format!(
+                    "/{file} sets AuthorizedKeysFile, and so does \
+                     /{SSHD_DROP_IN} for ssh_keys. sshd uses only the first \
+                     one it reads, so keys in the other place do not work"
+                ));
             }
         }
     }
 
-    Ok(report)
+    // Subordinate ID ranges, as `useradd` gives every normal account.
+    // Without them rootless containers (podman, toolbox) cannot map
+    // any IDs besides the user's own.
+    for name in sorted_users.keys() {
+        let Some(entry) = db.find_passwd(name) else {
+            continue;
+        };
+        if entry.uid < FIRST_USER_UID {
+            continue;
+        }
+        let uid_range = ensure_subid(root, "etc/subuid", name, dry_run)?;
+        let gid_range = ensure_subid(root, "etc/subgid", name, dry_run)?;
+        if !uid_range && !gid_range {
+            continue;
+        }
+        if dry_run {
+            report.changes.push(Change::add(&format!(
+                "subordinate IDs of {name} (for containers without root)"
+            )));
+        }
+        if !report.created_users.iter().any(|u| u == *name) {
+            push_unique(&mut report.updated_users, name);
+        }
+    }
+
+    Ok(())
 }
 
 /// Gives `name` a subordinate ID range in `file` (`etc/subuid` or
@@ -1477,12 +2218,18 @@ pub fn apply_accounts_in<S: std::hash::BuildHasher>(
 /// Follows `useradd`'s defaults from shadow's `login.defs`: the first range
 /// starts at `SUB_ID_MIN`, each range holds `SUB_ID_COUNT` IDs, and a new
 /// range starts after the highest one already handed out. Existing lines are
-/// kept as they are, comments included. Returns whether a range was added.
+/// kept as they are, comments included. Returns whether a range was added,
+/// or with `dry_run` would be.
 ///
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or written.
-fn ensure_subid(root: &Path, file: &str, name: &str) -> Result<bool> {
+fn ensure_subid(
+    root: &Path,
+    file: &str,
+    name: &str,
+    dry_run: bool
+) -> Result<bool> {
     let path = root.join(file);
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
@@ -1513,6 +2260,9 @@ fn ensure_subid(root: &Path, file: &str, name: &str) -> Result<bool> {
     // IDs are 32-bit, and `u32::MAX` itself is the invalid ID (-1).
     if next.saturating_add(SUB_ID_COUNT) > u64::from(u32::MAX) {
         return Ok(false);
+    }
+    if dry_run {
+        return Ok(true);
     }
 
     let mut updated = content;
@@ -1561,13 +2311,15 @@ pub fn apply_from_config(
 /// # Errors
 ///
 /// Returns an error if a database is malformed, or cannot be read or
-/// written under `root`.
-pub fn remove_accounts_in(
+/// written under `root`, or if nobody could log in and administer the system
+/// afterwards and [`AccountOptions::allow_lockout`] is not set.
+pub fn remove_accounts(
     root: &Path,
     users: &[String],
     groups: &[String],
-    dry_run: bool
+    options: AccountOptions<'_>
 ) -> Result<AccountReport> {
+    let dry_run = options.dry_run;
     // From reading to writing. A dry run writes nothing, not even the lock.
     #[cfg(unix)]
     let _lock = if dry_run {
@@ -1577,6 +2329,34 @@ pub fn remove_accounts_in(
     };
     let mut db = AccountDb::load(root)?;
     let mut report = AccountReport::default();
+    let has_key =
+        |name: &str| holds_ssh_key(&root.join(SSH_KEYS_DIR).join(name));
+    remove_in(&mut db, root, users, groups, &has_key, options, &mut report)?;
+    if !dry_run && !report.is_empty() {
+        db.save(root)?;
+        for name in &report.removed_users {
+            sync_ssh_keys(root, name, &[], false)?;
+        }
+        let any_keys = !users_with_managed_keys(root).is_empty();
+        sync_sshd_drop_in(root, any_keys, false)?;
+    }
+    Ok(report)
+}
+
+/// The work of [`remove_accounts`] on the databases `db`, which it does not
+/// write. `has_key` says which users have an SSH key declared in
+/// `system.lua`.
+fn remove_in(
+    db: &mut AccountDb,
+    root: &Path,
+    users: &[String],
+    groups: &[String],
+    has_key: &dyn Fn(&str) -> bool,
+    options: AccountOptions<'_>,
+    report: &mut AccountReport
+) -> Result<()> {
+    let administered =
+        administrators(db, root, has_key, |shell| is_shell_there(root, shell));
 
     for name in users {
         if db.find_passwd(name).is_none() {
@@ -1611,14 +2391,11 @@ pub fn remove_accounts_in(
         report.removed_groups.push(name.clone());
     }
 
-    if !dry_run && !report.is_empty() {
-        db.save(root)?;
-        for name in &report.removed_users {
-            sync_ssh_keys(root, name, &[])?;
-        }
-        sync_sshd_drop_in(root)?;
-    }
-    Ok(report)
+    let still_administered =
+        administrators_after(db, root, has_key, options.dry_run, report);
+    check_lockout(&administered, &still_administered, options.allow_lockout)?;
+    report.warnings.extend(sudo_warning(&still_administered));
+    Ok(())
 }
 
 /// Prints a human readable summary of what [`apply_accounts`] changed.
@@ -1654,7 +2431,7 @@ pub fn print_report(report: &AccountReport) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1910,8 +2687,16 @@ mod tests {
         for name in ["alice", "bob", "daemon"] {
             let cfg = cfg(None, None, None);
             assert!(
-                ensure_user(&mut db, name, &cfg, &owners, &mut report)
-                    .expect("user")
+                ensure_user(
+                    &mut db,
+                    name,
+                    &cfg,
+                    None,
+                    &owners,
+                    false,
+                    &mut report
+                )
+                .expect("user")
             );
         }
         let ids: Vec<(&str, u32, u32)> = db
@@ -2174,6 +2959,56 @@ mod tests {
         assert_eq!(uid, "1500", "existing UID must never be reassigned");
     }
 
+    /// An administrator may be replaced by another in one step, in a dry run
+    /// as in an apply; going without one is refused in both.
+    #[test]
+    fn a_preview_knows_the_new_administrator() {
+        let root = temp_root();
+        let root = root.path();
+        let wheel = HashMap::from([(
+            "wheel".to_string(),
+            GroupConfig { gid: Some(10) }
+        )]);
+        let admin = |name: &str| {
+            HashMap::from([(
+                name.to_string(),
+                cfg(Some(vec!["wheel"]), Some("/bin/bash"), Some(HASH))
+            )])
+        };
+        put_program(root, "bin/bash");
+        apply_accounts_in(root, &wheel, &admin("alice"), false).expect("apply");
+        let gone = ["alice".to_string()];
+        let options = AccountOptions::default();
+
+        let (report, refused) = preview_accounts(
+            root,
+            &wheel,
+            &admin("bob"),
+            &gone,
+            &gone,
+            options
+        )
+        .expect("preview");
+        assert!(refused.is_none(), "{refused:?}");
+        assert_eq!(report.created_users, ["bob"]);
+        assert_eq!(report.removed_users, ["alice"]);
+
+        let (report, refused) = preview_accounts(
+            root,
+            &wheel,
+            &HashMap::new(),
+            &gone,
+            &gone,
+            options
+        )
+        .expect("preview");
+        assert!(refused.is_some());
+        assert!(report.changes.is_empty(), "{:?}", report.changes);
+        let passwd =
+            fs::read_to_string(root.join("etc/passwd")).expect("passwd");
+        assert!(passwd.contains("alice:") && !passwd.contains("bob:"));
+    }
+
     #[test]
     fn dry_run_writes_nothing() {
         let root = temp_root();
@@ -2366,11 +3201,11 @@ mod tests {
 
         // The private group goes after the user (it is no longer anyone's
         // primary group); a group still primary for someone is kept.
-        let report = remove_accounts_in(
+        let report = remove_accounts(
             root.path(),
             &["alice".to_string()],
             &["alice".to_string(), "docker".to_string()],
-            false
+            AccountOptions::default()
         )
         .expect("remove");
         assert_eq!(report.removed_users, vec!["alice".to_string()]);
@@ -2391,11 +3226,434 @@ mod tests {
             HashMap::from([("alice".to_string(), cfg(None, None, None))]);
         apply_accounts_in(root.path(), &HashMap::new(), &users, false)
             .expect("apply");
-        let report =
-            remove_accounts_in(root.path(), &[], &["alice".to_string()], false)
-                .expect("remove");
+        let report = remove_accounts(
+            root.path(),
+            &[],
+            &["alice".to_string()],
+            AccountOptions::default()
+        )
+        .expect("remove");
         assert_eq!(report.removed_groups, Vec::<String>::new());
         assert_eq!(report.warnings.len(), 1);
         assert!(line_of(root.path(), "etc/group", "alice").is_some());
+    }
+
+    /// `users` applied to `root` after `previous`, as on a running system.
+    fn reapply(
+        root: &Path,
+        previous: &SystemConfig,
+        users: &HashMap<String, UserConfig>
+    ) -> Result<AccountReport> {
+        reconcile_accounts(
+            root,
+            &HashMap::new(),
+            users,
+            AccountOptions {
+                previous: Some(previous),
+                ..AccountOptions::default()
+            }
+        )
+    }
+
+    /// A configuration that declares only alice, as `user`.
+    fn only_alice(user: UserConfig) -> SystemConfig {
+        SystemConfig {
+            users: HashMap::from([("alice".to_string(), user)]),
+            ..SystemConfig::default()
+        }
+    }
+
+    /// Alice's password field in `etc/shadow`.
+    fn alices_hash(root: &Path) -> String {
+        line_of(root, "etc/shadow", "alice")
+            .and_then(|l| l.split(':').nth(1).map(String::from))
+            .expect("alice's shadow entry")
+    }
+
+    #[test]
+    fn a_changed_password_is_not_put_back() {
+        let dir = temp_root();
+        let root = dir.path();
+        let first = only_alice(cfg(None, None, Some("$y$first")));
+        apply_alice(root, cfg(None, None, Some("$y$first"))).expect("apply");
+        // As `passwd` does.
+        let shadow = root.join("etc/shadow");
+        let text = fs::read_to_string(&shadow).expect("shadow");
+        fs::write(&shadow, text.replace("$y$first", "$y$mine"))
+            .expect("passwd");
+
+        let same = reapply(root, &first, &first.users).expect("again");
+        assert!(same.is_empty(), "{:?}", same.lines());
+        assert_eq!(alices_hash(root), "$y$mine");
+
+        let second = only_alice(cfg(None, None, Some("$y$second")));
+        reapply(root, &first, &second.users).expect("a new value");
+        assert_eq!(alices_hash(root), "$y$second");
+    }
+
+    #[test]
+    fn what_is_no_password_hash_is_refused() {
+        let dir = temp_root();
+        for bad in [
+            "hunter2",
+            "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+            "$y$a:b",
+            "$y$a\nb",
+            "$y$a b"
+        ] {
+            let user = cfg(None, None, Some(bad));
+            let error = apply_alice(dir.path(), user).expect_err(bad);
+            let error = format!("{error:#}");
+            assert!(error.contains("password_hash"), "{error}");
+            assert!(!error.contains(bad), "it may be a password: {error}");
+        }
+        assert!(!dir.path().join("etc/shadow").exists());
+        for good in ["$6$salt$hash", "!", "*"] {
+            assert!(valid_password_hash(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn a_home_or_shell_that_breaks_passwd_is_refused() {
+        let dir = temp_root();
+        for bad in ["/bin/a:b", "/bin/a\nb", "bash"] {
+            let user = cfg(None, Some(bad), None);
+            assert!(apply_alice(dir.path(), user).is_err(), "{bad}");
+            let user = UserConfig {
+                home: Some(bad.to_string()),
+                ..UserConfig::default()
+            };
+            assert!(apply_alice(dir.path(), user).is_err(), "{bad}");
+        }
+        assert!(!dir.path().join("etc/passwd").exists());
+    }
+
+    #[test]
+    fn a_broken_shadow_file_does_not_show_a_hash() {
+        let dir = temp_root();
+        fs::create_dir_all(dir.path().join("etc")).expect("etc");
+        fs::write(dir.path().join("etc/shadow"), "alice:$y$secret\n")
+            .expect("shadow");
+        let error = apply_alice(dir.path(), UserConfig::default())
+            .expect_err("malformed");
+        let error = format!("{error:#}");
+        assert!(error.contains("entry 1"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn a_group_no_longer_declared_is_left() {
+        let dir = temp_root();
+        let root = dir.path();
+        fs::create_dir_all(root.join("etc")).expect("etc");
+        fs::write(
+            root.join("etc/group"),
+            "wheel:x:10:\nvideo:x:44:\nlibvirt:x:970:alice\n"
+        )
+        .expect("group");
+        let first = only_alice(cfg(Some(vec!["wheel", "video"]), None, None));
+        reapply(root, &SystemConfig::default(), &first.users).expect("apply");
+
+        let second = only_alice(cfg(Some(vec!["video"]), None, None));
+        let report = reapply(root, &first, &second.users).expect("apply");
+        assert_eq!(report.updated_users, ["alice"]);
+        for (group, line) in [
+            ("wheel", "wheel:x:10:"),
+            ("video", "video:x:44:alice"),
+            // Added by a person or a package.
+            ("libvirt", "libvirt:x:970:alice")
+        ] {
+            assert_eq!(
+                line_of(root, "etc/group", group).as_deref(),
+                Some(line)
+            );
+        }
+        assert_eq!(
+            line_of(root, "etc/gshadow", "wheel").as_deref(),
+            Some("wheel:!::")
+        );
+    }
+
+    #[test]
+    fn keys_nothing_declares_any_more_are_removed() {
+        let dir = temp_root();
+        let root = dir.path();
+        fs::create_dir_all(root.join("etc")).expect("etc");
+        fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n")
+            .expect("passwd");
+        let with_key = HashMap::from([(
+            "root".to_string(),
+            UserConfig {
+                ssh_keys: Some(vec![KEY.to_string()]),
+                ..UserConfig::default()
+            }
+        )]);
+        apply_accounts_in(root, &HashMap::new(), &with_key, false)
+            .expect("apply");
+        let keys = root.join(SSH_KEYS_DIR);
+        assert!(keys.join("root").exists());
+        fs::write(keys.join("bob"), format!("{KEY}\n")).expect("bob's own");
+
+        let none = HashMap::new();
+        apply_accounts_in(root, &HashMap::new(), &none, false).expect("apply");
+        assert!(!keys.join("root").exists());
+        assert!(!root.join(SSHD_DROP_IN).exists());
+        assert!(keys.join("bob").exists(), "not written by Zoi");
+    }
+
+    #[test]
+    fn a_key_file_of_somebody_else_is_not_overwritten() {
+        let dir = temp_root();
+        let file = dir.path().join(SSH_KEYS_DIR).join("alice");
+        fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        fs::write(&file, "# mine\n").expect("keys");
+        let user = UserConfig {
+            ssh_keys: Some(vec![KEY.to_string()]),
+            ..UserConfig::default()
+        };
+        assert!(apply_alice(dir.path(), user).is_err());
+        assert_eq!(fs::read_to_string(&file).expect("keys"), "# mine\n");
+        assert!(!dir.path().join("etc/passwd").exists());
+    }
+
+    #[test]
+    fn another_authorized_keys_file_is_warned_about() {
+        let dir = temp_root();
+        let config = dir.path().join("etc/ssh/sshd_config");
+        fs::create_dir_all(config.parent().expect("parent")).expect("dir");
+        fs::write(&config, "AuthorizedKeysFile /etc/ssh/keys/%u\n")
+            .expect("sshd_config");
+        let user = UserConfig {
+            ssh_keys: Some(vec![KEY.to_string()]),
+            ..UserConfig::default()
+        };
+        let report = apply_alice(dir.path(), user).expect("apply");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("/etc/ssh/sshd_config sets")),
+            "{:?}",
+            report.warnings
+        );
+        for usual in [
+            "authorizedkeysfile .ssh/authorized_keys\n",
+            "#AuthorizedKeysFile /x\n",
+            "Match User git\nAuthorizedKeysFile /x\n"
+        ] {
+            assert!(!sets_other_key_files(usual), "{usual}");
+        }
+    }
+
+    /// A made-up password hash of the right shape.
+    const HASH: &str = "$y$j9T$F5Jx5fExrKuPp53xLKQ..1$X3DX6M94c7o.\
+                        9agCG9G317fhZg9SqC.5i5rd.RhAtQ7";
+
+    /// Installs a program at `path` in `root`.
+    fn put_program(root: &Path, path: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, "").expect("program");
+        zoi_core::utils::set_mode(&path, 0o755).expect("chmod");
+    }
+
+    /// A system with root locked and alice its administrator.
+    fn alices_system(root: &Path) -> SystemConfig {
+        fs::create_dir_all(root.join("etc")).expect("etc");
+        put_program(root, "bin/sh");
+        put_program(root, "usr/sbin/nologin");
+        fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n")
+            .expect("passwd");
+        fs::write(root.join("etc/shadow"), "root:!:1:0:99999:7:::\n")
+            .expect("shadow");
+        fs::write(root.join("etc/group"), "root:x:0:\nwheel:x:10:\n")
+            .expect("group");
+        let config = only_alice(cfg(Some(vec!["wheel"]), None, Some(HASH)));
+        reapply(root, &SystemConfig::default(), &config.users)
+            .expect("a new administrator");
+        config
+    }
+
+    #[test]
+    fn the_last_administrator_is_kept() {
+        let dir = temp_root();
+        let root = dir.path();
+        let before = alices_system(root);
+        let accounts = || {
+            ["passwd", "shadow", "group"].map(|file| {
+                fs::read_to_string(root.join("etc").join(file)).expect(file)
+            })
+        };
+        let old = accounts();
+
+        for locked_out in [
+            cfg(None, None, Some(HASH)),
+            // Cut off, and of no known kind.
+            cfg(Some(vec!["wheel"]), None, Some("$y$j9T$F5Jx5fExrK")),
+            cfg(Some(vec!["wheel"]), None, Some("$not-a-hash")),
+            cfg(Some(vec!["wheel"]), Some("/bin/bahs"), Some(HASH)),
+            cfg(Some(vec!["wheel"]), None, Some("!")),
+            cfg(Some(vec!["wheel"]), Some("/usr/sbin/nologin"), Some(HASH))
+        ] {
+            let after = only_alice(locked_out);
+            let error = reapply(root, &before, &after.users)
+                .expect_err("nobody could log in");
+            let error = error.to_string();
+            for part in ["can: alice.", "system.lua", "--allow-lockout"] {
+                assert!(error.contains(part), "{error}");
+            }
+            assert_eq!(accounts(), old);
+        }
+        let gone = ["alice".to_string()];
+        let options = AccountOptions::default();
+        assert!(remove_accounts(root, &gone, &[], options).is_err());
+        assert_eq!(accounts(), old);
+
+        let forced = AccountOptions {
+            allow_lockout: true,
+            ..options
+        };
+        let report =
+            remove_accounts(root, &gone, &[], forced).expect("asked for");
+        assert_eq!(report.removed_users, gone);
+    }
+
+    #[test]
+    fn hashes_a_password_can_match_are_known() {
+        let long = |length| "a".repeat(length);
+        for good in [
+            HASH.to_string(),
+            String::new(),
+            long(13),
+            format!("$1$salt${}", long(22)),
+            format!("$2b$12${}", long(53)),
+            format!("$5$salt${}", long(43)),
+            format!("$6$rounds=5000$salt${}", long(86)),
+            format!("$md5,rounds=9$salt$${}", long(22))
+        ] {
+            assert!(matches_a_password(&good), "{good}");
+        }
+        for bad in [
+            "!".to_string(),
+            "*".to_string(),
+            "x".to_string(),
+            "$not-a-hash".to_string(),
+            format!("!{HASH}"),
+            format!("{HASH}a"),
+            format!("$6$salt${}", long(43)),
+            format!("$9$salt${}", long(43))
+        ] {
+            assert!(!matches_a_password(&bad), "{bad}");
+        }
+        for made in [
+            crate::secret::hash_password("a").expect("hash"),
+            crate::secret::hash_password("another one").expect("hash")
+        ] {
+            assert!(matches_a_password(&made), "{made}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shells_are_looked_up_in_their_system() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_root();
+        let root = dir.path();
+        put_program(root, "usr/bin/fish");
+        symlink("usr/bin", root.join("bin")).expect("link");
+        symlink("/usr/bin/fish", root.join("usr/bin/sh")).expect("link");
+        symlink("circle", root.join("usr/bin/circle")).expect("link");
+        fs::write(root.join("usr/bin/text"), "").expect("no program");
+        for good in ["/bin/fish", "/bin/sh", "", "/../bin/fish"] {
+            assert!(is_shell_there(root, good), "{good}");
+        }
+        for bad in ["/bin/bahs", "/bin", "/bin/circle", "/bin/text"] {
+            assert!(!is_shell_there(root, bad), "{bad}");
+        }
+    }
+
+    /// The packages of `system.lua` are installed before its accounts are
+    /// made, but not in a preview.
+    #[test]
+    fn a_preview_warns_about_a_shell_that_is_still_to_come() {
+        let dir = temp_root();
+        let root = dir.path();
+        let before = alices_system(root);
+        let fish = cfg(Some(vec!["wheel"]), Some("/usr/bin/fish"), Some(HASH));
+        let users = only_alice(fish).users;
+        let options = AccountOptions {
+            dry_run: true,
+            previous: Some(&before),
+            ..AccountOptions::default()
+        };
+        let (report, refused) =
+            preview_accounts(root, &HashMap::new(), &users, &[], &[], options)
+                .expect("a preview");
+        assert!(refused.is_none(), "{refused:?}");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("/usr/bin/fish of alice")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(reapply(root, &before, &users).is_err());
+        put_program(root, "usr/bin/fish");
+        reapply(root, &before, &users).expect("it is there now");
+    }
+
+    #[test]
+    fn a_key_is_enough_to_stay_administrator() {
+        let dir = temp_root();
+        let root = dir.path();
+        let before = alices_system(root);
+        let with_key = UserConfig {
+            ssh_keys: Some(vec![KEY.to_string()]),
+            ..cfg(Some(vec!["wheel"]), None, Some("!"))
+        };
+        let after = only_alice(with_key);
+        let report =
+            reapply(root, &before, &after.users).expect("the key logs in");
+        let warned = |report: &AccountReport| {
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("(alice)") && w.contains("sudo"))
+        };
+        assert!(warned(&report), "{:?}", report.warnings);
+
+        // With a password there is something to answer sudo with.
+        let report = reapply(root, &after, &before.users).expect("apply");
+        assert!(!warned(&report), "{:?}", report.warnings);
+    }
+
+    /// The home directory gets its name only when it is complete.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_could_not_be_made_is_made_the_next_time() {
+        let dir = temp_root();
+        let root = dir.path();
+        let skel = root.join("etc/skel");
+        fs::create_dir_all(&skel).expect("skel");
+        // Opening a socket fails for every user, root too.
+        let socket = skel.join("socket");
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket).expect("socket");
+        assert!(apply_alice(root, UserConfig::default()).is_err());
+        assert!(!root.join("home/alice").exists());
+        assert!(!root.join("home/.zoi-home-alice").exists());
+
+        drop(listener);
+        fs::remove_file(&socket).expect("rm");
+        fs::write(skel.join(".profile"), "# skel\n").expect("skel");
+        // As if Zoi was stopped in the middle.
+        fs::create_dir_all(root.join("home/.zoi-home-alice/x")).expect("left");
+        let report = apply_alice(root, UserConfig::default()).expect("apply");
+        assert_eq!(report.created_homes, ["/home/alice"]);
+        assert!(root.join("home/alice/.profile").is_file());
+        assert!(!root.join("home/alice/x").exists());
+        assert!(!root.join("home/.zoi-home-alice").exists());
     }
 }

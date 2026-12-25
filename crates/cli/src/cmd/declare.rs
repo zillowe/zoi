@@ -485,6 +485,7 @@ pub fn install_user_packages(
         false,
         Some(project_config)
     )
+    .map(|_| ())
 }
 
 /// This user's installed packages that `before` lists and `after` does not.

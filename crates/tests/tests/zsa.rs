@@ -159,6 +159,7 @@ fn test_build_command_bundles_zsa_then_builds_from_it() {
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
         keep_zsa: false,
+        offline_build: false,
         secret: Vec::new()
     };
 
@@ -216,6 +217,7 @@ fn test_build_command_no_zsa_skips_bundling() {
         root_package: "@core/base:dev".to_string(),
         no_zsa: true,
         keep_zsa: false,
+        offline_build: false,
         secret: Vec::new()
     };
 
@@ -263,6 +265,7 @@ fn test_build_command_keep_zsa_keeps_bundle() {
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
         keep_zsa: true,
+        offline_build: false,
         secret: Vec::new()
     };
 

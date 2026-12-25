@@ -14,7 +14,7 @@ Zoi merges settings from up to three `config.yaml` locations. This allows for gl
 
 The files are loaded and merged in the following order of precedence (lower numbers are overridden by higher numbers):
 
-1. **System:** Global configuration for all users on the machine. This is the only location where a `policy` can be set to enforce settings.
+1. **System:** Global configuration for all users on the machine. The place for a [`policy`](#the-policy-object) that enforces settings.
    - **Linux/macOS:** `/etc/zoi/config.yaml`
    - **Windows:** `C:\ProgramData\zoi\config.yaml`
 
@@ -22,8 +22,11 @@ The files are loaded and merged in the following order of precedence (lower numb
    - **Linux and other Unix:** `$XDG_CONFIG_HOME/zoi/config.yaml`, or `~/.config/zoi/config.yaml` when unset.
    - **macOS and Windows:** `$XDG_CONFIG_HOME/zoi/config.yaml` when set, otherwise the platform-native configuration directory under `zoi`.
 
-3. **Project Policy:** Project-specific overrides for system behavior.
+3. **Project:** Overrides for one project, such as `jobs` or `offline_mode`.
    - **Path:** `./.zoi/pkgs/config.yaml` (relative to the current directory)
+   - Anyone can put this file into a repository you clone, so it cannot change where packages come from or what is trusted. Zoi ignores these settings there, with a warning that names them: `default_registry`, `registry`, `added_registries`, `pkg_dirs`, `cache_mirrors`, `policy` and `remote_policy`. Its `git_repos` are added to yours only once you have [approved the project](/docs/zds/zoi/project-config#approving-a-project). Set them in your own configuration, or declare a project's registries in [`zoi.lua`](/docs/zds/zoi/project-config).
+
+A setting without a value (`jobs:`) counts as not set. Zoi stops with an error when the system's or your configuration is not valid, rather than running without its policy; a project's file that is not valid is ignored with a warning. [`zoi config check`](#checking-the-files) finds the mistakes.
 
 <Callout title="Spec v2 Note">
   In Zoi Specification v2 (Zoi v1.20.0+), project-specific dependencies and
@@ -42,6 +45,14 @@ zoi config get download_jobs
 zoi config set download_jobs 4        # in your own configuration
 zoi config unset download_jobs        # back to the system's value or the default
 sudo zoi config set --system download_jobs 4
+```
+
+### Checking the Files
+
+Since Zoi 1.40.0, `zoi config check` looks for mistakes in the system's, your and the current project's configuration: files and values that are not valid, settings that do not exist (`josb`), and settings that have no effect where they are, because the system's policy locks them or a project cannot set them. It exits with an error when it finds any.
+
+```sh
+zoi config check
 ```
 
 ## Configuration Schema (config.yaml)
@@ -74,7 +85,7 @@ Configures the primary package database (registry) that Zoi syncs with. The `han
   - `description`: (string, optional) Short description. Populated automatically for built-in registries.
   - `advisory_prefix`: (string, optional) The prefix for security advisory IDs from this registry (e.g. `ZSA` for Zoidberg Security Advisories).
   - `authorities`: (list of string, optional) PGP keys trusted as authorities for this registry, given as exact key names (as shown by `zoi pgp list`) or full 40/64-character fingerprints. Short key IDs and fingerprint prefixes are not accepted. Used to verify both registry git commit signatures and pre-built package archive signatures. The official registry always trusts the keys built into Zoi, however its entry was written (including `zoi sync set <its URL>`). A registry with authorities must sign its `.zrepo` snapshot: an unsigned snapshot, or one whose signature cannot be fetched, is refused (Zoi then tries the next snapshot link, then the Git repository with `--fallback`). Before a snapshot is verified, only keys its `repo.yaml` lists by a fingerprint that is itself an authority are imported; the rest are imported from the verified registry.
-  - `signing_keys`: (list of string, optional) Fingerprints of the keys that sign this registry's packages. Zoi fills it in the first time it syncs a registry whose `repo.yaml` lists `pgp` keys, and prints them. Unlike `authorities`, these keys only verify archives, not Git commits. A later change to the registry's `repo.yaml` does not change them: to trust a registry's new keys, remove and add it again.
+  - `signing_keys`: (list of string, optional) Fingerprints of the keys that sign this registry's packages. Zoi fills it in the first time it syncs a registry whose `repo.yaml` lists `pgp` keys, and prints them. For a registry of the system configuration it keeps them next to the synced registry instead (`<handle>.keys.yaml`). Unlike `authorities`, these keys only verify archives, not Git commits. A later change to the registry's `repo.yaml` does not change them: to trust a registry's new keys, remove and add it again.
 - **Example:**
 
   ```yaml
@@ -184,7 +195,7 @@ The number of archives Zoi downloads (and verifies) at once, and the most it dow
 - **Type:** `integer`
 - **Default:** `6`
 - **Example:** `download_jobs: 2`
-- **Note:** A download is never cut off for taking long. It fails only when it connects to nothing within 15 seconds or receives no data for 30 seconds; each retry (`--retry`) resumes from the bytes already downloaded. When it still fails, Zoi tries the registry's `mirror` archive links, then `cache_mirrors`. Every archive is checked against its hash and signature whichever source served it.
+- **Note:** A download is never cut off for taking long. It fails only when it connects to nothing within 15 seconds or receives no data for 30 seconds; each retry (`--retry`) resumes from the bytes already downloaded. A server that answers that it is overloaded or restarting (HTTP 408, 429, 500, 502, 503 or 504) is asked again too, after the time it names in `Retry-After` if that is at most 30 seconds. When it still fails, Zoi tries the registry's `mirror` archive links, then `cache_mirrors`. Every archive is checked against its hash and signature whichever source served it.
 
 ### `protect_db`
 
@@ -250,8 +261,8 @@ Defines the maximum number of ZoiOS system generations to keep in the store and 
 - **Type:** `integer`
 - **Default:** `4`
 - **Value of 0:** Infinite generations (no pruning).
-- **Note:** The current active generation is never pruned.
-- **Note:** On a btrfs ZoiOS root, it is also how many [snapshots](/docs/zds/zoi/zoios#snapshots) of `/` are kept (pinned ones and the one the system runs from are never pruned).
+- **Note:** The current active generation is never pruned. Pinned ones do not count.
+- **Note:** On a btrfs ZoiOS root, it is also how many [snapshots](/docs/zds/zoi/zoios#snapshots) of `/` are kept (pinned ones and the one the system runs from do not count, and are never pruned; since Zoi 1.40.0 manual ones do not count either, and those from before important changes have [a limit of their own](#snapshots_keep_important)). With little free space fewer are kept: see [`snapshots_min_free`](#snapshots_min_free).
 - **Example:** `system_generations_limit: 10`
 
 ### `snapshots`
@@ -265,14 +276,33 @@ When ZoiOS takes a btrfs snapshot of `/` before changing the system. Only used w
 - **`off`:** never automatically (`zoi system snapshot create` still works)
 - **Example:** `snapshots: auto`
 
+### `snapshots_keep_important`
+
+How many btrfs snapshots of `/` from before an important change are kept, besides the [others](#system_generations_limit), so that small updates do not push them out. A change is important when it touches what the system starts with: a kernel or its modules, firmware, dracut and what else goes into an initramfs, a bootloader, systemd, glibc or D-Bus. Read from the system configuration (`/etc/zoi/config.yaml`) only. Since Zoi 1.40.0.
+
+- **Type:** `integer`
+- **Default:** `4`
+- **Value of 0:** No limit.
+- **Example:** `snapshots_keep_important: 2`
+
+### `snapshots_min_free`
+
+The percentage of the filesystem to keep free. While less is free, btrfs snapshots of `/` are deleted when a new one is taken: the oldest first, but important ones after the others, and manual ones after those. The last two, the pinned ones and the one the system runs from always stay. Read from the system configuration (`/etc/zoi/config.yaml`) only. Since Zoi 1.40.0.
+
+- **Type:** `integer` (percent)
+- **Default:** `10`
+- **Value of 0:** Free space does not matter; only `system_generations_limit` and `snapshots_keep_important` do, and manual snapshots stay until you delete them.
+- **Example:** `snapshots_min_free: 20`
+
 ### `kernel_retention`
 
-Defines how many previously installed kernels Zoi keeps bootable. Zoi removes a package's files when it is upgraded, which for a kernel means the previous image, initramfs and module tree disappear. Before that happens, Zoi preserves them under `/var/lib/zoi/kernels` and writes each one a boot entry, so a bad kernel update can be recovered from by selecting an earlier kernel at the next boot.
+Defines how many previously installed kernels Zoi keeps bootable. Zoi removes a package's files when it is upgraded, which for a kernel means the previous image, initramfs and module tree disappear. Before that happens, Zoi copies the image and initramfs to `/boot/zoi-retained/<version>/`, keeps the modules, and writes each kernel a boot entry, so a bad kernel update can be recovered from by selecting an earlier kernel at the next boot.
 
 - **Type:** `integer`
 - **Default:** `3`
 - **Value of 0:** Keeps only the installed kernel. A kernel update then has no fallback, so a kernel that fails to boot leaves no way in but the recovery media.
-- **Note:** The count includes the kernel currently installed, so the default of `3` leaves two previous kernels selectable. This matches what Fedora keeps in practice.
+- **Note:** The count includes the kernel currently installed, so the default of `3` leaves two previous kernels selectable. This matches what Fedora keeps in practice. The running kernel is always kept, even when that is one more.
+- **Space:** Each kept kernel needs room on `/boot` for its image and initramfs, often 50 to 200 MiB. `zoi system kernel list` shows the sizes.
 - **Note:** Redundant copies are reclaimed automatically. If a version is installed again, its preserved copy is deleted rather than left to duplicate several hundred megabytes.
 - **Note:** A kernel update also needs an initramfs, which is regenerated with `dracut`, `mkinitcpio` or `booster` depending on what is installed.
 - **Example:** `kernel_retention: 2`
@@ -301,7 +331,7 @@ A list of additional directories to search for `.zpa` archives during installati
 
 ### `cache_mirrors`
 
-A list of base URLs used as fallbacks for archive downloads and archive metadata downloads (`.hash`, `.size`, `.files`). Zoi keeps the original upstream URL first, then tries each configured mirror using the requested filename.
+A list of base URLs used as fallbacks for archive downloads and archive metadata downloads (`.hash`, `.size`, `.files`). Zoi keeps the original upstream URL first, then tries each configured mirror, in the order they are listed, using the requested filename.
 
 - **Type:** `list` of `string`
 - **Example:**
@@ -316,7 +346,7 @@ A list of base URLs used as fallbacks for archive downloads and archive metadata
 
 A remotely-hosted policy that Zoi fetches, verifies and caches on every `zoi sync` (there is no other refresh: a machine that does not sync keeps the policy it cached last). This allows centralized policy management without updating every machine's `config.yaml`.
 
-The cached policy is merged into the system policy: its `*_unoverridable` flags and `signature_enforcement.enable`/`require_post_quantum` can only switch protections on, and its allow/deny lists and trusted keys are added to the local ones.
+The cached policy is merged into the system policy: its `*_unoverridable` flags and `signature_enforcement.enable`/`require_post_quantum` can only switch protections on, and its allow/deny lists and trusted keys are added to the local ones. It is in force as long as `remote_policy` is set.
 
 - **Type:** `object`
 - **Must be set in:** System-level `config.yaml` only.
@@ -336,7 +366,7 @@ The cached policy is merged into the system policy: its `*_unoverridable` flags 
 
 ### `policy`
 
-A special object that can only be set in the **system-wide** configuration file (`/etc/zoi/config.yaml`). It allows administrators to lock down certain settings, preventing them from being overridden by user or project configs.
+A special object for the **system-wide** configuration file (`/etc/zoi/config.yaml`). It allows administrators to lock down certain settings, preventing them from being overridden by user or project configs. A project's `policy` is ignored.
 
 - **Type:** `object`
 - **See:** [The `policy` Object](#the-policy-object) section below for details.
@@ -360,7 +390,7 @@ When a policy field is set to `true`, the corresponding configuration from the s
 - `rollback_enabled_unoverridable`: If `true`, the `rollback_enabled` setting is locked.
 - `protect_db_unoverridable`: If `true`, the `protect_db` setting is locked.
 - `jobs_unoverridable`: If `true`, the `jobs` and `download_jobs` settings are locked.
-- `advisory_enforcement_unoverridable`: If `true`, installing a package with a known security advisory is refused outright instead of asking for confirmation. A user or project config can switch it on, but not off when the system config (or remote policy) sets it.
+- `advisory_enforcement_unoverridable`: If `true`, installing a package with a known security advisory is refused outright instead of asking for confirmation. A user config can switch it on, but not off when the system config (or remote policy) sets it.
 - `system_generations_limit_unoverridable`: If `true`, the `system_generations_limit` setting is locked.
 - `max_delta_steps_unoverridable`: If `true`, the `max_delta_steps` setting is locked.
 - `kernel_retention_unoverridable`: If `true`, the `kernel_retention` setting is locked.

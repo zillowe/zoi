@@ -60,8 +60,8 @@ const PARTS: &[Part] = &[
         Chore { title: "Packages nothing needs", about: "They came with something that is gone.",
             buttons: &[
                 ("unused", "Show", Does::Show(&["autoremove", "--dry-run"])),
-                ("autoremove", "Remove", Does::Change(Scope::User, &["autoremove"], "Packages of yours that nothing needs any more are removed.")),
-                ("autoremove-system", "For everyone", Does::Change(Scope::System, &["autoremove"], "Packages of the system that nothing needs any more are removed.")),
+                ("autoremove", "Remove", Does::Change(Scope::User, &["autoremove", "--scope", "user"], "Packages of yours that nothing needs any more are removed.")),
+                ("autoremove-system", "For everyone", Does::Change(Scope::System, &["autoremove", "--scope", "system"], "Packages of the system that nothing needs any more are removed.")),
             ] },
         Chore { title: "Downloads kept", about: "Packages that were downloaded once, to install them again without the network.",
             buttons: &[

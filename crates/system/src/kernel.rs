@@ -19,9 +19,11 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
+use zoi_core::process::outlive_terminal;
 use zoi_core::utils::{command_exists, is_executable_file};
 
 use crate::account::RetainedKernel;
+use crate::menu_check::Stops;
 
 /// Directory, relative to the system root, where installed kernels land.
 ///
@@ -30,7 +32,7 @@ use crate::account::RetainedKernel;
 const BOOT_DIR: &str = "boot";
 
 /// Module tree location, relative to the system root.
-const MODULES_DIR: &str = "usr/lib/modules";
+pub(crate) const MODULES_DIR: &str = "usr/lib/modules";
 
 /// Filename prefixes that identify an installed kernel image.
 const KERNEL_PREFIXES: &[&str] =
@@ -296,17 +298,44 @@ fn kernel_pkgbase(root: &Path, version: &str) -> Option<String> {
     valid.then(|| pkgbase.to_string())
 }
 
+/// Whether the file name `name` has `version` in it as a whole: not as the
+/// start of a longer number (`6.1.1` in `vmlinuz-6.1.10`) or the end of one.
+fn names_version(name: &str, version: &str) -> bool {
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    !version.is_empty()
+        && name.match_indices(version).any(|(at, found)| {
+            let before = name.get(..at).and_then(|s| s.chars().next_back());
+            let after =
+                name.get(at + found.len()..).and_then(|s| s.chars().next());
+            !digit(before) && !digit(after)
+        })
+}
+
+/// Whether the module tree `modules` is one retention restored, not (again)
+/// a kernel package's.
+pub(crate) fn is_restored_tree(modules: &Path) -> bool {
+    modules.join(RETAINED_MARKER).is_file()
+        && NOT_RESTORED.iter().all(|file| !modules.join(file).exists())
+}
+
 /// Searches `/boot` for a kernel image matching `version`.
 fn find_kernel_image(root: &Path, version: &str) -> Option<PathBuf> {
     let boot = root.join(BOOT_DIR);
-    if !boot.is_dir() {
+    if !boot.is_dir() || is_restored_tree(&root.join(MODULES_DIR).join(version))
+    {
         return None;
     }
 
-    // A kernel named after its package (`vmlinuz-linux`).
+    // A kernel named after its package (`vmlinuz-linux`). The name says
+    // nothing about the version: until an update has put the new image
+    // there, or when `/boot` belongs to another root than the module tree
+    // (a restored snapshot), it is another kernel's.
     if let Some(pkgbase) = kernel_pkgbase(root, version) {
         let image = boot.join(format!("vmlinuz-{pkgbase}"));
-        if image.is_file() {
+        if image.is_file()
+            && crate::snapshot::image_version(&image)
+                .is_none_or(|found| found == version)
+        {
             return Some(image);
         }
     }
@@ -345,7 +374,7 @@ fn find_kernel_image(root: &Path, version: &str) -> Option<PathBuf> {
             KERNEL_PREFIXES
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
-                && name.contains(version)
+                && names_version(name, version)
         })
         .min()
 }
@@ -385,7 +414,7 @@ fn find_initrd(root: &Path, version: &str) -> Option<PathBuf> {
             }
             // Require the version to appear in the name so two installed
             // kernels do not borrow each other's initramfs.
-            name.contains(version)
+            names_version(name, version)
         })
         .collect();
 
@@ -484,114 +513,392 @@ pub fn initramfs_path(root: &Path, version: &str) -> String {
     format!("/{BOOT_DIR}/initramfs-{name}.img")
 }
 
-/// Copies the image a kernel package ships in its module tree
-/// (`/usr/lib/modules/<version>/vmlinuz`, Arch Linux's layout) to
-/// `/boot/vmlinuz-<package>` (or `/boot/vmlinuz-<version>` without a
-/// `pkgbase`), where the boot entries look, when it differs. A tree
-/// restored by retention ([`RETAINED_MARKER`]) is skipped.
-///
-/// # Errors
-///
-/// Returns an error if an image cannot be copied.
-pub fn install_kernel_images(root: &Path, versions: &[String]) -> Result<()> {
-    for version in versions {
-        let modules = root.join(MODULES_DIR).join(version);
-        let shipped = modules.join("vmlinuz");
-        if !shipped.is_file() || modules.join(RETAINED_MARKER).exists() {
-            continue;
-        }
-        let name =
-            kernel_pkgbase(root, version).unwrap_or_else(|| version.clone());
-        let boot = root.join(BOOT_DIR);
-        let target = boot.join(format!("vmlinuz-{name}"));
-        let same = match (fs::read(&shipped), fs::read(&target)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false
-        };
-        if same {
-            continue;
-        }
-        fs::create_dir_all(&boot)
-            .with_context(|| format!("Failed to create {}", boot.display()))?;
-        let partial = boot.join(format!(".vmlinuz-{name}.zoi-new"));
-        fs::copy(&shipped, &partial)
-            .with_context(|| format!("Failed to copy {}", shipped.display()))?;
-        fs::rename(&partial, &target).with_context(|| {
-            format!("Failed to install {}", target.display())
-        })?;
+/// The ending of a file being written in `/boot`, renamed over the real one
+/// once it is complete.
+const PARTIAL_SUFFIX: &str = ".zoi-new";
+
+/// Whether the files `a` and `b` have the same content.
+pub(crate) fn same_content(a: &Path, b: &Path) -> bool {
+    let size = |path: &Path| fs::metadata(path).map(|m| m.len()).ok();
+    size(a).is_some()
+        && size(a) == size(b)
+        && matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Waits until the file `path` is on the disk, and fails if it is empty: a
+/// boot file that lost its content is worse than none.
+pub(crate) fn sync_file(path: &Path) -> Result<()> {
+    // Windows only syncs files opened for writing.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(not(unix)))
+        .open(path)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    if file.metadata().is_ok_and(|m| m.len() == 0) {
+        bail!("{} is empty", path.display());
     }
     Ok(())
 }
 
-/// Generates an initramfs for `version` using whichever tool is installed.
-///
-/// Returns the path to the generated initramfs so the caller can hand it
-/// straight to the bootloader. When no generator is available the existing
-/// initramfs (if any) is returned unchanged, so a distro that ships a
-/// prebuilt one still gets a boot entry.
+/// Puts the finished file `partial` in the place of `target`: after a power
+/// loss at any moment, `target` is the old file or the new one.
 ///
 /// # Errors
 ///
-/// Returns an error if the initramfs generator is not installed, exits
-/// non-zero, or its output cannot be written.
-pub fn generate_initramfs(
-    root: &Path,
-    version: &str
-) -> Result<Option<PathBuf>> {
-    let Some(tool) = detect_initramfs_tool(root) else {
-        println!(
-            "No initramfs generator found (looked for dracut, mkinitcpio, \
-             booster). Using the shipped initramfs if present."
-        );
-        return Ok(find_initrd(root, version));
-    };
+/// Returns an error if it cannot be put in place; `target` is then as
+/// before.
+pub(crate) fn place_file(partial: &Path, target: &Path) -> Result<()> {
+    sync_file(partial)?;
+    fs::rename(partial, target)
+        .with_context(|| format!("Failed to install {}", target.display()))?;
+    zoi_core::atomic::sync_renamed(target);
+    Ok(())
+}
 
+/// The image kernel `version`'s package ships in its module tree (Arch
+/// Linux's layout), unless the tree is one retention restored.
+fn shipped_image(root: &Path, version: &str) -> Option<PathBuf> {
+    let modules = root.join(MODULES_DIR).join(version);
+    let shipped = modules.join("vmlinuz");
+    (shipped.is_file() && !modules.join(RETAINED_MARKER).exists())
+        .then_some(shipped)
+}
+
+/// The image of the installed kernel `version`: the one its package ships, or
+/// one in `/boot`. `None` for a module tree without a kernel, or one retention
+/// restored.
+pub(crate) fn kernel_image_of(root: &Path, version: &str) -> Option<PathBuf> {
+    shipped_image(root, version).or_else(|| find_kernel_image(root, version))
+}
+
+/// Where the image shipped by kernel `version` goes: `/boot/vmlinuz-<name>`,
+/// named after the package, else the version (a host path).
+fn installed_image(root: &Path, version: &str) -> PathBuf {
+    let name =
+        kernel_pkgbase(root, version).unwrap_or_else(|| version.to_string());
+    root.join(BOOT_DIR).join(format!("vmlinuz-{name}"))
+}
+
+/// Whether the image and initramfs in `/boot` are those of kernel
+/// `version`, so its menu entry works as it is.
+fn has_own_files(root: &Path, version: &str) -> bool {
+    let Some(initrd) = find_initrd(root, version) else {
+        return false;
+    };
+    match shipped_image(root, version) {
+        // Both are put in place together, the image last.
+        Some(shipped) => {
+            same_content(&shipped, &installed_image(root, version))
+        }
+        None => {
+            find_kernel_image(root, version).is_some()
+                && initrd
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| names_version(name, version))
+        }
+    }
+}
+
+/// Where a kernel's initramfs comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InitramfsStep {
+    /// The one in `/boot` is made from what there is now.
+    Keep,
+    /// This tool generates it, from inputs with this hash (`None` when they
+    /// cannot all be told).
+    Generate(InitramfsTool, Option<String>),
+    /// There is no tool to generate it: a package ships it.
+    Shipped
+}
+
+/// How kernel `version` gets its initramfs: it is only generated when
+/// something it is made from has changed ([`crate::unchanged`]).
+fn initramfs_step(root: &Path, version: &str) -> InitramfsStep {
+    // A tree without a kernel gets none.
+    if kernel_image_of(root, version).is_none() {
+        return InitramfsStep::Shipped;
+    }
+    let Some(tool) = detect_initramfs_tool(root) else {
+        return InitramfsStep::Shipped;
+    };
+    let inputs =
+        crate::unchanged::initramfs_inputs(root, version, tool.binary());
+    let initrd =
+        root.join(initramfs_path(root, version).trim_start_matches('/'));
+    if crate::unchanged::is_current(
+        root,
+        crate::unchanged::INITRAMFS,
+        version,
+        inputs.as_deref(),
+        &initrd
+    ) {
+        InitramfsStep::Keep
+    } else {
+        InitramfsStep::Generate(tool, inputs)
+    }
+}
+
+/// What [`update_kernel_files`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelFiles {
+    /// Nothing: a module tree without an image is no kernel to boot.
+    NoKernel,
+    /// They were up to date.
+    Kept,
+    /// The initramfs, or both, were written.
+    Written
+}
+
+/// Brings the files of kernel `version` in `/boot` up to date: the image its
+/// package ships in its module tree is copied there, and its initramfs is
+/// generated when `step` says so. Both are written beside the old ones, which
+/// they replace once they are complete.
+///
+/// `snapshots` are the kernel versions btrfs snapshots boot with: the
+/// initramfs they were taken with is kept for them.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be written or generated; those in
+/// `/boot` are then as before.
+fn update_kernel_files(
+    root: &Path,
+    version: &str,
+    step: &InitramfsStep,
+    snapshots: &BTreeSet<String>
+) -> Result<KernelFiles> {
+    let image = installed_image(root, version);
+    let new_image = shipped_image(root, version)
+        .filter(|shipped| !same_content(shipped, &image));
+    if new_image.is_none() && find_kernel_image(root, version).is_none() {
+        return Ok(KernelFiles::NoKernel);
+    }
+    let initrd =
+        root.join(initramfs_path(root, version).trim_start_matches('/'));
+    let partial = |target: &Path| {
+        let name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        target.with_file_name(format!(".{name}{PARTIAL_SUFFIX}"))
+    };
+    let (image_partial, initrd_partial) = (partial(&image), partial(&initrd));
+    let updated = (|| -> Result<KernelFiles> {
+        fs::create_dir_all(root.join(BOOT_DIR))
+            .context("Failed to create /boot")?;
+        if let Some(shipped) = &new_image {
+            fs::copy(shipped, &image_partial).with_context(|| {
+                format!("Failed to copy {}", shipped.display())
+            })?;
+            sync_file(&image_partial)?;
+        }
+        match step {
+            InitramfsStep::Keep => println!(
+                "{} The initramfs of {version} is up to date",
+                "::".bold().blue()
+            ),
+            InitramfsStep::Generate(tool, inputs) => {
+                generate_initramfs(root, version, *tool, &initrd_partial)?;
+                sync_file(&initrd_partial)?;
+                if new_image.is_none() && snapshots.contains(version) {
+                    keep_snapshot_initramfs(root, version, &initrd);
+                }
+                place_file(&initrd_partial, &initrd)?;
+                crate::unchanged::record(
+                    root,
+                    crate::unchanged::INITRAMFS,
+                    version,
+                    inputs.as_deref(),
+                    &initrd
+                );
+            }
+            InitramfsStep::Shipped => {
+                println!(
+                    "No initramfs generator found (looked for dracut, \
+                     mkinitcpio, booster). Using the shipped initramfs if \
+                     present."
+                );
+                if find_initrd(root, version).is_none() {
+                    bail!("No initramfs could be generated or found");
+                }
+            }
+        }
+        // Last: an image in place says that its initramfs is, too.
+        if new_image.is_some() {
+            place_file(&image_partial, &image)?;
+        }
+        Ok(if new_image.is_none() && *step == InitramfsStep::Keep {
+            KernelFiles::Kept
+        } else {
+            KernelFiles::Written
+        })
+    })();
+    if updated.is_err() {
+        let _ = fs::remove_file(&image_partial);
+        let _ = fs::remove_file(&initrd_partial);
+    }
+    updated
+}
+
+/// The arguments with which `tool` writes the initramfs of kernel `version`
+/// to `output` (a path inside the system): for this machine, or for any when
+/// `generic`.
+fn initramfs_args(
+    tool: InitramfsTool,
+    version: &str,
+    output: &Path,
+    generic: bool
+) -> Vec<String> {
+    let output = output.display().to_string();
+    let mut args: Vec<&str> = match tool {
+        // --force: an existing file is written again.
+        InitramfsTool::Dracut => {
+            vec!["--force", "--kver", version, output.as_str()]
+        }
+        InitramfsTool::Mkinitcpio => {
+            vec!["-k", version, "-g", output.as_str()]
+        }
+        InitramfsTool::Booster => {
+            vec!["build", "--force", "--kernel-version", version]
+        }
+    };
+    match tool {
+        InitramfsTool::Dracut if generic => args.push("--no-hostonly"),
+        InitramfsTool::Booster => {
+            if generic {
+                args.push("--universal");
+            }
+            args.push(output.as_str());
+        }
+        _ => {}
+    }
+    args.into_iter().map(str::to_string).collect()
+}
+
+/// Generates the initramfs of kernel `version` with `tool` into `output` (a
+/// host path under `root`).
+///
+/// # Errors
+///
+/// Returns an error if the generator cannot be started, exits non-zero, or
+/// writes nothing.
+fn generate_initramfs(
+    root: &Path,
+    version: &str,
+    tool: InitramfsTool,
+    output: &Path
+) -> Result<()> {
     println!(
         "{} Generating initramfs for {version} with {}...",
         "::".bold().blue(),
         tool.binary()
     );
-
-    let mut cmd = match tool {
-        InitramfsTool::Dracut => {
-            let mut c = Command::new("dracut");
-            // --force so an update replaces the previous image rather than
-            // being skipped as up to date.
-            c.arg("--force").arg("--kver").arg(version);
-            // Where find_initrd looks (see initramfs_path).
-            c.arg(initramfs_path(root, version));
-            // dracut defaults to host-only, tailoring the image to the
-            // machine it runs on; building into another root (an image or
-            // an install target) would tailor it to the build machine.
-            if root != Path::new("/") {
-                c.arg("--no-hostonly");
-            }
-            c
-        }
-        InitramfsTool::Mkinitcpio => {
-            let mut c = Command::new("mkinitcpio");
-            c.arg("-k").arg(version).arg("-g").arg("-P");
-            c
-        }
-        InitramfsTool::Booster => {
-            let mut c = Command::new("booster");
-            c.arg("build").arg("-k").arg(version);
-            c
-        }
-    };
-
+    let mut cmd = Command::new(tool.binary());
+    // Building into another root (an image or an install target) must not
+    // tailor the initramfs to the machine it is built on.
+    cmd.args(initramfs_args(
+        tool,
+        version,
+        &crate::uki::guest_path(root, output),
+        root != Path::new("/")
+    ));
     let status = run_in_root(root, &mut cmd).with_context(|| {
         format!("{} failed for kernel {version}", tool.binary())
     })?;
-
     if !status {
         bail!(
             "{} exited with a failure status for kernel {version}",
             tool.binary()
         );
     }
+    if !output.is_file() {
+        bail!("{} wrote no initramfs for {version}", tool.binary());
+    }
+    Ok(())
+}
 
-    Ok(find_initrd(root, version))
+// ---------------------------------------------------------------------------
+// The initramfs of snapshots
+// ---------------------------------------------------------------------------
+
+/// Directory, relative to the system root, holding the initramfs images kept
+/// for btrfs snapshots: `<version>.img`.
+const SNAPSHOT_BOOT_DIR: &str = "boot/zoi-snapshots";
+
+/// The initramfs kept for the snapshots booting kernel `version` (a host
+/// path), when there is one: a later one, with another dracut or driver, may
+/// be what a snapshot is started to recover from.
+#[must_use]
+pub fn snapshot_initramfs(root: &Path, version: &str) -> Option<PathBuf> {
+    let kept = root.join(SNAPSHOT_BOOT_DIR).join(format!("{version}.img"));
+    kept.is_file().then_some(kept)
+}
+
+/// Keeps `initrd`, about to be replaced, for the snapshots booting kernel
+/// `version`, unless an older one is kept already or there is no room for
+/// it. They then share the new one.
+fn keep_snapshot_initramfs(root: &Path, version: &str, initrd: &Path) {
+    let Ok(size) = fs::metadata(initrd).map(|m| m.len()) else {
+        return;
+    };
+    if snapshot_initramfs(root, version).is_some() {
+        return;
+    }
+    let dir = root.join(SNAPSHOT_BOOT_DIR);
+    let kept = dir.join(format!("{version}.img"));
+    let partial = dir.join(format!("{version}{PARTIAL_SUFFIX}"));
+    let copied = fs::create_dir_all(&dir)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            let free = zoi_core::utils::available_space(&dir)?;
+            if free < size.saturating_add(SPACE_MARGIN) {
+                bail!("not enough space in /boot");
+            }
+            fs::copy(initrd, &partial)?;
+            place_file(&partial, &kept)
+        });
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&partial);
+        eprintln!(
+            "{} the snapshots of kernel {version} will start with its new \
+             initramfs, as the old one could not be kept: {e:#}",
+            "Warning:".yellow().bold()
+        );
+    }
+}
+
+/// Deletes the initramfs images kept for kernel versions not in
+/// `snapshots`.
+fn prune_snapshot_initramfs(root: &Path, snapshots: &BTreeSet<String>) {
+    let dir = root.join(SNAPSHOT_BOOT_DIR);
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name
+            .strip_suffix(".img")
+            .is_some_and(|version| snapshots.contains(version))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    // Gone once nothing is left in it.
+    let _ = fs::remove_dir(&dir);
+}
+
+/// The kernel versions the snapshots of the running system boot with; `None`
+/// when that cannot be told, or `root` is not the running system.
+fn snapshot_kernel_versions(root: &Path) -> Option<BTreeSet<String>> {
+    if root != Path::new("/") {
+        return None;
+    }
+    let runner = crate::snapshot::SystemRunner;
+    let snapshots = crate::snapshot::SnapshotManager::detect(&runner)
+        .ok()?
+        .list()
+        .ok()?;
+    Some(snapshots.into_iter().filter_map(|s| s.kernel).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +911,9 @@ pub fn generate_initramfs(
 // - its image and initramfs are copied into `/boot/zoi-retained/<version>/`,
 //   beside the live kernels, so they are on the filesystem the bootloader reads
 //   kernels from (the ESP or XBOOTLDR when `/boot` is one, which systemd-boot
-//   and Limine need; GRUB reads `/boot` wherever it is);
+//   and Limine need; GRUB reads `/boot` wherever it is). These directories are
+//   the list of retained kernels: a record elsewhere would not follow `/boot`
+//   when a snapshot of `/` is restored;
 // - its module tree is staged in `/var/lib/zoi/kernels/<version>/modules`
 //   before the upgrade (hard links where possible, so it costs no space), and
 //   moved back to `/usr/lib/modules/<version>` once the upgrade removed the
@@ -615,8 +924,8 @@ pub fn generate_initramfs(
 //   partition) is mounted, and a btrfs snapshot of `/` then has the modules of
 //   every kernel its menu offers.
 
-/// Directory, relative to the system root, holding the retention index and
-/// the module trees staged before an upgrade.
+/// Directory, relative to the system root, holding the module trees staged
+/// before an upgrade.
 ///
 /// Outside `/usr/lib/modules` on purpose: that is owned by kernel packages,
 /// so anything staged inside it would be deleted by the very uninstall that
@@ -626,9 +935,6 @@ const RETENTION_DIR: &str = "var/lib/zoi/kernels";
 /// Directory, relative to the system root, holding the retained kernels'
 /// images and initramfs images, one directory per version.
 pub const RETAINED_BOOT_DIR: &str = "boot/zoi-retained";
-
-/// File recording which kernels are retained and why.
-const RETENTION_INDEX: &str = "index.json";
 
 /// File marking a module tree in `/usr/lib/modules` as restored by
 /// retention (owned by no package), so pruning knows it may delete it.
@@ -640,32 +946,42 @@ pub const RETAINED_MARKER: &str = ".zoi-retained";
 /// not.
 const NOT_RESTORED: &[&str] = &["pkgbase", "vmlinuz"];
 
-/// Reads the retention index.
-fn read_retention_index(root: &Path) -> Vec<RetainedKernel> {
-    let path = root.join(RETENTION_DIR).join(RETENTION_INDEX);
-    let Ok(content) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    // A corrupt index must not block a kernel update, so a parse failure is
-    // treated as "nothing retained" rather than propagated.
-    serde_json::from_str(&content).unwrap_or_default()
-}
-
-/// Writes the retention index.
-fn write_retention_index(
-    root: &Path,
-    entries: &[RetainedKernel]
-) -> Result<()> {
-    let dir = root.join(RETENTION_DIR);
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(RETENTION_INDEX);
-    fs::write(&path, serde_json::to_string_pretty(entries)?)?;
-    Ok(())
+/// The modification time of `path`, in seconds since the Unix epoch.
+fn modified_at(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Lists retained kernels, oldest first.
 pub fn retained_kernels(root: &Path) -> Vec<RetainedKernel> {
-    read_retention_index(root)
+    let mut kernels = Vec::new();
+    let dirs = fs::read_dir(root.join(RETAINED_BOOT_DIR));
+    for entry in dirs.into_iter().flatten().flatten() {
+        let dir = entry.path();
+        let Ok(version) = entry.file_name().into_string() else {
+            continue;
+        };
+        let image = dir.join("vmlinuz");
+        // One without an image, or still being copied, is no kernel.
+        if version.ends_with(PARTIAL_SUFFIX) || !image.is_file() {
+            continue;
+        }
+        let guest = |path: &Path| crate::uki::guest_path(root, path);
+        let initrd = dir.join("initramfs.img");
+        let modules = root.join(MODULES_DIR).join(&version);
+        kernels.push(RetainedKernel {
+            image: guest(&image),
+            initrd: initrd.is_file().then(|| guest(&initrd)),
+            modules: modules.is_dir().then(|| guest(&modules)),
+            retained_at: modified_at(&dir),
+            version
+        });
+    }
+    kernels.sort_by(|a, b| compare_kernel_versions(&a.version, &b.version));
+    kernels
 }
 
 /// The directory (a host path) holding the image and initramfs of retained
@@ -674,71 +990,121 @@ fn retained_boot_dir(root: &Path, version: &str) -> PathBuf {
     root.join(RETAINED_BOOT_DIR).join(version)
 }
 
-/// The directory (a host path) where retained kernel `version` was kept
-/// before its files moved: its staged module tree, and (retained by an
-/// older Zoi) its image and initramfs.
+/// The directory (a host path) of the module tree of retained kernel
+/// `version` staged before an upgrade.
 fn retention_stage(root: &Path, version: &str) -> PathBuf {
     root.join(RETENTION_DIR).join(version)
 }
 
-/// The first of the file `name` in `version`'s boot directory and, for
-/// kernels retained by an older Zoi, its retention directory.
-fn retained_file(
-    root: &Path,
-    version: &str,
-    names: &[&str]
-) -> Option<PathBuf> {
-    [
-        retained_boot_dir(root, version),
-        retention_stage(root, version)
-    ]
-    .iter()
-    .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-    .find(|path| path.is_file())
-}
-
-/// Builds a [`KernelImage`] describing a retained kernel.
-///
-/// The paths are computed from `root` rather than read from the index, so
-/// a kernel retained while building a system into another directory still
-/// resolves once that system boots.
+/// Builds a [`KernelImage`] describing a retained kernel (host paths).
 fn retained_as_kernel_image(
     root: &Path,
     retained: &RetainedKernel
-) -> Option<KernelImage> {
-    let version = &retained.version;
-    let image = retained_file(root, version, &["vmlinuz"])?;
-    let modules = root.join(MODULES_DIR).join(version);
-    Some(KernelImage {
-        version: version.clone(),
-        image,
-        initrd: retained_file(root, version, &["initramfs.img", "initramfs"]),
-        modules: modules.is_dir().then_some(modules)
-    })
+) -> KernelImage {
+    let dir = retained_boot_dir(root, &retained.version);
+    KernelImage {
+        version: retained.version.clone(),
+        image: dir.join("vmlinuz"),
+        initrd: retained.initrd.is_some().then(|| dir.join("initramfs.img")),
+        modules: retained
+            .modules
+            .is_some()
+            .then(|| root.join(MODULES_DIR).join(&retained.version))
+    }
 }
 
-/// Preserves the currently installed kernels before an upgrade removes them.
+/// Prepares an upgrade of the kernel, before any file is removed: checks
+/// that `/boot` (and the EFI partition) has room for it, copies the installed
+/// kernels to where the upgrade does not reach them, has the boot menu start
+/// those copies, and only then drops the kernels over `limit`, never the
+/// running one. Whatever happens to the upgrade, a power loss included, the
+/// menu then starts a kernel whose files are complete.
 ///
-/// Must run *before* the uninstall of the old kernel version. Kernels that are
-/// still present in the normal locations are skipped, so calling this on every
-/// transaction is cheap and idempotent.
+/// `limit` is the number of kernels kept, the new one included; `0` keeps no
+/// other.
 ///
 /// Returns the kernels that were newly retained.
 ///
 /// # Errors
 ///
-/// Returns an error if a retained snapshot cannot be written.
+/// Returns an error if there is no room, or a copy or the menu cannot be
+/// written. The kernels and the menu are then as before, and the upgrade must
+/// not go on.
 pub fn retain_current_kernels(limit: u32) -> Result<Vec<String>> {
     let root = system_root();
-    retain_current_kernels_in(&root, limit)
+    let root = root.as_path();
+    let running = running_kernel_of(root);
+    let boot = configured_boot(root);
+    check_menu_can_be_written(root, &boot)?;
+    let to_copy: Vec<KernelImage> = if limit == 0 {
+        Vec::new()
+    } else {
+        kernels_to_copy(root)?
+    };
+    if let Err(e) = check_boot_space(root, &boot, &to_copy) {
+        // The kernels over the limit go anyway: now rather than later when
+        // that makes the room.
+        let victims =
+            retention_victims(&retained_kernels(root), limit, &running);
+        if limit == 0 || victims.is_empty() {
+            return Err(e);
+        }
+        drop_kernels(root, &boot, &victims)?;
+        check_boot_space(root, &boot, &to_copy)?;
+    }
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let retained = copy_current_kernels(root)?;
+    let victims = retention_victims(&retained_kernels(root), limit, &running);
+    // Without a bootloader, that may not work, and there is no menu.
+    if let Ok(settings) = menu_settings(root) {
+        let menu = menu_of_copies(root, &victims)?;
+        // A container has kernels to update but nothing that boots them.
+        if menu.iter().any(|k| k.initrd.is_some())
+            && let Ok(bootloader) = crate::boot::detect_bootloader_in(
+                root,
+                boot.bootloader.as_ref()
+            )
+        {
+            list_kernels(root, bootloader.as_ref(), &settings, &menu)
+                .context("Failed to add the kept kernels to the boot menu")?;
+        }
+        for version in &victims {
+            remove_retained_files(root, version);
+            println!("{} Pruned retained kernel {version}", "::".dimmed());
+        }
+    }
+    Ok(retained)
 }
 
-/// The root-explicit form of [`retain_current_kernels`].
+/// Checks that the boot menu can be written with the settings `boot` of the
+/// system, if it has a bootloader and a kernel: after an update of the kernel,
+/// a menu left as it is names files that were replaced or deleted.
 ///
 /// # Errors
 ///
-/// Returns an error if a retained snapshot cannot be written under
-/// `root`.
+/// Returns an error if [`menu_settings`] does.
+fn check_menu_can_be_written(root: &Path, boot: &BootSettings) -> Result<()> {
+    if discover_kernels(root)?.is_empty()
+        || crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())
+            .is_err()
+    {
+        return Ok(());
+    }
+    menu_settings(root).map(|_| ()).context(
+        "The boot menu could not be written after an update of the kernel. \
+         Nothing was changed"
+    )
+}
+
+/// Copies the installed kernels of `root` to where an upgrade does not reach
+/// them, and deletes the retained kernels over `limit`: those of
+/// [`retain_current_kernels`]'s steps that do not involve a bootloader.
+///
+/// # Errors
+///
+/// Returns an error if a kernel cannot be copied.
 pub fn retain_current_kernels_in(
     root: &Path,
     limit: u32
@@ -746,102 +1112,239 @@ pub fn retain_current_kernels_in(
     if limit == 0 {
         return Ok(Vec::new());
     }
-
-    let mut index = read_retention_index(root);
-
-    // `limit` is the total number kept, and the newly installed kernel is not
-    // yet in the retention area, so `limit - 1` previous kernels survive. With
-    // the default of 3 that means two fallbacks, which is what Fedora's
-    // effective behaviour amounts to in practice.
-    let capacity = limit.saturating_sub(1) as usize;
-
-    let kernels = discover_kernels(root)?;
-    let mut newly_retained = Vec::new();
-
-    for kernel in kernels {
-        if index.iter().any(|k| k.version == kernel.version) {
-            continue;
-        }
-        retain_one(root, &kernel)?;
-        let guest = |path: PathBuf| crate::uki::guest_path(root, &path);
-        let boot_dir = retained_boot_dir(root, &kernel.version);
-        index.push(RetainedKernel {
-            version: kernel.version.clone(),
-            image: guest(boot_dir.join("vmlinuz")),
-            initrd: kernel
-                .initrd
-                .as_ref()
-                .map(|_| guest(boot_dir.join("initramfs.img"))),
-            modules: kernel
-                .modules
-                .as_ref()
-                .map(|_| guest(root.join(MODULES_DIR).join(&kernel.version))),
-            retained_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-        });
-
-        newly_retained.push(kernel.version.clone());
-    }
-
-    // Oldest retained kernels are dropped first.
-    index.sort_by(|a, b| compare_kernel_versions(&a.version, &b.version));
-
-    let mut pruned = Vec::new();
-    while index.len() > capacity {
-        let victim = index.remove(0);
-        remove_retained_files(root, &victim.version);
-        pruned.push(victim.version);
-    }
-
-    if !newly_retained.is_empty() || !pruned.is_empty() {
-        write_retention_index(root, &index)?;
-    }
-
-    for version in &pruned {
+    let retained = copy_current_kernels(root)?;
+    let running = running_kernel_of(root);
+    for version in retention_victims(&retained_kernels(root), limit, &running) {
+        remove_retained_files(root, &version);
         println!("{} Pruned retained kernel {version}", "::".dimmed());
     }
-
-    Ok(newly_retained)
+    Ok(retained)
 }
 
-/// Copies `kernel`'s image and initramfs into its retained boot directory,
-/// and stages its module tree.
-fn retain_one(root: &Path, kernel: &KernelImage) -> Result<()> {
-    let boot_dir = retained_boot_dir(root, &kernel.version);
-    fs::create_dir_all(&boot_dir)
-        .with_context(|| format!("Failed to create {}", boot_dir.display()))?;
-    fs::copy(&kernel.image, boot_dir.join("vmlinuz")).with_context(|| {
-        format!("Failed to retain kernel image {}", kernel.image.display())
-    })?;
+/// The version of the kernel that runs, when `root` is the running system.
+fn running_kernel_of(root: &Path) -> Option<String> {
+    (root == Path::new("/"))
+        .then(crate::limine::running_kernel)
+        .flatten()
+}
+
+/// The versions of `retained` (oldest first) to drop so `limit` kernels
+/// stay, the one about to be installed included: the oldest, but never
+/// `running`, which is the one kernel known to boot this machine.
+fn retention_victims(
+    retained: &[RetainedKernel],
+    limit: u32,
+    running: &Option<String>
+) -> Vec<String> {
+    let capacity = limit.saturating_sub(1) as usize;
+    retained
+        .iter()
+        .map(|kernel| &kernel.version)
+        .filter(|version| Some(*version) != running.as_ref())
+        .take(retained.len().saturating_sub(capacity))
+        .cloned()
+        .collect()
+}
+
+/// The installed kernels without a copy in `/boot/zoi-retained`.
+fn kernels_to_copy(root: &Path) -> Result<Vec<KernelImage>> {
+    let retained = retained_kernels(root);
+    let mut kernels = discover_kernels(root)?;
+    kernels.retain(|k| !retained.iter().any(|r| r.version == k.version));
+    Ok(kernels)
+}
+
+/// Copies the installed kernels to the retention area: images and initramfs
+/// into `/boot/zoi-retained`, module trees into the stage. What is there
+/// already is left alone. Returns the versions copied into `/boot`.
+fn copy_current_kernels(root: &Path) -> Result<Vec<String>> {
+    // What an interrupted copy left.
+    let dirs = fs::read_dir(root.join(RETAINED_BOOT_DIR));
+    for entry in dirs.into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(PARTIAL_SUFFIX)
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    for kernel in discover_kernels(root)? {
+        stage_modules(root, &kernel)?;
+    }
+    let mut copied = Vec::new();
+    for kernel in kernels_to_copy(root)? {
+        let dir = retained_boot_dir(root, &kernel.version);
+        let partial = root
+            .join(RETAINED_BOOT_DIR)
+            .join(format!("{}{PARTIAL_SUFFIX}", kernel.version));
+        if let Err(e) = copy_boot_files(&kernel, &partial, &dir) {
+            let _ = fs::remove_dir_all(&partial);
+            let _ = fs::remove_dir_all(retention_stage(root, &kernel.version));
+            return Err(e.context(format!(
+                "Failed to keep kernel {} bootable",
+                kernel.version
+            )));
+        }
+        copied.push(kernel.version);
+    }
+    Ok(copied)
+}
+
+/// Copies the image and initramfs of `kernel` into the directory `partial`,
+/// and gives it the name `dir` once both are on the disk.
+fn copy_boot_files(
+    kernel: &KernelImage,
+    partial: &Path,
+    dir: &Path
+) -> Result<()> {
+    // Without its image (it would be listed), whatever is there is useless.
+    if dir.exists() {
+        fs::remove_dir_all(dir)
+            .with_context(|| format!("Failed to remove {}", dir.display()))?;
+    }
+    fs::create_dir_all(partial)
+        .with_context(|| format!("Failed to create {}", partial.display()))?;
     // The initramfs is copied too, and it is large. Retaining it is still
     // the right trade: a fallback kernel without its initramfs cannot mount
     // a root filesystem, so it would be useless precisely when needed.
-    if let Some(initrd) = kernel.initrd.as_ref().filter(|i| i.is_file()) {
-        fs::copy(initrd, boot_dir.join("initramfs.img")).with_context(
-            || format!("Failed to retain initramfs {}", initrd.display())
-        )?;
+    let files = [
+        (Some(&kernel.image), "vmlinuz"),
+        (kernel.initrd.as_ref(), "initramfs.img")
+    ];
+    for (from, name) in files {
+        let Some(from) = from else { continue };
+        let to = partial.join(name);
+        fs::copy(from, &to)
+            .with_context(|| format!("Failed to copy {}", from.display()))?;
+        sync_file(&to)?;
     }
-    if let Some(modules) = kernel.modules.as_ref().filter(|m| m.is_dir()) {
-        let stage = retention_stage(root, &kernel.version).join("modules");
-        if stage.exists() {
-            fs::remove_dir_all(&stage).with_context(|| {
-                format!("Failed to remove {}", stage.display())
-            })?;
-        }
-        // Still in use until the upgrade removes it: linked, or copied.
-        link_tree(modules, &stage).with_context(|| {
-            format!("Failed to retain the module tree {}", modules.display())
-        })?;
+    fs::rename(partial, dir)
+        .with_context(|| format!("Failed to create {}", dir.display()))?;
+    zoi_core::atomic::sync_renamed(dir);
+    Ok(())
+}
+
+/// Stages the module tree of `kernel` for [`settle_retained_kernels`],
+/// unless it is staged already.
+fn stage_modules(root: &Path, kernel: &KernelImage) -> Result<()> {
+    let Some(modules) = kernel.modules.as_ref().filter(|m| m.is_dir()) else {
+        return Ok(());
+    };
+    let stage = retention_stage(root, &kernel.version);
+    let (staged, partial) =
+        (stage.join("modules"), stage.join("modules.zoi-new"));
+    if staged.is_dir() {
+        return Ok(());
+    }
+    let _ = fs::remove_dir_all(&partial);
+    // Still in use until the upgrade removes it: linked, or copied.
+    let linked = link_tree(modules, &partial)
+        .and_then(|()| fs::rename(&partial, &staged));
+    if let Err(e) = linked {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(anyhow::Error::from(e).context(format!(
+            "Failed to retain the module tree {}",
+            modules.display()
+        )));
     }
     Ok(())
+}
+
+/// Space left free on `/boot` and the EFI partition: for the menu's own
+/// files, and because sizes are rounded up to the filesystem's blocks.
+const SPACE_MARGIN: u64 = 8 * 1024 * 1024;
+
+/// The size of `kernel`'s image and initramfs.
+fn boot_size(kernel: &KernelImage) -> u64 {
+    let size =
+        |path: &Path| fs::metadata(path).map_or(0, |metadata| metadata.len());
+    size(&kernel.image) + kernel.initrd.as_deref().map_or(0, size)
+}
+
+/// Whether `a` and `b` are on the same filesystem, as far as can be told.
+fn same_filesystem(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let device = |path: &Path| fs::metadata(path).map(|m| m.dev()).ok();
+        device(a) == device(b)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+/// Checks that an upgrade of the kernel fits on `/boot`: the copies of
+/// `to_copy`, and a new image and initramfs beside the old ones (as large as
+/// the largest there is). With unified kernel images, their partition needs
+/// room for a new one.
+fn check_boot_space(
+    root: &Path,
+    boot: &BootSettings,
+    to_copy: &[KernelImage]
+) -> Result<()> {
+    let newest = discover_kernels(root)?
+        .iter()
+        .map(boot_size)
+        .max()
+        .unwrap_or(0);
+    if newest == 0 {
+        return Ok(());
+    }
+    let boot_dir = root.join(BOOT_DIR);
+    let mut needed = newest + to_copy.iter().map(boot_size).sum::<u64>();
+    // Its directory may not be there yet, but its partition is.
+    let images = uki_bootloader(root, boot)
+        .and_then(|bootloader| bootloader.uki_dir())
+        .and_then(|dir| {
+            dir.ancestors()
+                .find(|dir| dir.is_dir())
+                .map(Path::to_path_buf)
+        });
+    if let Some(dir) = images {
+        if same_filesystem(&dir, &boot_dir) {
+            needed += newest;
+        } else {
+            has_space(root, &dir, newest)?;
+        }
+    }
+    has_space(root, &boot_dir, needed)
+}
+
+/// Checks that `needed` bytes are free in `dir`; passes when the system
+/// cannot tell.
+fn has_space(root: &Path, dir: &Path, needed: u64) -> Result<()> {
+    zoi_core::utils::available_space(dir).map_or(Ok(()), |free| {
+        fits(&crate::uki::guest_path(root, dir), needed, free)
+    })
+}
+
+/// Checks that `needed` bytes and [`SPACE_MARGIN`] fit in the `free` ones of
+/// `dir`.
+fn fits(dir: &Path, needed: u64, free: u64) -> Result<()> {
+    let needed = needed.saturating_add(SPACE_MARGIN);
+    if free >= needed {
+        return Ok(());
+    }
+    let shown = zoi_core::utils::format_bytes;
+    bail!(
+        "{} has {} free, and updating the kernel needs about {}. Nothing was \
+         changed. 'zoi system kernel list' shows the kernels there, and 'sudo \
+         zoi system kernel prune <version>' removes one.",
+        dir.display(),
+        shown(free),
+        shown(needed)
+    )
 }
 
 /// Recreates the tree `src` at `dst`: directories are created, symbolic
 /// links copied as links (a module tree's `build` link usually points at
 /// sources that are not installed), and files hard-linked, or copied when
 /// `dst` is on another filesystem.
-fn link_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn link_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -874,7 +1377,7 @@ fn copy_symlink(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Moves the tree `src` into `dst`, merging with what `dst` already holds
-/// (what is there is kept), and leaves `src` removed. Entries named in
+/// (its files are replaced), and leaves `src` removed. Entries named in
 /// `skip` at the top level are not moved. A rename is tried first; across
 /// filesystems the tree is copied.
 fn move_tree_into(
@@ -892,22 +1395,36 @@ fn move_tree_into(
         let from = entry.path();
         let to = dst.join(&name);
         let kind = entry.file_type()?;
-        if to.symlink_metadata().is_ok() {
-            if kind.is_dir() && to.is_dir() {
+        if let Ok(there) = to.symlink_metadata() {
+            if kind.is_dir() && there.is_dir() {
                 move_tree_into(&from, &to, &[])?;
+                continue;
             }
-            continue;
+            if kind.is_dir() || there.is_dir() {
+                continue;
+            }
         }
+        // Replaces what an upgrade left in the old tree: its modules, which
+        // are there at every moment, and `depmod`'s files, which may have
+        // been made again without them.
         if fs::rename(&from, &to).is_ok() {
             continue;
         }
         if kind.is_dir() {
             move_tree_into(&from, &to, &[])?;
-        } else if kind.is_symlink() {
-            copy_symlink(&from, &to)?;
-        } else {
-            fs::copy(&from, &to)?;
+            continue;
         }
+        // Not ending in `.ko*`, which `depmod` would take for a module.
+        let mut partial = name;
+        partial.push(PARTIAL_SUFFIX);
+        let partial = dst.join(partial);
+        let _ = fs::remove_file(&partial);
+        if kind.is_symlink() {
+            copy_symlink(&from, &partial)?;
+        } else {
+            fs::copy(&from, &partial)?;
+        }
+        fs::rename(&partial, &to)?;
     }
     fs::remove_dir_all(src)
 }
@@ -930,99 +1447,179 @@ fn remove_retained_files(root: &Path, version: &str) {
     }
 }
 
-/// Puts the retained kernels' files where they boot from, after a
-/// transaction: a staged module tree moves back to
-/// `/usr/lib/modules/<version>` (marked with [`RETAINED_MARKER`]), and an
-/// image or initramfs an older Zoi kept in `/var/lib/zoi/kernels` moves to
-/// `/boot/zoi-retained/<version>`, which the bootloader can read.
+/// Puts the retained kernels' module trees where they are loaded from, after
+/// a transaction: a staged one moves back to `/usr/lib/modules/<version>`,
+/// marked with [`RETAINED_MARKER`].
 ///
-/// Returns the versions whose files moved.
+/// Returns the versions whose trees moved.
 ///
 /// # Errors
 ///
 /// Returns an error if a tree cannot be moved.
 pub fn settle_retained_kernels(root: &Path) -> Result<Vec<String>> {
     let mut settled = Vec::new();
-    for retained in read_retention_index(root) {
+    for retained in retained_kernels(root) {
         let version = &retained.version;
         let stage = retention_stage(root, version);
-        let mut moved = false;
-
-        let boot_dir = retained_boot_dir(root, version);
-        for (old, new) in
-            [("vmlinuz", "vmlinuz"), ("initramfs", "initramfs.img")]
-        {
-            let from = stage.join(old);
-            let to = boot_dir.join(new);
-            if from.is_file() && !to.exists() {
-                fs::create_dir_all(&boot_dir).with_context(|| {
-                    format!("Failed to create {}", boot_dir.display())
-                })?;
-                if fs::rename(&from, &to).is_err() {
-                    fs::copy(&from, &to).with_context(|| {
-                        format!("Failed to move {}", from.display())
-                    })?;
-                    let _ = fs::remove_file(&from);
-                }
-                moved = true;
-            }
-        }
-
         let staged = stage.join("modules");
         let modules = root.join(MODULES_DIR).join(version);
+        let packaged =
+            NOT_RESTORED.iter().any(|file| modules.join(file).exists());
         // While the package still has its tree (before the upgrade, or a
         // version installed again) there is nothing to restore.
-        if staged.is_dir() && find_kernel_image(root, version).is_none() {
+        if staged.is_dir()
+            && !packaged
+            && find_kernel_image(root, version).is_none()
+        {
+            // Marked first: interrupted later, it is known what it is.
+            fs::create_dir_all(&modules)
+                .and_then(|()| {
+                    fs::write(
+                        modules.join(RETAINED_MARKER),
+                        "Restored by Zoi's kernel retention: a previous \
+                         kernel kept bootable.\n"
+                    )
+                })
+                .with_context(|| {
+                    format!("Failed to mark {}", modules.display())
+                })?;
             move_tree_into(&staged, &modules, NOT_RESTORED).with_context(
                 || format!("Failed to restore {}", modules.display())
             )?;
-            fs::write(
-                modules.join(RETAINED_MARKER),
-                "Restored by Zoi's kernel retention: a previous kernel kept \
-                 bootable.\n"
-            )
-            .with_context(|| format!("Failed to mark {}", modules.display()))?;
-            moved = true;
+            settled.push(version.clone());
         }
         // Gone once nothing is left in it.
         let _ = fs::remove_dir(&stage);
-        if moved {
-            settled.push(version.clone());
-        }
     }
     Ok(settled)
 }
 
-/// Drops a retained kernel, for when a user explicitly prunes kernels.
+/// Deletes the retained kernels `versions`, after taking them out of the
+/// boot menu: one that lists a kernel without files does not start it.
+fn drop_kernels(
+    root: &Path,
+    boot: &BootSettings,
+    versions: &[String]
+) -> Result<()> {
+    if let Ok(bootloader) =
+        crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())
+    {
+        let settings = menu_settings(root)?;
+        let live: Vec<String> = discover_kernels(root)?
+            .into_iter()
+            .map(|k| k.version)
+            .collect();
+        let mut menu = all_bootable_kernels(root)?;
+        menu.retain(|k| {
+            live.contains(&k.version) || !versions.contains(&k.version)
+        });
+        let menu = those_with_modules(root, menu);
+        list_kernels(root, bootloader.as_ref(), &settings, &menu)
+            .context("Failed to rewrite the boot menu")?;
+    }
+    for version in versions {
+        remove_retained_files(root, version);
+        println!("{} Pruned retained kernel {version}", "::".dimmed());
+    }
+    Ok(())
+}
+
+/// Whether retained kernel `version` may be pruned from the `bootable`
+/// kernels, with `running` the kernel the system runs (`None` for another
+/// root than `/`). That one started this machine, so it is known to work: it
+/// stays, and has to be there to go back to before another goes.
+fn check_prunable(
+    version: &str,
+    running: Option<&str>,
+    bootable: &[KernelImage]
+) -> Result<()> {
+    if running == Some(version) {
+        bail!("kernel {version} is running: start another one first");
+    }
+    let complete = |kernel: &KernelImage| {
+        kernel.version != version
+            && kernel.initrd.is_some()
+            && running.is_none_or(|running| running == kernel.version)
+    };
+    if bootable.iter().any(complete) {
+        return Ok(());
+    }
+    match running {
+        Some(running) => bail!(
+            "the running kernel {running} is not in /boot with an initramfs, \
+             so no other kernel there is known to start this machine. Run \
+             'sudo zoi system boot regenerate' or restart first"
+        ),
+        None => bail!("{version} is the only kernel that can boot")
+    }
+}
+
+/// Deletes retained kernel `version` of the system under `root`, for
+/// `zoi system kernel prune`: its menu entry first, then its files.
 ///
 /// # Errors
 ///
-/// Returns an error if the retained directory cannot be removed.
-pub fn prune_retained_kernel(version: &str) -> Result<()> {
-    let root = system_root();
-    let mut index = read_retention_index(&root);
-
-    let before = index.len();
-    index.retain(|k| k.version != version);
-    if index.len() == before {
-        return Ok(());
+/// Returns an error, with nothing changed, if it is not a retained kernel,
+/// if it is running or the only one known to boot, or if the boot menu
+/// cannot be written.
+pub fn prune_kernel(root: &Path, version: &str) -> Result<()> {
+    if !retained_kernels(root).iter().any(|k| k.version == version) {
+        if discover_kernels(root)?.iter().any(|k| k.version == version) {
+            bail!(
+                "kernel {version} is an installed package's: only kernels \
+                 kept from earlier updates are pruned"
+            );
+        }
+        bail!("no kernel {version} is kept: see 'zoi system kernel list'");
     }
-
-    remove_retained_files(&root, version);
-    write_retention_index(&root, &index)?;
-
-    // Take the menu entry with it, otherwise the bootloader keeps offering a
-    // kernel whose files were just deleted.
-    let boot = configured_boot(&root);
-    if let Ok(bootloader) =
-        crate::boot::detect_bootloader_in(&root, boot.bootloader.as_ref())
-    {
-        let _ = bootloader.remove_entry(version);
+    let running = running_kernel_of(root);
+    let bootable = all_bootable_kernels(root)?;
+    check_prunable(version, running.as_deref(), &bootable)?;
+    let boot = configured_boot(root);
+    drop_kernels(root, &boot, &[version.to_string()])?;
+    let mut problems = Vec::from_iter(sync_snapshot_entries(root));
+    problems.extend(copy_checked_esp(root, &boot));
+    for problem in problems {
+        eprintln!("{} {problem}", "Warning:".yellow().bold());
     }
-
-    println!("Pruned retained kernel {version}");
-
     Ok(())
+}
+
+/// A kernel of the system, for `zoi system kernel list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelStatus {
+    /// Its version, as `uname -r` prints it.
+    pub version: String,
+    /// It is the running one.
+    pub running: bool,
+    /// A package has it installed; otherwise it is kept from an earlier
+    /// update.
+    pub installed: bool,
+    /// Its modules are there.
+    pub modules: bool,
+    /// The size of its image and initramfs, in bytes.
+    pub size: u64
+}
+
+/// The kernels in the `/boot` of the system under `root`, newest first.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be read.
+pub fn kernel_status(root: &Path) -> Result<Vec<KernelStatus>> {
+    let running = running_kernel_of(root);
+    let installed = discover_kernels(root)?;
+    Ok(all_bootable_kernels(root)?
+        .iter()
+        .rev()
+        .map(|kernel| KernelStatus {
+            version: kernel.version.clone(),
+            running: running.as_ref() == Some(&kernel.version),
+            installed: installed.iter().any(|k| k.version == kernel.version),
+            modules: has_modules(root, &kernel.version),
+            size: boot_size(kernel)
+        })
+        .collect())
 }
 
 /// Drops retained kernels whose version is installed again.
@@ -1037,42 +1634,33 @@ pub fn prune_retained_kernel(version: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error if a redundant retained directory cannot be removed.
+/// Returns an error if the installed kernels cannot be read.
 pub fn prune_redundant_retention(root: &Path) -> Result<Vec<String>> {
-    let mut index = read_retention_index(root);
-    if index.is_empty() {
-        return Ok(Vec::new());
-    }
+    prune_redundant_except(root, &[])
+}
 
-    let live: BTreeSet<String> = discover_kernels(root)?
-        .into_iter()
-        .map(|k| k.version)
-        .collect();
-
-    // Collect the versions being dropped before mutating, so their directories
-    // can be reclaimed afterwards.
-    let reclaimed: Vec<String> = index
-        .iter()
-        .filter(|k| live.contains(&k.version))
-        .map(|k| k.version.clone())
-        .collect();
-
-    if reclaimed.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    index.retain(|k| !live.contains(&k.version));
-
-    for version in &reclaimed {
-        remove_retained_files(root, version);
+/// [`prune_redundant_retention`], keeping the copies of `failed`: versions
+/// whose files in `/boot` could not be brought up to date.
+fn prune_redundant_except(
+    root: &Path,
+    failed: &[String]
+) -> Result<Vec<String>> {
+    let live = discover_kernels(root)?;
+    let mut reclaimed = Vec::new();
+    for retained in retained_kernels(root) {
+        let version = retained.version;
+        if failed.contains(&version)
+            || !live.iter().any(|k| k.version == version)
+        {
+            continue;
+        }
+        remove_retained_files(root, &version);
         println!(
             "{} Reclaimed redundant retained kernel {version}",
             "::".dimmed()
         );
+        reclaimed.push(version);
     }
-
-    write_retention_index(root, &index)?;
-
     Ok(reclaimed)
 }
 
@@ -1085,23 +1673,102 @@ pub fn prune_redundant_retention(root: &Path) -> Result<Vec<String>> {
 ///
 /// Returns an error if the boot or retention directory cannot be read.
 pub fn all_bootable_kernels(root: &Path) -> Result<Vec<KernelImage>> {
+    bootable_kernels_except(root, &[])
+}
+
+/// [`all_bootable_kernels`] without the installed kernels `failed`, whose
+/// files in `/boot` are not theirs. One that was retained as well is listed
+/// with its copy.
+fn bootable_kernels_except(
+    root: &Path,
+    failed: &[String]
+) -> Result<Vec<KernelImage>> {
     let mut kernels = discover_kernels(root)?;
+    kernels.retain(|k| !failed.contains(&k.version));
 
-    for retained in read_retention_index(root) {
-        let Some(image) = retained_as_kernel_image(root, &retained) else {
-            continue;
-        };
-
+    for retained in retained_kernels(root) {
         // A retained kernel that has since been reinstalled is not a separate
         // entry; the live one already covers that version.
-        if kernels.iter().any(|k| k.version == image.version) {
+        if kernels.iter().any(|k| k.version == retained.version) {
             continue;
         }
-
-        kernels.push(image);
+        kernels.push(retained_as_kernel_image(root, &retained));
     }
 
     kernels.sort_by(|a, b| compare_kernel_versions(&a.version, &b.version));
+    Ok(kernels)
+}
+
+/// Those of `kernels` whose modules `root` has, or all when it has none: one
+/// kept in `/boot` for a snapshot of another root would start this one
+/// without its drivers.
+fn those_with_modules(
+    root: &Path,
+    mut kernels: Vec<KernelImage>
+) -> Vec<KernelImage> {
+    if kernels.iter().any(|k| has_modules(root, &k.version)) {
+        kernels.retain(|k| has_modules(root, &k.version));
+    }
+    kernels
+}
+
+/// The bootable kernels, without the retained ones in `victims`, each with
+/// its retained copy when that is complete: the menu during an upgrade, which
+/// replaces the installed files.
+fn menu_of_copies(root: &Path, victims: &[String]) -> Result<Vec<KernelImage>> {
+    let copies: Vec<KernelImage> = retained_kernels(root)
+        .iter()
+        .filter(|k| !victims.contains(&k.version))
+        .map(|k| retained_as_kernel_image(root, k))
+        .filter(|k| k.initrd.is_some())
+        .collect();
+    let live = discover_kernels(root)?;
+    let mut menu = all_bootable_kernels(root)?;
+    menu.retain(|k| {
+        !victims.contains(&k.version)
+            || live.iter().any(|l| l.version == k.version)
+    });
+    for kernel in &mut menu {
+        if let Some(copy) = copies.iter().find(|c| c.version == kernel.version)
+        {
+            kernel.clone_from(copy);
+        }
+    }
+    Ok(those_with_modules(root, menu))
+}
+
+/// Whether the module tree of kernel `version` is installed in `root`: with
+/// the files a kernel package ships, not only the index `depmod` leaves
+/// behind when the package goes.
+#[must_use]
+pub fn has_modules(root: &Path, version: &str) -> bool {
+    let tree = root.join(MODULES_DIR).join(version);
+    tree.join("kernel").is_dir()
+        || ["modules.builtin", "modules.order"]
+            .iter()
+            .any(|file| tree.join(file).is_file())
+}
+
+/// Whether `root` has the modules of kernel `version` only as a fallback
+/// ([`settle_retained_kernels`]), not from an installed package.
+#[must_use]
+pub fn only_retains(root: &Path, version: &str) -> bool {
+    root.join(MODULES_DIR)
+        .join(version)
+        .join(RETAINED_MARKER)
+        .is_file()
+}
+
+/// The bootable kernels of the system under `root` whose modules it has
+/// ([`has_modules`]), oldest first. A kernel without them starts, but with
+/// no network, graphics or file system driver it has to load.
+///
+/// # Errors
+///
+/// Returns an error if the boot or retention directory cannot be read.
+pub fn kernels_with_modules(root: &Path) -> Result<Vec<KernelImage>> {
+    let mut kernels = all_bootable_kernels(root)?;
+    kernels.retain(|kernel| has_modules(root, &kernel.version));
     Ok(kernels)
 }
 
@@ -1118,7 +1785,8 @@ pub(crate) fn has_binary(root: &Path, binary: &str) -> bool {
         || command_exists(binary)
 }
 
-/// Runs a command inside `root` when it is not the live `/`.
+/// Runs a command inside `root` when it is not the live `/`. It outlives the
+/// terminal and Ctrl+C (see [`outlive_terminal`]).
 ///
 /// Running inside the target is what makes this correct for image builds:
 /// `dracut` run against a target directory has to see the target's modules
@@ -1129,13 +1797,22 @@ pub(crate) fn has_binary(root: &Path, binary: &str) -> bool {
 /// mounted in the target whenever unmounting failed ("target is busy"), and
 /// removing the target then reached into the host's own `/dev`.
 pub(crate) fn run_in_root(root: &Path, cmd: &mut Command) -> Result<bool> {
+    Ok(exit_code_in_root(root, cmd)? == Some(0))
+}
+
+/// [`run_in_root`], returning the exit code: `None` when a signal stopped the
+/// command.
+pub(crate) fn exit_code_in_root(
+    root: &Path,
+    cmd: &mut Command
+) -> Result<Option<i32>> {
     let is_live_root = root == Path::new("/");
 
     if is_live_root {
-        let status = cmd.status().with_context(|| {
+        let status = outlive_terminal(cmd).status().with_context(|| {
             format!("Failed to run {}", cmd.get_program().to_string_lossy())
         })?;
-        return Ok(status.success());
+        return Ok(status.code());
     }
 
     let program = cmd.get_program().to_string_lossy().into_owned();
@@ -1164,12 +1841,53 @@ pub(crate) fn run_in_root(root: &Path, cmd: &mut Command) -> Result<bool> {
         }
     }
 
-    let mut wrapped =
-        zoi_sandbox::wrap_command_in_root(root, &exe, &args, &env, &[], false)?;
-    let status = wrapped.status().with_context(|| {
-        format!("Failed to run {program} in {}", root.display())
-    })?;
-    Ok(status.success())
+    let mut wrapped = if zoi_core::utils::is_effective_root()
+        && !zoi_core::utils::command_exists("bwrap")
+    {
+        chroot_command(root, &exe, &args, &env)
+    } else {
+        zoi_sandbox::wrap_command_in_root(root, &exe, &args, &env, &[], false)?
+    };
+    let status =
+        outlive_terminal(&mut wrapped).status().with_context(|| {
+            format!("Failed to run {program} in {}", root.display())
+        })?;
+    Ok(status.code())
+}
+
+/// Enters the system `$0` and runs `$@` there, in a mount namespace of its
+/// own. Bound onto itself, the root is a mount, as `grub-probe` needs it.
+const ENTER_ROOT: &str = r#"
+mount --rbind "$0" "$0" || exit
+for dir in dev proc sys; do
+    mount --rbind "/$dir" "$0/$dir" || exit
+done
+mount -t tmpfs tmpfs "$0/run" && mount -t tmpfs tmpfs "$0/tmp" || exit
+exec chroot "$0" "$@"
+"#;
+
+/// Runs `exe` with `args` and only the variables `env` in the system at
+/// `root`, as [`zoi_sandbox::wrap_command_in_root`] does, but with util-linux
+/// and coreutils: Bubblewrap is an optional package, and a rollback must be
+/// able to write the menu of the root it starts without it. Needs root.
+fn chroot_command(
+    root: &Path,
+    exe: &Path,
+    args: &[String],
+    env: &std::collections::HashMap<String, String>
+) -> Command {
+    let mut command = Command::new("unshare");
+    command
+        .args(["--mount", "--", "/bin/sh", "-c", ENTER_ROOT])
+        .arg(root)
+        .arg(exe)
+        .args(args)
+        .current_dir("/")
+        .env_clear()
+        .envs(env)
+        .env("USER", "root")
+        .env("HOME", "/root");
+    command
 }
 
 /// The path inside `root` of `program`: itself when it is a path, otherwise
@@ -1203,6 +1921,8 @@ pub struct SyncReport {
     pub initramfs_rebuilt: Vec<String>,
     /// Kernels whose module index was rebuilt.
     pub depmod_rebuilt: Vec<String>,
+    /// Modules built with DKMS, each with its kernel.
+    pub modules_built: Vec<String>,
     /// Boot files signed for Secure Boot (paths inside the system).
     pub signed: Vec<String>,
     /// Kernels a bootloader entry was installed for.
@@ -1224,6 +1944,7 @@ impl SyncReport {
     pub fn is_empty(&self) -> bool {
         self.initramfs_rebuilt.is_empty()
             && self.depmod_rebuilt.is_empty()
+            && self.modules_built.is_empty()
             && self.signed.is_empty()
             && self.boot_entries.is_empty()
     }
@@ -1232,6 +1953,9 @@ impl SyncReport {
     pub fn print(&self) {
         for version in &self.depmod_rebuilt {
             println!("{} Module index rebuilt for {version}", "::".blue());
+        }
+        for module in &self.modules_built {
+            println!("{} Built {module}", "::".blue());
         }
         for version in &self.initramfs_rebuilt {
             println!("{} Initramfs generated for {version}", "::".blue());
@@ -1292,7 +2016,31 @@ pub fn transaction_touched_initramfs_inputs(modified_files: &[String]) -> bool {
     })
 }
 
+/// Whether Zoi writes the boot files of a system: of `ZoiOS`, and of a
+/// system it builds in another directory. Another distribution that is
+/// running (`live`) has its own tools for them, and Zoi knows neither its
+/// command line nor its bootloader.
+fn manages_boot(live: bool, zoios: bool) -> bool {
+    !live || zoios
+}
+
+/// The kernel versions whose module trees `modified_files` are in.
+fn touched_module_trees(modified_files: &[String]) -> Vec<String> {
+    let versions: BTreeSet<String> = modified_files
+        .iter()
+        .filter_map(|file| {
+            let (_, inside) = file.split_once("/usr/lib/modules/")?;
+            let (version, _) = inside.split_once('/')?;
+            (!version.is_empty()).then(|| version.to_string())
+        })
+        .collect();
+    versions.into_iter().collect()
+}
+
 /// Runs the full kernel pipeline: depmod, initramfs, signing, bootloader entry.
+///
+/// On another distribution than `ZoiOS` only the module index of the trees
+/// the transaction changed is rebuilt.
 ///
 /// Called after any transaction that touched kernel paths. Every step is
 /// best-effort with respect to *fatality* but strict about correctness: a
@@ -1309,7 +2057,8 @@ pub fn transaction_touched_initramfs_inputs(modified_files: &[String]) -> bool {
 /// skipped everything after it.
 pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
     let kernel = transaction_touched_kernel(modified_files)
-        || transaction_touched_initramfs_inputs(modified_files);
+        || transaction_touched_initramfs_inputs(modified_files)
+        || crate::dkms::transaction_touched(modified_files);
     let binaries =
         crate::secure_boot::transaction_touched_boot_binaries(modified_files);
     if !kernel && !binaries {
@@ -1329,6 +2078,17 @@ pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
             ..SyncReport::default()
         });
     }
+    if !manages_boot(root == Path::new("/"), zoi_core::utils::is_zoios()) {
+        let versions = touched_module_trees(modified_files);
+        if versions.is_empty() {
+            return Ok(SyncReport::default());
+        }
+        run_depmod(&root, &versions)?;
+        return Ok(SyncReport {
+            depmod_rebuilt: versions,
+            ..SyncReport::default()
+        });
+    }
     let boot = configured_boot(&root);
     if kernel {
         return regenerate_all_in(&root, &boot);
@@ -1337,6 +2097,10 @@ pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
     // Limine's theme: it is written or signed again, the kernels are as they
     // were.
     let mut report = SyncReport::default();
+    if let Some(problem) = &boot.problem {
+        report.errors.push(problem.clone());
+        return Ok(report);
+    }
     // A container has none, and nothing to write then.
     if let Ok(bootloader) =
         crate::boot::detect_bootloader_in(&root, boot.bootloader.as_ref())
@@ -1349,6 +2113,13 @@ pub fn sync_after_transaction(modified_files: &[String]) -> Result<SyncReport> {
         update_limine(&root, &boot, bootloader.name(), &mut report);
     }
     sign_boot_chain(&root, &boot, &mut report);
+    // A system being built may not have its menu yet.
+    let has_menu = root == Path::new("/")
+        && discover_kernels(&root).is_ok_and(|kernels| !kernels.is_empty())
+        && crate::boot::detect_bootloader_in(&root, boot.bootloader.as_ref())
+            .is_ok();
+    let starts = !has_menu || check_menu(&root, &boot, &mut report);
+    copy_esp(&root, &boot, starts, &mut report);
     Ok(report)
 }
 
@@ -1362,7 +2133,13 @@ pub struct BootSettings {
     /// The `bootloader({...})` block, when the configuration has one.
     pub bootloader: Option<crate::config::BootloaderConfig>,
     /// The `secure_boot({...})` block, when the configuration has one.
-    pub secure_boot: Option<crate::config::SecureBootConfig>
+    pub secure_boot: Option<crate::config::SecureBootConfig>,
+    /// Why these are not the system's settings, when they cannot be read:
+    /// the boot files must stay as they are then, as a menu written without
+    /// them does not start the system.
+    pub problem: Option<String>,
+    /// Whether the problem is that only root can read them.
+    pub denied: bool
 }
 
 impl BootSettings {
@@ -1375,7 +2152,28 @@ impl BootSettings {
         Self {
             cmdline: crate::security::cmdline_for(root, config),
             bootloader: config.bootloader.clone(),
-            secure_boot: config.secure_boot.clone()
+            secure_boot: config.secure_boot.clone(),
+            problem: None,
+            denied: false
+        }
+    }
+
+    /// No settings, because `file` (from the root) cannot be read for `e`.
+    fn unreadable(file: &str, e: &std::io::Error) -> Self {
+        Self {
+            denied: e.kind() == std::io::ErrorKind::PermissionDenied,
+            ..Self::unknown(&format!("/{file} cannot be read ({e})"))
+        }
+    }
+
+    /// No settings, because of `problem`.
+    fn unknown(problem: &str) -> Self {
+        Self {
+            problem: Some(format!(
+                "{problem}. The boot menu, the initramfs images and the \
+                 kernels in /boot stay as they are"
+            )),
+            ..Self::default()
         }
     }
 }
@@ -1387,43 +2185,62 @@ impl BootSettings {
 /// Read back rather than passed down from the caller, because the
 /// transaction hooks fire from `zoi install` and `zoi update` where no
 /// `system.lua` is in hand. A kernel installed by hand must still get the
-/// parameters and bootloader the administrator configured.
+/// parameters and bootloader the administrator configured. When they cannot
+/// be read, [`BootSettings::problem`] says why.
 #[must_use]
 pub fn configured_boot(root: &Path) -> BootSettings {
-    if let Some(config) = crate::apply::read_applied_state(root).config {
-        return BootSettings::for_config(root, &config);
+    match crate::apply::load_applied_state(root) {
+        Ok(state) => {
+            if let Some(config) = state.and_then(|state| state.config) {
+                return BootSettings::for_config(root, &config);
+            }
+        }
+        // system.lua may say something else than what was applied.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return BootSettings::unreadable(crate::apply::APPLIED_STATE, &e);
+        }
+        Err(_) => {}
     }
     let path = root.join("etc/zoi/system.lua");
-    let Ok(content) = fs::read_to_string(&path) else {
-        return BootSettings::default();
-    };
-
+    match fs::File::open(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Entries written with a `root=` would lose it.
+            return if crate::boot::has_configured_entries(root) {
+                BootSettings::unknown(
+                    "there is no /etc/zoi/system.lua to take the kernel \
+                     parameters of the boot menu from"
+                )
+            } else {
+                BootSettings::default()
+            };
+        }
+        Err(e) => {
+            return BootSettings::unreadable("etc/zoi/system.lua", &e);
+        }
+    }
     match crate::config::load_system_lua(&path) {
         Ok(config) => BootSettings::for_config(root, &config),
-        // `load_system_lua` re-reads the file; on a parse error fall back to a
-        // regex-free scan so a partially broken config still yields params
-        // rather than silently booting with none.
-        Err(_) => BootSettings {
-            cmdline: extract_kernel_params(&content).unwrap_or_default(),
-            ..BootSettings::default()
-        }
+        Err(e) => BootSettings::unknown(&format!(
+            "/etc/zoi/system.lua has an error ({e:#})"
+        ))
     }
 }
 
-/// Pulls `kernel_params` out of a `system()` block with a simple scan.
+/// [`configured_boot`], to write a boot menu with.
 ///
-/// Only used as a fallback when the Lua parse failed, which means the config is
-/// already broken; extracting what we can is better than nothing.
-fn extract_kernel_params(content: &str) -> Option<String> {
-    let idx = content.find("kernel_params")?;
-    let rest = &content[idx + "kernel_params".len()..];
-    let quote = rest.find(['"', '\''])?;
-    // `find` returned this offset, so the byte is present; `find` also only
-    // matches on character boundaries.
-    let quote_char = *rest.as_bytes().get(quote)? as char;
-    let tail = &rest[quote + 1..];
-    let end = tail.find(quote_char)?;
-    Some(tail[..end].to_string())
+/// # Errors
+///
+/// Returns an error when the menu must stay as it is: the settings cannot be
+/// read, or Secure Boot needs signed files and there is no key.
+pub fn menu_settings(root: &Path) -> Result<BootSettings> {
+    let boot = configured_boot(root);
+    if let Some(problem) = &boot.problem {
+        bail!("{problem}");
+    }
+    crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref())
+        .signing_key()?;
+    Ok(boot)
 }
 
 /// Whether the `bootloader({...})` block asks for unified kernel images.
@@ -1467,36 +2284,110 @@ pub fn regenerate_all_in(
     root: &Path,
     boot: &BootSettings
 ) -> Result<SyncReport> {
-    let mut report = SyncReport::default();
-    let root = root.to_path_buf();
-    let bootloader_config = boot.bootloader.as_ref();
     let policy =
-        crate::secure_boot::Policy::for_root(&root, boot.secure_boot.as_ref());
-    let signing = match policy.signing_key() {
-        Ok(key) => key.cloned(),
-        Err(e) => {
-            report.errors.push(format!("{e:#}"));
-            None
-        }
-    };
+        crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref());
+    regenerate_with(root, boot, &policy)
+}
 
-    let versions = installed_versions(&root)?;
+/// [`regenerate_all_in`], building every initramfs and unified kernel image
+/// again, also those whose inputs have not changed.
+///
+/// # Errors
+///
+/// Returns an error if the records of what they were made from cannot be
+/// deleted, or as [`regenerate_all_in`].
+pub fn rebuild_all_in(root: &Path, boot: &BootSettings) -> Result<SyncReport> {
+    crate::unchanged::forget(root)?;
+    regenerate_all_in(root, boot)
+}
+
+/// Keeps a signed Limine menu working while the initramfs images of the
+/// kernels `replaced` are generated again. Limine stops at a file whose hash
+/// is not the one in its configuration, and at a configuration that is not
+/// enrolled into it: were enrolling the new one to fail after the files were
+/// replaced, these kernels would not start. So they are copied, as for an
+/// upgrade, and the menu starts the copies until the final one is written.
+///
+/// # Errors
+///
+/// Returns an error if there is no room, or the copies or the menu cannot be
+/// written. The files the menu names are then as before.
+fn protect_signed_menu(
+    root: &Path,
+    boot: &BootSettings,
+    replaced: &[&str]
+) -> Result<()> {
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    let Ok(bootloader) =
+        crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())
+    else {
+        return Ok(());
+    };
+    if bootloader.name() != "limine" {
+        return Ok(());
+    }
+    let copied: Vec<String> = retained_kernels(root)
+        .into_iter()
+        .filter(|kernel| kernel.initrd.is_some())
+        .map(|kernel| kernel.version)
+        .collect();
+    let mut kernels = discover_kernels(root)?;
+    kernels.retain(|kernel| {
+        replaced.contains(&kernel.version.as_str())
+            && kernel.initrd.is_some()
+            && !copied.contains(&kernel.version)
+    });
+    let dir = root.join(RETAINED_BOOT_DIR);
+    if !kernels.is_empty() {
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create {}", dir.display()))?;
+        // The copies, and one new initramfs beside the old at a time.
+        let sizes: Vec<u64> = kernels.iter().map(boot_size).collect();
+        let needed = sizes.iter().sum::<u64>()
+            + sizes.iter().max().copied().unwrap_or_default();
+        has_space(root, &dir, needed)?;
+    }
+    for kernel in &kernels {
+        let partial = dir.join(format!("{}{PARTIAL_SUFFIX}", kernel.version));
+        let _ = fs::remove_dir_all(&partial);
+        let kept = retained_boot_dir(root, &kernel.version);
+        if let Err(e) = copy_boot_files(kernel, &partial, &kept) {
+            let _ = fs::remove_dir_all(&partial);
+            return Err(e);
+        }
+    }
+    let mut menu = menu_of_copies(root, &[])?;
+    // A new kernel is listed once its files are there.
+    menu.retain(|kernel| {
+        kernel.image.starts_with(&dir) || has_own_files(root, &kernel.version)
+    });
+    list_kernels(root, bootloader.as_ref(), boot, &menu)
+}
+
+/// [`regenerate_all_in`] with the Secure Boot policy `policy`.
+fn regenerate_with(
+    root: &Path,
+    boot: &BootSettings,
+    policy: &crate::secure_boot::Policy
+) -> Result<SyncReport> {
+    let mut report = SyncReport::default();
+    // The kernels the transaction replaced get their modules back where
+    // they boot from. Before `depmod`: what it left of the old tree is
+    // still there, and it would index that as a kernel without modules.
+    if let Err(e) = settle_retained_kernels(root) {
+        report
+            .warnings
+            .push(format!("Failed to restore retained kernels: {e:#}"));
+    }
+    let versions = installed_versions(root)?;
     if versions.is_empty() {
         return Ok(report);
     }
 
-    // --- kernel images ---
-    //
-    // Kernels that ship their image in the module tree (Arch's layout) get
-    // it copied into /boot here, where the bootloader entries point.
-    if let Err(e) = install_kernel_images(&root, &versions) {
-        report
-            .errors
-            .push(format!("Failed to copy a kernel image into /boot: {e:#}"));
-    }
-
     // --- depmod ---
-    if let Err(e) = run_depmod(&root, &versions) {
+    if let Err(e) = run_depmod(root, &versions) {
         report
             .errors
             .push(format!("Failed to rebuild the module index: {e}"));
@@ -1506,35 +2397,79 @@ pub fn regenerate_all_in(
         report.depmod_rebuilt.clone_from(&versions);
     }
 
-    // --- initramfs, per version ---
-    let mut booted: Vec<KernelImage> = Vec::new();
+    // Without the settings or the key, whatever is written now would not
+    // start: the files that did stay.
+    if let Some(problem) = &boot.problem {
+        report.errors.push(problem.clone());
+        return Ok(report);
+    }
+    let signing = match policy.signing_key() {
+        Ok(key) => key.cloned(),
+        Err(e) => {
+            report
+                .errors
+                .push(format!("{e:#}. The boot files stay as they are"));
+            return Ok(report);
+        }
+    };
 
-    for version in &versions {
-        // A module tree with no kernel image cannot be booted, so it needs no
-        // initramfs. Building one for it would waste minutes per transaction.
-        let Some(kernel) = discover_kernels(&root)?
-            .into_iter()
-            .find(|k| &k.version == version)
-        else {
-            continue;
-        };
+    // --- modules built on this machine ---
+    let modules =
+        crate::dkms::sync(root, &versions, &boot.cmdline, signing.as_ref());
+    report.modules_built = modules.built;
+    report.warnings.extend(modules.warnings);
+    let changed: Vec<String> = modules.changed.into_iter().collect();
+    if let Err(e) = run_depmod(root, &changed) {
+        report
+            .errors
+            .push(format!("Failed to rebuild the module index: {e:#}"));
+    }
 
-        match generate_initramfs(&root, version) {
-            Ok(Some(initrd)) => {
+    // --- kernel image and initramfs, per version ---
+    let steps: Vec<(&String, InitramfsStep)> = versions
+        .iter()
+        .map(|version| (version, initramfs_step(root, version)))
+        .collect();
+    if signing.is_some() {
+        let replaced: Vec<&str> = steps
+            .iter()
+            .filter(|(_, step)| matches!(step, InitramfsStep::Generate(..)))
+            .map(|(version, _)| version.as_str())
+            .filter(|version| has_own_files(root, version))
+            .collect();
+        if let Err(e) = protect_signed_menu(root, boot, &replaced) {
+            report.errors.push(format!(
+                "Failed to keep the boot menu working while the initramfs \
+                 images are replaced: {e:#}. The boot files stay as they are"
+            ));
+            return Ok(report);
+        }
+    }
+    let snapshots = snapshot_kernel_versions(root);
+    let in_snapshots = snapshots.clone().unwrap_or_default();
+    // Kernels whose files in `/boot` are missing or another version's.
+    let mut failed: Vec<String> = Vec::new();
+    for (version, step) in &steps {
+        let version = *version;
+        let usable = has_own_files(root, version);
+        match update_kernel_files(root, version, step, &in_snapshots) {
+            Ok(KernelFiles::Written) => {
                 report.initramfs_rebuilt.push(version.clone());
-                // Re-read the kernel so the entry points at the initramfs that
-                // was just generated rather than one found before it existed.
-                booted.push(KernelImage {
-                    initrd: Some(initrd),
-                    ..kernel
-                });
             }
-            Ok(None) => report.errors.push(format!(
-                "No initramfs could be generated or found for kernel {version}"
-            )),
-            Err(e) => report.errors.push(format!(
-                "Failed to generate an initramfs for {version}: {e}"
-            ))
+            Ok(KernelFiles::Kept | KernelFiles::NoKernel) => {}
+            Err(e) => {
+                report.errors.push(format!(
+                    "Failed to prepare kernel {version}: {e:#}. {}",
+                    if usable {
+                        "It keeps the initramfs it has"
+                    } else {
+                        "It is left out of the boot menu"
+                    }
+                ));
+                if !usable {
+                    failed.push(version.clone());
+                }
+            }
         }
     }
 
@@ -1544,37 +2479,27 @@ pub fn regenerate_all_in(
     // just installed. That is what produces a Fedora-style menu where the
     // previous kernels stay selectable, so a bad update is recoverable by
     // rebooting into the kernel you were already running.
-    //
-    // Redundant retention is reclaimed first: a version that is installed again
-    // does not need its preserved copy, and keeping it would duplicate hundreds
-    // of megabytes on disk for nothing.
-    if let Err(e) = prune_redundant_retention(&root) {
-        report
-            .warnings
-            .push(format!("Failed to prune redundant retained kernels: {e}"));
-    }
-    // The kernels the transaction replaced get their modules back where
-    // they boot from.
-    if let Err(e) = settle_retained_kernels(&root) {
-        report
-            .warnings
-            .push(format!("Failed to restore retained kernels: {e:#}"));
-    }
-
-    let menu = all_bootable_kernels(&root)?;
-    if !menu.is_empty() {
-        match crate::boot::detect_bootloader_in(&root, bootloader_config) {
+    let menu =
+        those_with_modules(root, bootable_kernels_except(root, &failed)?);
+    let mut written = true;
+    if !menu.is_empty() || !failed.is_empty() {
+        match crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())
+        {
             Ok(bootloader) => {
-                write_menu(
-                    &root,
+                // The menu must not get to the disk before what it names,
+                // also what packages and their hooks wrote.
+                zoi_core::atomic::sync_filesystems(&[root.join(BOOT_DIR)]);
+                written = write_menu(
+                    root,
                     bootloader.as_ref(),
                     &menu,
                     boot,
                     signing.as_ref(),
-                    policy.required,
+                    // One of a kernel left out may still start it.
+                    !failed.is_empty(),
                     &mut report
                 );
-                update_limine(&root, boot, bootloader.name(), &mut report);
+                update_limine(root, boot, bootloader.name(), &mut report);
             }
             Err(e) => report
                 .warnings
@@ -1582,22 +2507,112 @@ pub fn regenerate_all_in(
         }
     }
 
+    // What the menu no longer names goes now, and only now: copies of
+    // kernels that are installed again (hundreds of megabytes for nothing),
+    // and the initramfs images of deleted snapshots.
+    if written {
+        if let Err(e) = prune_redundant_except(root, &failed) {
+            report.warnings.push(format!(
+                "Failed to prune redundant retained kernels: {e}"
+            ));
+        }
+        if let Some(snapshots) = &snapshots {
+            prune_snapshot_initramfs(root, snapshots);
+        }
+        let listed: Vec<&str> =
+            menu.iter().map(|kernel| kernel.version.as_str()).collect();
+        crate::unchanged::prune(root, &listed);
+    }
+
     // --- Secure Boot ---
     if let Some(key) = &signing {
-        sign_boot_chain_with(&root, boot, key, policy.required, &mut report);
+        sign_boot_chain_with(root, boot, key, policy.required, &mut report);
     }
+
+    // --- what the bootloader will read ---
+    let starts =
+        report.bootloader.is_none() || check_menu(root, boot, &mut report);
 
     // The boot setup is this Zoi's now: a later Zoi with a newer one
     // regenerates it once (see [`boot_setup_outdated`]).
     if report.errors.is_empty()
-        && let Err(e) = record_boot_setup(&root)
+        && let Err(e) = record_boot_setup(root)
     {
         report
             .warnings
             .push(format!("Failed to record the boot setup version: {e:#}"));
     }
+    copy_esp(root, boot, starts, &mut report);
 
     Ok(report)
+}
+
+/// Reads the boot menu of the system under `root` (with `boot`, its settings)
+/// back as the bootloader will, and puts what would not start into `report`.
+/// Returns whether its kernels start.
+fn check_menu(
+    root: &Path,
+    boot: &BootSettings,
+    report: &mut SyncReport
+) -> bool {
+    let policy =
+        crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref());
+    let mut starts = true;
+    for problem in crate::menu_check::problems(root, boot, policy.sign) {
+        let error = match problem.stops {
+            Stops::Kernel => true,
+            Stops::SecureBoot => policy.required,
+            Stops::Snapshot => false
+        };
+        if error {
+            starts = false;
+            report.errors.push(problem.text);
+        } else {
+            report.warnings.push(problem.text);
+        }
+    }
+    starts
+}
+
+/// Brings the copies of the ESP up to date after the menu of the system under
+/// `root` (with `boot`, its settings) changed outside the kernel pipeline,
+/// when that menu starts. Returns what is worth telling.
+pub(crate) fn copy_checked_esp(
+    root: &Path,
+    boot: &BootSettings
+) -> Vec<String> {
+    let copies = boot.bootloader.as_ref().map(|c| &c.esp_copies);
+    if copies.is_none_or(Vec::is_empty) {
+        return Vec::new();
+    }
+    let mut report = SyncReport::default();
+    let starts = check_menu(root, boot, &mut report);
+    copy_esp(root, boot, starts, &mut report);
+    let mut notes = report.errors;
+    notes.extend(report.warnings);
+    notes
+}
+
+/// Brings the copies of the ESP up to date ([`crate::esp_copies::sync`]) when
+/// the ESP `starts` its kernels: otherwise they may be what still does.
+fn copy_esp(
+    root: &Path,
+    boot: &BootSettings,
+    starts: bool,
+    report: &mut SyncReport
+) {
+    let config = boot.bootloader.as_ref();
+    if starts {
+        report
+            .warnings
+            .extend(crate::esp_copies::sync(root, config));
+    } else if config.is_some_and(|c| !c.esp_copies.is_empty()) {
+        report.warnings.push(
+            "the copies of the EFI system partition stay as they are, as the \
+             boot menu does not start"
+                .to_string()
+        );
+    }
 }
 
 /// The version of the boot setup [`regenerate_all_in`] writes: the
@@ -1665,7 +2680,7 @@ pub fn refresh_boot_setup(root: &Path) -> Option<Result<SyncReport>> {
         "{} Updating the boot setup to this version of Zoi...",
         "::".bold().blue()
     );
-    Some(regenerate_all_in(root, &configured_boot(root)))
+    Some(rebuild_all_in(root, &configured_boot(root)))
 }
 
 /// Brings Limine's own files up to its package
@@ -1700,20 +2715,115 @@ fn update_limine(
     }
 }
 
+/// Whether `bootloader`, with `boot`'s settings and the boot chain signed or
+/// not, starts unified kernel images rather than a kernel and initramfs.
+pub(crate) fn boots_images(
+    bootloader: &dyn crate::boot::BootloaderManager,
+    boot: &BootSettings,
+    signed: bool
+) -> bool {
+    let loader = crate::secure_boot::Loader::from_name(bootloader.name());
+    (bootloader_wants_uki(boot.bootloader.as_ref())
+        || (signed && loader.boots_ukis()))
+        && bootloader.uki_dir().is_some()
+}
+
+/// The bootloader of the system under `root` when it starts unified kernel
+/// images.
+fn uki_bootloader(
+    root: &Path,
+    boot: &BootSettings
+) -> Option<Box<dyn crate::boot::BootloaderManager>> {
+    let bootloader =
+        crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())
+            .ok()?;
+    let signed =
+        crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref())
+            .sign;
+    boots_images(bootloader.as_ref(), boot, signed).then_some(bootloader)
+}
+
+/// The boot entries of `menu` with the command line `cmdline`: of the
+/// kernels with an initramfs.
+///
+/// # Errors
+///
+/// Returns an error if there are none: a boot menu without a kernel is never
+/// written.
+fn boot_entries(
+    menu: &[KernelImage],
+    cmdline: &str
+) -> Result<Vec<crate::boot::BootEntry>> {
+    let entries: Vec<crate::boot::BootEntry> = menu
+        .iter()
+        .filter_map(|k| crate::boot::BootEntry::from_kernel(k, cmdline).ok())
+        .collect();
+    if entries.is_empty() {
+        bail!(
+            "no kernel in /boot has its image and an initramfs, so the boot \
+             menu stays as it is"
+        );
+    }
+    Ok(entries)
+}
+
+/// Makes the boot menu list the kernels of `menu` with the files there are:
+/// no unified kernel image is built. Images of other kernels are deleted
+/// once the menu is written.
+fn list_kernels(
+    root: &Path,
+    bootloader: &dyn crate::boot::BootloaderManager,
+    boot: &BootSettings,
+    menu: &[KernelImage]
+) -> Result<()> {
+    let signed =
+        crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref())
+            .sign;
+    let secure = signed
+        && crate::secure_boot::Loader::from_name(bootloader.name())
+            .boots_ukis();
+    let versions: Vec<String> =
+        menu.iter().map(|k| k.version.clone()).collect();
+    let dir = bootloader.uki_dir();
+    let mut images = Vec::new();
+    if let Some(dir) = &dir
+        && boots_images(bootloader, boot, signed)
+    {
+        images.clone_from(&versions);
+        images.retain(|version| crate::uki::has_image(dir, version));
+    }
+    if secure || (!images.is_empty() && images.len() == menu.len()) {
+        if images.is_empty() {
+            bail!(
+                "there is no unified kernel image of a kernel that stays, so \
+                 the boot menu stays as it is"
+            );
+        }
+        bootloader.install_uki_entries(&images)?;
+    } else {
+        bootloader.install_entries(&boot_entries(menu, &boot.cmdline)?)?;
+    }
+    if let Some(dir) = &dir {
+        crate::uki::prune_ukis(dir, &versions)?;
+    }
+    Ok(())
+}
+
 /// Writes the boot menu of `menu` (the bootable kernels) into
 /// `bootloader`: a unified kernel image per kernel when the configuration
 /// asks for them or when they are signed with `signing` for Secure Boot
 /// (systemd-boot and GRUB), else an entry per kernel. Failures go into
-/// `report` (as errors when `required`, Secure Boot needing the images).
-fn write_menu(
+/// `report`. Images of kernels not in `menu` are deleted once the new menu
+/// is there, unless `keep_images`. Returns whether it is.
+pub(crate) fn write_menu(
     root: &Path,
     bootloader: &dyn crate::boot::BootloaderManager,
     menu: &[KernelImage],
     boot: &BootSettings,
     signing: Option<&crate::secure_boot::SigningKey>,
-    required: bool,
+    keep_images: bool,
     report: &mut SyncReport
-) {
+) -> bool {
     let cmdline = boot.cmdline.as_str();
     report.bootloader = Some(bootloader.name().to_string());
     let configured = bootloader_wants_uki(boot.bootloader.as_ref());
@@ -1737,82 +2847,130 @@ fn write_menu(
             bootloader.name()
         ));
     }
-    let ukis = match uki_dir.as_deref().filter(|_| wants_uki) {
-        Some(dir) => {
-            match crate::uki::build_ukis(
-                root,
-                menu,
-                cmdline,
-                dir,
-                signing,
-                bootloader.boot_tries()
-            ) {
-                Ok(built) => Some(built),
-                Err(e) => {
-                    report.errors.push(if required {
-                        format!(
-                            "Failed to build the signed unified kernel images \
-                             ({e:#}): under Secure Boot the kernels cannot \
-                             boot without them"
-                        )
-                    } else {
-                        format!(
-                            "Failed to build the unified kernel images \
-                             ({e:#}); writing boot entries instead"
-                        )
-                    });
-                    None
-                }
+    let mut images = None;
+    if let Some(dir) = uki_dir.as_deref().filter(|_| wants_uki) {
+        let built = crate::uki::build_ukis(
+            root,
+            menu,
+            cmdline,
+            dir,
+            signing,
+            bootloader.boot_tries()
+        )
+        .and_then(|built| {
+            if built.is_empty() {
+                bail!("no kernel has an initramfs");
             }
+            Ok(built)
+        });
+        match built {
+            Ok(built) => images = Some(built),
+            Err(e) if secure => {
+                report.errors.push(format!(
+                    "Failed to build the signed unified kernel images \
+                     ({e:#}): the boot menu and the images there stay as they \
+                     are, as the kernels do not boot verified without them"
+                ));
+                return false;
+            }
+            Err(e) => report.errors.push(format!(
+                "Failed to build the unified kernel images ({e:#}); writing \
+                 boot entries instead"
+            ))
         }
-        None => None
-    };
-    // Only Zoi's images of kernels still there stay (none when they are
-    // turned off).
-    if let Some(dir) = &uki_dir
-        && let Err(e) =
-            crate::uki::prune_ukis(dir, ukis.as_deref().unwrap_or_default())
-    {
-        report
-            .warnings
-            .push(format!("Failed to remove old unified kernel images: {e}"));
     }
-    if let Some(built) = ukis {
+    let complete =
+        !keep_images && (!wants_uki || uki_dir.is_none() || images.is_some());
+    let installed = if let Some(built) = images {
         // Each kernel is listed once: by its image.
-        if let Err(e) = bootloader.install_uki_entries(&built) {
-            report.errors.push(format!(
-                "Failed to list the unified kernel images in the boot menu: \
-                 {e:#}"
-            ));
-        }
-        report.boot_entries = built;
+        bootloader
+            .install_uki_entries(&built)
+            .map(|()| built)
+            .context(
+                "Failed to list the unified kernel images in the boot menu"
+            )
     } else {
-        let entries: Vec<crate::boot::BootEntry> = menu
-            .iter()
-            .filter_map(|k| {
-                crate::boot::BootEntry::from_kernel(k, cmdline).ok()
-            })
-            .collect();
-
-        match bootloader.install_entries(&entries) {
-            Ok(installed) => report.boot_entries = installed,
-            Err(e) => report
-                .errors
-                .push(format!("Failed to write boot entries: {e:#}"))
+        boot_entries(menu, cmdline)
+            .and_then(|entries| bootloader.install_entries(&entries))
+            .context("Failed to write boot entries")
+    };
+    match installed {
+        Ok(installed) => report.boot_entries = installed,
+        Err(e) => {
+            report.errors.push(format!("{e:#}"));
+            return false;
         }
     }
-    // The snapshots' entries boot kernels by version: one that was just
-    // removed takes its entries with it.
-    if root == Path::new("/") {
-        let runner = crate::snapshot::SystemRunner;
-        if let Ok(snapshots) = crate::snapshot::SnapshotManager::detect(&runner)
-            && let Err(e) = snapshots.sync_boot_entries()
-        {
+    // Only Zoi's images of kernels still there stay (none when they are
+    // turned off). After a failed build they are all left: they may be what
+    // still boots.
+    if let Some(dir) = uki_dir.filter(|_| complete) {
+        let keep: Vec<String> = if wants_uki {
+            menu.iter().map(|k| k.version.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        if let Err(e) = crate::uki::prune_ukis(&dir, &keep) {
             report.warnings.push(format!(
-                "Failed to write the snapshots' boot entries: {e}"
+                "Failed to remove old unified kernel images: {e}"
             ));
         }
     }
+    if let Some(problem) = sync_snapshot_entries(root) {
+        report.warnings.push(problem);
+    }
+    true
+}
+
+/// Writes the snapshots' boot entries of the running system again: they boot
+/// kernels by version, so one that was just removed takes its entries with
+/// it. Returns what went wrong.
+fn sync_snapshot_entries(root: &Path) -> Option<String> {
+    if root != Path::new("/") {
+        return None;
+    }
+    let runner = crate::snapshot::SystemRunner;
+    let snapshots = crate::snapshot::SnapshotManager::detect(&runner).ok()?;
+    snapshots
+        .write_boot_entries()
+        .err()
+        .map(|e| format!("Failed to write the snapshots' boot entries: {e:#}"))
+}
+
+/// Makes `menu` the boot menu of the system under `root`, with `boot`, its
+/// settings: [`regenerate_all_in`]'s last step, for kernels that are ready.
+/// A rollback lists those the restored root can use with it.
+///
+/// # Errors
+///
+/// Returns an error if `boot` has a problem, there is no bootloader, or its
+/// signing key cannot be read. Entries that could not be written are in the
+/// report's errors, and the menu is then as before.
+pub fn write_menu_of(
+    root: &Path,
+    boot: &BootSettings,
+    menu: &[KernelImage]
+) -> Result<SyncReport> {
+    if let Some(problem) = &boot.problem {
+        bail!("{problem}");
+    }
+    let mut report = SyncReport::default();
+    let signing =
+        crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref())
+            .signing_key()?
+            .cloned();
+    let bootloader =
+        crate::boot::detect_bootloader_in(root, boot.bootloader.as_ref())?;
+    write_menu(
+        root,
+        bootloader.as_ref(),
+        menu,
+        boot,
+        signing.as_ref(),
+        false,
+        &mut report
+    );
+    Ok(report)
 }
 
 /// Signs the boot chain of the system under `root` (with `boot`, its
@@ -1908,7 +3066,7 @@ fn sign_boot_chain_with(
 /// Returns an error when signing is required but there is no key, or no
 /// step could be completed.
 pub fn resign_all_in(root: &Path) -> Result<SyncReport> {
-    let boot = configured_boot(root);
+    let boot = menu_settings(root)?;
     let policy =
         crate::secure_boot::Policy::for_root(root, boot.secure_boot.as_ref());
     if policy.signing_key()?.is_none() {
@@ -1919,12 +3077,54 @@ pub fn resign_all_in(root: &Path) -> Result<SyncReport> {
             policy.source.label()
         );
     }
-    regenerate_all_in(root, &boot)
+    rebuild_all_in(root, &boot)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_enters_a_root_without_bubblewrap() {
+        let command = chroot_command(
+            Path::new("/mnt"),
+            Path::new("/usr/bin/grub-mkconfig"),
+            &["-o".to_string(), "/boot/grub/grub.cfg".to_string()],
+            &std::collections::HashMap::from([(
+                "PATH".to_string(),
+                "/usr/bin".to_string()
+            )])
+        );
+        let args: Vec<_> = command.get_args().skip(5).collect();
+        assert_eq!(
+            args,
+            [
+                "/mnt",
+                "/usr/bin/grub-mkconfig",
+                "-o",
+                "/boot/grub/grub.cfg"
+            ]
+        );
+        assert_eq!(command.get_program(), "unshare");
+        assert_eq!(command.get_envs().count(), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_tools_outlive_the_terminal() {
+        let mut cat = Command::new("cat");
+        cat.arg("/proc/self/status");
+        let output = outlive_terminal(&mut cat).output().expect("cat runs");
+        let status = String::from_utf8_lossy(&output.stdout);
+        let ignored = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigIgn:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .expect("the ignored signals");
+        // SIGHUP and SIGINT are signals 1 and 2.
+        assert_eq!(ignored & 0b11, 0b11);
+    }
 
     fn temp_root() -> tempfile::TempDir {
         tempfile::tempdir().expect("temp dir")
@@ -2278,6 +3478,486 @@ mod tests {
     }
 
     #[test]
+    fn a_version_is_not_found_inside_another() {
+        assert!(names_version("vmlinuz-6.1.1", "6.1.1"));
+        assert!(names_version("initramfs-6.1.1-fallback.img", "6.1.1"));
+        assert!(!names_version("vmlinuz-6.1.10", "6.1.1"));
+        assert!(!names_version("vmlinuz-16.1.1", "6.1.1"));
+
+        // A retained 6.1.1 beside an installed 6.1.10.
+        let root = seeded_root("6.1.10", "vmlinuz-6.1.10");
+        fs::create_dir_all(root.path().join(MODULES_DIR).join("6.1.1"))
+            .expect("tree");
+        assert_eq!(find_kernel_image(root.path(), "6.1.1"), None);
+        assert!(find_kernel_image(root.path(), "6.1.10").is_some());
+    }
+
+    /// An x86 kernel image whose header names `version`.
+    fn bz_image(version: &str) -> Vec<u8> {
+        let mut image = vec![0_u8; 0x300];
+        let mut put = |at: usize, bytes: &[u8]| {
+            image
+                .get_mut(at..at + bytes.len())
+                .expect("in the image")
+                .copy_from_slice(bytes);
+        };
+        put(0x202, b"HdrS");
+        put(0x20e, &0x40_u16.to_le_bytes());
+        put(0x240, format!("{version} (builder) #1").as_bytes());
+        image
+    }
+
+    #[test]
+    fn an_image_of_another_version_is_not_taken() {
+        // A restored root with 6.12's modules, and a `/boot` that was
+        // updated to 6.13 since.
+        let root = seeded_root("6.12.1", "vmlinuz-linux");
+        let modules = root.path().join(MODULES_DIR).join("6.12.1");
+        fs::write(modules.join("pkgbase"), "linux\n").expect("pkgbase");
+        let image = root.path().join("boot/vmlinuz-linux");
+        fs::write(&image, bz_image("6.13.0")).expect("image");
+        assert_eq!(find_kernel_image(root.path(), "6.12.1"), None);
+        fs::write(&image, bz_image("6.12.1")).expect("image");
+        assert_eq!(find_kernel_image(root.path(), "6.12.1"), Some(image));
+    }
+
+    #[test]
+    fn generators_are_told_the_kernel_and_the_file() {
+        let args = |tool, generic| {
+            initramfs_args(tool, "6.12.1", Path::new("/boot/i.img"), generic)
+                .join(" ")
+        };
+        assert_eq!(
+            args(InitramfsTool::Dracut, false),
+            "--force --kver 6.12.1 /boot/i.img"
+        );
+        assert_eq!(
+            args(InitramfsTool::Dracut, true),
+            "--force --kver 6.12.1 /boot/i.img --no-hostonly"
+        );
+        assert_eq!(
+            args(InitramfsTool::Mkinitcpio, false),
+            "-k 6.12.1 -g /boot/i.img"
+        );
+        assert_eq!(
+            args(InitramfsTool::Booster, true),
+            "build --force --kernel-version 6.12.1 --universal /boot/i.img"
+        );
+    }
+
+    #[test]
+    fn another_distribution_keeps_its_boot_files() {
+        assert!(!manages_boot(true, false));
+        assert!(manages_boot(true, true));
+        assert!(manages_boot(false, false), "a system being built");
+        assert_eq!(
+            touched_module_trees(&[
+                "${usrroot}/usr/lib/modules/6.12.1/extra/a.ko".to_string(),
+                "/usr/lib/modules/6.12.1/extra/b.ko".to_string(),
+                "/usr/lib/firmware/x.bin".to_string()
+            ]),
+            ["6.12.1"]
+        );
+    }
+
+    #[test]
+    fn space_is_checked_with_a_margin() {
+        let dir = Path::new("/boot");
+        assert!(fits(dir, 100, 100 + SPACE_MARGIN).is_ok());
+        let error = fits(dir, 100, 99 + SPACE_MARGIN).expect_err("full");
+        assert!(error.to_string().contains("zoi system kernel prune"));
+    }
+
+    /// A retained kernel `version`.
+    fn retained(version: &str) -> RetainedKernel {
+        RetainedKernel {
+            version: version.to_string(),
+            image: PathBuf::new(),
+            initrd: None,
+            modules: None,
+            retained_at: 0
+        }
+    }
+
+    #[test]
+    fn the_running_kernel_is_never_a_victim() {
+        let kernels = [retained("6.1"), retained("6.2"), retained("6.3")];
+        assert_eq!(retention_victims(&kernels, 3, &None), ["6.1"]);
+        let running = Some("6.1".to_string());
+        assert_eq!(retention_victims(&kernels, 3, &running), ["6.2"]);
+        assert_eq!(retention_victims(&kernels, 1, &running), ["6.2", "6.3"]);
+        assert_eq!(
+            retention_victims(&kernels, 4, &running),
+            [] as [std::string::String; 0]
+        );
+    }
+
+    /// A bootable kernel `version`, with an initramfs if `complete`.
+    fn bootable(version: &str, complete: bool) -> KernelImage {
+        KernelImage {
+            version: version.to_string(),
+            image: PathBuf::from("/boot/vmlinuz"),
+            initrd: complete.then(|| PathBuf::from("/boot/initramfs.img")),
+            modules: None
+        }
+    }
+
+    #[test]
+    fn a_kernel_known_to_boot_is_never_pruned() {
+        let kernels = [bootable("6.1", true), bootable("6.2", true)];
+        assert!(check_prunable("6.1", Some("6.1"), &kernels).is_err());
+        assert!(check_prunable("6.1", Some("6.2"), &kernels).is_ok());
+        // Started from elsewhere, or with a kernel that is gone: which of
+        // these boots is unknown.
+        assert!(check_prunable("6.1", Some("6.0"), &kernels).is_err());
+        let broken = [bootable("6.1", true), bootable("6.2", false)];
+        assert!(check_prunable("6.1", Some("6.2"), &broken).is_err());
+        assert!(check_prunable("6.1", None, &broken).is_err());
+        assert!(check_prunable("6.1", None, &kernels).is_ok());
+    }
+
+    #[test]
+    fn pruning_takes_a_kept_kernel_out_of_the_menu() {
+        let root = root_with_kernel("6.11.0");
+        fs::create_dir_all(root.path().join("boot/loader/entries"))
+            .expect("systemd-boot");
+        retain_current_kernels_in(root.path(), 3).expect("retain");
+        upgrade(root.path(), "6.11.0", "6.12.0");
+        settle_retained_kernels(root.path()).expect("settle");
+
+        assert!(prune_kernel(root.path(), "6.12.0").is_err(), "installed");
+        assert!(prune_kernel(root.path(), "6.10.0").is_err(), "unknown");
+        prune_kernel(root.path(), "6.11.0").expect("prune");
+        assert_eq!(retained_kernels(root.path()).len(), 0);
+        let names = entry_names(root.path());
+        assert_eq!(names, ["zoios-6.12.0+3.conf"]);
+    }
+
+    /// The copies may be what still starts when the menu does not.
+    #[test]
+    fn a_menu_that_does_not_start_is_not_copied() {
+        let root = root_with_kernel("6.12.0");
+        let entries = root.path().join("boot/loader/entries");
+        fs::create_dir_all(&entries).expect("systemd-boot");
+        let mut boot = BootSettings::default();
+        assert_eq!(copy_checked_esp(root.path(), &boot), Vec::<String>::new());
+
+        boot.bootloader = Some(crate::config::BootloaderConfig {
+            boot_type: "systemd-boot".to_string(),
+            esp_copies: vec!["/dev/null".to_string()],
+            ..Default::default()
+        });
+        // It lists no kernel.
+        let kept = |notes: &[String]| {
+            notes.iter().any(|note| note.contains("stay as they are"))
+        };
+        let notes = copy_checked_esp(root.path(), &boot);
+        assert!(kept(&notes), "{notes:?}");
+
+        fs::write(
+            entries.join("zoios-6.12.0.conf"),
+            "title ZoiOS\nversion 6.12.0\nlinux /vmlinuz-6.12.0\n"
+        )
+        .expect("entry");
+        let notes = copy_checked_esp(root.path(), &boot);
+        assert!(!kept(&notes), "{notes:?}");
+        // The copy was tried, without a mounted partition to copy.
+        assert!(
+            notes.iter().any(|note| note.contains("not mounted")),
+            "{notes:?}"
+        );
+    }
+
+    /// The names of the systemd-boot entries in `root`.
+    fn entry_names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            fs::read_dir(root.join("boot/loader/entries"))
+                .expect("entries")
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_menu_starts_the_copies_during_an_upgrade() {
+        let root = root_with_kernel("6.11.0");
+        retain_current_kernels_in(root.path(), 3).expect("retain");
+        let menu = menu_of_copies(root.path(), &[]).expect("menu");
+        let only = menu.first().expect("one kernel");
+        let copies = root.path().join(RETAINED_BOOT_DIR);
+        assert!(only.image.starts_with(&copies), "{only:?}");
+        assert!(
+            only.initrd.as_ref().is_some_and(|i| i.starts_with(&copies)),
+            "{only:?}"
+        );
+    }
+
+    #[test]
+    fn kernels_without_modules_are_not_offered() {
+        // Rolled back from 6.13, which stays in /boot for the snapshot of
+        // the replaced root.
+        let root = root_with_kernel("6.12.1");
+        let order = |version: &str| {
+            let tree = root.path().join(MODULES_DIR).join(version);
+            fs::create_dir_all(&tree).expect("tree");
+            fs::write(tree.join("modules.order"), "").expect("modules");
+        };
+        let newer = root.path().join(RETAINED_BOOT_DIR).join("6.13.0");
+        fs::create_dir_all(&newer).expect("dir");
+        fs::write(newer.join("vmlinuz"), "k").expect("image");
+        fs::write(newer.join("initramfs.img"), "i").expect("initramfs");
+        let versions = || {
+            menu_of_copies(root.path(), &[])
+                .expect("menu")
+                .into_iter()
+                .map(|k| k.version)
+                .collect::<Vec<_>>()
+        };
+        order("6.12.1");
+        assert_eq!(versions(), ["6.12.1"]);
+        order("6.13.0");
+        assert_eq!(versions(), ["6.12.1", "6.13.0"]);
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_nothing_behind() {
+        let root = root_with_kernel("6.11.0");
+        let mut kernel = discover_kernels(root.path())
+            .expect("kernels")
+            .pop()
+            .expect("one");
+        kernel.initrd = Some(root.path().join("boot/missing.img"));
+        let dir = retained_boot_dir(root.path(), "6.11.0");
+        let partial = root.path().join("boot/zoi-retained/6.11.0.zoi-new");
+        assert!(copy_boot_files(&kernel, &partial, &dir).is_err());
+        assert!(!dir.exists());
+        // What it copied so far is no kernel, and the next copy removes it.
+        assert_eq!(retained_kernels(root.path()).len(), 0);
+        retain_current_kernels_in(root.path(), 3).expect("retain");
+        assert!(!partial.exists());
+        assert_eq!(retained_kernels(root.path()).len(), 1);
+    }
+
+    /// A program `name` in `root` that cannot run there.
+    #[cfg(unix)]
+    fn broken_program(root: &Path, name: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = root.join("usr/bin").join(name);
+        fs::create_dir_all(root.join("usr/bin")).expect("dir");
+        fs::write(&path, "#!/nonexistent\n").expect("program");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+    }
+
+    /// A policy that signs with `key`, or needs a key it does not have.
+    #[cfg(unix)]
+    fn policy(sign: bool) -> crate::secure_boot::Policy {
+        crate::secure_boot::Policy {
+            state: crate::secure_boot::SecureBootState::Disabled,
+            source: crate::secure_boot::KeySource::Sbctl,
+            key: None,
+            sign,
+            enforced: sign,
+            required: sign
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_kernel_without_its_initramfs_is_left_out_of_the_menu() {
+        // `linux` was upgraded from 6.11 to 6.12, and dracut fails: the
+        // initramfs in /boot is still 6.11's.
+        let root = root_with_kernel("6.11.0");
+        let boot = root.path().join(BOOT_DIR);
+        retain_current_kernels_in(root.path(), 3).expect("retain");
+        fs::remove_dir_all(root.path().join(MODULES_DIR).join("6.11.0"))
+            .expect("old tree");
+        fs::remove_file(boot.join("vmlinuz-6.11.0")).expect("old image");
+        fs::remove_file(boot.join("initramfs-6.11.0.img")).expect("initramfs");
+        let tree = root.path().join(MODULES_DIR).join("6.12.0");
+        fs::create_dir_all(&tree).expect("tree");
+        fs::write(tree.join("pkgbase"), "linux\n").expect("pkgbase");
+        fs::write(tree.join("vmlinuz"), "new").expect("shipped");
+        fs::write(boot.join("vmlinuz-linux"), "old").expect("image");
+        fs::write(boot.join("initramfs-linux.img"), "old").expect("initramfs");
+        fs::create_dir_all(boot.join("loader/entries")).expect("menu");
+        broken_program(root.path(), "dracut");
+
+        let report = regenerate_with(
+            root.path(),
+            &BootSettings::default(),
+            &policy(false)
+        )
+        .expect("runs");
+        assert!(
+            report.errors.iter().any(|e| e.contains("6.12.0")),
+            "{report:?}"
+        );
+        assert_eq!(report.boot_entries, ["6.11.0"]);
+        assert_eq!(entry_names(root.path()), ["zoios-6.11.0+3.conf"]);
+        // Neither file changed, and nothing half-written stays.
+        for file in ["vmlinuz-linux", "initramfs-linux.img"] {
+            assert_eq!(
+                fs::read_to_string(boot.join(file)).expect("kept"),
+                "old"
+            );
+        }
+        assert!(!boot.join(".vmlinuz-linux.zoi-new").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_image_build_keeps_the_images_there() {
+        let root = root_with_kernel("6.11.0");
+        let images = root.path().join("boot/EFI/Linux");
+        fs::create_dir_all(&images).expect("images");
+        fs::create_dir_all(root.path().join("boot/loader/entries"))
+            .expect("menu");
+        fs::write(images.join("zoios-6.10.0.efi"), "works").expect("image");
+        broken_program(root.path(), "ukify");
+        let boot = BootSettings {
+            bootloader: Some(crate::config::BootloaderConfig {
+                boot_type: "systemd-boot".to_string(),
+                uki: true,
+                ..Default::default()
+            }),
+            ..BootSettings::default()
+        };
+        let menu = all_bootable_kernels(root.path()).expect("kernels");
+        let bootloader = crate::boot::detect_bootloader_in(
+            root.path(),
+            boot.bootloader.as_ref()
+        )
+        .expect("systemd-boot");
+        let write = |signing: Option<&crate::secure_boot::SigningKey>| {
+            let mut report = SyncReport::default();
+            let written = write_menu(
+                root.path(),
+                bootloader.as_ref(),
+                &menu,
+                &boot,
+                signing,
+                false,
+                &mut report
+            );
+            assert!(!report.errors.is_empty(), "{report:?}");
+            assert!(images.join("zoios-6.10.0.efi").is_file());
+            written
+        };
+        // With Secure Boot nothing else would start: the menu stays.
+        let key = crate::secure_boot::SigningKey {
+            key: "/k/db.key".into(),
+            cert: "/k/db.pem".into()
+        };
+        assert!(!write(Some(&key)));
+        assert_eq!(entry_names(root.path()), Vec::<String>::new());
+        // Without, the kernel gets a usual entry.
+        assert!(write(None));
+        assert_eq!(entry_names(root.path()), ["zoios-6.11.0+3.conf"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn without_a_key_or_settings_the_boot_files_stay() {
+        let root = root_with_kernel("6.11.0");
+        let images = root.path().join("boot/EFI/Linux");
+        fs::create_dir_all(&images).expect("images");
+        fs::create_dir_all(root.path().join("boot/loader/entries"))
+            .expect("menu");
+        let image = images.join("zoios-6.11.0.efi");
+        fs::write(&image, "signed").expect("image");
+        let unknown = BootSettings::unknown("broken");
+        for (boot, policy) in [
+            (&BootSettings::default(), policy(true)),
+            (&unknown, policy(false))
+        ] {
+            let report =
+                regenerate_with(root.path(), boot, &policy).expect("runs");
+            assert!(
+                report.errors.iter().any(|e| e.contains("stay as they are")),
+                "{report:?}"
+            );
+            assert_eq!(report.initramfs_rebuilt, Vec::<String>::new());
+            assert_eq!(fs::read_to_string(&image).expect("kept"), "signed");
+            assert_eq!(entry_names(root.path()), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_signed_limine_menu_starts_copies_while_files_are_replaced() {
+        let root = root_with_kernel("6.11.0");
+        let config = root.path().join("boot/limine/limine.conf");
+        fs::create_dir_all(config.parent().expect("parent")).expect("dir");
+        fs::write(&config, "timeout: 5\n").expect("limine.conf");
+        let keys = root.path().join("var/lib/sbctl/keys/db");
+        fs::create_dir_all(&keys).expect("keys");
+        fs::write(keys.join("db.key"), "key").expect("key");
+        fs::write(keys.join("db.pem"), "certificate").expect("certificate");
+        let boot = BootSettings::default();
+        let read = || fs::read_to_string(&config).expect("limine.conf");
+
+        protect_signed_menu(root.path(), &boot, &[]).expect("nothing to do");
+        assert_eq!(read(), "timeout: 5\n");
+        protect_signed_menu(root.path(), &boot, &["6.11.0"]).expect("menu");
+        assert!(read().contains("zoi-retained/6.11.0/initramfs.img#"));
+
+        // The menu written for the new file fails: this one still works.
+        fs::write(root.path().join("boot/initramfs-6.11.0.img"), "new")
+            .expect("rebuild");
+        assert_eq!(
+            crate::menu_check::problems(root.path(), &boot, true),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn entries_with_a_root_need_a_readable_configuration() {
+        let root = temp_root();
+        assert_eq!(configured_boot(root.path()).problem, None);
+        let entries = root.path().join("boot/loader/entries");
+        fs::create_dir_all(&entries).expect("entries");
+        fs::write(
+            entries.join("zoios-6.12.1.conf"),
+            "linux /vmlinuz\noptions root=UUID=1 rw\n"
+        )
+        .expect("entry");
+        assert!(configured_boot(root.path()).problem.is_some());
+        assert!(menu_settings(root.path()).is_err());
+
+        let lua = root.path().join("etc/zoi/system.lua");
+        fs::create_dir_all(lua.parent().expect("parent")).expect("dir");
+        fs::write(&lua, "system({ kernel_params = \"root=UUID=1\"")
+            .expect("system.lua");
+        let broken = configured_boot(root.path());
+        assert!(broken.problem.is_some(), "{broken:?}");
+        assert_eq!(broken.cmdline, "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_snapshots_initramfs_is_kept_until_the_snapshot_goes() {
+        let root = root_with_kernel("6.11.0");
+        let initrd = root.path().join("boot/initramfs-6.11.0.img");
+        assert_eq!(snapshot_initramfs(root.path(), "6.11.0"), None);
+        keep_snapshot_initramfs(root.path(), "6.11.0", &initrd);
+        // A later one does not replace what the snapshot was taken with.
+        fs::write(&initrd, "rebuilt").expect("rebuild");
+        keep_snapshot_initramfs(root.path(), "6.11.0", &initrd);
+        let kept =
+            snapshot_initramfs(root.path(), "6.11.0").expect("kept copy");
+        assert_eq!(fs::read_to_string(&kept).expect("read"), "initrd");
+
+        let used = BTreeSet::from(["6.11.0".to_string()]);
+        prune_snapshot_initramfs(root.path(), &used);
+        assert!(kept.is_file());
+        prune_snapshot_initramfs(root.path(), &BTreeSet::new());
+        assert!(!kept.exists());
+    }
+
+    #[test]
     fn retention_copies_kernel_image_initramfs_and_modules() {
         let root = root_with_kernel("6.11.0");
 
@@ -2361,6 +4041,74 @@ mod tests {
         assert_eq!(old.modules.as_deref(), Some(tree.as_path()));
     }
 
+    /// No package owns `depmod`'s files, so they outlive the upgrade, and a
+    /// `depmod` meanwhile finds no modules there.
+    #[test]
+    fn a_restored_tree_has_the_index_of_its_modules() {
+        let root = root_with_kernel("6.11.0");
+        let tree = root.path().join(MODULES_DIR).join("6.11.0");
+        fs::write(tree.join("modules.dep"), "kernel.ko:").expect("index");
+        retain_current_kernels_in(root.path(), 3).expect("retain");
+        upgrade(root.path(), "6.11.0", "6.12.0");
+        fs::create_dir_all(&tree).expect("what is left of the tree");
+        fs::write(tree.join("modules.dep"), "").expect("an empty index");
+
+        settle_retained_kernels(root.path()).expect("settle");
+        assert!(tree.join("kernel.ko").is_file(), "modules restored");
+        assert_eq!(
+            fs::read_to_string(tree.join("modules.dep")).expect("index"),
+            "kernel.ko:"
+        );
+    }
+
+    #[test]
+    fn a_kept_kernel_has_its_modules_at_every_moment() {
+        let root = root_with_kernel("6.11.0");
+        let tree = root.path().join(MODULES_DIR).join("6.11.0");
+        fs::write(tree.join("pkgbase"), "linux\n").expect("pkgbase");
+        retain_current_kernels_in(root.path(), 3).expect("retain");
+        assert!(
+            root.path()
+                .join(RETENTION_DIR)
+                .join("6.11.0/modules")
+                .is_dir()
+        );
+
+        // The upgrade leaves the modules (`zoi-install`'s `stale_files`), and
+        // power goes while they are replaced by the staged ones: the next
+        // start goes on.
+        for file in ["vmlinuz-6.11.0", "initramfs-6.11.0.img"] {
+            fs::remove_file(root.path().join(BOOT_DIR).join(file))
+                .expect("the old package's");
+        }
+        fs::remove_file(tree.join("pkgbase")).expect("the old package's");
+        fs::write(tree.join(RETAINED_MARKER), "").expect("marker");
+        let settled = settle_retained_kernels(root.path()).expect("settle");
+        assert_eq!(settled, ["6.11.0"]);
+        assert!(tree.join("kernel.ko").is_file());
+        assert!(is_restored_tree(&tree));
+    }
+
+    #[test]
+    fn a_kernel_is_not_updated_without_a_menu_for_it() {
+        let root = root_with_kernel("6.11.0");
+        let check = || {
+            let boot = configured_boot(root.path());
+            check_menu_can_be_written(root.path(), &boot)
+        };
+        let lua = root.path().join("etc/zoi/system.lua");
+        fs::create_dir_all(lua.parent().expect("parent")).expect("dir");
+        fs::write(&lua, "system({ kernel_params = ").expect("system.lua");
+        // As in a container, which nothing boots.
+        check().expect("no bootloader");
+        fs::create_dir_all(root.path().join("boot/loader/entries"))
+            .expect("systemd-boot");
+        let error = check().expect_err("a broken system.lua");
+        assert!(error.to_string().contains("Nothing was changed"), "{error}");
+        fs::write(&lua, "system({})").expect("system.lua");
+        check().expect("readable");
+    }
+
     #[test]
     fn pruning_a_retained_kernel_removes_its_restored_tree() {
         let root = root_with_kernel("6.10.0");
@@ -2382,56 +4130,26 @@ mod tests {
     }
 
     #[test]
-    fn images_retained_by_an_older_zoi_move_to_boot() {
-        let root = temp_root();
-        let stage = root.path().join(RETENTION_DIR).join("6.9.0");
-        fs::create_dir_all(&stage).expect("stage");
-        fs::write(stage.join("vmlinuz"), "k").expect("image");
-        fs::write(stage.join("initramfs"), "i").expect("initramfs");
-        write_retention_index(
-            root.path(),
-            &[RetainedKernel {
-                version: "6.9.0".to_string(),
-                image: stage.join("vmlinuz"),
-                initrd: Some(stage.join("initramfs")),
-                modules: None,
-                retained_at: 0
-            }]
-        )
-        .expect("index");
-        // Still bootable before it moves.
-        let before = all_bootable_kernels(root.path()).expect("bootable");
-        assert_eq!(before.len(), 1);
-
-        settle_retained_kernels(root.path()).expect("settle");
-        let boot = root.path().join(RETAINED_BOOT_DIR).join("6.9.0");
-        assert!(boot.join("vmlinuz").is_file());
-        assert!(boot.join("initramfs.img").is_file());
-        let after = all_bootable_kernels(root.path()).expect("bootable");
-        let only = after.first().expect("one kernel");
-        assert!(only.image.starts_with(&boot), "{only:?}");
-    }
-
-    #[test]
-    fn shipped_kernel_images_are_copied_into_boot() {
+    fn a_shipped_image_is_not_taken_from_a_restored_tree() {
         let root = temp_root();
         let tree = root.path().join(MODULES_DIR).join("6.18.1-1");
         fs::create_dir_all(&tree).expect("tree");
         fs::write(tree.join("pkgbase"), "linux\n").expect("pkgbase");
         fs::write(tree.join("vmlinuz"), "new kernel").expect("image");
-        let versions = vec!["6.18.1-1".to_string()];
-        install_kernel_images(root.path(), &versions).expect("install");
-        let image = root.path().join("boot/vmlinuz-linux");
-        assert_eq!(fs::read_to_string(&image).expect("copied"), "new kernel");
-        // A tree retention restored is not installed again.
+        assert_eq!(
+            shipped_image(root.path(), "6.18.1-1"),
+            Some(tree.join("vmlinuz"))
+        );
+        assert!(
+            installed_image(root.path(), "6.18.1-1")
+                .ends_with("boot/vmlinuz-linux")
+        );
         fs::write(tree.join(RETAINED_MARKER), "").expect("marker");
-        fs::write(tree.join("vmlinuz"), "old kernel").expect("old");
-        install_kernel_images(root.path(), &versions).expect("skip");
-        assert_eq!(fs::read_to_string(&image).expect("kept"), "new kernel");
+        assert_eq!(shipped_image(root.path(), "6.18.1-1"), None);
     }
 
     #[test]
-    fn retention_index_is_readable_after_a_restart() {
+    fn retained_kernels_are_read_from_boot() {
         let root = root_with_kernel("6.11.0");
         retain_current_kernels_in(root.path(), 3).expect("retain");
 
@@ -2576,22 +4294,5 @@ mod tests {
         assert_eq!(only.version, "6.11.0");
         // The live entry must win, so it points at the real /boot path.
         assert!(only.image.to_string_lossy().contains("/boot/"));
-    }
-
-    #[test]
-    fn corrupt_retention_index_is_treated_as_empty() {
-        let root = root_with_kernel("6.11.0");
-        fs::create_dir_all(root.path().join(RETENTION_DIR))
-            .expect("create fixture directory");
-        fs::write(
-            root.path().join(RETENTION_DIR).join(RETENTION_INDEX),
-            "{ not json"
-        )
-        .expect("write fixture file");
-
-        // Must not panic, and must be recoverable by retaining again.
-        assert_eq!(retained_kernels(root.path()).len(), 0);
-        retain_current_kernels_in(root.path(), 3).expect("recover");
-        assert_eq!(retained_kernels(root.path()).len(), 1);
     }
 }

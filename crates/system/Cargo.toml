@@ -35,6 +35,8 @@ base64.workspace = true
 blake2.workspace = true
 hex.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
 [dev-dependencies]

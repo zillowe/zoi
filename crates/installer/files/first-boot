@@ -7,11 +7,27 @@ trap '' INT QUIT TSTP
 done_file=/var/lib/zoios-installer/first-user
 system="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-Linux}")"
 
-# Somebody made one already (over the network, say).
-if awk -F: '$3 >= 1000 && $3 < 60000 { found = 1 } END { exit !found }' /etc/passwd; then
-	mkdir -p "${done_file%/*}" && : >"$done_file"
-	exit 0
-fi
+# People's accounts in the files $1 (passwd) and $2 (shadow), one a line:
+# "ready" or, without a password, "unfinished", then the name and the home.
+accounts() {
+	awk -F: '
+		FNR == NR { hash[$1] = $2; next }
+		$3 >= 1000 && $3 < 60000 {
+			print (hash[$1] ~ /^[^!*]/ ? "ready" : "unfinished"), $1, $6
+		}
+	' "$2" "$1"
+}
+
+# Somebody made one already (over the network, say). One nobody can log in
+# as was left when the computer was turned off at the password question.
+unfinished=
+while read -r state user home; do
+	if [[ "$state" == ready || -s "$home/.ssh/authorized_keys" ]]; then
+		mkdir -p "${done_file%/*}" && : >"$done_file"
+		exit 0
+	fi
+	unfinished="$user"
+done < <(accounts /etc/passwd /etc/shadow)
 
 # No kernel or service messages over the questions.
 dmesg --console-off 2>/dev/null
@@ -19,7 +35,11 @@ kill -s RTMIN+21 1 2>/dev/null
 clear
 printf '\n  Welcome to %s\n\n  Make your user account to begin.\n\n' "$system"
 
-while :; do
+name="$unfinished"
+if [[ -n "$name" ]]; then
+	printf '  The user %s has no password yet.\n\n' "$name"
+fi
+while [[ -z "$unfinished" ]]; do
 	read -r -p "  User name: " name || { sleep 1; echo; continue; }
 	if [[ ! "$name" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
 		printf '  Lowercase letters, digits, _ and -, starting with a letter.\n\n'

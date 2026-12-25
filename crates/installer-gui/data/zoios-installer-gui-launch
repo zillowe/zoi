@@ -8,7 +8,9 @@
 # else pkexec, which asks through the desktop's polkit agent. Neither keeps
 # the session's environment, so the display variables are passed on
 # explicitly, and only those: root keeps its own HOME, so nothing is written
-# to the user's home.
+# to the user's home. ZOI, the zoi binary to run, is passed on too. The
+# password of a credentials file (ZOIOS_CREDS_DECRYPTION_KEY) is not: every
+# user could read it in the list of processes. The installer asks for it.
 #
 # ZOIOS_INSTALLER_GUI names the binary (default: zoios-installer-gui on PATH).
 set -euo pipefail
@@ -28,7 +30,7 @@ fi
 
 vars=()
 for name in WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_RUNTIME_DIR \
-    XDG_SESSION_TYPE XDG_CURRENT_DESKTOP LANG LC_ALL; do
+    XDG_SESSION_TYPE XDG_CURRENT_DESKTOP LANG LC_ALL ZOI; do
     if [ -n "${!name:-}" ]; then
         vars+=("$name=${!name}")
     fi
@@ -42,7 +44,9 @@ if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
     exec sudo -n env "${vars[@]}" "$gui" "$@"
 fi
 if command -v pkexec >/dev/null 2>&1; then
-    exec pkexec env "${vars[@]}" "$gui" "$@"
+    # In this folder, not root's home: a file named in the arguments may be
+    # relative to it.
+    exec pkexec --keep-cwd env "${vars[@]}" "$gui" "$@"
 fi
 echo "zoios-installer-gui-launch: neither passwordless sudo nor pkexec is available; run it as root." >&2
 exit 1

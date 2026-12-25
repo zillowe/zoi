@@ -49,7 +49,7 @@ pub fn missing(spec: &Compat) -> Vec<String> {
     let mut missing = Vec::new();
     let lib_dirs = library_dirs();
     for lib in &spec.libs {
-        if !lib_dirs.iter().any(|dir| dir.join(lib).exists()) {
+        if find_library(&lib_dirs, lib).is_none() {
             missing.push(format!("library {lib}"));
         }
     }
@@ -195,6 +195,55 @@ fn library_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// The ELF class (1: 32-bit, 2: 64-bit) and machine number of the programs
+/// this system runs natively; `None` on a system Zoi does not know them for.
+fn native_elf() -> Option<(u8, u16)> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some((2, 62)),
+        "x86" => Some((1, 3)),
+        "aarch64" => Some((2, 183)),
+        "arm" => Some((1, 40)),
+        "riscv64" => Some((2, 243)),
+        _ => None
+    }
+}
+
+/// Whether `path` is a library for another kind of processor, such as a
+/// 32-bit one in `/usr/lib` next to the 64-bit one in `/usr/lib64`: the
+/// dynamic linker passes over it. A file that is not ELF (a linker script)
+/// or cannot be read is not.
+fn is_foreign_library(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    let Some(native) = native_elf() else {
+        return false;
+    };
+    let mut header = [0u8; 20];
+    if std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_err()
+    {
+        return false;
+    }
+    let [0x7f, b'E', b'L', b'F', class, order, .., low, high] = header else {
+        return false;
+    };
+    let machine = if order == 2 {
+        u16::from_be_bytes([low, high])
+    } else {
+        u16::from_le_bytes([low, high])
+    };
+    (class, machine) != native
+}
+
+/// The library `name` a program of this system would load from `dirs`: the
+/// first copy that is for its processor.
+fn find_library(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.exists() && !is_foreign_library(path))
+}
+
 /// [`library_dirs`], read once per run.
 fn cached_library_dirs() -> &'static [PathBuf] {
     static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
@@ -205,10 +254,7 @@ fn cached_library_dirs() -> &'static [PathBuf] {
 /// (`libssl.so.3`) in its library directories.
 #[must_use]
 pub fn host_has_library(name: &str) -> bool {
-    !name.contains('/')
-        && cached_library_dirs()
-            .iter()
-            .any(|dir| dir.join(name).exists())
+    !name.contains('/') && find_library(cached_library_dirs(), name).is_some()
 }
 
 /// Whether the host has the pkg-config file of `name` (`zlib.pc`) in the
@@ -278,10 +324,7 @@ pub fn missing_library_versions(
         first.iter().cloned().chain(library_dirs()).collect();
     let mut missing = Vec::new();
     for (library, versions) in needs {
-        let Some(data) = dirs
-            .iter()
-            .map(|dir| dir.join(library))
-            .find(|path| path.exists())
+        let Some(data) = find_library(&dirs, library)
             .and_then(|path| std::fs::read(path).ok())
         else {
             continue;
@@ -682,7 +725,7 @@ pub fn run_compat_fn(
         args.set(
             "has_lib",
             lua.create_function(|_, name: String| {
-                Ok(library_dirs().iter().any(|dir| dir.join(&name).exists()))
+                Ok(find_library(&library_dirs(), &name).is_some())
             })?
         )?;
         args.set(
@@ -745,4 +788,49 @@ pub fn advice_for_graph(
         .map(|node| (display_name(node), advice_for_node(node)))
         .filter(|(_, lines)| !lines.is_empty())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The start of an ELF file of `class` for `machine`, little-endian.
+    fn elf(class: u8, machine: u16) -> Vec<u8> {
+        let mut header = b"\x7fELF".to_vec();
+        header.extend([class, 1]);
+        header.resize(18, 0);
+        header.extend(machine.to_le_bytes());
+        header.resize(64, 0);
+        header
+    }
+
+    /// A 32-bit library does not stand in for the 64-bit one, nor hides it.
+    #[test]
+    fn libraries_for_another_processor_are_passed_over() {
+        let Some((class, machine)) = native_elf() else {
+            return;
+        };
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = ["lib", "lib64"].map(|name| root.path().join(name));
+        for dir in &dirs {
+            std::fs::create_dir(dir).expect("mkdir");
+        }
+        let [foreign, native] = &dirs;
+        let write = |dir: &Path, name: &str, data: &[u8]| {
+            std::fs::write(dir.join(name), data).expect("write");
+        };
+        write(foreign, "liba.so.1", &elf(3 - class, machine));
+        write(foreign, "libb.so.1", &elf(class, machine + 1));
+        assert_eq!(find_library(&dirs, "liba.so.1"), None);
+        assert_eq!(find_library(&dirs, "libb.so.1"), None);
+
+        write(native, "liba.so.1", &elf(class, machine));
+        assert_eq!(
+            find_library(&dirs, "liba.so.1"),
+            Some(native.join("liba.so.1"))
+        );
+        // A linker script is not judged.
+        write(foreign, "libc.so", b"GROUP ( /lib64/libc.so.6 )");
+        assert!(find_library(&dirs, "libc.so").is_some());
+    }
 }

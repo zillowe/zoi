@@ -218,6 +218,9 @@ end
 /// Files staged for the system root are never rewritten: they already find
 /// their libraries through the system's search paths, and patching glibc's
 /// dynamic loader made every program in a target crash on start.
+///
+/// The ELF file is this test's own program, so only on Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn system_root_elfs_are_left_untouched() {
     let _ctx = common::TestContextGuard::acquire();

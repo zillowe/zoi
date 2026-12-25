@@ -38,7 +38,6 @@ zfvm.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
 globset.workspace = true
-nix.workspace = true
 hex.workspace = true
 home.workspace = true
 indicatif.workspace = true
@@ -58,6 +57,9 @@ walkdir.workspace = true
 zip.workspace = true
 zstd.workspace = true
 openssl.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 # Directory links on Windows fall back to junctions (utils::symlink_dir).
 [target.'cfg(windows)'.dependencies]

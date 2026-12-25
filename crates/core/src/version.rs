@@ -267,7 +267,16 @@ fn cmp_to_bound(installed: FullVersion<'_>, bound: &str) -> Ordering {
             };
             return vercmp(installed_revision, revision);
         }
-        vercmp(installed.version, bound)
+        // Another version: the bound's revision says nothing about it, and
+        // must not be read as one more part of the bound's version. Only
+        // when the installed version has a `-` itself may the bound's last
+        // part belong to the version (`2026-12-07`).
+        let version = if installed.version.contains('-') {
+            bound
+        } else {
+            split_revision(bound).0
+        };
+        vercmp(installed.version, version)
     })
 }
 
@@ -434,6 +443,9 @@ mod tests {
             // Fixed in the second build of 9.9p2.
             ("<9.9p2-2", build(0, "9.9p2", "1"), true),
             ("<9.9p2-2", build(0, "9.9p2", "2"), false),
+            // The revision of a bound is no part of its version.
+            ("<1.2-3", build(0, "1.2.1", "1"), false),
+            (">=1.2-3", build(0, "1.2.1", "1"), true),
             // Two-part, date and letter versions.
             (">=2.40, <2.44", build(0, "2.43", "1"), true),
             (">=2.40, <2.44", build(0, "2.44", "1"), false),

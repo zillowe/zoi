@@ -195,7 +195,8 @@ fn only_shared_libraries_directly_in_usr_lib_are_installed_privately() {
         mode: 0o755,
         mtime: None,
         owner: None,
-        group: None
+        group: None,
+        capabilities: None
     };
     let link = |link: &str, target: &str| types::MappedSymlink {
         link: link.to_string(),

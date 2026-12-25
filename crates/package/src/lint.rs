@@ -8,7 +8,7 @@
 //! pkgcheck, every check has a stable keyword, so a recipe can waive one
 //! (`lint_ignore`) and CI can fail on errors.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::path::Path;
@@ -19,10 +19,10 @@ use goblin::elf::dynamic::{
     DF_1_NOW, DF_BIND_NOW, DF_TEXTREL, DT_BIND_NOW, DT_FLAGS, DT_FLAGS_1,
     DT_TEXTREL
 };
-use goblin::elf::header::ET_EXEC;
+use goblin::elf::header::{ET_EXEC, ET_REL};
 use goblin::elf::program_header::{PF_X, PT_GNU_RELRO, PT_GNU_STACK};
 use serde::Serialize;
-use zoi_core::types::{PooledZpaManifest, Scope, ScopeMapping};
+use zoi_core::types::{PooledZpaManifest, Scope, ScopeMapping, StripMode};
 
 /// How serious a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -99,8 +99,8 @@ pub const CHECKS: &[Check] = &[
     Check {
         keyword: "elf-unstripped",
         level: Level::Warning,
-        description: "an ELF file outside :debug keeps debug information or \
-                      its symbol table"
+        description: "an ELF file outside :debug keeps debug information, or \
+                      a symbol table the build should have removed"
     },
     Check {
         keyword: "perm-setuid",
@@ -128,6 +128,12 @@ pub const CHECKS: &[Check] = &[
         description: "a recipe source could be fetched more safely (https, a \
                       key beside the recipe instead of a URL, a SHA-1-bound \
                       key)"
+    },
+    Check {
+        keyword: "version-prerelease",
+        level: Level::Warning,
+        description: "a version such as 1.0.0-rc1 is newer than 1.0.0 to Zoi; \
+                      1.0.0~rc1 is older (checked with --recipe)"
     },
     Check {
         keyword: "deps-unresolved",
@@ -244,6 +250,17 @@ fn is_build_path(entry: &str) -> bool {
 /// stripped state left unchecked.
 #[must_use]
 pub fn elf_findings(data: &[u8], debug: bool) -> Vec<(&'static str, String)> {
+    elf_findings_with(data, debug, StripMode::default())
+}
+
+/// Like [`elf_findings`], for a file of a recipe that strips with `strip`
+/// (`debug.strip`): with `debug`, symbol tables are kept on purpose.
+#[must_use]
+pub fn elf_findings_with(
+    data: &[u8],
+    debug: bool,
+    strip: StripMode
+) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if data.get(..4) != Some(b"\x7fELF".as_slice()) {
         return out;
@@ -311,11 +328,14 @@ pub fn elf_findings(data: &[u8], debug: bool) -> Vec<(&'static str, String)> {
             .iter()
             .any(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(name))
     };
-    if section(".debug_info") || section(".symtab") {
-        out.push((
-            "elf-unstripped",
-            "keeps debug information or its symbol table".to_string()
-        ));
+    // Object files and kernel modules cannot be linked or loaded without
+    // their symbol table, so stripping leaves it.
+    let keeps_symbols =
+        strip == StripMode::Debug || elf.header.e_type == ET_REL;
+    if section(".debug_info") {
+        out.push(("elf-unstripped", "keeps debug information".to_string()));
+    } else if section(".symtab") && !keeps_symbols {
+        out.push(("elf-unstripped", "keeps its symbol table".to_string()));
     }
     let imports: HashSet<&str> = elf
         .dynsyms
@@ -361,6 +381,18 @@ pub fn lint<S: BuildHasher>(
     manifest: &PooledZpaManifest,
     pool: &BTreeMap<String, Vec<u8>>,
     ignore: &HashSet<String, S>
+) -> Vec<Finding> {
+    lint_with(manifest, pool, ignore, StripMode::default())
+}
+
+/// Like [`lint`], for an archive of a recipe that strips with `strip` (see
+/// [`elf_findings_with`]).
+#[must_use]
+pub fn lint_with<S: BuildHasher>(
+    manifest: &PooledZpaManifest,
+    pool: &BTreeMap<String, Vec<u8>>,
+    ignore: &HashSet<String, S>,
+    strip: StripMode
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (sub, sub_mapping) in &manifest.mappings {
@@ -439,7 +471,7 @@ pub fn lint<S: BuildHasher>(
                 file.hash.split_once('-').and_then(|(_, hex)| pool.get(hex))
             });
             if let Some(data) = data {
-                for (check, message) in elf_findings(data, debug) {
+                for (check, message) in elf_findings_with(data, debug, strip) {
                     add(check, Some(dest), message);
                 }
             }
@@ -466,27 +498,65 @@ pub fn lint<S: BuildHasher>(
     findings
 }
 
-/// Checks the `.zpa` archive at `path` (see [`lint`]).
+/// Checks the `.zpa` archive at `path` (see [`lint_with`]).
 ///
 /// # Errors
 ///
 /// Returns an error if the archive cannot be read.
 pub fn lint_archive<S: BuildHasher>(
     path: &Path,
-    ignore: &HashSet<String, S>
+    ignore: &HashSet<String, S>,
+    strip: StripMode
 ) -> Result<Vec<Finding>> {
     let (manifest, pool) = crate::delta::read_manifest_and_pool(path)?;
-    Ok(lint(&manifest, &pool, ignore))
+    Ok(lint_with(&manifest, &pool, ignore, strip))
 }
 
-/// Checks the `sources` of the recipe at `recipe` (see
-/// [`crate::sources::check`]) as `source-invalid` and `source-advice`
-/// findings, leaving out the waived ones.
+/// What versions before a release are called.
+const PRERELEASE_WORDS: &[&str] = &[
+    "alpha", "beta", "dev", "nightly", "pre", "preview", "rc", "snapshot"
+];
+
+/// How to write `version` when it is one before a release but would be newer
+/// than that release: `1.0.0~rc1` for `1.0.0-rc1`. `None` when it is neither,
+/// or has a `~` there.
+#[must_use]
+pub fn prerelease_spelling(version: &str) -> Option<String> {
+    let mut searched = 0;
+    loop {
+        let start = searched
+            + version
+                .get(searched..)?
+                .find(|c: char| c.is_ascii_alphabetic())?;
+        let rest = version.get(start..)?;
+        let length = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let word = rest.get(..length)?;
+        let release =
+            version.get(..start)?.trim_end_matches(['-', '.', '_', '+']);
+        if release.contains('~') {
+            return None;
+        }
+        if release.contains(|c: char| c.is_ascii_digit())
+            && PRERELEASE_WORDS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(word))
+        {
+            return Some(format!("{release}~{rest}"));
+        }
+        searched = start + length;
+    }
+}
+
+/// Checks the recipe at `recipe`: its versions (`version-prerelease`) and its
+/// `sources` (see [`crate::sources::check`]; `source-invalid` and
+/// `source-advice`), leaving out the waived findings.
 ///
 /// # Errors
 ///
 /// Returns an error if the recipe cannot be evaluated.
-pub fn lint_recipe_sources<S: BuildHasher>(
+pub fn lint_recipe<S: BuildHasher>(
     recipe: &Path,
     ignore: &HashSet<String, S>
 ) -> Result<Vec<Finding>> {
@@ -495,23 +565,41 @@ pub fn lint_recipe_sources<S: BuildHasher>(
     })?;
     let pkg = zoi_lua::parser::parse_lua_package(path, None, None, true)?;
     let dir = crate::bundle::package_dir(recipe);
-    Ok(crate::sources::check(&pkg, &dir)
-        .into_iter()
-        .map(|issue| {
-            let check = if issue.error {
-                "source-invalid"
-            } else {
-                "source-advice"
-            };
-            Finding {
-                check,
-                level: level_of(check),
-                sub_package: String::new(),
-                path: None,
-                message: issue.message
-            }
+    let sources = crate::sources::check(&pkg, &dir).into_iter().map(|issue| {
+        let check = if issue.error {
+            "source-invalid"
+        } else {
+            "source-advice"
+        };
+        (check, issue.message)
+    });
+    // A version can also be a URL it is read from.
+    let versions: BTreeSet<&String> = pkg
+        .version
+        .iter()
+        .chain(pkg.versions.iter().flatten().map(|(_, version)| version))
+        .filter(|version| !version.contains("://"))
+        .collect();
+    let versions = versions.into_iter().filter_map(|version| {
+        let better = prerelease_spelling(version)?;
+        Some((
+            "version-prerelease",
+            format!(
+                "{version} is newer than the release it comes before: write \
+                 {better}"
+            )
+        ))
+    });
+    Ok(sources
+        .chain(versions)
+        .filter(|(check, _)| !ignore.contains(*check))
+        .map(|(check, message)| Finding {
+            check,
+            level: level_of(check),
+            sub_package: String::new(),
+            path: None,
+            message
         })
-        .filter(|finding| !ignore.contains(finding.check))
         .collect())
 }
 

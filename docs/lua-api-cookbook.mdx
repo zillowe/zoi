@@ -70,7 +70,7 @@ end
 
 ## Dynamic Versioning from GitHub
 
-Instead of hardcoding a version, you can fetch the latest release tag directly from GitHub using Zoi's utility functions.
+Instead of hardcoding a version, you can fetch the latest release tag directly from GitHub using Zoi's utility functions. In a recipe of a registry, write the version down instead: recipes are indexed without network access, and one that fetches its version is [left out of the index](./lua-api#metadata-evaluation).
 
 ```lua
 local version = ZOI.VERSION or UTILS.FETCH.GITHUB.LATEST.release({ repo = "zillowe/zoi" })
@@ -203,19 +203,18 @@ end
 
 ## Using Hooks for System Integration
 
-Use hooks to perform actions that `zcp` cannot do, such as updating a system database or reloading a daemon.
+Use hooks to perform actions that `zcp` cannot do, such as updating a system database or reloading a daemon. For the package's own service, use the [`service{}` block](./creating-packages#9-services) instead: it works with every service manager.
 
 ```lua
 hooks({
     post_install = {
         linux = {
-            "systemctl daemon-reload",
-            "systemctl enable --now my-app.service"
+            "update-desktop-database -q"
         },
         default = { "echo 'Installation complete!'" }
     },
     pre_remove = {
-        linux = { "systemctl disable --now my-app.service" }
+        linux = { "my-app --clear-cache" }
     }
 })
 ```

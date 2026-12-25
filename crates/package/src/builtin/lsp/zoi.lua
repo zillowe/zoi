@@ -5,6 +5,8 @@
 -- show, search and resolution): cmd, zpatch, zsed, the z* staging functions,
 -- addPgpKey, UTILS.FILE, UTILS.DOWNLOAD, UTILS.EXTRACT, UTILS.MAKE_ARCHIVE and
 -- UTILS.FS.copy/move/chmod are only available inside lifecycle functions.
+-- UTILS.FETCH, and verifySignature with a URL, fail there while a registry is
+-- indexed.
 -- BUILD_DIR is informational; assigning it has no effect.
 
 ---@class SystemInfo
@@ -70,6 +72,11 @@ LOCATION = {}
 ---@field read string[]? Paths allowed for reading.
 ---@field write string[]? Paths allowed for writing.
 ---@field env string[]? Environment variables passed into the sandbox.
+---@field wayland boolean? Whether it can show windows on the Wayland display.
+---@field x11 boolean? Whether it can show windows on the X11 display (and see those of others).
+---@field audio boolean? Whether it can play and record sound.
+---@field gpu boolean? Whether it can use the graphics card.
+---@field dbus { talk: string[]?, own: string[]? }? Names on the session's D-Bus it can call or take.
 
 ---@class DebugConfig
 ---@field strip ("full"|"debug"|"none"|boolean)? How much to strip from ELF files at build time (defaults to "full"). "full": --strip-all for executables, --strip-unneeded for shared libraries, --strip-debug for static libraries and objects. "debug": only remove debug information, keeping symbol tables. "none" or false: leave files untouched. Linux (ELF) only; needs binutils strip/objcopy.
@@ -163,6 +170,7 @@ LOCATION = {}
 ---@field alt string? Pointer to an alternative package definition.
 ---@field completions ShellCompletion[]? Shell completion scripts provided by the package.
 ---@field quiet (boolean | string[] | table<string, boolean>)? Lifecycle functions to silence command output for (e.g. {"prepare", "build"}, {build = true}, or true).
+---@field build_network boolean? Whether build(), package() or test() download something, so --offline-build leaves them the network.
 ---@field build_flags (boolean|BuildFlagsConfig)? Changes to the default compiler and linker flags (CFLAGS, CXXFLAGS, LDFLAGS, RUSTFLAGS), applied after the registry's. false builds without any.
 ---@field debug DebugConfig? Build-time stripping of debug information and the optional "<name>:debug" sub-package. Without it, ELF files are fully stripped and no debug sub-package is built.
 PKG = {}
@@ -207,8 +215,10 @@ SUBPKG = nil
 ---@field test (string[]|DependencyGroup)? Test-time dependencies (a plain list or a group).
 
 ---@class Service
----@field run string The command to run the service.
----@field run_at_load boolean? Start on boot/login.
+---@field run string? A command Zoi generates a service for.
+---@field units table<string, string[]>? Service files the package ships, by manager (systemd, openrc, launchd, windows).
+---@field run_at_load boolean? Enable and start it on the first install.
+---@field restart boolean? false: an upgrade does not restart it, and removing the package does not stop it.
 ---@field working_dir string? Working directory.
 ---@field env table<string, string>? Environment variables.
 ---@field log_path string? stdout log path.
@@ -355,6 +365,11 @@ function zchmod(path, mode) end
 ---@param owner string|integer
 ---@param group string|integer
 function zchown(path, owner, group) end
+
+--- Gives a staged program file capabilities, set by system-scope installs.
+---@param path string
+---@param capabilities string As setcap takes them: "cap_net_raw=ep"
+function zsetcap(path, capabilities) end
 
 --- Creates a directory in the package.
 ---@param path string

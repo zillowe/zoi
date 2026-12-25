@@ -58,7 +58,18 @@ pub struct VerifyCommand {
 pub fn run(cmd: &VerifyCommand) -> Result<()> {
     match cmd.target {
         VerifyTarget::Archive => run_archive(cmd),
-        VerifyTarget::Installed => run_installed(cmd)
+        VerifyTarget::Installed => {
+            let bad = run_installed(cmd)?;
+            if bad > 0 {
+                // On stderr, so JSON output stays whole.
+                eprintln!(
+                    "{}: {bad} file(s) failed verification",
+                    "FAILED".red().bold()
+                );
+                std::process::exit(1);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -113,8 +124,13 @@ fn run_archive(cmd: &VerifyCommand) -> Result<()> {
     Ok(())
 }
 
-/// Runs installed-package verification for matching packages.
-fn run_installed(cmd: &VerifyCommand) -> Result<()> {
+/// Runs installed-package verification for matching packages, prints the
+/// result and returns the number of files that failed.
+///
+/// # Errors
+///
+/// Returns an error if reading manifests or hashing files fails.
+pub fn run_installed(cmd: &VerifyCommand) -> Result<usize> {
     let all = local::get_installed_packages()?;
     let manifests: Vec<_> = if cmd.packages.is_empty() {
         all
@@ -160,7 +176,7 @@ fn run_installed(cmd: &VerifyCommand) -> Result<()> {
         if !cmd.json {
             println!("No installed packages matched.");
         }
-        return Ok(());
+        return Ok(0);
     }
 
     let mut total_bad = 0usize;
@@ -230,21 +246,14 @@ fn run_installed(cmd: &VerifyCommand) -> Result<()> {
                 } else {
                     println!("{}", "all files verified".green());
                 }
-            } else {
-                total_bad += bad.len();
             }
         }
+        total_bad += bad.len();
     }
 
     if cmd.json {
         println!("{}", serde_json::to_string_pretty(&json_reports)?);
-    } else if total_bad > 0 {
-        eprintln!(
-            "{}: {total_bad} file(s) failed verification",
-            "FAILED".red().bold()
-        );
-        std::process::exit(1);
     }
 
-    Ok(())
+    Ok(total_bad)
 }

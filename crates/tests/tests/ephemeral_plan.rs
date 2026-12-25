@@ -5,8 +5,12 @@ use std::collections::HashMap;
 use std::fs;
 
 use tempfile::tempdir;
-use zoi::cmd::shell::{cleanup_ephemeral_installs, drop_already_installed};
-use zoi::pkg::install::plan::InstallAction;
+use zoi::cmd::ephemeral;
+use zoi::cmd::shell::{
+    EphemeralGuard, cleanup_ephemeral_installs, drop_already_installed,
+    node_version_dir, nodes_by_priority
+};
+use zoi::pkg::install::plan::{InstallAction, PrebuiltDetails};
 use zoi::pkg::install::resolver::InstallNode;
 use zoi::pkg::{local, types};
 
@@ -271,4 +275,364 @@ fn cleanup_unlinks_session_symlinks_in_a_shared_directory() {
     assert!(fs::symlink_metadata(bin.join("dangling-link")).is_err());
     assert!(outside.exists(), "the link target must not be touched");
     assert!(bin.join("main-tool").exists(), "persistent file must stay");
+}
+
+/// The programs of a package kept at another revision than the registry's
+/// are looked up where that revision is.
+#[test]
+fn a_kept_revision_runs_from_its_own_directory() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+    let newer = node(None, "2");
+    let nodes = HashMap::from([("tool".to_string(), newer)]);
+    let mut plan =
+        HashMap::from([("tool".to_string(), InstallAction::BuildAndInstall)]);
+    let kept = drop_already_installed(
+        &mut plan,
+        &nodes,
+        &[manifest(None, "1", types::Scope::User)]
+    );
+    let newer = nodes.get("tool").expect("node");
+    assert_eq!(
+        node_version_dir("tool", newer, &kept).expect("version dir"),
+        version_dir()
+    );
+}
+
+/// Which package provides a program both have does not depend on the order
+/// of a hash map: requested ones first, as given, then dependencies.
+#[test]
+fn programs_are_looked_up_in_the_requested_order() {
+    let named = |name: &str, reason: types::InstallReason| {
+        let mut node = node(None, "1");
+        node.pkg.name = name.to_string();
+        node.reason = reason;
+        (name.to_string(), node)
+    };
+    let dependency = || types::InstallReason::Dependency {
+        parent: "zeta".to_string()
+    };
+    let nodes = HashMap::from([
+        named("alpha", types::InstallReason::Direct),
+        named("dep-b", dependency()),
+        named("zeta", types::InstallReason::Direct),
+        named("dep-a", dependency())
+    ]);
+    let order: Vec<_> =
+        nodes_by_priority(&nodes, &["zeta".to_string(), "alpha".to_string()])
+            .into_iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+    assert_eq!(order, ["zeta", "alpha", "dep-a", "dep-b"]);
+}
+
+/// Two packages of one name are in the order their repositories were given
+/// in.
+#[test]
+fn packages_of_one_name_keep_the_requested_order() {
+    let in_repo = |repo: &str| {
+        let mut node = node(None, "1");
+        node.pkg.repo = repo.to_string();
+        (repo.to_string(), node)
+    };
+    let nodes = HashMap::from([in_repo("community"), in_repo("core")]);
+    let order = |sources: [&str; 2]| {
+        let sources = sources.map(ToString::to_string);
+        nodes_by_priority(&nodes, &sources)
+            .into_iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>()
+    };
+    let core_first = ["core", "community"];
+    assert_eq!(order(["@core/tool", "@community/tool"]), core_first);
+    assert_eq!(order(["tool", "@community/tool"]), core_first);
+    assert_eq!(order(["#zoidberg@core/tool", "tool"]), core_first);
+    let community_first = ["community", "core"];
+    assert_eq!(order(["@community/tool", "@core/tool"]), community_first);
+    assert_eq!(order(["@community/tool", "tool"]), community_first);
+}
+
+/// A guard for a session that installs `tool`, with the package's files in
+/// place.
+fn session() -> EphemeralGuard {
+    let nodes = HashMap::from([("tool".to_string(), node(None, "1"))]);
+    let mut plan =
+        HashMap::from([("tool".to_string(), InstallAction::BuildAndInstall)]);
+    EphemeralGuard::new(&nodes, &mut plan).expect("session")
+}
+
+/// The first of two sessions using a package leaves it to the other.
+#[test]
+fn a_package_another_session_uses_is_kept() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+    let installed = || vec![manifest(None, "1", types::Scope::User)];
+
+    let first = session();
+    let second = session();
+    first.finish(installed(), false);
+    assert!(version_dir().exists(), "the second session still uses it");
+    second.finish(installed(), false);
+    assert!(!version_dir().exists(), "nothing uses it any more");
+}
+
+/// A session that fails does not take the package from a running one.
+#[test]
+fn a_failed_session_keeps_what_another_uses() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+
+    let running = session();
+    drop(session());
+    assert!(version_dir().exists());
+    drop(running);
+    assert!(!version_dir().exists());
+}
+
+/// A package installed persistently while the session ran stays.
+#[test]
+fn a_package_installed_during_the_session_is_kept() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+
+    let running = session();
+    let installed = manifest(None, "1", types::Scope::User);
+    local::write_manifest(&installed).expect("record the install");
+    running.finish(vec![installed], false);
+    assert!(version_dir().exists());
+}
+
+/// Installing a package from the registry's archive.
+fn download() -> InstallAction {
+    InstallAction::DownloadAndInstall(PrebuiltDetails {
+        info: types::PrebuiltInfo {
+            final_url: "https://example.com/tool.zpa".to_string(),
+            pgp_url: None,
+            hash_url: None,
+            size_url: None,
+            files_url: None,
+            mirror_urls: vec![]
+        },
+        download_size: 0,
+        installed_size: 0
+    })
+}
+
+/// A session with `node`, and whether it has to install it.
+fn session_with(
+    node: InstallNode,
+    action: InstallAction
+) -> (EphemeralGuard, bool) {
+    let nodes = HashMap::from([("tool".to_string(), node)]);
+    let mut plan = HashMap::from([("tool".to_string(), action)]);
+    let guard = EphemeralGuard::new(&nodes, &mut plan).expect("session");
+    (guard, plan.contains_key("tool"))
+}
+
+/// Puts the program of `tool` where installing it does.
+fn install_tool() {
+    let bin = version_dir().join("bin");
+    fs::create_dir_all(&bin).expect("bin dir");
+    fs::write(bin.join("tool"), "tool").expect("tool");
+}
+
+/// Runs a session that downloads and installs `tool`, up to its end.
+fn finish_a_session() {
+    let (guard, installs) = session_with(node(None, "1"), download());
+    assert!(installs);
+    install_tool();
+    guard.finish(
+        vec![manifest_with_file(None, types::Scope::User, "tool")],
+        false
+    );
+}
+
+/// The record of the only kept package.
+fn kept_record() -> std::path::PathBuf {
+    fs::read_dir(ephemeral::kept_dir().expect("kept packages"))
+        .expect("kept packages")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .expect("record")
+}
+
+/// A second run does not download the package again, however the first one
+/// that used it ended, and `zoi cache clear` removes it.
+#[test]
+fn a_later_session_uses_the_package_again() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+    let tool = version_dir().join("bin").join("tool");
+
+    finish_a_session();
+    assert!(!version_dir().exists(), "it is not in the store");
+
+    let (guard, installs) = session_with(node(None, "1"), download());
+    assert!(!installs);
+    assert!(tool.exists(), "it is where installing it puts it");
+    guard.finish(vec![], false);
+    assert!(!tool.exists());
+
+    let (failed, installs) = session_with(node(None, "1"), download());
+    assert!(!installs);
+    drop(failed);
+    assert!(!tool.exists());
+
+    // Another revision is another build.
+    let (other, installs) = session_with(node(None, "2"), download());
+    assert!(installs);
+    drop(other);
+
+    ephemeral::clear(true).expect("dry run");
+    assert!(kept_record().exists());
+    ephemeral::clear(false).expect("clear");
+    assert_eq!(ephemeral::kept_dir(), None);
+    let (_guard, installs) = session_with(node(None, "1"), download());
+    assert!(installs);
+}
+
+/// What a session that failed was installing may be incomplete.
+#[test]
+fn a_failed_install_is_not_kept() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+
+    let (guard, _) = session_with(node(None, "1"), download());
+    install_tool();
+    drop(guard);
+    assert!(!version_dir().exists());
+    assert_eq!(ephemeral::kept_dir(), None);
+}
+
+/// A package that was built again under the same version, one not used for
+/// long and one whose move was interrupted are installed again.
+#[test]
+fn stale_packages_are_not_used_again() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+
+    for change in ["hash", "age", "record"] {
+        finish_a_session();
+        let path = kept_record();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("record"))
+                .expect("json");
+        match change {
+            "hash" => {
+                *record
+                    .pointer_mut("/parts/0/archive_hash")
+                    .expect("archive hash") = "another".into();
+            }
+            "age" => {
+                *record.pointer_mut("/last_used").expect("time") = 0.into();
+            }
+            _ => {}
+        }
+        fs::write(&path, record.to_string()).expect("record");
+        if change == "record" {
+            fs::remove_file(&path).expect("remove");
+        }
+
+        let (guard, installs) = session_with(node(None, "1"), download());
+        assert!(installs, "{change}");
+        drop(guard);
+        let left = fs::read_dir(ephemeral::kept_dir().expect("kept packages"))
+            .expect("kept packages")
+            .count();
+        assert_eq!(left, 0, "{change}");
+    }
+}
+
+/// A package installed while signatures were not enforced is not used once
+/// they are, but one that met the rules is.
+#[test]
+fn a_kept_package_must_meet_the_signature_rules() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+    let enforce = |enable: bool| {
+        let mut config = types::Config::default();
+        config.policy.signature_enforcement =
+            Some(types::SignatureEnforcementPolicy {
+                enable,
+                trusted_keys: vec!["maintainer".to_string()],
+                ..Default::default()
+            });
+        zoi::pkg::config::write_user_config(&config).expect("config");
+    };
+    let installs = || {
+        let (guard, installs) = session_with(node(None, "1"), download());
+        drop(guard);
+        installs
+    };
+
+    enforce(false);
+    finish_a_session();
+    assert!(!installs());
+    enforce(true);
+    assert!(installs(), "nobody checked its signature");
+    finish_a_session();
+    assert!(!installs());
+    enforce(false);
+    assert!(!installs());
+}
+
+/// Packages built here, ones with hooks and ones with files outside their
+/// directory are installed for each session.
+#[test]
+fn packages_that_a_move_would_break_are_not_kept() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+    let mut with_hooks = node(None, "1");
+    with_hooks.pkg.hooks = Some(types::Hooks::default());
+    let plain = manifest_with_file(None, types::Scope::User, "tool");
+    let mut with_config = plain.clone();
+    with_config
+        .installed_files
+        .push("${usrhome}/.config/tool.conf".to_string());
+
+    for (node, action, installed) in [
+        (node(None, "1"), InstallAction::BuildAndInstall, &plain),
+        (with_hooks, download(), &plain),
+        (node(None, "1"), download(), &with_config)
+    ] {
+        let (guard, _) = session_with(node, action);
+        install_tool();
+        guard.finish(vec![installed.clone()], false);
+        assert!(!version_dir().exists());
+        assert_eq!(ephemeral::kept_dir(), None);
+    }
+}
+
+/// The completions of a kept package are only linked during a session.
+#[cfg(unix)]
+#[test]
+fn completions_of_a_kept_package_are_linked_again() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _home = create_version_dir(&mut ctx);
+    let link = zoi_core::utils::get_completions_dir(types::Scope::User, "bash")
+        .expect("completions dir")
+        .join("tool");
+    let target = version_dir().join("shell").join("bash").join("tool");
+
+    let (guard, _) = session_with(node(None, "1"), download());
+    install_tool();
+    for dir in [link.parent(), target.parent()] {
+        fs::create_dir_all(dir.expect("parent")).expect("dir");
+    }
+    fs::write(&target, "complete tool").expect("completion");
+    std::os::unix::fs::symlink(&target, &link).expect("link");
+    let mut installed = manifest_with_file(None, types::Scope::User, "tool");
+    installed
+        .installed_files
+        .push(zoi_core::utils::tracked_path(&link, types::Scope::User));
+    guard.finish(vec![installed], false);
+    assert!(!link.is_symlink());
+
+    let (guard, installs) = session_with(node(None, "1"), download());
+    assert!(!installs);
+    assert!(!link.is_symlink(), "`zoi exec` has no use for it");
+    guard.link_completions();
+    assert_eq!(fs::read_link(&link).expect("link"), target);
+    guard.finish(vec![], false);
+    assert!(!link.is_symlink());
 }

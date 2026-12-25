@@ -204,7 +204,11 @@ pub struct MappedFile {
     pub owner: Option<String>,
     /// The group of the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>
+    pub group: Option<String>,
+    /// The file capabilities a system-scope install gives it, such as
+    /// `cap_net_raw=ep` (see [`crate::capabilities`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<String>
 }
 
 /// A symlink to be created.
@@ -336,7 +340,7 @@ pub struct ExtensionInfo {
 
 /// A package's background service (the `service{}` block), driven by
 /// `crate::service`.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Service {
     /// The command Zoi generates a service for, when the package ships no
     /// service file for the system's manager.
@@ -353,6 +357,11 @@ pub struct Service {
     /// Whether a first install enables the service and starts it.
     #[serde(default)]
     pub run_at_load: bool,
+    /// Whether an upgrade restarts the service if it runs, and removing the
+    /// package stops it. `false` where that would end the user's session or
+    /// cut connections.
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    pub restart: bool,
     /// The working directory for the service.
     pub working_dir: Option<String>,
     /// Environment variables for the service.
@@ -361,6 +370,32 @@ pub struct Service {
     pub log_path: Option<String>,
     /// Path to the service's error log.
     pub error_log_path: Option<String>
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self {
+            run: None,
+            units: std::collections::BTreeMap::new(),
+            run_at_load: false,
+            restart: true,
+            working_dir: None,
+            env: None,
+            log_path: None,
+            error_log_path: None
+        }
+    }
+}
+
+/// The default of a setting that is on.
+const fn enabled() -> bool {
+    true
+}
+
+/// Whether a setting has the default [`enabled`], which is not written.
+#[allow(clippy::trivially_copy_pass_by_ref)] // as serde calls it
+const fn is_enabled(value: &bool) -> bool {
+    *value
 }
 
 /// Shell completion configuration.
@@ -720,6 +755,10 @@ pub struct Package {
     /// registry) are used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_flags: Option<BuildFlagsOption>,
+    /// Whether `build()`, `package()` or `test()` download something, so that
+    /// `zoi package build --offline-build` leaves them the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_network: Option<bool>,
     /// Upstream files the build needs, fetched, verified and placed in the
     /// build directory before `prepare()` (see [`crate::source`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1826,6 +1865,31 @@ pub struct SandboxConfig {
     /// Whether access to the current working directory is allowed.
     #[serde(default)]
     pub cwd: bool,
+    /// Whether it runs programs of another architecture, such as 32-bit ones
+    /// on a 64-bit machine. The system call filter would kill those, so
+    /// there is none.
+    #[serde(default)]
+    pub multiarch: bool,
+    /// Whether debuggers and profilers work: the system call filter allows
+    /// `ptrace`, `perf_event_open` and reading other processes' memory.
+    #[serde(default)]
+    pub devel: bool,
+    /// Whether it can show windows on the Wayland display.
+    #[serde(default)]
+    pub wayland: bool,
+    /// Whether it can show windows on the X11 display. It can then also see
+    /// what other programs show there, and what is typed into them.
+    #[serde(default)]
+    pub x11: bool,
+    /// Whether it can play and record sound.
+    #[serde(default)]
+    pub audio: bool,
+    /// Whether it can use the graphics card.
+    #[serde(default)]
+    pub gpu: bool,
+    /// The services of the user's session it can use over D-Bus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dbus: Option<DbusAccess>,
     /// Paths allowed for reading.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read: Vec<String>,
@@ -1835,6 +1899,18 @@ pub struct SandboxConfig {
     /// Environment variables allowed within the sandbox.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>
+}
+
+/// The names on the session's D-Bus a sandboxed program can use. One that
+/// ends in `.*` stands for all below it.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct DbusAccess {
+    /// Services it can call, such as `org.freedesktop.Notifications`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub talk: Vec<String>,
+    /// Names it can take for itself, so that others can call it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own: Vec<String>
 }
 
 /// Configuration for Continuous Integration (CI) runners.
@@ -1991,6 +2067,10 @@ pub struct Transaction {
     pub id: String,
     /// The time when the transaction was started.
     pub start_time: String,
+    /// The directory it was started in: that of the project whose packages
+    /// it changes, if it changes any in project scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
     /// The list of operations to be performed in this transaction.
     pub operations: Vec<TransactionOperation>,
     /// Package operations started but not finished: written before a
@@ -1999,6 +2079,11 @@ pub struct Transaction {
     /// interrupted, so recovery knows which package was half done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PendingOperation>,
+    /// Whether every package operation was done, and on the disk: only the
+    /// steps after them (hooks, boot files) can be missing. One interrupted
+    /// then is finished, not undone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_place: bool,
     /// Steps after the packages that failed and leave the transaction
     /// incomplete: the kernel pipeline (initramfs, unified kernel images,
     /// boot entries) could not regenerate the boot files. The packages are
@@ -2010,7 +2095,7 @@ pub struct Transaction {
 }
 
 /// A package operation a transaction started and has not finished.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct PendingOperation {
     /// `install`, `upgrade` or `remove`.
     pub action: String,
@@ -2022,8 +2107,26 @@ pub struct PendingOperation {
     /// The sub-package, whose manifest in `store_dir` marks the operation
     /// as complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sub_package: Option<String>
+    pub sub_package: Option<String>,
+    /// The full version of the build that is replaced, if one was installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    /// The manifest of the package that is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Box<InstallManifest>>
 }
+
+impl PartialEq for PendingOperation {
+    /// Whether both are the same work on the same package.
+    fn eq(&self, other: &Self) -> bool {
+        self.action == other.action
+            && self.label == other.label
+            && self.store_dir == other.store_dir
+            && self.sub_package == other.sub_package
+    }
+}
+
+impl Eq for PendingOperation {}
 
 /// Helper function for serde to skip serializing empty authorities.
 fn skip_authorities(a: &Option<Vec<String>>) -> bool {
@@ -2205,7 +2308,16 @@ pub struct Config {
     /// system (see [`SnapshotPolicy`]). Snapshots are kept as long as
     /// generations are (`system_generations_limit`).
     #[serde(default)]
-    pub snapshots: SnapshotPolicy
+    pub snapshots: SnapshotPolicy,
+    /// How many btrfs snapshots of `/` taken before a change of what the
+    /// system starts with (a kernel, systemd, a bootloader) are kept,
+    /// besides the others. `0` is no limit.
+    #[serde(default = "default_snapshots_keep_important")]
+    pub snapshots_keep_important: u32,
+    /// The percentage of the filesystem to keep free: old btrfs snapshots
+    /// of `/` are deleted for it, but not the last two. `0` turns it off.
+    #[serde(default = "default_snapshots_min_free")]
+    pub snapshots_min_free: u32
 }
 
 /// When `ZoiOS` snapshots its root subvolume before a change, on a btrfs
@@ -2251,6 +2363,16 @@ fn default_kernel_retention() -> u32 {
     3
 }
 
+/// Default number of snapshots kept from before important changes.
+fn default_snapshots_keep_important() -> u32 {
+    4
+}
+
+/// Default percentage of the filesystem snapshots leave free.
+fn default_snapshots_min_free() -> u32 {
+    10
+}
+
 /// Default for removing unneeded dependencies on uninstall.
 fn default_clean_requirements_on_remove() -> bool {
     true
@@ -2289,7 +2411,9 @@ impl Default for Config {
             system_generations_limit: 4,
             max_delta_steps: default_max_delta_steps(),
             kernel_retention: default_kernel_retention(),
-            snapshots: SnapshotPolicy::default()
+            snapshots: SnapshotPolicy::default(),
+            snapshots_keep_important: default_snapshots_keep_important(),
+            snapshots_min_free: default_snapshots_min_free()
         }
     }
 }
@@ -2563,8 +2687,6 @@ pub struct BuildDependencyV2 {
 ///
 /// This lockfile guarantees absolute reproducibility for project environments.
 /// Instead of just pinning versions, it pins:
-/// - Local State Hashes: Cryptographic hashes of the actual store and database
-///   directories.
 /// - Registry Revisions: The exact Git commit SHAs of the registries used to
 ///   resolve packages.
 /// - Package Hashes: Expected checksums for every installed package directory.
@@ -2572,14 +2694,6 @@ pub struct BuildDependencyV2 {
 pub struct ZoiLockV2 {
     /// The lockfile specification version (always "2").
     pub version: String,
-    /// The SHA-512 hash of the `.zoi/pkgs/store` directory, capturing the
-    /// exact file state.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub packages_hash: Option<String>,
-    /// The SHA-512 hash of the `.zoi/pkgs/db` directory, capturing the
-    /// registry metadata state.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub registries_hash: Option<String>,
     /// A map of registry handles to their pinned Git URLs and commit
     /// revisions.
     #[serde(default)]
@@ -2927,6 +3041,14 @@ pub struct RepoConfig {
     /// the database itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_hash: Option<String>,
+    /// The registry makes a new signed state at least every this many days.
+    /// A sync warns when the newest it gets is older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_days: Option<u32>,
+    /// Every package archive of the registry names the package and build it
+    /// is in its manifest: one that does not is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_package_identity: bool,
     /// The list of PGP keys for verification.
     #[serde(default)]
     pub pgp: Vec<PgpKey>,

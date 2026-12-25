@@ -204,6 +204,26 @@ fn expected_checksum(
     })
 }
 
+/// Checks that `checksums_content` is the list of the release `tag`.
+///
+/// A signature only says who made a list, not for which release: whoever
+/// serves the files could answer with those of an older one. Every list names
+/// the source archive of its release, which has the tag in its name.
+///
+/// # Errors
+///
+/// Returns an error if the list does not name that archive.
+fn check_release(checksums_content: &str, tag: &str) -> Result<()> {
+    let source_archive = format!("Zoi-{tag}.tar.gz");
+    if expected_checksum(checksums_content, &source_archive).is_none() {
+        return Err(anyhow!(
+            "{SUMS} is not the list of {tag}: it does not name \
+             {source_archive}. Nothing was changed."
+        ));
+    }
+    Ok(())
+}
+
 /// Returns the lowercase hex SHA-512 of `data`.
 fn sha512_hex(data: &[u8]) -> String {
     hex::encode(Sha512::digest(data))
@@ -283,7 +303,7 @@ fn get_platform_info() -> Result<(&'static str, &'static str)> {
 /// checked instead, unless the policy requires post-quantum signatures
 /// (`require_post_quantum`), in which case the upgrade stops.
 fn verify_checksums_signature(base_url: &str, checksums: &[u8]) -> Result<()> {
-    let require_pq = crate::pgp::post_quantum_required();
+    let require_pq = crate::pgp::post_quantum_required()?;
     match verify_release_signature(
         base_url,
         checksums,
@@ -475,6 +495,7 @@ fn try_delta_upgrade(
 /// - Zoi is in offline mode.
 /// - The GitLab API cannot be reached.
 /// - The download fails or the checksum is invalid.
+/// - The signed checksums are those of another release.
 /// - The binary replacement fails.
 pub fn run(
     branch: &str,
@@ -552,6 +573,7 @@ pub fn run(
     // - only. This matches the naming in `scripts/archive.sh`.
     let current_version = zfvm_to_semver(number, status)?;
 
+    let asked_for_tag = tag.is_some();
     let latest_tag = if let Some(tag_name) = tag {
         println!("Upgrading to specified tag: {}", tag_name.green());
         tag_name
@@ -592,10 +614,15 @@ pub fn run(
     let latest_version_str =
         zfvm_to_semver(&latest.core().to_string(), latest.status().as_str())?;
 
-    if !force
-        && (Version::parse(&latest_version_str)?
-            <= Version::parse(&current_version)?)
-    {
+    let latest_version = Version::parse(&latest_version_str)?;
+    let running_version = Version::parse(&current_version)?;
+    if !force && asked_for_tag && latest_version < running_version {
+        return Err(anyhow!(
+            "{latest_tag} is older than the running version \
+             ({current_version}). Use --force to install it anyway."
+        ));
+    }
+    if !force && latest_version <= running_version {
         println!(
             "
 {}",
@@ -623,6 +650,7 @@ pub fn run(
     verify_checksums_signature(&base_url, &sums_bytes)?;
     let sums_content = String::from_utf8(sums_bytes.to_vec())
         .map_err(|_| anyhow!("{SUMS} is not valid UTF-8"))?;
+    check_release(&sums_content, &latest_tag)?;
 
     let (new_binary_path, _temp_dir_guard) = if force {
         fallback_full_upgrade(&base_url, &sums_content, os, arch)?
@@ -653,7 +681,8 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        binary_checksum_name, expected_checksum, sha512_hex, zfvm_to_semver
+        binary_checksum_name, check_release, expected_checksum, sha512_hex,
+        zfvm_to_semver
     };
 
     #[test]
@@ -679,6 +708,18 @@ ddd  zoid-linux-amd64.tar.zst
         // A substring of a listed name must not match.
         assert!(expected_checksum(listing, "linux-amd64.tar.zst").is_none());
         assert!(expected_checksum(listing, "zoi-linux-amd64").is_none());
+    }
+
+    #[test]
+    fn a_list_belongs_to_the_release_it_names() {
+        let listing = "\
+aaa  ./zoi-linux-amd64.tar.zst
+bbb  Zoi-Prod-Release-1.39.0.tar.gz
+";
+        check_release(listing, "Prod-Release-1.39.0").expect("its own");
+        for other in ["Prod-Release-1.40.0", "Prod-Release-1.39"] {
+            assert!(check_release(listing, other).is_err(), "{other}");
+        }
     }
 
     #[test]

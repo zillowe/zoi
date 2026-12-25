@@ -122,7 +122,12 @@ pub fn run(yes: bool, force: bool) -> Result<()> {
         }
     }
 
-    fs::write(config_path, &contents)?;
+    if config_path.exists() {
+        let before = fs::read(config_path)?;
+        zoi_project::trust::replace_manifest(config_path, &before, &contents)?;
+    } else {
+        fs::write(config_path, &contents)?;
+    }
 
     println!(
         "{} Created {} for project '{}'",

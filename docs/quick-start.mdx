@@ -50,6 +50,8 @@ zoi shell --hook fish | source
 
 Use your shell name: `bash`, `zsh`, `fish`, `elvish`, or `powershell`.
 
+The hook only uses projects you approved. Look at the project's `zoi.lua`, then run `zoi env allow` in it, and again when someone changed `zoi.lua`.
+
 ## 3. Sync the Package Registry
 
 Zoi uses Git-backed package registries. Sync once before installing packages:
@@ -117,7 +119,7 @@ If an update causes problems, roll back:
 zoi rollback @zillowe/hello
 ```
 
-For a failed or interrupted transaction:
+A failed or interrupted transaction is undone by Zoi itself. To undo the last one that finished:
 
 ```sh
 zoi transaction undo
@@ -136,8 +138,8 @@ project({
 })
 
 packages({
-    "@core/eza",
-    "@community/bat"
+    "@main/eza",
+    "@main/bat"
 })
 
 tasks({

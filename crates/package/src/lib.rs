@@ -6,6 +6,8 @@
 
 /// Shared-library compatibility between two builds of a package.
 pub mod abi;
+/// Writing archives without leaving a broken one behind.
+mod archive;
 /// Shared libraries and pkg-config packages a build provides and needs.
 pub mod autodeps;
 /// Package build orchestration.
@@ -26,6 +28,8 @@ pub mod doctor_system;
 pub mod flags;
 /// LSP support for package development.
 pub mod init_lsp;
+/// The output of sandboxed and containerized builds.
+mod isolated;
 /// Quality checks on built package archives (`zoi package lint`).
 pub mod lint;
 /// File pooling and deduplication for package archives.
@@ -34,6 +38,10 @@ pub mod pool;
 pub mod registry;
 /// ELF binary relocation for portability.
 pub mod relocate;
+/// Temporary directories of builds, reclaimed when a build is killed.
+pub mod scratch;
+/// The date of a build's sources (`SOURCE_DATE_EPOCH`).
+pub mod source_date;
 /// Declarative recipe sources: fetching, verifying and placing them.
 pub mod sources;
 /// Build-time ELF stripping and debug-information splitting.

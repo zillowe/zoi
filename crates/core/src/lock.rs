@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 
+use crate::progress::Code;
+
 thread_local! {
     /// A per-thread counter to track the number of active lock guards in the
     /// current thread, allowing for re-entrant locking within the same thread.
@@ -16,6 +18,14 @@ fn get_lock_path() -> Result<PathBuf> {
     Ok(crate::utils::get_user_state_dir()?
         .join("pkgs")
         .join("lock"))
+}
+
+/// Whether the Zoi that started this one holds the lock for it
+/// (`ZOI_SKIP_LOCK=1`). Its transaction is not finished then, but not
+/// interrupted either.
+#[must_use]
+pub fn is_skipped() -> bool {
+    std::env::var("ZOI_SKIP_LOCK").is_ok_and(|v| v == "1")
 }
 
 /// Acquires a system-wide lock to prevent concurrent modifications to the Zoi
@@ -35,7 +45,7 @@ fn get_lock_path() -> Result<PathBuf> {
 ///
 /// Returns an error if the lock cannot be acquired or if file operations fail.
 pub fn acquire_lock() -> Result<LockGuard> {
-    if std::env::var("ZOI_SKIP_LOCK").is_ok_and(|v| v == "1") {
+    if is_skipped() {
         return Ok(LockGuard::noop());
     }
 
@@ -96,6 +106,17 @@ pub fn acquire_lock() -> Result<LockGuard> {
     })
 }
 
+/// Whether another process holds the lock now, for a command that only looks
+/// and must not wait.
+#[must_use]
+pub fn is_held() -> bool {
+    get_lock_path().is_ok_and(|path| {
+        fs::File::open(path).is_ok_and(|file| {
+            matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+        })
+    })
+}
+
 /// How long to wait for another Zoi process to release the lock: the
 /// `ZOI_LOCK_TIMEOUT` environment variable in seconds (`0` fails at once),
 /// else two minutes.
@@ -145,10 +166,10 @@ fn wait_for_lock(file: &fs::File, lock_path: &std::path::Path) -> Result<()> {
             }
         }
     }
-    Err(anyhow!(
+    Err(Code::Busy.mark(anyhow!(
         "Another Zoi process{holder} is running and holds the store lock. \
          Wait for it to finish, then try again."
-    ))
+    )))
 }
 
 /// Returns an error because only dropping the owning [`LockGuard`] can release

@@ -9,8 +9,8 @@ use anyhow::{Result, anyhow};
 use clap::Parser;
 use colored::Colorize;
 use zoios_installer::config::{
-    CREDS_KEY_ENV, Credentials, DiskConfig, InstallConfig, read_credentials,
-    read_json
+    After, CREDS_KEY_ENV, Credentials, DiskConfig, InstallConfig, read_config,
+    read_credentials
 };
 use zoios_installer::distro::Distro;
 use zoios_installer::install::{self, Options};
@@ -46,9 +46,24 @@ struct Args {
     #[arg(long, value_name = "FOLDER")]
     updates: Option<String>,
 
-    /// Install the --config and --creds without asking anything
+    /// Install the --config and --creds without asking anything (then
+    /// restart or turn off, when the configuration says so with "after")
     #[arg(long, requires = "config")]
     silent: bool,
+
+    /// Check the --config and --creds, show what they install, and exit: 0
+    /// when nothing is wrong with them, 1 otherwise. Nothing is installed,
+    /// and this machine's own disks are not looked at
+    #[arg(
+        long,
+        requires = "config",
+        conflicts_with_all = ["silent", "dry_run"]
+    )]
+    check: bool,
+
+    /// With --check: the machine to install starts with BIOS, not UEFI
+    #[arg(long, requires = "check")]
+    bios: bool,
 
     /// Show every step of the installation without changing anything
     #[arg(long)]
@@ -82,6 +97,73 @@ struct Args {
     list_disks: bool
 }
 
+/// Checks `config` and `credentials` without the machine they are for
+/// (`--check`): prints what they install and what is wrong.
+fn check(
+    distro: &Distro,
+    config: &InstallConfig,
+    credentials: &Credentials,
+    uefi: bool,
+    zoi: &str
+) -> Result<()> {
+    let mut problems = config.problems(credentials, distro, uefi);
+    problems.extend(unseen_recovery_key(config));
+    // A size given is known without the machine's memory.
+    if config.swap_size_gib.is_some()
+        && let Some(disk) = config.disk.as_ref().and_then(DiskConfig::layout)
+    {
+        problems.extend(
+            zoios_installer::disk_checks::swap_room_whole_disk(
+                disk,
+                config.swap_file_gib(0).unwrap_or(0)
+            )
+            .map(|finding| finding.text)
+        );
+    }
+    let machine = Machine {
+        uefi,
+        memory_kib: hardware::memory_kib(),
+        ..Machine::default()
+    }
+    .with_unknown_settings(config)
+    .with_unknown_services(config, distro, zoi);
+    println!(
+        "{}\n",
+        review::review(config, credentials, distro, &machine).text()
+    );
+    // This machine need not be of the distribution installed.
+    let warnings = machine.unknown_settings.iter().cloned().chain(
+        review::credential_findings(config, credentials)
+            .into_iter()
+            .chain(review::service_findings(&machine))
+            .map(|finding| finding.text)
+    );
+    for warning in warnings {
+        eprintln!("{} {warning}", "Warning:".yellow().bold());
+    }
+    if problems.is_empty() {
+        println!("Nothing is wrong with the configuration.");
+        return Ok(());
+    }
+    Err(anyhow!(
+        "the configuration cannot be installed:\n  {}",
+        problems.join("\n  ")
+    ))
+}
+
+/// What is wrong when `config` has the computer restart or turn off by
+/// itself, and with it the only sight of the recovery key.
+fn unseen_recovery_key(config: &InstallConfig) -> Option<String> {
+    (config.after.is_some() && config.recovery_key && config.encrypts()).then(
+        || {
+            "the recovery key is shown once, when the installation is done, \
+             and \"after\" ends that: leave one of them out, or use \
+             recovery_key_certificate alone"
+                .to_string()
+        }
+    )
+}
+
 /// Before a silent installation: checks the machine, prints what will be
 /// done, and counts down so it can still be stopped (not in a dry run).
 fn silent_checks(
@@ -89,10 +171,17 @@ fn silent_checks(
     distro: &Distro,
     config: &InstallConfig,
     credentials: &Credentials,
-    uefi: bool
+    uefi: bool,
+    zoi: &str
 ) -> Result<()> {
-    let machine = Machine::detect(uefi, &args.target).with_disk_details(config);
-    let findings = review::preflight(config, &machine);
+    if let Some(problem) = unseen_recovery_key(config) {
+        return Err(anyhow!(problem));
+    }
+    let machine = Machine::detect(uefi, &args.target)
+        .with_disk_details(config)
+        .with_unknown_services(config, distro, zoi);
+    let mut findings = review::preflight(config, &machine);
+    findings.extend(review::credential_findings(config, credentials));
     println!(
         "{}\n",
         review::review(config, credentials, distro, &machine).text()
@@ -147,11 +236,55 @@ fn print_next_steps(target: &Path) {
     );
 }
 
-/// Asks what to do after the installation, and does it.
-fn after_install(distro: &Distro, zoi: &str, target: &Path) -> Result<()> {
+/// Unmounts the new system at `target`, so everything is written, and
+/// restarts or turns off (`finish`, a verb of `systemctl`). `false` when it
+/// cannot be unmounted. systemd closes the LUKS volumes on the way down.
+fn unmount_and(finish: &str, target: &str) -> Result<bool> {
+    let unmounted = Command::new("umount")
+        .args(["-R", target])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !unmounted {
+        eprintln!(
+            "{} could not unmount {target}; see what still uses it (fuser -vm \
+             {target})",
+            "Error:".red()
+        );
+        return Ok(false);
+    }
+    let status = Command::new("systemctl").arg(finish).status()?;
+    if status.success() {
+        Ok(true)
+    } else {
+        Err(anyhow!("systemctl {finish} failed ({status})"))
+    }
+}
+
+/// Ends an installation nobody watches as its configuration says.
+fn after_silent(after: Option<After>, target: &Path) -> Result<()> {
+    let Some(after) = after else {
+        print_next_steps(target);
+        return Ok(());
+    };
+    if unmount_and(after.verb(), &target.to_string_lossy())? {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "the system is installed, but the computer was left running"
+        ))
+    }
+}
+
+/// Asks what to do after the installation, with its `warnings`, and does it.
+fn after_install(
+    distro: &Distro,
+    zoi: &str,
+    target: &Path,
+    warnings: &[String]
+) -> Result<()> {
     let target_str = target.to_string_lossy().into_owned();
     loop {
-        let choice = tui::after_install(&distro.name)?;
+        let choice = tui::after_install(&distro.name, warnings)?;
         let finish = match choice {
             AfterInstall::Chroot => {
                 println!(
@@ -173,26 +306,9 @@ fn after_install(distro: &Distro, zoi: &str, target: &Path) -> Result<()> {
             AfterInstall::Reboot => "reboot",
             AfterInstall::PowerOff => "poweroff"
         };
-        // Unmounted first, so everything is written; systemd closes the
-        // LUKS volumes on the way down.
-        let unmounted = Command::new("umount")
-            .args(["-R", &target_str])
-            .status()
-            .is_ok_and(|s| s.success());
-        if !unmounted {
-            eprintln!(
-                "{} could not unmount {target_str}; see what still uses it \
-                 (fuser -vm {target_str})",
-                "Error:".red()
-            );
-            continue;
+        if unmount_and(finish, &target_str)? {
+            return Ok(());
         }
-        let status = Command::new("systemctl").arg(finish).status()?;
-        return if status.success() {
-            Ok(())
-        } else {
-            Err(anyhow!("systemctl {finish} failed ({status})"))
-        };
     }
 }
 
@@ -232,6 +348,39 @@ fn load_drivers(args: &Args, config: &mut InstallConfig) -> Result<()> {
     }
 }
 
+/// Shows that the installation stopped with `error`, and closes what it
+/// opened when the user wants to try again: whether they do.
+fn try_again(
+    runner: &mut Runner,
+    error: &anyhow::Error,
+    target: &Path
+) -> bool {
+    let Some(log) = runner.log_path().map(Path::to_path_buf) else {
+        return false;
+    };
+    let mut opened = runner.opened();
+    let mut text = format!("{error:#}");
+    loop {
+        match tui::installation_stopped(&text, &log, target) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(shown) => {
+                eprintln!("{} {shown:#}", "Warning:".yellow());
+                return false;
+            }
+        }
+        match opened.close(runner) {
+            Ok(()) => return true,
+            Err(e) => {
+                text = format!(
+                    "The disks could not be closed: {e:#}\n\nThe installation \
+                     had stopped: {error:#}"
+                );
+            }
+        }
+    }
+}
+
 /// Runs the installer.
 fn run(mut args: Args) -> Result<()> {
     let zoi = args
@@ -239,7 +388,7 @@ fn run(mut args: Args) -> Result<()> {
         .clone()
         .or_else(|| std::env::var("ZOI").ok())
         .unwrap_or_else(|| "zoi".to_string());
-    if !args.dry_run {
+    if !args.dry_run && !args.check {
         zoios_installer::updates::apply(args.updates.as_deref(), &zoi)?;
     }
     if args.list_disks {
@@ -268,7 +417,7 @@ fn run(mut args: Args) -> Result<()> {
     let args = &args;
     let (distro, source) = Distro::load(args.distro.as_deref())?;
     let mut config = match &args.config {
-        Some(source) => read_json::<InstallConfig>(source)?,
+        Some(source) => read_config(source)?,
         None => InstallConfig::defaults(&distro)
     };
     let mut credentials = match &args.creds {
@@ -278,6 +427,13 @@ fn run(mut args: Args) -> Result<()> {
                 .clone()
                 .or_else(|| std::env::var(CREDS_KEY_ENV).ok());
             read_credentials(source, key.as_deref(), &mut |again| {
+                if args.silent || args.check {
+                    return Err(anyhow!(
+                        "{source} is encrypted, and nobody is asked for its \
+                         password: give it with ${CREDS_KEY_ENV} or \
+                         --creds-decryption-key"
+                    ));
+                }
                 tui::ask_secret(
                     "Credentials file password",
                     &format!(
@@ -299,6 +455,9 @@ fn run(mut args: Args) -> Result<()> {
             distro.id
         );
     }
+    if args.check {
+        return check(&distro, &config, &credentials, !args.bios, &zoi);
+    }
     let uefi = hardware::uefi();
     // Before the disks are looked at.
     load_drivers(args, &mut config)?;
@@ -315,9 +474,34 @@ fn run(mut args: Args) -> Result<()> {
         }
         tui::tell("Network disks", &format!("{e:#}"))?;
     }
+    // Once all disks are there.
+    zoios_installer::diskname::find(&mut config);
+    let definition = source.as_deref();
+    while attempt(
+        args,
+        &distro,
+        definition,
+        &mut config,
+        &mut credentials,
+        uefi,
+        &zoi
+    )? {}
+    Ok(())
+}
 
+/// Asks what `config` and `credentials` leave open, and installs that:
+/// whether to start again from the menu, after an installation that stopped.
+fn attempt(
+    args: &Args,
+    distro: &Distro,
+    definition: Option<&Path>,
+    config: &mut InstallConfig,
+    credentials: &mut Credentials,
+    uefi: bool,
+    zoi: &str
+) -> Result<bool> {
     if args.silent {
-        silent_checks(args, &distro, &config, &credentials, uefi)?;
+        silent_checks(args, distro, config, credentials, uefi, zoi)?;
     } else {
         let save_dir = args
             .save_dir
@@ -325,18 +509,19 @@ fn run(mut args: Args) -> Result<()> {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         match tui::guided(
-            &distro,
-            &mut config,
-            &mut credentials,
+            distro,
+            config,
+            credentials,
             uefi,
             args.advanced,
             save_dir,
-            args.target.clone()
+            args.target.clone(),
+            zoi.to_string()
         )? {
             Outcome::Install => {}
             Outcome::Abort => {
                 println!("Nothing was installed.");
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -347,17 +532,17 @@ fn run(mut args: Args) -> Result<()> {
         std::env::temp_dir().join("zoios-installer")
     };
     let mut runner = Runner::new(args.dry_run, Some(&log_dir));
-    if let Some(path) = &source {
+    if let Some(path) = definition {
         runner.log(&format!("distribution definition: {}", path.display()));
     }
     let result = install::install(
         &mut runner,
-        &distro,
-        &config,
-        &credentials,
+        distro,
+        config,
+        credentials,
         &Options {
             target: args.target.clone(),
-            zoi: zoi.clone(),
+            zoi: zoi.to_string(),
             uefi,
             secure_boot: zoi_system::secure_boot::firmware_state()
         }
@@ -371,7 +556,7 @@ fn run(mut args: Args) -> Result<()> {
                 "\nThat is what an installation would do; nothing was \
                  changed.{log}"
             );
-            Ok(())
+            Ok(false)
         }
         Ok(recovery_key) => {
             println!(
@@ -379,6 +564,9 @@ fn run(mut args: Args) -> Result<()> {
                 "Done:".green().bold(),
                 distro.name
             );
+            for warning in runner.warnings() {
+                eprintln!("{} {warning}", "Warning:".yellow().bold());
+            }
             if let Some(key) = recovery_key {
                 if args.silent {
                     println!(
@@ -392,23 +580,18 @@ fn run(mut args: Args) -> Result<()> {
                 }
             }
             if args.silent {
-                print_next_steps(&args.target);
-                Ok(())
+                after_silent(config.after, &args.target)?;
             } else {
-                after_install(&distro, &zoi, &args.target)
+                after_install(distro, zoi, &args.target, runner.warnings())?;
             }
+            Ok(false)
         }
         Err(e) => {
             if !args.silent
                 && !args.dry_run
-                && let Some(path) = runner.log_path()
-                && let Err(shown) = tui::installation_stopped(
-                    &format!("{e:#}"),
-                    path,
-                    &args.target
-                )
+                && try_again(&mut runner, &e, &args.target)
             {
-                eprintln!("{} {shown:#}", "Warning:".yellow());
+                return Ok(true);
             }
             Err(anyhow!(
                 "{e:#}\n\nThe installation stopped; {} is left mounted to \
@@ -426,5 +609,78 @@ fn main() -> ExitCode {
             eprintln!("{} {e:#}", "Error:".red().bold());
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An answer file for a UEFI machine.
+    fn answers(distro: &Distro) -> (InstallConfig, Credentials) {
+        let mut config = InstallConfig::defaults(distro);
+        config.disk = Some(DiskConfig::WholeDisk(
+            zoios_installer::config::WholeDisk::plain("/dev/vda")
+        ));
+        config.bootloader = Some(config.default_bootloader(distro, true));
+        let credentials = Credentials {
+            root_password_hash: Some("$y$x".to_string()),
+            encryption_password: Some("secret".to_string()),
+            ..Default::default()
+        };
+        (config, credentials)
+    }
+
+    #[test]
+    fn the_arguments_are_consistent() {
+        use clap::CommandFactory as _;
+
+        Args::command().debug_assert();
+        let read = |args: &[&str]| {
+            let all =
+                std::iter::once("zoios-installer").chain(args.iter().copied());
+            Args::try_parse_from(all).is_ok()
+        };
+        assert!(read(&["--check", "--config", "a.json", "--bios"]));
+        assert!(!read(&["--check"]), "it needs a configuration");
+        assert!(!read(&["--check", "--config", "a.json", "--silent"]));
+        assert!(!read(&["--bios"]));
+    }
+
+    #[test]
+    fn checking_an_answer_file_tells_what_is_wrong() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = answers(&distro);
+        check(&distro, &config, &credentials, true, "zoi")
+            .expect("nothing wrong");
+        // systemd-boot needs UEFI.
+        config.bootloader = Some(zoios_installer::config::BootloaderConfig {
+            kind: zoios_installer::config::Bootloader::SystemdBoot,
+            removable: false,
+            timeout: None,
+            uki: false
+        });
+        assert!(check(&distro, &config, &credentials, false, "zoi").is_err());
+        let error =
+            check(&distro, &config, &Credentials::default(), true, "zoi")
+                .expect_err("no administrator");
+        assert!(error.to_string().contains("root password"), "{error}");
+    }
+
+    #[test]
+    fn a_recovery_key_is_not_shown_to_nobody() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = answers(&distro);
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.encrypt = true;
+        }
+        config.bootloader = Some(config.default_bootloader(&distro, true));
+        config.recovery_key = true;
+        assert_eq!(unseen_recovery_key(&config), None);
+        config.after = Some(After::Reboot);
+        assert!(unseen_recovery_key(&config).is_some());
+        assert!(check(&distro, &config, &credentials, true, "zoi").is_err());
+        config.recovery_key = false;
+        assert_eq!(unseen_recovery_key(&config), None);
     }
 }

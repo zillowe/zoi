@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 use zoi_package::bundle::{relocate_symlink_target, select_bundle_pkg_lua};
 
+mod common;
+
 #[test]
 fn absolute_link_inside_root_becomes_relative() {
-    let root = Path::new("/tmp/zoi-bundle-fetch-XXXX");
+    let root = &common::absolute("/tmp/zoi-bundle-fetch-XXXX");
     let relocated = relocate_symlink_target(
         root,
         Path::new("libtool/build-aux/config.guess"),
@@ -28,12 +30,12 @@ fn absolute_link_inside_root_becomes_relative() {
 
 #[test]
 fn link_at_root_and_target_in_same_directory() {
-    let root = Path::new("/tmp/fetch");
+    let root = &common::absolute("/tmp/fetch");
     assert_eq!(
         relocate_symlink_target(
             root,
             Path::new("link"),
-            Path::new("/tmp/fetch/a/b")
+            &common::absolute("/tmp/fetch/a/b")
         ),
         Some(PathBuf::from("a/b"))
     );
@@ -41,7 +43,7 @@ fn link_at_root_and_target_in_same_directory() {
         relocate_symlink_target(
             root,
             Path::new("dir/link"),
-            Path::new("/tmp/fetch/dir/target")
+            &common::absolute("/tmp/fetch/dir/target")
         ),
         Some(PathBuf::from("target"))
     );
@@ -49,7 +51,7 @@ fn link_at_root_and_target_in_same_directory() {
         relocate_symlink_target(
             root,
             Path::new("dir/link"),
-            Path::new("/tmp/fetch/./dir/../dir/target")
+            &common::absolute("/tmp/fetch/./dir/../dir/target")
         ),
         Some(PathBuf::from("target"))
     );
@@ -57,7 +59,7 @@ fn link_at_root_and_target_in_same_directory() {
 
 #[test]
 fn relative_and_outside_targets_are_left_alone() {
-    let root = Path::new("/tmp/fetch");
+    let root = &common::absolute("/tmp/fetch");
     assert_eq!(
         relocate_symlink_target(
             root,
@@ -70,7 +72,7 @@ fn relative_and_outside_targets_are_left_alone() {
         relocate_symlink_target(
             root,
             Path::new("link"),
-            Path::new("/etc/passwd")
+            &common::absolute("/etc/passwd")
         ),
         None
     );
@@ -79,7 +81,7 @@ fn relative_and_outside_targets_are_left_alone() {
         relocate_symlink_target(
             root,
             Path::new("link"),
-            Path::new("/tmp/fetch-other/file")
+            &common::absolute("/tmp/fetch-other/file")
         ),
         None
     );
@@ -88,7 +90,7 @@ fn relative_and_outside_targets_are_left_alone() {
         relocate_symlink_target(
             root,
             Path::new("link"),
-            Path::new("/tmp/fetch/../secret")
+            &common::absolute("/tmp/fetch/../secret")
         ),
         None
     );

@@ -110,15 +110,20 @@ fn test_remote_policy_merging() {
     let root = tmp.path().to_path_buf();
     common::TestContextGuard::set_sysroot(root.clone());
 
-    let cache_dir = root.join("var").join("cache").join("zoi");
-    std::fs::create_dir_all(&cache_dir).expect("unwrap failed");
+    let data_dir = zoi_core::utils::get_system_data_dir();
+    std::fs::create_dir_all(&data_dir).expect("unwrap failed");
     let remote_policy_yaml = r"
 denied_packages:
   - evil-pkg
 allow_deny_lists_unoverridable: true
 ";
-    std::fs::write(cache_dir.join("policy.cache.yaml"), remote_policy_yaml)
+    std::fs::write(data_dir.join("policy.cache.yaml"), remote_policy_yaml)
         .expect("unwrap failed");
+
+    // Only while the system's configuration asks for one.
+    let cfg = config::read_config().expect("config without remote policy");
+    assert!(!cfg.policy.allow_deny_lists_unoverridable);
+    write_system_config(&root, "remote_policy: {url: https://example.org/p}\n");
 
     let cfg =
         config::read_config().expect("config should read with remote policy");
@@ -178,4 +183,96 @@ fn official_registry_gains_built_in_keys_missing_from_its_saved_list() {
     for key in config::get_builtin_authorities() {
         assert!(authorities.contains(&key), "built-in key {key} is trusted");
     }
+}
+
+/// Writes `yaml` as the system's configuration, inside the sysroot `root`.
+fn write_system_config(root: &std::path::Path, yaml: &str) {
+    common::TestContextGuard::set_sysroot(root.to_path_buf());
+    let dir = zoi_core::utils::get_system_config_dir();
+    std::fs::create_dir_all(&dir).expect("system config dir");
+    std::fs::write(dir.join("config.yaml"), yaml).expect("system config");
+}
+
+/// Changing one of the user's settings writes only that one: the defaults of
+/// the others would override what the system's configuration says.
+#[test]
+fn a_user_change_does_not_override_the_system() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    write_system_config(
+        tmp.path(),
+        "offline_mode: true\nkernel_retention: 7\ndefault_registry:\n  \
+         handle: corp\n  url: https://example.com/corp.git\n"
+    );
+    let path =
+        zoi_core::config_settings::path(false).expect("user config path");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+    std::fs::write(&path, "from_a_newer_zoi: 1\ndefault_registry:\n")
+        .expect("user config");
+
+    config::add_cache_mirror("https://example.com/m").expect("mirror");
+
+    let cfg = config::read_config().expect("config");
+    assert_eq!(cfg.cache_mirrors, vec!["https://example.com/m"]);
+    assert!(cfg.offline_mode);
+    assert_eq!(cfg.kernel_retention, 7);
+    assert_eq!(cfg.default_registry.expect("registry").handle, "corp");
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(text.contains("from_a_newer_zoi: 1"), "{text}");
+    assert!(!text.contains("offline_mode"), "{text}");
+
+    config::remove_cache_mirror("https://example.com/m").expect("remove");
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(!text.contains("cache_mirrors"), "{text}");
+}
+
+/// A mistake in the system's configuration must not drop its policy.
+#[test]
+fn a_broken_system_config_is_an_error() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let policy = "policy:\n  denied_packages: [bad]\n";
+    write_system_config(tmp.path(), &format!("jobs: four\n{policy}"));
+    let err = config::read_config().expect_err("must not be ignored");
+    assert!(format!("{err:#}").contains("config.yaml"), "{err:#}");
+    assert!(zoi_core::pgp::post_quantum_required().is_err());
+
+    // Nothing but comments, and settings without a value, are fine.
+    write_system_config(tmp.path(), "# nothing yet\n");
+    config::read_config().expect("an empty file");
+    write_system_config(tmp.path(), &format!("repos:\njobs:\n{policy}"));
+    let cfg = config::read_config().expect("empty settings");
+    assert_eq!(cfg.policy.denied_packages, Some(vec!["bad".to_string()]));
+
+    write_system_config(
+        tmp.path(),
+        "remote_policy: {url: https://example.org/p}\n"
+    );
+    let data = zoi_core::utils::get_system_data_dir();
+    std::fs::create_dir_all(&data).expect("data dir");
+    std::fs::write(data.join("policy.cache.yaml"), "denied_packages: 3\n")
+        .expect("remote policy");
+    assert!(config::read_config().is_err(), "nor the remote policy's");
+}
+
+#[test]
+fn mirrors_keep_the_order_they_are_listed_in() {
+    let _ctx = common::TestContextGuard::acquire();
+    config::add_cache_mirror("https://z.example.com").expect("first");
+    config::add_cache_mirror("https://a.example.com").expect("second");
+    assert_eq!(
+        config::read_config().expect("config").cache_mirrors,
+        vec!["https://z.example.com", "https://a.example.com"]
+    );
+}
+
+#[test]
+fn a_git_repository_name_cannot_leave_its_directory() {
+    let _ctx = common::TestContextGuard::acquire();
+    let data = zoi_core::utils::get_user_data_dir().expect("data dir");
+    let keep = data.join("pkgs/store");
+    std::fs::create_dir_all(data.join("pkgs/git")).expect("git dir");
+    std::fs::create_dir_all(&keep).expect("store");
+    assert!(config::remove_git_repo("..").is_err());
+    assert!(keep.is_dir());
 }

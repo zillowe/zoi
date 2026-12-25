@@ -3,8 +3,9 @@
 //!
 //! Each line goes as a syslog message (RFC 5424) over TCP, one per line, as
 //! rsyslog, syslog-ng and `nc -lk` take them. It is not encrypted; the log
-//! never holds passwords. A server that does not answer never holds the
-//! installation up: its lines are dropped.
+//! never holds the passwords the installer knows, nor the configuration's own
+//! commands. A server that does not answer never holds the installation up:
+//! its lines are dropped.
 
 use std::io::Write as _;
 use std::net::{TcpStream, ToSocketAddrs as _};

@@ -4,13 +4,38 @@ use mlua::{Lua, LuaSerdeExt};
 
 use crate::{cmd, pkg};
 
+/// Refuses the build options a test run would ignore: it runs the recipe on
+/// this machine, which someone asking for isolation must not find out later.
+///
+/// # Errors
+///
+/// Returns an error naming what is not supported.
+pub fn check_options(args: &cmd::package::build::BuildCommand) -> Result<()> {
+    if args.pure || args.method != "native" || args.image.is_some() {
+        return Err(anyhow!(
+            "zoi package test runs on this machine, without isolation. To \
+             test in a sandbox, use zoi package build --test with --pure or \
+             --method."
+        ));
+    }
+    if args.platform.len() > 1 {
+        return Err(anyhow!(
+            "zoi package test takes a single platform, not {}.",
+            args.platform.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// Runs tests for a Zoi package defined in a `.pkg.lua` file.
 ///
 /// # Errors
 ///
-/// Returns an error if the package file cannot be parsed, if the build
-/// environment cannot be set up, or if the package tests fail.
+/// Returns an error if an option is not supported, if the package file cannot
+/// be parsed, if the build environment cannot be set up, or if the package
+/// tests fail.
 pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
+    check_options(args)?;
     println!("Testing package from: {}", args.package_file.display());
 
     // `--platform` defaults to `current`, which names this machine's
@@ -60,9 +85,11 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
         return Ok(());
     };
 
-    let build_dir = tempfile::Builder::new()
-        .prefix(&format!("zoi-test-{}-{}", pkg_for_meta.name, platform))
-        .tempdir()?;
+    let build_dir = pkg::package::scratch::ScratchDir::create(&format!(
+        "zoi-test-{}-{platform}",
+        pkg_for_meta.name
+    ))?;
+    let started = std::time::SystemTime::now();
     println!("Using build directory: {}", build_dir.path().display());
     let staging_dir = build_dir.path().join("staging");
     let pkg_lua_dir = args
@@ -86,6 +113,24 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
     // Built with the flags of a real build, debug information included.
     let keep_debug =
         crate::pkg::package::flags::keeps_debug(&pkg_for_meta, &platform);
+
+    // As in a build, the declared sources are in place before prepare().
+    let sources = crate::pkg::package::sources::fetch_and_place(
+        &crate::pkg::package::sources::applicable(
+            &pkg_for_meta,
+            &platform,
+            Some(resolved_build_type.as_str())
+        ),
+        &crate::pkg::package::sources::SourceOptions {
+            pkg_lua_dir,
+            build_dir: build_dir.path(),
+            platform: &platform,
+            build_type: Some(resolved_build_type.as_str()),
+            quiet: false
+        }
+    )?;
+
+    let source_date;
 
     // As in a build, prepare() and build() run once, without a sub-package
     // or staging directory; package() and test() then run per sub-package.
@@ -113,6 +158,7 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
             build_dir.path(),
             keep_debug
         )?;
+        crate::pkg::package::sources::expose(&lua, &sources)?;
         lua.load(&lua_code)
             .exec()
             .map_err(|e| anyhow!(e.to_string()))?;
@@ -129,6 +175,12 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
                 .call::<()>(lua_args.clone())
                 .map_err(|e| anyhow!(e.to_string()))?;
         }
+
+        source_date = crate::pkg::package::source_date::of_build(
+            build_dir.path(),
+            started
+        )?;
+        crate::pkg::package::source_date::export(&lua, source_date)?;
 
         let is_build_quiet = pkg_for_meta.is_stage_quiet("build", false);
         zoi_lua::api::system::set_session_quiet(&lua, is_build_quiet);
@@ -186,6 +238,8 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
             build_dir.path(),
             keep_debug
         )?;
+        crate::pkg::package::source_date::export(&lua, source_date)?;
+        crate::pkg::package::sources::expose(&lua, &sources)?;
 
         let pkg_table = lua
             .to_value(&pkg_for_meta)
@@ -219,7 +273,7 @@ pub fn run(args: &cmd::package::build::BuildCommand) -> Result<()> {
 
         // package() only records zcp, zln, zchmod and the like; stage them
         // as a build does, so test() checks the files the package ships.
-        let _ownership = crate::pkg::package::build::process_build_operations(
+        let _attributes = crate::pkg::package::build::process_build_operations(
             &lua,
             &sub_package,
             pkg_lua_dir_str,

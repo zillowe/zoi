@@ -61,7 +61,18 @@ pub fn run(
         return show_published(&chosen, &owners, raw);
     }
 
-    let Some((pkg, handle)) = resolve_package(term) else {
+    // The published file lists, which may have to be downloaded, are only
+    // searched for a name the synced page indexes do not settle.
+    let package = local_package(term).or_else(|| {
+        let is_page = !pages_named(&indexes, term).is_empty()
+            && !index_has_package(&indexes, term);
+        if is_page {
+            None
+        } else {
+            published_package(term)
+        }
+    });
+    let Some((pkg, handle)) = package else {
         // A page's name without its section: its only page, or the
         // sections to choose from.
         let pages = pages_named(&indexes, term);
@@ -114,14 +125,26 @@ pub fn run(
     }
 }
 
-/// The package named `term`, with its registry: from its recipe, else
-/// from a registry's index by its exact name.
+/// The package named `term`, with its registry (see [`local_package`] and
+/// [`published_package`]).
 fn resolve_package(term: &str) -> Option<(types::Package, Option<String>)> {
+    local_package(term).or_else(|| published_package(term))
+}
+
+/// The package named `term`, with its registry: from its recipe, else the
+/// installed one.
+fn local_package(term: &str) -> Option<(types::Package, Option<String>)> {
     if let Ok((pkg, _, _, _, handle, _, _)) =
         resolve::resolve_package_and_version(term, None, true, false)
     {
         return Some((pkg, handle));
     }
+    installed_package(term)
+}
+
+/// The package named exactly `term` in a registry's index, with its
+/// registry.
+fn published_package(term: &str) -> Option<(types::Package, Option<String>)> {
     let config = crate::pkg::config::read_config().ok()?;
     let handles = registry_handles(&config);
     crate::pkg::sync::index::search_file_lists(&handles, false, |handle| {
@@ -136,7 +159,16 @@ fn resolve_package(term: &str) -> Option<(types::Package, Option<String>)> {
     .results
     .into_iter()
     .next()
-    .or_else(|| installed_package(term))
+}
+
+/// Whether a page index has a package named `name`.
+fn index_has_package(indexes: &[(String, ManIndex)], name: &str) -> bool {
+    indexes.iter().any(|(_, index)| {
+        index
+            .packages
+            .keys()
+            .any(|id| split_id(id).is_some_and(|(_, n)| n == name))
+    })
 }
 
 /// The installed package `term` names, for one installed from a local

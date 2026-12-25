@@ -39,8 +39,19 @@ pub struct PluginManager {
     pub lua: Lua
 }
 
+/// The configuration of the project in the current directory, unless the user
+/// did not approve it or this process uses no projects.
+fn approved_project() -> Option<project::config::ProjectConfig> {
+    let approved = !zoi_core::project_trust::projects_ignored()
+        && zoi_core::project_trust::is_approved(std::path::Path::new("."))
+            .unwrap_or(false);
+    approved.then(|| project::config::load().ok()).flatten()
+}
+
 impl PluginManager {
     /// Initializes a new `PluginManager` and sets up the global Lua API.
+    /// `zoi.project` is the project in the current directory, if the user
+    /// approved it: any other's `zoi.lua` is not evaluated.
     ///
     /// This injects the entire `zoi.*` API surface into the Lua environment,
     /// enabling plugins to interact with the filesystem, HTTP, archives,
@@ -51,14 +62,23 @@ impl PluginManager {
     /// Returns an error if the Lua VM cannot be initialized or if the `zoi` API
     /// fails to be injected.
     pub fn new() -> Result<Self> {
+        let project = approved_project();
         let lua = Lua::new();
+        // Luau's own `require` would load files the plugin's trusted hash
+        // does not cover.
+        lua.globals()
+            .set("require", Value::Nil)
+            .map_err(|e| anyhow!(e.to_string()))?;
         let manager = Self { lua };
-        manager.setup_api()?;
+        manager.setup_api(project)?;
         Ok(manager)
     }
 
     /// Sets up the global `zoi` API in the Lua environment.
-    fn setup_api(&self) -> Result<()> {
+    fn setup_api(
+        &self,
+        project: Option<project::config::ProjectConfig>
+    ) -> Result<()> {
         let zoi = self
             .lua
             .create_table()
@@ -184,7 +204,10 @@ impl PluginManager {
         let set_data = self
             .lua
             .create_function(|_, (key, value): (String, Value)| {
-                let mut state = read_plugin_state().unwrap_or_default();
+                // Not started afresh when the file is damaged: that would
+                // drop what every plugin saved.
+                let mut state = read_plugin_state()
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                 let json_val: serde_json::Value = match value {
                     Value::String(s) => {
                         serde_json::Value::String(s.to_str()?.to_string())
@@ -255,7 +278,7 @@ impl PluginManager {
         zoi.set("get_package", get_package)
             .map_err(|e| anyhow!(e.to_string()))?;
 
-        if let Ok(config) = project::config::load() {
+        if let Some(config) = project {
             let project_table = self
                 .lua
                 .create_table()
@@ -520,197 +543,12 @@ impl PluginManager {
             .lua
             .create_function(
                 |_, (source, dest, strip): (String, String, Option<usize>)| {
-                    fn safe_stripped_relative_path(
-                        path: &Path,
-                        strip: usize
-                    ) -> Result<Option<PathBuf>, std::io::Error>
-                    {
-                        let mut sanitized = PathBuf::new();
-                        let mut has_component = false;
-                        for component in path.components().skip(strip) {
-                            match component {
-                                std::path::Component::Normal(part) => {
-                                    sanitized.push(part);
-                                    has_component = true;
-                                }
-                                std::path::Component::CurDir => {}
-                                _ => {
-                                    return Err(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidInput,
-                                        format!(
-                                            "Archive entry escapes \
-                                             destination: {}",
-                                            path.display()
-                                        )
-                                    ));
-                                }
-                            }
-                        }
-                        if has_component {
-                            Ok(Some(sanitized))
-                        } else {
-                            Ok(None)
-                        }
-                    }
-
-                    fn unpack_with_strip<R: std::io::Read>(
-                        mut archive: tar::Archive<R>,
-                        dest: &Path,
-                        strip: usize
-                    ) -> Result<(), std::io::Error> {
-                        for entry in archive.entries()? {
-                            let mut entry = entry?;
-                            let path = entry.path()?.to_path_buf();
-                            let Some(stripped_path) =
-                                safe_stripped_relative_path(&path, strip)?
-                            else {
-                                continue;
-                            };
-                            entry.unpack(dest.join(stripped_path))?;
-                        }
-                        Ok(())
-                    }
-
-                    let src_path = Path::new(&source);
-                    let dest_path = Path::new(&dest);
-
-                    if !dest_path.exists() {
-                        let _ = fs::create_dir_all(dest_path);
-                    }
-
-                    let file = fs::File::open(src_path).map_err(|e| {
-                        mlua::Error::RuntimeError(e.to_string())
-                    })?;
-                    let archive_path_str = source.to_lowercase();
-
-                    let strip_val = strip.unwrap_or(0);
-
-                    if std::path::Path::new(&archive_path_str)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-                    {
-                        let mut archive =
-                            zip::ZipArchive::new(file).map_err(|e| {
-                                mlua::Error::RuntimeError(e.to_string())
-                            })?;
-                        if strip_val > 0 {
-                            for i in 0..archive.len() {
-                                let mut file =
-                                    archive.by_index(i).map_err(|e| {
-                                        mlua::Error::RuntimeError(e.to_string())
-                                    })?;
-                                let path = PathBuf::from(
-                                    // Since zip 9.0 reading an entry name is
-                                    // fallible, because it is decoded
-                                    // according to the entry's encoding flags.
-                                    file.name()
-                                        .map_err(|e| {
-                                            mlua::Error::RuntimeError(
-                                                e.to_string()
-                                            )
-                                        })?
-                                        .into_owned()
-                                );
-                                let Some(stripped_path) =
-                                    safe_stripped_relative_path(
-                                        &path, strip_val
-                                    )
-                                    .map_err(|e| {
-                                        mlua::Error::RuntimeError(e.to_string())
-                                    })?
-                                else {
-                                    continue;
-                                };
-                                let out_path = dest_path.join(stripped_path);
-                                if file.is_dir() {
-                                    fs::create_dir_all(&out_path).map_err(
-                                        |e| {
-                                            mlua::Error::RuntimeError(
-                                                e.to_string()
-                                            )
-                                        }
-                                    )?;
-                                } else {
-                                    if let Some(p) = out_path.parent() {
-                                        fs::create_dir_all(p).map_err(|e| {
-                                            mlua::Error::RuntimeError(
-                                                e.to_string()
-                                            )
-                                        })?;
-                                    }
-                                    let mut outfile = fs::File::create(
-                                        &out_path
-                                    )
-                                    .map_err(|e| {
-                                        mlua::Error::RuntimeError(e.to_string())
-                                    })?;
-                                    std::io::copy(&mut file, &mut outfile)
-                                        .map_err(|e| {
-                                            mlua::Error::RuntimeError(
-                                                e.to_string()
-                                            )
-                                        })?;
-                                }
-                            }
-                        } else {
-                            archive.extract(dest_path).map_err(|e| {
-                                mlua::Error::RuntimeError(e.to_string())
-                            })?;
-                        }
-                    } else if archive_path_str.ends_with(".tar.gz")
-                        || std::path::Path::new(&archive_path_str)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"))
-                    {
-                        let tar_gz = flate2::read::GzDecoder::new(file);
-                        let archive = tar::Archive::new(tar_gz);
-                        if strip_val > 0 {
-                            unpack_with_strip(archive, dest_path, strip_val)
-                                .map_err(|e| {
-                                    mlua::Error::RuntimeError(e.to_string())
-                                })?;
-                        } else {
-                            let mut archive = archive;
-                            archive.unpack(dest_path).map_err(|e| {
-                                mlua::Error::RuntimeError(e.to_string())
-                            })?;
-                        }
-                    } else if archive_path_str.ends_with(".tar.zst") {
-                        let tar_zst = zstd::stream::read::Decoder::new(file)
-                            .map_err(|e| {
-                                mlua::Error::RuntimeError(e.to_string())
-                            })?;
-                        let archive = tar::Archive::new(tar_zst);
-                        if strip_val > 0 {
-                            unpack_with_strip(archive, dest_path, strip_val)
-                                .map_err(|e| {
-                                    mlua::Error::RuntimeError(e.to_string())
-                                })?;
-                        } else {
-                            let mut archive = archive;
-                            archive.unpack(dest_path).map_err(|e| {
-                                mlua::Error::RuntimeError(e.to_string())
-                            })?;
-                        }
-                    } else if archive_path_str.ends_with(".tar.xz") {
-                        let tar_xz = liblzma::read::XzDecoder::new(file);
-                        let archive = tar::Archive::new(tar_xz);
-                        if strip_val > 0 {
-                            unpack_with_strip(archive, dest_path, strip_val)
-                                .map_err(|e| {
-                                    mlua::Error::RuntimeError(e.to_string())
-                                })?;
-                        } else {
-                            let mut archive = archive;
-                            archive.unpack(dest_path).map_err(|e| {
-                                mlua::Error::RuntimeError(e.to_string())
-                            })?;
-                        }
-                    } else {
-                        return Err(mlua::Error::RuntimeError(format!(
-                            "Unsupported archive format: {source}"
-                        )));
-                    }
+                    extract_stripped(
+                        Path::new(&source),
+                        Path::new(&dest),
+                        strip.unwrap_or(0)
+                    )
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(true)
                 }
             )
@@ -736,10 +574,7 @@ impl PluginManager {
                     .user_agent("zoi-plugin")
                     .build()
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                match client.get(&url).send() {
-                    Ok(resp) => Ok(resp.text().ok()),
-                    Err(_) => Ok(None)
-                }
+                Ok(response_text(client.get(&url).send()))
             })
             .map_err(|e| anyhow!(e.to_string()))?;
         http_table
@@ -785,10 +620,7 @@ impl PluginManager {
                     .user_agent("zoi-plugin")
                     .build()
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                match client.post(&url).body(body).send() {
-                    Ok(resp) => Ok(resp.text().ok()),
-                    Err(_) => Ok(None)
-                }
+                Ok(response_text(client.post(&url).body(body).send()))
             })
             .map_err(|e| anyhow!(e.to_string()))?;
         http_table
@@ -1067,7 +899,7 @@ impl PluginManager {
         // stands, and they would otherwise be asked again on every run.
         if trusted_changed {
             let content = serde_json::to_string_pretty(&trusted)?;
-            fs::write(trusted_path, content)?;
+            zoi_core::atomic::write(&trusted_path, content, 0o644)?;
         }
 
         if !errors.is_empty() {
@@ -1242,26 +1074,113 @@ pub fn get_plugin_dir() -> Result<PathBuf> {
     Ok(utils::get_user_data_dir()?.join("plugins"))
 }
 
+/// Unpacks the archive at `source` into `dest`, without the first `strip`
+/// components of every path in it.
+///
+/// With `strip`, the archive is unpacked into a temporary directory first
+/// and what is `strip` levels down is moved into place: so its links are
+/// checked against the paths they were made for.
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be read, holds a path outside
+/// itself, or cannot be written to `dest`.
+fn extract_stripped(source: &Path, dest: &Path, strip: usize) -> Result<()> {
+    let name = source.to_string_lossy();
+    if strip == 0 {
+        return zoi_lua::api::archive::extract_archive(source, &name, dest);
+    }
+    fs::create_dir_all(dest)?;
+    let work = tempfile::Builder::new()
+        .prefix(".zoi-extract-")
+        .tempdir_in(dest)?;
+    let unpacked = work.path().join("root");
+    zoi_lua::api::archive::extract_archive(source, &name, &unpacked)?;
+
+    let mut level = vec![unpacked];
+    for _ in 0..strip {
+        let mut below = Vec::new();
+        for dir in level {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                // Not true for a link to a directory.
+                if entry.file_type()?.is_dir() {
+                    below.push(entry.path());
+                }
+            }
+        }
+        below.sort();
+        level = below;
+    }
+    for dir in level {
+        move_children(&dir, dest)?;
+    }
+    Ok(())
+}
+
+/// Moves everything in `from` into `to`. A directory is merged into one
+/// that is there; anything else replaces what has its name, a link
+/// included, rather than follow it.
+///
+/// # Errors
+///
+/// Returns an error if something cannot be moved.
+fn move_children(from: &Path, to: &Path) -> Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if let Ok(existing) = fs::symlink_metadata(&target) {
+            if existing.is_dir() {
+                if !entry.file_type()?.is_dir() {
+                    return Err(anyhow!(
+                        "Cannot replace the directory {} with a file",
+                        target.display()
+                    ));
+                }
+                move_children(&entry.path(), &target)?;
+                continue;
+            }
+            zoi_core::utils::remove_link(&target)?;
+        }
+        fs::rename(entry.path(), &target)?;
+    }
+    Ok(())
+}
+
+/// The body of a plugin's HTTP response, or `None` (`nil` in Lua) when the
+/// request failed or the server answered with an error status.
+fn response_text(
+    response: reqwest::Result<reqwest::blocking::Response>
+) -> Option<String> {
+    response
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(reqwest::blocking::Response::text)
+        .ok()
+}
+
 /// Reads the persistent state for plugins from state.json.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or is damaged.
 fn read_plugin_state() -> Result<HashMap<String, serde_json::Value>> {
     let path = get_plugin_dir()?.join("state.json");
     if !path.exists() {
         return Ok(HashMap::new());
     }
-    let content = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&content).unwrap_or_default())
+    let content = fs::read_to_string(&path)?;
+    serde_json::from_str(&content).map_err(|e| {
+        anyhow!("The plugin data in {} is damaged: {e}", path.display())
+    })
 }
 
 /// Writes the persistent state for plugins to state.json.
 fn write_plugin_state(
     state: &HashMap<String, serde_json::Value>
 ) -> Result<()> {
-    let plugin_dir = get_plugin_dir()?;
-    fs::create_dir_all(&plugin_dir)?;
-    let path = plugin_dir.join("state.json");
+    let path = get_plugin_dir()?.join("state.json");
     let content = serde_json::to_string_pretty(state)?;
-    fs::write(path, content)?;
-    Ok(())
+    zoi_core::atomic::write(&path, content, 0o644)
 }
 
 /// Asks the user `prompt` on stderr and reads a yes/no answer from stdin;
@@ -1277,5 +1196,5 @@ fn ask_trust(prompt: &str) -> bool {
     if std::io::stdin().read_line(&mut input).is_err() {
         return false;
     }
-    input.trim().eq_ignore_ascii_case("y")
+    zoi_core::utils::is_yes(&input)
 }

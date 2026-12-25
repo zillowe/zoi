@@ -4,6 +4,9 @@
 //! (vendored cargo homes and Go modules run to tens of thousands of files and
 //! overflowed CI job logs). Every fetched file, nested or a symlink, must
 //! still end up in the archive.
+//!
+//! The recipe is written for `bash` and makes a symlink.
+#![cfg(unix)]
 
 use std::collections::BTreeSet;
 use std::fs;

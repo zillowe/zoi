@@ -5,7 +5,7 @@
 //! distribution building.
 
 use std::fmt::Write as _;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 
 use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
@@ -28,6 +28,19 @@ pub struct SystemCommand {
     pub command: SystemSubcommands
 }
 
+impl SystemCommand {
+    /// Whether it only runs a program of the user's in the terminal.
+    #[must_use]
+    pub fn is_interactive(&self) -> bool {
+        matches!(
+            self.command,
+            SystemSubcommands::Distro {
+                command: DistroSubcommands::Chroot { .. }
+            }
+        )
+    }
+}
+
 /// Available system subcommands.
 #[derive(Subcommand, Debug)]
 pub enum SystemSubcommands {
@@ -35,7 +48,22 @@ pub enum SystemSubcommands {
     Apply {
         /// Path to the system configuration file
         #[arg(default_value = "/etc/zoi/system.lua")]
-        file: String
+        file: String,
+        /// Apply it even if nobody could log in and administer the system
+        /// afterwards
+        #[arg(long)]
+        allow_lockout: bool,
+        /// Show what would change in each part of the system, and change
+        /// nothing
+        #[arg(long)]
+        dry_run: bool
+    },
+    /// Show what /etc/zoi/system.lua declares differently from an earlier
+    /// configuration
+    Diff {
+        /// Generation ID to compare with (default: the configuration applied
+        /// last)
+        generation: Option<u32>
     },
     /// Show or change /etc/zoi/system.lua
     #[command(flatten)]
@@ -94,6 +122,12 @@ pub enum SystemSubcommands {
         #[command(subcommand)]
         command: BootSubcommands
     },
+    /// List the kernels in /boot, or remove one kept from an earlier update
+    Kernel {
+        /// Kernel subcommands.
+        #[command(subcommand)]
+        command: crate::cmd::kernel::KernelSubcommands
+    },
     /// Fix the running kernel without a reboot
     #[command(alias = "live-patch")]
     Livepatch {
@@ -123,9 +157,9 @@ pub enum LivepatchSubcommands {
 /// Commands for the boot files Zoi writes.
 #[derive(Subcommand, Debug)]
 pub enum BootSubcommands {
-    /// Regenerate the boot files: module index, initramfs, unified kernel
-    /// images, bootloader entries (finishes an update whose boot step
-    /// failed)
+    /// Regenerate the boot files: module index, DKMS modules, initramfs,
+    /// unified kernel images, bootloader entries (finishes an update whose
+    /// boot step failed)
     Regenerate,
     /// Make the next boot (only) start an entry: a kernel version, or a
     /// bootloader entry id
@@ -164,8 +198,12 @@ pub enum SnapshotSubcommands {
     /// Make a snapshot the root at the next boot (the current root is
     /// kept as a new snapshot)
     Rollback {
-        /// Snapshot number
-        number: u32
+        /// Snapshot number (default: the one the system was booted into)
+        number: Option<u32>,
+        /// Also when /boot has no kernel that matches the snapshot, or the
+        /// replaced root cannot be put in the boot menu
+        #[arg(long)]
+        force: bool
     },
     /// Delete a snapshot
     #[command(alias = "rm")]
@@ -182,6 +220,34 @@ pub enum SnapshotSubcommands {
     Unpin {
         /// Snapshot number
         number: u32
+    },
+    /// List the packages and files that changed since a snapshot
+    Status {
+        /// Snapshot number
+        number: u32,
+        /// Compare with this snapshot instead of the running system
+        #[arg(long, value_name = "NUMBER")]
+        to: Option<u32>
+    },
+    /// Show the lines that changed in files since a snapshot
+    Diff {
+        /// Snapshot number
+        number: u32,
+        /// Only these files and directories, as whole paths
+        #[arg(value_name = "PATH")]
+        paths: Vec<std::path::PathBuf>,
+        /// Compare with this snapshot instead of the running system
+        #[arg(long, value_name = "NUMBER")]
+        to: Option<u32>
+    },
+    /// Bring files back from a snapshot, without a rollback. Files that are
+    /// not in the snapshot stay
+    Restore {
+        /// Snapshot number
+        number: u32,
+        /// The files and directories, as whole paths
+        #[arg(value_name = "PATH", required = true)]
+        paths: Vec<std::path::PathBuf>
     }
 }
 
@@ -198,7 +264,11 @@ pub enum DistroSubcommands {
         config: String,
         /// Show the build plan without executing destructive commands
         #[arg(long)]
-        dry_run: bool
+        dry_run: bool,
+        /// Only warn when this service of the configuration cannot be
+        /// enabled (can be repeated)
+        #[arg(long, value_name = "UNIT")]
+        optional_service: Vec<String>
     },
     /// Enter a `ZoiOS` sysroot (chroot) with automatic device mounting
     Chroot {
@@ -234,10 +304,9 @@ impl From<HashAlgorithmArg> for zoi_system::secret::HashAlgorithm {
 /// Commands for managing secrets like password hashes and encrypted strings.
 #[derive(Subcommand, Debug)]
 pub enum SecretSubcommands {
-    /// Generate a one-way hash of a password for use in system.lua
+    /// Generate a one-way hash of a password for use in system.lua. The
+    /// password is asked for, or read from standard input
     Hash {
-        /// The password to hash
-        password: String,
         /// The hash algorithm: yescrypt works for logins (PAM/libxcrypt);
         /// argon2 is for programs that check Argon2 themselves
         #[arg(
@@ -248,11 +317,9 @@ pub enum SecretSubcommands {
         )]
         algorithm: HashAlgorithmArg
     },
-    /// Encrypt a sensitive string (like an API key) so only Zoi can decrypt it
-    Encrypt {
-        /// The plaintext string to encrypt
-        value: String
-    },
+    /// Encrypt a sensitive string (like an API key) so only Zoi can decrypt
+    /// it. The string is asked for, or read from standard input
+    Encrypt,
     /// Decrypt a ZOISEC string (only works on the same machine where it was
     /// encrypted)
     Decrypt {
@@ -261,20 +328,63 @@ pub enum SecretSubcommands {
     },
     /// Export the `ZoiSEC` master key as a base64 string
     ExportKey,
-    /// Import a `ZoiSEC` master key from a base64 string
-    ImportKey {
-        /// The base64-encoded master key
-        key: String
-    }
+    /// Import a `ZoiSEC` master key (base64). The key is asked for, or read
+    /// from standard input
+    ImportKey
 }
 
-/// Returns whether a subcommand is carried out by the `zoid` daemon.
+/// Asks for a secret without showing it, twice when `repeat` is set, or
+/// reads it from standard input when that is not a terminal. Never from an
+/// argument: those stay in the shell's history and are shown by `ps`.
+///
+/// # Errors
+///
+/// Returns an error if nothing is given or it cannot be read.
+fn read_secret(prompt: &str, repeat: bool) -> Result<String> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return secret_from(stdin.lock());
+    }
+    let theme = dialoguer::theme::ColorfulTheme::default();
+    let mut question =
+        dialoguer::Password::with_theme(&theme).with_prompt(prompt);
+    if repeat {
+        question = question
+            .with_confirmation("Repeat it", "The two are not the same.");
+    }
+    Ok(question.interact()?)
+}
+
+/// The secret piped in through `input`, without the line break `echo` puts
+/// after it.
+///
+/// # Errors
+///
+/// Returns an error if it is empty, not UTF-8 or cannot be read.
+fn secret_from(mut input: impl Read) -> Result<String> {
+    let mut secret = String::new();
+    input.read_to_string(&mut secret)?;
+    if secret.ends_with('\n') {
+        secret.pop();
+        if secret.ends_with('\r') {
+            secret.pop();
+        }
+    }
+    if secret.is_empty() {
+        return Err(anyhow!("Nothing was given on standard input."));
+    }
+    Ok(secret)
+}
+
+/// Returns whether a subcommand is carried out by the `zoid` daemon, or
+/// shows what the daemon would do or did.
 ///
 /// These operate on the daemon's host system, never on an alternate root.
 pub fn is_daemon_command(command: &SystemSubcommands) -> bool {
     matches!(
         command,
         SystemSubcommands::Apply { .. }
+            | SystemSubcommands::Diff { .. }
             | SystemSubcommands::Declare(_)
             | SystemSubcommands::List
             | SystemSubcommands::Status
@@ -302,10 +412,10 @@ pub fn check_root_supported(
         && is_daemon_command(command)
     {
         return Err(anyhow!(
-            "'--root {}' is not supported for this command: it is carried out \
-             by the zoid daemon, which always operates on the running system. \
-             Use 'zoi system distro build' or 'zoi system distro chroot' to \
-             work with another root.",
+            "'--root {}' is not supported for this command: it is about the \
+             running system, which the zoid daemon manages. Use 'zoi system \
+             distro build' or 'zoi system distro chroot' to work with another \
+             root.",
             root.display()
         ));
     }
@@ -353,10 +463,8 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
             }
         }
         SystemSubcommands::Secret { command } => match command {
-            SecretSubcommands::Hash {
-                password,
-                algorithm
-            } => {
+            SecretSubcommands::Hash { algorithm } => {
+                let password = read_secret("Password", true)?;
                 let hash = zoi_system::secret::hash_password_with(
                     &password,
                     algorithm.into()
@@ -379,7 +487,8 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                     println!("\n  {}", hash.green());
                 }
             }
-            SecretSubcommands::Encrypt { value } => {
+            SecretSubcommands::Encrypt => {
+                let value = read_secret("Value to encrypt", false)?;
                 let encrypted = zoi_system::secret::encrypt_secret(&value)?;
                 println!(
                     "Value encrypted successfully. Use this in your \
@@ -415,8 +524,9 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                         .bold()
                 );
             }
-            SecretSubcommands::ImportKey { key } => {
-                zoi_system::secret::import_master_key(&key)?;
+            SecretSubcommands::ImportKey => {
+                let key = read_secret("Master key (base64)", false)?;
+                zoi_system::secret::import_master_key(key.trim())?;
                 println!(
                     "{} ZoiSEC master key imported successfully.",
                     "Success:".green()
@@ -427,7 +537,8 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
             DistroSubcommands::Build {
                 target,
                 config,
-                dry_run
+                dry_run,
+                optional_service
             } => {
                 let target_path = std::path::Path::new(&target);
                 let config = load_system_lua(&config)?;
@@ -524,11 +635,12 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 );
                 let settings_root = std::fs::canonicalize(target_path)
                     .unwrap_or_else(|_| target_path.to_path_buf());
-                let outcome = zoi_system::apply::apply_configuration(
+                let mut outcome = zoi_system::apply::apply_configuration(
                     &settings_root,
                     &config,
                     dry_run
                 );
+                outcome.excuse_services(&optional_service);
                 outcome.print();
                 if let Some(hooks) = hooks {
                     let mut problems = rerun_hooks_for_settings(
@@ -857,6 +969,7 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 if !zoi_core::utils::is_effective_root() {
                     return Err(anyhow!("signing the boot chain needs root"));
                 }
+                let _lock = crate::cmd::kernel::boot_lock()?;
                 let root = zoi_system::kernel::system_root();
                 let report = zoi_system::kernel::resign_all_in(&root)?;
                 report.print();
@@ -871,50 +984,60 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
             }
         },
         SystemSubcommands::Boot { command } => run_boot(command)?,
+        SystemSubcommands::Kernel { command } => {
+            crate::cmd::kernel::run(&command)?;
+        }
         SystemSubcommands::Livepatch { command } => run_livepatch(&command)?,
-        SystemSubcommands::Apply { file } => {
+        SystemSubcommands::Apply {
+            file,
+            allow_lockout,
+            dry_run
+        } => {
+            if dry_run {
+                let mut config = load_system_lua(&file)?;
+                config.allow_lockout = allow_lockout;
+                return crate::cmd::system_plan::dry_run(&config);
+            }
             #[cfg(unix)]
             {
                 println!(
                     "Reading system configuration from {}...",
                     file.cyan()
                 );
-                let config = load_system_lua(&file)?;
+                let mut config = load_system_lua(&file)?;
+                config.allow_lockout = allow_lockout;
                 let response =
                     send_request(Request::ApplySystemConfig(Box::new(config)))?;
                 handle_response(response)?;
             }
             #[cfg(not(unix))]
             {
-                let _ = file;
+                let _ = (file, allow_lockout);
                 return Err(anyhow!(
                     "OS management daemon commands are only supported on Unix."
                 ));
             }
         }
-        SystemSubcommands::List => {
-            #[cfg(unix)]
-            {
-                let response = send_request(Request::ListGenerations)?;
-                match response {
-                    Response::Generations(gens) => {
-                        print!("{}", format_generations(&gens));
-                    }
-                    _ => handle_response(response)?
-                }
-            }
-            #[cfg(not(unix))]
-            return Err(anyhow!(
-                "OS management daemon commands are only supported on Unix."
-            ));
+        SystemSubcommands::Diff { generation } => {
+            crate::cmd::system_plan::diff(generation)?;
         }
-        SystemSubcommands::Status => {
-            #[cfg(unix)]
-            {
-                let response = send_request(Request::GetStatus)?;
-                handle_response(response)?;
+        #[cfg(unix)]
+        SystemSubcommands::List => {
+            let response = send_request(Request::ListGenerations)?;
+            match response {
+                Response::Generations(gens) => {
+                    print!("{}", format_generations(&gens));
+                }
+                _ => handle_response(response)?
             }
-            #[cfg(not(unix))]
+        }
+        #[cfg(unix)]
+        SystemSubcommands::Status => {
+            let response = send_request(Request::GetStatus)?;
+            handle_response(response)?;
+        }
+        #[cfg(not(unix))]
+        SystemSubcommands::List | SystemSubcommands::Status => {
             return Err(anyhow!(
                 "OS management daemon commands are only supported on Unix."
             ));
@@ -943,7 +1066,7 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
         }
         SystemSubcommands::Snapshot { command } => {
             #[cfg(unix)]
-            run_snapshot_command(command)?;
+            run_snapshot_command(command, yes)?;
             #[cfg(not(unix))]
             {
                 let _ = command;
@@ -995,23 +1118,12 @@ pub fn install_system_packages(
     config: &zoi_system::config::SystemConfig,
     yes: bool
 ) -> Result<()> {
+    // Building a distribution does not hold it yet, and another Zoi would take
+    // this transaction for an interrupted one.
+    let _lock = crate::pkg::lock::acquire_lock()?;
     if config.packages.is_empty() {
         return Ok(());
     }
-    let project_config = zoi_project::config::ProjectConfig {
-        name: "system".to_string(),
-        registries: std::collections::HashMap::new(),
-        packages: Vec::new(),
-        pkgs: config.packages.clone(),
-        pkgs_v2: config.packages_v2.clone(),
-        config: zoi_project::config::ProjectLocalConfig::default(),
-        commands: Vec::new(),
-        environments: Vec::new(),
-        shell: Some(zoi_project::config::ShellSpec::default()),
-        imports: std::collections::BTreeMap::default(),
-        package_export: None
-    };
-
     crate::cmd::install::run(
         &config.packages,
         None,
@@ -1035,8 +1147,75 @@ pub fn install_system_packages(
         false,
         false,
         false,
-        Some(project_config)
+        Some(system_project(config))
     )
+    .map(|_| ())
+}
+
+/// `config`'s `packages({...})` as a project, which carries the options of
+/// table entries to the install.
+pub(crate) fn system_project(
+    config: &zoi_system::config::SystemConfig
+) -> zoi_project::config::ProjectConfig {
+    zoi_project::config::ProjectConfig {
+        name: "system".to_string(),
+        registries: std::collections::HashMap::new(),
+        packages: Vec::new(),
+        pkgs: config.packages.clone(),
+        pkgs_v2: config.packages_v2.clone(),
+        config: zoi_project::config::ProjectLocalConfig::default(),
+        commands: Vec::new(),
+        environments: Vec::new(),
+        shell: Some(zoi_project::config::ShellSpec::default()),
+        imports: std::collections::BTreeMap::default(),
+        package_export: None
+    }
+}
+
+/// The package among `installed` that the entry `spec` of `packages({...})`
+/// asks for in system scope, whatever its version.
+pub(crate) fn installed_for<'a>(
+    spec: &str,
+    installed: &'a [zoi_core::types::InstallManifest]
+) -> Option<&'a zoi_core::types::InstallManifest> {
+    let request = zoi_resolver::resolve::PackageRequest {
+        version_spec: None,
+        ..zoi_resolver::resolve::parse_source_string(spec).ok()?
+    };
+    installed.iter().find(|m| {
+        m.scope == zoi_core::types::Scope::System && asks_for(&request, m)
+    })
+}
+
+/// The version the entry `spec` of `packages({...})` resolves to when it is
+/// not that of the installed package `current`, and whether it is newer.
+///
+/// # Errors
+///
+/// Returns an error if `spec` cannot be resolved.
+pub(crate) fn compare_build(
+    spec: &str,
+    current: &zoi_core::types::InstallManifest,
+    yes: bool
+) -> Result<Option<(bool, String)>> {
+    use zoi_core::version::{FullVersion, display_version, is_newer};
+
+    let (pkg, version, ..) =
+        zoi_resolver::resolve::resolve_package_and_version(
+            spec,
+            Some(zoi_core::types::Scope::System),
+            true,
+            yes
+        )?;
+    let wanted = FullVersion::new(pkg.epoch, &version, &pkg.revision);
+    let have =
+        FullVersion::new(current.epoch, &current.version, &current.revision);
+    Ok((wanted != have).then(|| {
+        (
+            is_newer(have, wanted),
+            display_version(pkg.epoch, &version, &pkg.revision)
+        )
+    }))
 }
 
 /// Brings `config`'s packages that are installed at a different version
@@ -1050,72 +1229,41 @@ pub fn reconcile_installed_versions(
     yes: bool
 ) -> (Vec<String>, Vec<String>) {
     use zoi_core::types::Scope;
-    use zoi_core::version::{FullVersion, is_newer};
 
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let installed =
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
     for spec in &config.packages {
-        let Ok(request) = zoi_resolver::resolve::parse_source_string(spec)
-        else {
+        let Some(current) = installed_for(spec, &installed) else {
             continue;
         };
-        let request = zoi_resolver::resolve::PackageRequest {
-            version_spec: None,
-            ..request
-        };
-        let Some(current) = installed
-            .iter()
-            .find(|m| m.scope == Scope::System && asks_for(&request, m))
-        else {
-            continue;
-        };
-        let (pkg, version, ..) =
-            match zoi_resolver::resolve::resolve_package_and_version(
-                spec,
-                Some(Scope::System),
-                true,
-                yes
-            ) {
-                Ok(resolved) => resolved,
-                Err(e) => {
-                    warnings.push(format!(
-                        "could not check {spec} for a newer version: {e}"
-                    ));
-                    continue;
+        match compare_build(spec, current, yes) {
+            Ok(None) => {}
+            Ok(Some((true, _))) => {
+                if let Err(e) = crate::cmd::update::run_scoped(
+                    Some(Scope::System),
+                    false,
+                    std::slice::from_ref(spec),
+                    yes,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false
+                ) {
+                    errors.push(format!("Failed to update {spec}: {e:#}"));
                 }
-            };
-        let wanted = FullVersion::new(pkg.epoch, &version, &pkg.revision);
-        let have = FullVersion::new(
-            current.epoch,
-            &current.version,
-            &current.revision
-        );
-        if wanted == have {
-            continue;
-        }
-        if is_newer(have, wanted) {
-            if let Err(e) = crate::cmd::update::run_scoped(
-                Some(Scope::System),
-                false,
-                std::slice::from_ref(spec),
-                yes,
-                false,
-                false,
-                false,
-                false,
-                false
-            ) {
-                errors.push(format!("Failed to update {spec}: {e:#}"));
             }
-        } else {
-            warnings.push(format!(
-                "{spec}: {} is installed, newer than the {version} system.lua \
+            Ok(Some((false, wanted))) => warnings.push(format!(
+                "{spec}: {} is installed, newer than the {wanted} system.lua \
                  resolves to; Zoi does not downgrade it (roll back, or \
                  uninstall it, and apply again)",
                 current.version
-            ));
+            )),
+            Err(e) => warnings.push(format!(
+                "could not check {spec} for a newer version: {e}"
+            ))
         }
     }
     (warnings, errors)
@@ -1176,6 +1324,28 @@ pub fn remove_undeclared_packages(
         .collect()
 }
 
+/// Takes the packages out of `going` that one of `installed` which stays
+/// needs. Returns each with a package that needs it.
+pub(crate) fn keep_needed(
+    installed: &Installed,
+    going: &mut Vec<zoi_core::types::InstallManifest>
+) -> Vec<(
+    zoi_core::types::InstallManifest,
+    zoi_core::types::InstallManifest
+)> {
+    let mut kept = Vec::new();
+    // Keeping one can mean that another it needs has to stay as well.
+    while let Some((index, needed_by)) =
+        going.iter().enumerate().find_map(|(index, manifest)| {
+            let needed_by = installed.needed_by(manifest, going.as_slice());
+            needed_by.first().cloned().map(|first| (index, first))
+        })
+    {
+        kept.push((going.remove(index), needed_by));
+    }
+    kept
+}
+
 /// Removes `packages`, which a configuration no longer lists, as
 /// [`remove_undeclared_packages`] describes. Returns the source and error
 /// of each that failed.
@@ -1192,14 +1362,7 @@ pub(crate) fn remove_packages(
         Err(e) => return vec![("packages".to_string(), e)]
     };
     let mut failed = Vec::new();
-    // Keeping one can mean that another it needs has to stay as well.
-    while let Some((index, needed_by)) =
-        packages.iter().enumerate().find_map(|(index, manifest)| {
-            let needed_by = installed.needed_by(manifest, &packages);
-            needed_by.first().cloned().map(|first| (index, first))
-        })
-    {
-        let manifest = packages.remove(index);
+    for (manifest, needed_by) in keep_needed(&installed, &mut packages) {
         let source = unversioned_manifest_source(&manifest);
         let parent = zoi_resolver::local::installed_manifest_source(&needed_by);
         println!("Keeping {source}, which {parent} needs, as a dependency.");
@@ -1276,17 +1439,28 @@ fn run_boot(command: BootSubcommands) -> Result<()> {
     if !zoi_core::utils::is_effective_root() {
         return Err(anyhow!("changing the boot files needs root"));
     }
+    // `confirm` runs at every start, where waiting could make it fail.
+    let _lock = if matches!(command, BootSubcommands::Confirm) {
+        None
+    } else {
+        crate::cmd::kernel::boot_lock()?
+    };
     let root = zoi_system::kernel::system_root();
     let boot = zoi_system::kernel::configured_boot(&root);
     match command {
         BootSubcommands::Regenerate => {
-            let report = zoi_system::kernel::regenerate_all_in(&root, &boot)?;
+            let report = zoi_system::kernel::rebuild_all_in(&root, &boot)?;
             report.print();
             if !report.errors.is_empty() {
                 return Err(anyhow!(
                     "{} step(s) failed: the system may not boot its kernels",
                     report.errors.len()
                 ));
+            }
+            if let Ok(manager) = zoi_system::snapshot::SnapshotManager::detect(
+                &zoi_system::snapshot::SystemRunner
+            ) {
+                manager.boot_files_written()?;
             }
             println!(
                 "{} The boot files are up to date{}.",
@@ -1672,14 +1846,31 @@ fn print_secure_boot_status() {
     let root = zoi_system::kernel::system_root();
     let boot = zoi_system::kernel::configured_boot(&root);
     let policy = Policy::for_root(&root, boot.secure_boot.as_ref());
+    // What the settings decide is not known without them, and a key others
+    // cannot see looks like none.
+    let hidden = boot.denied
+        || (policy.key.is_none() && !zoi_core::utils::is_effective_root());
+    let unknown = if hidden {
+        Some("not known, this needs root")
+    } else if boot.problem.is_some() {
+        Some("not known")
+    } else {
+        None
+    };
     println!("{} {}", "Secure Boot:".bold(), policy.state.label());
     let signing = match (policy.required, policy.sign) {
+        _ if unknown.is_some() => unknown.unwrap_or_default().yellow(),
         (true, _) => "required (every boot file must be signed)".green(),
         (false, true) => "on (a key is present)".green(),
         (false, false) => "off".normal()
     };
     println!("{} {signing}", "Signing:".bold());
     match &policy.key {
+        _ if unknown.is_some() => println!(
+            "{} {}",
+            "Key:".bold(),
+            unknown.unwrap_or_default().yellow()
+        ),
         Some(key) => println!(
             "{} {} (certificate {})",
             "Key:".bold(),
@@ -1706,7 +1897,16 @@ fn print_secure_boot_status() {
     {
         println!("{} {}", "Lockdown:".bold(), lockdown.trim());
     }
-    println!("{} {}", "Kernel command line:".bold(), boot.cmdline);
+    let no_settings = if boot.denied {
+        Some("not known, this needs root")
+    } else {
+        boot.problem.as_ref().map(|_| "not known")
+    };
+    println!(
+        "{} {}",
+        "Kernel command line:".bold(),
+        no_settings.unwrap_or(&boot.cmdline)
+    );
 
     let bootloader =
         zoi_system::boot::detect_bootloader_in(&root, boot.bootloader.as_ref())
@@ -1715,9 +1915,14 @@ fn print_secure_boot_status() {
         .as_ref()
         .map_or(Loader::Other, |b| Loader::from_name(b.name()));
     println!(
-        "{} {}",
+        "{} {}{}",
         "Bootloader:".bold(),
-        bootloader.as_ref().map_or("none found", |b| b.name())
+        bootloader.as_ref().map_or("none found", |b| b.name()),
+        if no_settings.is_some() {
+            " (as found on the disk; the one in system.lua is not known)"
+        } else {
+            ""
+        }
     );
     let efi_dir = boot.bootloader.as_ref().and_then(|b| b.efi_dir.as_deref());
     let esp = secure_boot::esp_dir(&root, efi_dir);
@@ -1726,10 +1931,26 @@ fn print_secure_boot_status() {
         .and_then(|b| b.uki_dir())
         .into_iter()
         .collect();
-    let files =
+    let mut files =
         secure_boot::boot_files(&root, loader, esp.as_deref(), &uki_dirs);
+    if hidden {
+        // The EFI partition is often closed to users: missing may be hidden.
+        files.retain(|file| !matches!(file.signature, Signature::Missing));
+    }
+    if let Some(problem) = boot.problem.as_ref().filter(|_| !hidden) {
+        println!("{} {problem}", "Warning:".yellow());
+    }
+    if hidden {
+        println!(
+            "{} parts of this can only be read by root: run it with sudo to \
+             see everything, all boot files included.",
+            "Note:".yellow()
+        );
+    }
     if files.is_empty() {
-        println!("No boot files to sign were found.");
+        if !hidden {
+            println!("No boot files to sign were found.");
+        }
         return;
     }
     println!("{}", "Boot files:".bold());
@@ -1749,14 +1970,35 @@ fn print_secure_boot_status() {
     }
 }
 
-/// Runs a `zoi system snapshot` subcommand through `zoid`.
+/// Runs a `zoi system snapshot` subcommand: comparing and restoring files
+/// here, the others through `zoid`.
 ///
 /// # Errors
 ///
-/// Returns an error if the daemon cannot be reached or reports one.
+/// Returns an error if the daemon cannot be reached or reports one, or the
+/// files cannot be compared or restored.
 #[cfg(unix)]
-fn run_snapshot_command(command: SnapshotSubcommands) -> Result<()> {
+fn run_snapshot_command(command: SnapshotSubcommands, yes: bool) -> Result<()> {
     let request = match command {
+        #[cfg(target_os = "linux")]
+        SnapshotSubcommands::Status { number, to } => {
+            return crate::cmd::snapshot_files::status(number, to);
+        }
+        #[cfg(target_os = "linux")]
+        SnapshotSubcommands::Diff { number, paths, to } => {
+            return crate::cmd::snapshot_files::diff(number, to, &paths);
+        }
+        #[cfg(target_os = "linux")]
+        SnapshotSubcommands::Restore { number, paths } => {
+            return crate::cmd::snapshot_files::restore(number, &paths, yes);
+        }
+        #[cfg(not(target_os = "linux"))]
+        SnapshotSubcommands::Status { .. }
+        | SnapshotSubcommands::Diff { .. }
+        | SnapshotSubcommands::Restore { .. } => {
+            let _ = yes;
+            return Err(anyhow!("Snapshots are only available on ZoiOS."));
+        }
         SnapshotSubcommands::List => {
             let response = send_request(Request::ListSnapshots)?;
             if let Response::Snapshots(snapshots) = response {
@@ -1779,12 +2021,22 @@ fn run_snapshot_command(command: SnapshotSubcommands) -> Result<()> {
         SnapshotSubcommands::Create { description } => {
             Request::CreateSnapshot(description)
         }
-        SnapshotSubcommands::Rollback { number } => {
+        SnapshotSubcommands::Rollback { number, force } => {
+            let booted = || {
+                zoi_system::snapshot::BtrfsLayout::detect()
+                    .and_then(|layout| layout.booted_snapshot())
+            };
+            let number = number.or_else(booted).ok_or_else(|| {
+                anyhow!(
+                    "Which snapshot? The system does not run from one. See \
+                     'zoi system snapshot list'."
+                )
+            })?;
             println!(
                 "Rolling back to snapshot {}...",
                 number.to_string().yellow()
             );
-            Request::RollbackSnapshot(number)
+            Request::RollbackSnapshot(number, force)
         }
         SnapshotSubcommands::Delete { number } => {
             Request::DeleteSnapshot(number)
@@ -1937,11 +2189,7 @@ pub(crate) fn seed_target_registries() -> Result<()> {
                     std::fs::remove_file(dst)?;
                 }
             }
-            if src.is_dir() {
-                zoi_core::utils::copy_dir_all(src, dst)?;
-            } else {
-                std::fs::copy(src, dst)?;
-            }
+            zoi_core::utils::copy_dir_all(src, dst)?;
             Ok(())
         };
 
@@ -1951,7 +2199,12 @@ pub(crate) fn seed_target_registries() -> Result<()> {
         replace(&host.join(handle), &target.join(handle))?;
         let db_name = format!("{handle}.db");
         if host.join(&db_name).is_file() {
-            replace(&host.join(&db_name), &target.join(&db_name))?;
+            // With the changes that are only in its journal yet, and
+            // without the journal of the one an earlier build left.
+            zoi_db::copy_database(
+                &host.join(&db_name),
+                &target.join(&db_name)
+            )?;
         }
         seeded += 1;
     }
@@ -1978,4 +2231,22 @@ pub(crate) fn seed_target_registries() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `echo` adds a line break, which is not part of the password; spaces
+    /// are.
+    #[test]
+    fn a_piped_secret_loses_only_its_last_line_break() {
+        let secret = |text: &'static str| secret_from(text.as_bytes());
+        assert_eq!(secret("hunter2\n").expect("secret"), "hunter2");
+        assert_eq!(secret("hunter2\r\n").expect("secret"), "hunter2");
+        assert_eq!(secret(" a b ").expect("secret"), " a b ");
+        assert_eq!(secret("a\n\n").expect("secret"), "a\n");
+        assert!(secret("").is_err());
+        assert!(secret("\n").is_err());
+    }
 }

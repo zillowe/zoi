@@ -8,12 +8,16 @@ use gpui_kit::{
     size
 };
 use napled::ThemeMode;
+use zoi_core::progress;
 use zoi_core::types::Scope;
-use zoi_software_center::app::{Dialog, SoftwareCenter, View};
+use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::config::Config;
 use zoi_software_center::form::Target;
-use zoi_software_center::model::{Action, Category, Kind, Purpose, Task};
+use zoi_software_center::model::{
+    Action, Category, Kind, Purpose, Task, Update
+};
 use zoi_software_center::settings::Appearance;
+use zoi_software_center::zoi::Said;
 use zoi_software_center::{testing, theme};
 
 /// An open window.
@@ -256,6 +260,136 @@ fn a_failure_is_shown_and_the_next_job_goes_on(cx: &mut TestAppContext) {
     assert!(opened.read(cx, |c| c.dialog.is_none()));
 }
 
+/// Has Zoi say `line`, one of its progress, about the job it is at.
+fn say(opened: &Opened, cx: &mut TestAppContext, line: &str) {
+    let line = progress::Line::parse(line).expect("a line of progress");
+    opened.update(cx, |c, _, cx| {
+        c.jobs
+            .front_mut()
+            .expect("a job")
+            .hear(Said::Progress(line));
+        cx.notify();
+    });
+}
+
+/// Whether the job can be cancelled.
+fn offers_cancel(opened: &Opened, cx: &mut TestAppContext) -> bool {
+    opened.window(cx, |window, _| window.try_find("job-cancel").is_some())
+}
+
+/// Zoi downloads, and has changed nothing yet.
+const DOWNLOAD: &str = r#"{"event":"phase","phase":"download",
+    "cancel":"now","percent":20}"#;
+
+/// Zoi changes packages.
+#[cfg(target_os = "linux")]
+const CHANGE: &str = r#"{"event":"phase","phase":"change",
+    "cancel":"undo","percent":60}"#;
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_job_is_cancelled_until_it_changes_something(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| c.update_all(cx));
+    assert!(!offers_cancel(&opened, cx), "it has not begun");
+    say(&opened, cx, DOWNLOAD);
+    assert!(offers_cancel(&opened, cx));
+    say(&opened, cx, CHANGE);
+    assert!(!offers_cancel(&opened, cx));
+    let percent = opened
+        .read(cx, |c| c.jobs.front().and_then(|job| job.progress.percent));
+    assert_eq!(percent, Some(60));
+
+    say(&opened, cx, DOWNLOAD);
+    opened.click(cx, "job-cancel");
+    // Both halves of one button go, the first once Zoi stopped.
+    assert_eq!(opened.actions(cx).len(), 1);
+    assert!(!offers_cancel(&opened, cx), "it is asked once");
+    opened.update(cx, |c, _, cx| c.stopped(cx));
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    assert!(opened.read(cx, |c| c.dialog.is_none()), "it did not fail");
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn the_sync_before_an_update_has_its_own_progress(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| c.update_all(cx));
+    say(&opened, cx, DOWNLOAD);
+    let end = r#"{"event":"end","ok":true,"changed":"no","percent":100}"#;
+    say(&opened, cx, end);
+    assert!(!offers_cancel(&opened, cx));
+    say(
+        &opened,
+        cx,
+        r#"{"event":"start","format":1,"zoi":"1.40.0"}"#
+    );
+    let progress = opened
+        .read(cx, |c| c.jobs.front().map(|job| job.progress))
+        .expect("a job");
+    assert_eq!((progress.phase, progress.percent), (None, None));
+}
+
+#[gpui_kit::test]
+fn what_also_changes_a_file_is_not_cancelled(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.start(
+            Action::Install {
+                source: source("main/okular"),
+                scope: Scope::User,
+                declare: true
+            },
+            cx
+        );
+    });
+    say(&opened, cx, DOWNLOAD);
+    assert!(!offers_cancel(&opened, cx));
+}
+
+#[gpui_kit::test]
+fn an_old_list_of_updates_says_so(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-updates");
+    let has = |opened: &Opened, cx: &mut TestAppContext, id: &'static str| {
+        opened.window(cx, |window, _| window.try_find(id).is_some())
+    };
+    opened.update(cx, |c, _, cx| {
+        c.checking = true;
+        cx.notify();
+    });
+    assert!(has(&opened, cx, "update-all"), "it can still be used");
+    // With none, it is not said that everything is up to date.
+    opened.update(cx, |c, _, cx| {
+        c.updates = Load::Ready(Vec::new());
+        cx.notify();
+    });
+    assert!(!has(&opened, cx, "check"));
+    opened.update(cx, |c, _, cx| {
+        c.checking = false;
+        cx.notify();
+    });
+    assert!(has(&opened, cx, "check"));
+}
+
+#[gpui_kit::test]
+fn notifications_are_turned_off_and_on(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-settings");
+    opened.click(cx, "notify-never");
+    assert_eq!(opened.read(cx, |c| c.notifies), Some(false));
+    opened.click(cx, "notify-daily");
+    assert_eq!(opened.read(cx, |c| c.notifies), Some(true));
+    // Without systemd or the timer there is no choice.
+    opened.update(cx, |c, _, cx| {
+        c.notifies = None;
+        cx.notify();
+    });
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("notify-never").is_none());
+    });
+}
+
 #[gpui_kit::test]
 fn a_change_is_undone_after_asking(cx: &mut TestAppContext) {
     let opened = open(cx);
@@ -478,4 +612,130 @@ fn settings_for_everyone_wait_until_applied(cx: &mut TestAppContext) {
     let task = task(&opened, cx).expect("Zoi is told the change");
     assert_eq!(task.args, ["config", "edit", "--system", "-"]);
     assert_eq!(task.input.as_deref(), Some("{\"download_jobs\":4}"));
+}
+
+/// Tries to close the window. Returns whether it may.
+fn close(opened: &Opened, cx: &mut TestAppContext) -> bool {
+    opened.update(cx, zoi_software_center::app::SoftwareCenter::may_close)
+}
+
+#[gpui_kit::test]
+fn closing_asks_while_something_changes(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    assert!(close(&opened, cx));
+    opened.update(cx, |c, _, cx| {
+        c.start(
+            Action::Run(Task::new(
+                "Looking",
+                &["doctor"],
+                Scope::User,
+                Purpose::Show
+            )),
+            cx
+        );
+    });
+    assert!(close(&opened, cx), "nothing is lost by that");
+    opened.update(cx, |c, _, cx| c.update_all(cx));
+    assert!(!close(&opened, cx));
+
+    opened.click(cx, "stay");
+    assert_eq!(opened.read(cx, |c| c.closing), Closing::No);
+    assert!(!close(&opened, cx));
+    opened.press(cx, "escape");
+    assert_eq!(opened.read(cx, |c| c.closing), Closing::No);
+
+    assert!(!close(&opened, cx));
+    opened.click(cx, "leave-when-done");
+    assert_eq!(opened.read(cx, |c| c.closing), Closing::WhenDone);
+    // It stays to show what went wrong.
+    opened.update(cx, |c, _, cx| {
+        c.finish(Err("no connection".to_string()), cx);
+        assert_eq!(c.closing, Closing::WhenDone);
+        c.finish(Ok(Vec::new()), cx);
+        c.finish(Ok(Vec::new()), cx);
+    });
+    assert_eq!(opened.read(cx, |c| c.closing), Closing::No);
+    assert!(matches!(
+        opened.read(cx, |c| c.dialog.clone()),
+        Some(Dialog::Failure(_))
+    ));
+}
+
+#[gpui_kit::test]
+fn a_finished_job_leaves_the_open_dialog_alone(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        testing::manage(c);
+        c.update_all(cx);
+    });
+    opened.click(cx, "place-home");
+    opened.click(cx, "add-env");
+    opened.click(cx, "line-0");
+    opened.window(cx, |window, cx| window.input("PAGER", cx));
+    opened.update(cx, |c, _, cx| {
+        c.finish(Err("no connection".to_string()), cx);
+    });
+    assert!(matches!(
+        opened.read(cx, |c| c.dialog.clone()),
+        Some(Dialog::Add { .. })
+    ));
+    let typed = opened.update(cx, |c, _, cx| {
+        c.entries
+            .first()
+            .map(|e| e.state.read(cx).value().to_string())
+    });
+    assert_eq!(typed.as_deref(), Some("PAGER"));
+
+    opened.click(cx, "cancel");
+    assert!(matches!(
+        opened.read(cx, |c| c.dialog.clone()),
+        Some(Dialog::Failure(_))
+    ));
+    opened.click(cx, "close");
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+}
+
+#[gpui_kit::test]
+fn a_sub_package_s_update_is_its_package_s(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let part = format!("{}:data", source("main/kate"));
+    opened.update(cx, |c, _, cx| {
+        c.updates = Load::Ready(vec![Update {
+            source: part.clone(),
+            title: "Kate (data)".to_string(),
+            from: "1".to_string(),
+            to: "2".to_string(),
+            download_size: 0,
+            scope: Scope::System,
+            security: false
+        }]);
+        c.go(View::Details(source("main/kate")), cx);
+    });
+    opened.click(cx, "update");
+    assert_eq!(
+        opened.actions(cx),
+        vec![Action::Update {
+            source: Some(part),
+            scope: Scope::System
+        }]
+    );
+    assert!(opened.read(cx, |c| c.is_busy(&source("main/kate"))));
+}
+
+#[gpui_kit::test]
+fn what_could_not_be_checked_is_said(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.updates = Load::Ready(Vec::new());
+        c.go(View::Updates, cx);
+    });
+    let said = |opened: &Opened, cx: &mut TestAppContext| {
+        opened.window(cx, |window, _| window.try_find("unchecked").is_some())
+    };
+    assert!(!said(&opened, cx));
+    opened.update(cx, |c, _, cx| {
+        c.unchecked = vec!["#gone@main/x (no such registry)".to_string()];
+        cx.notify();
+    });
+    assert!(said(&opened, cx));
 }

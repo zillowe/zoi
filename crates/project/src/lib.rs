@@ -6,6 +6,8 @@
 
 /// Project configuration loading and structures.
 pub mod config;
+/// Editing the packages declared in `zoi.lua`.
+mod edit;
 /// Environment setup and management.
 pub mod environment;
 /// Command execution logic.
@@ -18,5 +20,7 @@ pub mod lockfile;
 pub mod lua_config;
 /// Task runner and dependency resolution.
 pub mod runner;
+/// Projects the user approved with `zoi env allow`.
+pub mod trust;
 /// Project verification and health checks.
 pub mod verify;

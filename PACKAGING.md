@@ -191,7 +191,7 @@ every other file:
 
 | File | What it is |
 | --- | --- |
-| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, and its desktop entry, metadata and icon under `share/` |
+| `zoi-software-center-linux-{amd64,arm64}.tar.zst` | the program, its desktop entry, metadata and icon under `share/`, and its systemd units under `lib/` |
 | `zoi-software-center-linux-{amd64,arm64}.AppImage` | the program in one file, with a `.zsync` beside it for updates |
 | `zoi-software-center_VERSION_{amd64,arm64}.deb`, `zoi-software-center-VERSION.{x86_64,aarch64}.rpm` | packages that depend on `zoi` |
 | `zoi-software-center-macos-{amd64,arm64}.zip` | `Software Center.app`, not notarized by Apple |
@@ -210,7 +210,18 @@ cargo build -p zoi-software-center --release
 | `crates/software-center/data/org.zillowe.SoftwareCenter.desktop` | `/usr/share/applications/org.zillowe.SoftwareCenter.desktop` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.metainfo.xml` | `/usr/share/metainfo/org.zillowe.SoftwareCenter.metainfo.xml` |
 | `crates/software-center/data/org.zillowe.SoftwareCenter.svg` | `/usr/share/icons/hicolor/scalable/apps/org.zillowe.SoftwareCenter.svg` |
+| `crates/software-center/data/systemd/zoi-software-center-notify.service` | `/usr/lib/systemd/user/zoi-software-center-notify.service` |
+| `crates/software-center/data/systemd/zoi-software-center-notify.timer` | `/usr/lib/systemd/user/zoi-software-center-notify.timer` |
+| `crates/software-center/data/systemd/50-zoi-software-center.conf` | `/usr/share/doc/zoi-software-center/50-zoi-software-center.conf` |
 | `man/zoi-software-center.adoc`, rendered by `scripts/man.sh` | `/usr/share/man/man1/zoi-software-center.1` |
+
+The timer tells a user of updates once a day, and needs `busctl` and
+`systemctl`, which come with systemd. It is off until a user turns it on in the
+Software Center's settings. A distribution that wants it on for every user
+installs the last of the three systemd files as
+`/usr/lib/systemd/user/timers.target.d/50-zoi-software-center.conf` instead; a
+user can still turn it off. Do not where something else tells of updates, as
+Discover and GNOME Software do.
 
 The window's application ID is `org.zillowe.SoftwareCenter`, so the desktop
 entry must keep that name. The window's name, its logo, the featured
@@ -226,6 +237,22 @@ At run time it needs:
   session, as the graphical installer does,
 - `pkexec` (polkit, with the desktop's agent) for changes for everyone,
 - recommended: the Zeno fonts (`@main/fonts/zeno`).
+
+### distro-check (Linux)
+
+A script that checks a distribution; nothing is compiled when packaging it.
+It compiles `syscheck.c` itself when it runs and a C compiler is there, so
+the two files stay in one directory, and `/usr/bin/distro-check` is a small
+script that runs `/usr/lib/distro-check/distro-check.sh "$@"`.
+
+| File | Installed as |
+| --- | --- |
+| `scripts/distro-check/distro-check.sh` | `/usr/lib/distro-check/distro-check.sh` (mode 755) |
+| `scripts/distro-check/syscheck.c` | `/usr/lib/distro-check/syscheck.c` |
+| `man/distro-check.adoc`, rendered by `scripts/man.sh` | `/usr/share/man/man1/distro-check.1` |
+
+It needs a POSIX shell, coreutils, findutils, awk, grep and sed. Optional: a
+C compiler, binutils (`--deep`) and curl (`--network`).
 
 ### Building .deb and .rpm Packages
 

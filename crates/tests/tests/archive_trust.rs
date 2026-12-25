@@ -61,6 +61,7 @@ fn build_package(
     out: &str
 ) -> PathBuf {
     let platform = zoi_core::utils::get_platform().expect("platform");
+    let write = common::shell_write(&format!("'{content}'"), "data.txt");
     let pkg_lua_content = format!(
         r#"
 metadata({{
@@ -73,7 +74,7 @@ metadata({{
 }})
 
 function prepare()
-    cmd("printf '{content}' > data.txt")
+    cmd([[{write}]])
 end
 
 function package()
@@ -498,4 +499,200 @@ fn embedded_signature_states_are_told_apart() {
         ),
         "a definition swapped under a signed manifest must be invalid"
     );
+}
+
+/// A validly signed archive is refused under another package's name, another
+/// version or in place of a newer build.
+#[test]
+fn a_signed_archive_has_to_be_the_requested_package() {
+    let tmp = tempdir().expect("tempdir");
+    let signer = signing_cert("Signer <signer@example.org>");
+    let definition = b"metadata({ name = \"tool\" })".as_slice();
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        archive_trust::LEGACY_PKG_LUA_HASH_KEY.to_string(),
+        format!(
+            "sha256-{}",
+            archive_trust::sha256_hex(definition).expect("hash")
+        )
+        .into()
+    );
+    let unnamed = serde_json::Value::Object(fields.clone()).to_string();
+    fields.insert(
+        archive_trust::PACKAGE_IDENTITY_KEY.to_string(),
+        serde_json::json!({
+            "name": "tool",
+            "sub_package": "main",
+            "version": "1.0.0",
+            "revision": "2"
+        })
+    );
+    let named = serde_json::Value::Object(fields).to_string();
+    let verify = |manifest: &str, name: &str, sub, version: &str, rev: &str| {
+        let archive = tmp.path().join("tool.zpa");
+        let signature = sign(&signer, manifest.as_bytes());
+        write_archive(
+            &archive,
+            &[
+                ("tool.pkg.lua", definition),
+                ("manifest.json", manifest.as_bytes()),
+                ("manifest.sig", signature.as_slice())
+            ]
+        );
+        archive_trust::verify_signed_manifest(
+            &archive,
+            vec![signer.clone()],
+            |bytes| {
+                archive_trust::check_identity(bytes, name, sub, version, rev)
+            }
+        )
+    };
+
+    assert!(verify(&named, "tool", Some("main"), "1.0.0", "2").is_ok());
+    // The registry published a newer build since the last sync.
+    assert!(verify(&named, "tool", Some("main"), "1.0.0", "1").is_ok());
+    for (name, sub, version, revision) in [
+        ("other", Some("main"), "1.0.0", "2"),
+        ("tool", Some("docs"), "1.0.0", "2"),
+        ("tool", Some("main"), "2.0.0", "1"),
+        ("tool", Some("main"), "1.0.0", "3")
+    ] {
+        let error = verify(&named, name, sub, version, revision)
+            .expect_err("another package or build");
+        assert!(error.to_string().contains("tool:main 1.0.0-2"), "{error}");
+    }
+    // Archives built before the manifest named the package, unless their
+    // registry requires it.
+    assert!(verify(&unnamed, "other", None, "2.0.0", "1").is_ok());
+    assert!(archive_trust::require_identity(unnamed.as_bytes()).is_err());
+    assert!(archive_trust::require_identity(named.as_bytes()).is_ok());
+}
+
+/// Builds name the package they are for in the manifest that is signed.
+#[test]
+fn a_built_manifest_names_the_package() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let archive = build_package(tmp.path(), "named", "1.2.0", "x", "out");
+    let dir = tmp.path().join("unpacked");
+    fs::create_dir_all(&dir).expect("mkdir");
+    extract(&archive, &dir);
+    let manifest = fs::read(dir.join("manifest.json")).expect("manifest");
+    assert!(
+        archive_trust::check_identity(&manifest, "named", None, "1.2.0", "1")
+            .is_ok()
+    );
+    assert!(
+        archive_trust::check_identity(&manifest, "named", None, "1.3.0", "1")
+            .is_err()
+    );
+}
+
+/// The regular files of an archive, in order.
+fn read_entries(archive: &Path) -> Vec<(String, Vec<u8>)> {
+    use std::io::Read;
+
+    let file = fs::File::open(archive).expect("open archive");
+    let decoder = zstd::stream::read::Decoder::new(file).expect("decoder");
+    tar::Archive::new(decoder)
+        .entries()
+        .expect("entries")
+        .map(|entry| {
+            let mut entry = entry.expect("entry");
+            let name =
+                entry.path().expect("path").to_string_lossy().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("data");
+            (name, data)
+        })
+        .collect()
+}
+
+/// The signature of a source bundle covers what is built, not only the
+/// recipe: a changed patch or source must not pass.
+#[test]
+fn a_signed_bundle_with_other_contents_is_refused() {
+    use openpgp::serialize::SerializeInto;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let signer = signing_cert("Signer <signer@example.org>");
+    let secret = signer.as_tsk().armored().to_vec().expect("secret key");
+    ctx.set_env_var(
+        "ZOI_TEST_BUNDLE_KEY",
+        String::from_utf8(secret).expect("armor is text")
+    );
+
+    let dir = tmp.path().join("recipe");
+    fs::create_dir_all(&dir).expect("recipe dir");
+    let recipe = dir.join("signed.pkg.lua");
+    fs::write(
+        &recipe,
+        r#"
+metadata({
+    name = "signed", repo = "core", version = "1.0.0",
+    description = "test", license = "MIT",
+    maintainer = { name = "test", email = "test" },
+    types = { "source" }
+})
+function package() zcp("fix.patch", "${pkgstore}/fix.patch") end
+"#
+    )
+    .expect("recipe");
+    fs::write(dir.join("fix.patch"), "good").expect("patch");
+    let bundle = zoi_package::bundle::run(
+        &recipe,
+        Some(&tmp.path().join("out")),
+        Some("env:ZOI_TEST_BUNDLE_KEY".to_string()),
+        zoi_core::types::SignMode::Embed,
+        None,
+        None
+    )
+    .expect("bundle");
+
+    let verify = |path: &Path| {
+        archive_trust::verify_embedded_bundle_signature(
+            path,
+            std::slice::from_ref(&signer)
+        )
+    };
+    assert_eq!(
+        verify(&bundle).expect("an intact bundle").as_deref(),
+        Some("signed.pkg.lua")
+    );
+
+    let entries = read_entries(&bundle);
+    let rewritten = tmp.path().join("rewritten.zsa");
+    let check = |entries: &[(String, Vec<u8>)]| {
+        let entries: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        write_archive(&rewritten, &entries);
+        verify(&rewritten)
+    };
+    check(&entries).expect("the same contents");
+
+    let mut changed = entries.clone();
+    for (name, data) in &mut changed {
+        if name == "fix.patch" {
+            *data = b"evil".to_vec();
+        }
+    }
+    let error = check(&changed).expect_err("a changed file");
+    assert!(error.to_string().contains("fix.patch"), "{error}");
+
+    let mut added = entries.clone();
+    added.push(("extra.sh".to_string(), b"evil".to_vec()));
+    assert!(check(&added).is_err(), "an added file");
+
+    // Only the recipe is signed, as older versions of Zoi did.
+    let recipe_only: Vec<_> = entries
+        .into_iter()
+        .filter(|(name, _)| {
+            !name.starts_with(zoi_package::bundle::CONTENTS_FILE)
+        })
+        .collect();
+    assert!(check(&recipe_only).is_err(), "unsigned sources");
 }

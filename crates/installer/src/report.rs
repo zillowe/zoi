@@ -3,7 +3,8 @@
 //!
 //! The report is one text file: the installer's log, what the commands
 //! printed (when the installer read it), the kernel's warnings and the
-//! disks. None of them hold passwords.
+//! disks. None of them hold the passwords the installer knows, nor the
+//! configuration's own commands; what those print is in it.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

@@ -5,19 +5,21 @@
 
 /// Rollback logic for Zoi transactions.
 pub mod rollback;
+/// Undoing the operations of a transaction.
+pub mod undo;
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use uuid::{Timestamp, Uuid};
 use zoi_audit as audit;
+use zoi_core::transaction_log::{self, Event};
 use zoi_core::types;
-use zoi_install as install;
+use zoi_install::journal;
 use zoi_resolver::local;
-use zoi_uninstall as uninstall;
 
 /// High-level metadata summarizing a completed or in-progress transaction.
 #[derive(Debug, Clone)]
@@ -53,12 +55,61 @@ fn validate_transaction_id(id: &str) -> Result<()> {
 fn get_transaction_path(id: &str) -> Result<PathBuf> {
     validate_transaction_id(id)?;
     let dir = get_transactions_dir()?;
-    let active_path = dir.join(format!("{id}.json"));
+    let active_path = dir.join(log_file_name(id));
     if active_path.exists() {
         return Ok(active_path);
     }
-    let history_path = dir.join("history").join(format!("{id}.json"));
-    Ok(history_path)
+    Ok(dir.join("history").join(log_file_name(id)))
+}
+
+/// The file name of the log of transaction `id`.
+fn log_file_name(id: &str) -> String {
+    format!("{id}.{}", transaction_log::EXTENSION)
+}
+
+/// The extension of the logs of earlier versions of Zoi, which are not read.
+const OLD_EXTENSION: &str = "json";
+
+/// Moves the transaction logs of earlier versions of Zoi aside (to
+/// `<id>.json.old`) and says so in one line.
+///
+/// # Errors
+///
+/// Returns an error if one cannot be moved.
+fn set_old_logs_aside() -> Result<()> {
+    let dir = get_transactions_dir()?;
+    let mut moved = 0_usize;
+    for dir in [dir.clone(), dir.join("history")] {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let is_old = path.extension().is_some_and(|e| e == OLD_EXTENSION)
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|id| validate_transaction_id(id).is_ok());
+            if is_old && zoi_core::atomic::set_aside(&path)?.is_some() {
+                moved += 1;
+            }
+        }
+    }
+    if moved > 0 {
+        eprintln!(
+            "{} {moved} transaction log(s) of an earlier version of Zoi, \
+             which cannot be undone any more, were renamed to '*.json.old' in \
+             {}.",
+            "::".bold().blue(),
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether `path` is a transaction log file.
+fn is_log_file(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|ext| ext == transaction_log::EXTENSION)
 }
 
 /// The clock behind transaction ids: a UUID v7 counter that keeps ids
@@ -99,19 +150,23 @@ pub fn begin() -> Result<types::Transaction> {
     Ok(types::Transaction {
         id: new_transaction_id(),
         start_time: jiff::Timestamp::now().to_string(),
+        directory: std::env::current_dir()
+            .ok()
+            .map(|dir| dir.to_string_lossy().into_owned()),
         operations: Vec::new(),
         pending: Vec::new(),
+        in_place: false,
         failed_steps: Vec::new()
     })
 }
 
-/// Writes `transaction`'s log (atomically, synced to disk).
-fn write_log(transaction: &types::Transaction) -> Result<()> {
-    let path = get_transactions_dir()?.join(format!("{}.json", transaction.id));
-    let content = serde_json::to_string_pretty(&transaction)?;
-    // Atomic so a crash mid-write never leaves a truncated log that breaks
-    // `list_transactions` and the rollback it exists for.
-    local::write_file_atomic(&path, content.as_bytes())
+/// Adds `event` to `transaction`'s log, synced to disk, then to
+/// `transaction`.
+fn record(transaction: &mut types::Transaction, event: Event) -> Result<()> {
+    let path = get_transactions_dir()?.join(log_file_name(&transaction.id));
+    transaction_log::append(&path, transaction, &event)?;
+    event.apply(transaction);
+    Ok(())
 }
 
 /// Records, before it starts, that `transaction` is about to work on a
@@ -126,10 +181,11 @@ pub fn record_pending(
     transaction: &mut types::Transaction,
     pending: types::PendingOperation
 ) -> Result<()> {
-    if !transaction.pending.contains(&pending) {
-        transaction.pending.push(pending);
+    let mut all = transaction.pending.clone();
+    if !all.contains(&pending) {
+        all.push(pending);
     }
-    write_log(transaction)
+    record(transaction, Event::Pending(all))
 }
 
 /// Drops `pending` from `transaction` and writes the log: for an operation
@@ -143,8 +199,9 @@ pub fn clear_pending(
     transaction: &mut types::Transaction,
     pending: &types::PendingOperation
 ) -> Result<()> {
-    transaction.pending.retain(|p| p != pending);
-    write_log(transaction)
+    let mut left = transaction.pending.clone();
+    left.retain(|p| p != pending);
+    record(transaction, Event::Pending(left))
 }
 
 /// The transaction intent for removing the package `manifest` describes,
@@ -171,7 +228,9 @@ pub fn removal_pending(
             manifest.store_version()
         ),
         store_dir: store_dir.to_string_lossy().into_owned(),
-        sub_package: manifest.sub_package.clone()
+        sub_package: manifest.sub_package.clone(),
+        previous: None,
+        removed: Some(Box::new(manifest.clone()))
     })
 }
 
@@ -200,18 +259,13 @@ fn pending_matches(
 ///
 /// Returns an error if the transaction directory cannot be read.
 pub fn interrupted() -> Result<Vec<types::Transaction>> {
+    set_old_logs_aside()?;
     let dir = get_transactions_dir()?;
     let mut found = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if !path.is_file()
-            || path.extension().and_then(|s| s.to_str()) != Some("json")
-        {
-            continue;
-        }
-        if let Ok(transaction) = fs::read_to_string(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|c| serde_json::from_str(&c).map_err(Into::into))
+        if is_log_file(&path)
+            && let Ok(transaction) = transaction_log::read(&path)
         {
             found.push(transaction);
         }
@@ -225,16 +279,26 @@ pub fn interrupted() -> Result<Vec<types::Transaction>> {
 /// # Errors
 ///
 /// Returns an error if the transaction log file does not exist or cannot be
-/// read, or if the content is not valid JSON.
+/// read, or if it is damaged.
 pub fn read_transaction(transaction_id: &str) -> Result<types::Transaction> {
     let path = get_transaction_path(transaction_id)?;
     if !path.exists() {
+        let dir = get_transactions_dir()?;
+        let old = format!("{transaction_id}.{OLD_EXTENSION}");
+        let is_old = [dir.join("history"), dir].iter().any(|dir| {
+            dir.join(&old).exists() || dir.join(format!("{old}.old")).exists()
+        });
+        if is_old {
+            return Err(anyhow!(
+                "Transaction {transaction_id} was recorded by an earlier \
+                 version of Zoi, whose logs are not read any more."
+            ));
+        }
         return Err(anyhow!(
             "Transaction log not found for ID: {transaction_id}"
         ));
     }
-    let content = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&content)?)
+    transaction_log::read(&path)
 }
 
 /// Records a package operation in the current transaction.
@@ -247,42 +311,57 @@ pub fn record_operation(
     transaction: &mut types::Transaction,
     operation: types::TransactionOperation
 ) -> Result<()> {
-    match &operation {
+    let (action, manifest) = match &operation {
         types::TransactionOperation::Install { manifest } => {
-            audit::log_event(audit::AuditAction::Install, manifest)?;
+            (audit::AuditAction::Install, manifest)
         }
         types::TransactionOperation::Uninstall { manifest } => {
-            audit::log_event(audit::AuditAction::Uninstall, manifest)?;
+            (audit::AuditAction::Uninstall, manifest)
         }
-        types::TransactionOperation::Upgrade {
-            old_manifest: _,
-            new_manifest
-        } => {
-            audit::log_event(audit::AuditAction::Upgrade, new_manifest)?;
+        types::TransactionOperation::Upgrade { new_manifest, .. } => {
+            (audit::AuditAction::Upgrade, new_manifest)
         }
-    }
-
-    let done = match &operation {
-        types::TransactionOperation::Install { manifest }
-        | types::TransactionOperation::Uninstall { manifest }
-        | types::TransactionOperation::Upgrade {
-            new_manifest: manifest,
-            ..
-        } => manifest.as_ref().clone()
     };
-    transaction.pending.retain(|p| !pending_matches(p, &done));
+    let manifest = manifest.clone();
+
+    let mut pending = transaction.pending.clone();
+    pending.retain(|p| !pending_matches(p, &manifest));
     if let types::TransactionOperation::Upgrade { old_manifest, .. } =
         &operation
     {
-        transaction
-            .pending
-            .retain(|p| !pending_matches(p, old_manifest));
+        pending.retain(|p| !pending_matches(p, old_manifest));
     }
-    transaction.operations.push(operation);
-    write_log(transaction)
+    // Before the audit log: undoing needs this one.
+    record(transaction, Event::Operation { operation, pending })?;
+    audit::log_event(action, &manifest)
 }
 
-/// Commits a transaction by moving it to the history directory.
+/// Records that every package operation of `transaction_id` is done, once the
+/// files of its packages are on the disk. If the steps after them are
+/// interrupted, they are run again: undoing it could need builds that are
+/// nowhere to be found by then. A transaction that is not in progress is left
+/// alone.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be read or written.
+pub fn record_in_place(transaction_id: &str) -> Result<()> {
+    validate_transaction_id(transaction_id)?;
+    let path = get_transactions_dir()?.join(log_file_name(transaction_id));
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut transaction = transaction_log::read(&path)?;
+    if transaction.in_place {
+        return Ok(());
+    }
+    sync_changes(&transaction);
+    record(&mut transaction, Event::InPlace(true))
+}
+
+/// Commits a transaction by moving it to the history directory, once the files
+/// of its packages are on the disk: a transaction in the history survives a
+/// power loss, and one that is not is undone (see [`settle`]).
 ///
 /// # Errors
 ///
@@ -291,15 +370,21 @@ pub fn record_operation(
 pub fn commit(transaction_id: &str) -> Result<()> {
     validate_transaction_id(transaction_id)?;
     let dir = get_transactions_dir()?;
-    let path = dir.join(format!("{transaction_id}.json"));
+    let path = dir.join(log_file_name(transaction_id));
     if !path.exists() {
         return Ok(());
+    }
+    if let Ok(transaction) = transaction_log::read(&path) {
+        sync_changes(&transaction);
     }
 
     let history_dir = dir.join("history");
     fs::create_dir_all(&history_dir)?;
-    let dest = history_dir.join(format!("{transaction_id}.json"));
-    fs::rename(path, dest)?;
+    let dest = history_dir.join(log_file_name(transaction_id));
+    fs::rename(path, &dest)?;
+    // Else a power loss soon after brings it back as an unfinished one.
+    zoi_core::atomic::sync_renamed(&dest);
+    zoi_core::atomic::sync_renamed(&dir);
     Ok(())
 }
 
@@ -319,30 +404,26 @@ pub fn record_failed_steps(
     if !path.exists() || failed.is_empty() {
         return Ok(());
     }
-    let mut transaction: types::Transaction =
-        serde_json::from_str(&fs::read_to_string(&path)?)?;
-    for step in failed {
-        if !transaction.failed_steps.contains(step) {
-            transaction.failed_steps.push(step.clone());
-        }
-    }
-    let content = serde_json::to_string_pretty(&transaction)?;
-    local::write_file_atomic(&path, content.as_bytes())
+    let transaction = transaction_log::read(&path)?;
+    transaction_log::append(
+        &path,
+        &transaction,
+        &Event::FailedSteps(failed.to_vec())
+    )
 }
 
 /// Returns a list of all files modified during a transaction.
 ///
 /// # Errors
 ///
-/// Returns an error if the transaction log file cannot be read or if the
-/// content is not valid JSON.
+/// Returns an error if the transaction log file cannot be read or is
+/// damaged.
 pub fn get_modified_files(transaction_id: &str) -> Result<Vec<String>> {
     let path = get_transaction_path(transaction_id)?;
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let content = fs::read_to_string(&path)?;
-    let transaction: types::Transaction = serde_json::from_str(&content)?;
+    let transaction = transaction_log::read(&path)?;
 
     let mut files = HashSet::new();
     for op in transaction.operations {
@@ -373,15 +454,14 @@ pub fn get_modified_files(transaction_id: &str) -> Result<Vec<String>> {
 ///
 /// # Errors
 ///
-/// Returns an error if the transaction log file cannot be read or if the
-/// content is not valid JSON.
+/// Returns an error if the transaction log file cannot be read or is
+/// damaged.
 pub fn get_modified_packages(transaction_id: &str) -> Result<Vec<String>> {
     let path = get_transaction_path(transaction_id)?;
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let content = fs::read_to_string(&path)?;
-    let transaction: types::Transaction = serde_json::from_str(&content)?;
+    let transaction = transaction_log::read(&path)?;
 
     let mut packages = HashSet::new();
     for op in transaction.operations {
@@ -423,25 +503,13 @@ pub fn delete_log(transaction_id: &str) -> Result<()> {
 pub fn list_transactions() -> Result<Vec<TransactionMetadata>> {
     let mut transactions = Vec::new();
     for path in transaction_log_paths()? {
-        if !path.is_file()
-            || path.extension().and_then(|s| s.to_str()) != Some("json")
-        {
-            continue;
-        }
-
-        // A single unreadable log (e.g. truncated by a crash before writes
-        // were atomic) must not hide every other transaction.
-        let transaction: types::Transaction = match fs::read_to_string(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|content| {
-                serde_json::from_str(&content).map_err(anyhow::Error::from)
-            }) {
+        // A single damaged log must not hide every other transaction.
+        let transaction = match transaction_log::read(&path) {
             Ok(transaction) => transaction,
             Err(e) => {
                 eprintln!(
-                    "{} skipping unreadable transaction log {}: {e}",
-                    "Warning:".yellow(),
-                    path.display()
+                    "{} skipping a transaction log: {e:#}",
+                    "Warning:".yellow()
                 );
                 continue;
             }
@@ -456,21 +524,6 @@ pub fn list_transactions() -> Result<Vec<TransactionMetadata>> {
 
     transactions.sort_by(|a, b| b.start_time.cmp(&a.start_time));
     Ok(transactions)
-}
-
-/// Checks if a package has installed files outside of the Zoi store.
-///
-/// Manifest entries are placeholder strings: `${pkgstore}/...` is inside the
-/// store, while `${usrroot}`, `${usrhome}`, `${applications}` and absolute
-/// paths outside the store directory are not (see
-/// [`uninstall::files_outside_store`]).
-fn has_files_outside_store(manifest: &types::InstallManifest) -> bool {
-    !uninstall::files_outside_store(manifest).is_empty()
-}
-
-/// Generates an installation source string for a manifest.
-fn install_source_for_manifest(manifest: &types::InstallManifest) -> String {
-    local::installed_manifest_source(manifest)
 }
 
 /// `name` or `name:sub`, for messages.
@@ -639,361 +692,65 @@ fn rollback_order(
         .collect()
 }
 
-/// Reverts all operations recorded in a transaction.
+/// Undoes all operations recorded in a transaction, newest first.
 ///
-/// This is the "Atomic Rollback" mechanism. It processes operations in reverse
-/// order:
-/// - Installs are uninstalled. Dependents never block this (see
-///   [`uninstall::rollback_install`]), collections do not cascade into their
-///   dependencies, and a package that is already gone counts as rolled back, so
-///   an incomplete rollback can simply be run again.
-/// - Uninstalls are re-installed (either from local store or registry).
-/// - Upgrades are reverted to the previous version.
+/// A package that was half done when Zoi was interrupted is settled first (see
+/// [`settle`]). Then every build that has to come back is found, in the store
+/// or as an archive that is fetched and verified. If one cannot be, nothing
+/// else is changed. Then:
+/// - Installed packages are removed. Dependents never block this (see
+///   `zoi_uninstall::rollback_install`), collections do not cascade into their
+///   dependencies, and a package that is already gone counts as undone, so an
+///   incomplete rollback can simply be run again.
+/// - Removed packages are installed again.
+/// - Upgraded packages get their old build back; one that was replaced by the
+///   same build stays.
 ///
 /// # Errors
 ///
-/// Returns an error if the transaction log file cannot be read, if the content
-/// is not valid JSON, or if the rollback operation fails.
+/// Returns an error if the transaction log cannot be read, the transaction is
+/// another project's, a package cannot be put back (nothing was changed then),
+/// or an operation could not be undone. The log is kept in every case.
 pub fn rollback(transaction_id: &str) -> Result<()> {
-    let path = get_transaction_path(transaction_id)?;
-    if !path.exists() {
+    let Some(transaction) = settle(transaction_id)? else {
         return Ok(());
-    }
-    let content = fs::read_to_string(&path)?;
-    let transaction: types::Transaction = serde_json::from_str(&content)?;
+    };
+    check_project(&transaction)?;
 
     println!("\n{} Starting Rollback...", "::".bold().blue());
-    let mut rollback_failed = false;
+    let mut steps = undo::plan(&rollback_order(&transaction.operations))?;
+    undo::fetch(&mut steps)?;
+    if transaction.in_place {
+        // Interrupted from here on, it is undone further, not finished.
+        transaction_log::append(
+            &get_transaction_path(transaction_id)?,
+            &transaction,
+            &Event::InPlace(false)
+        )?;
+    }
 
     unlink_transaction_packages(&transaction);
 
-    for operation in rollback_order(&transaction.operations) {
-        match operation {
-            types::TransactionOperation::Install { manifest } => {
-                println!(
-                    "Rolling back installation of {} v{}...",
-                    manifest.name.cyan(),
-                    manifest.version.yellow()
+    let mut rollback_failed = false;
+    let mut replaced = Vec::new();
+    for step in steps {
+        match step.run() {
+            Ok(build) => replaced.extend(build),
+            Err(e) => {
+                eprintln!(
+                    "{} Failed to roll back {e:#}",
+                    "Error:".red().bold()
                 );
-                if let Err(e) = uninstall::rollback_install(manifest, false) {
-                    eprintln!(
-                        "{} Failed to rollback install of '{}': {}",
-                        "Error:".red().bold(),
-                        manifest_label(manifest),
-                        e
-                    );
-                    rollback_failed = true;
-                }
-            }
-            types::TransactionOperation::Uninstall { manifest } => {
-                println!(
-                    "Rolling back uninstallation of {} v{}...",
-                    manifest.name.cyan(),
-                    manifest.version.yellow()
-                );
-
-                let version_dir = match local::get_package_version_dir(
-                    manifest.scope,
-                    &manifest.registry_handle,
-                    &manifest.repo,
-                    &manifest.name,
-                    &manifest.store_version()
-                ) {
-                    Ok(dir) => dir,
-                    Err(e) => {
-                        eprintln!(
-                            "{} Failed to get version directory for rollback: \
-                             {}",
-                            "Error:".red().bold(),
-                            e
-                        );
-                        rollback_failed = true;
-                        continue;
-                    }
-                };
-
-                let manifest_path = local::find_store_manifest(
-                    &version_dir,
-                    manifest.sub_package.as_deref()
-                );
-
-                if version_dir.exists()
-                    && manifest_path.is_some()
-                    && !has_files_outside_store(manifest)
-                {
-                    println!(
-                        "Restoring version {} from local store...",
-                        manifest.version
-                    );
-                    // Restores `latest`, manifest, shims, completions,
-                    // dependent links, database row, file index and lockfile.
-                    if let Err(e) =
-                        uninstall::activate_stored_manifest(manifest, false)
-                    {
-                        eprintln!(
-                            "{} Failed to restore '{}' from the store: {}",
-                            "Error:".red().bold(),
-                            manifest.name,
-                            e
-                        );
-                        rollback_failed = true;
-                    } else {
-                        rollback::restore_saved_configs(manifest);
-                    }
-                    continue;
-                }
-
-                println!(
-                    "Version not found locally or contains global files. \
-                     Re-installing from registry..."
-                );
-
-                let source = install_source_for_manifest(manifest);
-                let (graph, _) =
-                    match install::resolver::resolve_dependency_graph(
-                        &[source],
-                        Some(manifest.scope),
-                        true,
-                        true,
-                        true,
-                        None,
-                        true,
-                        None
-                    ) {
-                        Ok(res) => res,
-                        Err(e) => {
-                            eprintln!(
-                                "{} Failed to resolve dependency graph for \
-                                 rollback of '{}': {}",
-                                "Error:".red().bold(),
-                                manifest.name,
-                                e
-                            );
-                            rollback_failed = true;
-                            continue;
-                        }
-                    };
-
-                let install_plan = match install::plan::create_install_plan(
-                    &graph.nodes,
-                    None,
-                    false
-                ) {
-                    Ok(plan) => plan,
-                    Err(e) => {
-                        eprintln!(
-                            "{} Failed to create install plan for rollback of \
-                             '{}': {}",
-                            "Error:".red().bold(),
-                            manifest.name,
-                            e
-                        );
-                        rollback_failed = true;
-                        continue;
-                    }
-                };
-
-                let stages = match graph.toposort() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!(
-                            "{} Failed to sort dependency graph for rollback \
-                             of '{}': {}",
-                            "Error:".red().bold(),
-                            manifest.name,
-                            e
-                        );
-                        rollback_failed = true;
-                        continue;
-                    }
-                };
-
-                for stage in stages {
-                    for id in stage {
-                        let Some(node) = graph.nodes.get(&id) else {
-                            continue;
-                        };
-                        if let Some(action) = install_plan.get(&id)
-                            && let Err(e) = install::installer::install_node(
-                                node, action, None, None, true, true, true,
-                                false, false
-                            )
-                        {
-                            eprintln!(
-                                "{} Failed to re-install during rollback of \
-                                 '{}': {}",
-                                "Error:".red().bold(),
-                                manifest.name,
-                                e
-                            );
-                            rollback_failed = true;
-                        }
-                    }
-                }
-            }
-            types::TransactionOperation::Upgrade {
-                old_manifest,
-                new_manifest
-            } => {
-                println!(
-                    "Rolling back upgrade of {} from {} to {}...",
-                    old_manifest.name.cyan(),
-                    new_manifest.version.yellow(),
-                    old_manifest.version.green()
-                );
-                if let Err(e) =
-                    uninstall::rollback_upgrade_removal(new_manifest, false)
-                {
-                    eprintln!(
-                        "{} Failed to uninstall new version during \
-                         upgrade-rollback for '{}': {}",
-                        "Error:".red().bold(),
-                        new_manifest.name,
-                        e
-                    );
-                    rollback_failed = true;
-                }
-
-                let version_dir = match local::get_package_version_dir(
-                    old_manifest.scope,
-                    &old_manifest.registry_handle,
-                    &old_manifest.repo,
-                    &old_manifest.name,
-                    &old_manifest.store_version()
-                ) {
-                    Ok(dir) => dir,
-                    Err(e) => {
-                        eprintln!(
-                            "{} Failed to get version directory for rollback: \
-                             {}",
-                            "Error:".red().bold(),
-                            e
-                        );
-                        rollback_failed = true;
-                        continue;
-                    }
-                };
-
-                let manifest_path = local::find_store_manifest(
-                    &version_dir,
-                    old_manifest.sub_package.as_deref()
-                );
-
-                if version_dir.exists()
-                    && manifest_path.is_some()
-                    && !has_files_outside_store(old_manifest)
-                {
-                    println!(
-                        "Restoring version {} from local store...",
-                        old_manifest.version
-                    );
-                    // Restores `latest`, manifest, shims, completions,
-                    // dependent links, database row, file index and lockfile.
-                    if let Err(e) =
-                        uninstall::activate_stored_manifest(old_manifest, false)
-                    {
-                        eprintln!(
-                            "{} Failed to restore '{}' from the store: {}",
-                            "Error:".red().bold(),
-                            old_manifest.name,
-                            e
-                        );
-                        rollback_failed = true;
-                    } else {
-                        rollback::restore_saved_configs(old_manifest);
-                    }
-                    continue;
-                }
-
-                println!(
-                    "Version not found locally or contains global files. \
-                     Re-installing from registry..."
-                );
-
-                let source = install_source_for_manifest(old_manifest);
-                let (graph, _) =
-                    match install::resolver::resolve_dependency_graph(
-                        std::slice::from_ref(&source),
-                        Some(old_manifest.scope),
-                        true,
-                        true,
-                        true,
-                        None,
-                        true,
-                        None
-                    ) {
-                        Ok(res) => res,
-                        Err(e) => {
-                            eprintln!(
-                                "{} Failed to resolve dependency graph for \
-                                 rollback of '{}': {}",
-                                "Error:".red().bold(),
-                                old_manifest.name,
-                                e
-                            );
-                            rollback_failed = true;
-                            continue;
-                        }
-                    };
-
-                let install_plan = match install::plan::create_install_plan(
-                    &graph.nodes,
-                    None,
-                    false
-                ) {
-                    Ok(plan) => plan,
-                    Err(e) => {
-                        eprintln!(
-                            "{} Failed to create install plan for rollback of \
-                             '{}': {}",
-                            "Error:".red().bold(),
-                            old_manifest.name,
-                            e
-                        );
-                        rollback_failed = true;
-                        continue;
-                    }
-                };
-
-                let stages = match graph.toposort() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!(
-                            "{} Failed to sort dependency graph for rollback \
-                             of '{}': {}",
-                            "Error:".red().bold(),
-                            old_manifest.name,
-                            e
-                        );
-                        rollback_failed = true;
-                        continue;
-                    }
-                };
-
-                for stage in stages {
-                    for id in stage {
-                        let Some(node) = graph.nodes.get(&id) else {
-                            continue;
-                        };
-                        if let Some(action) = install_plan.get(&id)
-                            && let Err(e) = install::installer::install_node(
-                                node, action, None, None, true, true, true,
-                                false, false
-                            )
-                        {
-                            eprintln!(
-                                "{} Failed to re-install during rollback of \
-                                 '{}': {}",
-                                "Error:".red().bold(),
-                                old_manifest.name,
-                                e
-                            );
-                            rollback_failed = true;
-                        }
-                    }
-                }
+                rollback_failed = true;
             }
         }
+    }
+    // The packages are back either way.
+    if let Err(e) = undo::finish(&replaced) {
+        eprintln!(
+            "{} Could not clear away the replaced versions: {e:#}",
+            "Warning:".yellow()
+        );
     }
 
     if rollback_failed {
@@ -1003,70 +760,252 @@ pub fn rollback(transaction_id: &str) -> Result<()> {
         ));
     }
 
-    if !undo_pending(&transaction.pending) {
-        return Err(anyhow!(
-            "Rollback for transaction '{transaction_id}' was incomplete; its \
-             log was retained for recovery"
-        ));
-    }
-
+    sync_changes(&transaction);
     println!("{}", ":: Rollback Complete".bold().blue());
     delete_log(transaction_id)?;
     Ok(())
 }
 
-/// Cleans up after package operations a transaction started and did not
-/// finish. A build whose store directory has no manifest at all was never
-/// installed: what was extracted of it is removed. Returns `false` if
-/// something needs attention by hand (a half-removed package, or a store
-/// directory that could not be removed).
-fn undo_pending(pending: &[types::PendingOperation]) -> bool {
-    let mut complete = true;
-    for op in pending {
-        let dir = std::path::Path::new(&op.store_dir);
-        let has_manifest = fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|e| {
-                let path = e.path();
-                let extension = path.extension().and_then(|x| x.to_str());
-                e.file_name().to_string_lossy().starts_with("manifest")
-                    && matches!(extension, Some("json" | "yaml"))
-            })
-        });
-        match op.action.as_str() {
-            "install" | "upgrade" if dir.exists() && !has_manifest => {
-                println!(
-                    "Removing the partly installed {}...",
-                    op.label.cyan()
-                );
-                if let Err(e) = fs::remove_dir_all(dir) {
-                    eprintln!(
-                        "{} Could not remove {}: {e}",
-                        "Error:".red().bold(),
-                        dir.display()
-                    );
-                    complete = false;
-                }
-                eprintln!(
-                    "{} Files {} placed outside the store before it was \
-                     interrupted were not recorded, so they are left in place.",
-                    "Note:".yellow(),
-                    op.label
-                );
-            }
-            "install" | "upgrade" => {}
-            _ => {
-                eprintln!(
-                    "{} {} was being removed when Zoi was interrupted; \
-                     reinstall it (`zoi install --force`) or finish removing \
-                     it (`zoi uninstall`).",
-                    "Warning:".yellow(),
-                    op.label
-                );
-                complete = false;
-            }
+/// Shows how [`rollback`] would undo a transaction. Nothing is changed or
+/// downloaded.
+///
+/// # Errors
+///
+/// Returns an error if the transaction log cannot be read, the transaction is
+/// another project's, or a package cannot be put back.
+pub fn preview(transaction_id: &str) -> Result<()> {
+    let transaction = read_transaction(transaction_id)?;
+    check_project(&transaction)?;
+    for pending in &transaction.pending {
+        println!(
+            "{} was not finished: what was changed so far is put back.",
+            pending.label.cyan()
+        );
+    }
+    let steps = undo::plan(&rollback_order(&transaction.operations))?;
+    if steps.is_empty() && transaction.pending.is_empty() {
+        println!("This transaction changed nothing.");
+    }
+    for step in &steps {
+        println!("{}", step.describe());
+    }
+    Ok(())
+}
+
+/// The project whose packages `transaction` changed, when that is not the
+/// one in the current directory: its packages cannot be found from here.
+#[must_use]
+pub fn other_project(transaction: &types::Transaction) -> Option<PathBuf> {
+    let directory = PathBuf::from(transaction.directory.as_ref()?);
+    let own_store = directory.join(".zoi");
+    let changes_project = transaction.operations.iter().any(|operation| {
+        changed_manifest(operation).scope == types::Scope::Project
+    }) || transaction
+        .pending
+        .iter()
+        .any(|pending| Path::new(&pending.store_dir).starts_with(&own_store));
+    let real =
+        |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let here = std::env::current_dir().ok()?;
+    (changes_project && real(&here) != real(&directory)).then_some(directory)
+}
+
+/// Refuses a transaction of [`other_project`].
+///
+/// # Errors
+///
+/// Returns an error that names the project.
+fn check_project(transaction: &types::Transaction) -> Result<()> {
+    let Some(directory) = other_project(transaction) else {
+        return Ok(());
+    };
+    if directory.is_dir() {
+        return Err(anyhow!(
+            "Transaction {} changed the packages of the project in {}. Run \
+             this command there.",
+            transaction.id,
+            directory.display()
+        ));
+    }
+    Err(anyhow!(
+        "Transaction {} changed the packages of a project that is gone ({}).",
+        transaction.id,
+        directory.display()
+    ))
+}
+
+/// The manifest an operation is about: for an upgrade, the new one.
+fn changed_manifest(
+    operation: &types::TransactionOperation
+) -> &types::InstallManifest {
+    match operation {
+        types::TransactionOperation::Install { manifest }
+        | types::TransactionOperation::Uninstall { manifest }
+        | types::TransactionOperation::Upgrade {
+            new_manifest: manifest,
+            ..
+        } => manifest
+    }
+}
+
+/// Brings the log of a transaction that was interrupted in line with the disk,
+/// and returns the transaction (`None` when it has no log: it changed
+/// nothing). Afterwards nothing is pending:
+/// - A package that was half installed is as it was before (see
+///   [`zoi_install::journal`]).
+/// - One that was installed, or removed at least in part, is recorded as an
+///   operation.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be read or written, the transaction is
+/// another project's, or a half-installed package cannot be put back.
+pub fn settle(transaction_id: &str) -> Result<Option<types::Transaction>> {
+    let path = get_transaction_path(transaction_id)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut transaction = transaction_log::read(&path)?;
+    if transaction.pending.is_empty() {
+        // Undoing it can have been interrupted too, while it put a package
+        // back: that one only seems to be installed.
+        if other_project(&transaction).is_none() {
+            recover_installs(&transaction)?;
+        }
+        return Ok(Some(transaction));
+    }
+    check_project(&transaction)?;
+    recover_installs(&transaction)?;
+    for pending in transaction.pending.clone() {
+        if let Some(operation) = finished_operation(&pending) {
+            record_operation(&mut transaction, operation)?;
+        } else {
+            remove_unfinished(&pending)?;
+        }
+        clear_pending(&mut transaction, &pending)?;
+    }
+    Ok(Some(transaction))
+}
+
+/// The `zoi helper` subcommand that puts back, as root, what interrupted
+/// installs of system packages changed.
+pub const RECOVER_INSTALLS_HELPER: &str = "recover-installs";
+
+/// Puts back what half-installed packages changed in the scopes `transaction`
+/// is about, as root for system packages.
+///
+/// # Errors
+///
+/// Returns an error if a change cannot be undone.
+fn recover_installs(transaction: &types::Transaction) -> Result<()> {
+    for scope in [
+        types::Scope::User,
+        types::Scope::System,
+        types::Scope::Project
+    ] {
+        let store = local::get_store_base_dir(scope)?;
+        let is_about = transaction
+            .pending
+            .iter()
+            .any(|op| Path::new(&op.store_dir).starts_with(&store))
+            || transaction
+                .operations
+                .iter()
+                .any(|operation| changed_manifest(operation).scope == scope);
+        if !is_about || !journal::is_waiting(scope) {
+            continue;
+        }
+        if zoi_core::utils::system_scope_needs_escalation(scope) {
+            zoi_uninstall::run_helper_as_root(RECOVER_INSTALLS_HELPER, "null")?;
+        } else {
+            journal::recover(scope)?;
         }
     }
-    complete
+    Ok(())
+}
+
+/// The operation `pending` turned out to be: it was done, but Zoi was
+/// interrupted before that was recorded. A removal that was begun counts.
+/// `None` when nothing was changed.
+fn finished_operation(
+    pending: &types::PendingOperation
+) -> Option<types::TransactionOperation> {
+    if let Some(manifest) = &pending.removed {
+        return (!undo::is_intact(manifest)).then(|| {
+            types::TransactionOperation::Uninstall {
+                manifest: manifest.clone()
+            }
+        });
+    }
+    let build = |dir: &Path| {
+        let sub_package = pending.sub_package.as_deref();
+        let path = local::find_store_manifest(dir, sub_package)?;
+        local::read_store_manifest(&path).ok().map(Box::new)
+    };
+    let store_dir = Path::new(&pending.store_dir);
+    let new_manifest = build(store_dir)?;
+    match &pending.previous {
+        // The same build again.
+        Some(version) if *version == new_manifest.store_version() => None,
+        Some(version) => Some(types::TransactionOperation::Upgrade {
+            old_manifest: build(&store_dir.parent()?.join(version))?,
+            new_manifest
+        }),
+        None => Some(types::TransactionOperation::Install {
+            manifest: new_manifest
+        })
+    }
+}
+
+/// Removes the store directory of a build that was being installed, if it
+/// has no manifest at all: it was never installed.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be removed.
+fn remove_unfinished(pending: &types::PendingOperation) -> Result<()> {
+    let dir = Path::new(&pending.store_dir);
+    if pending.removed.is_some()
+        || !dir.is_dir()
+        || zoi_uninstall::has_store_manifests(dir)
+    {
+        return Ok(());
+    }
+    println!("Removing the partly installed {}...", pending.label.cyan());
+    fs::remove_dir_all(dir)
+        .map_err(|e| anyhow!("Could not remove {}: {e}", dir.display()))
+}
+
+/// Waits until the files of the packages `transaction` changed are on the
+/// disk.
+fn sync_changes(transaction: &types::Transaction) {
+    let mut paths = Vec::new();
+    for scope in [
+        types::Scope::User,
+        types::Scope::System,
+        types::Scope::Project
+    ] {
+        if !transaction
+            .operations
+            .iter()
+            .any(|operation| changed_manifest(operation).scope == scope)
+        {
+            continue;
+        }
+        paths.extend(local::get_store_base_dir(scope).ok());
+        match scope {
+            types::Scope::User => {
+                paths.extend(zoi_core::utils::get_target_user_home());
+            }
+            // Often filesystems of their own.
+            types::Scope::System => paths.extend(
+                ["/", "/usr", "/etc", "/var", "/opt"]
+                    .map(zoi_core::sysroot::apply_sysroot)
+            ),
+            types::Scope::Project => {}
+        }
+    }
+    zoi_core::atomic::sync_filesystems(&paths);
 }
 
 /// Returns the ID of the most recently created transaction, if any.
@@ -1089,6 +1028,7 @@ pub fn get_last_transaction_id() -> Result<Option<String>> {
 /// Every transaction log file: unfinished ones in the transactions
 /// directory and committed ones in its `history/`.
 fn transaction_log_paths() -> Result<Vec<PathBuf>> {
+    set_old_logs_aside()?;
     let dir = get_transactions_dir()?;
     let mut paths = Vec::new();
     for dir in [dir.clone(), dir.join("history")] {
@@ -1097,9 +1037,7 @@ fn transaction_log_paths() -> Result<Vec<PathBuf>> {
         };
         for entry in entries {
             let path = entry?.path();
-            if path.is_file()
-                && path.extension().and_then(|s| s.to_str()) == Some("json")
-            {
+            if is_log_file(&path) {
                 paths.push(path);
             }
         }

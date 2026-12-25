@@ -34,12 +34,15 @@ use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use tempfile::Builder;
 use zbsdiff::zdelta::{self as delta};
+use zoi_core::progress::{self, Code};
 use zoi_core::types::ZrepoLink;
 use zoi_core::{cache, pgp, types, utils as core_utils};
 use zoi_install::util as install_util;
 use zync::{
     AssemblyBuilder, ControlFile, GenerateOptions, Transport, TransportError
 };
+
+use crate::guard::{self, Acceptance, RefusedState, appended};
 
 /// The `registry_meta` key holding the hash of the `.zrepo` snapshot the
 /// local index was last built from.
@@ -48,6 +51,14 @@ pub const ZREPO_HASH_META_KEY: &str = "zrepo_sha512";
 /// Suffix appended to a `.zrepo` URL to locate its zsync control file when the
 /// `repo.yaml` entry does not spell one out.
 const ZSYNC_SUFFIX: &str = ".zsync";
+
+/// What starts the name of the directory in the database root a snapshot is
+/// fetched and unpacked in.
+pub(crate) const WORK_DIR_PREFIX: &str = ".zoi-zrepo";
+
+/// What is appended to the name of a registry tree moved aside while its
+/// replacement is put in place.
+pub(crate) const RETIRED_TREE: &str = ".zoi-old";
 
 /// Returns the `.zrepo` links to try, ordered so the `main` tier is used first
 /// and mirrors are only contacted when the primary fails.
@@ -186,7 +197,8 @@ fn snapshot_entries(registry_root: &Path) -> Vec<(String, PathBuf)> {
         }
         // Archive paths always use `/`, on every platform, or a client on
         // another OS would not find the files after extraction.
-        let name = relative.to_string_lossy().replace('\\', "/");
+        let name =
+            zoi_core::utils::with_forward_slashes(&relative.to_string_lossy());
         entries.push((name, entry.path().to_path_buf()));
     }
 
@@ -444,11 +456,11 @@ fn verify_signature(
         return Ok(());
     }
     let Some(pgp_url) = &link.pgp else {
-        return Err(anyhow!(
+        return Err(Code::Verification.mark(anyhow!(
             "The registry snapshot at {} is not signed (no 'pgp' URL), but \
              the registry has trusted authorities.",
             link.url
-        ));
+        )));
     };
 
     let sig_path = work_dir.join("zrepo.sig");
@@ -461,11 +473,11 @@ fn verify_signature(
 
     let certs = pgp::get_certs_by_name_or_fingerprint(authorities)?;
     pgp::verify_trusted_signature(artifact, &sig_path, certs).map_err(|e| {
-        anyhow!(
+        Code::Verification.mark(anyhow!(
             "The registry snapshot {} does not verify against its signature \
              {pgp_url}: {e}",
             link.url
-        )
+        ))
     })?;
     if verbose {
         println!("{}", "Registry snapshot signature verified.".green());
@@ -491,11 +503,11 @@ fn verify_hash(
         return Ok(());
     }
     if !install_util::verify_file_hash(artifact, &expected, pb)? {
-        return Err(anyhow!(
+        return Err(Code::Verification.mark(anyhow!(
             "Checksum verification failed for registry snapshot downloaded \
              from {}",
             link.url
-        ));
+        )));
     }
     Ok(())
 }
@@ -550,7 +562,7 @@ pub(crate) fn swap_into_place(
     staging_dir: &Path,
     target_dir: &Path
 ) -> Result<()> {
-    let retired = target_dir.with_extension("zoi-old");
+    let retired = appended(target_dir, RETIRED_TREE);
     if retired.exists() {
         // Leftover from an interrupted swap.
         let _ = fs::remove_dir_all(&retired);
@@ -561,7 +573,7 @@ pub(crate) fn swap_into_place(
         // A local registry is a symlink into the user's tree; never follow or
         // delete through it, just drop the link.
         if target_dir.is_symlink() {
-            fs::remove_file(target_dir)?;
+            core_utils::remove_link(target_dir)?;
         } else {
             fs::rename(target_dir, &retired)?;
         }
@@ -629,6 +641,61 @@ fn install_snapshot(
     swap_into_place(&staging_dir, target_dir)
 }
 
+/// Refuses the snapshot `artifact`, whose signature was just verified (it is
+/// in `work_dir`), when it was signed before the one at `base_artifact`: a
+/// mirror that is behind, or replays an old state, would otherwise take
+/// packages and advisories back in time. So is one signed before the commit
+/// was made that is at `target_dir`, when that is a clone.
+///
+/// # Errors
+///
+/// Returns a [`RefusedState`] when it is older.
+fn refuse_older(
+    artifact: &Path,
+    base_artifact: &Path,
+    target_dir: &Path,
+    work_dir: &Path,
+    check: Acceptance
+) -> Result<()> {
+    if check.allow_older || check.authorities.is_empty() {
+        return Ok(());
+    }
+    if let Some(committed) = guard::committed_at(target_dir) {
+        let certs = pgp::get_certs_by_name_or_fingerprint(check.authorities)?;
+        let signature = fs::read(work_dir.join("zrepo.sig"))?;
+        let signed = guard::signed_at(&fs::read(artifact)?, &signature, &certs)
+            .and_then(guard::seconds);
+        if signed.is_some_and(|signed| signed < committed) {
+            return Err(RefusedState::older(
+                "its snapshot was signed before the commit on disk was made"
+            ));
+        }
+        return Ok(());
+    }
+    let (Ok(offered), Ok(accepted)) =
+        (fs::read(artifact), fs::read(base_artifact))
+    else {
+        return Ok(());
+    };
+    if offered == accepted {
+        return Ok(());
+    }
+    let certs = pgp::get_certs_by_name_or_fingerprint(check.authorities)?;
+    let signed = |data: &[u8], signature: &Path| {
+        guard::signed_at(data, &fs::read(signature).ok()?, &certs)
+    };
+    let offered = signed(&offered, &work_dir.join("zrepo.sig"));
+    let accepted = signed(&accepted, &signature_path(base_artifact));
+    if let (Some(offered), Some(accepted)) = (offered, accepted)
+        && offered < accepted
+    {
+        return Err(RefusedState::older(
+            "its snapshot was signed before the one on disk"
+        ));
+    }
+    Ok(())
+}
+
 /// Downloads a full `.zrepo` snapshot for `link` and installs it.
 ///
 /// # Errors
@@ -639,7 +706,7 @@ fn full_download(
     base_artifact: &Path,
     target_dir: &Path,
     work_dir: &Path,
-    authorities: &[String],
+    check: Acceptance,
     pb: Option<&ProgressBar>,
     verbose: bool
 ) -> Result<String> {
@@ -656,7 +723,15 @@ fn full_download(
 
     download(&link.url, &download_path, pb)?;
     verify_hash(link, &download_path, pb)?;
-    verify_signature(link, &download_path, work_dir, authorities, pb, verbose)?;
+    verify_signature(
+        link,
+        &download_path,
+        work_dir,
+        check.authorities,
+        pb,
+        verbose
+    )?;
+    refuse_older(&download_path, base_artifact, target_dir, work_dir, check)?;
 
     let zrepo_bytes = fs::read(&download_path)?;
     let tar_bytes = delta::zstd_decompress(&zrepo_bytes).map_err(|e| {
@@ -701,8 +776,34 @@ pub fn sync_zrepo(
     pb: Option<&ProgressBar>,
     verbose: bool
 ) -> Result<String> {
+    let check = Acceptance {
+        authorities,
+        allow_older: false
+    };
+    sync_zrepo_checked(links, db_root, handle, target_dir, check, pb, verbose)
+        .map(|(hash, _)| hash)
+}
+
+/// [`sync_zrepo`] for a snapshot that must pass `check`. Returns the URL it
+/// came from too.
+///
+/// # Errors
+///
+/// As [`sync_zrepo`].
+pub(crate) fn sync_zrepo_checked(
+    links: &[&ZrepoLink],
+    db_root: &Path,
+    handle: &str,
+    target_dir: &Path,
+    check: Acceptance,
+    pb: Option<&ProgressBar>,
+    verbose: bool
+) -> Result<(String, String)> {
     let base_artifact = base_artifact_path(db_root, handle);
-    let work_dir = Builder::new().prefix("zoi-zrepo").tempdir()?;
+    // On the database's filesystem, as the result is renamed into place.
+    fs::create_dir_all(db_root)?;
+    let work_dir =
+        Builder::new().prefix(WORK_DIR_PREFIX).tempdir_in(db_root)?;
     let work_path = work_dir.path().to_path_buf();
     let mut last_error: Option<anyhow::Error> = None;
 
@@ -714,13 +815,13 @@ pub fn sync_zrepo(
             &base_artifact,
             target_dir,
             &work_path,
-            authorities,
+            check,
             pb,
             verbose
         ) {
             Ok(hash) => {
                 keep_signature(&work_path, &base_artifact);
-                return Ok(hash);
+                return Ok((hash, link.url.clone()));
             }
             Err(e) => {
                 let msg =
@@ -842,7 +943,7 @@ fn zync_transfer(
     base_artifact: &Path,
     target_dir: &Path,
     work_dir: &Path,
-    authorities: &[String],
+    check: Acceptance,
     pb: Option<&ProgressBar>,
     verbose: bool
 ) -> Result<String, TransferUnavailable> {
@@ -903,6 +1004,8 @@ fn zync_transfer(
             p.set_length((total * blocksize) as u64);
             p.set_position((done * blocksize) as u64);
         }
+        let done = ((done * blocksize) as u64).min(control_length);
+        progress::bytes(done, Some(control_length), true);
     });
 
     // No cached snapshot is not an error: the transfer simply fetches
@@ -932,7 +1035,9 @@ fn zync_transfer(
     // exactly as a full download would be. zsync only changes how the bytes
     // arrive; it is never the thing that decides whether they are trustworthy.
     verify_hash(link, &output, pb).map_err(unusable)?;
-    verify_signature(link, &output, work_dir, authorities, pb, verbose)
+    verify_signature(link, &output, work_dir, check.authorities, pb, verbose)
+        .map_err(unusable)?;
+    refuse_older(&output, base_artifact, target_dir, work_dir, check)
         .map_err(unusable)?;
 
     let zrepo_bytes = fs::read(&output).map_err(|e| unusable(e.into()))?;
@@ -989,29 +1094,33 @@ fn try_link(
     base_artifact: &Path,
     target_dir: &Path,
     work_dir: &Path,
-    authorities: &[String],
+    check: Acceptance,
     pb: Option<&ProgressBar>,
     verbose: bool
 ) -> Result<String> {
     // An unsigned link cannot be used for a registry with authorities, so
     // nothing is downloaded from it (see `verify_signature`).
-    if !authorities.is_empty() && link.pgp.is_none() {
-        return Err(anyhow!(
+    if !check.authorities.is_empty() && link.pgp.is_none() {
+        return Err(Code::Verification.mark(anyhow!(
             "The registry snapshot at {} is not signed (no 'pgp' URL), but \
              the registry has trusted authorities.",
             link.url
-        ));
+        )));
     }
     match zync_transfer(
         link,
         base_artifact,
         target_dir,
         work_dir,
-        authorities,
+        check,
         pb,
         verbose
     ) {
         Ok(hash) => return Ok(hash),
+        // A full download would bring the same snapshot.
+        Err(TransferUnavailable::Unusable(e)) if e.is::<RefusedState>() => {
+            return Err(e);
+        }
         Err(reason) => {
             // The control file is an optimisation, not a requirement. A
             // registry that publishes none, or a server that cannot serve
@@ -1063,7 +1172,7 @@ fn try_link(
         base_artifact,
         target_dir,
         work_dir,
-        authorities,
+        check,
         pb,
         verbose
     )
@@ -1245,7 +1354,7 @@ mod tests {
             "files from the previous snapshot must not survive the swap"
         );
         assert!(
-            !target.with_extension("zoi-old").exists(),
+            !appended(&target, RETIRED_TREE).exists(),
             "the retired tree must be cleaned up"
         );
     }

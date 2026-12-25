@@ -277,6 +277,7 @@ pub fn fill(center: &mut SoftwareCenter, pictures: Option<&Path>) {
     });
     center.updates = Load::Ready(updates());
     center.history = Load::Ready(history());
+    center.notifies = Some(true);
 }
 
 /// What a made-up `system.lua` declares, as `zoi system show` prints it.

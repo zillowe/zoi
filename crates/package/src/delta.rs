@@ -339,6 +339,9 @@ pub fn create_zpa_delta(
     if let Some(key_id) = sign_key {
         let sig_path = output.with_extension("zdelta.sig");
         zoi_core::pgp::sign_detached(output, &sig_path, key_id)?;
+    } else {
+        // One of an earlier, signed delta would not match this one.
+        crate::archive::remove_stale(&output.with_extension("zdelta.sig"))?;
     }
 
     let old_size = std::fs::metadata(old_zpa)?.len();
@@ -357,8 +360,45 @@ pub fn create_zpa_delta(
     Ok(())
 }
 
+/// Unpacks the pool objects of the `.zpa` at `path` named in `wanted` into
+/// `dir`, one file each named by its digest.
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be read, has an entry escaping its
+/// root, or a file cannot be written.
+fn unpack_pool(path: &Path, wanted: &HashSet<&str>, dir: &Path) -> Result<()> {
+    let mut archive = Archive::new(ZstdDecoder::new(File::open(path)?)?);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_path = entry.path()?.into_owned();
+        let name = normalized_entry_name(&entry_path).ok_or_else(|| {
+            anyhow!(
+                "Archive '{}' contains an entry escaping its root: {}",
+                path.display(),
+                entry_path.display()
+            )
+        })?;
+        // Digests are plain file names (checked by the caller).
+        let Some(key) = name
+            .strip_prefix("pool/")
+            .and_then(|rest| rest.rsplit('/').next())
+            .filter(|key| wanted.contains(key))
+        else {
+            continue;
+        };
+        if entry.header().entry_type().is_file() {
+            std::io::copy(&mut entry, &mut File::create(dir.join(key))?)?;
+        }
+    }
+    Ok(())
+}
+
 /// Applies a `.zdelta` to a cached base archive, writing the rebuilt target
 /// archive to `output`.
+///
+/// The pool objects are kept in a temporary directory beside `output`, not
+/// in memory, where a large package would not fit several times.
 ///
 /// # Errors
 ///
@@ -369,8 +409,6 @@ pub fn apply_zpa_delta(
     delta_path: &Path,
     output: &Path
 ) -> Result<()> {
-    let base = read_zpa(base_zpa)?;
-
     let (meta, files) = match delta::load(delta_path)? {
         ZDelta::Container(meta, files) => (meta, files),
         ZDelta::Single(_) => {
@@ -390,12 +428,38 @@ pub fn apply_zpa_delta(
         ));
     }
 
-    // Start from the base pool; every op produces new-keyed objects.
-    let mut new_pool: BTreeMap<String, Vec<u8>> =
-        base.pool.clone().into_iter().collect();
     let Some(ops) = meta.get("ops").and_then(|v| v.as_array()) else {
         return Err(anyhow!("Delta meta has no ops array"));
     };
+    // The target manifest travels verbatim inside the delta container.
+    let manifest_bytes = files
+        .get("manifest.json")
+        .ok_or_else(|| anyhow!("Delta container lacks manifest.json"))?;
+    let manifest: PooledZpaManifest = serde_json::from_slice(manifest_bytes)?;
+
+    // Only what the target keeps, or a patch starts from, is needed of the
+    // base. Every name is checked to be a digest before it becomes a path.
+    let mut wanted: HashSet<&str> = HashSet::new();
+    for key in manifest.pool.keys() {
+        if zoi_core::hash::parse_digest(key).is_none() {
+            return Err(anyhow!("Unsupported pool hash format: {key}"));
+        }
+        wanted.insert(key);
+    }
+    for op in ops {
+        if op["op"].as_str() == Some("patch") {
+            let from_key = op["from"].as_str().unwrap_or_default();
+            if zoi_core::hash::parse_digest(from_key).is_none() {
+                return Err(anyhow!("Bad source key in delta: {from_key}"));
+            }
+            wanted.insert(from_key);
+        }
+    }
+    let work = tempfile::Builder::new()
+        .prefix(".zoi-delta-")
+        .tempdir_in(crate::archive::parent_dir(output))?;
+    let pool_dir = work.path();
+    unpack_pool(base_zpa, &wanted, pool_dir)?;
 
     for op in ops {
         let kind = op["op"].as_str().unwrap_or_default();
@@ -407,19 +471,17 @@ pub fn apply_zpa_delta(
         let content = match kind {
             "patch" => {
                 let from_key = op["from"].as_str().unwrap_or_default();
-                if zoi_core::hash::parse_digest(from_key).is_none() {
-                    return Err(anyhow!("Bad source key in delta: {from_key}"));
-                }
                 let patch_name = op["patch"].as_str().unwrap_or_default();
-                let Some(base_bytes) = base.pool.get(from_key) else {
+                let base_file = pool_dir.join(from_key);
+                if !base_file.is_file() {
                     return Err(anyhow!(
                         "Base archive lacks required object {from_key}"
                     ));
-                };
+                }
                 let Some(patch) = files.get(patch_name) else {
                     return Err(anyhow!("Delta lacks patch file {patch_name}"));
                 };
-                delta::apply_bytes(base_bytes, patch)?
+                delta::apply_bytes(&std::fs::read(base_file)?, patch)?
             }
             "full" => {
                 let data_name = op["data"].as_str().unwrap_or_default();
@@ -439,23 +501,13 @@ pub fn apply_zpa_delta(
                 "Delta produced content that does not match {key}"
             ));
         }
-        new_pool.insert(key.to_string(), content);
+        std::fs::write(pool_dir.join(key), content)?;
     }
-
-    // Reassemble the target archive. The target manifest travels verbatim
-    // inside the delta container.
-    let manifest_bytes = files
-        .get("manifest.json")
-        .ok_or_else(|| anyhow!("Delta container lacks manifest.json"))?;
-    let manifest: PooledZpaManifest = serde_json::from_slice(manifest_bytes)?;
 
     // Sanity-check the rebuilt pool satisfies the target manifest before
     // anything touches disk.
     for key in manifest.pool.keys() {
-        if zoi_core::hash::parse_digest(key).is_none() {
-            return Err(anyhow!("Unsupported pool hash format: {key}"));
-        }
-        if !new_pool.contains_key(key) {
+        if !pool_dir.join(key).is_file() {
             return Err(anyhow!(
                 "Rebuilt pool is missing {key}; base archive may be \
                  incompatible with this delta"
@@ -490,7 +542,8 @@ pub fn apply_zpa_delta(
         }
     }
 
-    let mut builder = tar::Builder::new(Vec::new());
+    let partial = crate::archive::PartialArchive::create(output)?;
+    let mut builder = partial.builder()?;
     // Use the original manifest bytes from the delta container to preserve
     // the exact byte sequence that was signed. Reserializing would change
     // formatting and invalidate the embedded signature.
@@ -525,34 +578,61 @@ pub fn apply_zpa_delta(
             append_entry(&mut builder, entry_name, data)?;
         }
     }
-    for (key, content) in &new_pool {
-        append_entry(&mut builder, &format!("pool/{key}"), content)?;
+    // Only the target's objects: the base's others would pile up in the
+    // cached archive with every delta.
+    for key in manifest.pool.keys() {
+        let mut object = File::open(pool_dir.join(key))?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(object.metadata()?.len());
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, format!("pool/{key}"), &mut object)?;
     }
-    let tar_bytes = builder.into_inner()?;
-    std::fs::write(output, delta::zstd_compress(&tar_bytes)?)?;
+    crate::archive::finish(builder)?;
 
-    // Structural verification of what we just wrote.
-    let rebuilt = read_zpa(output)?;
-    for key in rebuilt.manifest.pool.keys() {
-        let Some(content) = rebuilt.pool.get(key) else {
-            std::fs::remove_file(output).ok();
-            return Err(anyhow!(
-                "Rebuilt archive is missing pool object {key}"
-            ));
+    // Structural verification of what was just written.
+    verify_rebuilt(partial.path(), &manifest)?;
+    partial.commit()
+}
+
+/// Checks that the archive at `path` holds every pool object of `manifest`,
+/// each with the size and digest it is listed with.
+///
+/// # Errors
+///
+/// Returns an error if the archive cannot be read, or an object is missing
+/// or differs.
+fn verify_rebuilt(path: &Path, manifest: &PooledZpaManifest) -> Result<()> {
+    let mut missing: HashSet<&str> =
+        manifest.pool.keys().map(String::as_str).collect();
+    let mut archive = Archive::new(ZstdDecoder::new(File::open(path)?)?);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_path = entry.path()?.into_owned();
+        let name = normalized_entry_name(&entry_path).unwrap_or_default();
+        let Some(key) = name.strip_prefix("pool/") else {
+            continue;
         };
-        let expected_size =
-            rebuilt.manifest.pool.get(key).map_or(0, |e| e.size);
-        if content.len() as u64 != expected_size
-            || !zoi_core::hash::bytes_match_digest(content, key)
+        let Some(expected) = manifest.pool.get(key) else {
+            continue;
+        };
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content)?;
+        if content.len() as u64 != expected.size
+            || !zoi_core::hash::bytes_match_digest(&content, key)
         {
-            std::fs::remove_file(output).ok();
             return Err(anyhow!(
                 "Rebuilt archive failed integrity verification for {key}"
             ));
         }
+        missing.remove(key);
     }
-
-    Ok(())
+    match missing.into_iter().next() {
+        Some(key) => {
+            Err(anyhow!("Rebuilt archive is missing pool object {key}"))
+        }
+        None => Ok(())
+    }
 }
 
 /// Appends a single file entry to a tar builder with the given name and
@@ -561,8 +641,8 @@ pub fn apply_zpa_delta(
 /// # Errors
 ///
 /// Returns an error if the entry cannot be appended.
-fn append_entry(
-    builder: &mut tar::Builder<Vec<u8>>,
+fn append_entry<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
     name: &str,
     data: &[u8]
 ) -> Result<()> {

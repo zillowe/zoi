@@ -65,7 +65,7 @@ fn generate_luarc_json(lsp_dir: &Path) -> Result<String> {
             "globals": [
                 "SYSTEM", "ZOI", "PKG", "BUILD_DIR", "STAGING_DIR", "BUILD_TYPE", "SUBPKG",
                 "metadata", "dependencies", "updates", "hooks", "service", "prepare", "package",
-                "test", "uninstall", "cmd", "zcp", "zlicense", "zdoc", "zman", "zsed", "zpatch", "zln", "zchmod", "zchown", "zmkdir",
+                "test", "uninstall", "cmd", "zcp", "zlicense", "zdoc", "zman", "zsed", "zpatch", "zln", "zchmod", "zchown", "zsetcap", "zmkdir",
                 "zrm", "IMPORT", "INCLUDE", "REQUIRE", "verifyHash", "verifySignature", "addPgpKey", "UTILS"
             ]
         }

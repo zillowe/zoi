@@ -56,7 +56,8 @@ pub fn archive_missing(info: &types::PrebuiltInfo) -> bool {
 /// instead of failing at the download. Only a 404 counts as missing (see
 /// [`archive_missing`]), and the answers are the ones planning already asked
 /// for, so this rarely makes a request of its own. Offline, nothing is
-/// reported.
+/// reported, and neither is a build whose archive is here already: an older
+/// one stays installable after the registry removed it.
 #[must_use]
 pub fn unpublished_downloads<
     S: std::hash::BuildHasher,
@@ -74,7 +75,9 @@ pub fn unpublished_downloads<
             let InstallAction::DownloadAndInstall(details) = action else {
                 return None;
             };
-            if !crate::util::archive_missing_cached(&details.info) {
+            if crate::plan::archive_is_here(details)
+                || !crate::util::archive_missing_cached(&details.info)
+            {
                 return None;
             }
             let node = nodes.get(id)?;
@@ -112,7 +115,9 @@ pub fn unoffered_versions<
             let InstallAction::DownloadAndInstall(details) = action else {
                 return None;
             };
-            if !crate::util::archive_missing_cached(&details.info) {
+            if crate::plan::archive_is_here(details)
+                || !crate::util::archive_missing_cached(&details.info)
+            {
                 return None;
             }
             let node = nodes.get(id)?;

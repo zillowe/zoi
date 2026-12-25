@@ -1,0 +1,248 @@
+= distro-check(1)
+:doctype: manpage
+:manmanual: Zoi Manual
+:mansource: distro-check
+
+== Name
+
+distro-check - check a Linux system against os-release, FHS, freedesktop.org and POSIX
+
+== Synopsis
+
+*distro-check* [_OPTIONS_]
+
+*distro-check* *--root* _DIR_ [_OPTIONS_]
+
+== Description
+
+*distro-check* checks a Linux system, or the root directory of one that is not
+booted, against the specifications programs and users rely on: the system files
+of freedesktop.org and systemd, the Filesystem Hierarchy Standard 3.0, the
+desktop specifications, POSIX.1-2024, and common practice on mainstream
+distributions.
+
+It changes nothing. It is a POSIX shell script that needs the core utilities,
+*find*, *grep*, *sed* and *awk*; it uses other tools where they are
+installed. It is not a certification: it checks that things exist, are valid,
+and behave as expected in common cases.
+
+Each result has a level:
+
+*PASS*::
+  Present, valid, or working.
+
+*FAIL*::
+  Missing or invalid where a specification requires it, or most programs rely
+  on it.
+
+*WARN*::
+  Missing where a specification recommends it, or most distributions provide
+  it. What is new in POSIX.1-2024 is at most a warning, and so are files of
+  other programs that contain errors.
+
+*INFO*::
+  Optional, or worth knowing. Checks that could not run are listed here too.
+
+Each result also has an ID, such as `os-release.id`, which stays the same
+between versions. It is shown below every *FAIL* and *WARN*, and
+*--ignore* accepts it.
+
+== Options
+
+=== What to check
+
+*-r*, *--root* _DIR_::
+  Check the unbooted root in _DIR_ instead of the running system. Links are
+  followed inside _DIR_. Nothing from it is run, except its own compiler and
+  the C helper built with it, through *chroot*, when run as root.
+
+*-p*, *--profile* _NAME_::
+  What the system is for (see *Profiles*): *auto*, *system*, *image* or
+  *container*.
+
+*--section* _LIST_::
+  Run only these sections, separated by commas.
+
+*--skip* _LIST_::
+  Leave these sections out.
+
+*--deep*::
+  Also check the libraries each program needs, and the permissions of the whole
+  file system instead of those of `/etc` and the command directories. This
+  reads every directory and can take minutes.
+
+*-n*, *--network*::
+  Also check DNS and HTTPS. Only for the running system.
+
+*-s*, *--syscheck* _FILE_::
+  Run the C helper _FILE_ for the C library checks. By default `syscheck.c`,
+  next to the script, is compiled with *cc*. With *--root* it is compiled and
+  run inside the root, which needs root rights and a compiler in the root, so
+  that the root's own C library answers. Otherwise these checks are skipped.
+
+*-c*, *--cc* _COMPILER_::
+  Compile-test the POSIX headers with _COMPILER_, with *--root* against the
+  root's headers (through *--sysroot*).
+
+=== Results
+
+*-i*, *--ignore* _IDS_::
+  Accept these results: they are shown as *INFO*. _IDS_ are separated by commas,
+  and `*` matches anything. _ID_/_NAME_ accepts one item of a list, such as
+  `posix-utilities.base/pax`.
+
+*--ignore-file* _FILE_::
+  Read such IDs from _FILE_, one per line. `#` starts a comment.
+
+*--strict*::
+  Exit with status 1 on warnings too.
+
+*-q*, *--quiet*::
+  Show only *FAIL* and *WARN*.
+
+*-v*, *--verbose*::
+  Show every item of a long list.
+
+*-f*, *--format* _FORMAT_::
+  *text* (the default), *json*, *tap* (TAP version 14) or *markdown*.
+
+*--json*::
+  The same as *--format json*.
+
+*--no-color*::
+  Do not color the output.
+
+*-l*, *--list*::
+  List the sections.
+
+*-V*, *--version*::
+  Show the version.
+
+*-h*, *--help*::
+  Show the options.
+
+== Profiles
+
+*system*::
+  A full system. Everything is checked.
+
+*image*::
+  A root that is copied to many machines. It also warns about files that must
+  differ on each machine, such as a filled `/etc/machine-id` and SSH host keys.
+
+*container*::
+  A system without a kernel, an init or hardware. These are only noted when
+  they are missing, and other missing parts are warnings.
+
+*auto*::
+  *container* when run inside a container, *system* otherwise. This is the
+  default.
+
+== Sections
+
+*os-release*::
+  *os-release*(5): syntax, the rules for each field, and the logo's icon.
+
+*identity*::
+  *machine-id*(5), *hostname*(5), *machine-info*(5), *locale.conf*(5),
+  *vconsole.conf*(5) and *localtime*(5).
+
+*filesystem*::
+  FHS 3.0: directories, links, `/tmp`, and the dynamic loader.
+
+*systemd*::
+  *file-hierarchy*(7), units and the programs they start, *sysusers.d*(5) and
+  *tmpfiles.d*(5).
+
+*desktop*::
+  XDG Base Directory, icon themes, MIME types, desktop entries, autostart and
+  D-Bus services.
+
+*accounts*::
+  The account files, login shells, PAM and *sudoers*.
+
+*config*::
+  Name lookup, CA certificates, *fstab*(5) and other files in `/etc`.
+
+*locale*::
+  Locales, time zones and terminal descriptions.
+
+*boot*::
+  The init, kernel, initramfs and modules, and the Boot Loader Specification's
+  entries.
+
+*posix-utilities*::
+  The utilities of POSIX.1-2024, by option group.
+
+*posix-behaviour*::
+  Runs the shell and utilities and compares the output with what POSIX
+  requires. Only for the running system.
+
+*utilities*::
+  Utilities most distributions provide.
+
+*posix-interfaces*::
+  The C library's versions, options, limits and functions, and the headers.
+
+*programs*::
+  Broken commands, missing interpreters and, with *--deep*, missing libraries.
+
+*security*::
+  File permissions and owners, private keys and kernel settings.
+
+*runtime*::
+  Mounts, devices, cgroups, name lookup and failed units of the running system.
+
+== Environment
+
+*NO_COLOR*::
+  When set and not empty, the output is not colored.
+
+*TMPDIR*::
+  Where the temporary directory is made, instead of `/tmp`. It is removed at
+  the end.
+
+== Exit status
+
+*0*::
+  No check failed.
+
+*1*::
+  A check failed or, with *--strict*, there was a warning.
+
+*2*::
+  Wrong usage.
+
+== Examples
+
+Check the running system, and everything that can only be seen as root:
+
+  sudo distro-check
+
+Check a folder before it becomes an image:
+
+  sudo distro-check --root ./rootfs --profile image --cc cc
+
+Accept a missing *pax* in CI, and fail on any other warning:
+
+  distro-check --strict --ignore posix-utilities.base/pax
+
+List what failed or was warned about, with *jq*:
+
+  distro-check --json | jq -r '.results[] | select(.level == "FAIL" or .level == "WARN") | .id'
+
+== See also
+
+*zoi*(1), *os-release*(5), *file-hierarchy*(7), *standards*(7)
+
+Filesystem Hierarchy Standard 3.0:
+https://refspecs.linuxfoundation.org/FHS_3.0/fhs/index.html
+
+POSIX.1-2024: https://pubs.opengroup.org/onlinepubs/9799919799/
+
+Project repository and issue tracker:
+https://gitlab.com/zillowe/zillwen/zusty/zoi
+
+== Copying
+
+Copyright (C) Zillowe Foundation. Licensed under Apache-2.0.

@@ -4,7 +4,9 @@
 //! Every change the installer makes to the machine goes through a
 //! [`Runner`], so a dry run lists exactly what an installation would do, and
 //! the log (`/var/log/zoios-installer/install.log`, copied into the installed
-//! system) records it. Secrets passed on standard input are never logged.
+//! system) records it. Secrets passed on standard input are never logged, and
+//! neither are the configuration's own commands, which may hold some
+//! ([`Runner::run_unnamed`]).
 //!
 //! What a runner shows goes to a [`Progress`] sink: by default [`Terminal`],
 //! which prints to standard output (and lets commands write to the
@@ -19,6 +21,8 @@ use std::sync::mpsc;
 
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
+
+use crate::cleanup::Opened;
 
 /// The directory the installation log is written to on the live system.
 pub const LOG_DIR: &str = "/var/log/zoios-installer";
@@ -101,6 +105,10 @@ pub struct Runner {
     remote: Option<crate::remote_log::RemoteLog>,
     /// Environment variables for every command.
     environment: Vec<(&'static str, String)>,
+    /// What the user has to see to when it is done.
+    warnings: Vec<String>,
+    /// What its commands left open.
+    opened: Opened,
     /// Where what it does is shown.
     progress: Box<dyn Progress>
 }
@@ -122,7 +130,20 @@ impl Runner {
         let log_path = log_dir.map(|d| d.join("install.log"));
         let log = log_path.as_ref().and_then(|path| {
             std::fs::create_dir_all(path.parent()?).ok()?;
-            File::options().create(true).append(true).open(path).ok()
+            let mut options = File::options();
+            options.create(true).append(true);
+            // For root only: what the commands of a configuration print, or
+            // where its files come from, is nobody else's business.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let log = options.open(path).ok()?;
+            // Also one that an older version left, which everybody may read.
+            #[cfg(unix)]
+            log.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(
+                0o600
+            ))
+            .ok()?;
+            Some(log)
         });
         Self {
             dry_run,
@@ -130,6 +151,8 @@ impl Runner {
             log,
             remote: None,
             environment: Vec::new(),
+            warnings: Vec::new(),
+            opened: Opened::default(),
             progress: Box::new(Terminal)
         }
     }
@@ -208,6 +231,33 @@ impl Runner {
         self.log(&format!("   {message}"));
     }
 
+    /// Prints and logs what did not work but does not stop the
+    /// installation, and keeps it to be shown at the end.
+    pub fn warn(&mut self, message: &str) {
+        self.note(&format!("Warning: {message}"));
+        self.warnings.push(message.to_string());
+    }
+
+    /// What did not work so far without stopping the installation.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// What its commands left open so far, to be closed when the
+    /// installation stops ([`Opened::close`]).
+    #[must_use]
+    pub fn opened(&self) -> Opened {
+        self.opened.clone()
+    }
+
+    /// Notes that the partitions `nodes` were added to `disk` beside others.
+    pub(crate) fn added_partitions(&mut self, disk: &str, nodes: Vec<String>) {
+        if !self.dry_run {
+            self.opened.note_partitions(disk, nodes);
+        }
+    }
+
     /// Prints and logs the step about to run.
     fn announce(&mut self, line: &str) {
         self.progress.event(Event::Command(line), self.dry_run);
@@ -222,6 +272,22 @@ impl Runner {
     /// Returns an error if it cannot be started or fails.
     pub fn run(&mut self, program: &str, args: &[&str]) -> Result<()> {
         self.run_inner(program, args, None)
+    }
+
+    /// Like [`Runner::run`], for a command of the configuration, which may
+    /// hold a password or a token: only `name` (`custom command 2 of 3`) is
+    /// shown, logged and in the error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it cannot be started or fails.
+    pub fn run_unnamed(
+        &mut self,
+        name: &str,
+        program: &str,
+        args: &[&str]
+    ) -> Result<()> {
+        self.run_line(name, program, args, None)
     }
 
     /// Like [`Runner::run`], with `secret` on standard input (never shown or
@@ -265,8 +331,22 @@ impl Runner {
         args: &[&str],
         stdin: Option<&str>
     ) -> Result<()> {
-        let line = command_line(program, args);
-        self.announce(&line);
+        self.run_line(&command_line(program, args), program, args, stdin)?;
+        if !self.dry_run {
+            self.opened.note(program, args);
+        }
+        Ok(())
+    }
+
+    /// Runs a step shown as `line`, feeding `stdin` if given.
+    fn run_line(
+        &mut self,
+        line: &str,
+        program: &str,
+        args: &[&str],
+        stdin: Option<&str>
+    ) -> Result<()> {
+        self.announce(line);
         if self.dry_run {
             return Ok(());
         }
@@ -500,6 +580,49 @@ mod tests {
             .expect("log");
         assert!(!log.contains("hunter2"), "{log}");
         assert!(runner.run("false", &[]).is_err());
+    }
+
+    /// Its mode is only for a file that is made.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_is_there_becomes_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("install.log");
+        std::fs::write(&path, "before\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod");
+        Runner::new(false, Some(dir.path())).log("private");
+        let mode = std::fs::metadata(&path).expect("log").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let log = std::fs::read_to_string(&path).expect("log");
+        assert_eq!(log, "before\nprivate\n");
+    }
+
+    /// A command of the configuration may hold a token.
+    #[cfg(unix)]
+    #[test]
+    fn unnamed_commands_and_the_log_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(false, Some(dir.path()));
+        let error = runner
+            .run_unnamed(
+                "custom command 1 of 1",
+                "sh",
+                &["-c", "test hunter2 = x"]
+            )
+            .expect_err("it fails");
+        let error = format!("{error:#}");
+        assert!(error.contains("custom command 1 of 1"), "{error}");
+        let path = dir.path().join("install.log");
+        let log = std::fs::read_to_string(&path).expect("log");
+        assert!(log.contains("$ custom command 1 of 1\n   failed"), "{log}");
+        assert!(!log.contains("hunter2") && !error.contains("hunter2"));
+        let mode = std::fs::metadata(&path).expect("meta").permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
     }
 
     /// Records what it is shown.

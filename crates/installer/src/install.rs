@@ -7,11 +7,12 @@
 //!    do not provide (sudoers, zram, network, Wi-Fi networks).
 //! 5. `zoi system distro build`: install the packages, accounts, settings and
 //!    services from `system.lua`.
-//! 6. Secure Boot: make the owner's keys and enroll them (in setup mode), see
-//!    [`crate::secureboot`].
-//! 7. Generate the initramfs, sign the boot chain and install the bootloader.
+//! 6. Secure Boot: make the owner's keys, see [`crate::secureboot`].
+//! 7. Generate the initramfs, sign the boot chain and install the bootloader,
+//!    then enroll the keys (in setup mode).
 //! 8. Seal LUKS to the TPM2, now that what PCR 7 measures is in place.
 //! 9. Copy the configuration and the log into the new system.
+//! 10. Snapshot the finished system, on btrfs.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -110,6 +111,15 @@ pub fn with_snapshot_policy(
     Ok(serde_yaml::to_string(&value)?)
 }
 
+/// Whether `/` can be snapshotted: btrfs with `/.snapshots`.
+fn has_snapshots(layout: &Layout) -> bool {
+    layout.root_fstype == "btrfs"
+        && layout
+            .filesystems
+            .iter()
+            .any(|f| f.mount == "/.snapshots" && f.fstype == "btrfs")
+}
+
 /// Sets when Zoi snapshots `/` in the new system, if the configuration
 /// says and `/` can be snapshotted (btrfs with `/.snapshots`).
 fn set_snapshot_policy(
@@ -121,11 +131,7 @@ fn set_snapshot_policy(
     let Some(policy) = config.snapshots else {
         return Ok(());
     };
-    let snapshots = layout
-        .filesystems
-        .iter()
-        .any(|f| f.mount == "/.snapshots" && f.fstype == "btrfs");
-    if layout.root_fstype != "btrfs" || !snapshots {
+    if !has_snapshots(layout) {
         runner.note(
             "snapshots: / is not btrfs with a /.snapshots subvolume, so the \
              setting is left out"
@@ -239,8 +245,13 @@ fn run_pre_commands(runner: &mut Runner, config: &InstallConfig) -> Result<()> {
         return Ok(());
     }
     runner.stage("Running the commands for before the installation");
-    for command in &config.pre_commands {
-        runner.run("/bin/sh", &["-c", command])?;
+    let count = config.pre_commands.len();
+    for (i, command) in config.pre_commands.iter().enumerate() {
+        runner.run_unnamed(
+            &format!("pre-installation command {} of {count}", i + 1),
+            "/bin/sh",
+            &["-c", command]
+        )?;
     }
     Ok(())
 }
@@ -265,10 +276,13 @@ fn run_error_commands(
             .map(|p| p.display().to_string())
             .unwrap_or_default()
     );
-    for command in &config.error_commands {
-        if let Err(e) = runner
-            .run("/usr/bin/env", &[&error, &log, "/bin/sh", "-c", command])
-        {
+    let count = config.error_commands.len();
+    for (i, command) in config.error_commands.iter().enumerate() {
+        if let Err(e) = runner.run_unnamed(
+            &format!("error command {} of {count}", i + 1),
+            "/usr/bin/env",
+            &[&error, &log, "/bin/sh", "-c", command]
+        ) {
             runner.note(&format!("{e:#}"));
         }
     }
@@ -287,8 +301,10 @@ fn run_custom_commands(
     }
     runner.stage("Running the custom commands in the new system");
     let target = target.to_string_lossy();
-    for command in &config.custom_commands {
-        runner.run(
+    let count = config.custom_commands.len();
+    for (i, command) in config.custom_commands.iter().enumerate() {
+        runner.run_unnamed(
+            &format!("custom command {} of {count}", i + 1),
             zoi,
             &["system", "distro", "chroot", &target, "--run", command]
         )?;
@@ -599,9 +615,9 @@ fn seal_tpm2(
         return Ok(());
     }
     runner.note(
-        "the Secure Boot keys were just enrolled: the volumes are sealed to \
-         the TPM2 at the first boot with Secure Boot on (until then the \
-         passphrase unlocks them)"
+        "the TPM2 only measures the new Secure Boot keys from the next boot \
+         on: the volumes are sealed to it at the first boot with Secure Boot \
+         on (until then the passphrase unlocks them)"
     );
     let key_file = in_target(target, crate::secureboot::TPM2_ENROLL_KEY);
     let mut key = String::new();
@@ -697,10 +713,21 @@ fn set_up_disks(
                     fs.device, fs.mount, fs.fstype
                 ));
             }
-            if options.uefi && layout.esp.is_none() {
+            // Secure Boot turns unified kernel images on by itself.
+            let uki = boot.uki
+                || crate::secureboot::Plan::new(
+                    config.secure_boot.as_ref(),
+                    options.secure_boot
+                )
+                .signs();
+            if let Some(problem) = disk::mounted_boot_problem(
+                &layout,
+                options.uefi,
+                boot.kind,
+                uki
+            ) {
                 return Err(anyhow!(
-                    "no EFI system partition is mounted at {0}/boot or \
-                     {0}/boot/efi",
+                    "{problem} (it is assembled at {})",
                     options.target.display()
                 ));
             }
@@ -751,6 +778,42 @@ fn defaulted_access_control_checked(
     None
 }
 
+/// Warns of the services in `added` that are not `enabled` in the new
+/// system.
+fn warn_of_services(
+    runner: &mut Runner,
+    added: &[String],
+    enabled: impl Fn(&str) -> bool
+) {
+    for unit in added.iter().filter(|unit| !enabled(unit)) {
+        runner.warn(&format!(
+            "the service {unit} could not be enabled: install the package it \
+             comes with, or remove it from services in /etc/zoi/system.lua"
+        ));
+    }
+}
+
+/// Makes the EFI system partitions of a mirror's other disks copies of the
+/// first, as the new system's Zoi does from then on.
+fn copy_esp(runner: &mut Runner, layout: &Layout, target: &Path) {
+    if layout.esp_copies.is_empty() {
+        return;
+    }
+    runner.stage("Copying the EFI system partition to the other disks");
+    for copy in &layout.esp_copies {
+        runner.note(&copy.device);
+    }
+    if runner.dry_run() {
+        return;
+    }
+    let boot = zoi_system::kernel::configured_boot(target);
+    for problem in
+        zoi_system::esp_copies::sync(target, boot.bootloader.as_ref())
+    {
+        runner.warn(&problem);
+    }
+}
+
 /// Gives every file of the new system its `SELinux` label, when it starts
 /// with `SELinux`: also those written after its packages were installed. If
 /// that fails, its first start does it.
@@ -776,6 +839,45 @@ fn label_files(
             runner.write(&in_target(target, "/.autorelabel"), "", 0o644)
         {
             runner.note(&format!("{e:#}"));
+        }
+    }
+}
+
+/// Takes the first snapshot of the finished system, unless the
+/// configuration wants none taken by itself. The system starts without it
+/// as well, so a failure is only a warning.
+fn take_first_snapshot(
+    runner: &mut Runner,
+    distro: &Distro,
+    config: &InstallConfig,
+    layout: &Layout,
+    target: &Path
+) {
+    if !has_snapshots(layout) || config.snapshots == Some(SnapshotPolicy::Off) {
+        return;
+    }
+    runner.stage("Taking a snapshot of the new system");
+    if runner.dry_run() {
+        return;
+    }
+    let taken = zoi_system::snapshot::snapshot_installed(
+        &zoi_system::snapshot::SystemRunner,
+        target,
+        "after installation"
+    );
+    match taken {
+        Ok(info) => {
+            runner.note(&format!("it is snapshot {}", info.number));
+            // Written after the files were labelled.
+            if config.access_control(distro) == AccessControl::Selinux
+                && let Err(e) =
+                    zoi_system::security::label_snapshot_records(target)
+            {
+                runner.note(&format!("{e:#}"));
+            }
+        }
+        Err(e) => {
+            runner.warn(&format!("the first snapshot was not taken: {e:#}"));
         }
     }
 }
@@ -884,7 +986,12 @@ fn install_steps(
         .recovery_key_certificate
         .as_deref()
         .filter(|_| config.encrypts())
-        .map(crate::recovery::certificate)
+        .map(|source| {
+            crate::recovery::certificate_through(
+                source,
+                config.proxy.as_deref()
+            )
+        })
         .transpose()?;
     crate::netdisk::attach(
         runner,
@@ -974,7 +1081,9 @@ fn install_steps(
     // It holds password hashes.
     runner.write(&system_lua, &lua, 0o600)?;
     let saved = in_target(&target, "/etc/zoios-installer").join(CONFIG_FILE);
-    runner.write(&saved, &serde_json::to_string_pretty(config)?, 0o644)?;
+    // Its commands may hold a token.
+    let kept = crate::diskname::stable(config);
+    runner.write(&saved, &serde_json::to_string_pretty(&kept)?, 0o600)?;
     seed_files(runner, config, &target, wifi)?;
     if layout.root_fstype == "zfs" {
         crate::zfs::copy_host_id(runner, &target)?;
@@ -1002,7 +1111,19 @@ fn install_steps(
         "--config",
         &system_lua_str
     ]);
+    // Those of the distribution have to work; one the user added is not
+    // worth losing the installation over.
+    let added = system_lua::added_services(config, distro, &layout, &extras);
+    for unit in &added {
+        build.extend(["--optional-service", unit.as_str()]);
+    }
     runner.run(zoi, &build)?;
+    if !runner.dry_run() {
+        let root = format!("--root={target_str}");
+        warn_of_services(runner, &added, |unit| {
+            Runner::query("systemctl", &[&root, "is-enabled", unit]).is_ok()
+        });
+    }
 
     if let Some(conf) = &layout.md_conf {
         // After the build: mdadm's package brings a commented example.
@@ -1010,6 +1131,16 @@ fn install_steps(
             &in_target(&target, "/etc/mdadm.conf"),
             &format!("# zoios-installer: the RAID arrays.\n{conf}"),
             0o644
+        )?;
+    }
+    if let Some(crypttab) = &layout.crypttab {
+        runner.write(
+            &in_target(&target, "/etc/crypttab"),
+            &format!(
+                "# zoios-installer: swap gets a new random key at each \
+                 start.\n{crypttab}"
+            ),
+            0o600
         )?;
     }
     if let Some(spec) = &config.drivers {
@@ -1023,7 +1154,8 @@ fn install_steps(
     crate::domain::join(runner, distro, config, credentials, zoi, &target)?;
 
     // Keys first, then everything signed with them as the bootloader is
-    // installed, and only then the TPM2 seal: PCR 7 measures the keys.
+    // installed, then the keys into the firmware, and only then the TPM2
+    // seal: PCR 7 measures the keys.
     if config.secure_boot.is_some() {
         runner.note(&format!(
             "Secure Boot ({}): {}",
@@ -1031,13 +1163,8 @@ fn install_steps(
             secure_boot.describe(options.secure_boot)
         ));
     }
-    let signing = crate::secureboot::set_up_keys(
-        runner,
-        zoi,
-        &target,
-        secure_boot,
-        config.secure_boot.as_ref()
-    )?;
+    let signing =
+        crate::secureboot::set_up_keys(runner, zoi, &target, secure_boot)?;
     // The kernel command line as the installed system's pipeline makes it:
     // with the security({...}) parameters (SELinux, lockdown).
     let cmdline = if runner.dry_run() {
@@ -1059,6 +1186,13 @@ fn install_steps(
             .profile(&config.profile)
             .is_some_and(crate::distro::Profile::hides_boot_menu)
     )?;
+    crate::secureboot::enroll_keys(
+        runner,
+        zoi,
+        &target,
+        secure_boot,
+        config.secure_boot.as_ref()
+    );
     seal_tpm2(runner, &layout, credentials, &target, secure_boot)?;
 
     // Late: the key exists only in this process until it is shown. Before
@@ -1075,11 +1209,14 @@ fn install_steps(
     run_custom_commands(runner, zoi, config, &target)?;
     crate::first_boot::set_up(runner, distro, config, &target)?;
 
+    copy_esp(runner, &layout, &target);
+
     if let Some(log) = runner.log_path().map(Path::to_path_buf) {
         let to = in_target(&target, "/var/log/zoios-installer/install.log");
         runner.copy(&log, &to)?;
     }
     label_files(runner, distro, config, &target);
+    take_first_snapshot(runner, distro, config, &layout, &target);
     runner.stage(&format!("{} is installed", distro.name));
     Ok(recovery_key)
 }
@@ -1104,6 +1241,20 @@ mod tests {
             Some(&dir)
         ));
         assert!(!package_available("zoi", "@core/sbctl", Some(&dir)));
+    }
+
+    #[test]
+    fn a_service_that_is_not_enabled_is_told_at_the_end() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(false, Some(dir.path()));
+        let added = ["good.service", "shhd.service"].map(String::from);
+        warn_of_services(&mut runner, &added, |unit| unit == "good.service");
+        let warnings = runner.warnings().join("\n");
+        assert_eq!(runner.warnings().len(), 1, "{warnings}");
+        assert!(warnings.contains("shhd.service"), "{warnings}");
+        let log = std::fs::read_to_string(dir.path().join("install.log"))
+            .expect("log");
+        assert!(log.contains("Warning: the service shhd.service"), "{log}");
     }
 
     #[test]
@@ -1280,6 +1431,7 @@ mod tests {
             "/mnt/swapfile bs=1M count=2048",
             "mkswap ",
             "etc/zoi/system.lua (600)",
+            "etc/zoios-installer/zoios-install.json (600)",
             "etc/dracut.conf.d/50-zoios-resume.conf",
             "/etc/ufw/ufw.conf && ufw allow 22/tcp"
         ] {
@@ -1424,11 +1576,12 @@ mod tests {
         assert!(log.find("bootctl") < log.find("systemd-cryptenroll"));
     }
 
-    /// Secure Boot from setup mode: keys made and enrolled in the new
-    /// system, systemd-boot signed before bootctl installs it, signed
-    /// unified kernel images, and the TPM2 seal left to the first boot.
+    /// Secure Boot from setup mode: keys made in the new system, systemd-boot
+    /// signed before bootctl installs it, signed unified kernel images, the
+    /// keys enrolled once all that is there, and the TPM2 seal left to the
+    /// first boot.
     #[test]
-    fn a_dry_run_enrolls_keys_then_signs_then_seals() {
+    fn a_dry_run_signs_then_enrolls_keys_then_seals() {
         let distro = Distro::builtin().expect("distro");
         let mut config = InstallConfig::defaults(&distro);
         config.disk = Some(DiskConfig::WholeDisk(crate::config::WholeDisk {
@@ -1480,11 +1633,11 @@ mod tests {
             .expect("log");
         let order = [
             "--run 'sbctl create-keys'",
-            "--run 'sbctl enroll-keys --microsoft'",
             "would sign SystemdBoot's EFI files with \
              /var/lib/sbctl/keys/db/db.key",
             "bootctl install",
-            "--secureboot-private-key=/var/lib/sbctl/keys/db/db.key",
+            "would sign each with /var/lib/sbctl/keys/db/db.key",
+            "--run 'sbctl enroll-keys --microsoft'",
             "cryptsetup luksAddKey --key-file=- '/dev/disk/by-uuid/<UUID of \
              /dev/vdz2>'",
             "etc/systemd/system/zoios-tpm2-enroll.service (644)",
@@ -1653,6 +1806,7 @@ mod tests {
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
+        assert!(!log.contains("Taking a snapshot"), "only on btrfs\n{log}");
     }
 
     /// btrfs RAID1 of two encrypted disks on UEFI, with /home on a third:
@@ -1686,12 +1840,18 @@ mod tests {
             "mkfs.btrfs -f -L root -d raid1 -m raid1 /dev/mapper/root \
              /dev/mapper/root1",
             "mkfs.fat -F 32 -n ESP /dev/vdy1",
+            ":: Copying the EFI system partition to the other disks",
+            ":: Taking a snapshot of the new system",
             "mkfs.btrfs -f -L home /dev/mapper/home",
             "mount -o compress=zstd,noatime /dev/mapper/home",
             "rd.luks.name=<UUID of /dev/vdy2>=root1"
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
+        assert!(
+            log.find(":: Copying the EFI") < log.find(":: Taking a snapshot"),
+            "last, so that everything is in it\n{log}"
+        );
         assert!(!log.contains("@home"), "/home is its own filesystem\n{log}");
         assert!(!log.contains("mdadm --create"), "{log}");
     }
@@ -1805,6 +1965,7 @@ mod tests {
         config.snapshots = Some(SnapshotPolicy::Auto);
         config.custom_commands =
             vec!["echo 'hi there' > /etc/motd".to_string()];
+        config.services = vec!["mine.service".to_string()];
         let credentials = Credentials {
             root_password_hash: Some("$y$x".to_string()),
             encryption_password: Some("secret".to_string()),
@@ -1834,14 +1995,24 @@ mod tests {
              /dev/vdz3",
             "limine bios-install /dev/vdz 1",
             "mount -o subvol=@snapshots,compress=zstd,noatime",
+            "/@roothome",
+            "chmod 0700 ",
+            "mount -o subvol=@containers,compress=zstd,noatime",
             "etc/zoi/config.yaml (644)",
-            "--run \"echo 'hi there' > /etc/motd\"",
+            "$ custom command 1 of 1",
+            "--optional-service mine.service",
             "limine-bios.sys",
             "boot/limine/limine.conf"
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
         assert!(!log.contains("secret"), "the passphrase is not logged");
+        assert!(!log.contains("hi there"), "a command may hold a token");
+        assert_eq!(
+            log.matches("--optional-service").count(),
+            1,
+            "the distribution's services have to work"
+        );
     }
 
     #[test]

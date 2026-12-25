@@ -1,4 +1,5 @@
 //! Package hooks never act on the host while installing into a sysroot.
+#![cfg(target_os = "linux")]
 
 use tempfile::tempdir;
 use zoi::pkg::hooks::{HookType, run_hooks};
@@ -7,7 +8,6 @@ use zoi::pkg::types::{Hooks, PlatformOrStringVec, Scope};
 mod common;
 
 #[test]
-#[cfg(target_os = "linux")]
 fn package_hooks_do_not_run_on_the_host_inside_a_sysroot() {
     let _ctx = common::TestContextGuard::acquire();
     let host = tempdir().expect("tempdir");

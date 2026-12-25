@@ -40,6 +40,21 @@ pub fn column() -> Div {
     div().flex().flex_col()
 }
 
+/// `element`, reached with Tab, and outlined while it has the keyboard's
+/// focus. Enter and Space click it.
+pub fn reachable<E: InteractiveElement>(element: E) -> E {
+    element.tab_index(0).focus_visible(|s| {
+        s.border_color(theme::ring()).bg(theme::primary_tint(0.18))
+    })
+}
+
+/// [`reachable`] for text without a border, underlined instead.
+pub fn reachable_text<E: InteractiveElement>(element: E) -> E {
+    element
+        .tab_index(0)
+        .focus_visible(|s| s.text_color(theme::strong()).underline())
+}
+
 /// A button with `label`: Napled's, with an outline until it is given
 /// another look.
 pub fn button(
@@ -148,7 +163,7 @@ impl RenderOnce for RadioCard {
                     })
             );
         let card = match self.on_click {
-            Some(handler) => card.on_click(handler),
+            Some(handler) => reachable(card).on_click(handler),
             None => card
         };
         card.test_support()
@@ -433,8 +448,7 @@ pub fn tile(
 ) -> Stateful<Div> {
     let title = title.into();
     let value = value.into();
-    div()
-        .id(id)
+    reachable(div().id(id))
         .role(Role::Button)
         .aria_label(title.clone())
         .aria_description(value.clone())

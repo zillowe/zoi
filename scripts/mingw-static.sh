@@ -4,7 +4,9 @@
 # does not start there. The linker takes the DLL's import library where it
 # finds both, so it is shown a directory with only the static one first.
 
-MINGW_STATIC=/tmp/zoi-mingw-static
+# In the build directory: others could change it in a shared one. The same
+# path every time, or Cargo would build everything again.
+MINGW_STATIC="${CARGO_TARGET_DIR:-$PWD/target}/mingw-static"
 mkdir -p "$MINGW_STATIC"
 ln -sf "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++.a)" "$MINGW_STATIC/"
 export RUSTFLAGS="${RUSTFLAGS:-} -L native=$MINGW_STATIC"

@@ -1,4 +1,6 @@
 //! Integration coverage for system generation records.
+#![cfg(unix)]
+
 use std::fs;
 
 use tempfile::tempdir;
@@ -191,4 +193,95 @@ fn the_snapshot_of_a_generation_is_the_one_before_the_next() {
         "nothing after the last"
     );
     assert!(manager.snapshot_of(42).is_err(), "no such generation");
+}
+
+#[test]
+fn a_damaged_record_hides_only_itself() {
+    let dir = tempdir().expect("temp dir");
+    let manager = GenerationManager::with_root(dir.path().join("generations"))
+        .expect("store");
+    for _ in 0..3 {
+        manager.create_generation(Vec::new()).expect("create");
+    }
+    // The power went while the last one was written.
+    fs::write(manager.root.join("3/generation.json"), "{\"id\": 3,")
+        .expect("damage");
+
+    let ids: Vec<u32> = manager
+        .list_generations()
+        .expect("list")
+        .iter()
+        .map(|g| g.id)
+        .collect();
+    assert_eq!(ids, [1, 2]);
+    assert!(manager.read_generation(3).is_err());
+    assert_eq!(manager.next_id().expect("next"), 4, "3 is taken");
+}
+
+#[test]
+fn pinned_generations_do_not_count_against_the_limit() {
+    let dir = tempdir().expect("temp dir");
+    let manager = GenerationManager::with_root(dir.path().join("generations"))
+        .expect("store");
+    for id in 1..=5 {
+        manager.create_generation(Vec::new()).expect("create");
+        if id <= 2 {
+            manager.pin_generation(id, true).expect("pin");
+        }
+    }
+    let ids = || -> Vec<u32> {
+        let listed = manager.list_generations().expect("list");
+        listed.iter().map(|g| g.id).collect()
+    };
+    manager.prune_generations(3).expect("prune");
+    assert_eq!(ids(), [1, 2, 3, 4, 5]);
+    manager.prune_generations(2).expect("prune");
+    assert_eq!(ids(), [1, 2, 4, 5]);
+}
+
+#[test]
+fn a_snapshot_is_named_with_the_generation_after_it() {
+    let dir = tempdir().expect("temp dir");
+    let manager = GenerationManager::with_root(dir.path().join("generations"))
+        .expect("store");
+    let first = manager.create_generation(Vec::new()).expect("create");
+    let second = manager.create_generation(Vec::new()).expect("create");
+    manager.set_snapshot(second, 7).expect("record");
+    assert_eq!(manager.snapshot_after(first).expect("found"), (7, second));
+}
+
+/// A rollback that leaves one out would restore something else.
+#[test]
+fn a_damaged_record_is_not_skipped_by_a_rollback() {
+    let dir = tempdir().expect("temp dir");
+    let manager = GenerationManager::with_root(dir.path().join("generations"))
+        .expect("store");
+    for id in 1..=3 {
+        manager.create_generation(Vec::new()).expect("create");
+        manager.set_snapshot(id, id + 10).expect("record");
+    }
+    let ids = |first, last| -> Vec<u32> {
+        let range = manager.read_range(first, last).expect("range");
+        range.iter().map(|g| g.id).collect()
+    };
+    assert_eq!(ids(1, 3), [1, 2, 3]);
+    let last = manager.snapshot_after(3).expect_err("nothing after it");
+    assert!(last.to_string().contains("none was taken"), "{last}");
+
+    fs::write(manager.root.join("2/generation.json"), "{\"id\": 2,")
+        .expect("damage");
+    for error in [
+        manager
+            .snapshot_after(1)
+            .expect_err("13 holds generation 2"),
+        manager.read_range(1, 3).expect_err("2 is not known")
+    ] {
+        assert!(error.to_string().contains("generation 2"), "{error}");
+    }
+
+    // One that was pruned is not known either.
+    fs::remove_dir_all(manager.root.join("2")).expect("prune");
+    assert!(manager.snapshot_after(1).is_err());
+    assert!(manager.read_range(1, 3).is_err());
+    assert_eq!(manager.snapshot_of(3).ok(), None);
 }

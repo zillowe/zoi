@@ -116,7 +116,9 @@ pub fn add_include_util(
             let path = resolve_in_package_dir(&current_path_buf, &file_name)?;
             let code = fs::read_to_string(path)
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-            lua.load(&code).exec()?;
+            lua.load(&code)
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .exec()?;
             Ok(())
         }
     )?;
@@ -252,6 +254,7 @@ pub fn add_require_util(
         let module = lua
             .load(&code)
             .set_name(format!("={LUA_UTILS_DIR}/{name}.lua"))
+            .set_mode(mlua::chunk::ChunkMode::Text)
             .call::<Value>(())?;
         // A module that returns nothing still counts as loaded.
         let module = if module.is_nil() {

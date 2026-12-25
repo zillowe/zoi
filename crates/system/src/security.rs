@@ -191,6 +191,19 @@ pub fn cmdline_for(root: &Path, config: &SystemConfig) -> String {
     )
 }
 
+/// Whether [`prepare_selinux`] has something to do: `config` turns `SELinux`
+/// on for the system under `root`, whose files have no labels yet.
+pub(crate) fn needs_labels(root: &Path, config: &SystemConfig) -> bool {
+    let host = root == Path::new("/");
+    access_control(root, config.security.as_ref())
+        == Some(AccessControl::Selinux)
+        && selinux::file_contexts(root).is_some()
+        && !(host
+            && (selinux::running()
+                || in_container()
+                || root.join(AUTORELABEL).exists()))
+}
+
 /// Gets the system under `root` ready to start with `SELinux`, when `config`
 /// has it on and its policy is installed: gives every file its label.
 ///
@@ -207,19 +220,12 @@ pub fn prepare_selinux(
     root: &Path,
     config: &SystemConfig
 ) -> Result<Option<String>> {
-    let host = root == Path::new("/");
-    if access_control(root, config.security.as_ref())
-        != Some(AccessControl::Selinux)
-        || selinux::file_contexts(root).is_none()
-        || (host && (selinux::running() || in_container()))
-    {
+    if !needs_labels(root, config) {
         return Ok(None);
     }
+    let host = root == Path::new("/");
     let marker = root.join(AUTORELABEL);
     if host {
-        if marker.exists() {
-            return Ok(None);
-        }
         fs::write(&marker, "")
             .with_context(|| format!("Failed to write {}", marker.display()))?;
     }
@@ -256,6 +262,21 @@ fn in_container() -> bool {
 /// Returns an error without a policy, when `setfiles` cannot be run, or when
 /// it could not label a file.
 pub fn label_every_file(root: &Path) -> Result<()> {
+    label_below(root, "/")
+}
+
+/// Gives the records of the snapshots of the system under `root` their
+/// labels, as [`label_every_file`] does.
+///
+/// # Errors
+///
+/// As [`label_every_file`].
+pub fn label_snapshot_records(root: &Path) -> Result<()> {
+    label_below(root, crate::snapshot::SNAPSHOTS_DIR)
+}
+
+/// Labels the files below `start`, a path inside the system under `root`.
+fn label_below(root: &Path, start: &str) -> Result<()> {
     let contexts = selinux::file_contexts(root)
         .ok_or_else(|| anyhow!("no SELinux policy is installed"))?;
     let contexts = Path::new("/").join(contexts.strip_prefix(root)?);
@@ -274,6 +295,7 @@ pub fn label_every_file(root: &Path) -> Result<()> {
     command.args(["-F", "-T", "0"]);
     for dir in unlabelled_mounts(root, &mounts)
         .into_iter()
+        .chain(crate::snapshot::subvolumes_in(root))
         .chain(listed.lines().map(|line| PathBuf::from(line.trim())))
     {
         // setfiles refuses one that does not exist.
@@ -287,7 +309,7 @@ pub fn label_every_file(root: &Path) -> Result<()> {
     }
     let output = command
         .arg(contexts)
-        .arg("/")
+        .arg(start)
         .output()
         .context("Failed to run setfiles")?;
     if output.status.success() {

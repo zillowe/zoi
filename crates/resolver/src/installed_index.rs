@@ -22,16 +22,23 @@
 //! written, callers read the store as they did without it.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+#[cfg(unix)]
+use rusqlite::OptionalExtension;
+use rusqlite::{Connection, params};
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
-use zoi_core::types::{InstallManifest, InstallReason, PackageType, Scope};
+#[cfg(unix)]
+use zoi_core::types::InstallManifest;
+use zoi_core::types::{InstallReason, PackageType, Scope};
 
 /// How long after an entry's last change (in nanoseconds) it is still
 /// read again rather than trusted: longer than any filesystem's timestamp
 /// granularity (FAT's two seconds included).
+#[cfg(unix)]
 const RACY_WINDOW_NS: i64 = 2_000_000_000;
 
 /// One installed (sub-)package as the index records it.
@@ -60,6 +67,7 @@ pub struct IndexedPackage {
 }
 
 /// The state of one path an index entry was read from.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
     /// Device number.
@@ -77,9 +85,11 @@ struct Stamp {
 }
 
 /// A path with its state, or `None` when it did not exist.
+#[cfg(unix)]
 type Fingerprint = Vec<(PathBuf, Option<Stamp>)>;
 
 /// The current time in nanoseconds since the epoch.
+#[cfg(unix)]
 fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -232,6 +242,7 @@ fn open() -> Result<Connection> {
 
 /// The package directories directly in `store_root` (names only), read
 /// from the store.
+#[cfg(unix)]
 fn read_store_entries(store_root: &Path) -> Result<Vec<String>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(store_root)? {
@@ -285,6 +296,7 @@ fn store_entries(conn: &Connection, store_root: &Path) -> Result<Vec<String>> {
 
 /// Removes the records of package directories of `store_root` that are not
 /// among `entries`.
+#[cfg(unix)]
 fn forget_missing(
     conn: &Connection,
     store_root: &Path,
@@ -439,6 +451,7 @@ fn index_dir(
 }
 
 /// Replaces what is recorded for `package_dir`.
+#[cfg(unix)]
 fn record_dir(
     conn: &Connection,
     store_root: &Path,

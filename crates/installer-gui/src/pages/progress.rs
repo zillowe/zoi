@@ -2,7 +2,7 @@
 //! progress, and the log as it is written.
 
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -10,8 +10,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    TestSupportExt as _, div, px
+    TestSupportExt as _, Window, div, px
 };
+use napled::prelude::ButtonVariant;
+use zoios_installer::cleanup::Opened;
 
 use crate::app::{Installer, Screen};
 use crate::theme;
@@ -23,6 +25,14 @@ use crate::worker::{self, Job, LineKind, Message};
 /// The most log lines kept on screen.
 const LOG_LINES: usize = 2000;
 
+/// How far above its end the log may be scrolled and still follow it.
+const AT_END: f32 = 24.;
+
+/// Whether `scroll` shows the end of what it scrolls.
+fn at_end(scroll: &ScrollHandle) -> bool {
+    scroll.offset().y <= px(AT_END) - scroll.max_offset().y
+}
+
 /// The installation's progress.
 pub struct Progress {
     /// The stages it goes through.
@@ -31,9 +41,18 @@ pub struct Progress {
     pub seen: Vec<String>,
     /// The log.
     pub log: Vec<(LineKind, String)>,
+    /// What did not work, without stopping it.
+    pub warnings: Vec<String>,
     /// How it ended, once it has: the recovery key it made, if any, or why
     /// it failed.
     pub result: Option<Result<Option<String>, String>>,
+    /// What it left open when it stopped; `None` when that is not known, as
+    /// after a crash.
+    pub opened: Option<Opened>,
+    /// What it left open is being closed.
+    pub closing: bool,
+    /// How closing that ended, until it is dealt with.
+    pub closed: Option<Result<(), String>>,
     /// Where the log is.
     pub log_path: Option<PathBuf>,
     /// The log view's scrolling.
@@ -50,7 +69,11 @@ impl Progress {
             expected: Vec::new(),
             seen: Vec::new(),
             log: Vec::new(),
+            warnings: Vec::new(),
             result: None,
+            opened: None,
+            closing: false,
+            closed: None,
             log_path: None,
             scroll: ScrollHandle::new(),
             messages
@@ -70,6 +93,9 @@ impl Progress {
     pub fn apply(&mut self, message: Message) {
         match message {
             Message::Expected(stages) => self.expected = stages,
+            Message::Log(path) => self.log_path = Some(path),
+            // Closing the disks is no stage of the installation.
+            Message::Stage(_) if self.closing => {}
             Message::Stage(stage) => self.seen.push(stage),
             Message::Line(kind, line) => {
                 self.log.push((kind, line));
@@ -77,8 +103,15 @@ impl Progress {
                     self.log.drain(..self.log.len() - LOG_LINES);
                 }
             }
+            Message::Warning(warning) => self.warnings.push(warning),
+            Message::Opened(opened) => self.opened = Some(opened),
+            Message::Closed(opened, result) => {
+                self.opened = Some(opened);
+                self.closing = false;
+                self.closed = Some(result);
+            }
             Message::Done(path, result) => {
-                self.log_path = path;
+                self.log_path = path.or(self.log_path.take());
                 self.result = Some(result);
             }
         }
@@ -118,6 +151,87 @@ impl Progress {
 }
 
 impl Installer {
+    /// Whether an installation is running.
+    #[must_use]
+    pub fn installing(&self) -> bool {
+        self.screen == Screen::Install
+            && self.progress.as_ref().is_some_and(|p| p.result.is_none())
+    }
+
+    /// Whether what a stopped installation left open is being closed.
+    #[must_use]
+    pub fn closing(&self) -> bool {
+        self.progress.as_ref().is_some_and(|p| p.closing)
+    }
+
+    /// Closes what the stopped installation left open, in the background,
+    /// and goes back to the review with the answers as they are.
+    pub fn try_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dry_run = self.options.dry_run;
+        let Some(progress) = &mut self.progress else {
+            return;
+        };
+        let Some(opened) = progress.opened.clone() else {
+            return;
+        };
+        if progress.closing {
+            return;
+        }
+        progress.closing = true;
+        progress.messages = Some((self.facts.close)(opened, dry_run));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let Ok(closing) = this.update_in(cx, |this, window, cx| {
+                    this.drain_closing(window, cx)
+                }) else {
+                    break;
+                };
+                if !closing {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Takes in how closing the disks goes; `false` once it is over.
+    fn drain_closing(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) -> bool {
+        self.drain_progress(cx);
+        let Some(progress) = &mut self.progress else {
+            return false;
+        };
+        match progress.closed.take() {
+            Some(Ok(())) => {
+                self.back_to_review(window, cx);
+                false
+            }
+            // What could not be closed is still known, to try it again.
+            Some(Err(e)) => {
+                self.message("The disks could not be closed", &e, cx);
+                false
+            }
+            None => progress.closing
+        }
+    }
+
+    /// Goes back to the review after an installation that stopped.
+    fn back_to_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.progress = None;
+        self.stopped_before = !self.options.dry_run;
+        // For the case that there is something to answer first.
+        self.open_hub(cx);
+        self.rescan(cx);
+        self.open_review(window, cx);
+    }
+
     /// Starts the installation.
     pub fn start_install(&mut self, cx: &mut Context<Self>) {
         let job = Job {
@@ -160,17 +274,46 @@ impl Installer {
         let Some(progress) = &mut self.progress else {
             return false;
         };
-        let received: Vec<Message> = progress
-            .messages
-            .as_ref()
-            .map(|messages| messages.try_iter().collect())
-            .unwrap_or_default();
-        let changed = !received.is_empty();
+        let mut received = Vec::new();
+        let mut gone = false;
+        if let Some(messages) = &progress.messages {
+            loop {
+                match messages.try_recv() {
+                    Ok(message) => received.push(message),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Whoever scrolled up is reading: the log does not run away.
+        let follow = at_end(&progress.scroll);
+        let mut changed = !received.is_empty();
         for message in received {
             progress.apply(message);
         }
+        // The thread ended without saying how, so it crashed.
+        if gone && progress.result.is_none() {
+            progress.result = Some(Err("The installation stopped \
+                                        unexpectedly. The log says how far \
+                                        it came."
+                .to_string()));
+            changed = true;
+        }
+        if gone && progress.closing {
+            progress.closing = false;
+            progress.opened = None;
+            progress.closed = Some(Err("Closing them stopped unexpectedly. \
+                                        The log says how far it came."
+                .to_string()));
+            changed = true;
+        }
         if changed {
-            progress.scroll.scroll_to_bottom();
+            if follow {
+                progress.scroll.scroll_to_bottom();
+            }
             cx.notify();
         }
         match &progress.result {
@@ -197,6 +340,8 @@ impl Installer {
         let stages = progress.stages();
         let finished = progress.finished();
         let failed = matches!(progress.result, Some(Err(_)));
+        let closing = progress.closing;
+        let again = progress.opened.is_some();
         let rows = stages.iter().enumerate().map(|(i, stage)| {
             let done = i < finished;
             let running = i == finished
@@ -294,7 +439,14 @@ impl Installer {
                 } else {
                     format!("Installing {name}")
                 },
-                if failed {
+                if failed && self.options.dry_run {
+                    "Nothing was changed.".to_string()
+                } else if failed && again {
+                    format!(
+                        "{target} is left mounted to look at. To try again, \
+                         close the disks and go back: the answers are kept."
+                    )
+                } else if failed {
                     format!("{target} is left mounted to look at.")
                 } else {
                     "This takes a while. You can keep using the live system \
@@ -405,6 +557,7 @@ impl Installer {
                                     .text_size(px(11.5))
                                     .line_height(px(18.))
                                     .children(log_lines)
+                                    .test_support()
                             )
                     )
             )
@@ -415,11 +568,29 @@ impl Installer {
         if failed {
             buttons.push(any(button("save-log", "Save the log")
                 .icon(IconName::HardDrive)
+                .disabled(closing)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_save_log(cx);
                 }))));
             buttons.push(any(button("quit", "Quit")
+                .disabled(closing)
                 .on_click(cx.listener(|_, _, _, cx| cx.quit()))));
+        }
+        if failed && again {
+            buttons.push(any(button(
+                "try-again",
+                if closing {
+                    "Closing the disks…"
+                } else {
+                    "Close the disks and go back"
+                }
+            )
+            .variant(ButtonVariant::Default)
+            .icon(IconName::RotateCcw)
+            .disabled(closing)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.try_again(window, cx);
+            }))));
         }
         let footer = Self::footer(
             Self::footer_note(
@@ -442,13 +613,16 @@ impl Installer {
                 PathBuf::from(zoios_installer::run::LOG_DIR).join("install.log")
             });
         let path = path.to_string_lossy().into_owned();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = crate::system::run_in_terminal(
-                    "less",
-                    &["+F", path.as_str()]
-                );
-            })
-            .detach();
+        let task = cx.background_executor().spawn(async move {
+            crate::system::run_in_terminal("less", &["+F", path.as_str()])
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.message("Open the log", &e, cx);
+                });
+            }
+        })
+        .detach();
     }
 }

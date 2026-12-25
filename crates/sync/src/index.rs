@@ -858,7 +858,8 @@ pub fn generate(
             client,
             repo_config: Some(&repo_config),
             platform,
-            published: None
+            published: None,
+            recorded: None
         };
         let previous = read_index(registry_root, platform, true);
         let previous_lists = previous
@@ -880,11 +881,12 @@ pub fn generate(
                 recipes
                     .par_iter()
                     .filter_map(|path| {
-                        let rel = path
-                            .strip_prefix(registry_root)
-                            .unwrap_or(path)
-                            .to_string_lossy()
-                            .replace('\\', "/");
+                        let rel = zoi_core::utils::with_forward_slashes(
+                            &path
+                                .strip_prefix(registry_root)
+                                .unwrap_or(path)
+                                .to_string_lossy()
+                        );
                         let force =
                             opts.refresh_all || refresh.contains(rel.as_str());
                         let before = previous

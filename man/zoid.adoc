@@ -48,10 +48,21 @@ ids (`org.freedesktop.packagekit.package-install`,
 `package-install-untrusted`, `package-remove`, `system-update`,
 `system-sources-refresh`, and for the Offline interface
 `trigger-offline-update` and `clear-offline-update`). Callers running as root are allowed without a
-polkit check. The PackageKit polkit policy file must be installed, otherwise
+polkit check. With the hint `interactive=false` nobody is asked for a
+password: a request that needs one is refused. The PackageKit polkit policy file must be installed, otherwise
 polkit does not know these actions and every non-root request is denied.
 `CanAuthorize` reports the real answer (yes, interactive or no) instead of
 always yes.
++
+A transaction does one thing, for the client that created it: a second
+request on it, and one from another client, is refused (root may cancel it).
+InstallPackages and UpdatePackages take packages of the registries only; an
+id that is a path or a URL is refused with `PACKAGE_ID_INVALID`. Files are
+for InstallFiles, which asks for the stronger authorization. RefreshCache
+runs *zoi sync*, also when the client sets its `force` argument: accepting an
+older registry state (*zoi sync --force*) is for an administrator. While
+packages are installed, updated or removed, *zoid* asks *systemd-logind*(8)
+to hold off a shutdown or suspend.
 +
 Transaction flags are honoured: with `SIMULATE`, InstallPackages,
 RemovePackages, UpdatePackages, InstallFiles and UpgradeSystem only report
@@ -65,18 +76,23 @@ effect only after a reboot: a kernel, firmware, microcode, systemd, glibc,
 D-Bus. RemovePackages refuses to remove a package other
 installed packages depend on unless `allow_deps` is set, in which case those
 are removed too; `autoremove` also removes the dependencies nothing needs any
-more. `Cancel` is accepted until *zoi* starts changing the system (the
-transaction then finishes as cancelled without running it); after that it is
-refused and the transaction reports its real outcome. Package ids have the
+more. `Status`, `Percentage`, the packages and error codes come from what
+*zoi* tells (*--progress-fd*). `Cancel` ends *zoi* at once while it resolves
+and downloads, and makes it undo what it did once it changes packages. Once
+every package is in place, or while a change is undone, it is refused and
+`AllowCancel` is false. A transaction that was cancelled too late reports its
+real outcome. Package ids have the
 four fields of PackageKit 1 (`name;version;arch;data`): the name is the
 package's, or `name:sub` for a sub-package, as the AppStream catalogs
 registries publish name them (`<pkgname>`), and `data` is the repository
-(`main/gnome`), or `installed:<repo>` for an installed package. Ids keep
+(`main/gnome`, or `#handle@repo` in a registry added with *zoi sync add*), or
+`installed:<repo>` for an installed package. Ids keep
 their version and repository, so the package a frontend picked is the one
 installed. The `installed` and `~installed` filters are honoured by
 GetPackages, SearchNames, SearchDetails, Resolve, GetUpdates, WhatProvides,
 DependsOn and RequiredBy. GetOldTransactions answers with no transactions
-(Zoi's own log is `zoi transaction list`).
+(Zoi's own log is `zoi transaction list`). GetUpdateDetail lists the security
+advisories an update fixes.
 
 *zoid* is normally started by systemd at boot through
 `/usr/lib/systemd/system/zoid.service`. Claiming the PackageKit name also
@@ -110,8 +126,11 @@ removes packages as an administrator.
   owned by a process nothing can use.
 
 *stop*::
-  Ask a running daemon to shut down. Falls back to sending `SIGTERM` to the pid
-  in `/run/zoid/zoid.pid` if the socket cannot be reached. Exits with a
+  Ask a running daemon to shut down. Running package operations are stopped
+  safely first (see *Signals*). Falls back to sending `SIGTERM` to the pid
+  in `/run/zoid/zoid.pid` if the socket cannot be reached. The systemd unit
+  does not start it again then, as it does after a crash; *systemctl start
+  zoid* does. Exits with a
   non-zero status if the daemon is not running, reports an error, or cannot be
   signalled.
 
@@ -139,7 +158,10 @@ offline updates, so *pkcon offline-get-prepared*, *offline-trigger*,
   every update into the cache and changes nothing, then records the plan in
   `/var/lib/zoi/offline-update.json` and the package ids in
   `/var/lib/PackageKit/prepared-update` (`UpdatePrepared`,
-  `GetPrepared`). Changing packages live afterwards drops it.
+  `GetPrepared`). The registries are copied to
+  `/var/lib/zoi/offline-registries` first and the updates resolved with the
+  copy, so a later *zoi sync* does not change what is installed. Changing
+  packages live through *zoid* afterwards drops the prepared update.
 . *Trigger*: `Trigger("reboot")` or `Trigger("power-off")` links
   `/system-update` to the prepared update and records the action
   (`UpdateTriggered`, `TriggerAction`); `Cancel` removes the link.
@@ -147,8 +169,10 @@ offline updates, so *pkcon offline-get-prepared*, *offline-trigger*,
   (*systemd.offline-updates*(7)), where `zoi-offline-update.service` runs
   *zoid offline-update*. It removes `/system-update` before anything else,
   so a failed or crashed update is not retried at every boot (the unit's
-  `FailureAction=reboot` then boots the normal system), runs *zoi --offline
-  --yes update --scope system* over the cached archives, with Plymouth's
+  `FailureAction=reboot` then boots the normal system), checks that every
+  archive is still in the cache and the one it was (if not, nothing is
+  installed and the outcome is `update-not-found`), runs *zoi --offline --yes
+  update --scope system* over them with the copied registries, with Plymouth's
   update screen showing the progress, writes the outcome to
   `/var/lib/PackageKit/offline-update-competed` (PackageKit's spelling) for
   the desktop to show (`ClearResults` removes it), and reboots or powers
@@ -171,8 +195,15 @@ Zoidberg's dracut hook leaves the work to it. The pipeline is:
 - Copy a kernel image shipped in its module tree
   (`/usr/lib/modules/<version>/vmlinuz`) to `/boot/vmlinuz-<package>`.
 - Rebuild the kernel module dependency index with `depmod`.
+- Build the modules whose source is in `/usr/src` with a `dkms.conf` for each
+  installed kernel with *dkms*(8), into `updates/dkms` of its module tree, where
+  they are missing or out of date, and remove those whose package is gone. They
+  are signed when the boot chain is. A build that fails is a warning: the kernel
+  keeps the version before, or its own module. Under kernel lockdown a module is
+  left out unless the kernel trusts its key.
 - Regenerate the initramfs with whichever generator is installed: *dracut*,
-  *mkinitcpio* or *booster*.
+  *mkinitcpio* or *booster*. On the running system one is kept when nothing it is
+  made from has changed (the record is in `/var/lib/zoi/initramfs`).
 - Write a boot entry per installed and retained kernel to *systemd-boot*,
   *grub2* or *limine*, as configured by the `bootloader({...})` block
   (`type`, `efi_dir`, `timeout`, `menu`, `tries`) of the configuration
@@ -205,7 +236,7 @@ Zoidberg's dracut hook leaves the work to it. The pipeline is:
   application is signed into `fwupd<arch>.efi.signed`. Signing uses
   *systemd-sbsign*, *sbctl sign* or *sbsign*. Files signed by their vendor
   are left as they are. When Secure Boot is enforced every signing failure
-  is an error. A transaction that only replaces systemd-boot, fwupd or
+  is an error. A transaction that only replaces systemd-boot, fwupd, GRUB or
   Limine signs them again.
 
 For a system in another root (`zoi --root`, `zoi system distro build`) every
@@ -221,7 +252,9 @@ the bootloader reads kernels, and its module tree is kept in
 recovered from by selecting an earlier entry at the next boot (or, with
 *systemd-boot*, automatically). The number kept is controlled by the
 `kernel_retention` setting, and defaults to three; a pruned kernel's files
-and entries go.
+and entries go, never those of the running one. The menu starts the copies from
+before the upgrade changes a file, and the upgrade does not start when `/boot`
+or the EFI system partition has no room for it (*zoi system kernel prune*).
 
 == Declarative system state
 
@@ -265,9 +298,14 @@ and *zoi uninstall* take one too, once per command (as root, or through
 `snapshots` key of `/etc/zoi/config.yaml` says: *upgrades* (the default:
 apply, rollbacks and updates), *auto* (every system change), *apply-only*,
 or *off*. Each snapshot records what it was taken before, the generation and
-transactions that followed, and the newest kernel installed. The oldest
-unpinned snapshots beyond `system_generations_limit` are deleted, never the
-one the system runs from. Nothing is snapshotted on another filesystem,
+transactions that followed, and the newest kernel installed. The oldest beyond
+`system_generations_limit` are deleted. Those from before a change of what the
+system starts with (a kernel, firmware, an initramfs tool, a bootloader,
+systemd, glibc or D-Bus) are *important* and counted by themselves
+(`snapshots_keep_important`); manual ones are not counted. While less than
+`snapshots_min_free` percent of the disk is free more are deleted, down to two:
+important ones after the others, and manual ones last. Pinned ones and the one
+the system runs from stay. Nothing is snapshotted on another filesystem,
 without `/.snapshots`, or in another root.
 
 Every kept snapshot gets a boot entry, listed after the kernels (a
@@ -279,15 +317,23 @@ longer boots can be started from a snapshot.
 
 *zoi system snapshot rollback* _N_ (or *zoi system rollback* _ID_
 *--snapshot*, for the snapshot taken before the generation after _ID_) makes a
-snapshot the root at the next boot: `/` is snapshotted first (a
-*pre-rollback* snapshot, to undo the rollback), the top-level subvolume is
-mounted at `/run/zoi/btrfs-top`, the root subvolume (`@`) is renamed to
-`@.zoi-old-<m>`, a writable snapshot of _N_ is created as `@`, and, when the
-filesystem's default subvolume is not the top-level one, it becomes the
-default. The old root is deleted by a later snapshot operation once the
-system no longer runs from it. Booted into a snapshot, the root replaced is
+snapshot the root at the next boot. The top-level subvolume is mounted at
+`/run/zoi/btrfs-top` and the root subvolume (`@`) is snapshotted (a
+*pre-rollback* snapshot, to undo the rollback). A writable snapshot of _N_ is
+made as `@.zoi-old-<m>` and exchanged with `@` in one step, so a failure or a
+power cut leaves a whole `@`. When the filesystem's default subvolume is not
+the top-level one, the new root becomes the default. Subvolumes inside the old
+root move to the new one, and are mounted at their place in the running system
+until the reboot. Before the exchange, the boot menu is written with
+the kernels the restored root has the modules of, and with an entry for the
+*pre-rollback* snapshot, whose kernels are kept in `/boot`: choose it when the
+restored root does not start. Without such a kernel or entry the rollback is
+refused (unless *--force* is given). Where only signed images boot, that
+snapshot gets one, `EFI/Linux/zoi-snapshot-<m>.efi`. At the first start of the restored root, *zoid*
+deletes the old one and writes the boot files again.
+Booted into a snapshot, the root replaced is
 the one `rootflags=subvol=` names in the configured kernel parameters (else
-`@`). The package database, generations and configuration are part of `/`,
+`@`), never the snapshot. The package database, generations and configuration are part of `/`,
 so they roll back with it; `/home`, `/var/log`, `/var/cache` and `/boot`
 (a separate partition) do not.
 
@@ -347,6 +393,10 @@ from orphaning the files in a home directory.
   The prepared offline update: package ids, sources, whether it is every
   update, and when it was prepared.
 
+`/var/lib/zoi/offline-registries`::
+  The registries and their indexes as they were then. Removed with the
+  prepared update.
+
 `/var/lib/PackageKit/prepared-update`, `offline-update-action`, `offline-update-competed`, `/system-update`::
   PackageKit's offline update files: what is prepared, what to do after
   installing it, the last outcome, and the trigger.
@@ -365,6 +415,12 @@ from orphaning the files in a home directory.
   Reload. Accepted so `systemctl reload zoid` is not an error; the daemon holds
   no state that needs re-reading, since configuration is read fresh on every
   request.
+
+*SIGTERM*, *SIGINT*::
+  Stop. The package being installed is finished, the rest of the running
+  operation is rolled back, and the daemon exits. This includes operations
+  started through PackageKit. systemd waits up to five minutes for it. A second
+  Ctrl-C in the terminal of *zoid start --foreground* ends the daemon at once.
 
 == Exit status
 

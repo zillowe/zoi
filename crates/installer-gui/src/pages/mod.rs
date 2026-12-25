@@ -22,12 +22,10 @@ pub mod system;
 pub mod users;
 pub mod welcome;
 
-use gpui_kit::assets::IconName;
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Window, div};
 
 use crate::app::Installer;
 use crate::summary::Page;
-use crate::theme;
 
 impl Installer {
     /// Sets up the inputs of `page`.
@@ -151,9 +149,7 @@ impl Installer {
                 if let Some(draft) = &mut self.draft {
                     draft.config.keymap = value.to_string();
                 }
-                if self.options.live {
-                    crate::system::load_keymap(value);
-                }
+                self.want_keymap(value);
             }
             Page::Time => {
                 if let Some(draft) = &mut self.draft {
@@ -178,11 +174,7 @@ impl Installer {
     ) -> AnyElement {
         match page {
             Page::Destination => self.destination_note(cx),
-            Page::Keyboard => Self::footer_note(
-                IconName::Info,
-                theme::muted_foreground(),
-                "The live system switches to this keyboard layout right away."
-            ),
+            Page::Keyboard => self.keymap_note(),
             _ => div().into_any_element()
         }
     }

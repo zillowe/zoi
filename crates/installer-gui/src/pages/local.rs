@@ -48,8 +48,7 @@ impl Installer {
             Page::Keyboard => column()
                 .child(Self::heading(
                     "Keyboard",
-                    "The keyboard layout of the new system's consoles, and of \
-                     this installer from now on."
+                    "The keyboard layout of the new system."
                 ))
                 .child(
                     column()
@@ -179,11 +178,16 @@ impl Installer {
         if std::mem::replace(&mut draft.finding_zone, true) {
             return;
         }
+        let proxy = draft.config.proxy.clone();
         self.notice = None;
         cx.notify();
         let asked = cx.background_executor().spawn(async move {
-            zoios_installer::geo::time_zone(&url, &zones)
-                .map_err(|e| format!("{e:#}"))
+            zoios_installer::geo::time_zone_through(
+                &url,
+                &zones,
+                proxy.as_deref()
+            )
+            .map_err(|e| format!("{e:#}"))
         });
         cx.spawn_in(window, async move |this, cx| {
             let found = asked.await;

@@ -18,11 +18,11 @@ A plugin runs with your permissions, so Zoi only runs plugins you have trusted. 
 
 With `-y`/`--yes` nothing is asked: an untrusted plugin is skipped with a warning (it is never trusted implicitly). Run Zoi once interactively to trust it.
 
-The warnings and the trust prompt go to stderr. Plugins are not loaded at all by what the shell hook runs at every prompt (`zoi env --export-shell`, `zoi shell --hook`), so a plugin can never print into, or prompt from, the script the shell evaluates.
+The warnings and the trust prompt go to stderr. Plugins are not loaded at all by what the shell runs by itself, at every prompt (`zoi env --export-shell`, `zoi shell --hook`), when you press Tab or for a missing command, so a plugin can never print into, or prompt from, the script the shell evaluates.
 
 A plugin that raises an error while it loads is reported with its file and line (for example `test.lua:3: attempt to index nil with 'open'`), and Zoi carries on with the command and the other plugins. Your trust answer is saved even then, so you are not asked again until the file changes.
 
-Plugins run in Luau: there is no `io` library, and `os` only has its time functions (no `os.exit` or `os.execute`). Use `zoi.fs` to read and write files and `zoi.sh` to run commands.
+Plugins run in Luau: there is no `io` library, and `os` only has its time functions (no `os.exit` or `os.execute`). Luau's `require` is not available either: a plugin is one file, the one you trusted. Use `zoi.fs` to read and write files and `zoi.sh` to run commands.
 
 ---
 
@@ -150,7 +150,7 @@ The scope of the operation in progress, as a string: `"user"`, `"system"` or `"p
 
 ### `zoi.project`
 
-If the current directory holds a `zoi.lua` file, this table is available:
+In a project the user approved with `zoi env allow` (the current directory holds its `zoi.lua`), this table is available (but not to what the shell hook runs):
 
 - `zoi.project.name` (string): The project name.
 - `zoi.project.packages` (list): A list of strings representing the packages required by the project.
@@ -161,7 +161,7 @@ If the current directory holds a `zoi.lua` file, this table is available:
 
 Plugins can save and retrieve data that persists between different Zoi commands. The data is stored in the user data directory under `zoi/plugins/state.json`.
 
-- **`zoi.set_data(key, value)`**: Store a value. Supports strings, numbers, and booleans.
+- **`zoi.set_data(key, value)`**: Store a value. Supports strings, numbers, and booleans. Raises an error when `state.json` is damaged, rather than replace what is in it.
 - **`zoi.get_data(key)`**: Retrieve a value. Returns `nil` if the key doesn't exist.
 
 ---
@@ -230,7 +230,7 @@ Plugins can interact with the local file system.
 
 High-performance native extraction utilities.
 
-- **`zoi.archive.extract(source, dest, strip)`**: Extracts an archive (`.zip`, `.tar.gz`, `.tgz`, `.tar.zst`, `.tar.xz`).
+- **`zoi.archive.extract(source, dest, strip)`**: Extracts an archive (`.zip`, `.tar`, `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar.zst` and their short forms such as `.tgz`). Permissions and links are kept; an archive that would write outside `dest` is an error.
   - `source` (string): Path to the archive.
   - `dest` (string): Destination directory.
   - `strip` (int, optional): Number of leading path components to strip from entries.
@@ -241,8 +241,8 @@ High-performance native extraction utilities.
 
 Plugins can make basic HTTP requests and downloads.
 
-- **`zoi.http.get(url)`**: Performs a GET request. Returns the response body as a string, or `nil` on error.
-- **`zoi.http.post(url, body)`**: Performs a POST request with the given string body. Returns the response body as a string, or `nil` on error.
+- **`zoi.http.get(url)`**: Performs a GET request. Returns the response body as a string, or `nil` on error, an error status such as 404 included.
+- **`zoi.http.post(url, body)`**: Performs a POST request with the given string body. Returns as `zoi.http.get` does.
 - **`zoi.http.download(url, dest)`**: Downloads a file from a URL to the specified destination. Returns `true` on success and `false` on any failure (offline, a request error, a non-success status, a destination that cannot be written); a partial file is removed.
 
 ---

@@ -7,7 +7,9 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px
 };
 use zoios_installer::autologin::DisplayManager;
-use zoios_installer::config::{InstallConfig, User, valid_username};
+use zoios_installer::config::{
+    InstallConfig, User, system_account, valid_username
+};
 use zoios_installer::strength::{Rules, strength};
 
 use crate::app::{Installer, Screen};
@@ -17,7 +19,7 @@ use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
     Tone, badge, button, check_row, column, error_line, field, hint, label,
-    meter, panel, radio_card, row
+    meter, panel, radio_card, reachable, row
 };
 
 /// What the password fields say: the strength meter, a mismatch, and a
@@ -66,6 +68,11 @@ pub fn password_feedback(
         .into_any_element()
 }
 
+/// Whether a user can be called `name`.
+pub fn addable(name: &str) -> bool {
+    valid_username(name) && !system_account(name)
+}
+
 /// The password typed in `first` and `second`, checked: `Ok(None)` when
 /// both are empty.
 fn typed(first: &str, second: &str) -> Result<Option<String>, String> {
@@ -89,10 +96,10 @@ fn add_new(keys: &mut Vec<String>, more: Vec<String>) {
 
 /// The commands of `config` that input `key` adds to.
 fn commands<'a>(config: &'a InstallConfig, key: &str) -> &'a [String] {
-    if key == "error-command" {
-        &config.error_commands
-    } else {
-        &config.custom_commands
+    match key {
+        "pre-command" => &config.pre_commands,
+        "error-command" => &config.error_commands,
+        _ => &config.custom_commands
     }
 }
 
@@ -101,10 +108,10 @@ fn commands_mut<'a>(
     config: &'a mut InstallConfig,
     key: &str
 ) -> &'a mut Vec<String> {
-    if key == "error-command" {
-        &mut config.error_commands
-    } else {
-        &mut config.custom_commands
+    match key {
+        "pre-command" => &mut config.pre_commands,
+        "error-command" => &mut config.error_commands,
+        _ => &mut config.custom_commands
     }
 }
 
@@ -196,6 +203,7 @@ impl Installer {
             _ => {
                 let server = self.config.log_server.clone().unwrap_or_default();
                 for (key, value, example) in [
+                    ("pre-command", "", "modprobe -r pcspkr"),
                     ("command", "", "systemctl enable fstrim.timer"),
                     ("error-command", "", "cp \"$ZOIOS_LOG\" /run/media/usb/"),
                     ("log-server", server.as_str(), "logs.lan:514")
@@ -272,12 +280,8 @@ impl Installer {
         {
             return Ok(());
         }
-        if !valid_username(&name) || name == "root" {
-            return Err(format!(
-                "'{name}' is not a user name to add: it starts with a \
-                 lowercase letter or _ and holds only lowercase letters, \
-                 digits, _ or -."
-            ));
+        if !addable(&name) {
+            return Err(format!("'{name}' is not a user name to add."));
         }
         if draft
             .config
@@ -286,7 +290,10 @@ impl Installer {
             .enumerate()
             .any(|(i, u)| u.name == name && Some(i) != index)
         {
-            return Err(format!("There is already a user named {name}."));
+            return Err(format!(
+                "There is a user {name} already: choose it in the list to \
+                 change it."
+            ));
         }
         if let Some(bad) = groups.iter().find(|g| !valid_username(g)) {
             return Err(format!("'{bad}' is not a group name."));
@@ -302,10 +309,13 @@ impl Installer {
         let old = index.and_then(|i| draft.config.users.get(i).cloned());
         let old_hash = old
             .as_ref()
-            .and_then(|u| draft.credentials.users.get(&u.name).cloned());
+            .and_then(|u| draft.credentials.users.get(&u.name).cloned())
+            .filter(|hash| !hash.is_empty());
         let hashed = match (password, old_hash) {
-            (Some(password), _) => hash(&password)?,
-            (None, Some(hash)) => hash,
+            (Some(password), _) => Some(hash(&password)?),
+            (None, Some(hash)) => Some(hash),
+            // One from a configuration can be without, as the review says.
+            (None, None) if old.is_some() => None,
             (None, None) => {
                 return Err(format!("Type a password for {name}, twice."));
             }
@@ -313,7 +323,9 @@ impl Installer {
         if let Some(old) = &old {
             draft.credentials.users.remove(&old.name);
         }
-        draft.credentials.users.insert(name.clone(), hashed);
+        if let Some(hashed) = hashed {
+            draft.credentials.users.insert(name.clone(), hashed);
+        }
         let was = old
             .as_ref()
             .is_some_and(|u| draft.config.autologin.as_ref() == Some(&u.name));
@@ -337,6 +349,16 @@ impl Installer {
             draft.user = Some(draft.config.users.len() - 1);
         }
         Ok(())
+    }
+
+    /// Whether the user in the editor has a password already.
+    pub fn has_kept_password(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| {
+            draft
+                .user
+                .and_then(|i| draft.config.users.get(i))
+                .is_some_and(|u| draft.credentials.has_password(&u.name))
+        })
     }
 
     /// Whether the page has the SSH keys field: a user's, or root's.
@@ -364,10 +386,14 @@ impl Installer {
         self.notice = None;
         draft.reading_keys = true;
         let user = draft.user;
+        let proxy = draft.config.proxy.clone();
         cx.notify();
         let read = cx.background_executor().spawn(async move {
-            zoios_installer::config::read_ssh_keys(&source)
-                .map_err(|e| format!("{e:#}"))
+            zoios_installer::config::read_ssh_keys_through(
+                &source,
+                proxy.as_deref()
+            )
+            .map_err(|e| format!("{e:#}"))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = read.await;
@@ -652,14 +678,17 @@ impl Installer {
             .enumerate()
             .map(|(i, user)| {
                 let on = selected == Some(i);
+                let locked = !draft.credentials.has_password(&user.name);
                 let initial = user
                     .name
                     .chars()
                     .next()
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_default();
-                row()
-                    .id(SharedString::from(format!("user-{i}")))
+                let line = row().id(SharedString::from(format!("user-{i}")));
+                reachable(line)
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(zoios_installer::tui::user_line(user, !locked))
                     .items_center()
                     .justify_between()
                     .px(px(12.))
@@ -696,18 +725,28 @@ impl Installer {
                                     .child(user.name.clone())
                             )
                     )
-                    .when(user.sudo, |r| r.child(badge("sudo", Tone::Neutral)))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .when(user.sudo, |r| {
+                                r.child(badge("sudo", Tone::Neutral))
+                            })
+                            .when(locked, |r| {
+                                r.child(badge("no password", Tone::Neutral))
+                            })
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch_user(Some(i), window, cx);
                     }))
+                    .test_support()
                     .into_any_element()
             })
             .collect();
         let first = self.value("user-pass1", cx);
         let second = self.value("user-pass2", cx);
         let name = self.value("user-name", cx);
-        let name_ok = name.trim().is_empty()
-            || (valid_username(name.trim()) && name.trim() != "root");
+        let name_ok = name.trim().is_empty() || addable(name.trim());
+        let kept_password = self.has_kept_password();
         let left = panel()
             .w(px(300.))
             .flex_shrink_0()
@@ -800,13 +839,17 @@ impl Installer {
                 Some(name.trim())
             ))
             .when(selected.is_some() && first.is_empty(), |c| {
-                c.child(hint("Leave the password empty to keep it."))
+                c.child(hint(if kept_password {
+                    "A password is set; leave these empty to keep it."
+                } else {
+                    "This user has no password."
+                }))
             })
             .child(
                 check_row(
                     "admin",
-                    "Administrator",
-                    "May use sudo (member of wheel).",
+                    "May use sudo (administrator)",
+                    "Adds the user to the group wheel.",
                     admin
                 )
                 .on_change(cx.listener(|this, _, _, cx| {
@@ -862,7 +905,7 @@ impl Installer {
             });
         column()
             .child(Self::heading(
-                "User creation",
+                "User accounts",
                 "The accounts on the new system. At least one administrator \
                  (or a root password) is needed."
             ))
@@ -902,13 +945,18 @@ impl Installer {
             .into_any_element()
     }
 
-    /// The custom commands page: the commands run in the new system, those
-    /// run when the installation fails, and where the log is sent.
+    /// The custom commands page: the commands run before the installation,
+    /// those run in the new system, those run when the installation fails,
+    /// and where the log is sent.
     fn render_commands(&mut self, cx: &mut Context<Self>) -> AnyElement {
         column()
             .child(Self::heading(
                 "Custom commands",
                 "Run as root, in order, during the installation."
+            ))
+            .child(section(
+                "In this live system, before anything is changed",
+                self.command_list("pre-command", cx)
             ))
             .child(section(
                 "In the new system, once it is installed",
@@ -937,8 +985,8 @@ impl Installer {
             .into_any_element()
     }
 
-    /// The commands added with input `key` (`command` or `error-command`),
-    /// and the input.
+    /// The commands added with input `key` (`pre-command`, `command` or
+    /// `error-command`), and the input.
     fn command_list(
         &self,
         key: &'static str,
@@ -1082,8 +1130,9 @@ impl Installer {
                 self.apply_root(cx)
             }
             _ => {
-                self.add_command("command", window, cx);
-                self.add_command("error-command", window, cx);
+                for key in ["pre-command", "command", "error-command"] {
+                    self.add_command(key, window, cx);
+                }
                 let server = self.value("log-server", cx).trim().to_string();
                 if !server.is_empty()
                     && !zoios_installer::remote_log::valid_server(&server)

@@ -263,6 +263,38 @@ fn or_prefers_an_installed_alternative() {
     assert_eq!(names(&graph), ["a", "d"]);
 }
 
+/// A dependency several packages provide does not fail with `--yes`: an
+/// installed provider is taken, then one of the transaction (requested, or
+/// needed by another package), then the first.
+#[test]
+fn a_virtual_dependency_takes_one_provider() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    let provider = r#"version = "1.0.0", provides = { "sql" }"#;
+    for name in ["beta", "delta", "gamma"] {
+        reg.add(name, provider, "");
+    }
+    reg.add("a", r#"version = "1.0.0""#, r#"runtime = { "zoi:sql" }"#);
+    reg.add(
+        "b",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "zoi:@core/delta" }"#
+    );
+
+    let solve = |sources: &[&str]| names(&resolve(sources).expect("solves").0);
+    assert_eq!(solve(&["a"]), ["a", "beta"]);
+    assert_eq!(solve(&["a", "@core/gamma"]), ["a", "gamma"]);
+    // Whatever the order they are solved in.
+    assert_eq!(solve(&["a", "b"]), ["a", "b", "delta"]);
+    assert_eq!(solve(&["b", "a"]), ["a", "b", "delta"]);
+    // A typed virtual name, with one of its providers.
+    assert_eq!(solve(&["sql"]), ["beta"]);
+    assert_eq!(solve(&["sql", "gamma"]), ["gamma"]);
+
+    local::write_manifest(&installed_manifest("gamma")).expect("manifest");
+    assert_eq!(solve(&["a", "b"]), ["a", "b", "delta", "gamma"]);
+}
+
 #[test]
 fn or_with_another_managers_package_records_it() {
     let mut ctx = common::TestContextGuard::acquire();

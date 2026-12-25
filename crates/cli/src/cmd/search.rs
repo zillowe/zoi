@@ -29,7 +29,7 @@ use ratatui::widgets::{
 };
 use rayon::prelude::*;
 
-use crate::pkg::types::{Package, PackageType};
+use crate::pkg::types::{Config, Package, PackageType};
 use crate::pkg::{config, local};
 
 /// Runs the search command with the provided terms and options.
@@ -93,105 +93,7 @@ pub fn run(
 
     let config = config::read_config()?;
 
-    let mut all_packages = Vec::new();
-    let mut db_failed = false;
-
-    if let Some(reg_handle) = registry_filter {
-        match crate::pkg::db::search_packages(reg_handle, search_term) {
-            Ok(pkgs) => all_packages.extend(pkgs),
-            Err(_) => db_failed = true
-        }
-    } else {
-        let mut registries = Vec::new();
-        if let Some(default) = &config.default_registry {
-            registries.push(default.handle.clone());
-        }
-        for reg in &config.added_registries {
-            registries.push(reg.handle.clone());
-        }
-
-        let default_handle =
-            config.default_registry.as_ref().map(|r| r.handle.clone());
-        let results: Vec<(String, Result<Vec<Package>>)> = registries
-            .into_par_iter()
-            .map(|handle| {
-                let found =
-                    crate::pkg::db::search_packages(&handle, search_term);
-                (handle, found)
-            })
-            .collect();
-
-        for (handle, res) in results {
-            if let Ok(mut pkgs) = res {
-                // A bare name resolves only in the default registry's
-                // active repositories, so only those are listed unless a
-                // repository is asked for.
-                if repo.is_none() && default_handle.as_deref() == Some(&handle)
-                {
-                    pkgs.retain(|pkg| repo_is_active(&pkg.repo, &config.repos));
-                }
-                all_packages.extend(pkgs);
-            } else {
-                db_failed = true;
-                break;
-            }
-        }
-    }
-
-    let packages = if db_failed
-        || (all_packages.is_empty() && registry_filter.is_none())
-    {
-        if let Some(reg_handle) = registry_filter {
-            let all_repo_names = config::get_all_repos()?;
-            let full_repos: Vec<String> = all_repo_names
-                .into_iter()
-                .map(|r_name| format!("{reg_handle}/{r_name}"))
-                .filter(|full_repo_name| {
-                    if let Some(repo_f) = repo {
-                        if repo_f.contains('/') {
-                            full_repo_name == repo_f
-                        } else {
-                            full_repo_name.split('/').any(|part| part == repo_f)
-                        }
-                    } else {
-                        true
-                    }
-                })
-                .collect();
-            local::get_packages_from_repos(&full_repos)
-        } else if let Some(repo_filter) = repo {
-            let handle = if let Some(reg) = &config.default_registry {
-                reg.handle.clone()
-            } else {
-                return Err(anyhow!("Default registry not configured."));
-            };
-            if handle.is_empty() {
-                return Err(anyhow!(
-                    "Default registry handle is not set. Please run 'zoi \
-                     sync'.."
-                ));
-            }
-            let all_repo_names = config::get_all_repos()?;
-            let repos_to_search: Vec<String> = all_repo_names
-                .into_iter()
-                .map(|r_name| format!("{handle}/{r_name}"))
-                .filter(|full_repo_name| {
-                    if repo_filter.contains('/') {
-                        full_repo_name == repo_filter
-                    } else {
-                        full_repo_name
-                            .split('/')
-                            .any(|part| part == repo_filter)
-                    }
-                })
-                .collect();
-            local::get_packages_from_repos(&repos_to_search)
-        } else {
-            local::get_all_available_packages()
-        }
-    } else {
-        Ok(all_packages)
-    };
+    let packages = find_packages(&config, search_term, registry_filter, repo);
 
     let handle_for_version = registry_filter.or(config
         .default_registry
@@ -318,11 +220,7 @@ pub fn run(
                 ]);
 
             for pkg in matches {
-                let mut desc = pkg.description.replace('\n', " ");
-                if desc.len() > 60 {
-                    desc.truncate(57);
-                    desc.push_str("...");
-                }
+                let desc = shorten(&pkg.description.replace('\n', " "));
 
                 let version = crate::pkg::resolve::get_default_version(
                     &pkg,
@@ -372,6 +270,106 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// The packages that may match `term`, for the filters of [`run`]: what the
+/// registries' indexes find, or the packages of a registry's recipes.
+///
+/// Evaluating every recipe is slow, so without `registry_filter` it is only
+/// done for the default registry, when its index cannot be read, or when
+/// nothing was found and the index does not stand for the registry (see
+/// [`crate::pkg::sync::has_complete_index`]).
+///
+/// # Errors
+///
+/// Returns an error if recipes are needed and cannot be read, or `repo` is
+/// given then and there is no default registry.
+pub fn find_packages(
+    config: &Config,
+    term: &str,
+    registry_filter: Option<&str>,
+    repo: Option<&str>
+) -> Result<Vec<Package>> {
+    if let Some(handle) = registry_filter {
+        return crate::pkg::db::search_packages(handle, term)
+            .or_else(|_| packages_of_repos(handle, repo));
+    }
+
+    let default_handle =
+        config.default_registry.as_ref().map(|r| r.handle.as_str());
+    let handles: Vec<&str> = default_handle
+        .into_iter()
+        .chain(config.added_registries.iter().map(|r| r.handle.as_str()))
+        .collect();
+    let results: Vec<(&str, Result<Vec<Package>>)> = handles
+        .into_par_iter()
+        .map(|handle| (handle, crate::pkg::db::search_packages(handle, term)))
+        .collect();
+
+    let mut found = Vec::new();
+    let mut default_failed = false;
+    for (handle, result) in results {
+        let is_default = default_handle == Some(handle);
+        let Ok(mut pkgs) = result else {
+            default_failed |= is_default;
+            continue;
+        };
+        // A bare name resolves only in the default registry's active
+        // repositories, so only those are listed unless a repository is
+        // asked for.
+        if repo.is_none() && is_default {
+            pkgs.retain(|pkg| repo_is_active(&pkg.repo, &config.repos));
+        }
+        found.extend(pkgs);
+    }
+
+    let answered = !found.is_empty()
+        || default_handle.is_some_and(crate::pkg::sync::has_complete_index);
+    if answered && !default_failed {
+        return Ok(found);
+    }
+    found.extend(if repo.is_some() {
+        let handle = default_handle
+            .ok_or_else(|| anyhow!("Default registry not configured."))?;
+        if handle.is_empty() {
+            return Err(anyhow!(
+                "Default registry handle is not set. Please run 'zoi sync'."
+            ));
+        }
+        packages_of_repos(handle, repo)?
+    } else {
+        local::get_all_available_packages()?
+    });
+    Ok(found)
+}
+
+/// The packages of registry `handle`'s recipes, in the repositories `repo`
+/// names (all of them without it).
+fn packages_of_repos(handle: &str, repo: Option<&str>) -> Result<Vec<Package>> {
+    let repos: Vec<String> = config::get_all_repos()?
+        .into_iter()
+        .map(|name| format!("{handle}/{name}"))
+        .filter(|full_name| {
+            repo.is_none_or(|wanted| {
+                if wanted.contains('/') {
+                    full_name == wanted
+                } else {
+                    full_name.split('/').any(|part| part == wanted)
+                }
+            })
+        })
+        .collect();
+    local::get_packages_from_repos(&repos)
+}
+
+/// A description cut to 60 characters, `...` included, for the table.
+fn shorten(description: &str) -> String {
+    if description.chars().count() <= 60 {
+        return description.to_string();
+    }
+    let mut short: String = description.chars().take(57).collect();
+    short.push_str("...");
+    short
 }
 
 /// The index holds one row per sub-package of a split package. Without
@@ -780,6 +778,15 @@ mod tests {
             sub_package: sub.map(ToString::to_string),
             ..Default::default()
         }
+    }
+
+    /// A cut that falls inside a multi-byte character is not a panic.
+    #[test]
+    fn long_descriptions_are_cut_between_characters() {
+        let text = format!("{}\u{e9} and more text", "a".repeat(56));
+        let short = shorten(&text);
+        assert_eq!(short, format!("{}\u{e9}...", "a".repeat(56)));
+        assert_eq!(shorten("caf\u{e9}"), "caf\u{e9}");
     }
 
     #[test]

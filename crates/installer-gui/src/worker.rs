@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use zoios_installer::cleanup::Opened;
 use zoios_installer::config::{Credentials, InstallConfig};
 use zoios_installer::distro::Distro;
 use zoios_installer::install::{self, Options};
@@ -31,10 +32,19 @@ pub enum LineKind {
 pub enum Message {
     /// The stages the installation goes through, in order.
     Expected(Vec<String>),
+    /// Where the log is written.
+    Log(PathBuf),
     /// A stage begins.
     Stage(String),
     /// A line for the log view.
     Line(LineKind, String),
+    /// Something did not work, without stopping the installation.
+    Warning(String),
+    /// What it left open when it stopped, sent before [`Message::Done`].
+    Opened(Opened),
+    /// Closing what it left open is over: what is still open, and why that
+    /// could not be closed.
+    Closed(Opened, Result<(), String>),
     /// It is over: the log's path, and the recovery key it made, if any, or
     /// why it failed.
     Done(Option<PathBuf>, Result<Option<String>, String>)
@@ -138,6 +148,29 @@ pub fn expected_stages(job: &Job) -> Vec<String> {
     stages.into_iter().collect()
 }
 
+/// Where the log is written.
+fn log_dir(dry_run: bool) -> PathBuf {
+    if zoi_core::utils::is_effective_root() && !dry_run {
+        PathBuf::from(LOG_DIR)
+    } else {
+        std::env::temp_dir().join("zoios-installer")
+    }
+}
+
+/// Closes what a stopped installation left `opened`, on a thread of its own
+/// and with the same log; its messages arrive on the receiver.
+#[must_use]
+pub fn close(mut opened: Opened, dry_run: bool) -> Receiver<Message> {
+    let (sender, messages) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut runner = Runner::new(dry_run, Some(&log_dir(dry_run)))
+            .with_progress(Box::new(Sink(sender.clone())));
+        let result = opened.close(&mut runner).map_err(|e| format!("{e:#}"));
+        let _ = sender.send(Message::Closed(opened, result));
+    });
+    messages
+}
+
 /// Starts `job` on a thread of its own; its messages arrive on the
 /// receiver.
 #[must_use]
@@ -145,13 +178,11 @@ pub fn start(job: Job) -> Receiver<Message> {
     let (sender, messages) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(Message::Expected(expected_stages(&job)));
-        let log_dir = if zoi_core::utils::is_effective_root() && !job.dry_run {
-            PathBuf::from(LOG_DIR)
-        } else {
-            std::env::temp_dir().join("zoios-installer")
-        };
-        let mut runner = Runner::new(job.dry_run, Some(&log_dir))
+        let mut runner = Runner::new(job.dry_run, Some(&log_dir(job.dry_run)))
             .with_progress(Box::new(Sink(sender.clone())));
+        if let Some(path) = runner.log_path() {
+            let _ = sender.send(Message::Log(path.to_path_buf()));
+        }
         if let Some(path) = &job.distro_source {
             runner.log(&format!("distribution definition: {}", path.display()));
         }
@@ -164,6 +195,12 @@ pub fn start(job: Job) -> Receiver<Message> {
         )
         .map_err(|e| format!("{e:#}"));
         let log = runner.log_path().map(std::path::Path::to_path_buf);
+        for warning in runner.warnings() {
+            let _ = sender.send(Message::Warning(warning.clone()));
+        }
+        if result.is_err() {
+            let _ = sender.send(Message::Opened(runner.opened()));
+        }
         let _ = sender.send(Message::Done(log, result));
     });
     messages

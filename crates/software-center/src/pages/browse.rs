@@ -11,7 +11,7 @@ use gpui_kit::{
 use zoi_core::types::Scope;
 
 use crate::app::{PAGE, SoftwareCenter, View};
-use crate::catalogue::Filter;
+use crate::catalogue::{Filter, List, Order};
 use crate::model::{Kind, Software};
 use crate::pages::{empty, loading, page_title};
 use crate::theme;
@@ -194,32 +194,26 @@ impl SoftwareCenter {
             return loading("Reading what is on offer…");
         };
         let mut filter = self.filter;
-        let mut found: Vec<Software> = match &self.view {
-            View::Search => catalogue.search(&self.query, filter),
+        let mut query = String::new();
+        let mut order = Order::Best;
+        match &self.view {
+            View::Search => query.clone_from(&self.query),
             View::Category(category) => {
                 filter.category = Some(*category);
-                let mut found = catalogue.browse(filter);
-                found.sort_by_key(|s| s.kind);
-                found
+                order = Order::Kind;
             }
             View::Installed => {
                 filter.installed = true;
-                let mut found = catalogue.browse(filter);
-                // What was asked for before what only came with it.
-                found.sort_by_key(|s| {
-                    (!s.installed.iter().any(|i| i.direct), s.kind)
-                });
-                found
+                order = Order::Asked;
             }
-            View::Browse(kind) => {
-                filter.kind = Some(*kind);
-                catalogue.browse(filter)
-            }
-            _ => Vec::new()
+            View::Browse(kind) => filter.kind = Some(*kind),
+            _ => {}
         }
-        .into_iter()
-        .cloned()
-        .collect();
+        let mut found = catalogue.list(&List {
+            query,
+            filter,
+            order
+        });
         let count = found.len();
         found.truncate(self.shown);
 

@@ -3,11 +3,13 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::IsTerminal;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use dialoguer::Select;
 use dialoguer::theme::ColorfulTheme;
+use zoi_core::utils as core_utils;
 
 use crate::pkg::{cache, local, resolve, types};
 
@@ -60,14 +62,79 @@ fn is_downgrade_candidate(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// Runs the `downgrade` command to switch to an older version of a package.
+/// The version of `candidates` (newest first, see [`run`]) that `wanted`
+/// names: a full version (`1.2.0-2`), a version without its revision (the
+/// newest build of it) or a channel (`nightly` or `@nightly`).
+fn matching_candidate<'a>(
+    candidates: &'a [String],
+    wanted: &str
+) -> Option<&'a str> {
+    let without_revision = |full: &str| {
+        let (epoch, rest) = zoi_core::version::split_epoch(full);
+        let (version, _) = zoi_core::version::split_revision(rest);
+        zoi_core::version::file_version(epoch, version, "1")
+    };
+    let exact = candidates
+        .iter()
+        .find(|c| c.as_str() == wanted || c.strip_prefix('@') == Some(wanted));
+    exact
+        .or_else(|| {
+            // Only a request without a revision means any build.
+            let (_, rest) = zoi_core::version::split_epoch(wanted);
+            if zoi_core::version::split_revision(rest).1.is_some() {
+                return None;
+            }
+            candidates.iter().find(|c| {
+                !c.starts_with('@')
+                    && without_revision(c) == without_revision(wanted)
+            })
+        })
+        .map(String::as_str)
+}
+
+/// Checks that `wanted`, a version that is neither stored nor cached here,
+/// is older than the installed `current`, so that the registry is only asked
+/// for a downgrade.
+///
+/// # Errors
+///
+/// Returns an error if it is not older, or not a version.
+fn check_older(name: &str, wanted: &str, current: &str) -> Result<()> {
+    let (_, rest) = zoi_core::version::split_epoch(wanted);
+    let has_revision = zoi_core::version::split_revision(rest).1.is_some();
+    let full = if has_revision {
+        wanted.to_string()
+    } else {
+        format!("{wanted}-1")
+    };
+    let (Some(new), Some(old)) =
+        (parse_full_version(&full), parse_full_version(current))
+    else {
+        return Err(anyhow!("'{wanted}' is not a version of '{name}'."));
+    };
+    // Without a revision, the installed version itself is not older.
+    let same_version =
+        !has_revision && new.epoch == old.epoch && new.version == old.version;
+    if same_version || new >= old {
+        return Err(anyhow!(
+            "{wanted} is not older than the installed {current} of '{name}'."
+        ));
+    }
+    Ok(())
+}
+
+/// Runs the `downgrade` command to switch to an older version of a package:
+/// `version`, or the one the user selects. A version that is not kept here
+/// is asked of the registry.
 ///
 /// # Errors
 ///
 /// Returns an error if the package cannot be resolved, no other versions are
-/// found, or the installation of the selected version fails.
+/// found, `version` is not an older one, or the installation of the selected
+/// version fails.
 pub fn run(
     package_name: &str,
+    version: Option<&str>,
     yes: bool,
     plugin_manager: Option<&crate::pkg::plugin::PluginManager>
 ) -> Result<()> {
@@ -174,7 +241,7 @@ pub fn run(
     // newer one that happens to be cached.
     versions.retain(|v| is_downgrade_candidate(v, &current_version));
 
-    if versions.is_empty() {
+    if versions.is_empty() && version.is_none() {
         return Err(anyhow!(
             "No older versions of '{}' found in the local store or cache.",
             installed.name
@@ -194,38 +261,89 @@ pub fn run(
 
     println!("Currently installed: {}", current_version.yellow());
 
-    if yes {
-        return Err(anyhow!(
-            "Downgrade requires interactive version selection. Use 'zoi \
-             install {}@<version>' for non-interactive scripts.",
-            installed.name
-        ));
+    let selected_version = if let Some(wanted) = version {
+        if let Some(kept) = matching_candidate(&sorted_versions, wanted) {
+            kept
+        } else {
+            check_older(&installed.name, wanted, &current_version)?;
+            wanted
+        }
+    } else {
+        if yes || !std::io::stdin().is_terminal() {
+            return Err(anyhow!(
+                "Name the version to downgrade to: zoi downgrade \
+                 {package_name} <version>. Older versions here: {}.",
+                sorted_versions.join(", ")
+            ));
+        }
+        let selection = Select::with_theme(&ColorfulTheme::default())
+            .with_prompt("Select version to install")
+            .items(&sorted_versions)
+            .default(0)
+            .interact_opt()?
+            .ok_or_else(|| anyhow!("No version selected."))?;
+        sorted_versions
+            .get(selection)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!("Invalid selection index"))?
+    };
+
+    // A build kept in the store is activated again from there, as `zoi
+    // rollback` does: that needs neither its archive nor a registry.
+    let stored = stored_build(&installed, selected_version);
+    let not_from_store = stored.as_ref().and_then(why_not_from_store);
+    if stored.is_some() && not_from_store.is_none() {
+        crate::cmd::rollback::run_installed(
+            &installed,
+            Some(selected_version),
+            yes,
+            plugin_manager
+        )?;
+        return keep_reason(&installed);
     }
 
-    let selection = Select::with_theme(&ColorfulTheme::default())
-        .with_prompt("Select version to install")
-        .items(&sorted_versions)
-        .default(0)
-        .interact_opt()?
-        .ok_or_else(|| anyhow!("No version selected."))?;
+    install_version(
+        &installed,
+        selected_version,
+        not_from_store.as_deref(),
+        yes,
+        plugin_manager
+    )
+}
 
-    let selected_version = sorted_versions
-        .get(selection)
-        .ok_or_else(|| anyhow!("Invalid selection index"))?;
-
-    if selected_version == &current_version {
-        println!("Version {selected_version} is already installed.");
-        return Ok(());
+/// Why this user cannot activate the stored `build` from the store, or `None`
+/// if they can.
+pub(crate) fn why_not_from_store(
+    build: &types::InstallManifest
+) -> Option<String> {
+    if core_utils::system_scope_needs_escalation(build.scope) {
+        return Some("activating it from there needs root".to_string());
     }
+    crate::pkg::uninstall::why_not_activatable(build)
+}
 
+/// Installs `version` of the package `installed` over it, from the archive
+/// cache or its registry, and keeps its install reason. `not_from_store` says
+/// why a stored build of that version could not be used.
+///
+/// # Errors
+///
+/// Returns an error if that version cannot be found or installed.
+pub(crate) fn install_version(
+    installed: &types::InstallManifest,
+    version: &str,
+    not_from_store: Option<&str>,
+    yes: bool,
+    plugin_manager: Option<&crate::pkg::plugin::PluginManager>
+) -> Result<()> {
     // Built from the resolved parts: splitting the request on `@` cannot
     // tell a version from the `@` of `@core/zoi` or `#zoidberg@core/zoi`.
     let install_source = local::package_source_string(
-        handle,
+        &installed.registry_handle,
         &installed.repo,
         &installed.name,
         installed.sub_package.as_deref(),
-        selected_version
+        version
     );
 
     println!(
@@ -234,7 +352,7 @@ Initiating install for {}...",
         install_source.cyan()
     );
 
-    crate::cmd::install::run(
+    let outcome = crate::cmd::install::run(
         &[install_source],
         None,
         true,
@@ -263,4 +381,93 @@ Initiating install for {}...",
         true,
         None
     )
+    .map_err(|e| match not_from_store {
+        Some(why) => e.context(format!(
+            "Version {version} of '{}' is in the package store, but {why}, \
+             and it could not be installed again",
+            installed.name
+        )),
+        None => e
+    })?;
+    if outcome == crate::cmd::install::Outcome::Declined {
+        return Ok(());
+    }
+    keep_reason(installed)
+}
+
+/// The build `version` (a full version) of the package `installed` that is
+/// kept in the store, if any.
+fn stored_build(
+    installed: &types::InstallManifest,
+    version: &str
+) -> Option<types::InstallManifest> {
+    parse_full_version(version)?;
+    let dir = local::get_package_version_dir(
+        installed.scope,
+        &installed.registry_handle,
+        &installed.repo,
+        &installed.name,
+        version
+    )
+    .ok()?;
+    let path =
+        local::find_store_manifest(&dir, installed.sub_package.as_deref())?;
+    local::read_store_manifest(&path)
+        .ok()
+        .filter(|manifest| manifest.store_version() == version)
+}
+
+/// Gives the build a downgrade put in the place of `old` its install reason:
+/// the install made it one the user asked for, and a dependency would never
+/// be removed as unused again.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn keep_reason(old: &types::InstallManifest) -> Result<()> {
+    let Some(new) = local::is_package_installed(
+        &old.name,
+        Some(&old.repo),
+        old.sub_package.as_deref(),
+        old.scope
+    )?
+    else {
+        return Ok(());
+    };
+    if new.reason != old.reason
+        && let Err(e) = crate::cmd::mark::set_reason(&new, &old.reason)
+    {
+        eprintln!(
+            "{} could not keep the install reason of '{}': {e:#}",
+            "Warning:".yellow(),
+            old.name
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_requested_version_picks_the_kept_build() {
+        let kept: Vec<String> = ["1.2.0-2", "1.2.0-1", "1.1.0-1", "@nightly"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(matching_candidate(&kept, "1.2.0"), Some("1.2.0-2"));
+        assert_eq!(matching_candidate(&kept, "1.2.0-1"), Some("1.2.0-1"));
+        assert_eq!(matching_candidate(&kept, "nightly"), Some("@nightly"));
+        assert_eq!(matching_candidate(&kept, "1.1.0-7"), None);
+        assert_eq!(matching_candidate(&kept, "1.0.0"), None);
+    }
+
+    #[test]
+    fn only_an_older_version_is_a_downgrade() {
+        assert!(check_older("foo", "1.0.0", "1.2.0-2").is_ok());
+        assert!(check_older("foo", "1.2.0-1", "1.2.0-2").is_ok());
+        for wanted in ["1.2.0", "1.2.0-2", "1.3.0", "latest"] {
+            assert!(check_older("foo", wanted, "1.2.0-2").is_err(), "{wanted}");
+        }
+    }
 }

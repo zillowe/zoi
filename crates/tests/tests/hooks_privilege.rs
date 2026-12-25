@@ -84,6 +84,8 @@ fn root_trust_db_lives_in_the_system_data_dir() {
     let user_db = get_trusted_hashes_path(false).expect("user trust db");
     let root_db = get_trusted_hashes_path(true).expect("root trust db");
     assert!(user_db.starts_with(&home));
+    // In tests, Windows' system directories are in the home as well.
+    #[cfg(not(windows))]
     assert!(!root_db.starts_with(&home));
     assert!(
         root_db.starts_with(zoi_core::utils::get_system_data_dir()),
@@ -137,6 +139,11 @@ fn hooks_from_signature_verified_packages_are_marked() {
             format!("{{\"signature_verified\": {verified}}}")
         )
         .expect("manifest");
+        zoi_core::utils::link_latest(
+            version_dir.parent().expect("package dir"),
+            "1.0.0"
+        )
+        .expect("latest");
     }
 
     let hooks = load_hooks_for_privilege(false).expect("hooks load");
@@ -149,4 +156,54 @@ fn hooks_from_signature_verified_packages_are_marked() {
     };
     assert!(marked("fixsec-signed-hook"));
     assert!(!marked("fixsec-unsigned-hook"));
+}
+
+/// A store can hold several versions of a package: the hooks of the one
+/// that is installed run, not those of a version kept for a rollback or left
+/// behind by an uninstall. Nor does a package replace a builtin hook.
+#[test]
+fn only_the_installed_version_of_a_package_provides_hooks() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    let home = root.join("home");
+    fs::create_dir_all(&home).expect("home");
+    ctx.set_env_var("HOME", &home);
+    ctx.set_env_var("XDG_DATA_HOME", home.join(".local/share"));
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let store =
+        zoi_core::utils::get_store_base_dir(zoi_core::types::Scope::User)
+            .expect("store dir");
+    let add = |pkg: &str, version: &str, hook: &str| {
+        let version_dir = store.join(format!("0000-{pkg}")).join(version);
+        fs::create_dir_all(version_dir.join("hooks")).expect("hooks dir");
+        fs::write(
+            version_dir.join("hooks").join("a.hook.yaml"),
+            hook_yaml(hook).replace(
+                "description:",
+                &format!("description: from-{version} #")
+            )
+        )
+        .expect("hook");
+        fs::write(version_dir.join("manifest.json"), "{}").expect("manifest");
+    };
+    for version in ["1.0.0-1", "2.0.0-1", "3.0.0-1"] {
+        add("tool", version, "versioned-hook");
+    }
+    zoi_core::utils::link_latest(&store.join("0000-tool"), "2.0.0-1")
+        .expect("latest");
+    add("removed", "1.0.0-1", "left-behind-hook");
+    add("fonts", "1.0.0-1", "update-font-cache");
+    zoi_core::utils::link_latest(&store.join("0000-fonts"), "1.0.0-1")
+        .expect("latest");
+
+    let hooks = load_hooks_for_privilege(false).expect("hooks load");
+    let find = |name: &str| hooks.iter().find(|h| h.name == name);
+    assert_eq!(
+        find("versioned-hook").map(|h| h.description.as_str()),
+        Some("from-2.0.0-1")
+    );
+    assert!(find("left-behind-hook").is_none());
+    assert!(find("update-font-cache").is_some_and(|h| h.is_builtin));
 }

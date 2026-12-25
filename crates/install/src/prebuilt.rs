@@ -104,7 +104,7 @@ pub fn build_archive(
             let dep = dependencies::parse_dependency_string(&dep_str)?;
             dep_install::install_dependency(
                 &dep,
-                &pkg.name,
+                dep_install::FOR_BUILD,
                 pkg.scope,
                 true,
                 false,
@@ -243,10 +243,9 @@ fn remove_abandoned_build_outputs() {
         else {
             continue;
         };
-        #[cfg(target_os = "linux")]
-        let gone = !std::path::Path::new(&format!("/proc/{pid}")).exists();
-        #[cfg(not(target_os = "linux"))]
-        let gone = false;
+        // Only Linux has `/proc` to look a process up in.
+        let gone = cfg!(target_os = "linux")
+            && !std::path::Path::new(&format!("/proc/{pid}")).exists();
         if gone {
             remove_build_output(&path);
         }

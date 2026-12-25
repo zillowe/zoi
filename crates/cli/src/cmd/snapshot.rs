@@ -193,15 +193,17 @@ impl Drop for PreSnapshot {
         if transactions.is_empty() && generation.is_none() {
             return;
         }
+        let important = are_important(&transactions);
         let recorded = if zoi_core::utils::is_effective_root() {
             snapshot::record_change(
                 &SystemRunner,
                 number,
                 generation,
-                &transactions
+                &transactions,
+                important
             )
         } else {
-            record_escalated(number, &transactions)
+            record_escalated(number, &transactions, important)
         };
         if let Err(e) = recorded {
             eprintln!(
@@ -211,6 +213,17 @@ impl Drop for PreSnapshot {
             );
         }
     }
+}
+
+/// Whether one of `transactions` changed what the system starts with. A log
+/// that cannot be read counts for nothing.
+fn are_important(transactions: &[String]) -> bool {
+    transactions.iter().any(|id| {
+        let packages =
+            zoi_transaction::get_modified_packages(id).unwrap_or_default();
+        let files = zoi_transaction::get_modified_files(id).unwrap_or_default();
+        snapshot::is_important(&packages, &files)
+    })
 }
 
 /// Runs `zoi helper <args>` as root and returns its standard output (its
@@ -256,13 +269,20 @@ fn pre_snapshot_escalated(
 }
 
 /// Records `transactions` on snapshot `number` through
-/// `zoi helper snapshot-record`.
-fn record_escalated(number: u32, transactions: &[String]) -> Result<()> {
+/// `zoi helper snapshot-record`, and whether they are `important`.
+fn record_escalated(
+    number: u32,
+    transactions: &[String],
+    important: bool
+) -> Result<()> {
     let mut args = vec![
         "snapshot-record".to_string(),
         "--number".into(),
         number.to_string(),
     ];
+    if important {
+        args.push("--important".into());
+    }
     for id in transactions {
         args.push("--transaction".into());
         args.push(id.clone());
@@ -287,17 +307,27 @@ pub fn helper_pre(trigger: &str, description: &str) -> Result<()> {
 }
 
 /// `zoi helper snapshot-record`: records `transactions` on snapshot
-/// `number` as root.
+/// `number` as root, and whether they are `important`.
 ///
 /// # Errors
 ///
 /// Returns an error if the record cannot be written.
-pub fn helper_record(number: u32, transactions: &[String]) -> Result<()> {
-    snapshot::record_change(&SystemRunner, number, None, transactions)
+pub fn helper_record(
+    number: u32,
+    transactions: &[String],
+    important: bool
+) -> Result<()> {
+    snapshot::record_change(
+        &SystemRunner,
+        number,
+        None,
+        transactions,
+        important
+    )
 }
 
 /// The `zoi system snapshot list` table: number, date, kind, generation,
-/// state (pinned, the one running) and description.
+/// state (important, pinned, the one running) and description.
 #[must_use]
 pub fn format_snapshots(
     snapshots: &[snapshot::SnapshotInfo],
@@ -308,12 +338,15 @@ pub fn format_snapshots(
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<6} {:<24} {:<13} {:<5} {:<16} {:<10} Description",
+        "{:<6} {:<24} {:<13} {:<5} {:<16} {:<17} Description",
         "#", "Created At", "Kind", "Gen", "Kernel", "State"
     );
-    let _ = writeln!(out, "{:-<110}", "");
+    let _ = writeln!(out, "{:-<117}", "");
     for snapshot in snapshots {
         let mut state = Vec::new();
+        if snapshot.important {
+            state.push("important");
+        }
         if snapshot.pinned {
             state.push("pinned");
         }
@@ -322,7 +355,7 @@ pub fn format_snapshots(
         }
         let _ = writeln!(
             out,
-            "{:<6} {:<24} {:<13} {:<5} {:<16} {:<10} {}",
+            "{:<6} {:<24} {:<13} {:<5} {:<16} {:<17} {}",
             snapshot.number,
             snapshot.created_at.strftime("%Y-%m-%d %H:%M:%S UTC"),
             snapshot.kind.as_str(),
@@ -339,4 +372,34 @@ pub fn format_snapshots(
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_says_what_is_important_and_pinned() {
+        let snapshots: Vec<snapshot::SnapshotInfo> =
+            serde_json::from_value(serde_json::json!([
+                {
+                    "number": 1,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "kind": "manual",
+                    "description": "after installation"
+                },
+                {
+                    "number": 2,
+                    "created_at": "2026-01-02T00:00:00Z",
+                    "kind": "pre",
+                    "description": "zoi update",
+                    "important": true,
+                    "pinned": true
+                }
+            ]))
+            .expect("records");
+        let list = format_snapshots(&snapshots, None);
+        assert!(list.contains("important,pinned  zoi update"), "{list}");
+        assert!(!list.contains("important,pinned  after"), "{list}");
+    }
 }

@@ -10,16 +10,21 @@ use std::fs;
 use std::hash::BuildHasher;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use zoi_core::progress::{self, Changed, Code, Event};
 use zoi_core::types::{
     InstallManifest, InstallReason, Package, PackageType, Registry, Scope,
     Transaction, TransactionOperation
 };
-use zoi_core::utils;
+use zoi_core::{transaction_log, utils};
+use zoi_sync::appstream::{CatalogPaths, Outcome};
 
 use crate::appstream::{self, Component};
+use crate::launch::is_ready;
 use crate::model::{
     Action, Category, Change, Installed, Kind, Launch, Picture, Shot, Software,
     Update
@@ -88,8 +93,8 @@ fn supports(package: &Package, platform: &str) -> bool {
         })
 }
 
-/// Reads what is on offer and installed. `cache` is where the application
-/// catalogues of registries go when the system has none.
+/// Reads what is on offer and installed, without the network. `cache` is
+/// where [`fetch_catalogues`] puts what the system does not have.
 ///
 /// # Errors
 ///
@@ -112,11 +117,7 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
                 continue;
             }
         };
-        let mut components: HashMap<String, Component> =
-            components(&registry.handle, cache)
-                .into_iter()
-                .map(|c| (c.package.clone(), c))
-                .collect();
+        let mut components = by_package(components(&registry.handle, cache));
         // Without a catalogue only the recipes tell applications apart.
         let catalogued = !components.is_empty();
         let before = knowledge.software.len();
@@ -189,30 +190,79 @@ pub fn read(cache: &Path) -> Result<Knowledge> {
     Ok(knowledge)
 }
 
-/// The applications in the catalogue of the registry `handle`: the
-/// system's, which `zoi sync` installs as root, else one fetched into
-/// `cache`. None when the registry publishes none.
-fn components(handle: &str, cache: &Path) -> Vec<Component> {
-    let system = zoi_sync::appstream::CatalogPaths::new(
-        &zoi_sync::appstream::system_root(),
-        handle
-    );
-    let paths = if system.xml.is_file() {
-        system
-    } else {
-        let root = cache.join("catalogues");
+/// The catalogue of the registry `handle` that `zoi sync` installs as root.
+fn system_catalogue(handle: &str) -> CatalogPaths {
+    CatalogPaths::new(&zoi_sync::appstream::system_root(), handle)
+}
+
+/// Fetches into `cache` the application catalogues that the system does not
+/// have. Returns whether [`read`] finds more or other ones than before.
+#[must_use]
+pub fn fetch_catalogues(cache: &Path) -> bool {
+    let Ok(platform) = utils::get_platform() else {
+        return false;
+    };
+    let root = cache.join("catalogues");
+    let mut changed = false;
+    for registry in registries().0 {
+        let handle = &registry.handle;
+        if system_catalogue(handle).xml.is_file() {
+            continue;
+        }
         // The registry's files are next to its database.
-        if let (Ok(database), Ok(platform)) =
-            (zoi_db::get_db_path(handle), utils::get_platform())
-        {
-            let tree = database.with_extension("");
-            if let Err(e) = zoi_sync::appstream::install_catalog(
-                handle, &tree, &root, &platform
-            ) {
+        let Ok(database) = zoi_db::get_db_path(handle) else {
+            continue;
+        };
+        let tree = database.with_extension("");
+        match zoi_sync::appstream::install_catalog(
+            handle, &tree, &root, &platform
+        ) {
+            Ok(Outcome::Unchanged | Outcome::Absent) => {}
+            Ok(Outcome::Installed | Outcome::Removed) => changed = true,
+            Err(e) => {
                 eprintln!("The application catalogue of '{handle}': {e:#}");
             }
         }
-        zoi_sync::appstream::CatalogPaths::new(&root, handle)
+    }
+    changed
+}
+
+/// Whether `component` stands for its whole package: it has the same name.
+fn is_named_like_its_package(component: &Component) -> bool {
+    let name = component.package.rsplit(':').next().unwrap_or_default();
+    let entry = component.launch.as_deref().unwrap_or_default();
+    let entry = entry.strip_suffix(".desktop").unwrap_or(entry);
+    component.title.eq_ignore_ascii_case(name)
+        || entry
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.eq_ignore_ascii_case(name))
+}
+
+/// `components` by the package that installs each. Of several in one package
+/// it is the one named like the package, else the first.
+fn by_package(components: Vec<Component>) -> HashMap<String, Component> {
+    let mut found: HashMap<String, Component> = HashMap::new();
+    for component in components {
+        let better = found.get(&component.package).is_none_or(|kept| {
+            !is_named_like_its_package(kept)
+                && is_named_like_its_package(&component)
+        });
+        if better {
+            found.insert(component.package.clone(), component);
+        }
+    }
+    found
+}
+
+/// The applications in the catalogue of the registry `handle`: the system's,
+/// else the one [`fetch_catalogues`] put in `cache`, if any.
+fn components(handle: &str, cache: &Path) -> Vec<Component> {
+    let system = system_catalogue(handle);
+    let paths = if system.xml.is_file() {
+        system
+    } else {
+        CatalogPaths::new(&cache.join("catalogues"), handle)
     };
     if !paths.xml.is_file() {
         return Vec::new();
@@ -327,6 +377,11 @@ fn software(
             });
         }
     }
+    let launch = if Platform::this() == Platform::Linux {
+        launch.or(shipped)
+    } else {
+        shipped
+    };
     let scopes = sub
         .and_then(|s| package.sub_scopes.as_ref()?.get(s).cloned())
         .or_else(|| package.scopes.clone())
@@ -361,11 +416,8 @@ fn software(
         download_size: sizes.map(|(down, _)| down).filter(|n| *n > 0),
         installed_size: sizes.map(|(_, size)| size).filter(|n| *n > 0),
         tags,
-        launch: if Platform::this() == Platform::Linux {
-            launch.or(shipped)
-        } else {
-            shipped
-        },
+        // Looked up here, once: it reads files, which drawing must not.
+        launch: launch.filter(|l| !copies.is_empty() && is_ready(l)),
         installed: copies
     }
 }
@@ -533,30 +585,95 @@ pub fn command() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("zoi"))
 }
 
-/// What is outdated, the system's first.
+/// Keeps Windows from opening a console window for `command`.
+fn without_console(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        /// Opens no console window for it.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(
+            command,
+            CREATE_NO_WINDOW
+        );
+    }
+    command
+}
+
+/// What is outdated.
+#[derive(Debug, Clone, Default)]
+pub struct Outdated {
+    /// The updates, the system's first.
+    pub updates: Vec<Update>,
+    /// What could not be checked, each with the reason.
+    pub unchecked: Vec<String>
+}
+
+/// What is outdated.
 ///
 /// # Errors
 ///
-/// Returns an error if Zoi cannot tell.
-pub fn updates(software: &[Software]) -> Result<Vec<Update>> {
-    let mut all = Vec::new();
-    for scope in [Scope::System, Scope::User] {
-        let output = Command::new(command())
-            .args(["update", "--all", "--dry-run", "--plan-json", "--scope"])
-            .arg(crate::model::scope_name(scope))
-            .stdin(Stdio::null())
-            .output()
-            .context("Zoi could not be started")?;
-        if !output.status.success() {
-            bail!("{}", last_error(&String::from_utf8_lossy(&output.stderr)));
+/// Returns an error if Zoi cannot tell at all.
+pub fn updates(software: &[Software]) -> Result<Outdated> {
+    together(
+        [Scope::System, Scope::User]
+            .map(|scope| (scope, updates_in(scope, software)))
+    )
+}
+
+/// What was found in each scope as one. One that could not be read is noted
+/// in it; it is an error only when none could.
+fn together(parts: [(Scope, Result<Outdated>); 2]) -> Result<Outdated> {
+    let mut found = Outdated::default();
+    let mut failure = None;
+    let mut worked = false;
+    for (scope, part) in parts {
+        match part {
+            Ok(part) => {
+                worked = true;
+                found.updates.extend(part.updates);
+                found.unchecked.extend(part.unchecked);
+            }
+            Err(e) => {
+                let whose = if scope == Scope::System {
+                    "The system's packages"
+                } else {
+                    "Your packages"
+                };
+                found.unchecked.push(format!("{whose}: {e:#}"));
+                failure = failure.or(Some(e));
+            }
         }
-        all.extend(parse_updates(
-            &String::from_utf8_lossy(&output.stdout),
-            scope,
-            software
-        )?);
     }
-    Ok(all)
+    match failure {
+        Some(e) if !worked => Err(e),
+        _ => Ok(found)
+    }
+}
+
+/// What is outdated in `scope`.
+fn updates_in(scope: Scope, software: &[Software]) -> Result<Outdated> {
+    let mut zoi = Command::new(command());
+    let output = without_console(&mut zoi)
+        .args(["update", "--all", "--dry-run", "--plan-json", "--scope"])
+        .arg(crate::model::scope_name(scope))
+        .stdin(Stdio::null())
+        .output()
+        .context("Zoi could not be started")?;
+    if !output.status.success() {
+        bail!("{}", last_error(&String::from_utf8_lossy(&output.stderr)));
+    }
+    parse_updates(&String::from_utf8_lossy(&output.stdout), scope, software)
+}
+
+/// `source` without the sub-package it names (`#r@main/gcc:libs`).
+#[must_use]
+pub fn whole_package(source: &str) -> &str {
+    let name = source.rfind('/').map_or(0, |slash| slash + 1);
+    source
+        .get(name..)
+        .and_then(|rest| rest.find(':'))
+        .and_then(|colon| source.get(..name + colon))
+        .unwrap_or(source)
 }
 
 /// Reads the plan `zoi update --plan-json` prints.
@@ -568,7 +685,7 @@ pub fn parse_updates(
     text: &str,
     scope: Scope,
     software: &[Software]
-) -> Result<Vec<Update>> {
+) -> Result<Outdated> {
     // Anything Zoi says before the plan is not part of it.
     let start = text
         .find('{')
@@ -588,7 +705,21 @@ pub fn parse_updates(
         .and_then(serde_json::Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    Ok(packages
+    // Why they cannot all be installed together, when they cannot.
+    let conflict = plan
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(|e| format!("Updating everything does not work now: {e}"));
+    let unchecked = plan
+        .get("skipped")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_string)
+        .chain(conflict)
+        .collect();
+    let updates = packages
         .iter()
         .filter_map(|package| {
             let field = |name: &str| {
@@ -604,22 +735,59 @@ pub fn parse_updates(
             let name = field("name")?;
             let title = titles.get(source.as_str()).map_or_else(
                 || {
-                    field("sub_package")
-                        .map_or(name.clone(), |sub| format!("{name} ({sub})"))
+                    let whole = titles
+                        .get(whole_package(&source))
+                        .copied()
+                        .unwrap_or(name.as_str());
+                    field("sub_package").map_or_else(
+                        || whole.to_string(),
+                        |sub| format!("{whole} ({sub})")
+                    )
                 },
                 |t| (*t).to_string()
             );
+            let mut from = field("from_version")?;
+            let mut to = field("to_version")?;
+            // Only the build is new: without it both look the same.
+            if from == to
+                && let (Some(old), Some(new)) =
+                    (field("from_revision"), field("to_revision"))
+            {
+                from = format!("{from}-{old}");
+                to = format!("{to}-{new}");
+            }
             Some(Update {
                 source,
                 title,
-                from: field("from_version")?,
-                to: field("to_version")?,
+                from,
+                to,
                 download_size: number("download_bytes").unwrap_or_default(),
                 scope,
                 security: number("advisories_old") > number("advisories_new")
             })
         })
-        .collect())
+        .collect();
+    Ok(Outdated { updates, unchecked })
+}
+
+/// When packages were last changed by a finished command, for the system and
+/// for the user. It differs after a change made anywhere, such as by `zoi` in
+/// a terminal.
+#[must_use]
+pub fn last_changes() -> Vec<Option<SystemTime>> {
+    [
+        Some(utils::get_system_state_dir()),
+        utils::get_user_state_dir().ok()
+    ]
+    .into_iter()
+    .map(|state| {
+        // A transaction is moved there once it is done.
+        fs::metadata(state?.join("transactions/history"))
+            .ok()?
+            .modified()
+            .ok()
+    })
+    .collect()
 }
 
 /// The changes made to the system and by the user, the latest first.
@@ -665,13 +833,13 @@ fn read_changes(
             continue;
         };
         for path in entries.flatten().map(|e| e.path()) {
-            if path.extension().is_none_or(|e| e != "json") {
+            if path
+                .extension()
+                .is_none_or(|e| e != transaction_log::EXTENSION)
+            {
                 continue;
             }
-            let Some(transaction) = fs::read_to_string(&path)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Transaction>(&t).ok())
-            else {
+            let Ok(transaction) = transaction_log::read(&path) else {
                 continue;
             };
             changes.extend(describe(&transaction, scope, titles));
@@ -874,6 +1042,57 @@ fn powershell_string(text: &str) -> String {
     quoted
 }
 
+/// Runs Zoi as root so that it can be cancelled.
+const CANCELLABLE: &str = include_str!("../data/run.sh");
+
+/// How Zoi is run, by what is done with its standard output and how it can
+/// be cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// It prints for people.
+    Printing,
+    /// It tells its progress, and cannot be cancelled.
+    Telling,
+    /// It tells its progress, and a signal cancels it.
+    Signal,
+    /// It tells its progress, and a line to [`CANCELLABLE`] cancels it.
+    Line
+}
+
+/// How `action` is run on `platform`.
+fn way(action: &Action, platform: Platform) -> Way {
+    let system = action.scope() == Scope::System;
+    // Windows has no such option, and the administrator's question on macOS
+    // passes nothing on while the command runs.
+    if action.only_reads()
+        || platform == Platform::Windows
+        || (platform == Platform::Mac && system)
+    {
+        return Way::Printing;
+    }
+    match action {
+        // Nothing else has changed as long as no package has. The others
+        // change files too, which would stay changed.
+        Action::Install { declare: false, .. }
+        | Action::Remove { declare: false, .. }
+        | Action::Update { .. }
+        | Action::Refresh { .. } => {
+            if system {
+                Way::Line
+            } else {
+                Way::Signal
+            }
+        }
+        _ => Way::Telling
+    }
+}
+
+/// Whether `action` can be cancelled before it changes packages.
+#[must_use]
+pub fn can_cancel(action: &Action) -> bool {
+    matches!(way(action, Platform::this()), Way::Signal | Way::Line)
+}
+
 /// The commands `action` takes, in order, each with its arguments. Those
 /// for the system ask for the administrator, on Linux and macOS once for
 /// all of them.
@@ -885,24 +1104,31 @@ pub fn commands(
     platform: Platform
 ) -> Vec<Vec<String>> {
     let zoi = zoi.to_string_lossy().into_owned();
+    let way = way(action, platform);
+    let arguments = |action: &Action| {
+        let mut args = Vec::new();
+        if way != Way::Printing {
+            args.extend(["--progress-fd", "1"].map(String::from));
+        }
+        args.extend(action.arguments(true));
+        args
+    };
     let mut steps = Vec::new();
     let system = action.scope() == Scope::System;
-    // Root has its own lists of software, which an update must see fresh and
-    // an install must have at all.
+    // Root has its own lists of software. With older ones than the user's it
+    // would not find the version the window shows.
     let refresh = match action {
         Action::Update { source: None, .. } => true,
+        Action::Update { .. } => system,
         Action::Install { .. } => system && !system_synced,
         _ => false
     };
     if refresh {
-        steps.push(
-            Action::Refresh {
-                scope: action.scope()
-            }
-            .arguments(true)
-        );
+        steps.push(arguments(&Action::Refresh {
+            scope: action.scope()
+        }));
     }
-    steps.push(action.arguments(true));
+    steps.push(arguments(action));
     if !system {
         return steps
             .into_iter()
@@ -938,6 +1164,22 @@ pub fn commands(
     // The script is fixed; what it runs with comes as its arguments, so
     // nothing in a package's name can become part of it. `--` cannot be an
     // argument of a step.
+    if way == Way::Line {
+        let sync = if steps.len() > 1 { "yes" } else { "no" };
+        command.extend(
+            [
+                "/bin/sh",
+                "-c",
+                CANCELLABLE,
+                "zoi-software-center",
+                &zoi,
+                sync
+            ]
+            .map(String::from)
+        );
+        command.extend(steps.pop().unwrap_or_default());
+        return vec![command];
+    }
     command.extend(
         [
             "/bin/sh",
@@ -960,21 +1202,128 @@ pub fn commands(
     vec![command]
 }
 
-/// Carries out `action`, giving each line Zoi prints to `line`. Returns the
-/// lines of the last command, without what it printed as warnings.
+/// Whether the system's list of software `system` is there and not older than
+/// the user's, `user`.
+fn is_as_new(system: &Path, user: Option<&Path>) -> bool {
+    let time = |path: &Path| fs::metadata(path).ok()?.modified().ok();
+    time(system)
+        .is_some_and(|ours| user.and_then(time).is_none_or(|u| ours >= u))
+}
+
+/// What Zoi says while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    /// A line for people.
+    Line(String),
+    /// What it is doing.
+    Progress(progress::Line)
+}
+
+/// The error of a command that was cancelled: no package is changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("It was cancelled.")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// How the command that runs is cancelled.
+#[derive(Debug)]
+enum Means {
+    /// By a signal to this process.
+    #[cfg(unix)]
+    Signal(nix::unistd::Pid),
+    /// By a line to it.
+    Line(ChildStdin)
+}
+
+/// What a [`Stopper`] knows.
+#[derive(Debug, Default)]
+struct Stopping {
+    /// Whether it was asked to stop.
+    asked: bool,
+    /// How, while a command runs that was not told yet.
+    means: Option<Means>
+}
+
+impl Stopping {
+    /// Tells the command to stop, once: a second signal could end it in the
+    /// middle of a change.
+    fn tell(&mut self) {
+        match self.means.take() {
+            #[cfg(unix)]
+            Some(Means::Signal(pid)) => {
+                // It may have ended just now.
+                let _ = nix::sys::signal::kill(
+                    pid,
+                    nix::sys::signal::Signal::SIGTERM
+                );
+            }
+            Some(Means::Line(mut stdin)) => {
+                let _ = std::io::Write::write_all(&mut stdin, b"cancel\n");
+            }
+            None => {}
+        }
+    }
+}
+
+/// Cancels what [`run`] does.
+#[derive(Debug, Default)]
+pub struct Stopper(Mutex<Stopping>);
+
+impl Stopper {
+    /// What it knows.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Stopping> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the command to stop, and starts no other.
+    pub fn stop(&self) {
+        let mut state = self.lock();
+        state.asked = true;
+        state.tell();
+    }
+
+    /// Whether it was asked to stop.
+    fn is_asked(&self) -> bool {
+        self.lock().asked
+    }
+
+    /// Sets how the command that runs now is stopped, if it can be.
+    fn set(&self, means: Option<Means>) {
+        let mut state = self.lock();
+        state.means = means;
+        if state.asked {
+            state.tell();
+        }
+    }
+}
+
+/// Carries out `action`, giving what Zoi says to `say`, until `stopper`
+/// cancels it. Returns the lines the last command printed, without what it
+/// printed as warnings; none when it told its progress instead.
 ///
 /// # Errors
 ///
-/// Returns an error saying what went wrong, in Zoi's words when it has any.
+/// Returns [`Cancelled`] when it was cancelled, and otherwise an error saying
+/// what went wrong, in Zoi's words when it has any.
 pub fn run(
     action: &Action,
-    line: &(dyn Fn(String) + Sync)
+    stopper: &Stopper,
+    say: &(dyn Fn(Said) + Sync)
 ) -> Result<Vec<String>> {
     let (registries, _) = registries();
     let system_databases = utils::get_system_data_dir().join("pkgs/db");
-    let synced = registries
-        .iter()
-        .all(|r| system_databases.join(format!("{}.db", r.handle)).is_file());
+    let synced = registries.iter().all(|r| {
+        is_as_new(
+            &system_databases.join(format!("{}.db", r.handle)),
+            zoi_db::get_db_path(&r.handle).ok().as_deref()
+        )
+    });
     let platform = Platform::this();
     let mut action = action.clone();
     let mut input = None;
@@ -996,51 +1345,95 @@ pub fn run(
         }
     }
     let mut printed = Vec::new();
+    let way = way(&action, platform);
     for command in commands(&action, &command(), synced, platform) {
-        printed = run_command(&command, input.as_deref(), line)?;
+        if stopper.is_asked() {
+            return Err(Cancelled.into());
+        }
+        printed = run_command(&command, input.as_deref(), way, stopper, say)?;
     }
     drop(kept);
     Ok(printed)
 }
 
-/// Runs one command that reads `input`, giving each line it prints to
-/// `line`. Returns those that are not warnings.
+/// Reads what a command prints on `stdout`. Returns the lines for people and
+/// how it ended, when it told that.
+fn read_output(
+    stdout: impl std::io::Read,
+    way: Way,
+    say: &(dyn Fn(Said) + Sync)
+) -> (Vec<String>, Option<Event>) {
+    let mut printed = Vec::new();
+    let mut end = None;
+    each_line(stdout, |text| {
+        let told = (way != Way::Printing)
+            .then(|| progress::Line::parse(&text))
+            .flatten();
+        let Some(line) = told else {
+            printed.push(text.clone());
+            say(Said::Line(text));
+            return;
+        };
+        match &line.event {
+            // The next command, or Zoi after it updated itself.
+            Event::Start { .. } => end = None,
+            Event::End { .. } => end = Some(line.event.clone()),
+            _ => {}
+        }
+        say(Said::Progress(line));
+    });
+    (printed, end)
+}
+
+/// Cancelling `child` by a signal.
+#[cfg(unix)]
+fn by_signal(child: &Child) -> Option<Means> {
+    let id = i32::try_from(child.id()).ok()?;
+    Some(Means::Signal(nix::unistd::Pid::from_raw(id)))
+}
+
+/// Windows has no signals; [`way`] never asks for one there.
+#[cfg(not(unix))]
+fn by_signal(_: &Child) -> Option<Means> {
+    None
+}
+
+/// Runs one command that reads `input`, giving what it says to `say`.
+/// Returns the lines it printed that are not warnings.
 fn run_command(
     argv: &[String],
     input: Option<&str>,
-    line: &(dyn Fn(String) + Sync)
+    way: Way,
+    stopper: &Stopper,
+    say: &(dyn Fn(Said) + Sync)
 ) -> Result<Vec<String>> {
     let (program, arguments) = argv
         .split_first()
         .ok_or_else(|| anyhow!("there is nothing to run"))?;
     let mut command = Command::new(program);
-    command
+    without_console(&mut command)
         .args(arguments)
         .env("NO_COLOR", "1")
-        .stdin(if input.is_some() {
+        .stdin(if input.is_some() || way == Way::Line {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        /// Opens no console window for it.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::os::windows::process::CommandExt::creation_flags(
-            &mut command,
-            CREATE_NO_WINDOW
-        );
-    }
     let mut child = command
         .spawn()
         .with_context(|| format!("{program} could not be started"))?;
-    let stdin = child.stdin.take();
+    let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    stopper.set(match way {
+        Way::Printing | Way::Telling => None,
+        Way::Signal => by_signal(&child),
+        Way::Line => stdin.take().map(Means::Line)
+    });
     // All are used at once: a full pipe would stop the command.
-    let (printed, errors) = std::thread::scope(|threads| {
+    let ((printed, end), errors) = std::thread::scope(|threads| {
         if let (Some(mut stdin), Some(input)) = (stdin, input) {
             threads.spawn(move || {
                 // It may stop before it has read everything.
@@ -1048,28 +1441,41 @@ fn run_command(
             });
         }
         let printed = threads.spawn(|| {
-            let mut printed = Vec::new();
-            if let Some(stdout) = stdout {
-                each_line(stdout, |text| {
-                    printed.push(text.clone());
-                    line(text);
-                });
-            }
-            printed
+            stdout
+                .map(|stdout| read_output(stdout, way, say))
+                .unwrap_or_default()
         });
         let mut errors = String::new();
         if let Some(stderr) = stderr {
             each_line(stderr, |text| {
                 errors.push_str(&text);
                 errors.push('\n');
-                line(text);
+                say(Said::Line(text));
             });
         }
         (printed.join().unwrap_or_default(), errors)
     });
+    // Once it was waited for, its number can be another program's.
+    stopper.set(None);
     let status = child.wait()?;
     if status.success() {
         return Ok(printed);
+    }
+    match end {
+        Some(Event::End {
+            ok: false,
+            changed: Changed::No | Changed::Undone,
+            code: Some(Code::Cancelled),
+            ..
+        }) => return Err(Cancelled.into()),
+        Some(Event::End {
+            ok: false,
+            message: Some(message),
+            ..
+        }) if !message.trim().is_empty() => bail!("{}", message.trim()),
+        // Ended at once, before it changed anything.
+        None if stopper.is_asked() => return Err(Cancelled.into()),
+        _ => {}
     }
     match (program.as_str(), status.code()) {
         // Dismissed, or not allowed.
@@ -1239,6 +1645,8 @@ mod tests {
             ),
             [[
                 "/usr/bin/zoi",
+                "--progress-fd",
+                "1",
                 "--yes",
                 "install",
                 "--scope",
@@ -1270,7 +1678,9 @@ mod tests {
             Some(
                 &[
                     "/usr/bin/zoi",
-                    "system",
+                    "yes",
+                    "--progress-fd",
+                    "1",
                     "--yes",
                     "update",
                     "--scope",
@@ -1280,6 +1690,92 @@ mod tests {
                 .map(String::from)[..]
             )
         );
+    }
+
+    #[test]
+    fn one_package_of_the_system_is_updated_from_new_lists() {
+        let script = |scope| {
+            let action = Action::Update {
+                source: Some("#zoidberg@core/openssl".into()),
+                scope
+            };
+            let commands =
+                commands(&action, Path::new("zoi"), true, Platform::Linux);
+            assert_eq!(commands.len(), 1, "{commands:?}");
+            commands.concat().join(" ")
+        };
+        assert!(script(Scope::System).contains(" zoi yes --progress-fd "));
+        assert!(!script(Scope::User).contains("sync"));
+    }
+
+    #[test]
+    fn the_lists_of_the_system_must_not_be_older() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (system, user) = (dir.path().join("s.db"), dir.path().join("u.db"));
+        assert!(!is_as_new(&system, None));
+        let written = |path: &Path, seconds| {
+            let time = SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(seconds);
+            fs::File::create(path)
+                .and_then(|file| file.set_modified(time))
+                .expect("a file");
+        };
+        written(&system, 1000);
+        written(&user, 2000);
+        assert!(is_as_new(&system, None));
+        assert!(!is_as_new(&system, Some(&user)));
+        written(&system, 2000);
+        assert!(is_as_new(&system, Some(&user)));
+    }
+
+    #[test]
+    fn a_sub_package_belongs_to_its_package() {
+        for (source, whole) in [
+            ("#z@core/gcc:libs", "#z@core/gcc"),
+            ("#z@core/gcc", "#z@core/gcc"),
+            ("#z:1@core/gcc", "#z:1@core/gcc"),
+            ("gcc:libs", "gcc")
+        ] {
+            assert_eq!(whole_package(source), whole);
+        }
+    }
+
+    #[test]
+    fn one_application_stands_for_its_package() {
+        let component = |title: &str, launch: &str| Component {
+            package: "krita".into(),
+            title: title.into(),
+            launch: Some(launch.into()),
+            ..Component::default()
+        };
+        let first = component("Brushes", "org.kde.brushes.desktop");
+        let named = component("Painting", "org.kde.krita.desktop");
+        let last = component("Viewer", "org.kde.viewer.desktop");
+        let chosen = |all: &[&Component]| {
+            by_package(all.iter().map(|c| (*c).clone()).collect())
+                .remove("krita")
+                .map(|c| c.title)
+        };
+        assert_eq!(chosen(&[&first, &named, &last]), Some("Painting".into()));
+        assert_eq!(chosen(&[&first, &last]), Some("Brushes".into()));
+    }
+
+    #[test]
+    fn one_scope_that_fails_does_not_hide_the_other() {
+        let text = r#"{"packages": [{"source": "x", "name": "x",
+            "from_version": "1", "to_version": "2"}]}"#;
+        let found = together([
+            (Scope::System, Err(anyhow!("locked"))),
+            (Scope::User, parse_updates(text, Scope::User, &[]))
+        ])
+        .expect("the user's");
+        assert_eq!(found.updates.len(), 1);
+        assert_eq!(found.unchecked, ["The system's packages: locked"]);
+        let none = together([
+            (Scope::System, Err(anyhow!("first"))),
+            (Scope::User, Err(anyhow!("second")))
+        ]);
+        assert_eq!(none.expect_err("nothing").to_string(), "first");
     }
 
     #[test]
@@ -1343,9 +1839,163 @@ mod tests {
     #[test]
     fn a_command_reads_what_it_is_given() {
         let argv = ["sh", "-c", "echo warning >&2; cat"].map(String::from);
-        assert_eq!(
-            run_command(&argv, Some("one\ntwo\n"), &|_| {}).expect("runs"),
-            ["one", "two"]
+        let printed = run_command(
+            &argv,
+            Some("one\ntwo\n"),
+            Way::Printing,
+            &Stopper::default(),
+            &|_| {}
+        );
+        assert_eq!(printed.expect("runs"), ["one", "two"]);
+    }
+
+    /// What `argv` ends with when it is cancelled as soon as it says that it
+    /// can be.
+    #[cfg(unix)]
+    fn cancelled(argv: &[String], way: Way) -> Result<Vec<String>> {
+        let stopper = Stopper::default();
+        run_command(argv, None, way, &stopper, &|said| {
+            if let Said::Progress(progress::Line {
+                event:
+                    Event::Phase {
+                        cancel: progress::Cancel::Now,
+                        ..
+                    },
+                ..
+            }) = said
+            {
+                stopper.stop();
+            }
+        })
+    }
+
+    /// A line of a made-up Zoi that says it can be cancelled.
+    #[cfg(unix)]
+    const CAN_CANCEL: &str =
+        r#"echo '{"event":"phase","phase":"download","cancel":"now"}'"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_cancelled() {
+        let script = format!("{CAN_CANCEL}; exec sleep 60");
+        let argv = ["sh", "-c", &script].map(String::from);
+        let error = cancelled(&argv, Way::Signal).expect_err("it stops");
+        assert!(error.is::<Cancelled>(), "{error:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_still_worked_is_not_cancelled() {
+        let script = format!("trap '' TERM; {CAN_CANCEL}; sleep 0.2");
+        let argv = ["sh", "-c", &script].map(String::from);
+        assert!(cancelled(&argv, Way::Signal).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_of_root_is_cancelled_by_a_line() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let zoi = dir.path().join("zoi");
+        let ran = dir.path().join("ran");
+        // The sync and the update: each says so and takes a while when it is
+        // the `$SLOW` one.
+        let argv = |slow: &str, sync: &str| {
+            let script = [
+                "#!/bin/sh".to_string(),
+                format!("echo \"$4\" >> '{}'", ran.display()),
+                format!("[ \"$4\" = {slow} ] || exit 0"),
+                CAN_CANCEL.to_string(),
+                "exec sleep 60".to_string()
+            ]
+            .join("\n");
+            fs::write(&zoi, script).expect("a program");
+            fs::set_permissions(&zoi, fs::Permissions::from_mode(0o755))
+                .expect("a program");
+            let _ = fs::remove_file(&ran);
+            let program = zoi.to_string_lossy().into_owned();
+            [
+                "sh",
+                "-c",
+                CANCELLABLE,
+                "test",
+                &program,
+                sync,
+                "--progress-fd",
+                "1",
+                "--yes",
+                "update"
+            ]
+            .map(String::from)
+        };
+        let ran = || fs::read_to_string(&ran).expect("it ran");
+
+        for (slow, sync, all) in [
+            ("sync", "yes", "sync\n"),
+            ("update", "yes", "sync\nupdate\n"),
+            ("update", "no", "update\n")
+        ] {
+            let argv = argv(slow, sync);
+            let error = cancelled(&argv, Way::Line).expect_err("it stops");
+            assert!(error.is::<Cancelled>(), "{error:#}");
+            assert_eq!(ran(), all);
+        }
+        let argv = argv("neither", "yes");
+        assert!(cancelled(&argv, Way::Line).is_ok());
+        assert_eq!(ran(), "sync\nupdate\n");
+    }
+
+    #[test]
+    fn only_what_changes_nothing_else_is_cancelled() {
+        let install = |scope, declare| Action::Install {
+            source: "x".into(),
+            scope,
+            declare
+        };
+        let show = Action::Run(crate::model::Task::new(
+            "Looking",
+            &["doctor"],
+            Scope::User,
+            crate::model::Purpose::Show
+        ));
+        for (action, linux, mac) in [
+            (install(Scope::User, false), Way::Signal, Way::Signal),
+            (install(Scope::System, false), Way::Line, Way::Printing),
+            (install(Scope::User, true), Way::Telling, Way::Telling),
+            (install(Scope::System, true), Way::Telling, Way::Printing),
+            (Action::GoBack { number: 1 }, Way::Telling, Way::Printing),
+            (show, Way::Printing, Way::Printing)
+        ] {
+            assert_eq!(way(&action, Platform::Linux), linux, "{action:?}");
+            assert_eq!(way(&action, Platform::Mac), mac, "{action:?}");
+            assert_eq!(way(&action, Platform::Windows), Way::Printing);
+        }
+    }
+
+    #[test]
+    fn a_command_s_own_words_say_why_it_failed() {
+        let end = concat!(
+            r#"{"event":"end","ok":false,"changed":"no","#,
+            r#""code":"no-space","message":"the disk is full"}"#
+        );
+        let script = format!("echo '{end}'; echo other >&2; exit 1");
+        let argv = ["sh", "-c", &script].map(String::from);
+        let said = Mutex::new(Vec::new());
+        let error = run_command(
+            &argv,
+            None,
+            Way::Telling,
+            &Stopper::default(),
+            &|line| said.lock().expect("lock").push(line)
+        )
+        .expect_err("it fails");
+        assert_eq!(error.to_string(), "the disk is full");
+        let said = said.lock().expect("lock");
+        assert!(said.contains(&Said::Line("other".to_string())), "{said:?}");
+        assert!(
+            said.iter().any(|s| matches!(s, Said::Progress(_))),
+            "{said:?}"
         );
     }
 
@@ -1360,8 +2010,14 @@ mod tests {
      "download_bytes": 1000, "advisories_old": 1, "advisories_new": 0},
     {"source": "#zoidberg@core/gcc:libgcc", "name": "gcc",
      "sub_package": "libgcc", "from_version": "16.2", "to_version": "16.3",
+     "download_bytes": 20, "advisories_old": 0, "advisories_new": 0},
+    {"source": "#zoidberg@main/krita:data", "name": "krita",
+     "sub_package": "data", "from_version": "6.1", "to_version": "6.1",
+     "from_revision": "1", "to_revision": "2",
      "download_bytes": 20, "advisories_old": 0, "advisories_new": 0}
-  ]
+  ],
+  "skipped": ["#gone@main/x (no such registry)"],
+  "error": "okular needs qt 7"
 }
 "##;
         let updates = parse_updates(
@@ -1370,13 +2026,24 @@ mod tests {
             crate::testing::catalogue().all()
         )
         .expect("updates");
-        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            updates.unchecked,
+            [
+                "#gone@main/x (no such registry)",
+                "Updating everything does not work now: okular needs qt 7"
+            ]
+        );
+        let updates = updates.updates;
+        assert_eq!(updates.len(), 3);
         let okular = updates.first().expect("okular");
         assert_eq!(okular.title, "Okular");
         assert!(okular.security);
         let gcc = updates.get(1).expect("gcc");
         assert_eq!(gcc.title, "gcc (libgcc)");
         assert!(!gcc.security);
+        let krita = updates.get(2).expect("krita");
+        assert_eq!(krita.title, "Krita (data)");
+        assert_eq!([&krita.from, &krita.to], ["6.1-1", "6.1-2"]);
         assert!(parse_updates("", Scope::User, &[]).is_err());
     }
 
@@ -1399,10 +2066,14 @@ mod tests {
     fn a_failing_command_says_why() {
         let argv = ["sh", "-c", "echo one; echo 'Error: broken' >&2; exit 3"]
             .map(String::from);
-        let lines = std::sync::Mutex::new(Vec::new());
-        let error = run_command(&argv, None, &|line| {
-            lines.lock().expect("lock").push(line);
-        })
+        let lines = Mutex::new(Vec::new());
+        let error = run_command(
+            &argv,
+            None,
+            Way::Printing,
+            &Stopper::default(),
+            &|line| lines.lock().expect("lock").push(line)
+        )
         .expect_err("it fails");
         assert_eq!(error.to_string(), "broken");
         assert_eq!(lines.lock().expect("lock").len(), 2);

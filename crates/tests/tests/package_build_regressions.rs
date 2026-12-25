@@ -1,6 +1,7 @@
 //! Regression tests for `zoi package build` and `bundle`: the build type the
 //! two stages use, which local files a bundle takes, how often `prepare()` and
-//! `build()` run, ownership recorded with `zchown`, and output directories.
+//! `build()` run, what is recorded with `zchown` and `zsetcap`, output
+//! directories, and that a build can be repeated.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ fn build_args(
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
         keep_zsa: false,
+        offline_build: false,
         secret: Vec::new()
     }
 }
@@ -328,7 +330,7 @@ zchown("${usrroot}/etc/t6.conf", "nobody-such-user", "wheel")
     .exec()
     .expect("ops");
 
-    let ownership = zoi::pkg::package::build::process_build_operations(
+    let attributes = zoi::pkg::package::build::process_build_operations(
         &lua,
         "",
         build.path().to_str().expect("utf-8"),
@@ -338,7 +340,7 @@ zchown("${usrroot}/etc/t6.conf", "nobody-such-user", "wheel")
     )
     .expect("staging must not chown");
     assert_eq!(
-        ownership.get("usrroot/etc/t6.conf"),
+        attributes.owners.get("usrroot/etc/t6.conf"),
         Some(&("nobody-such-user".to_string(), "wheel".to_string()))
     );
 
@@ -346,13 +348,16 @@ zchown("${usrroot}/etc/t6.conf", "nobody-such-user", "wheel")
     fs::create_dir_all(&pool_dir).expect("mkdir");
     let mut pool = std::collections::BTreeMap::new();
     let mut mapping = zoi::pkg::types::ScopeMapping::default();
-    zoi_package::pool::pool_files_with_owners(
+    zoi_package::pool::pool_files_with(
         &staging,
         &pool_dir,
         &mut pool,
         &mut mapping,
-        false,
-        &ownership
+        &zoi_package::pool::PoolOptions {
+            fakeroot: false,
+            attributes: &attributes,
+            latest_mtime: None
+        }
     )
     .expect("pool");
     let owner_of = |dest: &str| {
@@ -424,4 +429,419 @@ function test() return SYSTEM.OS ~= "current" end
     );
     zoi::pkg::package::test::run(&build_args(&pkg_lua, None))
         .expect("package test");
+}
+
+/// A file `zcp` cannot copy fails the build: it used to be left out of the
+/// package without a word.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_in_a_copied_directory_fails_the_build() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let dir = tmp.path().join("t9");
+    let pkg_lua = write_recipe(
+        &dir,
+        "t9",
+        r#"types = { "source" },"#,
+        r#"
+function prepare()
+  cmd("mkdir tree && echo a > tree/a && echo b > tree/b && chmod 0 tree/b",
+      { check = true })
+end
+function package() zcp("tree", "${pkgstore}/tree") end"#
+    );
+    // Root reads it anyway.
+    let probe = tmp.path().join("probe");
+    fs::write(&probe, "x").expect("probe");
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o0))
+        .expect("chmod");
+    if fs::read(&probe).is_ok() {
+        println!("Skipping: running as root");
+        return;
+    }
+    let mut args = build_args(&pkg_lua, Some(tmp.path().join("out")));
+    args.no_zsa = true;
+    assert!(zoi::cmd::package::build::run(args).is_err());
+}
+
+/// Every platform is built from a bundle with its own sources, and
+/// `--keep-zsa` keeps each of them.
+#[test]
+fn every_platform_gets_its_own_bundle() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let pkg_lua = write_recipe(
+        &tmp.path().join("t10"),
+        "t10",
+        r#"types = { "source" },"#,
+        r#"
+function prepare()
+  cmd("echo " .. SYSTEM.ARCH .. " > arch.txt", { check = true })
+end
+function package()
+  local arch = cmd("cat arch.txt", { check = true })
+  if arch ~= SYSTEM.ARCH then error("prepared for " .. arch) end
+  zcp("arch.txt", "${pkgstore}/arch.txt")
+end"#
+    );
+    let out = tmp.path().join("out");
+    let mut args = build_args(&pkg_lua, Some(out.clone()));
+    args.platform = vec!["linux-amd64".to_string(), "linux-arm64".to_string()];
+    args.keep_zsa = true;
+    zoi::cmd::package::build::run(args).expect("build both platforms");
+    for platform in ["linux-amd64", "linux-arm64"] {
+        for extension in ["zpa", "zsa"] {
+            let name = format!("t10-2.5.0-1-{platform}.{extension}");
+            assert!(out.join(&name).exists(), "{name}");
+        }
+    }
+}
+
+/// The detached signature of the archive a build replaces is removed: it
+/// does not match the new one.
+#[test]
+fn an_unsigned_rebuild_removes_the_old_signature() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let dir = tmp.path().join("t11");
+    let pkg_lua = write_recipe(
+        &dir,
+        "t11",
+        r#"types = { "source" },"#,
+        r#"function package() zcp("asset.txt", "${pkgstore}/asset.txt") end"#
+    );
+    fs::write(dir.join("asset.txt"), "asset").expect("asset");
+    let out = tmp.path().join("out");
+    fs::create_dir_all(&out).expect("mkdir out");
+    let archive = out.join(format!("t11-2.5.0-1-{}.zpa", platform()));
+    let signature = PathBuf::from(format!("{}.sig", archive.display()));
+    fs::write(&signature, "old").expect("old signature");
+    zoi::cmd::package::build::run(build_args(&pkg_lua, Some(out)))
+        .expect("build");
+    assert!(archive.exists());
+    assert!(!signature.exists());
+}
+
+/// A backslash is an ordinary character in a Unix file name (systemd units
+/// have them), not a path separator.
+#[cfg(unix)]
+#[test]
+fn backslashes_in_file_names_are_kept() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let dir = tmp.path().join("t12");
+    let pkg_lua = write_recipe(
+        &dir,
+        "t12",
+        r#"types = { "source" },"#,
+        r#"function package() zcp("units", "${pkgstore}/units") end"#
+    );
+    let unit = r"dev-disk-by\x2dlabel-swap.swap";
+    fs::create_dir_all(dir.join("units")).expect("mkdir units");
+    fs::write(dir.join("units").join(unit), "[Swap]").expect("unit");
+    let out = tmp.path().join("out");
+    zoi::cmd::package::build::run(build_args(&pkg_lua, Some(out.clone())))
+        .expect("build");
+    let archive = out.join(format!("t12-2.5.0-1-{}.zpa", platform()));
+    let files = listed_files(&archive);
+    assert!(
+        files.contains(&format!("${{pkgstore}}/units/{unit}")),
+        "{files}"
+    );
+}
+
+/// The pooled `manifest.json` of `archive`.
+fn read_manifest(archive: &Path) -> serde_json::Value {
+    let file = fs::File::open(archive).expect("open the archive");
+    let mut archive = tar::Archive::new(
+        zstd::stream::read::Decoder::new(file).expect("zstd")
+    );
+    let entry = archive
+        .entries()
+        .expect("entries")
+        .map(|entry| entry.expect("entry"))
+        .find(|entry| {
+            entry
+                .path()
+                .is_ok_and(|path| path == Path::new("manifest.json"))
+        })
+        .expect("manifest.json");
+    serde_json::from_reader(entry).expect("manifest")
+}
+
+/// The files of the whole package that the manifest `manifest` maps in
+/// `scope`.
+fn mapped_files(
+    manifest: &serde_json::Value,
+    scope: &str
+) -> Vec<serde_json::Value> {
+    manifest
+        .get("mappings")
+        .and_then(|mappings| mappings.get(""))
+        .and_then(|mapping| mapping.get("scopes"))
+        .and_then(|scopes| scopes.get(scope))
+        .and_then(|mapping| mapping.get("files"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Building twice gives the same archive, byte for byte: neither the time,
+/// nor the order the file system lists files in, nor the name of a temporary
+/// directory gets into it.
+#[cfg(unix)]
+#[test]
+fn building_twice_gives_the_same_archive() {
+    /// 1 January 2023, the date of the newest source.
+    const SOURCES: u64 = 1_672_531_200;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    ctx.remove_env_var("SOURCE_DATE_EPOCH");
+    let pkg_lua = write_recipe(
+        &tmp.path().join("t12"),
+        "t12",
+        r#"types = { "source" }, scopes = { "user", "system" },"#,
+        r#"
+function prepare()
+  cmd("echo a > old.c && touch -d 2020-01-01T00:00:00Z old.c", { check = true })
+  cmd("echo b > new.c && touch -d 2023-01-01T00:00:00Z new.c", { check = true })
+end
+function build()
+  cmd("mkdir -p out && pwd > out/where", { check = true })
+  cmd("echo $SOURCE_DATE_EPOCH > out/date", { check = true })
+  cmd("for i in 9 3 7 1 5; do echo $i > out/file$i; done", { check = true })
+end
+function package()
+  zcp("out", "${pkgstore}/share")
+  zln("file1", "${pkgstore}/share/link")
+  cmd("mkdir -p $STAGING_DIR/usrroot/etc && pwd > $STAGING_DIR/usrroot/etc/x",
+      { check = true })
+end"#
+    );
+    let name = format!("t12-2.5.0-1-{}.zpa", platform());
+    for no_zsa in [false, true] {
+        let mut archives = Vec::new();
+        for run in ["first", "second"] {
+            let out = tmp.path().join(format!("{run}-{no_zsa}"));
+            let mut args = build_args(&pkg_lua, Some(out.clone()));
+            args.no_zsa = no_zsa;
+            zoi::cmd::package::build::run(args).expect("build");
+            archives.push(out.join(&name));
+            // Archives record whole seconds.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        let [first, second] = archives.as_slice() else {
+            panic!("two archives");
+        };
+        assert_eq!(
+            read_manifest(first),
+            read_manifest(second),
+            "no_zsa: {no_zsa}"
+        );
+        assert!(
+            fs::read(first).expect("first")
+                == fs::read(second).expect("second"),
+            "the archives differ (no_zsa: {no_zsa})"
+        );
+
+        let manifest = read_manifest(first);
+        assert_eq!(
+            manifest
+                .get("source_date_epoch")
+                .and_then(serde_json::Value::as_u64),
+            Some(SOURCES)
+        );
+        let files = mapped_files(&manifest, "system");
+        assert_eq!(files.len(), 8, "{files:?}");
+        for file in &files {
+            assert_eq!(
+                file.get("mtime").and_then(serde_json::Value::as_u64),
+                Some(SOURCES),
+                "{file}"
+            );
+        }
+    }
+
+    // The user's date wins.
+    ctx.set_env_var("SOURCE_DATE_EPOCH", "1600000000");
+    let out = tmp.path().join("dated");
+    zoi::cmd::package::build::run(build_args(&pkg_lua, Some(out.clone())))
+        .expect("build");
+    assert_eq!(
+        read_manifest(&out.join(&name))
+            .get("source_date_epoch")
+            .and_then(serde_json::Value::as_u64),
+        Some(1_600_000_000)
+    );
+    ctx.set_env_var("SOURCE_DATE_EPOCH", "yesterday");
+    assert!(
+        zoi::cmd::package::build::run(build_args(&pkg_lua, Some(out))).is_err()
+    );
+}
+
+/// Scopes that stage the same files share the work, and one that stages
+/// others keeps its own.
+#[test]
+fn every_scope_gets_the_files_it_stages() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let dir = tmp.path().join("t13");
+    let pkg_lua = write_recipe(
+        &dir,
+        "t13",
+        r#"types = { "source" }, scopes = { "user", "system", "project" },"#,
+        r#"
+function package()
+  zcp("tool", "${pkgstore}/bin/tool")
+  if ZOI.scope == "system" then
+    zcp("tool.conf", "${usrroot}/etc/tool.conf")
+  end
+end"#
+    );
+    fs::write(dir.join("tool"), "tool").expect("tool");
+    fs::write(dir.join("tool.conf"), "conf").expect("tool.conf");
+    let out = tmp.path().join("out");
+    zoi::cmd::package::build::run(build_args(&pkg_lua, Some(out.clone())))
+        .expect("build");
+    let manifest =
+        read_manifest(&out.join(format!("t13-2.5.0-1-{}.zpa", platform())));
+    let dests = |scope: &str| {
+        mapped_files(&manifest, scope)
+            .iter()
+            .filter_map(|file| file.get("dest")?.as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(dests("user"), ["${pkgstore}/bin/tool"]);
+    assert_eq!(dests("project"), dests("user"));
+    assert_eq!(
+        dests("system"),
+        ["${pkgstore}/bin/tool", "${usrroot}/etc/tool.conf"]
+    );
+}
+
+/// `zsetcap` records capabilities for the installer, and refuses what the
+/// kernel could not keep.
+#[test]
+fn zsetcap_is_recorded_and_checked() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let build = |name: &str, call: &str| {
+        let dir = tmp.path().join(name);
+        let pkg_lua = write_recipe(
+            &dir,
+            name,
+            r#"types = { "source" }, scopes = { "system" },"#,
+            &format!(
+                r#"
+function package()
+  zcp("ping", "${{usrroot}}/usr/bin/ping")
+  zln("ping", "${{usrroot}}/usr/bin/ping6")
+  {call}
+end"#
+            )
+        );
+        fs::write(dir.join("ping"), "ping").expect("ping");
+        let out = dir.join("out");
+        zoi::cmd::package::build::run(build_args(&pkg_lua, Some(out.clone())))
+            .map(|()| {
+                let archive =
+                    out.join(format!("{name}-2.5.0-1-{}.zpa", platform()));
+                mapped_files(&read_manifest(&archive), "system")
+            })
+    };
+
+    let files = build(
+        "t14",
+        r#"zsetcap("${usrroot}/usr/bin/ping", "CAP_NET_RAW+ep")"#
+    )
+    .expect("build");
+    let recorded: Vec<_> = files
+        .iter()
+        .map(|file| file.get("capabilities").and_then(|c| c.as_str()))
+        .collect();
+    assert_eq!(recorded, [Some("cap_net_raw=ep")]);
+
+    // Archives without them stay as they were.
+    let files = build("t15", "").expect("build");
+    assert!(files.iter().all(|file| file.get("capabilities").is_none()));
+
+    for (name, call) in [
+        (
+            "t16",
+            r#"zsetcap("${usrroot}/usr/bin/ping", "cap_ping=ep")"#
+        ),
+        ("t17", r#"zsetcap("${usrroot}/usr/bin", "cap_net_raw=ep")"#),
+        (
+            "t18",
+            r#"zsetcap("${usrroot}/usr/bin/ping6", "cap_net_raw=ep")"#
+        ),
+        (
+            "t19",
+            r#"zsetcap("${usrroot}/usr/bin/none", "cap_net_raw=ep")"#
+        )
+    ] {
+        assert!(build(name, call).is_err(), "{call}");
+    }
+}
+
+/// `zoi package lint` on an archive as built, from its command line to the
+/// verdict a registry's CI goes by.
+#[test]
+fn a_built_archive_is_linted() {
+    use clap::Parser;
+    use zoi::cmd::package::lint::{LintCommand, check};
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let dir = tmp.path().join("t20");
+    let pkg_lua = write_recipe(
+        &dir,
+        "t20",
+        r#"types = { "source" }, scopes = { "system" },"#,
+        r#"
+function package()
+  zcp("tool.la", "${usrroot}/usr/lib/libtool.la")
+  zcp("tool.la", "${usrroot}/usr/share/licenses/t20/LICENSE")
+end"#
+    );
+    fs::write(dir.join("tool.la"), "x").expect("tool.la");
+    let out = tmp.path().join("out");
+    zoi::cmd::package::build::run(build_args(&pkg_lua, Some(out.clone())))
+        .expect("build");
+    let archive = out.join(format!("t20-2.5.0-1-{}.zpa", platform()));
+    let archive = archive.to_str().expect("UTF-8");
+    let recipe = pkg_lua.to_str().expect("UTF-8");
+    let passes = |options: &[&str]| {
+        let mut args = vec!["lint", archive, "--recipe", recipe];
+        args.extend(options);
+        check(&LintCommand::try_parse_from(args).expect("arguments"))
+            .expect("lint")
+    };
+    // The libtool archive is a warning.
+    assert!(passes(&[]));
+    assert!(!passes(&["--strict"]));
+    assert!(passes(&["--strict", "--ignore", "libtool-archive"]));
+
+    let missing = out.join("missing.zpa");
+    assert!(
+        check(
+            &LintCommand::try_parse_from([
+                "lint",
+                missing.to_str().expect("UTF-8")
+            ])
+            .expect("arguments")
+        )
+        .is_err()
+    );
 }

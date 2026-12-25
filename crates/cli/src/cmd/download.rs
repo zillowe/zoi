@@ -1,11 +1,14 @@
 //! Implementation of the `download` command for downloading package archives.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use zoi_core::cache;
-use zoi_install::resolver::resolve_dependency_graph;
+use zoi_install::resolver::{
+    DependencyGraph, InstallNode, resolve_dependency_graph
+};
 use zoi_install::util;
 
 /// Type of download to perform.
@@ -17,8 +20,22 @@ pub enum DownloadType {
     Source
 }
 
+/// The packages of `graph` that were asked for, in the order of their IDs:
+/// a split package stands for all its main sub-packages.
+fn requested_nodes(graph: &DependencyGraph) -> Vec<&InstallNode> {
+    let mut nodes: Vec<(&String, &InstallNode)> = graph
+        .nodes
+        .iter()
+        .filter(|(_, node)| {
+            matches!(node.reason, zoi_core::types::InstallReason::Direct)
+        })
+        .collect();
+    nodes.sort_by_key(|(id, _)| *id);
+    nodes.into_iter().map(|(_, node)| node).collect()
+}
+
 /// Downloads one package's archive or source bundle (`zoi download`
-/// without `--deps`).
+/// without `--deps`): those of all its main sub-packages if it is split.
 ///
 /// # Errors
 ///
@@ -26,7 +43,8 @@ pub enum DownloadType {
 /// - The package cannot be resolved.
 /// - The requested download type (Archive or Source) is not available for the
 ///   package.
-/// - The download fails or file system operations fail.
+/// - The download fails, does not match its checksum, or file system operations
+///   fail.
 pub fn run_one(
     package_source: &str,
     download_type: DownloadType,
@@ -52,44 +70,12 @@ pub fn run_one(
     if graph.nodes.is_empty() {
         return Err(anyhow!("Could not resolve package '{package_source}'"));
     }
-
-    // Find the direct package node
-    let node = graph
-        .nodes
-        .values()
-        .find(|n| matches!(n.reason, zoi_core::types::InstallReason::Direct))
-        .ok_or_else(|| {
-            anyhow!("Could not find target package in resolution graph")
-        })?;
-
-    println!(
-        "{} Resolved to {} v{}",
-        "::".bold().green(),
-        node.pkg.name.cyan(),
-        node.version.yellow()
-    );
-
-    let info = if download_type == DownloadType::Source {
-        util::find_source_bundle_info(node)?.ok_or_else(|| {
-            anyhow!(
-                "No source bundle (.zsa) information found for this package \
-                 in the registry."
-            )
-        })?
-    } else {
-        util::find_prebuilt_info(node)?.ok_or_else(|| {
-            anyhow!(
-                "No pre-built archive (.zpa) information found for this \
-                 package in the registry."
-            )
-        })?
-    };
-
-    let filename = info
-        .final_url
-        .split('/')
-        .next_back()
-        .unwrap_or("package.archive");
+    let nodes = requested_nodes(&graph);
+    if nodes.is_empty() {
+        return Err(anyhow!(
+            "Could not find target package in resolution graph"
+        ));
+    }
 
     let to_cache = output_dir.is_none();
     let dest_dir = match output_dir {
@@ -99,6 +85,57 @@ pub fn run_one(
     std::fs::create_dir_all(&dest_dir).map_err(|e| {
         anyhow::anyhow!("Cannot create '{}': {e}", dest_dir.display())
     })?;
+
+    // Sub-packages share one source bundle.
+    let mut urls = HashSet::new();
+    for node in nodes {
+        println!(
+            "{} Resolved to {} v{}",
+            "::".bold().green(),
+            zoi_install::compat::display_name(node).cyan(),
+            node.version.yellow()
+        );
+        let info = if download_type == DownloadType::Source {
+            util::find_source_bundle_info(node)?.ok_or_else(|| {
+                anyhow!(
+                    "No source bundle (.zsa) information found for this \
+                     package in the registry."
+                )
+            })?
+        } else {
+            util::find_prebuilt_info(node)?.ok_or_else(|| {
+                anyhow!(
+                    "No pre-built archive (.zpa) information found for this \
+                     package in the registry."
+                )
+            })?
+        };
+        if urls.insert(info.final_url.clone()) {
+            download_file(node, &info, &dest_dir, to_cache)?;
+        }
+    }
+    Ok(())
+}
+
+/// Downloads the file at `info`, of the package `node`, into `dest_dir`
+/// (the archive cache with `to_cache`), once it matches its published
+/// checksum.
+///
+/// # Errors
+///
+/// Returns an error if the file or its checksum cannot be downloaded, they
+/// do not match, or the file cannot be written.
+fn download_file(
+    node: &InstallNode,
+    info: &zoi_core::types::PrebuiltInfo,
+    dest_dir: &Path,
+    to_cache: bool
+) -> Result<()> {
+    let filename = info
+        .final_url
+        .split('/')
+        .next_back()
+        .unwrap_or("package.archive");
     let dest_path = dest_dir.join(filename);
 
     // The archive cache already holding it is what a download is for (an
@@ -130,33 +167,42 @@ pub fn run_one(
         ));
     }
 
+    let hash = info
+        .hash_url
+        .as_ref()
+        .map(|url| util::get_expected_hash(url, Some(filename)))
+        .transpose()?;
+
     // Into `<file>.part`, renamed once complete, as `zoi install` downloads:
     // an interrupted download is resumed next time instead of being taken
     // for the finished file, and the two share the partial file in the
     // cache.
     let part_path = dest_dir.join(format!("{filename}.part"));
-    let mut last_error = None;
-    for url in util::archive_candidate_urls(&info) {
-        match util::download_file_with_progress(
-            &url,
-            &part_path,
-            None,
-            (down_size > 0).then_some(down_size)
-        ) {
-            Ok(()) => {
-                last_error = None;
-                break;
-            }
-            Err(e) => {
-                eprintln!("{} {e}", "Warning:".yellow());
-                last_error = Some(e);
-            }
+    let resumed = part_path.exists();
+    fetch(info, filename, &part_path, down_size)?;
+    if let Some(hash) = &hash {
+        let mut matches = check_part(&part_path, hash)?;
+        if !matches && resumed {
+            // The part left by an earlier attempt can be of another build.
+            println!(
+                "{} Downloading {filename} again from the start.",
+                "::".bold().yellow()
+            );
+            fetch(info, filename, &part_path, down_size)?;
+            matches = check_part(&part_path, hash)?;
         }
-    }
-    if let Some(e) = last_error {
-        return Err(e.context(format!(
-            "Could not download '{filename}' from any source"
-        )));
+        if !matches {
+            return Err(anyhow!(
+                "'{filename}' does not match its published checksum. The \
+                 registry may be publishing a new build: try again later."
+            ));
+        }
+    } else {
+        eprintln!(
+            "{} The registry publishes no checksum for {filename}, so it was \
+             not checked.",
+            "Warning:".yellow()
+        );
     }
     std::fs::rename(&part_path, &dest_path).map_err(|e| {
         anyhow!("Cannot move the download to '{}': {e}", dest_path.display())
@@ -169,6 +215,54 @@ pub fn run_one(
     );
 
     Ok(())
+}
+
+/// Whether the finished download at `part_path` matches `hash`. One that
+/// does not is deleted, so that no later download goes on from it.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or deleted.
+fn check_part(part_path: &Path, hash: &str) -> Result<bool> {
+    let matches = util::verify_file_hash(part_path, hash, None)?;
+    if !matches {
+        std::fs::remove_file(part_path)?;
+    }
+    Ok(matches)
+}
+
+/// Downloads `filename` to `part_path` from the first of its sources that
+/// works; `size` is its size if known, else 0.
+///
+/// # Errors
+///
+/// Returns an error if none of them works.
+fn fetch(
+    info: &zoi_core::types::PrebuiltInfo,
+    filename: &str,
+    part_path: &Path,
+    size: u64
+) -> Result<()> {
+    let mut last_error = None;
+    for url in util::archive_candidate_urls(info) {
+        match util::download_file_with_progress(
+            &url,
+            part_path,
+            None,
+            (size > 0).then_some(size)
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("{} {e}", "Warning:".yellow());
+                last_error = Some(e);
+            }
+        }
+    }
+    let message = format!("Could not download '{filename}' from any source");
+    Err(match last_error {
+        Some(e) => e.context(message),
+        None => anyhow!(message)
+    })
 }
 
 /// What `zoi download --deps` resolves and where it puts the archives.
@@ -478,5 +572,67 @@ mod tests {
         })
         .expect_err("cross-platform");
         assert!(error.to_string().contains("not supported yet"), "{error}");
+    }
+
+    /// A graph node for sub-package `sub` with `reason`.
+    fn node(sub: &str, reason: zoi_core::types::InstallReason) -> InstallNode {
+        InstallNode {
+            pkg: zoi_core::types::Package::default(),
+            version: "1.0.0".to_string(),
+            revision: "1".to_string(),
+            sub_package: Some(sub.to_string()),
+            repo_type: "official".to_string(),
+            description: String::new(),
+            reason,
+            source: "test".to_string(),
+            registry_handle: "local".to_string(),
+            chosen_options: Vec::new(),
+            chosen_optionals: Vec::new(),
+            dependencies: Vec::new(),
+            git_sha: None
+        }
+    }
+
+    #[test]
+    fn every_requested_part_of_a_split_package_is_downloaded() {
+        use zoi_core::types::InstallReason;
+
+        let mut graph = DependencyGraph::new();
+        for sub in ["tools", "libs", "bin"] {
+            graph.nodes.insert(
+                format!("split:{sub}"),
+                node(sub, InstallReason::Direct)
+            );
+        }
+        graph.nodes.insert(
+            "dep".to_string(),
+            node(
+                "dep",
+                InstallReason::Dependency {
+                    parent: "split".to_string()
+                }
+            )
+        );
+        let subs: Vec<Option<&str>> = requested_nodes(&graph)
+            .into_iter()
+            .map(|node| node.sub_package.as_deref())
+            .collect();
+        assert_eq!(subs, [Some("bin"), Some("libs"), Some("tools")]);
+    }
+
+    #[test]
+    fn a_download_that_does_not_match_its_checksum_is_deleted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("a.zpa.part");
+        std::fs::write(&part, "hello").expect("write");
+        // SHA-256 of "hello".
+        let hash =
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(check_part(&part, hash).expect("check"));
+        assert!(part.exists());
+
+        std::fs::write(&part, "other").expect("write");
+        assert!(!check_part(&part, hash).expect("check"));
+        assert!(!part.exists());
     }
 }

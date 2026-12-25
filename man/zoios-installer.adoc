@@ -13,6 +13,8 @@ zoios-installer - install a ZoiOS distribution from its live system
 
 *zoios-installer* *--config* _FILE|URL_ [*--creds* _FILE|URL_] *--silent*
 
+*zoios-installer* *--config* _FILE|URL_ [*--creds* _FILE|URL_] *--check* [*--bios*]
+
 *zoios-installer* *--list-disks*
 
 == Description
@@ -34,7 +36,9 @@ menu with the answers given.
 The menu shows every
 choice: keyboard layout, locale, disk layout and encryption, swap,
 bootloader, host name, root password, users, profile, network, extra
-packages, time zone, network time and firmware. *Save configuration* writes
+packages, time zone, network time and firmware. Choosing a user in the list
+of users changes its password, full name, sudo, groups or SSH keys, or
+removes it. *Save configuration* writes
 the answers to files that *--config* and *--creds* read back.
 
 Nothing is written to a disk until *Install* is confirmed. *Install* first
@@ -72,8 +76,10 @@ _/mnt_, an installation:
   (UEFI) or a 1 MiB BIOS boot partition (GRUB on BIOS), then _/_, then
   _/home_ when it is separate. _/_ (and _/home_) can be LUKS2 volumes. The
   filesystem is ext4, btrfs (with subvolumes for _/_, _/home_,
-  _/var/log_, _/var/cache_ and _/.snapshots_, compressed with zstd unless
-  turned off, laid out for Zoi's snapshots of _/_), XFS,
+  _/var/log_, _/var/cache_ and _/.snapshots_, and, since Zoi 1.40.0, for
+  _/srv_, _/root_, _/var/lib/machines_, _/var/lib/containers_ and
+  _/var/lib/libvirt/images_, which Zoi's snapshots of _/_ leave out;
+  compressed with zstd unless turned off), XFS,
   F2FS, ZFS (a pool named *zoios* with the datasets *root*, *home*, *log*
   and *cache*) or Stratis (a pool named *zoios* with the XFS filesystems
   *root* and *home*). The last two are since Zoi 1.40.0, are first installed
@@ -84,7 +90,8 @@ _/mnt_, an installation:
   shrunk first to make room (*shrink*), its filesystem before the partition;
   a hibernated or damaged Windows, and a hibernated Linux, are refused, as
   is a second system of the same distribution on the disk. The disk's EFI system partition is shared: as
-  _/boot_ when it has 1 GiB free, else at _/efi_ beside a new 1 GiB XBOOTLDR
+  _/boot_ when it has 1 GiB free and holds no other system's kernels, else at
+  _/efi_ beside a new 1 GiB XBOOTLDR
   _/boot_ (systemd-boot, Limine), or at _/boot/efi_ with _/boot_ on the
   root filesystem (GRUB). Limine is refused when another system on the ESP
   already starts with it, and systemd-boot when it would need a second
@@ -98,14 +105,18 @@ _/mnt_, an installation:
   filesystems partitioned and mounted at the target beforehand are used as
   they are. A swap file is _/swapfile_, or on btrfs
   _/swap/swapfile_ in an _@swap_ subvolume that snapshots leave out (on a
-  pre-mounted btrfs, mount such a subvolume at _/mnt/swap_ first).
+  pre-mounted btrfs, mount such a subvolume at _/mnt/swap_ first); _/_ has to
+  have room for it and 8 GiB more. A pre-mounted EFI system partition is
+  recognized by its type: for systemd-boot and Limine at _/boot_, or at _/efi_
+  with a FAT "Linux extended boot" partition at _/boot_.
 . Writes the new system's _/etc/zoi/system.lua_ from the answers (mode
   0600: it holds password hashes), with *kernel_params* naming the root
   filesystem and the LUKS volumes to unlock, plus what packages do not
   provide: the sudoers rule for *wheel*, the zram-generator configuration,
   systemd-networkd files, and the Wi-Fi networks iwd knows on the live
   system. The configuration is kept as
-  _/etc/zoios-installer/zoios-install.json_ in the new system.
+  _/etc/zoios-installer/zoios-install.json_ in the new system (mode 0600: its
+  commands may hold secrets).
 . Runs *zoi system distro build* into the target.
 . Generates the initramfs and installs the bootloader from inside the new
   system: systemd-boot (UEFI only; the ESP is _/boot_), GRUB (BIOS, or UEFI
@@ -113,7 +124,12 @@ _/mnt_, an installation:
 
 Unless another is chosen, the bootloader is the profile's (Limine for
 Parlex's desktops), else systemd-boot on UEFI and GRUB on BIOS. An encrypted disk needs systemd-boot or Limine.
-When the installation fails, the target is left mounted to look at.
+When the installation fails, the target is left mounted to look at. Since Zoi
+1.40.0 *zoios-installer* then offers to go back to the menu with the answers
+kept: it unmounts the target, closes the LUKS volumes, volume groups, arrays
+and pools that it opened, and deletes the partitions that it added beside other
+systems, so the installation can start again. What a disk held before it was
+erased does not come back. Commands of the configuration run again.
 
 == Options
 
@@ -136,7 +152,22 @@ When the installation fails, the target is left mounted to look at.
 
 *--silent*::
   Install the *--config* and *--creds* without asking anything (requires
-  *--config*). An incomplete configuration is an error.
+  *--config*). An incomplete configuration is an error, and so is an
+  encrypted *--creds* file without its password. The computer then restarts
+  or turns off when the configuration has *after*; otherwise the new system
+  stays mounted.
+
+*--check*::
+  Check the *--config* and *--creds*, show the review and what is wrong with
+  them, and exit: *0* when they can be installed, *1* when not. Nothing is
+  installed, root is not needed, and the disks of this machine are not looked
+  at, so an answer file can be checked anywhere. What depends on the machine
+  (whether the disk is there and large enough) is only checked when
+  installing; a time zone, locale or keyboard layout this system does not know
+  is a warning.
+
+*--bios*::
+  With *--check*: check for a computer that starts with BIOS instead of UEFI.
 
 *--updates* _FOLDER_::
   Update the installer first, from an offline package set with it and Zoi
@@ -196,10 +227,13 @@ When the installation fails, the target is left mounted to look at.
   thin LVM volumes), *network*, *profile*, *firmware*
   (*detect*, the default, *all* or *none*), *users*, *root_ssh_keys* (SSH public keys that
   may log in as root, with or without a root password), *packages*, *services*
-  (extra systemd units to enable), *registries* (extra registry URLs) and
+  (extra systemd units to enable; one that cannot be is a warning at the end
+  and in the log, not an error), *registries* (extra registry URLs) and
   *snapshots* (optional: *upgrades*, *auto*, *apply-only* or *off*, written
   as the *snapshots* setting of the new system's _/etc/zoi/config.yaml_ when
-  _/_ is btrfs with _/.snapshots_; unset keeps Zoi's default) and
+  _/_ is btrfs with _/.snapshots_; unset keeps Zoi's default; the
+  installation then ends with a snapshot of the new system, except with
+  *off*) and
   *offline_packages* (optional: install offline from this package set, an
   absolute path or `LABEL=<label>[/<folder>]`, see *Offline
   installation*), *drivers* (optional: a folder of firmware and kernel
@@ -229,10 +263,24 @@ When the installation fails, the target is left mounted to look at.
   *network_disks* (optional: iSCSI and NVMe over TCP disks to attach first, as
   `iscsi://[user@]host[:port]/target` and `nvme://host[:port]/subsystem`; the
   user's password is *network_disk_password* in the credentials),
-  *iscsi_initiator* (optional: the name iSCSI servers know the computer by) and
+  *iscsi_initiator* (optional: the name iSCSI servers know the computer by),
+  *after* (optional: *reboot* or *poweroff*, what the computer does after an
+  installation with *--silent*; the guided installers ask instead; not with
+  *recovery_key*, which nobody would see) and
   *autologin*
   (optional: the user a desktop logs in at every start; ignored with a
   profile that has no login screen).
++
+A setting that does not exist, such as a misspelled one, is an error, and so
+is a *version* newer than the installer knows. Before a disk is changed, the
+time zone, locale and keyboard layout are looked up on the live system. A
+service in *services* that no package has is a warning in the review and with
+*--check*, when the registries' file lists are available.
++
+Disks and partitions may be named by udev's links in _/dev/disk_ (since Zoi
+1.40.0). A saved configuration names them by the one in _/dev/disk/by-id_ when
+there is one, with the model and serial number, so that it never erases
+another disk; for another computer, put its disk in.
 +
 *disk* is `{"mode": "whole_disk", "device": "/dev/...", "filesystem":
 "ext4|btrfs|xfs|f2fs|zfs|stratis", "separate_home": false, "root_size_gib": 40,
@@ -258,9 +306,11 @@ and LVM on top as chosen; the new system gets _/etc/mdadm.conf_ and
 *rd.md.uuid=* for each array, as dracut assembles only those it is told
 about. *btrfs-raid1* (btrfs only, not with LVM) lets btrfs mirror data and
 metadata across the disks' root partitions, each its own LUKS volume when
-encrypted; *zfs-mirror* is the same for ZFS, and its only level. On BIOS, GRUB goes on every disk of the set; on UEFI only the
-first disk's EFI system partition is used, the others get an empty one to
-copy it to. *home_disk* erases another disk and puts _/home_ on it (one
+encrypted; *zfs-mirror* is the same for ZFS, and its only level. On BIOS, GRUB or
+Limine goes on every disk of the set. On UEFI each disk gets an EFI system
+partition: the first is used, and Zoi keeps the others the same (since Zoi
+1.40.0; *esp_copies* in the new system's *bootloader({...})*), except with
+*raid0*. *home_disk* erases another disk and puts _/home_ on it (one
 partition, the same filesystem and encryption; not with *separate_home*).
 *unlock* (with *encrypt*) is *passphrase* (the default), *tpm2* or *fido2*:
 *systemd-cryptenroll* enrolls this machine's TPM2 (sealed to PCR 7, the
@@ -288,8 +338,10 @@ Boot is left alone; offered, and chosen by default in the menu, when the
 firmware is in setup mode and the distribution has a *secureboot*
 feature): the new system's keys are made with *sbctl create-keys* and,
 when the firmware is in setup mode and *enroll* is true, enrolled with
-*sbctl enroll-keys* (*--microsoft* unless *microsoft* is false). The
-boot chain is then signed before it is installed: systemd-boot (which
+*sbctl enroll-keys* (*--microsoft* unless *microsoft* is false), once the
+signed bootloader is installed; firmware that refuses them does not stop the
+installation, which then says how to enroll them later. The
+boot chain is signed before it is installed: systemd-boot (which
 boots signed unified kernel images, *uki* is forced on), GRUB (built with
 *grub-mkstandalone* with its menu, chainloading the signed images, inside
 the signed image; no *grub-install*) or Limine (its configuration hashed
@@ -346,7 +398,9 @@ which it mounts for that unless it is mounted. FAT and exFAT keep no file
 permissions, so encrypting the credentials is suggested there.
 
 An installation needs a disk setup, a bootloader, and a root password, a
-user who may use sudo, or an SSH key of root and the SSH server.
+user who may use sudo and has a password (which *sudo* asks for), or an SSH
+key of root and the SSH server. A user cannot have the name of an account of
+the system itself, such as _mail_.
 
 == Automatic answers
 
@@ -362,7 +416,8 @@ Started without *--config*, the installers look for answers in two places:
 They fill in the menu, and nothing is installed before it is confirmed. With
 *zoios.silent* on the kernel command line, *zoios-installer* installs them as
 with *--silent*, after the same countdown. A stick alone never does. The
-graphical installer only fills them in.
+graphical installer only fills them in. With *zoios.silent*, nobody is asked for
+the password of an encrypted credentials file: use one that is not encrypted.
 
 == Extra drivers
 
@@ -401,7 +456,7 @@ System" partition (1 GiB when it holds the kernels, 512 MiB with GRUB),
 or the existing one kept, with a 1 GiB "Linux extended boot" partition
 for _/boot_ when it is too small (systemd-boot); on BIOS a 1 MiB "BIOS
 boot" partition; "Linux root (x86-64)" for _/_ (8 GiB or more); optionally
-"Linux home" and "Linux swap"; an unencrypted _/boot_ for GRUB beside an
+"Linux swap", and "Linux home" when _/_ is not encrypted; an unencrypted _/boot_ for GRUB beside an
 encrypted _/_; and, when other systems are on the disk, to use free space
 only and shrink Windows from Windows. It lists the cfdisk keys: *New*,
 *Type*, *Write* (typing "yes") and *Quit*.
@@ -419,7 +474,13 @@ cfdisk can be opened again. The layout is then checked: exactly one _/_;
 on UEFI the "EFI System" partition at _/boot_ (systemd-boot, Limine),
 _/efi_ (systemd-boot, Limine, with a "Linux extended boot" _/boot_) or _/boot/efi_
 (GRUB), FAT, with room for kernels at _/boot_, and never formatted while
-it holds other systems' loaders unless that is confirmed; a "BIOS boot"
+it holds other systems' loaders unless that is confirmed; when it is kept,
+nothing on it that another Linux on the disk starts with (its Limine, its
+kernels, or the files of a second system of the same distribution) would be
+replaced; room for a swap file; a warning for _/home_, _/var_,
+_/srv_ and a swap that is not formatted beside an encrypted _/_, as they are
+not encrypted (a swap that is formatted is: _/etc/crypttab_ gives it a new
+random key at each start); a "BIOS boot"
 partition for GRUB or Limine in BIOS mode; sizes; no partition used
 twice; and a warning for each filesystem a format erases. The review
 lists every partition as FORMAT, keep or unused, and typing the disk's
@@ -440,9 +501,10 @@ other systems' loaders.
 
 The *Install again over the one on a disk, and keep /home* disk mode
 replaces a system of the same distribution. The partition table is not
-changed. On btrfs the subvolumes _@_, _@log_, _@cache_, _@snapshots_ and
-_@swap_ are deleted, with everything in them, and made again; _@home_ and
-subvolumes of your own stay. With a separate _/home_ partition, _/_ is
+changed. On btrfs the subvolumes _@_, _@log_, _@cache_, _@snapshots_, _@roothome_
+and _@swap_ are deleted, with everything in them, and made again; _@home_,
+_@srv_, _@machines_, _@containers_, _@libvirt_ and subvolumes of your own
+stay. With a separate _/home_ partition, _/_ is
 formatted unless it is btrfs, and _/home_ is mounted as it is. Everything
 else on the old system is lost: packages, _/etc_, _/root_, _/var_ and its
 snapshots.
@@ -568,19 +630,23 @@ definition. Its keys:
 
 _/var/log/zoios-installer/install.log_::
   The installation log (in a temporary directory for a dry run or without
-  root), copied into the new system at the same path.
+  root), copied into the new system at the same path, readable by root only.
+  The configuration's own commands are in it by number, not by their text, as
+  they may hold a password; what they print to the terminal is not in it.
 
 _zoios-installer-SECONDS.log_::
   The report saved to a USB drive when an installation stopped and saving it
-  was chosen: the log, the kernel's warnings and the disks. It holds no
-  passwords.
+  was chosen: the log, the kernel's warnings and the disks. It holds
+  none of the passwords given to the installer, but it can hold what the
+  configuration's own commands print.
 
 _/etc/zoios-installer/distro.yaml_, _/usr/share/zoios-installer/distro.yaml_::
   Distribution definitions.
 
 == Exit status
 
-*0* when the installation (or dry run, or abort) finished, *1* on error.
+*0* when the installation (or dry run, or abort) finished, or *--check* found
+nothing wrong, *1* on error.
 
 == Examples
 
@@ -595,6 +661,10 @@ Show what an installation would do:
 Repeat a saved installation without questions:
 
   zoios-installer --config zoios-install.json --creds zoios-credentials.json --silent
+
+Check the same files without installing:
+
+  zoios-installer --config zoios-install.json --creds zoios-credentials.json --check
 
 == See also
 

@@ -5,18 +5,33 @@
 //! Either way Zoi drives the system's service manager for it: systemd or
 //! OpenRC on Linux, launchd on macOS and the service control manager on
 //! Windows. Nothing outside this module talks to a service manager for a
-//! package, so a new manager is added here alone.
+//! package, so a new manager is added here alone, in a module of its own.
+//!
+//! `zoi service` uses it as well, for these services and for any other the
+//! manager knows: [`find`] looks a name up, [`perform`] carries out an
+//! [`Action`], and [`statuses`], [`all`] and [`logs`] tell how things are.
 //!
 //! Installing a package sets its services up (enabling and starting them
 //! the first time when `run_at_load` is set, restarting running ones on an
-//! upgrade), and removing it stops and disables them before its files go.
+//! upgrade and dropping those the new version no longer has), and removing
+//! it stops and disables them before its files go.
 
-use std::fmt::Write as _;
+mod launchd;
+mod logfile;
+mod openrc;
+mod status;
+mod systemd;
+mod windows;
+
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, fs};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+pub use status::{AtBoot, LogLine, LogQuery, State, UnitStatus};
 
 use crate::types::{InstallManifest, Scope, Service};
 use crate::{sysroot, utils};
@@ -28,6 +43,10 @@ const SKIP_COMMANDS_VAR: &str = "ZOI_TEST_SKIP_SERVICE_COMMANDS";
 /// Forces the service manager (`systemd`, `openrc`, `launchd`, `windows`)
 /// instead of detecting it.
 const MANAGER_VAR: &str = "ZOI_SERVICE_MANAGER";
+
+/// Takes the service manager as the one that runs this system; for tests with
+/// a program in its place.
+const RUNS_VAR: &str = "ZOI_TEST_SERVICE_MANAGER_RUNS";
 
 /// A service manager Zoi can drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,44 +96,52 @@ impl Manager {
     /// Returns an error if `ZOI_SERVICE_MANAGER` names no known manager,
     /// or if no supported manager is found.
     pub fn detect() -> Result<Self> {
+        Self::find()?.ok_or_else(|| {
+            anyhow!(
+                "No supported service manager (systemd or OpenRC) found in {}",
+                sysroot::apply_sysroot("/").display()
+            )
+        })
+    }
+
+    /// [`Manager::detect`], with `None` for a system without one, as many
+    /// containers are.
+    fn find() -> Result<Option<Self>> {
         if let Ok(forced) = env::var(MANAGER_VAR) {
-            return Self::from_key(&forced).ok_or_else(|| {
+            return Self::from_key(&forced).map(Some).ok_or_else(|| {
                 anyhow!("{MANAGER_VAR}={forced} is not a known service manager")
             });
         }
-        match env::consts::OS {
-            "macos" => Ok(Self::Launchd),
-            "windows" => Ok(Self::Windows),
+        Ok(match env::consts::OS {
+            "macos" => Some(Self::Launchd),
+            "windows" => Some(Self::Windows),
             "linux" => {
                 let root = sysroot::apply_sysroot("/");
                 let live = sysroot::get_sysroot().is_none();
-                if live && Path::new("/run/systemd/system").is_dir() {
-                    return Ok(Self::Systemd);
-                }
-                if live && Path::new("/run/openrc").is_dir() {
-                    return Ok(Self::OpenRc);
-                }
                 let has = |paths: &[&str]| {
                     paths.iter().any(|p| root.join(p).exists())
                 };
-                if has(&["usr/lib/systemd/systemd", "lib/systemd/systemd"]) {
-                    return Ok(Self::Systemd);
-                }
-                if has(&[
+                if live && Path::new("/run/systemd/system").is_dir() {
+                    Some(Self::Systemd)
+                } else if live && Path::new("/run/openrc").is_dir() {
+                    Some(Self::OpenRc)
+                } else if has(&[
+                    "usr/lib/systemd/systemd",
+                    "lib/systemd/systemd"
+                ]) {
+                    Some(Self::Systemd)
+                } else if has(&[
                     "sbin/openrc-run",
                     "usr/sbin/openrc-run",
                     "usr/bin/openrc-run"
                 ]) {
-                    return Ok(Self::OpenRc);
+                    Some(Self::OpenRc)
+                } else {
+                    None
                 }
-                bail!(
-                    "No supported service manager (systemd or OpenRC) found \
-                     in {}",
-                    root.display()
-                )
             }
-            os => bail!("Service management is not supported on {os}")
-        }
+            _ => None
+        })
     }
 
     /// Whether the manager is running the system Zoi installs into, so
@@ -122,6 +149,9 @@ impl Manager {
     fn is_live(self) -> bool {
         if sysroot::get_sysroot().is_some() {
             return false;
+        }
+        if env::var_os(RUNS_VAR).is_some() {
+            return true;
         }
         match self {
             Self::Systemd => Path::new("/run/systemd/system").is_dir(),
@@ -131,25 +161,43 @@ impl Manager {
     }
 }
 
-/// An action on a package's services.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An action on services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
-    /// Start the services.
+    /// Start them.
     Start,
-    /// Stop the services.
+    /// Stop them.
     Stop,
-    /// Restart the services.
+    /// Stop and start them.
     Restart,
-    /// Show the services' status.
-    Status,
-    /// Enable the services at boot (or login) and start them.
+    /// Make them read their configuration again.
+    Reload,
+    /// Start them at boot (or login), and now.
     Enable,
-    /// Disable the services and stop them.
-    Disable
+    /// Start them at boot (or login), but not now.
+    EnableOnly,
+    /// No longer start them at boot, and stop them.
+    Disable,
+    /// No longer start them at boot, but leave them running.
+    DisableOnly,
+    /// Keep anything from starting them.
+    Block,
+    /// Undo a block.
+    Unblock
 }
 
-/// One service of a package.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Action {
+    /// Whether it works on a system whose service manager does not run.
+    const fn works_offline(self) -> bool {
+        matches!(
+            self,
+            Self::Enable | Self::EnableOnly | Self::Disable | Self::DisableOnly
+        )
+    }
+}
+
+/// One service, as its manager knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unit {
     /// The name the service manager knows it by (`sshd.service`, `sshd`,
     /// a launchd label, a Windows service name).
@@ -159,9 +207,29 @@ pub struct Unit {
     pub generated: bool
 }
 
-/// Where a package's services live: the manager, and how to reach it.
+/// The units a name stands for, with the package they come from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Services {
+    /// The units.
+    pub units: Vec<Unit>,
+    /// The package that declares them; `None` for units found by name.
+    pub manifest: Option<InstallManifest>
+}
+
+/// A unit file a package installs without declaring it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shipped {
+    /// The unit's name.
+    pub name: String,
+    /// Whether it can be enabled.
+    pub enableable: bool,
+    /// Whether it is a template, which only runs as an instance.
+    pub template: bool
+}
+
+/// Where services are: their manager, and how to reach it.
 #[derive(Debug, Clone)]
-struct Target {
+pub struct Target {
     /// The service manager.
     manager: Manager,
     /// Per-user services (user and project scope) instead of system ones.
@@ -172,14 +240,94 @@ struct Target {
 }
 
 impl Target {
-    /// The target for a package installed in `scope`.
-    fn for_scope(scope: Scope) -> Result<Self> {
+    /// The system's services, or (`user`) those of this user.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no supported service manager, or if Zoi
+    /// manages no services of users with it.
+    pub fn detect(user: bool) -> Result<Self> {
+        let target = Self::new(user)?;
+        // Its commands would act on the system's services.
+        if user && target.manager == Manager::OpenRc {
+            bail!(
+                "On OpenRC Zoi only manages the system's services, not those \
+                 of a user"
+            );
+        }
+        Ok(target)
+    }
+
+    /// [`Target::detect`], also for the services of a user where there are
+    /// none.
+    fn new(user: bool) -> Result<Self> {
         let manager = Manager::detect()?;
         Ok(Self {
             manager,
-            user: scope != Scope::System,
+            user,
             live: manager.is_live()
         })
+    }
+
+    /// The target for a package installed in `scope`.
+    fn for_scope(scope: Scope) -> Result<Self> {
+        Self::new(scope != Scope::System)
+    }
+
+    /// The service manager.
+    #[must_use]
+    pub const fn manager(&self) -> Manager {
+        self.manager
+    }
+
+    /// Whether these are the services of a user.
+    #[must_use]
+    pub const fn is_user(&self) -> bool {
+        self.user
+    }
+
+    /// Whether the manager runs the target system.
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// Whether changing these services needs rights this process lacks.
+    #[must_use]
+    pub fn needs_root(&self) -> bool {
+        if self.manager == Manager::Windows {
+            return !utils::is_admin();
+        }
+        !self.user && utils::system_scope_needs_escalation(Scope::System)
+    }
+
+    /// Fails with the reason if the manager does not run the target system,
+    /// for what only works on a running one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that says so.
+    pub fn require_live(&self) -> Result<()> {
+        if self.live {
+            return Ok(());
+        }
+        if matches!(self.manager, Manager::Launchd | Manager::Windows) {
+            bail!(
+                "{} only manages the services of the running system, not of \
+                 another root (--root)",
+                self.manager.key()
+            );
+        }
+        let why = if sysroot::get_sysroot().is_some() {
+            "it is another root (--root)"
+        } else {
+            "as in a container, in a chroot, or in WSL without systemd"
+        };
+        bail!(
+            "{} does not run this system ({why}): only enable, disable, list \
+             and info work here",
+            self.manager.key()
+        )
     }
 }
 
@@ -247,23 +395,40 @@ fn check_unit_name(name: &str) -> Result<()> {
     }
 }
 
-/// The services of an installed package for the system's manager, with
+/// The services an installed package declares for the system's manager, with
 /// the target to drive them on. `None` when the package has no service.
+fn units_of(manifest: &InstallManifest) -> Result<Option<(Target, Vec<Unit>)>> {
+    if manifest.service.is_none() {
+        return Ok(None);
+    }
+    let target = Target::for_scope(manifest.scope)?;
+    Ok(declared_units(manifest, &target)?.map(|units| (target, units)))
+}
+
+/// The services an installed package declares that belong to `target`.
+/// `None` when it declares none at all.
 ///
 /// Shipped units belong to the (sub-)package that installed their file, so
 /// each sub-package of a split package handles its own.
-fn units_of(manifest: &InstallManifest) -> Result<Option<(Target, Vec<Unit>)>> {
+///
+/// # Errors
+///
+/// Returns an error if the declaration is not valid, or has nothing for the
+/// target's manager.
+pub fn declared_units(
+    manifest: &InstallManifest,
+    target: &Target
+) -> Result<Option<Vec<Unit>>> {
     let Some(service) = &manifest.service else {
         return Ok(None);
     };
     validate(service)?;
-    let target = Target::for_scope(manifest.scope)?;
     let shipped = service
         .units
         .get(target.manager.key())
         .filter(|u| !u.is_empty());
-    let units = if let Some(shipped) = shipped {
-        if target.user {
+    if let Some(shipped) = shipped {
+        if manifest.scope != Scope::System {
             bail!(
                 "'{}' ships {} services, which run system-wide: install it in \
                  the system scope",
@@ -271,35 +436,100 @@ fn units_of(manifest: &InstallManifest) -> Result<Option<(Target, Vec<Unit>)>> {
                 target.manager.key()
             );
         }
-        shipped
+        let units = shipped
             .iter()
-            .filter(|name| owns_unit_file(manifest, target.manager, name))
+            .filter(|name| owns_unit_file(manifest, target, name))
             .map(|name| Unit {
                 name: unit_name(target.manager, name),
                 generated: false
             })
-            .collect()
-    } else if service.run.is_some() {
-        if target.manager == Manager::OpenRc {
-            bail!(
-                "'{}' has only a generated (`run`) service, which needs \
-                 systemd, launchd or Windows; for OpenRC the package must \
-                 ship an init script (`units.openrc`)",
-                manifest.name
-            );
-        }
-        vec![Unit {
-            name: unit_name(target.manager, &generated_name(&manifest.name)),
-            generated: true
-        }]
-    } else {
+            .collect();
+        return Ok(Some(units));
+    }
+    if service.run.is_none() {
         bail!(
             "'{}' has no service for {}",
             manifest.name,
             target.manager.key()
         );
-    };
-    Ok(Some((target, units)))
+    }
+    if target.manager == Manager::OpenRc {
+        bail!(
+            "'{}' has only a generated (`run`) service, which needs systemd, \
+             launchd or Windows; for OpenRC the package must ship an init \
+             script (`units.openrc`)",
+            manifest.name
+        );
+    }
+    // It belongs to the scope the package is installed in.
+    if target.user != (manifest.scope != Scope::System) {
+        return Ok(Some(Vec::new()));
+    }
+    Ok(Some(vec![Unit {
+        name: unit_name(target.manager, &generated_name(&manifest.name)),
+        generated: true
+    }]))
+}
+
+/// The name of the unit a package file is of, if it is one of `target`'s.
+fn unit_of_file<'a>(file: &'a str, target: &Target) -> Option<&'a str> {
+    match target.manager {
+        Manager::Systemd => systemd::unit_of_file(file, target.user),
+        Manager::OpenRc if target.user => None,
+        Manager::OpenRc => openrc::unit_of_file(file),
+        Manager::Launchd => launchd::unit_of_file(file, target.user),
+        // Registered, not files.
+        Manager::Windows => None
+    }
+}
+
+/// The names of the units an installed package has files of for `target`,
+/// going by their paths alone.
+pub fn unit_files<'a>(
+    manifest: &'a InstallManifest,
+    target: &'a Target
+) -> impl Iterator<Item = &'a str> {
+    manifest
+        .installed_files
+        .iter()
+        .filter_map(move |file| unit_of_file(file, target))
+}
+
+/// Whether an installed package has unit files for `target`.
+#[must_use]
+pub fn ships_units(manifest: &InstallManifest, target: &Target) -> bool {
+    unit_files(manifest, target).next().is_some()
+}
+
+/// The units whose files an installed package has for `target`, declared or
+/// not.
+#[must_use]
+pub fn shipped_units(
+    manifest: &InstallManifest,
+    target: &Target
+) -> Vec<Shipped> {
+    let is_systemd = target.manager == Manager::Systemd;
+    manifest
+        .installed_files
+        .iter()
+        .filter_map(|file| {
+            let name = unit_of_file(file, target)?;
+            let path =
+                utils::expand_placeholders(file, Path::new(""), manifest.scope)
+                    .ok()?;
+            let path = Path::new(&path);
+            if is_systemd && systemd::is_alias(path) {
+                return None;
+            }
+            Some(Shipped {
+                name: name.to_string(),
+                enableable: !is_systemd
+                    || systemd::read_unit(path)
+                        .is_ok_and(|text| systemd::is_enableable(&text)),
+                template: is_systemd && systemd::is_template(name)
+            })
+        })
+        .collect()
 }
 
 /// The name of the service Zoi generates for a package.
@@ -309,20 +539,51 @@ fn generated_name(package: &str) -> String {
 
 /// A unit name as the manager wants it (systemd units get `.service` when
 /// they have no type suffix).
-fn unit_name(manager: Manager, name: &str) -> String {
-    if manager == Manager::Systemd && !name.contains('.') {
-        format!("{name}.service")
+#[must_use]
+pub fn unit_name(manager: Manager, name: &str) -> String {
+    if manager == Manager::Systemd {
+        systemd::unit_name(name)
     } else {
         name.to_string()
     }
 }
 
-/// Whether this (sub-)package installed the file of a shipped unit.
+/// Whether this (sub-)package installed the file of a shipped unit, in a
+/// place where `target` finds it.
 fn owns_unit_file(
     manifest: &InstallManifest,
-    manager: Manager,
+    target: &Target,
     name: &str
 ) -> bool {
+    match target.manager {
+        // Windows services are registered, not files: a package that lists
+        // one owns it.
+        Manager::Windows => true,
+        Manager::Systemd => {
+            let kind = if target.user { "user" } else { "system" };
+            let file = format!("/systemd/{kind}/{}", systemd::unit_name(name));
+            manifest.installed_files.iter().any(|f| f.ends_with(&file))
+        }
+        manager => shipped_file(manifest, manager, name).is_some()
+    }
+}
+
+/// The recorded path of a shipped unit's file, if this (sub-)package
+/// installed it.
+fn shipped_file<'a>(
+    manifest: &'a InstallManifest,
+    manager: Manager,
+    name: &str
+) -> Option<&'a String> {
+    unit_file_in(&manifest.installed_files, manager, name)
+}
+
+/// The path among `files` that is the file of a shipped unit.
+fn unit_file_in<'a>(
+    files: &'a [String],
+    manager: Manager,
+    name: &str
+) -> Option<&'a String> {
     let name = unit_name(manager, name);
     let suffixes: Vec<String> = match manager {
         Manager::Systemd => ["/systemd/system/", "/systemd/user/"]
@@ -331,14 +592,11 @@ fn owns_unit_file(
             .collect(),
         Manager::OpenRc => vec![format!("/init.d/{name}")],
         Manager::Launchd => vec![format!("/{name}.plist")],
-        // Windows services are registered, not files: a package that
-        // lists one owns it.
-        Manager::Windows => return true
+        Manager::Windows => return None
     };
-    manifest
-        .installed_files
+    files
         .iter()
-        .any(|f| suffixes.iter().any(|s| f.ends_with(s.as_str())))
+        .find(|f| suffixes.iter().any(|s| f.ends_with(s.as_str())))
 }
 
 /// Sets up a package's services after it is installed or upgraded.
@@ -346,41 +604,325 @@ fn owns_unit_file(
 /// Generated services are (re)written. On a first install (`fresh`) with
 /// `run_at_load`, the services are enabled, and started when the manager
 /// runs the target system. On an upgrade, services that are running are
-/// restarted.
+/// restarted; see [`upgrade`] when the manifest of the replaced version is
+/// at hand.
 ///
 /// # Errors
 ///
 /// Returns an error if a service cannot be set up; the package itself is
-/// installed by then.
+/// installed by then. The other services are set up either way.
 pub fn activate(manifest: &InstallManifest, fresh: bool) -> Result<()> {
-    let Some((target, units)) = units_of(manifest)? else {
+    set_up(manifest, fresh, &[])
+}
+
+/// Sets up a package's services after it replaced the version `previous`
+/// describes, whose dropped files are gone by now.
+///
+/// Services only the previous version had are stopped and disabled, and
+/// deleted if Zoi generated them. One that moved to another sub-package is
+/// left as it is: that one may not be installed yet (see [`drop_moved`]).
+/// When one of them was enabled, the services new in this version take its
+/// place and are enabled. With `restart = false` nothing that runs is
+/// stopped.
+///
+/// # Errors
+///
+/// As [`activate`].
+pub fn upgrade(
+    manifest: &InstallManifest,
+    previous: &InstallManifest
+) -> Result<()> {
+    // A version whose services could not be used here left none behind.
+    let Ok(Some((target, old))) = units_of(previous) else {
+        return set_up(manifest, false, &[]);
+    };
+    // Also when the new version's services cannot be used here: the error
+    // is reported below, after the old ones are gone.
+    let new = units_of(manifest)
+        .ok()
+        .flatten()
+        .map_or_else(Vec::new, |(_, units)| units);
+    let mut was_enabled = false;
+    let mut dropped = false;
+    for unit in old.iter().filter(|unit| !new.contains(unit)) {
+        // Another package, or another sub-package, has it now.
+        let still_there = !unit.generated
+            && (lists_unit(manifest, target.manager, &unit.name)
+                || shipped_file(previous, target.manager, &unit.name)
+                    .is_some_and(|file| is_on_disk(file, previous.scope)));
+        if !still_there {
+            println!("Removing service {}...", unit.name);
+            let stop = restarts(previous) && restarts(manifest);
+            was_enabled |= drop_unit(&target, unit, stop)?;
+            dropped = true;
+        }
+    }
+    if dropped {
+        reload(&target)?;
+    }
+    let replacements: Vec<Unit> = new
+        .into_iter()
+        .filter(|unit| was_enabled && !old.contains(unit))
+        .collect();
+    set_up(manifest, false, &replacements)
+}
+
+/// Whether the package of `manifest`, in any of its sub-packages, ships the
+/// unit `name`: they all have the same `units`.
+fn lists_unit(
+    manifest: &InstallManifest,
+    manager: Manager,
+    name: &str
+) -> bool {
+    manifest
+        .service
+        .as_ref()
+        .and_then(|service| service.units.get(manager.key()))
+        .is_some_and(|units| {
+            units.iter().any(|unit| unit_name(manager, unit) == name)
+        })
+}
+
+/// Whether the file a manifest records as `file` exists.
+fn is_on_disk(file: &str, scope: Scope) -> bool {
+    utils::expand_placeholders(file, Path::new(""), scope)
+        .is_ok_and(|path| Path::new(&path).exists())
+}
+
+/// Stops and disables the services a transaction moved to a sub-package that
+/// is not installed, and returns their names. To be called once all of its
+/// packages are in place.
+///
+/// `installed` are the packages installed now, `changed_files` the files the
+/// transaction installed, replaced or removed, as manifests record them.
+///
+/// # Errors
+///
+/// Returns an error if a service cannot be disabled.
+pub fn drop_moved(
+    installed: &[InstallManifest],
+    changed_files: &[String]
+) -> Result<Vec<String>> {
+    let mut dropped: Vec<String> = Vec::new();
+    for manifest in installed.iter().filter(|m| m.scope == Scope::System) {
+        let Some(service) = &manifest.service else {
+            continue;
+        };
+        if service.units.values().all(Vec::is_empty) {
+            continue;
+        }
+        let target = Target::for_scope(manifest.scope)?;
+        for name in service
+            .units
+            .get(target.manager.key())
+            .into_iter()
+            .flatten()
+        {
+            let unit = Unit {
+                name: unit_name(target.manager, name),
+                generated: false
+            };
+            let gone = unit_file_in(changed_files, target.manager, name)
+                .is_some_and(|file| !is_on_disk(file, manifest.scope));
+            let owned = installed.iter().any(|other| {
+                shipped_file(other, target.manager, name).is_some()
+            });
+            if !gone || owned || dropped.contains(&unit.name) {
+                continue;
+            }
+            println!("Removing service {}...", unit.name);
+            drop_unit(&target, &unit, service.restart)?;
+            reload(&target)?;
+            dropped.push(unit.name);
+        }
+    }
+    Ok(dropped)
+}
+
+/// Text from a service as a terminal can safely show it: without the
+/// characters that control one.
+#[must_use]
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect()
+}
+
+/// Whether a package's services may be stopped and restarted without being
+/// asked for.
+fn restarts(manifest: &InstallManifest) -> bool {
+    manifest
+        .service
+        .as_ref()
+        .is_none_or(|service| service.restart)
+}
+
+/// Disables a unit the installed version no longer has, whose file may be
+/// gone already, stops it (`stop`), and deletes it if Zoi generated it.
+/// Returns whether it was enabled.
+fn drop_unit(target: &Target, unit: &Unit, stop: bool) -> Result<bool> {
+    let enabled = match target.manager {
+        Manager::Systemd => systemd::drop_unit(target, unit, stop)?,
+        Manager::OpenRc => openrc::drop_unit(target, unit)?,
+        Manager::Launchd => launchd::drop_unit(target, unit, stop),
+        Manager::Windows => windows::drop_unit(target, unit, stop)
+    };
+    if unit.generated {
+        remove_generated(target, &unit.name)?;
+    }
+    Ok(enabled)
+}
+
+/// Removes the links named `name` in those directories of `parent` whose
+/// name `is_target` accepts: they enable a unit there. Returns whether
+/// there were any.
+fn remove_unit_links(
+    parent: &Path,
+    name: &str,
+    is_target: impl Fn(&str) -> bool
+) -> Result<bool> {
+    let mut found = false;
+    for dir in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let link = dir.path().join(name);
+        if is_target(&dir.file_name().to_string_lossy()) && link.is_symlink() {
+            fs::remove_file(&link).with_context(|| {
+                format!("Failed to remove {}", link.display())
+            })?;
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// The declared services of a package that something here can run, for
+/// setting them up and removing them. A system without a service manager,
+/// or whose manager the package has nothing for, is nothing to complain
+/// about at each install.
+fn units_here(
+    manifest: &InstallManifest
+) -> Result<Option<(Target, Vec<Unit>)>> {
+    let Some(service) = &manifest.service else {
+        return Ok(None);
+    };
+    let Some(manager) = Manager::find()? else {
+        return Ok(None);
+    };
+    let has_any = service.run.is_some()
+        || service
+            .units
+            .get(manager.key())
+            .is_some_and(|units| !units.is_empty());
+    if !has_any && !service.run_at_load {
+        return Ok(None);
+    }
+    units_of(manifest)
+}
+
+/// Says once that nothing here starts services, for a package that asks for
+/// its service to be started.
+fn hint_no_manager() {
+    static HINTED: AtomicBool = AtomicBool::new(false);
+    if !HINTED.swap(true, Ordering::Relaxed) {
+        println!(
+            "This system has no service manager, so services are not started."
+        );
+    }
+}
+
+/// The names of units, for a message.
+fn list_names(units: &[Unit]) -> String {
+    let names: Vec<&str> = units.iter().map(|u| u.name.as_str()).collect();
+    names.join(", ")
+}
+
+/// Sets up a package's services: see [`activate`]. On an upgrade, those in
+/// `replacements` are enabled.
+fn set_up(
+    manifest: &InstallManifest,
+    fresh: bool,
+    replacements: &[Unit]
+) -> Result<()> {
+    let Some(service) = &manifest.service else {
+        return Ok(());
+    };
+    if fresh && service.run_at_load && Manager::find()?.is_none() {
+        hint_no_manager();
+    }
+    let Some((target, units)) = units_here(manifest)? else {
         return Ok(());
     };
     if units.is_empty() {
         return Ok(());
     }
-    let service = manifest
-        .service
-        .as_ref()
-        .ok_or_else(|| anyhow!("'{}' has no service", manifest.name))?;
     for unit in units.iter().filter(|u| u.generated) {
         write_generated(&target, &unit.name, &expanded(manifest, service)?)?;
     }
     reload(&target)?;
-    let enable = fresh && service.run_at_load;
-    for unit in &units {
-        if enable {
-            println!("Enabling service {}...", unit.name);
-            set_enabled(&target, unit, true)?;
-        } else if !fresh {
-            try_restart(&target, unit)?;
-        }
+    let (enable, rest): (Vec<Unit>, Vec<Unit>) =
+        units.into_iter().partition(|unit| {
+            if fresh {
+                service.run_at_load
+            } else {
+                replacements.contains(unit)
+            }
+        });
+    // One that fails must not keep the others from running the new version.
+    let mut errors = Vec::new();
+    if !enable.is_empty() {
+        println!("Enabling service {}...", list_names(&enable));
+        let now = fresh || service.restart;
+        errors.extend(set_enabled(&target, &enable, true, now).err());
     }
-    Ok(())
+    if !fresh {
+        if service.restart {
+            errors.extend(try_restart(&target, &rest).err());
+        }
+    } else if target.manager == Manager::Launchd {
+        // It starts what it finds at the next boot, unless told not to.
+        errors.extend(set_enabled(&target, &rest, false, true).err());
+    }
+    joined(errors)
+}
+
+/// One error from several, if there are any.
+fn joined(errors: Vec<anyhow::Error>) -> Result<()> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let errors: Vec<String> =
+        errors.into_iter().map(|e| format!("{e:#}")).collect();
+    Err(anyhow!("{}", errors.join("; ")))
+}
+
+/// Does something with each unit, going on with the others when one fails.
+fn each(units: &[Unit], work: impl Fn(&Unit) -> Result<()>) -> Result<()> {
+    joined(
+        units
+            .iter()
+            .filter_map(|unit| {
+                work(unit).err().map(|e| anyhow!("{}: {e:#}", unit.name))
+            })
+            .collect()
+    )
+}
+
+/// Those of `units` that run.
+fn running(target: &Target, units: &[Unit]) -> Vec<Unit> {
+    if !target.live || skip_commands() {
+        return Vec::new();
+    }
+    let statuses = statuses(target, units).unwrap_or_default();
+    units
+        .iter()
+        .zip(statuses)
+        .filter(|(_, status)| status.state == State::Running)
+        .map(|(unit, _)| unit.clone())
+        .collect()
 }
 
 /// Stops and disables a package's services before its files are removed,
-/// and deletes the services Zoi generated for it.
+/// and deletes the services Zoi generated for it. With `restart = false`
+/// they are not stopped, and those that run are named.
 ///
 /// `others_remain` says whether other sub-packages of the package stay
 /// installed: they keep its generated service.
@@ -392,103 +934,373 @@ pub fn deactivate(
     manifest: &InstallManifest,
     others_remain: bool
 ) -> Result<()> {
-    let Some((target, units)) = units_of(manifest)? else {
+    let Some((target, mut units)) = units_here(manifest)? else {
         return Ok(());
     };
+    units.retain(|unit| !(unit.generated && others_remain));
+    let stop = restarts(manifest);
+    let left = if stop {
+        Vec::new()
+    } else {
+        running(&target, &units)
+    };
+    if let Err(e) = set_enabled(&target, &units, false, stop) {
+        eprintln!(
+            "Warning: could not {} {}: {e}",
+            if stop { "stop" } else { "disable" },
+            list_names(&units)
+        );
+    }
     let mut removed = false;
-    for unit in &units {
-        if unit.generated && others_remain {
-            continue;
-        }
-        if let Err(e) = set_enabled(&target, unit, false) {
-            eprintln!("Warning: could not stop {}: {e}", unit.name);
-        }
-        if unit.generated {
-            remove_generated(&target, &unit.name)?;
-            removed = true;
-        }
+    for unit in units.iter().filter(|unit| unit.generated) {
+        remove_generated(&target, &unit.name)?;
+        removed = true;
     }
     if removed {
         reload(&target)?;
     }
+    for unit in left {
+        println!(
+            "{0} no longer starts by itself, but still runs: 'zoi service \
+             stop {0}' ends it",
+            unit.name
+        );
+    }
     Ok(())
 }
 
-/// Runs a `zoi service` action on an installed package's services.
+/// What to tell after an upgrade of the packages named in `upgraded`: one
+/// line for each whose running service was not restarted (`restart =
+/// false`) and so still is the old version.
+#[must_use]
+pub fn restart_notes(
+    installed: &[InstallManifest],
+    upgraded: &[String],
+    scope: Scope
+) -> Vec<String> {
+    let mut told: Vec<&str> = Vec::new();
+    let mut notes = Vec::new();
+    for manifest in installed {
+        let name = manifest.name.as_str();
+        if manifest.scope != scope
+            || restarts(manifest)
+            || !upgraded.contains(&manifest.name)
+            || told.contains(&name)
+        {
+            continue;
+        }
+        let Ok(Some((target, units))) = units_here(manifest) else {
+            continue;
+        };
+        let running = running(&target, &units);
+        if running.is_empty() {
+            continue;
+        }
+        told.push(name);
+        let ends_session = target.manager == Manager::Systemd
+            && running
+                .iter()
+                .any(|unit| systemd::ends_session(&target, unit));
+        notes.push(if ends_session {
+            format!(
+                "{name} was updated; it uses the new version after the next \
+                 start of the computer"
+            )
+        } else {
+            format!(
+                "{name} was updated; it uses the new version after 'zoi \
+                 service restart {name}'"
+            )
+        });
+    }
+    notes
+}
+
+/// Carries out an action on services, going on with the others when one
+/// fails, and says what was done.
 ///
 /// # Errors
 ///
-/// Returns an error if the package has no service, if the action needs a
-/// running service manager the target system lacks (a `--root`, a chroot),
-/// or if the manager reports a failure.
-pub fn control(manifest: &InstallManifest, action: Action) -> Result<()> {
-    let (target, units) = units_of(manifest)?.ok_or_else(|| {
-        anyhow!("Package '{}' does not define a service.", manifest.name)
-    })?;
-    if units.is_empty() {
-        bail!(
-            "'{}' does not install any of its service files",
-            manifest.name
-        );
+/// Returns an error if the action needs a running service manager the target
+/// system lacks (a `--root`, a chroot), if the manager cannot do it, or if
+/// it reports a failure.
+pub fn perform(
+    target: &Target,
+    services: &[Services],
+    action: Action
+) -> Result<()> {
+    if !target.live
+        && (!action.works_offline()
+            || matches!(target.manager, Manager::Launchd | Manager::Windows))
+    {
+        target.require_live()?;
     }
-    let service = manifest
-        .service
-        .as_ref()
-        .ok_or_else(|| anyhow!("'{}' has no service", manifest.name))?;
-    // Packages installed before Zoi generated services at install time.
+    let mut units: Vec<Unit> = Vec::new();
     let mut wrote = false;
-    for unit in units.iter().filter(|u| u.generated) {
-        if action != Action::Status
-            && !generated_path(&target, &unit.name)?.exists()
-        {
-            write_generated(
-                &target,
-                &unit.name,
-                &expanded(manifest, service)?
-            )?;
-            wrote = true;
-        }
-    }
-    if wrote {
-        reload(&target)?;
-    }
-    let needs_live =
-        matches!(action, Action::Start | Action::Stop | Action::Restart);
-    if needs_live && !target.live {
-        bail!(
-            "{} is not running this system (a --root or a chroot): only \
-             enable and disable work here",
-            target.manager.key()
-        );
-    }
-    for unit in &units {
-        match action {
-            Action::Enable => set_enabled(&target, unit, true)?,
-            Action::Disable => set_enabled(&target, unit, false)?,
-            Action::Status => show_status(&target, unit)?,
-            Action::Start | Action::Stop | Action::Restart => {
-                run_state(&target, unit, action)?;
+    for service in services {
+        for unit in &service.units {
+            check_unit_name(&unit.name)?;
+            if let Some(manifest) = &service.manifest
+                && unit.generated
+            {
+                wrote |= write_missing(manifest, target, unit)?;
+            }
+            if !units.contains(unit) {
+                units.push(unit.clone());
             }
         }
     }
-    Ok(())
+    if wrote {
+        reload(target)?;
+    } else if target.manager == Manager::Systemd {
+        systemd::refresh(target, &units)?;
+    }
+    if target.manager == Manager::Systemd {
+        for line in systemd::act(target, &units, action)? {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    each(&units, |unit| {
+        let said = match target.manager {
+            Manager::OpenRc => openrc::act(target, unit, action)?,
+            Manager::Launchd => launchd::act(target, unit, action)?,
+            // systemd was dealt with above.
+            Manager::Systemd | Manager::Windows => {
+                windows::act(target, unit, action)?
+            }
+        };
+        let said = said.unwrap_or_else(|| done(target, unit, action));
+        println!("{said}");
+        Ok(())
+    })
 }
 
-/// One line of state per service, for `zoi service list`.
+/// Writes the service Zoi generates for a package if it is not there.
+/// Returns whether it was written.
+fn write_missing(
+    manifest: &InstallManifest,
+    target: &Target,
+    unit: &Unit
+) -> Result<bool> {
+    let Some(service) = &manifest.service else {
+        return Ok(false);
+    };
+    let exists = if target.manager == Manager::Windows {
+        windows::find(&unit.name).is_some()
+    } else {
+        generated_path(target, &unit.name)?.exists()
+    };
+    if exists {
+        return Ok(false);
+    }
+    write_generated(target, &unit.name, &expanded(manifest, service)?)?;
+    Ok(true)
+}
+
+/// What to say when an action on a unit was carried out.
+fn done(target: &Target, unit: &Unit, action: Action) -> String {
+    let name = &unit.name;
+    let when = if target.user {
+        "when you log in"
+    } else {
+        "at boot"
+    };
+    match action {
+        Action::Start => format!("Started {name}"),
+        Action::Stop => format!("Stopped {name}"),
+        Action::Restart => format!("Restarted {name}"),
+        Action::Reload => format!("Reloaded {name}"),
+        Action::Enable if target.live => {
+            format!("Enabled {name}: it runs now and starts {when}")
+        }
+        Action::Enable | Action::EnableOnly => {
+            format!("Enabled {name}: it starts {when}")
+        }
+        Action::Disable if target.live => format!(
+            "Disabled {name}: it is stopped and no longer starts {when}"
+        ),
+        Action::Disable | Action::DisableOnly => {
+            format!("Disabled {name}: it no longer starts {when}")
+        }
+        Action::Block => format!("Blocked {name}: nothing can start it"),
+        Action::Unblock => format!("Unblocked {name}: it can be started again")
+    }
+}
+
+/// The status of units, in their order.
 ///
 /// # Errors
 ///
-/// Returns an error if the package's services cannot be resolved.
-pub fn status_lines(
-    manifest: &InstallManifest
-) -> Result<Vec<(String, String)>> {
-    let Some((target, units)) = units_of(manifest)? else {
+/// Returns an error if the service manager cannot be asked.
+pub fn statuses(target: &Target, units: &[Unit]) -> Result<Vec<UnitStatus>> {
+    let names: Vec<String> = units.iter().map(|u| u.name.clone()).collect();
+    match target.manager {
+        Manager::Systemd => systemd::statuses(target, &names),
+        Manager::OpenRc => openrc::statuses(target, &names),
+        Manager::Launchd => launchd::statuses(target, &names),
+        Manager::Windows => Ok(windows::statuses(&names))
+    }
+}
+
+/// The status of every service the manager knows.
+///
+/// # Errors
+///
+/// Returns an error if the service manager cannot be asked.
+pub fn all(target: &Target) -> Result<Vec<UnitStatus>> {
+    match target.manager {
+        Manager::Systemd => systemd::all(target),
+        Manager::OpenRc => openrc::all(target),
+        Manager::Launchd => launchd::all(target),
+        Manager::Windows => windows::all()
+    }
+}
+
+/// The names of the services there are, without asking for their state.
+#[must_use]
+pub fn names(target: &Target) -> BTreeSet<String> {
+    match target.manager {
+        Manager::Systemd => systemd::names(target.user).unwrap_or_default(),
+        Manager::OpenRc => openrc::names(),
+        Manager::Launchd => launchd::names(target.user).unwrap_or_default(),
+        Manager::Windows => windows::all()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|status| status.unit)
+            .collect()
+    }
+}
+
+/// The unit a name means to the service manager, if it knows one: on
+/// systemd a name without an ending is a service, else a socket or a timer.
+///
+/// # Errors
+///
+/// Returns an error if the name is not that of a unit, or the manager cannot
+/// be asked.
+pub fn find(target: &Target, name: &str) -> Result<Option<Unit>> {
+    check_unit_name(name)?;
+    let found = match target.manager {
+        Manager::Systemd => systemd::find(target, name)?,
+        Manager::OpenRc => openrc::find(name),
+        Manager::Launchd => launchd::find(target, name)?,
+        Manager::Windows => windows::find(name)
+    };
+    Ok(found.map(|name| Unit {
+        name,
+        generated: false
+    }))
+}
+
+/// The files the generated service of a package logs to.
+fn own_log_files(service: &Services) -> Result<Vec<PathBuf>> {
+    let Some(manifest) = &service.manifest else {
         return Ok(Vec::new());
     };
-    Ok(units
-        .iter()
-        .map(|unit| (unit.name.clone(), state(&target, unit)))
-        .collect())
+    let Some(declared) = &manifest.service else {
+        return Ok(Vec::new());
+    };
+    if !service.units.iter().any(|unit| unit.generated) {
+        return Ok(Vec::new());
+    }
+    let declared = expanded(manifest, declared)?;
+    let mut files: Vec<PathBuf> = [declared.log_path, declared.error_log_path]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .collect();
+    files.dedup();
+    Ok(files)
+}
+
+/// Prints what services logged.
+///
+/// # Errors
+///
+/// Returns an error if the manager does not run the target system, if there
+/// is no log, if it cannot be read, or if several are to be followed.
+pub fn logs(
+    target: &Target,
+    services: &[Services],
+    query: &LogQuery
+) -> Result<()> {
+    target.require_live()?;
+    let mut files = Vec::new();
+    let mut units: Vec<Unit> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    let mut places = 0;
+    for service in services {
+        for unit in &service.units {
+            check_unit_name(&unit.name)?;
+            if !names.contains(&unit.name.as_str()) {
+                names.push(&unit.name);
+            }
+        }
+        let own = own_log_files(service)?;
+        if own.is_empty() {
+            for unit in &service.units {
+                if !units.contains(unit) {
+                    units.push(unit.clone());
+                }
+            }
+        } else {
+            files.extend(own);
+            places += 1;
+        }
+    }
+    // All units log to the one journal; elsewhere each has its own log.
+    places += match target.manager {
+        Manager::Systemd => usize::from(!units.is_empty()),
+        _ => units.len()
+    };
+    if query.follow && places > 1 {
+        bail!(
+            "These services log to different places: follow one at a time ({})",
+            names.join(", ")
+        );
+    }
+    if !files.is_empty() {
+        logfile::show(&files, None, query)?;
+    }
+    if units.is_empty() {
+        return Ok(());
+    }
+    match target.manager {
+        Manager::Systemd => systemd::logs(target, &units, query),
+        Manager::OpenRc => openrc::logs(&units, query),
+        Manager::Launchd => launchd::logs(target, &units, query),
+        Manager::Windows => bail!(
+            "Windows keeps no log for each service: look in the Event Viewer \
+             (eventvwr.msc) under Windows Logs, or in the program's own log \
+             files"
+        )
+    }
+}
+
+/// The last `count` lines a unit logged. `None` when this user may not read
+/// them, or there is no log to read.
+#[must_use]
+pub fn last_lines(
+    target: &Target,
+    service: &Services,
+    unit: &Unit,
+    count: u32
+) -> Option<Vec<LogLine>> {
+    if !target.live || skip_commands() {
+        return None;
+    }
+    let own = own_log_files(service).unwrap_or_default();
+    if !own.is_empty() {
+        return logfile::last_lines(&own, None, count as usize)
+            .map(logfile::without_time);
+    }
+    match target.manager {
+        Manager::Systemd => systemd::last_lines(target, unit, count),
+        Manager::OpenRc => openrc::last_lines(unit, count),
+        Manager::Launchd => launchd::last_lines(target, unit, count),
+        Manager::Windows => None
+    }
 }
 
 /// The service with `${pkgstore}` (the package's current store directory),
@@ -566,316 +1378,47 @@ fn output(cmd: &mut Command) -> Option<(bool, String)> {
     ))
 }
 
-/// A `systemctl` command for the target: `--user` for user services,
-/// `--root` when systemd does not run the target system.
-fn systemctl(target: &Target) -> Command {
-    let mut cmd = Command::new("systemctl");
-    if target.user {
-        cmd.arg("--user");
-    }
-    if !target.live {
-        cmd.arg(format!("--root={}", sysroot::apply_sysroot("/").display()));
-    }
-    cmd
-}
-
-/// The launchd domain of the target: `system`, or the user's GUI session.
-fn launchd_domain(target: &Target) -> String {
-    if !target.user {
-        return "system".to_string();
-    }
-    let uid = Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    format!("gui/{uid}")
-}
-
 /// Makes the manager see changed service files.
 fn reload(target: &Target) -> Result<()> {
-    if target.manager == Manager::Systemd && target.live {
-        let mut cmd = systemctl(target);
-        cmd.arg("daemon-reload");
-        run(&mut cmd, "systemctl daemon-reload")?;
+    match target.manager {
+        Manager::Systemd => systemd::reload(target),
+        Manager::OpenRc | Manager::Launchd | Manager::Windows => Ok(())
     }
-    Ok(())
 }
 
-/// Enables and starts (`true`), or stops and disables (`false`), a unit.
+/// Enables or disables units; with `now` they are started or stopped too.
 /// Without a running manager only the enablement changes.
-fn set_enabled(target: &Target, unit: &Unit, enable: bool) -> Result<()> {
+fn set_enabled(
+    target: &Target,
+    units: &[Unit],
+    enable: bool,
+    now: bool
+) -> Result<()> {
     match target.manager {
-        Manager::Systemd => {
-            let mut cmd = systemctl(target);
-            cmd.arg(if enable { "enable" } else { "disable" });
-            if target.live {
-                cmd.arg("--now");
-            }
-            cmd.arg(&unit.name);
-            run(&mut cmd, "systemctl")
+        Manager::Systemd => systemd::set_enabled(target, units, enable, now),
+        Manager::OpenRc => {
+            each(units, |u| openrc::set_enabled(target, u, enable, now))
         }
-        Manager::OpenRc => openrc_set_enabled(target, &unit.name, enable),
         Manager::Launchd => {
-            let plist = launchd_plist(target, unit)?;
-            let domain = launchd_domain(target);
-            let mut cmd = Command::new("launchctl");
-            if enable {
-                cmd.arg("bootstrap").arg(&domain).arg(&plist);
-                run(&mut cmd, "launchctl bootstrap")?;
-                let mut on = Command::new("launchctl");
-                on.arg("enable").arg(format!("{domain}/{}", unit.name));
-                run(&mut on, "launchctl enable")
-            } else {
-                cmd.arg("bootout").arg(&domain).arg(&plist);
-                // Not loaded is fine: it is off either way.
-                let _ = run(&mut cmd, "launchctl bootout");
-                let mut off = Command::new("launchctl");
-                off.arg("disable").arg(format!("{domain}/{}", unit.name));
-                run(&mut off, "launchctl disable")
-            }
+            each(units, |u| launchd::set_enabled(target, u, enable, now))
         }
         Manager::Windows => {
-            let mut config = Command::new("sc");
-            config
-                .arg("config")
-                .arg(&unit.name)
-                .arg("start=")
-                .arg(if enable { "auto" } else { "disabled" });
-            run(&mut config, "sc config")?;
-            let mut cmd = Command::new("sc");
-            cmd.arg(if enable { "start" } else { "stop" })
-                .arg(&unit.name);
-            // Already running (or already stopped) is fine.
-            let _ = run(&mut cmd, "sc");
-            Ok(())
+            each(units, |u| windows::set_enabled(target, u, enable, now))
         }
     }
 }
 
-/// Enables or disables an `OpenRC` service in the default runlevel, and
-/// starts or stops it when `OpenRC` runs the target system.
-fn openrc_set_enabled(target: &Target, name: &str, enable: bool) -> Result<()> {
-    if !target.live {
-        let link = sysroot::apply_sysroot("/etc/runlevels/default").join(name);
-        if enable {
-            if let Some(dir) = link.parent() {
-                fs::create_dir_all(dir)?;
-            }
-            #[cfg(unix)]
-            if !link.is_symlink() {
-                std::os::unix::fs::symlink(
-                    format!("/etc/init.d/{name}"),
-                    &link
-                )?;
-            }
-        } else if link.is_symlink() {
-            fs::remove_file(&link)?;
-        }
-        return Ok(());
-    }
-    let mut update = Command::new("rc-update");
-    update
-        .arg(if enable { "add" } else { "del" })
-        .arg(name)
-        .arg("default");
-    if enable {
-        run(&mut update, "rc-update add")?;
-        let mut start = Command::new("rc-service");
-        start.arg(name).arg("start");
-        run(&mut start, "rc-service start")
-    } else {
-        let mut stop = Command::new("rc-service");
-        stop.arg("--ifstarted").arg(name).arg("stop");
-        let _ = run(&mut stop, "rc-service stop");
-        // Not in the runlevel is fine: it is off either way.
-        let _ = run(&mut update, "rc-update del");
-        Ok(())
-    }
-}
-
-/// Restarts a unit if it is running (after an upgrade).
-fn try_restart(target: &Target, unit: &Unit) -> Result<()> {
+/// Restarts those units that are running (after an upgrade); what was
+/// stopped stays so.
+fn try_restart(target: &Target, units: &[Unit]) -> Result<()> {
     if !target.live {
         return Ok(());
     }
     match target.manager {
-        Manager::Systemd => {
-            let mut cmd = systemctl(target);
-            cmd.arg("try-restart").arg(&unit.name);
-            run(&mut cmd, "systemctl try-restart")
-        }
-        Manager::OpenRc => {
-            let mut cmd = Command::new("rc-service");
-            cmd.arg("--ifstarted").arg(&unit.name).arg("restart");
-            run(&mut cmd, "rc-service restart")
-        }
-        Manager::Launchd => {
-            if skip_commands() || state(target, unit) != "active" {
-                return Ok(());
-            }
-            let mut cmd = Command::new("launchctl");
-            cmd.arg("kickstart").arg("-k").arg(format!(
-                "{}/{}",
-                launchd_domain(target),
-                unit.name
-            ));
-            run(&mut cmd, "launchctl kickstart")
-        }
-        Manager::Windows => {
-            if skip_commands() || state(target, unit) != "active" {
-                return Ok(());
-            }
-            run_state(target, unit, Action::Restart)
-        }
-    }
-}
-
-/// Starts, stops or restarts a unit.
-fn run_state(target: &Target, unit: &Unit, action: Action) -> Result<()> {
-    let verb = match action {
-        Action::Start => "start",
-        Action::Stop => "stop",
-        _ => "restart"
-    };
-    match target.manager {
-        Manager::Systemd => {
-            let mut cmd = systemctl(target);
-            cmd.arg(verb).arg(&unit.name);
-            run(&mut cmd, &format!("systemctl {verb}"))
-        }
-        Manager::OpenRc => {
-            let mut cmd = Command::new("rc-service");
-            cmd.arg(&unit.name).arg(verb);
-            run(&mut cmd, &format!("rc-service {verb}"))
-        }
-        Manager::Launchd => {
-            let label = format!("{}/{}", launchd_domain(target), unit.name);
-            let mut cmd = Command::new("launchctl");
-            match action {
-                Action::Start => cmd.arg("kickstart").arg(&label),
-                Action::Stop => cmd.arg("kill").arg("SIGTERM").arg(&label),
-                _ => cmd.arg("kickstart").arg("-k").arg(&label)
-            };
-            run(&mut cmd, &format!("launchctl {verb}"))
-        }
-        Manager::Windows => {
-            if action == Action::Restart {
-                let mut stop = Command::new("sc");
-                stop.arg("stop").arg(&unit.name);
-                let _ = run(&mut stop, "sc stop");
-                let mut start = Command::new("sc");
-                start.arg("start").arg(&unit.name);
-                return run(&mut start, "sc start");
-            }
-            let mut cmd = Command::new("sc");
-            cmd.arg(verb).arg(&unit.name);
-            run(&mut cmd, &format!("sc {verb}"))
-        }
-    }
-}
-
-/// Prints a unit's status as the manager reports it.
-fn show_status(target: &Target, unit: &Unit) -> Result<()> {
-    if !target.live {
-        println!("{}: {}", unit.name, state(target, unit));
-        return Ok(());
-    }
-    let mut cmd = match target.manager {
-        Manager::Systemd => {
-            let mut cmd = systemctl(target);
-            cmd.arg("status").arg("--no-pager").arg(&unit.name);
-            cmd
-        }
-        Manager::OpenRc => {
-            let mut cmd = Command::new("rc-service");
-            cmd.arg(&unit.name).arg("status");
-            cmd
-        }
-        Manager::Launchd => {
-            let mut cmd = Command::new("launchctl");
-            cmd.arg("print").arg(format!(
-                "{}/{}",
-                launchd_domain(target),
-                unit.name
-            ));
-            cmd
-        }
-        Manager::Windows => {
-            let mut cmd = Command::new("sc");
-            cmd.arg("query").arg(&unit.name);
-            cmd
-        }
-    };
-    if skip_commands() {
-        return Ok(());
-    }
-    // A stopped service makes these exit non-zero; that is a status, not
-    // an error.
-    cmd.status()
-        .context("Failed to query the service manager")?;
-    Ok(())
-}
-
-/// A unit's state in one word: `active`/`inactive` when the manager runs
-/// the target system, else `enabled`/`disabled`.
-fn state(target: &Target, unit: &Unit) -> String {
-    if skip_commands() {
-        return "inactive".to_string();
-    }
-    if !target.live {
-        return match target.manager {
-            Manager::Systemd => {
-                let mut cmd = systemctl(target);
-                cmd.arg("is-enabled").arg(&unit.name);
-                output(&mut cmd).map_or_else(|| "unknown".into(), |o| o.1)
-            }
-            Manager::OpenRc => {
-                let link = sysroot::apply_sysroot("/etc/runlevels/default")
-                    .join(&unit.name);
-                if link.is_symlink() {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-                .to_string()
-            }
-            Manager::Launchd | Manager::Windows => "unknown".to_string()
-        };
-    }
-    let active = |ok: bool| if ok { "active" } else { "inactive" }.to_string();
-    match target.manager {
-        Manager::Systemd => {
-            let mut cmd = systemctl(target);
-            cmd.arg("is-active").arg(&unit.name);
-            output(&mut cmd).map_or_else(|| "unknown".into(), |o| o.1)
-        }
-        Manager::OpenRc => {
-            let mut cmd = Command::new("rc-service");
-            cmd.arg(&unit.name).arg("status");
-            output(&mut cmd).map_or_else(|| "unknown".into(), |o| active(o.0))
-        }
-        Manager::Launchd => {
-            let mut cmd = Command::new("launchctl");
-            cmd.arg("print").arg(format!(
-                "{}/{}",
-                launchd_domain(target),
-                unit.name
-            ));
-            output(&mut cmd).map_or_else(
-                || "unknown".into(),
-                |o| active(o.0 && o.1.contains("state = running"))
-            )
-        }
-        Manager::Windows => {
-            let mut cmd = Command::new("sc");
-            cmd.arg("query").arg(&unit.name);
-            output(&mut cmd).map_or_else(
-                || "unknown".into(),
-                |o| active(o.1.contains("RUNNING"))
-            )
-        }
+        Manager::Systemd => systemd::try_restart(target, units),
+        Manager::OpenRc => each(units, openrc::try_restart),
+        Manager::Launchd => each(units, |u| launchd::try_restart(target, u)),
+        Manager::Windows => each(units, windows::try_restart)
     }
 }
 
@@ -904,23 +1447,6 @@ fn generated_path(target: &Target, name: &str) -> Result<PathBuf> {
     Ok(sysroot::apply_sysroot(path))
 }
 
-/// The plist of a launchd unit: generated, or shipped by the package.
-fn launchd_plist(target: &Target, unit: &Unit) -> Result<PathBuf> {
-    if unit.generated {
-        return generated_path(target, &unit.name);
-    }
-    let dir = if target.user {
-        utils::get_user_home()
-            .ok_or_else(|| anyhow!("Could not find the home directory"))?
-            .join("Library/LaunchAgents")
-    } else {
-        PathBuf::from("/Library/LaunchDaemons")
-    };
-    Ok(sysroot::apply_sysroot(
-        dir.join(format!("{}.plist", unit.name))
-    ))
-}
-
 /// Writes (or registers, on Windows) the service Zoi generates.
 fn write_generated(
     target: &Target,
@@ -932,9 +1458,11 @@ fn write_generated(
         .as_deref()
         .ok_or_else(|| anyhow!("service{{}} has no `run` command"))?;
     let content = match target.manager {
-        Manager::Systemd => systemd_unit(name, run_cmd, service, target.user),
-        Manager::Launchd => launchd_plist_xml(name, run_cmd, service),
-        Manager::Windows => return register_windows(name, run_cmd, service),
+        Manager::Systemd => {
+            systemd::systemd_unit(name, run_cmd, service, target.user)
+        }
+        Manager::Launchd => launchd::plist_xml(name, run_cmd, service),
+        Manager::Windows => return windows::register(name, run_cmd, service),
         Manager::OpenRc => bail!("OpenRC services cannot be generated")
     };
     let path = generated_path(target, name)?;
@@ -949,9 +1477,7 @@ fn write_generated(
 /// Removes (or unregisters) a generated service.
 fn remove_generated(target: &Target, name: &str) -> Result<()> {
     if target.manager == Manager::Windows {
-        let mut cmd = Command::new("sc");
-        cmd.arg("delete").arg(name);
-        return run(&mut cmd, "sc delete");
+        return windows::unregister(name);
     }
     let path = generated_path(target, name)?;
     if path.exists() {
@@ -962,144 +1488,12 @@ fn remove_generated(target: &Target, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Escapes a value for a systemd unit setting: `%` starts a specifier.
-fn systemd_escape(value: &str) -> String {
-    value.replace('%', "%%")
-}
-
-/// The systemd unit for a generated service.
-fn systemd_unit(
-    name: &str,
-    run: &str,
-    service: &Service,
-    user: bool
-) -> String {
-    let mut unit = format!(
-        "[Unit]\nDescription=Zoi managed service: \
-         {name}\n\n[Service]\nExecStart={}\n",
-        systemd_escape(run)
-    );
-    if let Some(dir) = &service.working_dir {
-        let _ = writeln!(unit, "WorkingDirectory={}", systemd_escape(dir));
-    }
-    let mut env: Vec<_> = service.env.iter().flatten().collect();
-    env.sort();
-    for (k, v) in env {
-        let v = systemd_escape(v).replace('\\', "\\\\").replace('"', "\\\"");
-        let _ = writeln!(unit, "Environment=\"{k}={v}\"");
-    }
-    if let Some(log) = &service.log_path {
-        let _ = writeln!(unit, "StandardOutput=append:{}", systemd_escape(log));
-    }
-    if let Some(log) = &service.error_log_path {
-        let _ = writeln!(unit, "StandardError=append:{}", systemd_escape(log));
-    }
-    let _ = write!(
-        unit,
-        "\n[Install]\nWantedBy={}\n",
-        if user {
-            "default.target"
-        } else {
-            "multi-user.target"
-        }
-    );
-    unit
-}
-
-/// Escapes text for an XML property list.
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-/// The launchd property list for a generated service. The command runs
-/// through `/bin/sh -c`, so its quoting works as in a shell.
-fn launchd_plist_xml(name: &str, run: &str, service: &Service) -> String {
-    let mut plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \
-         \"-//Apple//DTD PLIST 1.0//EN\" \
-         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist \
-         version=\"1.0\">\n<dict>\n    <key>Label</key>\n    \
-         <string>{}</string>\n    <key>ProgramArguments</key>\n    \
-         <array>\n        <string>/bin/sh</string>\n        \
-         <string>-c</string>\n        <string>exec {}</string>\n    \
-         </array>\n",
-        xml_escape(name),
-        xml_escape(run)
-    );
-    let mut key = |k: &str, v: &str| {
-        let _ = write!(
-            plist,
-            "    <key>{k}</key>\n    <string>{}</string>\n",
-            xml_escape(v)
-        );
-    };
-    if let Some(dir) = &service.working_dir {
-        key("WorkingDirectory", dir);
-    }
-    if let Some(log) = &service.log_path {
-        key("StandardOutPath", log);
-    }
-    if let Some(log) = &service.error_log_path {
-        key("StandardErrorPath", log);
-    }
-    if let Some(env) = &service.env {
-        let mut env: Vec<_> = env.iter().collect();
-        env.sort();
-        plist.push_str("    <key>EnvironmentVariables</key>\n    <dict>\n");
-        for (k, v) in env {
-            let _ = write!(
-                plist,
-                "        <key>{}</key>\n        <string>{}</string>\n",
-                xml_escape(k),
-                xml_escape(v)
-            );
-        }
-        plist.push_str("    </dict>\n");
-    }
-    if service.run_at_load {
-        plist.push_str("    <key>RunAtLoad</key>\n    <true/>\n");
-    }
-    plist.push_str("</dict>\n</plist>\n");
-    plist
-}
-
-/// Registers a generated Windows service (or updates its command).
-fn register_windows(
-    name: &str,
-    run_cmd: &str,
-    service: &Service
-) -> Result<()> {
-    if skip_commands() {
-        return Ok(());
-    }
-    let exists = Command::new("sc")
-        .arg("query")
-        .arg(name)
-        .output()
-        .is_ok_and(|o| o.status.success());
-    let mut cmd = Command::new("sc");
-    cmd.arg(if exists { "config" } else { "create" })
-        .arg(name)
-        .arg("binPath=")
-        .arg(run_cmd)
-        .arg("start=")
-        .arg(if service.run_at_load {
-            "auto"
-        } else {
-            "demand"
-        });
-    run(&mut cmd, "sc create")
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashMap};
 
-    use super::{Service, systemd_unit, validate};
+    use super::systemd::systemd_unit;
+    use super::{Service, validate};
 
     /// A generated service with every field set.
     fn sample() -> Service {

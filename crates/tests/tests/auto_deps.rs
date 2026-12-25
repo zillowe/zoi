@@ -27,8 +27,12 @@ fn cc(dir: &Path, args: &[&str]) -> bool {
 }
 
 /// Builds `libzad.so.1` (exporting `zad` under `ZAD_1`) and `zadtool`,
-/// which links it, in `dir`. `None` without a C compiler.
+/// which links it, in `dir`. `None` without a C compiler that makes ELF
+/// files.
 fn build_library_and_program(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     fs::write(dir.join("zad.c"), "int zad(void) { return 7; }\n").ok()?;
     fs::write(dir.join("zad.map"), "ZAD_1 { global: zad; local: *; };\n")
         .ok()?;
@@ -51,7 +55,11 @@ fn build_library_and_program(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     ) {
         return None;
     }
-    std::os::unix::fs::symlink("libzad.so.1", dir.join("libzad.so")).ok()?;
+    zoi_core::utils::symlink_file(
+        Path::new("libzad.so.1"),
+        &dir.join("libzad.so")
+    )
+    .ok()?;
     if !cc(dir, &["-o", "zadtool", "tool.c", "-L.", "-lzad"]) {
         return None;
     }
@@ -227,14 +235,19 @@ impl Registry {
     /// Adds the package `name` 1.0.0 (a recipe, and its row in the synced
     /// index with `deps` as what its archive was detected to have).
     fn add(&self, name: &str, deps: DetectedDeps) {
-        let dir = self.core.join(name);
+        self.add_to("core", name, deps);
+    }
+
+    /// [`Self::add`] to the repository `repo`.
+    fn add_to(&self, repo: &str, name: &str, deps: DetectedDeps) {
+        let dir = self.core.with_file_name(repo).join(name);
         fs::create_dir_all(&dir).expect("package dir");
         fs::write(
             dir.join(format!("{name}.pkg.lua")),
             format!(
                 r#"metadata({{
   name = "{name}",
-  repo = "core",
+  repo = "{repo}",
   version = "1.0.0",
   description = "{name}",
   maintainer = {{ name = "t", email = "t@example.com" }},
@@ -246,7 +259,7 @@ impl Registry {
         .expect("recipe");
         let pkg = types::Package {
             name: name.to_string(),
-            repo: "core".to_string(),
+            repo: repo.to_string(),
             version: Some("1.0.0".to_string()),
             description: name.to_string(),
             detected_deps: Some(deps),
@@ -340,6 +353,88 @@ fn a_detected_requirement_pulls_in_its_provider() {
     assert!(app.pkg.detected_deps.is_some(), "kept for the manifest");
 }
 
+/// Among several packages with a library, a requested one is taken, else the
+/// first in the registry's order of repositories, not the alphabet's.
+#[test]
+fn the_provider_of_a_library_follows_the_registrys_order() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    fs::write(
+        reg.core.with_file_name("repo.yaml"),
+        "name: autoreg\nhandle: autoreg\ndescription: test\nrepos:\n  - { \
+         name: main, type: official, active: true }\n  - { name: core, type: \
+         official, active: true }\n"
+    )
+    .expect("repo.yaml");
+    let library = || detected(&["so:libzoiq.so.1"], &[]);
+    reg.add_to("core", "a-lib", library());
+    reg.add_to("main", "b-lib", library());
+    reg.add_to("main", "c-lib", library());
+    reg.add("app", detected(&[], &["so:libzoiq.so.1"]));
+
+    let solve = |sources: &[&str]| names(&resolve(sources).expect("resolves"));
+    assert_eq!(solve(&["app"]), ["app", "b-lib"]);
+    assert_eq!(solve(&["app", "@main/c-lib"]), ["app", "c-lib"]);
+}
+
+/// Of the sub-packages with a library, the one the transaction has is taken,
+/// else `main`: the others may conflict with it.
+#[test]
+fn the_provider_of_a_library_is_the_sub_package_in_use() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    let dir = reg.core.join("fw");
+    fs::create_dir_all(&dir).expect("package dir");
+    fs::write(
+        dir.join("fw.pkg.lua"),
+        r#"metadata({
+  name = "fw",
+  repo = "core",
+  version = "1.0.0",
+  description = "fw",
+  maintainer = { name = "t", email = "t@example.com" },
+  types = { "source" },
+  sub_packages = { "main", "legacy" },
+  main_subs = { "main" },
+})
+"#
+    )
+    .expect("recipe");
+    let conn = db::open_connection("autoreg").expect("db");
+    for part in ["legacy", "main"] {
+        let pkg = types::Package {
+            name: "fw".to_string(),
+            repo: "core".to_string(),
+            version: Some("1.0.0".to_string()),
+            description: "fw".to_string(),
+            sub_packages: Some(vec!["main".to_string(), "legacy".to_string()]),
+            main_subs: Some(vec!["main".to_string()]),
+            detected_deps: Some(detected(&["so:libzoifw.so.1"], &[])),
+            ..Default::default()
+        };
+        db::update_package(&conn, &pkg, "autoreg", None, Some(part), None)
+            .expect("row");
+    }
+    drop(conn);
+    db::close_cached_connections();
+    reg.add("app", detected(&[], &["so:libzoifw.so.1"]));
+
+    let parts = |sources: &[&str]| {
+        let graph = resolve(sources).expect("resolves");
+        let mut parts: Vec<String> = graph
+            .nodes
+            .values()
+            .filter(|n| n.pkg.name == "fw")
+            .filter_map(|n| n.sub_package.clone())
+            .collect();
+        parts.sort();
+        parts
+    };
+    assert_eq!(parts(&["app"]), ["main"]);
+    assert_eq!(parts(&["app", "fw"]), ["main"]);
+    assert_eq!(parts(&["app", "fw:legacy"]), ["legacy"]);
+}
+
 #[test]
 fn a_package_built_before_detection_is_found_by_its_files() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -422,6 +517,39 @@ fn a_missing_symbol_version_is_not_provided() {
     );
     let message = format!("{:#}", resolve(&["app"]).expect_err("needs Q_2"));
     assert!(message.contains("Q_2"), "{message}");
+}
+
+/// Two packages that need the same library, one of them a newer symbol
+/// version, each get a provider that has what they need.
+#[test]
+fn a_newer_symbol_version_is_not_met_by_an_older_library() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    let old = ["so:libzoiq.so.1", "so:libzoiq.so.1(Q_1)"];
+    let new = [
+        "so:libzoiq.so.1",
+        "so:libzoiq.so.1(Q_1)",
+        "so:libzoiq.so.1(Q_2)"
+    ];
+    reg.add("a-old", detected(&old, &[]));
+    reg.add("b-new", detected(&new, &[]));
+    reg.add("c-new", detected(&new, &[]));
+    reg.add("modest", detected(&[], &old));
+    reg.add("modern", detected(&[], &new));
+
+    for request in [["modern", "modest"], ["modest", "modern"]] {
+        let graph = resolve(&request).expect("resolves");
+        let needs = graph
+            .adj
+            .iter()
+            .find(|(id, _)| id.starts_with("modern"))
+            .map(|(_, needs)| needs.clone())
+            .expect("modern is in the graph");
+        assert!(
+            needs.iter().any(|id| id.contains("-new")),
+            "{request:?}: {needs:?}"
+        );
+    }
 }
 
 #[test]
@@ -685,6 +813,7 @@ end
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
         keep_zsa: false,
+        offline_build: false,
         secret: Vec::new()
     })
     .expect("build");
@@ -709,4 +838,40 @@ fn the_hosts_c_library_is_found() {
     assert!(zoi_install::compat::host_has_library("libc.so.6"));
     assert!(!zoi_install::compat::host_has_library("libzoinowhere.so.9"));
     assert!(!zoi_install::compat::host_has_library("../libc.so.6"));
+}
+
+/// An installed library without what a new package was linked against is too
+/// old for it, although the package declares no version.
+#[test]
+fn an_installed_provider_without_a_needed_symbol_version_is_too_old() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    let old = ["so:libzoiq.so.1", "so:libzoiq.so.1(Q_1)"];
+    let new = [
+        "so:libzoiq.so.1",
+        "so:libzoiq.so.1(Q_1)",
+        "so:libzoiq.so.1(Q_2)"
+    ];
+    reg.add("libq", detected(&new, &[]));
+    reg.add("app", detected(&[], &new));
+    let graph = resolve(&["app"]).expect("resolves");
+    let id = graph
+        .nodes
+        .iter()
+        .find(|(_, node)| node.pkg.name == "libq")
+        .map(|(id, _)| id.clone())
+        .expect("libq is in the graph");
+    let outdated = |detected: DetectedDeps| {
+        let kept = [(id.clone(), manifest("libq", detected))];
+        zoi_install::resolver::outdated_dependencies(&graph, &kept)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    let found = outdated(detected(&old, &[]));
+    assert_eq!(found.len(), 1, "{found:?}");
+    let message = found.join("");
+    assert!(message.contains("libzoiq.so.1 (Q_1, Q_2)"), "{message}");
+    assert_eq!(outdated(detected(&new, &[])), Vec::<String>::new());
 }

@@ -1,4 +1,6 @@
 //! `system.lua` settings applied to a fake root.
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -386,4 +388,71 @@ fn a_resolv_conf_not_pointing_at_resolved_is_kept() {
     );
     assert_eq!(read(r, "etc/resolv.conf"), "nameserver 1.1.1.1\n");
     assert_eq!(report.removed, Vec::<String>::new());
+}
+
+#[test]
+fn a_part_of_a_setting_that_is_gone_is_undone() {
+    let root = fake_root();
+    let r = root.path();
+    let full = apply_settings(r, &full_config(), false);
+
+    let mut config = SystemConfig::default();
+    config.system.locales = Some(vec!["de_DE.UTF-8".to_string()]);
+    config.system.keyboard = Some(KeyboardConfig::default());
+    let mut report = apply_settings(r, &config, false);
+    let gone: Vec<String> = full
+        .managed
+        .iter()
+        .filter(|p| !report.managed.contains(p))
+        .cloned()
+        .collect();
+    zoi_system::settings::unmanage(r, &gone, false, &mut report);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!r.join("etc/locale.conf").exists());
+    assert!(!r.join("etc/X11/xorg.conf.d/00-keyboard.conf").exists());
+    assert!(read(r, "etc/locale.gen").contains("\nde_DE.UTF-8 UTF-8\n"));
+}
+
+/// A shared file that cannot be read as text is not taken as empty.
+#[test]
+fn a_hosts_file_in_another_encoding_is_left_alone() {
+    let root = fake_root();
+    let hosts = root.path().join("etc/hosts");
+    let text = b"127.0.0.1 localhost\n# caf\xe9\n";
+    fs::write(&hosts, text).expect("hosts");
+    let mut config = SystemConfig::default();
+    config.system.hostname = Some("box".to_string());
+    let mut report = apply_settings(root.path(), &config, false);
+    assert!(
+        report.errors.iter().any(|e| e.contains("etc/hosts")),
+        "{:?}",
+        report.errors
+    );
+
+    // Nor is it forgotten when it cannot be cleaned up.
+    let block = "block:/etc/hosts".to_string();
+    report.managed.clear();
+    let gone = [block.clone()];
+    zoi_system::settings::unmanage(root.path(), &gone, false, &mut report);
+    assert_eq!(report.managed, [block]);
+    assert_eq!(fs::read(&hosts).expect("hosts"), text);
+}
+
+#[test]
+fn the_fstab_before_is_kept_as_a_backup() {
+    let root = fake_root();
+    let r = root.path();
+    let old = "UUID=1 / ext4 defaults 0 1\n";
+    fs::write(r.join("etc/fstab"), old).expect("fstab");
+    let config = SystemConfig {
+        filesystems: full_config().filesystems,
+        ..SystemConfig::default()
+    };
+    let report = apply_settings(r, &config, false);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(read(r, "etc/fstab.zoi-bak"), old);
+
+    // An apply that changes nothing keeps the backup, too.
+    apply_settings(r, &config, false);
+    assert_eq!(read(r, "etc/fstab.zoi-bak"), old);
 }

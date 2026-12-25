@@ -98,16 +98,10 @@ fn test_audit_hash_chain_verification_and_tamper_detection() {
         audit::get_audit_log_path().expect("audit log path should resolve");
     let content =
         fs::read_to_string(&log_path).expect("audit log should exist");
-    let mut log: audit::AuditLog =
-        serde_json::from_str(&content).expect("audit log should be valid JSON");
-    log.entries
-        .first_mut()
-        .expect("Value should exist in test")
-        .entry
-        .package_name = "tampered-package".to_string();
+    assert_eq!(content.lines().count(), 2, "one line per event");
     fs::write(
         &log_path,
-        serde_json::to_string_pretty(&log).expect("unwrap failed")
+        content.replacen("audit-a", "tampered-package", 1)
     )
     .expect("tampered log should write");
 
@@ -119,6 +113,42 @@ fn test_audit_hash_chain_verification_and_tamper_detection() {
         "unexpected tamper message: {}",
         tamper_report.message
     );
+}
+
+/// A log cut short by a crash is reported, and what is left of it stays when
+/// the next event is added.
+#[test]
+fn a_damaged_audit_log_is_reported_and_never_overwritten() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir should be created");
+    ctx.set_env_var("HOME", tmp.path());
+    let cfg = types::Config {
+        audit_log_enabled: true,
+        ..Default::default()
+    };
+    config::write_user_config(&cfg).expect("config should be written");
+
+    for name in ["audit-a", "audit-b"] {
+        audit::log_event(AuditAction::Install, &test_manifest(name, "1.0.0"))
+            .expect("log");
+    }
+    let log_path = audit::get_audit_log_path().expect("path");
+    let mut content = fs::read(&log_path).expect("read");
+    content.truncate(content.len() - 20);
+    fs::write(&log_path, &content).expect("tear");
+
+    assert!(!audit::verify_chain().expect("verify").valid);
+    audit::log_event(AuditAction::Install, &test_manifest("audit-c", "1.0.0"))
+        .expect("log");
+    let after = fs::read(&log_path).expect("read");
+    assert!(after.starts_with(&content), "the history was overwritten");
+    let names: Vec<String> = audit::get_history()
+        .expect("history")
+        .into_iter()
+        .map(|entry| entry.package_name)
+        .collect();
+    assert_eq!(names, ["audit-a", "audit-c"]);
+    assert!(!audit::verify_chain().expect("verify").valid);
 }
 
 #[test]
@@ -179,4 +209,37 @@ fn test_audit_export_json_and_ndjson() {
             "ndjson line should include hash field"
         );
     }
+}
+
+/// A log in the format of earlier versions is moved aside and not called
+/// damaged, whether it is read or added to first.
+#[test]
+fn an_old_audit_log_is_moved_aside() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    config::write_user_config(&types::Config {
+        audit_log_enabled: true,
+        ..Default::default()
+    })
+    .expect("config");
+    let log_path = audit::get_audit_log_path().expect("path");
+    let old = "{\n  \"version\": \"1.39.0\",\n  \"entries\": []\n}";
+
+    fs::write(&log_path, old).expect("old log");
+    let report = audit::verify_chain().expect("verify");
+    assert!(report.valid, "{}", report.message);
+    assert!(!log_path.exists());
+    let first = log_path.with_file_name("audit.json.old");
+    assert_eq!(fs::read_to_string(&first).expect("kept"), old);
+
+    // Another one does not replace the first, and the new log goes on.
+    fs::write(&log_path, old).expect("old log");
+    audit::log_event(AuditAction::Install, &test_manifest("new", "1.0.0"))
+        .expect("log");
+    assert!(first.is_file());
+    assert!(log_path.with_file_name("audit.json.old.2").is_file());
+    let report = audit::verify_chain().expect("verify");
+    assert!(report.valid, "{}", report.message);
+    assert_eq!(report.total_entries, 1);
 }

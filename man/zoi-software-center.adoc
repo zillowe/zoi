@@ -9,7 +9,7 @@ zoi-software-center - find, install, update and undo software with Zoi, graphica
 
 == Synopsis
 
-*zoi-software-center* [*--config* _FILE_] [_PACKAGE_ | *--updates*]
+*zoi-software-center* [*--config* _FILE_] [_PACKAGE_ | *--updates* | *--notify*]
 
 == Description
 
@@ -32,6 +32,22 @@ computer; only the lines concerned change. On ZoiOS, the settings can also
 change what *system.lua* declares, such as the host name, users and
 services.
 
+The window shows changes made elsewhere, such as by *zoi* in a terminal,
+after a few seconds. Closed while something is being installed, updated or
+removed, it asks whether to stay open or to close once that is done.
+
+While Zoi works, the window shows how far it is. An installation, removal or
+update can be cancelled until it starts to change packages. It cannot when it
+also changes *home.lua* or *system.lua*, nor for the whole system on macOS.
+
+On Linux, *zoi-software-center-notify.timer* (*systemctl --user*) looks for
+updates once a day and tells of new ones in a notification, security fixes
+first. The distribution decides whether it is on at first; the settings turn
+it on and off with *systemctl*(1). They do not show it where it is not
+installed, where the administrator masked it, or while
+*zoi-update-notice.timer* is enabled, which shows the updates at login: it
+does nothing then.
+
 == Options
 
 _PACKAGE_::
@@ -39,6 +55,12 @@ _PACKAGE_::
 
 *--updates*::
   Show the updates.
+
+*--notify*::
+  Look for updates and tell of them in a notification, at most once a day,
+  without a window. Only on Linux with systemd; the timer runs it. It fails
+  when the lists of software could not be fetched and there is nothing new to
+  tell, or when no desktop shows notifications.
 
 *--config* _FILE_::
   Use _FILE_ as the distribution's set-up.
@@ -65,7 +87,9 @@ _PACKAGE_::
   `night` (pure black) as `appearance`.
 
 ~/.cache/zoi-software-center::
-  Downloaded icons and screenshots.
+  Downloaded icons and screenshots, and the updates that were told of.
+  Pictures not shown for 60 days are removed, and with more than 300 MB those
+  shown longest ago.
 
 == Examples
 

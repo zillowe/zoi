@@ -79,7 +79,7 @@ end
     fs::create_dir_all(&sysroot).expect("unwrap failed");
     common::TestContextGuard::set_sysroot(sysroot.clone());
 
-    let system_config_dir = sysroot.join("etc").join("zoi");
+    let system_config_dir = zoi_core::utils::get_system_config_dir();
     fs::create_dir_all(&system_config_dir).expect("unwrap failed");
     fs::write(
         system_config_dir.join("config.yaml"),

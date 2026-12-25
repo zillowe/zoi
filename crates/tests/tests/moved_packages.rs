@@ -197,3 +197,81 @@ fn an_old_id_resolves_to_the_sub_package_that_replaces_it() {
     assert_eq!(lvm2_subs(&["@core/device-mapper"]), moved);
     assert_eq!(lvm2_subs(&["@core/old-user", "@core/new-user"]), moved);
 }
+
+/// The last sync's index tells which recipes replace others; without one
+/// they are found by reading the recipes.
+#[test]
+fn replacing_recipes_come_from_the_index_when_there_is_one() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path().join("home"));
+    ctx.set_env_var("XDG_CACHE_HOME", tmp.path().join("cache"));
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path());
+    let registry = tmp.path().join("testreg");
+    for name in ["first", "second"] {
+        let dir = registry.join("core").join(name);
+        fs::create_dir_all(&dir).expect("package dir");
+        fs::write(
+            dir.join(format!("{name}.pkg.lua")),
+            format!(
+                r#"metadata({{
+  name = "{name}",
+  repo = "core",
+  version = "1.0.0",
+  description = "{name}",
+  maintainer = {{ name = "t", email = "t@example.com" }},
+  types = {{ "source" }},
+  replaces = {{ "@core/old-{name}" }}
+}})
+"#
+            )
+        )
+        .expect("recipe");
+    }
+    let replacing = || -> Vec<String> {
+        let mut names: Vec<String> =
+            zoi_resolver::moved::replacing_packages(&registry)
+                .into_iter()
+                .map(|(pkg, ..)| pkg.name)
+                .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(replacing(), ["first", "second"], "no database");
+
+    let conn = zoi_db::open_connection("testreg").expect("open db");
+    assert_eq!(replacing(), ["first", "second"], "nothing indexed");
+
+    let entry =
+        |path: &str, package: &types::Package| zoi_db::IndexCacheEntry {
+            path: path.to_string(),
+            fingerprint: String::new(),
+            package_json: serde_json::to_string(package).expect("json"),
+            files: None,
+            sizes: None,
+            hash: None,
+            subs: Vec::new(),
+            complete: true,
+            fetched_at: 0
+        };
+    let plain = types::Package {
+        name: "first".to_string(),
+        description: "replaces nothing".to_string(),
+        ..Default::default()
+    };
+    let replaces = types::Package {
+        name: "second".to_string(),
+        replaces: Some(vec!["@core/old-second".to_string()]),
+        ..Default::default()
+    };
+    zoi_db::store_index_cache(
+        &conn,
+        &[
+            entry("core/first/first.pkg.lua", &plain),
+            entry("core/second/second.pkg.lua", &replaces),
+            entry("../outside/outside.pkg.lua", &replaces)
+        ]
+    )
+    .expect("store");
+    assert_eq!(replacing(), ["second"]);
+}

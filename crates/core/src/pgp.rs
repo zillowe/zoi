@@ -192,7 +192,8 @@ pub fn validate_key_name(name: &str) -> Result<()> {
 /// same name and the same primary fingerprint already exists, it is updated
 /// (e.g. to pick up new subkeys or an extended expiry). A key with the same
 /// name but a *different* fingerprint is never replaced: the existing key must
-/// be removed explicitly first.
+/// be removed explicitly first. An update only adds to the stored key, so a
+/// revocation is kept, and one published since is stored.
 ///
 /// # Errors
 ///
@@ -219,7 +220,15 @@ fn store_key_bytes(
 ) -> Result<()> {
     validate_key_name(name)?;
 
+    let dest_path = get_pgp_dir()?.join(format!("{name}.asc"));
+    // The usual case for the built-in keys, at every start of Zoi.
+    if fs::read(&dest_path).is_ok_and(|stored| stored == key_bytes) {
+        return Ok(());
+    }
     let (cert, public_bytes) = public_key_bytes(key_bytes)?;
+    if let Some(stored) = stored_copy(&dest_path, &cert) {
+        return update_stored_key(&dest_path, stored, cert, name, quiet);
+    }
     validate_cert(&cert)?;
     if public_bytes.is_some() && !quiet {
         println!(
@@ -229,23 +238,10 @@ fn store_key_bytes(
     }
     let key_bytes = public_bytes.as_deref().unwrap_or(key_bytes);
 
-    let pgp_dir = get_pgp_dir()?;
-    let dest_path = pgp_dir.join(format!("{name}.asc"));
-
-    let existing_bytes = if dest_path.exists() {
-        let existing_bytes = fs::read(&dest_path)?;
-        if existing_bytes == key_bytes {
-            return Ok(());
-        }
-        Some(existing_bytes)
-    } else {
-        None
-    };
-
-    if let Some(existing_bytes) = existing_bytes {
-        if let Ok(existing) = Cert::from_bytes(&existing_bytes) {
-            let same_key = existing.fingerprint() == cert.fingerprint();
-            if !same_key && !allow_replace {
+    if dest_path.exists() {
+        // Another key: the same one was updated above.
+        if let Ok(existing) = Cert::from_bytes(&fs::read(&dest_path)?) {
+            if !allow_replace {
                 return Err(anyhow!(
                     "A different key (fingerprint {}) is already stored under \
                      the name '{name}'. Refusing to replace it with key {}. \
@@ -276,6 +272,94 @@ fn store_key_bytes(
     }
 
     Ok(())
+}
+
+/// The key stored at `path`, if it is the same key as `cert` (perhaps in
+/// another state).
+fn stored_copy(path: &Path, cert: &Cert) -> Option<Cert> {
+    let stored = Cert::from_bytes(&fs::read(path).ok()?).ok()?;
+    (stored.fingerprint() == cert.fingerprint()).then_some(stored)
+}
+
+/// Adds what `cert` has that `stored`, the copy of the same key at `path`,
+/// has not: subkeys, a later expiry, a revocation.
+///
+/// Nothing is taken away, so an old copy cannot undo a revocation. A key
+/// that is revoked now is stored like that: refusing it would leave the
+/// copy from before the revocation trusted.
+///
+/// # Errors
+///
+/// Returns an error if the copies cannot be merged or the file cannot be
+/// written.
+fn update_stored_key(
+    path: &Path,
+    stored: Cert,
+    cert: Cert,
+    name: &str,
+    quiet: bool
+) -> Result<()> {
+    use sequoia_openpgp::serialize::SerializeInto;
+    let is_revoked = |cert: &Cert| {
+        matches!(
+            cert.revocation_status(&StandardPolicy::new(), None),
+            RevocationStatus::Revoked(_)
+        )
+    };
+    let before = stored.to_vec()?;
+    let was_revoked = is_revoked(&stored);
+    let merged = stored.merge_public(cert)?;
+    if merged.to_vec()? == before {
+        return Ok(());
+    }
+    write_public_key_file(path, &merged.armored().to_vec()?)?;
+    if !was_revoked && is_revoked(&merged) {
+        eprintln!(
+            "{} The key '{name}' was revoked by its owner. Zoi no longer \
+             accepts what it signs.",
+            "Warning:".yellow()
+        );
+    } else if !quiet {
+        println!("Successfully updated key '{}'.", name.cyan());
+    }
+    Ok(())
+}
+
+/// Checks a key before it is stored as `name`: a new one must be valid. For
+/// one that is stored already, any news counts, a revocation above all.
+///
+/// # Errors
+///
+/// Returns an error if the name or the key is not valid.
+fn check_new_key(cert: &Cert, name: &str, quiet: bool) -> Result<()> {
+    validate_key_name(name)?;
+    let path = get_pgp_dir()?.join(format!("{name}.asc"));
+    if stored_copy(&path, cert).is_some() {
+        return Ok(());
+    }
+    validate_cert(cert)?;
+    if !quiet {
+        println!("{}", "Key is valid.".green());
+    }
+    Ok(())
+}
+
+/// Checks that `cert` is the key with the full fingerprint `wanted`.
+///
+/// # Errors
+///
+/// Returns an error if it is another key.
+fn check_fingerprint(cert: &Cert, wanted: &str) -> Result<()> {
+    let found = cert.fingerprint().to_hex();
+    if normalize_full_fingerprint(wanted)
+        .is_some_and(|wanted| wanted.eq_ignore_ascii_case(&found))
+    {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "The keyserver sent the key {found} instead of {wanted}. Give the \
+         full fingerprint of the primary key."
+    ))
 }
 
 /// Parses `key_bytes` as one certificate. When it carries secret key
@@ -350,10 +434,7 @@ pub fn add_key_from_path(
     }
     let key_bytes = fs::read(key_path)?;
     let (cert, _) = public_key_bytes(&key_bytes)?;
-    validate_cert(&cert)?;
-    if !quiet {
-        println!("{}", "Key is valid.".green());
-    }
+    check_new_key(&cert, key_name, quiet)?;
 
     add_key_from_bytes(&key_bytes, key_name, quiet)
 }
@@ -365,8 +446,8 @@ pub fn add_key_from_path(
 ///
 /// # Errors
 ///
-/// Returns an error if the key cannot be fetched from the keyserver or is
-/// invalid.
+/// Returns an error if the key cannot be fetched from the keyserver, is
+/// invalid, or is not the one asked for.
 pub fn add_key_from_fingerprint(
     fingerprint: &str,
     name: &str,
@@ -394,15 +475,12 @@ pub fn add_key_from_fingerprint(
 
     let key_bytes = response.bytes()?.to_vec();
 
-    validate_key_name(name)?;
     if !quiet {
         println!("Validating PGP key...");
     }
     let (cert, _) = public_key_bytes(&key_bytes)?;
-    validate_cert(&cert)?;
-    if !quiet {
-        println!("{}", "Key is valid.".green());
-    }
+    check_fingerprint(&cert, fingerprint)?;
+    check_new_key(&cert, name, quiet)?;
 
     add_key_from_bytes(&key_bytes, name, quiet)?;
     mark_key_fetched(name)
@@ -433,15 +511,11 @@ pub fn add_key_from_url(url: &str, name: &str, quiet: bool) -> Result<()> {
 
     let key_bytes = response.bytes()?.to_vec();
 
-    validate_key_name(name)?;
     if !quiet {
         println!("Validating PGP key...");
     }
     let (cert, _) = public_key_bytes(&key_bytes)?;
-    validate_cert(&cert)?;
-    if !quiet {
-        println!("{}", "Key is valid.".green());
-    }
+    check_new_key(&cert, name, quiet)?;
 
     add_key_from_bytes(&key_bytes, name, quiet)?;
     mark_key_fetched(name)
@@ -1012,13 +1086,15 @@ pub fn is_post_quantum_algo(
 /// Returns whether the merged configuration requires post-quantum
 /// signatures (`policy.signature_enforcement.require_post_quantum`).
 ///
-/// A configuration that cannot be read counts as not requiring them, like
-/// every other optional policy.
-pub fn post_quantum_required() -> bool {
-    crate::config::read_config()
-        .ok()
-        .and_then(|config| config.policy.signature_enforcement)
-        .is_some_and(|policy| policy.require_post_quantum)
+/// # Errors
+///
+/// Returns an error if the configuration cannot be read: it may well require
+/// them.
+pub fn post_quantum_required() -> Result<bool> {
+    Ok(crate::config::read_config()?
+        .policy
+        .signature_enforcement
+        .is_some_and(|policy| policy.require_post_quantum))
 }
 
 /// Generates a post-quantum signing certificate: a v6 (RFC 9580) key whose
@@ -1394,7 +1470,6 @@ pub fn verify_detached_signature_multi_key(
     trusted_certs: Vec<Cert>
 ) -> Result<()> {
     let policy = &StandardPolicy::new();
-    let data = fs::read(data_path)?;
     let signature = fs::read(signature_path)?;
 
     let helper = MultiCertHelper {
@@ -1405,7 +1480,7 @@ pub fn verify_detached_signature_multi_key(
     let mut verifier = DetachedVerifierBuilder::from_bytes(&signature)?
         .with_policy(policy, None, helper)?;
 
-    verifier.verify_bytes(&data)?;
+    verifier.verify_reader(fs::File::open(data_path)?)?;
 
     Ok(())
 }
@@ -1428,9 +1503,18 @@ pub fn verify_trusted_signature(
     signature_path: &Path,
     trusted_certs: Vec<Cert>
 ) -> Result<()> {
-    let data = fs::read(data_path)?;
+    let policy = &StandardPolicy::new();
     let signature = fs::read(signature_path)?;
-    verify_trusted_signature_bytes(&data, &signature, trusted_certs)
+    let helper = MultiCertHelper {
+        certs: trusted_certs,
+        require_post_quantum: post_quantum_required()?
+    };
+    let mut verifier = DetachedVerifierBuilder::from_bytes(&signature)?
+        .with_policy(policy, None, helper)?;
+    // Read piece by piece: an archive can be larger than the memory, and
+    // several are checked at once.
+    verifier.verify_reader(fs::File::open(data_path)?)?;
+    Ok(())
 }
 
 /// Like [`verify_trusted_signature`], for data and a signature in memory.
@@ -1447,7 +1531,7 @@ pub fn verify_trusted_signature_bytes(
         data,
         signature,
         trusted_certs,
-        post_quantum_required()
+        post_quantum_required()?
     )
 }
 
@@ -1641,5 +1725,27 @@ pub fn explain_policy_rejection(
              relaxes it",
             reasons.join("; ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sequoia_openpgp::cert::CertBuilder;
+
+    use super::*;
+
+    #[test]
+    fn a_fetched_key_must_be_the_one_asked_for() {
+        /// A new key.
+        fn key() -> Cert {
+            CertBuilder::new().generate().expect("key").0
+        }
+        let wanted = key();
+        let fingerprint = wanted.fingerprint().to_hex();
+        check_fingerprint(&wanted, &fingerprint).expect("the same key");
+        check_fingerprint(&wanted, &fingerprint.to_lowercase())
+            .expect("in lower case");
+        assert!(check_fingerprint(&key(), &fingerprint).is_err());
+        assert!(check_fingerprint(&wanted, "0123ABCD").is_err());
     }
 }

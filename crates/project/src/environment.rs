@@ -65,7 +65,10 @@ pub fn setup(
         env_to_setup.name.bold()
     );
 
-    check_packages(config)?;
+    // The project's own packages count as installed.
+    let mut check_env = HashMap::new();
+    add_project_path(&std::env::current_dir()?, config, &mut check_env);
+    check_packages(config, &check_env)?;
 
     let platform = utils::get_platform()?;
 
@@ -111,6 +114,17 @@ pub fn project_bin_dir(
     (config.config.local && bin_dir.is_dir()).then_some(bin_dir)
 }
 
+/// Whether `name` is the variable `PATH`; Windows ignores the case of it.
+fn is_path_var(name: &str) -> bool {
+    name == "PATH" || (cfg!(windows) && name.eq_ignore_ascii_case("PATH"))
+}
+
+/// Whether two entries of `PATH` name the same directory; Windows ignores
+/// the case of it, and shells there change that of the drive.
+fn is_same_entry(a: &str, b: &str) -> bool {
+    a == b || (cfg!(windows) && a.eq_ignore_ascii_case(b))
+}
+
 /// Puts the project's `bin` directory (see [`project_bin_dir`]) first on
 /// the `PATH` in `env_vars`, so the commands Zoi runs for the project (its
 /// tasks and environment steps) find the project's packages as `zoi dev`
@@ -121,7 +135,7 @@ pub fn add_project_path<S: std::hash::BuildHasher>(
     config: &config::ProjectConfig,
     env_vars: &mut HashMap<String, String, S>
 ) {
-    if env_vars.contains_key("PATH") {
+    if env_vars.keys().any(|name| is_path_var(name)) {
         return;
     }
     let Some(bin_dir) = project_bin_dir(root, config) else {
@@ -137,8 +151,12 @@ pub fn add_project_path<S: std::hash::BuildHasher>(
     }
 }
 
-/// Runs the project's `checks()` commands and reports which fail.
-fn check_packages(config: &config::ProjectConfig) -> Result<()> {
+/// Runs the project's `checks()` commands with `env_vars` set and reports
+/// which fail.
+fn check_packages(
+    config: &config::ProjectConfig,
+    env_vars: &HashMap<String, String>
+) -> Result<()> {
     if config.packages.is_empty() {
         return Ok(());
     }
@@ -149,6 +167,7 @@ fn check_packages(config: &config::ProjectConfig) -> Result<()> {
         let _ = io::stdout().flush();
 
         let status = executor::get_shell_command(&package.check)
+            .envs(env_vars)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()?;
@@ -176,6 +195,9 @@ const HOOK_VARS_VAR: &str = "ZOI_HOOK_VARS";
 /// Prefix of the variables keeping the value a hooked variable had before
 /// the hook set it.
 const HOOK_OLD_PREFIX: &str = "ZOI_HOOK_OLD_";
+/// Variable naming the project the shell hook said is not approved, so it
+/// says so once and not at every prompt.
+const HOOK_NOTICE_VAR: &str = "ZOI_HOOK_NOTICE";
 
 /// What the shell hook applies while the shell is inside a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +272,7 @@ pub fn hook_target(
     }
     // `PATH` is the hook's own to manage; names a shell cannot export are
     // left out rather than breaking the generated script.
-    vars.retain(|name, _| name != "PATH" && is_valid_var_name(name));
+    vars.retain(|name, _| !is_path_var(name) && is_valid_var_name(name));
 
     Ok(HookTarget {
         root: root.to_path_buf(),
@@ -289,7 +311,10 @@ pub fn hook_changes<S: std::hash::BuildHasher>(
     let path = current.get("PATH").cloned().unwrap_or_default();
     let base_entries: Vec<&str> = path
         .split(sep)
-        .filter(|entry| !entry.is_empty() && Some(*entry) != previous_entry)
+        .filter(|entry| {
+            !entry.is_empty()
+                && !previous_entry.is_some_and(|p| is_same_entry(entry, p))
+        })
         .collect();
     // The value a variable had before the hook set it.
     let base_value = |name: &str| -> Option<String> {
@@ -349,7 +374,7 @@ pub fn hook_changes<S: std::hash::BuildHasher>(
         .map(|dir| dir.to_string_lossy().into_owned());
     let mut entries: Vec<&str> = base_entries
         .into_iter()
-        .filter(|entry| Some(*entry) != bin.as_deref())
+        .filter(|entry| !bin.as_ref().is_some_and(|b| is_same_entry(entry, b)))
         .collect();
     if let Some(bin) = &bin {
         entries.insert(0, bin);
@@ -395,17 +420,49 @@ fn fish_quote(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-/// Quotes `value` as a `PowerShell` or Elvish single-quoted string.
-fn doubled_quote(value: &str) -> String {
+/// Quotes `value` as an Elvish single-quoted string.
+fn elvish_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+/// The entries of the `PATH` `value` of Windows as the shells ported to it
+/// from Unix (those of Git and MSYS2) write them, `/c/dir` for `C:\dir`. They
+/// give the programs they start, like Zoi, the form of Windows again.
+pub fn msys_path_entries(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let entry = entry.strip_prefix(r"\\?\").unwrap_or(entry);
+            let entry = entry.replace('\\', "/");
+            match entry.split_once(':') {
+                Some((drive, rest)) if drive.len() == 1 => {
+                    format!("/{}{rest}", drive.to_ascii_lowercase())
+                }
+                _ => entry
+            }
+        })
+        .collect()
 }
 
 /// Renders environment changes as a script for `shell` to evaluate.
 pub fn render_changes(shell: Shell, changes: &[EnvChange]) -> String {
-    let sep = if cfg!(windows) { ';' } else { ':' };
+    // What `PATH` is to a shell that came from Unix.
+    let path_entries = |value: &str| -> Vec<String> {
+        if cfg!(windows) {
+            return msys_path_entries(value);
+        }
+        value.split(':').map(ToString::to_string).collect()
+    };
     let mut script = String::new();
     for change in changes {
         let line = match (shell, change) {
+            (Shell::Bash | Shell::Zsh, EnvChange::Set(k, v)) if k == "PATH" => {
+                format!(
+                    "export {k}={}",
+                    posix_quote(&path_entries(v).join(":"))
+                )
+            }
             (Shell::Bash | Shell::Zsh, EnvChange::Set(k, v)) => {
                 format!("export {k}={}", posix_quote(v))
             }
@@ -413,10 +470,10 @@ pub fn render_changes(shell: Shell, changes: &[EnvChange]) -> String {
                 format!("unset {k}")
             }
             (Shell::Fish, EnvChange::Set(k, v)) if k == "PATH" => {
-                let entries: Vec<String> = v
-                    .split(sep)
+                let entries: Vec<String> = path_entries(v)
+                    .iter()
                     .filter(|entry| !entry.is_empty())
-                    .map(fish_quote)
+                    .map(|entry| fish_quote(entry))
                     .collect();
                 format!("set -gx PATH {}", entries.join(" "))
             }
@@ -425,13 +482,13 @@ pub fn render_changes(shell: Shell, changes: &[EnvChange]) -> String {
             }
             (Shell::Fish, EnvChange::Unset(k)) => format!("set -e {k}"),
             (Shell::PowerShell, EnvChange::Set(k, v)) => {
-                format!("$env:{k} = {}", doubled_quote(v))
+                format!("$env:{k} = {}", utils::powershell_quote(v))
             }
             (Shell::PowerShell, EnvChange::Unset(k)) => {
                 format!("Remove-Item -ErrorAction SilentlyContinue Env:{k}")
             }
             (Shell::Elvish, EnvChange::Set(k, v)) => {
-                format!("set E:{k} = {}", doubled_quote(v))
+                format!("set E:{k} = {}", elvish_quote(v))
             }
             (Shell::Elvish, EnvChange::Unset(k)) => format!("unset-env {k}"),
             _ => continue
@@ -446,19 +503,45 @@ pub fn render_changes(shell: Shell, changes: &[EnvChange]) -> String {
 /// for the project containing the current directory (searched upward), or
 /// those undoing a project the shell has left.
 ///
-/// Outside a project, with nothing to undo, the script is empty.
+/// Outside a project, with nothing to undo, the script is empty. A project
+/// that is not approved (see [`crate::trust`]) counts as none: its `zoi.lua`
+/// is not evaluated, and one line on stderr says so when the shell enters
+/// it.
 ///
 /// # Errors
 ///
 /// Returns an error if the project's `zoi.lua` cannot be evaluated or
 /// `env_alias` names no environment.
 pub fn export_shell(env_alias: Option<&str>, shell: Shell) -> Result<String> {
-    let current: HashMap<String, String> = std::env::vars().collect();
-    let target = match config::find_project_root(&std::env::current_dir()?) {
-        Some(root) => {
-            let config = config::load_from(&root)?;
-            Some(hook_target(&root, &config, env_alias)?)
+    let current = config::process_env();
+    let mut unapproved = None;
+    let approved_target = |root: &Path| -> Result<Option<HookTarget>> {
+        if !crate::trust::is_approved(root)? {
+            return Ok(None);
         }
+        let config = config::load_from(root)?;
+        hook_target(root, &config, env_alias).map(Some)
+    };
+    let target = match config::find_project_root(&std::env::current_dir()?) {
+        Some(root) => match approved_target(&root) {
+            Ok(None) => {
+                unapproved = Some(root);
+                None
+            }
+            Ok(target) => target,
+            // The project the shell came from is left all the same. While
+            // one's own `zoi.lua` is being edited, its settings stay.
+            Err(e)
+                if env_alias.is_none()
+                    && current
+                        .get(HOOK_ROOT_VAR)
+                        .is_some_and(|old| Path::new(old) != root) =>
+            {
+                eprintln!("zoi: {e:#}");
+                None
+            }
+            Err(e) => return Err(e)
+        },
         None if env_alias.is_some() => {
             return Err(anyhow!(
                 "No 'zoi.lua' found in this directory or above."
@@ -466,8 +549,39 @@ pub fn export_shell(env_alias: Option<&str>, shell: Shell) -> Result<String> {
         }
         None => None
     };
-    Ok(render_changes(
-        shell,
-        &hook_changes(&current, target.as_ref())
-    ))
+    let mut changes = hook_changes(&current, target.as_ref());
+    let noticed = current.get(HOOK_NOTICE_VAR);
+    if let Some(root) = unapproved {
+        // The path as printed: control characters in a directory's name are
+        // shown escaped.
+        let root = root.to_string_lossy();
+        if noticed.map(String::as_str) != Some(&*root) {
+            eprintln!(
+                "zoi: the project in {} is not approved; run 'zoi env allow' \
+                 to let the shell hook use it",
+                root.escape_debug()
+            );
+            changes.push(EnvChange::Set(
+                HOOK_NOTICE_VAR.to_string(),
+                root.into_owned()
+            ));
+        }
+    } else if noticed.is_some() {
+        changes.push(EnvChange::Unset(HOOK_NOTICE_VAR.to_string()));
+    }
+    Ok(render_changes(shell, &changes))
+}
+
+/// The forms `PATH` has on Windows.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_shells_on_windows_get_their_own_paths() {
+        assert_eq!(
+            msys_path_entries(r"C:\my dir\bin;;\\?\D:\x;/usr/bin"),
+            ["/c/my dir/bin", "/d/x", "/usr/bin"]
+        );
+    }
 }

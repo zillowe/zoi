@@ -84,6 +84,27 @@ fn system_paths_should_follow_fhs_on_unix() {
     );
 }
 
+/// CI runs the tests as root, whose archive cache is the system's
+/// (`/var/cache/zoi/archives`): no test may see or change it.
+#[test]
+fn the_archive_cache_of_a_test_is_its_own() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let home = tempfile::tempdir().expect("home");
+    let target = tempfile::tempdir().expect("target root");
+    ctx.set_env_var("HOME", home.path());
+    let is_own = || {
+        for dir in zoi_core::cache::archive_cache_dirs().expect("caches") {
+            let own =
+                dir.starts_with(home.path()) || dir.starts_with(target.path());
+            assert!(own, "{}", dir.display());
+        }
+    };
+
+    is_own();
+    common::TestContextGuard::set_sysroot(target.path().to_path_buf());
+    is_own();
+}
+
 #[test]
 fn test_generate_package_id() {
     let id1 = utils::generate_package_id("zoidberg", "core", "hello");
@@ -436,4 +457,50 @@ fn file_cache_rereads_a_file_rewritten_moments_ago() {
     assert_eq!(read().expect("file should be read"), "two");
     fs::remove_file(&path).expect("file should be removed");
     assert!(read().is_err());
+}
+
+/// Gentoo's package manager is Portage, its command `emerge`.
+#[cfg(unix)]
+#[test]
+fn portage_is_found_by_its_command() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut ctx = common::TestContextGuard::acquire();
+    let bin = tempfile::tempdir().expect("tempdir");
+    ctx.set_env_var("PATH", bin.path());
+    let portage = "portage".to_string();
+    assert!(!utils::get_all_available_package_managers().contains(&portage));
+    let emerge = bin.path().join("emerge");
+    std::fs::write(&emerge, "").expect("write");
+    std::fs::set_permissions(&emerge, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    assert!(utils::get_all_available_package_managers().contains(&portage));
+}
+
+#[test]
+fn a_confirmation_takes_y_and_yes() {
+    for yes in ["y", "Y\n", "yes\n", " YES \r\n"] {
+        assert!(utils::is_yes(yes), "{yes:?}");
+    }
+    for no in ["", "\n", "n", "no", "yep"] {
+        assert!(!utils::is_yes(no), "{no:?}");
+    }
+}
+
+/// Root's copy of a user's state leaves out what that user trusts.
+#[test]
+fn a_copied_state_directory_has_no_approvals() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let previous = dir.path().join("user");
+    let target = dir.path().join("system/state");
+    std::fs::create_dir_all(&previous).expect("mkdir");
+    let records = ["approved-projects.json", "project-databases.json"];
+    for name in records.into_iter().chain(["pinned.json"]) {
+        std::fs::write(previous.join(name), "{}").expect("write");
+    }
+    assert!(utils::migrate_state_dir(&previous, &target).expect("migrate"));
+    assert!(target.join("pinned.json").is_file());
+    for name in records {
+        assert!(!target.join(name).exists(), "{name}");
+        assert!(previous.join(name).is_file(), "{name} stays the user's");
+    }
 }

@@ -9,7 +9,23 @@ use zoi_project as project;
 
 use crate::pkg::types;
 
+/// How an install that did not fail ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Everything asked for is installed now.
+    Installed,
+    /// There was nothing to install: it is all there already, or nothing was
+    /// asked for.
+    NothingToDo,
+    /// The user declined it, and nothing was changed.
+    Declined,
+    /// It was a dry run.
+    Planned
+}
+
 /// The primary high-level orchestration for the `zoi install` command.
+///
+/// Returns how it ended: the user declining the install is not an error.
 ///
 /// # Errors
 ///
@@ -38,7 +54,7 @@ pub fn run(
     purl: bool,
     keep_siblings: bool,
     project_config: Option<project::config::ProjectConfig>
-) -> Result<()> {
+) -> Result<Outcome> {
     if plan_json && !dry_run {
         return Err(anyhow::anyhow!("--plan-json requires --dry-run"));
     }
@@ -85,25 +101,50 @@ pub fn run(
                 false
             )?
             .unwrap_or_default();
-            println!(
-                "{} Build dependencies for {source}: {}",
-                "::".bold().blue(),
-                if deps.is_empty() {
-                    "none".dimmed().to_string()
-                } else {
-                    deps.join(", ")
-                }
-            );
+            if !plan_json {
+                println!(
+                    "{} Build dependencies for {source}: {}",
+                    "::".bold().blue(),
+                    if deps.is_empty() {
+                        "none".dimmed().to_string()
+                    } else {
+                        deps.join(", ")
+                    }
+                );
+            }
             all_build_deps.extend(deps);
+        }
+        // Dependencies, so a name several packages match is met by one of
+        // them.
+        let names: Vec<String> = all_build_deps
+            .iter()
+            .filter_map(|dep| dep.strip_prefix("zoi:"))
+            .map(ToString::to_string)
+            .collect();
+        for dep in &mut all_build_deps {
+            if let Some(source) = dep.strip_prefix("zoi:") {
+                *dep = format!(
+                    "zoi:{}",
+                    zoi_install::resolver::exact_dependency(
+                        source,
+                        &names,
+                        Some(scope),
+                        yes
+                    )
+                );
+            }
         }
         all_build_deps.sort();
         all_build_deps.dedup();
         if all_build_deps.is_empty() {
+            if plan_json {
+                return orchestrator::emit_empty_plan(scope, frozen, retry, 0);
+            }
             println!(
                 "{}",
                 "Nothing to install - no build dependencies found.".green()
             );
-            return Ok(());
+            return Ok(Outcome::NothingToDo);
         }
         all_build_deps
     } else {

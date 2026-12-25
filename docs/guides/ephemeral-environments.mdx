@@ -79,7 +79,7 @@ fi
 Zoi is designed to keep your system clean. When you exit an ephemeral shell (via `exit` or `Ctrl-D`):
 
 - The temporary directory containing the binary shims is deleted.
-- **Newly added packages** (those that weren't already installed globally or in another project) are automatically uninstalled from the Zoi store.
+- **Newly added packages** (those that weren't already installed globally or in another project) are taken out of the Zoi store. Those downloaded from a registry are kept aside for a week, so entering the same environment again is quick; `zoi cache clear` removes them at once. See [`zoi exec`](/docs/zds/zoi/features#zoi-exec-source-args) for which packages this covers.
 - Packages that were already present in your store are **preserved**, so your global tools are never accidentally removed.
 
 This makes `zoi shell -p` the perfect way to test new tools or run scripts with different language versions without permanently cluttering your machine.

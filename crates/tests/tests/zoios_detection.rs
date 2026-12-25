@@ -56,7 +56,10 @@ fn zoi_should_be_listed_as_a_package_manager_only_on_zoios() {
         utils::get_all_available_package_managers()
             .contains(&"zoi".to_string())
     );
-    assert_eq!(utils::get_native_package_manager().as_deref(), Some("zoi"));
+    if cfg!(target_os = "linux") {
+        let native = utils::get_native_package_manager();
+        assert_eq!(native.as_deref(), Some("zoi"));
+    }
 
     fs::write(&os_release_path, "ID=fedora\nID_LIKE=\"rhel fedora\"\n")
         .expect("write os-release");

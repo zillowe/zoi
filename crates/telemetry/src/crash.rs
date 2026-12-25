@@ -23,21 +23,8 @@ pub const CRASH_EXTENSION: &str = "zoicrash";
 fn crash_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let dir = zoi_core::utils::get_user_state_dir()?.join("crash");
     fs::create_dir_all(&dir)?;
-    restrict_dir(&dir)?;
+    zoi_core::utils::set_mode(&dir, 0o700)?;
     Ok(dir)
-}
-
-/// Restricts a directory to owner-only access on Unix.
-#[cfg(unix)]
-fn restrict_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-}
-
-/// Non-Unix platforms manage access via ACLs; nothing to do.
-#[cfg(not(unix))]
-fn restrict_dir(_dir: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Writes bytes to a new file with owner-only access.
@@ -89,6 +76,33 @@ pub fn list_crashes() -> Vec<PathBuf> {
     files.sort();
     files.reverse();
     files
+}
+
+/// The newest crash report the user was asked about.
+const ASKED_FILE: &str = "asked";
+
+/// The stored crash reports the user was not asked about yet, newest first.
+/// They count as asked about from now on: a "no" is not asked for again at
+/// every command.
+pub fn take_unasked() -> Vec<PathBuf> {
+    let mut crashes = list_crashes();
+    // The names begin with the time, so they sort by it.
+    let Some(newest) = crashes.first().and_then(|p| p.file_name()) else {
+        return crashes;
+    };
+    let newest = newest.to_string_lossy().into_owned();
+    let Ok(note) = crash_dir().map(|dir| dir.join(ASKED_FILE)) else {
+        return Vec::new();
+    };
+    let asked = fs::read_to_string(&note).unwrap_or_default();
+    if asked.trim() >= newest.as_str() || fs::write(&note, &newest).is_err() {
+        return Vec::new();
+    }
+    crashes.retain(|path| {
+        path.file_name()
+            .is_some_and(|name| *name.to_string_lossy() > *asked.trim())
+    });
+    crashes
 }
 
 /// A single parsed stack frame for the Sentry envelope.
@@ -178,7 +192,7 @@ fn frames_to_json(frames: &[ParsedFrame]) -> serde_json::Value {
         .map(|frame| {
             serde_json::json!({
                 "function": frame.function,
-                "filename": frame.filename,
+                "filename": frame.filename.as_deref().map(super::redact::redact),
                 "lineno": frame.lineno,
                 "colno": frame.colno,
                 "in_app": frame.function.contains("zoi"),
@@ -283,7 +297,7 @@ pub fn write_crash_report(
         &now.to_string(),
         &super::resolve_environment(),
         super::app_release().as_str(),
-        panic_message,
+        &super::redact::redact(panic_message),
         &backtrace
     );
     let path = dir.join(filename);
@@ -390,6 +404,19 @@ mod tests {
         assert_eq!(first.colno, Some(5));
         assert_eq!(second.function, "zoi_cli::cli::run");
         assert_eq!(second.lineno, Some(900));
+    }
+
+    #[test]
+    fn frames_do_not_name_the_home() {
+        let home = std::env::home_dir().expect("home");
+        let file = home.join("src/zoi/main.rs");
+        let frames = stack_frames(&format!(
+            "   0: zoi::main\n             at {}:1:2\n",
+            file.display()
+        ));
+        let text = frames.to_string();
+        assert!(text.contains("main.rs"), "{text}");
+        assert!(text.contains("\"~"), "{text}");
     }
 
     #[test]

@@ -51,11 +51,8 @@ fn test_shim_resolution_logic() {
         }
     }
 
-    #[cfg(unix)]
-    {
-        let latest_path = store_base.join(&pkg_dir_name).join("latest");
-        let _ = std::os::unix::fs::symlink(v1, latest_path);
-    }
+    zoi_core::utils::link_latest(&store_base.join(&pkg_dir_name), v1)
+        .expect("latest");
 
     let conn = db::open_connection("local").expect("Failed to open local db");
     let pkg = types::Package {

@@ -9,20 +9,29 @@ use sha2::{Digest, Sha512};
 use zoi_core::types::{LockImportV2, ZoiLockV2};
 
 use crate::config::{ImportSpec, PackageExportSpec, ProjectConfig};
+use crate::lockfile::FrozenLockPackage;
 
 /// Resolves a repository shorthand into a cloneable URL.
 ///
 /// # Errors
 ///
-/// Returns an error when the shorthand uses an unknown provider.
-fn repository_url(spec: &str) -> Result<String> {
+/// Returns an error when the shorthand uses an unknown provider or is a
+/// relative path.
+pub fn repository_url(spec: &str) -> Result<String> {
     if spec.starts_with("http://")
         || spec.starts_with("https://")
         || spec.starts_with("file://")
+        || spec.starts_with("ssh://")
         || spec.starts_with("git@")
         || Path::new(spec).is_absolute()
     {
         return Ok(spec.to_string());
+    }
+    if spec.starts_with("./") || spec.starts_with("../") {
+        return Err(anyhow!(
+            "'{spec}' is a relative path; give a local repository by its \
+             absolute path or a file:// URL"
+        ));
     }
     let (provider, path) = spec
         .split_once(':')
@@ -36,7 +45,71 @@ fn repository_url(spec: &str) -> Result<String> {
     Ok(format!("{base}{}.git", path.trim_end_matches('/')))
 }
 
-/// Clones a repository and optionally checks out a requested revision.
+/// Refuses to work in a `.zoi/imports` that is a link: a repository can
+/// commit one that leads anywhere, and an import is replaced as a whole.
+///
+/// # Errors
+///
+/// Returns an error if `.zoi` or `.zoi/imports` in `parent_dir` is a link.
+fn ensure_plain_imports_dir(parent_dir: &Path) -> Result<()> {
+    let zoi_dir = parent_dir.join(".zoi");
+    for dir in [zoi_dir.join("imports"), zoi_dir] {
+        if dir.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+            return Err(anyhow!(
+                "Refusing to import into '{}': it is a link. Imports are only \
+                 cloned into a real directory.",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `destination` holds a clone.
+fn is_clone(destination: &Path) -> bool {
+    destination.join(".git").exists() && !destination.is_symlink()
+}
+
+/// Whether `revision` is a full commit hash.
+fn is_commit_hash(revision: &str) -> bool {
+    matches!(revision.len(), 40 | 64)
+        && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Fetches only the commit `revision` names (a branch, else a tag, or a full
+/// commit hash; the default branch when `None`) into a new repository at
+/// `destination`. `false` when that did not work: not every server gives out
+/// a commit by its hash, and other names for one need the whole history.
+fn fetch_commit(url: &str, destination: &Path, revision: Option<&str>) -> bool {
+    let succeeds = |command: &mut Command| {
+        command.output().is_ok_and(|output| output.status.success())
+    };
+    if let Some(commit) = revision.filter(|r| is_commit_hash(r)) {
+        return succeeds(
+            Command::new("git")
+                .args(["init", "--quiet", "--"])
+                .arg(destination)
+        ) && succeeds(
+            Command::new("git").arg("-C").arg(destination).args([
+                "fetch",
+                "--quiet",
+                "--depth=1",
+                "--",
+                url,
+                commit
+            ])
+        );
+    }
+    let mut clone = Command::new("git");
+    clone.args(["clone", "--depth=1"]);
+    if let Some(name) = revision {
+        clone.arg(format!("--branch={name}"));
+    }
+    succeeds(clone.arg("--").arg(url).arg(destination))
+}
+
+/// Clones a repository and optionally checks out a requested revision. A
+/// clone that is there already is replaced once the new one is complete.
 ///
 /// # Errors
 ///
@@ -46,9 +119,10 @@ fn clone_repository(
     destination: &Path,
     revision: Option<&str>
 ) -> Result<()> {
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = destination.parent().ok_or_else(|| {
+        anyhow!("Invalid import directory '{}'", destination.display())
+    })?;
+    std::fs::create_dir_all(parent)?;
     let url = repository_url(repository)?;
     // An option-like URL (e.g. `--upload-pack=...`) would be interpreted by
     // git as an option and can run arbitrary commands. Reject it before any
@@ -66,7 +140,7 @@ fn clone_repository(
         // Offline the existing clone is the only copy there is: reuse it
         // (checking out the revision asked for, which must be in it) rather
         // than delete it for a clone that cannot happen.
-        if destination.join(".git").exists() {
+        if is_clone(destination) {
             if let Some(revision) = revision {
                 checkout_revision(destination, revision)?;
             }
@@ -77,28 +151,37 @@ fn clone_repository(
              not been cloned before."
         ));
     }
-    if destination.exists() {
-        std::fs::remove_dir_all(destination)?;
-    }
-    let output = Command::new("git")
-        .arg("clone")
-        .arg("--no-tags")
-        .arg("--")
-        .arg(url)
-        .arg(destination)
-        .output()
-        .map_err(|error| {
-            anyhow!("Failed to clone import '{repository}': {error}")
-        })?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "Failed to clone import '{repository}': {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    let work = tempfile::Builder::new()
+        .prefix(".clone-")
+        .tempdir_in(parent)?;
+    let fresh = work.path().join("new");
+    if !fetch_commit(&url, &fresh, revision) {
+        if fresh.exists() {
+            std::fs::remove_dir_all(&fresh)?;
+        }
+        let output = Command::new("git")
+            .arg("clone")
+            .arg("--")
+            .arg(url)
+            .arg(&fresh)
+            .output()
+            .map_err(|error| {
+                anyhow!("Failed to clone import '{repository}': {error}")
+            })?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "Failed to clone import '{repository}': {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
     }
     if let Some(revision) = revision {
-        checkout_revision(destination, revision)?;
+        checkout_revision(&fresh, revision)?;
     }
+    if destination.symlink_metadata().is_ok() {
+        std::fs::rename(destination, work.path().join("old"))?;
+    }
+    std::fs::rename(&fresh, destination)?;
     Ok(())
 }
 
@@ -121,19 +204,55 @@ fn validate_revision(revision: &str) -> Result<()> {
     Ok(())
 }
 
-/// Checks out a detached repository revision.
+/// The commit `revision` names in a fresh clone: a branch (which a clone
+/// only has as `origin/<name>`, except for the default one), a tag, or
+/// anything else git understands. A full commit hash is only that, never a
+/// branch or tag of the same name.
+fn find_commit(repository: &Path, revision: &str) -> Option<String> {
+    let candidates = if is_commit_hash(revision) {
+        vec![revision.to_string()]
+    } else {
+        vec![
+            format!("refs/remotes/origin/{revision}"),
+            format!("refs/tags/{revision}"),
+            revision.to_string(),
+        ]
+    };
+    candidates.iter().find_map(|candidate| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repository)
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{candidate}^{{commit}}"))
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        String::from_utf8(output.stdout)
+            .ok()
+            .map(|commit| commit.trim().to_string())
+    })
+}
+
+/// Checks out a repository revision (a branch, tag or commit), detached.
 ///
 /// # Errors
 ///
-/// Returns an error if Git cannot check out the requested revision.
-fn checkout_revision(repository: &Path, revision: &str) -> Result<()> {
+/// Returns an error if the repository has no such revision or Git cannot
+/// check it out.
+pub fn checkout_revision(repository: &Path, revision: &str) -> Result<()> {
     validate_revision(revision)?;
+    let commit = find_commit(repository, revision).ok_or_else(|| {
+        anyhow!(
+            "The repository has no branch, tag or commit '{revision}' to \
+             check out"
+        )
+    })?;
     let output = Command::new("git")
         .arg("-C")
         .arg(repository)
         .arg("checkout")
         .arg("--detach")
-        .arg(revision)
+        .arg(commit)
         .output()
         .map_err(|error| {
             anyhow!("Failed to checkout import revision: {error}")
@@ -352,7 +471,7 @@ fn import_key(key_prefix: &str, alias: &str) -> String {
 /// directory.
 fn validate_import_alias(alias: &str) -> Result<()> {
     if alias.is_empty()
-        || alias.contains(['/', '\\'])
+        || alias.contains(['/', '\\', ':'])
         || alias == "."
         || alias == ".."
     {
@@ -451,7 +570,12 @@ fn project_relative(root: &Path, path: &str) -> String {
         .or_else(|_| path.strip_prefix(&root_canonical))
         .map_or_else(
             |_| path.to_string_lossy().into_owned(),
-            |relative| relative.to_string_lossy().into_owned()
+            // The lockfile is the same on every platform.
+            |relative| {
+                zoi_core::utils::with_forward_slashes(
+                    &relative.to_string_lossy()
+                )
+            }
         )
 }
 
@@ -474,6 +598,10 @@ struct ImportResolver<'a> {
     /// Canonical repository URLs currently being resolved, used to break
     /// cycles.
     active: Vec<String>,
+    /// Whether to clone the imports, or only use the clones that are there.
+    clone: bool,
+    /// The keys of the imports without a clone, when not cloning.
+    missing: Vec<String>,
     /// Lock entries for every resolved import, keyed by nested import key.
     locked: BTreeMap<String, LockImportV2>,
     /// The project root, which the exports recorded in the lock are
@@ -482,7 +610,8 @@ struct ImportResolver<'a> {
 }
 
 impl ImportResolver<'_> {
-    /// Resolves every import declared at a single nesting level.
+    /// Resolves every import declared at a single nesting level. Those that
+    /// need a missing clone are left out.
     ///
     /// # Errors
     ///
@@ -494,18 +623,25 @@ impl ImportResolver<'_> {
         key_prefix: &str
     ) -> Result<BTreeMap<String, ResolvedImport>> {
         let mut level = BTreeMap::new();
+        if !imports.is_empty() {
+            ensure_plain_imports_dir(parent_dir)?;
+        }
         for (alias, import) in imports {
             validate_import_alias(alias)?;
             let key = import_key(key_prefix, alias);
             let destination =
                 parent_dir.join(".zoi").join("imports").join(alias);
-            let resolved = self.resolve_import(&key, import, &destination)?;
-            level.insert(alias.clone(), resolved);
+            if let Some(resolved) =
+                self.resolve_import(&key, import, &destination)?
+            {
+                level.insert(alias.clone(), resolved);
+            }
         }
         Ok(level)
     }
 
     /// Clones, verifies, and expands one import, rejecting repository cycles.
+    /// Returns `None` if it needs a missing clone.
     ///
     /// # Errors
     ///
@@ -516,7 +652,7 @@ impl ImportResolver<'_> {
         key: &str,
         import: &ImportSpec,
         destination: &Path
-    ) -> Result<ResolvedImport> {
+    ) -> Result<Option<ResolvedImport>> {
         // Cycle detection keys on the canonical repository URL rather than the
         // alias, so `a` importing `b` importing `a` is caught even when the two
         // manifests spell the repository differently.
@@ -534,6 +670,7 @@ impl ImportResolver<'_> {
     }
 
     /// Materializes one import and recursively expands its nested imports.
+    /// Returns `None` if it needs a missing clone.
     ///
     /// # Errors
     ///
@@ -545,12 +682,17 @@ impl ImportResolver<'_> {
         key: &str,
         import: &ImportSpec,
         destination: &Path
-    ) -> Result<ResolvedImport> {
+    ) -> Result<Option<ResolvedImport>> {
         let locked = self.frozen_lock.and_then(|lock| lock.imports.get(key));
         let revision = locked
             .map(|entry| entry.resolved_revision.as_str())
             .or(import.rev.as_deref());
-        clone_repository(&import.repo, destination, revision)?;
+        if self.clone {
+            clone_repository(&import.repo, destination, revision)?;
+        } else if !is_clone(destination) {
+            self.missing.push(key.to_string());
+            return Ok(None);
+        }
         let actual_revision = repository_revision(destination)?;
         if let Some(expected) =
             locked.map(|entry| entry.resolved_revision.as_str())
@@ -582,6 +724,9 @@ impl ImportResolver<'_> {
             anyhow!("Imported repository '{}' declares no package", import.repo)
         })?;
         let nested = self.resolve_level(&nested_imports, destination, key)?;
+        if nested.len() != nested_imports.len() {
+            return Ok(None);
+        }
         let export_paths =
             resolve_export_paths(destination, &nested, &exports)?;
         self.locked.insert(
@@ -603,10 +748,10 @@ impl ImportResolver<'_> {
                     .collect()
             }
         );
-        Ok(ResolvedImport {
+        Ok(Some(ResolvedImport {
             exports,
             export_paths
-        })
+        }))
     }
 }
 
@@ -624,6 +769,35 @@ pub fn resolve(
     config: &mut ProjectConfig,
     project_root: &Path
 ) -> Result<BTreeMap<String, LockImportV2>> {
+    resolve_imports(config, project_root, true).map(|(locked, _)| locked)
+}
+
+/// As [`resolve`], with the clones that are in `.zoi/imports` as they are:
+/// nothing is fetched or changed. Packages that need an import without a
+/// clone are taken out of `config`; the names of those imports are returned.
+///
+/// # Errors
+///
+/// Returns an error if a clone cannot be read or does not have what the
+/// project uses of it.
+pub fn resolve_present(
+    config: &mut ProjectConfig,
+    project_root: &Path
+) -> Result<Vec<String>> {
+    resolve_imports(config, project_root, false).map(|(_, missing)| missing)
+}
+
+/// Resolves the project's imports, cloning them first when `clone` is set.
+/// Returns their lock entries and the names of those without a clone.
+///
+/// # Errors
+///
+/// As for [`resolve`].
+fn resolve_imports(
+    config: &mut ProjectConfig,
+    project_root: &Path,
+    clone: bool
+) -> Result<(BTreeMap<String, LockImportV2>, Vec<String>)> {
     let frozen_lock = if zoi_core::frozen::is_frozen() {
         Some(crate::lockfile::read_zoi_lock()?)
     } else {
@@ -632,10 +806,24 @@ pub fn resolve(
     let mut resolver = ImportResolver {
         frozen_lock: frozen_lock.as_ref(),
         active: Vec::new(),
+        clone,
+        missing: Vec::new(),
         locked: BTreeMap::new(),
         project_root: project_root.to_path_buf()
     };
     let imports = resolver.resolve_level(&config.imports, project_root, "")?;
+
+    let left_out = |source: &str| {
+        split_reference(source)
+            .0
+            .split_once(':')
+            .is_some_and(|(alias, _)| {
+                config.imports.contains_key(alias)
+                    && !imports.contains_key(alias)
+            })
+    };
+    config.pkgs.retain(|source| !left_out(source));
+    config.pkgs_v2.retain(|source, _| !left_out(source));
 
     for source in &mut config.pkgs {
         *source = resolve_source_reference(source, &imports)?;
@@ -646,7 +834,7 @@ pub fn resolve(
         let renamed = resolve_source_reference(&source, &imports)?;
         config.pkgs_v2.insert(renamed, spec);
     }
-    Ok(resolver.locked)
+    Ok((resolver.locked, resolver.missing))
 }
 
 /// Resolves an import alias and export selector to a package source reference.
@@ -677,6 +865,40 @@ fn resolve_source_reference(
         .get(key)
         .ok_or_else(|| unavailable_export(selector, &import.exports))?;
     Ok(normalize_reference(Path::new(path), suffix))
+}
+
+/// Takes the packages out of `packages` whose import is not in
+/// `.zoi/imports` at the commit `lock` pins, and returns the names of those
+/// imports. Nothing is fetched or changed.
+///
+/// # Errors
+///
+/// Returns an error if the lockfile names an invalid import or `.zoi/imports`
+/// is a link.
+pub fn retain_present_locked(
+    lock: &ZoiLockV2,
+    project_root: &Path,
+    packages: &mut Vec<FrozenLockPackage>
+) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for (key, import) in &lock.imports {
+        // Relative to the project, as the lockfile records the recipes.
+        let mut dir = PathBuf::new();
+        for alias in key.split('/') {
+            validate_import_alias(alias)?;
+            ensure_plain_imports_dir(&project_root.join(&dir))?;
+            dir.extend([".zoi", "imports", alias]);
+        }
+        let clone = project_root.join(&dir);
+        let present = is_clone(&clone)
+            && repository_revision(&clone)
+                .is_ok_and(|revision| revision == import.resolved_revision);
+        if !present {
+            packages.retain(|p| !Path::new(&p.source).starts_with(&dir));
+            missing.push(key.clone());
+        }
+    }
+    Ok(missing)
 }
 
 /// Reconstructs locked imports below `.zoi/imports` for frozen installs.
@@ -718,6 +940,7 @@ fn materialize_locked_level(
             continue;
         }
         validate_import_alias(alias)?;
+        ensure_plain_imports_dir(parent_dir)?;
         let destination = parent_dir.join(".zoi").join("imports").join(alias);
         clone_repository(
             &import.repo,

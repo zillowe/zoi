@@ -267,7 +267,7 @@ pub fn calculate_dir_hash(path: &Path) -> Result<String> {
     for file_path in paths {
         if let Ok(rel_path) = file_path.strip_prefix(path) {
             let rel_path_str =
-                rel_path.to_string_lossy().to_string().replace('\\', "/");
+                crate::utils::with_forward_slashes(&rel_path.to_string_lossy());
             let path_bytes = rel_path_str.as_bytes();
             hasher.update((path_bytes.len() as u64).to_le_bytes());
             hasher.update(path_bytes);

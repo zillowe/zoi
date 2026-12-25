@@ -16,6 +16,7 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::kernel::KernelImage;
+use crate::menu_check::{ListedEntry, ListedFile, Problem, Stops};
 
 /// Default directory an EFI system partition is mounted at.
 const DEFAULT_EFI_DIR: &str = "/boot/efi";
@@ -154,10 +155,26 @@ pub trait BootloaderManager {
         &self,
         entries: &[SnapshotBootEntry]
     ) -> Result<()>;
+
+    /// Zoi's entries, as this bootloader will read them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the menu cannot be read.
+    fn listed(&self) -> Result<Vec<ListedEntry>>;
+
+    /// What is wrong with the bootloader's own files for a menu of
+    /// `entries` ([`BootloaderManager::listed`]).
+    fn menu_problems(&self, _entries: &[ListedEntry]) -> Vec<Problem> {
+        Vec::new()
+    }
 }
 
 /// Prefix of the `systemd-boot` entry files of snapshots.
 const SNAPSHOT_ENTRY_PREFIX: &str = "zoios-snapshot-";
+
+/// The id of the submenu with the snapshots in GRUB's menu.
+const GRUB_SNAPSHOT_MENU: &str = "zoios-snapshots";
 
 /// `sort-key` of the kernel entries: sorted before the snapshot entries
 /// ([`SNAPSHOT_SORT_KEY`]), so a kernel stays the default.
@@ -273,6 +290,72 @@ impl SystemdBoot {
         self
     }
 
+    /// The entries in the entries directory, with the files they name on
+    /// one of `partitions` (host paths of their roots), the first that has
+    /// it.
+    fn listed_on(&self, partitions: &[PathBuf]) -> Result<Vec<ListedEntry>> {
+        let dir = match fs::read_dir(&self.entries_dir) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to read {}", self.entries_dir.display())
+                });
+            }
+        };
+        let locate = |named: &str| {
+            let named = named.trim().trim_start_matches('/');
+            let mut paths = partitions.iter().map(|root| root.join(named));
+            let first = paths.next().unwrap_or_else(|| named.into());
+            if first.is_file() {
+                return first;
+            }
+            paths.find(|path| path.is_file()).unwrap_or(first)
+        };
+        let mut entries = Vec::new();
+        for file in dir {
+            let file = file?;
+            let name = file.file_name().to_string_lossy().into_owned();
+            let Some(version) = name
+                .strip_suffix(".conf")
+                .and_then(|stem| {
+                    strip_boot_counter(stem).strip_prefix(ENTRY_PREFIX)
+                })
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let text = fs::read_to_string(file.path()).with_context(|| {
+                format!("Failed to read {}", file.path().display())
+            })?;
+            let values = |key: &str| {
+                text.lines()
+                    .filter_map(|line| line.split_once(' '))
+                    .filter(|(name, _)| *name == key)
+                    .map(|(_, value)| value.to_string())
+                    .collect::<Vec<String>>()
+            };
+            let files = ["linux", "initrd", "efi"]
+                .into_iter()
+                .flat_map(values)
+                .map(|named| ListedFile {
+                    path: locate(&named),
+                    hash: None
+                })
+                .collect();
+            entries.push(ListedEntry {
+                title: values("title").pop().unwrap_or_else(|| name.clone()),
+                version,
+                snapshot: name.starts_with(SNAPSHOT_ENTRY_PREFIX),
+                files
+            });
+        }
+        entries.sort_by(|a, b| a.version.cmp(&b.version));
+        Ok(entries)
+    }
+
     /// Writes `content` as the entry `stem` (`zoios-<version>`): an entry
     /// file of `stem` with that content already (whatever its boot counter
     /// says now) is kept as it is; otherwise the old ones are replaced by
@@ -288,13 +371,15 @@ impl SystemdBoot {
             }
             return Ok(());
         }
-        for old in &existing {
-            remove_file(old)?;
-        }
+        // The old one only goes once the new one is there.
         let path = self
             .entries_dir
             .join(counted_name(stem, self.tries, "conf"));
-        write_if_changed(&path, content)
+        write_if_changed(&path, content)?;
+        for old in existing.iter().filter(|old| **old != path) {
+            remove_file(old)?;
+        }
+        Ok(())
     }
 
     /// Removes Zoi's kernel entries (not the snapshots') of versions not in
@@ -439,16 +524,25 @@ impl SystemdBoot {
             return Ok(());
         };
         let path = loader.join("loader.conf");
-        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let existing = read_existing(&path)?.unwrap_or_default();
         let content = loader_conf(&existing, self.timeout, self.menu_hidden);
         write_if_changed(&path, &content)
     }
 }
 
+/// The `default` line of `loader.conf`: the kernels' entries, whose names go
+/// on with a version, and no snapshot's.
+pub const LOADER_DEFAULT: &str = "default zoios-[0-9]*";
+
+/// The `default` line written before [`LOADER_DEFAULT`]. Snapshots' entries
+/// match it: with no tries left on any kernel, one of them was started.
+const OLD_LOADER_DEFAULT: &str = "default zoios-*";
+
 /// `loader.conf` (`existing`) with Zoi's settings: `timeout` (when given,
 /// `menu-hidden` when `hidden`, systemd-boot then showing the menu only on
 /// a key press) and `auto-firmware yes`, the entry rebooting into the
-/// firmware's setup (systemd-boot's default, written so it stays).
+/// firmware's setup (systemd-boot's default, written so it stays). A
+/// `default` line of an earlier version becomes [`LOADER_DEFAULT`].
 #[must_use]
 pub fn loader_conf(
     existing: &str,
@@ -456,6 +550,9 @@ pub fn loader_conf(
     hidden: bool
 ) -> String {
     let mut content = existing.to_string();
+    if existing.lines().any(|l| l.trim() == OLD_LOADER_DEFAULT) {
+        content = set_config_line(&content, "default", LOADER_DEFAULT);
+    }
     if hidden {
         content = set_config_line(&content, "timeout", "timeout menu-hidden");
     } else if let Some(timeout) = timeout {
@@ -634,8 +731,43 @@ impl BootloaderManager for SystemdBoot {
         Ok(())
     }
 
+    fn install_uki_entries(&self, _versions: &[String]) -> Result<()> {
+        // systemd-boot finds the images itself. No kernel keeps an entry
+        // beside them: those of kernels without an image would list files
+        // that may be gone.
+        self.prune_kernel_entries(&[])
+    }
+
     fn boot_tries(&self) -> Option<u32> {
         self.tries
+    }
+
+    fn listed(&self) -> Result<Vec<ListedEntry>> {
+        let Some(partition) = self.entries_dir.parent().and_then(Path::parent)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut partitions = vec![partition.to_path_buf()];
+        // In a plain directory `/boot` is no partition: the entries name the
+        // files from its root.
+        if self.root != Path::new("/") {
+            partitions.push(self.root.clone());
+        }
+        let mut entries = self.listed_on(&partitions)?;
+        // The unified kernel images it finds by itself.
+        let images = partition.join(crate::uki::UKI_DIR);
+        for version in crate::uki::image_versions(&images) {
+            let stem = format!("{}{version}", crate::uki::UKI_PREFIX);
+            for path in counted_files(&images, &stem, "efi") {
+                entries.push(ListedEntry {
+                    title: format!("{} {version}", os_name(&self.root)),
+                    version: version.clone(),
+                    snapshot: false,
+                    files: vec![ListedFile { path, hash: None }]
+                });
+            }
+        }
+        Ok(entries)
     }
 
     fn install_snapshot_entries(
@@ -674,7 +806,7 @@ impl BootloaderManager for SystemdBoot {
                 })?;
             }
         }
-        Ok(())
+        self.write_loader_conf()
     }
 }
 
@@ -705,7 +837,9 @@ pub fn path_on_its_filesystem_in(root: &Path, path: &Path) -> PathBuf {
     // Boot entries are a Unix (ZoiOS) matter; elsewhere there are no device
     // numbers to find the mount point with.
     #[cfg(not(unix))]
-    return guest();
+    {
+        guest()
+    }
     #[cfg(unix)]
     {
         on_its_filesystem_unix(root, path).unwrap_or_else(guest)
@@ -799,7 +933,8 @@ zoi_access() {
     zoi_found=$(zoi_file "$1") || return 0
     zoi_dev=$("${grub_probe}" --target=device "$zoi_found" 2>/dev/null) || return 0
     [ -n "$zoi_dev" ] || return 0
-    prepare_grub_to_access_device_with_variable "${3:-root}" $zoi_dev | sed "s/^/$2/"
+    # Only Fedora's helpers can set another variable than root themselves.
+    prepare_grub_to_access_device $zoi_dev | sed -e "s/--set=root /--set=${3:-root} /" -e "s/^set root=/set ${3:-root}=/" -e "s/^/$2/"
     zoi_path=$(make_system_path_relative_to_its_root "$zoi_found")
     zoi_located=1
 }
@@ -863,14 +998,15 @@ done
 # Snapshots of / (zoi system snapshot), newest first, in a submenu.
 snapshots=$(ls -1 @SNAPSHOTS@ 2>/dev/null | sort -rV)
 if [ -n "$snapshots" ]; then
-    echo "submenu '$name snapshots' --class zoios {"
+    echo "submenu '$name snapshots' --class zoios \$menuentry_id_option '@SNAPSHOT_MENU@' {"
     for entry in $snapshots; do
         title=$(sed -n 's/^title //p' "$entry" | head -n 1 | tr '_' ' ')
+        id=$(basename "$entry" .conf)
         kernel=$(sed -n 's/^linux //p' "$entry" | head -n 1)
         initrd=$(sed -n 's/^initrd //p' "$entry" | head -n 1)
         options=$(sed -n 's/^options //p' "$entry" | head -n 1)
         [ -n "$kernel" ] || continue
-        echo "    menuentry '$title' --class gnu-linux --class zoios {"
+        echo "    menuentry '$title' --class gnu-linux --class zoios \$menuentry_id_option '$id' {"
         zoi_linux "$kernel" "$initrd" "$(zoi_join "$options" "${GRUB_CMDLINE_LINUX:-}")" "        "
         echo "    }"
     done
@@ -986,6 +1122,7 @@ pub fn grub_script() -> String {
             &format!("{SYSTEMD_BOOT_ENTRIES}/{SNAPSHOT_ENTRY_PREFIX}*.conf")
         )
         .replace("@SNAPSHOT_PREFIX@", SNAPSHOT_ENTRY_PREFIX)
+        .replace("@SNAPSHOT_MENU@", GRUB_SNAPSHOT_MENU)
         .replace("@ENTRY_PREFIX@", ENTRY_PREFIX)
 }
 
@@ -1280,6 +1417,10 @@ fn disable_grub_linux_script_unix(grub_d_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Where GRUB's menu can be in a system. The first one that exists is the one
+/// in use: it is written, read and has `grubenv` beside it.
+const GRUB_CONFIGS: [&str; 2] = ["/boot/grub2/grub.cfg", "/boot/grub/grub.cfg"];
+
 /// GRUB 2, driven through `grub-mkconfig`.
 ///
 /// GRUB's model is inverted from the other two: rather than per-kernel files it
@@ -1363,7 +1504,7 @@ impl Grub2 {
             &entries,
             self.timeout.unwrap_or(3)
         );
-        let images = crate::secure_boot::grub_images(esp);
+        let images = crate::secure_boot::grub_images(&self.root, esp);
         if images.is_empty() {
             bail!(
                 "no GRUB EFI image on {} to build: install GRUB first",
@@ -1403,7 +1544,7 @@ impl Grub2 {
     /// Finds an existing GRUB installation (a `grub.cfg`) of the system
     /// under `root`.
     pub fn detect_in(root: &Path) -> Option<Self> {
-        let config_path = ["/boot/grub2/grub.cfg", "/boot/grub/grub.cfg"]
+        let config_path = GRUB_CONFIGS
             .into_iter()
             .find(|p| in_root(root, p).exists())?;
         Some(Self::for_root(root, config_path))
@@ -1455,6 +1596,7 @@ impl Grub2 {
             format!("Failed to create {}", self.grub_d_dir.display())
         })?;
         write_if_changed(&script_path, &script)?;
+        #[cfg(unix)]
         make_executable(&script_path)?;
         disable_grub_linux_script(&self.grub_d_dir)?;
         let config_host =
@@ -1470,7 +1612,7 @@ impl Grub2 {
 
         if let Some(timeout) = self.timeout {
             let defaults = self.root.join("etc/default/grub");
-            let existing = fs::read_to_string(&defaults).unwrap_or_default();
+            let existing = read_existing(&defaults)?.unwrap_or_default();
             if let Some(parent) = defaults.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -1551,6 +1693,19 @@ impl BootloaderManager for Grub2 {
         Ok(installed)
     }
 
+    fn refresh(&self) -> Result<()> {
+        // A new GRUB package: its signed image is built from it again.
+        let Some(dir) = self.uki_dir().filter(|_| self.signing.is_some())
+        else {
+            return Ok(());
+        };
+        let versions = crate::uki::image_versions(&dir);
+        if versions.is_empty() {
+            return Ok(());
+        }
+        self.build_signed_images(&versions, &dir)
+    }
+
     fn remove_entry(&self, version: &str) -> Result<()> {
         self.entries().remove_entry(version)?;
         // The script enumerates from disk, so removing the source file is
@@ -1565,6 +1720,69 @@ impl BootloaderManager for Grub2 {
         // The script lists them in a submenu, after the kernels.
         self.entries().install_snapshot_entries(entries)?;
         self.regenerate()
+    }
+
+    fn listed(&self) -> Result<Vec<ListedEntry>> {
+        // Named from the root of the system or of their filesystem; the
+        // script finds them the same way.
+        let mut partitions = vec![self.root.clone(), self.root.join("boot")];
+        partitions.extend(self.efi_dir.clone());
+        self.entries().listed_on(&partitions)
+    }
+
+    fn menu_problems(&self, entries: &[ListedEntry]) -> Vec<Problem> {
+        let mut problems = Vec::new();
+        let kernels: Vec<&ListedEntry> =
+            entries.iter().filter(|entry| !entry.snapshot).collect();
+        let config = in_root(&self.root, &self.config_path.to_string_lossy());
+        match fs::read(&config) {
+            Ok(text) => {
+                let text = String::from_utf8_lossy(&text);
+                for entry in &kernels {
+                    let id = format!("'{}'", entry_id(&entry.version));
+                    if !text.contains(&id) {
+                        let text = format!(
+                            "{} does not list '{}'",
+                            self.config_path.display(),
+                            entry.title
+                        );
+                        problems.push(Problem::new(Stops::Kernel, text));
+                    }
+                }
+            }
+            // GRUB is not installed into a system being built yet.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && self.root != Path::new("/") => {}
+            Err(e) => {
+                let text = format!(
+                    "{} cannot be read: {e}",
+                    self.config_path.display()
+                );
+                problems.push(Problem::new(Stops::Kernel, text));
+            }
+        }
+        // Its signed image has a menu of its own.
+        let has_images = self.efi_dir.as_ref().is_some_and(|esp| {
+            !crate::secure_boot::grub_images(&self.root, esp).is_empty()
+        });
+        if self.signing.is_some() && has_images {
+            let menu = fs::read_to_string(in_root(
+                &self.root,
+                crate::secure_boot::GRUB_EMBEDDED_CONFIG
+            ))
+            .unwrap_or_default();
+            for entry in &kernels {
+                if !menu.contains(&crate::uki::uki_name(&entry.version)) {
+                    let text = format!(
+                        "GRUB's signed image does not list '{}'",
+                        entry.title
+                    );
+                    problems.push(Problem::new(Stops::SecureBoot, text));
+                }
+            }
+        }
+        problems
     }
 }
 
@@ -1673,8 +1891,10 @@ impl Limine {
         self.partition_of(&self.config_path)
     }
 
-    /// The root (a host path) of the partition holding `path`.
+    /// The root (a host path) of the partition holding `path`, which may not
+    /// exist yet: a new system's `limine.conf` is still to be written.
     fn partition_of(&self, path: &Path) -> PathBuf {
+        let path = path.ancestors().find(|p| p.exists()).unwrap_or(path);
         let inside = path_on_its_filesystem_in(&self.root, path);
         let depth = inside
             .components()
@@ -1730,23 +1950,9 @@ impl Limine {
         }
         #[cfg(not(unix))]
         {
-            let _ = path;
+            let _ = (self, path);
             None
         }
-    }
-
-    /// Enrolls the written configuration into Limine's executables and
-    /// signs them, when the boot chain is signed.
-    fn enroll(&self) -> Result<()> {
-        if let Some(key) = &self.signing {
-            crate::secure_boot::enroll_limine(
-                &self.root,
-                key,
-                &self.config_path,
-                &self.partition_root()
-            )?;
-        }
-        Ok(())
     }
 
     /// The same manager for the system under `root` (`config_path` is
@@ -1800,9 +2006,9 @@ impl Limine {
     /// survive: Limine configs carry settings a user may legitimately have
     /// tuned (`default_entry`, a wallpaper, other systems), which are
     /// preserved verbatim.
-    fn read_config(&self) -> LimineConfig {
-        fs::read_to_string(&self.config_path).map_or_else(
-            |_| LimineConfig {
+    fn read_config(&self) -> Result<LimineConfig> {
+        Ok(read_existing(&self.config_path)?.map_or_else(
+            || LimineConfig {
                 preamble: String::from(
                     "# Written by Zoi. Entries are regenerated on every \
                      kernel update.\n"
@@ -1810,7 +2016,7 @@ impl Limine {
                 ..LimineConfig::default()
             },
             |existing| split_limine_config(&existing)
-        )
+        ))
     }
 
     /// The options Zoi sets itself, before the user's: the hidden menu
@@ -1834,6 +2040,19 @@ impl Limine {
             )?);
         }
         Ok(settings)
+    }
+
+    /// Deletes the copied theme files that the configuration `text`, now in
+    /// place, does not name.
+    fn prune_theme(&self, text: &str) {
+        // Without a theme, the directory may be the user's.
+        let theme = crate::limine::theme(&self.root, self.theme.as_deref());
+        if matches!(theme, Ok(Some(_))) {
+            let dir = self
+                .config_path
+                .with_file_name(crate::limine::THEME_COPY_DIR);
+            crate::limine::prune_copies(&dir, text);
+        }
     }
 
     /// Writes `config` with Zoi's settings and the menu timeout.
@@ -1877,8 +2096,23 @@ impl Limine {
         if let Some(parent) = self.config_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_if_changed(&self.config_path, &text)?;
-        self.enroll()
+        let Some(key) = &self.signing else {
+            write_if_changed(&self.config_path, &text)?;
+            self.prune_theme(&text);
+            return Ok(());
+        };
+        // Limine refuses a configuration that is not the one enrolled into
+        // it: its executables for the new one are made first, so a step that
+        // fails leaves the old pair.
+        let staged = crate::secure_boot::StagedLimine::prepare(
+            &self.root,
+            key,
+            &text,
+            &self.partition_root()
+        )?;
+        staged.commit(&self.config_path, &text)?;
+        self.prune_theme(&text);
+        Ok(())
     }
 
     /// The menu title of `entry`.
@@ -1896,9 +2130,10 @@ impl Limine {
         for entry in entries {
             let _ = write!(
                 block,
-                "\n/{}\n    protocol: linux\n    path: {}\n    module_path: \
-                 {}\n",
+                "\n/{}\n    {VERSION_COMMENT} {}\n    protocol: linux\n    \
+                 path: {}\n    module_path: {}\n",
                 self.title(entry),
+                entry.version,
                 self.limine_path(&entry.kernel)?,
                 self.limine_path(&entry.initrd)?
             );
@@ -1927,7 +2162,7 @@ impl Limine {
     ) -> Result<()> {
         use std::fmt::Write as _;
 
-        let mut config = self.read_config();
+        let mut config = self.read_config()?;
         let mut block = String::new();
         for (title, loader) in systems {
             let _ = write!(
@@ -1975,6 +2210,10 @@ impl Limine {
             return Ok(());
         };
         let version = titles.first().map_or("", |(v, _)| v.as_str());
+        // It failed already: it is only started again when asked for.
+        if crate::limine::trial_failed(&self.root, version) {
+            return Ok(());
+        }
         crate::limine::start_trial(
             &self.root, &variables, version, title, fallback
         )
@@ -2015,6 +2254,10 @@ const ZOI_MARKER: &str = "# --- Zoi entries (managed) ---";
 
 /// Marker of the block the snapshot entries live in, after the kernels.
 const SNAPSHOT_MARKER: &str = "# --- Zoi snapshots (managed) ---";
+
+/// Comment in a kernel's entry before its version, which its file names may
+/// not have (`vmlinuz-linux`).
+const VERSION_COMMENT: &str = "# zoi-version:";
 
 /// A `limine.conf` in parts. The blocks are without their marker lines, and
 /// `None` when the marker is absent. Zoi's settings are left out: they are
@@ -2098,7 +2341,7 @@ impl BootloaderManager for Limine {
             .into_iter()
             .map(|e| e.version)
             .collect();
-        let mut config = self.read_config();
+        let mut config = self.read_config()?;
         config.kernels = Some(self.kernel_block(&newest_first)?);
         self.write_parts(&config)?;
         if let Err(e) =
@@ -2115,7 +2358,7 @@ impl BootloaderManager for Limine {
 
     fn remove_entry(&self, version: &str) -> Result<()> {
         // The other entries are kept as they are written.
-        let mut config = self.read_config();
+        let mut config = self.read_config()?;
         let Some(kernels) = &config.kernels else {
             return Ok(());
         };
@@ -2142,7 +2385,7 @@ impl BootloaderManager for Limine {
 
     fn refresh(&self) -> Result<()> {
         if self.config_path.is_file() {
-            self.write_parts(&self.read_config())?;
+            self.write_parts(&self.read_config()?)?;
         }
         Ok(())
     }
@@ -2151,7 +2394,7 @@ impl BootloaderManager for Limine {
         &self,
         entries: &[SnapshotBootEntry]
     ) -> Result<()> {
-        let mut config = self.read_config();
+        let mut config = self.read_config()?;
         if entries.is_empty() && config.snapshots.is_none() {
             return Ok(());
         }
@@ -2178,6 +2421,107 @@ impl BootloaderManager for Limine {
         }
         self.write_parts(&config)
     }
+
+    fn listed(&self) -> Result<Vec<ListedEntry>> {
+        let config = self.read_config()?;
+        let own = self.partition_root();
+        let boot = self.partition_of(&self.root.join("boot"));
+        let mut entries = Vec::new();
+        for (block, snapshot) in
+            [(config.kernels, false), (config.snapshots, true)]
+        {
+            let block = block.unwrap_or_default();
+            entries.extend(listed_in_block(&block, snapshot, &own, &boot));
+        }
+        Ok(entries)
+    }
+
+    fn menu_problems(&self, _entries: &[ListedEntry]) -> Vec<Problem> {
+        use crate::secure_boot::{Signature, file_contains, file_signature};
+
+        if self.signing.is_none() {
+            return Vec::new();
+        }
+        let hash = match crate::secure_boot::blake2b_hex(&self.config_path) {
+            Ok(hash) => hash,
+            Err(e) => {
+                return vec![Problem::new(Stops::Kernel, format!("{e:#}"))];
+            }
+        };
+        crate::secure_boot::limine_binaries(&self.partition_root())
+            .into_iter()
+            .filter_map(|binary| {
+                let shown = crate::uki::guest_path(&self.root, &binary);
+                let shown = shown.display();
+                if file_signature(&binary) != Signature::Signed {
+                    let text = format!(
+                        "Limine does not start with Secure Boot: {shown} is \
+                         not signed"
+                    );
+                    return Some(Problem::new(Stops::SecureBoot, text));
+                }
+                if file_contains(&binary, hash.as_bytes()) {
+                    return None;
+                }
+                let text = format!(
+                    "Limine ({shown}) does not accept its limine.conf, which \
+                     is not the one enrolled into it"
+                );
+                Some(Problem::new(Stops::Kernel, text))
+            })
+            .collect()
+    }
+}
+
+/// The entries of `block`, Zoi's kernel or `snapshot` entries in a
+/// `limine.conf` on the partition mounted at `own`. Those on another are on
+/// `boot`'s.
+fn listed_in_block(
+    block: &str,
+    snapshot: bool,
+    own: &Path,
+    boot: &Path
+) -> Vec<ListedEntry> {
+    let mut entries: Vec<ListedEntry> = Vec::new();
+    for line in block.lines().map(str::trim) {
+        if line.starts_with('/') {
+            entries.push(ListedEntry {
+                title: line.trim_start_matches('/').trim().to_string(),
+                version: String::new(),
+                snapshot,
+                files: Vec::new()
+            });
+            continue;
+        }
+        let Some(entry) = entries.last_mut() else {
+            continue;
+        };
+        if let Some(version) = line.strip_prefix(VERSION_COMMENT) {
+            entry.version = version.trim().to_string();
+            continue;
+        }
+        let Some(("path" | "module_path", value)) = line.split_once(':') else {
+            continue;
+        };
+        let (resource, path) =
+            value.trim().split_once("):").unwrap_or(("boot(", value));
+        let (path, hash) = match path.split_once('#') {
+            Some((path, hash)) => (path, Some(hash.to_string())),
+            None => (path, None)
+        };
+        let partition = if resource.starts_with("guid(") {
+            boot
+        } else {
+            own
+        };
+        entry.files.push(ListedFile {
+            path: partition.join(path.trim().trim_start_matches('/')),
+            hash
+        });
+    }
+    // A directory of entries loads nothing.
+    entries.retain(|entry| !entry.files.is_empty());
+    entries
 }
 
 /// The entries of a kernel block, each with the lines before its title that
@@ -2200,33 +2544,40 @@ fn split_limine_entries(block: &str) -> Vec<String> {
 /// Skipping identical writes matters here: `systemd-boot` entries are read at
 /// every boot, and rewriting them unconditionally would change their mtime on
 /// every transaction, which `systemd-boot-check-no-failures` and various
-/// integrity monitoring tools treat as drift.
+/// integrity monitoring tools treat as drift. The file is replaced in one
+/// step: a full partition or a power loss leaves the old one, not half of it.
 fn write_if_changed(path: &Path, content: &str) -> Result<()> {
     if let Ok(existing) = fs::read_to_string(path)
         && existing == content
     {
         return Ok(());
     }
-    fs::write(path, content)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(())
+    zoi_core::atomic::write(path, content, 0o644)
+}
+
+/// The configuration file `path`, `None` when there is none. One that cannot
+/// be read (or is not UTF-8) is an error: it must not be taken for an empty
+/// one and replaced.
+fn read_existing(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| {
+            format!("Failed to read {}: it is left as it is", path.display())
+        })
+    }
 }
 
 /// Sets a file executable.
+#[cfg(unix)]
 fn make_executable(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(path)
-            .with_context(|| format!("Failed to stat {}", path.display()))?
-            .permissions()
-            .mode();
-        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o755))
-            .with_context(|| format!("Failed to chmod {}", path.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .with_context(|| format!("Failed to stat {}", path.display()))?
+        .permissions()
+        .mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o755))
+        .with_context(|| format!("Failed to chmod {}", path.display()))
 }
 
 /// Parses the Zoi-managed entries back out of a `limine.conf`.
@@ -2263,6 +2614,10 @@ fn parse_limine_entries(managed: &str) -> Vec<BootEntry> {
         let Some(entry) = entries.last_mut() else {
             continue;
         };
+        if let Some(version) = line.strip_prefix(VERSION_COMMENT) {
+            entry.version = version.trim().to_string();
+            continue;
+        }
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
@@ -2288,10 +2643,9 @@ fn parse_limine_entries(managed: &str) -> Vec<BootEntry> {
         }
     }
 
-    // Recover the version from the kernel filename, which is the only field
-    // Limine's schema does not carry: a retained kernel's image is
-    // `zoi-retained/<version>/vmlinuz`.
-    for entry in &mut entries {
+    // Without the comment, the version is in the kernel's file name: a
+    // retained kernel's image is `zoi-retained/<version>/vmlinuz`.
+    for entry in entries.iter_mut().filter(|e| e.version.is_empty()) {
         let file = |path: &Path| {
             path.file_name()
                 .and_then(|n| n.to_str())
@@ -2323,7 +2677,7 @@ const KERNEL_PREFIXES: &[&str] =
 
 /// The menu entries of GRUB's signed image for the unified kernel images
 /// of `versions` in `dir` (a host path) of the system under `root`: newest
-/// first, titled with the system's name.
+/// first, titled with the system's name, then those of snapshots there.
 #[must_use]
 pub fn grub_image_entries(
     root: &Path,
@@ -2333,17 +2687,25 @@ pub fn grub_image_entries(
     let name = os_name(root);
     let mut sorted = versions.to_vec();
     sorted.sort_by(|a, b| crate::kernel::compare_kernel_versions(b, a));
+    let entry =
+        |title: String, file: String| crate::secure_boot::GrubImageEntry {
+            title,
+            path: path_on_its_filesystem_in(root, &dir.join(file))
+                .display()
+                .to_string()
+        };
+    let snapshots = crate::snapshot_menu::image_numbers(dir);
     sorted
         .iter()
-        .map(|version| crate::secure_boot::GrubImageEntry {
-            title: format!("{name} {version}"),
-            path: path_on_its_filesystem_in(
-                root,
-                &dir.join(crate::uki::uki_name(version))
-            )
-            .display()
-            .to_string()
+        .map(|version| {
+            entry(format!("{name} {version}"), crate::uki::uki_name(version))
         })
+        .chain(snapshots.into_iter().map(|number| {
+            entry(
+                format!("{name} snapshot {number}"),
+                crate::snapshot_menu::image_name(number)
+            )
+        }))
         .collect()
 }
 
@@ -2354,6 +2716,58 @@ fn os_name(root: &Path) -> String {
         .and_then(|mut fields| fields.remove("NAME"))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "ZoiOS".to_string())
+}
+
+/// Whether systemd-boot itself is on an EFI partition of the system under
+/// `root` (looking in `efi_dir` first).
+fn has_systemd_boot(root: &Path, efi_dir: Option<&str>) -> bool {
+    efi_dir
+        .into_iter()
+        .chain(["/boot", DEFAULT_EFI_DIR, "/efi"])
+        .map(|esp| in_root(root, esp).join("EFI/systemd"))
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(Iterator::flatten)
+        .any(|file| {
+            file.file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("systemd-boot")
+        })
+}
+
+/// Whether the boot menu of the system under `root` has kernels of Zoi's
+/// with settings that would be lost if it were written without a
+/// configuration: entries whose command line names the root filesystem, or
+/// unified kernel images (which hold theirs).
+pub(crate) fn has_configured_entries(root: &Path) -> bool {
+    let names_root = |options: &str| {
+        options.split_whitespace().any(|o| o.starts_with("root="))
+    };
+    let partitions = ["/boot", DEFAULT_EFI_DIR, "/efi"];
+    let entries = partitions
+        .iter()
+        .map(|dir| in_root(root, dir).join("loader/entries"))
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(Iterator::flatten)
+        .filter(|file| {
+            file.file_name().to_string_lossy().starts_with(ENTRY_PREFIX)
+        })
+        .filter_map(|file| fs::read_to_string(file.path()).ok())
+        .any(|text| {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("options "))
+                .any(names_root)
+        });
+    entries
+        || partitions.iter().any(|dir| {
+            let images = in_root(root, dir).join(crate::uki::UKI_DIR);
+            !crate::uki::image_versions(&images).is_empty()
+        })
+        || Limine::detect_in(root, None).is_some_and(|limine| {
+            read_limine_entries(limine.config_path())
+                .iter()
+                .any(|entry| names_root(&entry.cmdline))
+        })
 }
 
 /// The key the bootloader of the system under `root` signs its own files
@@ -2418,10 +2832,16 @@ pub fn grub_oneshot_env(root: &Path) -> PathBuf {
     if let Some(env) = recorded {
         return in_root(root, &env);
     }
-    ["boot/grub2", "boot/grub"]
-        .iter()
-        .map(|dir| root.join(dir))
-        .find(|dir| dir.is_dir())
+    // Next to the menu GRUB reads; an empty directory of the other name does
+    // not count.
+    let dirs = || {
+        GRUB_CONFIGS.into_iter().filter_map(|path| {
+            in_root(root, path).parent().map(Path::to_path_buf)
+        })
+    };
+    dirs()
+        .find(|dir| dir.join("grub.cfg").exists())
+        .or_else(|| dirs().find(|dir| dir.is_dir()))
         .unwrap_or_else(|| root.join("boot/grub"))
         .join("grubenv")
 }
@@ -2431,6 +2851,53 @@ pub fn grub_oneshot_env(root: &Path) -> PathBuf {
 fn is_entry_file(name: &str) -> bool {
     Path::new(name).extension().is_some_and(|ext| {
         ext.eq_ignore_ascii_case("conf") || ext.eq_ignore_ascii_case("efi")
+    })
+}
+
+/// The systemd-boot entry file of `id`: a unified kernel image when they are
+/// turned on (`uki`), or when there is one in `images`, as signing for Secure
+/// Boot makes them without the setting. A snapshot always has a `.conf`, which
+/// names its image.
+fn systemd_boot_entry(id: &str, uki: bool, images: Option<&Path>) -> String {
+    if is_entry_file(id) {
+        return id.to_string();
+    }
+    let version = id.strip_prefix(ENTRY_PREFIX).unwrap_or(id);
+    let image = images.is_some_and(|dir| crate::uki::has_image(dir, version));
+    let snapshot = id.starts_with(SNAPSHOT_ENTRY_PREFIX);
+    let extension = if !snapshot && (uki || image) {
+        "efi"
+    } else {
+        "conf"
+    };
+    format!("{id}.{extension}")
+}
+
+/// What GRUB calls the entry `id` in its menu: a snapshot's is in a submenu.
+///
+/// # Errors
+///
+/// Returns an error if the menu does not have it: GRUB would start its
+/// default without a word.
+fn grub_menu_id(root: &Path, id: &str) -> Result<String> {
+    let id = id.strip_suffix(".conf").unwrap_or(id);
+    let menu = GRUB_CONFIGS
+        .into_iter()
+        .map(|path| in_root(root, path))
+        .find(|path| path.exists())
+        .and_then(|path| fs::read(path).ok());
+    if let Some(menu) = menu
+        && !String::from_utf8_lossy(&menu).contains(&format!("'{id}'"))
+    {
+        bail!(
+            "the boot menu has no entry '{id}'; 'sudo zoi system boot \
+             regenerate' writes it again"
+        );
+    }
+    Ok(if id.starts_with(SNAPSHOT_ENTRY_PREFIX) {
+        format!("{GRUB_SNAPSHOT_MENU}>{id}")
+    } else {
+        id.to_string()
     })
 }
 
@@ -2464,6 +2931,7 @@ pub fn boot_once(
     let bootloader = detect_bootloader_in(root, config)?;
     match bootloader.name() {
         "grub2" => {
+            let id = grub_menu_id(root, &id)?;
             let env = grub_oneshot_env(root);
             let existing = fs::read_to_string(&env).unwrap_or_default();
             let block = grubenv_with(&existing, &[("next_entry", Some(&id))])
@@ -2487,13 +2955,11 @@ pub fn boot_once(
                     root.display()
                 );
             }
-            let id = if is_entry_file(&id) {
-                id
-            } else if config.is_some_and(|c| c.uki) {
-                format!("{id}.efi")
-            } else {
-                format!("{id}.conf")
-            };
+            let id = systemd_boot_entry(
+                &id,
+                config.is_some_and(|c| c.uki),
+                bootloader.uki_dir().as_deref()
+            );
             let status = Command::new("bootctl")
                 .arg("set-oneshot")
                 .arg(&id)
@@ -2626,13 +3092,17 @@ pub fn detect_bootloader_in(
 
     // No preference: detect from the filesystem.
     //
-    // systemd-boot first because `/boot/loader` existing is a strong signal and
-    // systemd-boot is the most likely intent when both are present.
-    if let Some(systemd_boot) = SystemdBoot::detect_in(root, efi_dir) {
+    // The entries directory alone does not mean systemd-boot: GRUB reads the
+    // same files, through Zoi's script or its own support for them. With
+    // GRUB's configuration there, systemd-boot itself has to be, too.
+    let grub = Grub2::detect_in(root);
+    if let Some(systemd_boot) = SystemdBoot::detect_in(root, efi_dir)
+        .filter(|_| grub.is_none() || has_systemd_boot(root, efi_dir))
+    {
         return Ok(Box::new(systemd_boot.as_loader(config)));
     }
 
-    if let Some(grub) = Grub2::detect_in(root) {
+    if let Some(grub) = grub {
         return Ok(Box::new(
             grub.with_timeout(timeout)
                 .with_menu_hidden(menu_hidden)
@@ -2656,7 +3126,7 @@ pub fn detect_bootloader_in(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -2821,6 +3291,140 @@ mod tests {
             .expect("mtime");
 
         assert_eq!(first, second, "identical content must not be rewritten");
+    }
+
+    #[test]
+    fn an_entry_goes_only_once_its_replacement_is_there() {
+        let dir = temp_dir();
+        let old = dir.path().join("zoios-6.12.1+2-1.conf");
+        fs::write(&old, "title old\n").expect("old entry");
+        // The new entry cannot be written: its name is a directory.
+        let blocked = dir.path().join("zoios-6.12.1+3.conf");
+        fs::create_dir_all(blocked.join("full")).expect("block");
+        let mgr = SystemdBoot::new(dir.path()).with_tries(Some(3));
+        assert!(mgr.install_entries(&[entry("6.12.1")]).is_err());
+        assert_eq!(fs::read_to_string(&old).expect("kept"), "title old\n");
+
+        fs::remove_dir_all(&blocked).expect("unblock");
+        mgr.install_entries(&[entry("6.12.1")]).expect("install");
+        assert!(blocked.is_file());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn images_replace_every_kernel_entry_of_systemd_boot() {
+        let dir = temp_dir();
+        let mgr = SystemdBoot::new(dir.path());
+        mgr.install_entries(&[entry("6.11.1"), entry("6.10.0")])
+            .expect("install");
+        let foreign = dir.path().join("custom.conf");
+        fs::write(&foreign, "foreign\n").expect("foreign");
+        mgr.install_uki_entries(&["6.11.1".to_string()])
+            .expect("images");
+        assert!(!dir.path().join("zoios-6.11.1.conf").exists());
+        assert!(!dir.path().join("zoios-6.10.0.conf").exists());
+        assert!(foreign.is_file());
+    }
+
+    #[test]
+    fn grub_is_not_taken_for_systemd_boot_by_its_entries() {
+        let dir = temp_dir();
+        let root = dir.path();
+        fs::create_dir_all(root.join("boot/grub")).expect("grub");
+        fs::write(root.join("boot/grub/grub.cfg"), "").expect("grub.cfg");
+        let name = |root: &Path| {
+            detect_bootloader_in(root, None)
+                .map(|b| b.name().to_string())
+                .expect("a bootloader")
+        };
+        assert_eq!(name(root), "grub2");
+        SystemdBoot::for_grub(root)
+            .install_entries(&[entry("6.12.1")])
+            .expect("entries for GRUB's script");
+        assert_eq!(name(root), "grub2");
+        // With systemd-boot itself there, it is the one in use.
+        let loader = root.join("boot/EFI/systemd");
+        fs::create_dir_all(&loader).expect("esp");
+        fs::write(loader.join("systemd-bootx64.efi"), "").expect("loader");
+        assert_eq!(name(root), "systemd-boot");
+    }
+
+    #[test]
+    fn a_configuration_that_cannot_be_read_is_not_replaced() {
+        let dir = temp_dir();
+        let latin1 = b"# \xe9\nwallpaper: x.png\n";
+        let conf = dir.path().join("limine.conf");
+        fs::write(&conf, latin1).expect("limine.conf");
+        let limine = Limine::new(&conf, Some(5)).with_root(dir.path());
+        assert!(limine.install_entries(&[entry("6.12.1")]).is_err());
+        assert_eq!(fs::read(&conf).expect("kept"), latin1);
+
+        let entries = dir.path().join("loader/entries");
+        fs::create_dir_all(&entries).expect("dir");
+        let conf = dir.path().join("loader/loader.conf");
+        fs::write(&conf, latin1).expect("loader.conf");
+        let systemd = SystemdBoot::new(&entries).with_timeout(Some(5));
+        assert!(systemd.install_entries(&[entry("6.12.1")]).is_err());
+        assert_eq!(fs::read(&conf).expect("kept"), latin1);
+    }
+
+    #[test]
+    fn limine_entries_say_their_version() {
+        let dir = temp_dir();
+        let config = dir.path().join("limine.conf");
+        let mgr = Limine::new(&config, None).with_root(dir.path());
+        let mut installed = entry("6.18.1-1");
+        installed.kernel = PathBuf::from("/boot/vmlinuz-linux");
+        installed.initrd = PathBuf::from("/boot/initramfs-linux.img");
+        mgr.install_entries(&[installed]).expect("install");
+        let versions: Vec<String> = read_limine_entries(&config)
+            .into_iter()
+            .map(|e| e.version)
+            .collect();
+        assert_eq!(versions, ["6.18.1-1"]);
+        mgr.remove_entry("6.18.1-1").expect("remove");
+        assert_eq!(read_limine_entries(&config), Vec::<BootEntry>::new());
+    }
+
+    /// The first `limine.conf` of a system: without its partition, Limine is
+    /// not found there and stays unsigned.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn limines_partition_is_known_before_its_configuration_exists() {
+        let mgr = Limine::new(Path::new("/proc/none/limine.conf"), None);
+        assert_eq!(mgr.partition_root(), Path::new("/proc"));
+    }
+
+    #[test]
+    fn a_failed_enrollment_keeps_limines_configuration() {
+        let dir = temp_dir();
+        let root = dir.path();
+        let conf = root.join("EFI/limine/limine.conf");
+        let share = root.join("usr/share/limine");
+        fs::create_dir_all(root.join("EFI/limine")).expect("esp");
+        fs::create_dir_all(&share).expect("share");
+        fs::write(&conf, "timeout: 5\n").expect("limine.conf");
+        let binary = root.join("EFI/limine/BOOTX64.EFI");
+        fs::write(&binary, "enrolled").expect("limine");
+        fs::write(share.join("BOOTX64.EFI"), "packaged").expect("package");
+        let mut kernel = entry("6.12.1");
+        fs::create_dir_all(root.join("boot")).expect("boot");
+        kernel.kernel = root.join("boot/vmlinuz-6.12.1");
+        kernel.initrd = root.join("boot/initramfs-6.12.1.img");
+        fs::write(&kernel.kernel, "k").expect("kernel");
+        fs::write(&kernel.initrd, "i").expect("initramfs");
+        // There is no `limine` program in this system to enroll it with.
+        let mgr = Limine::new(&conf, None).with_root(root).with_signing(Some(
+            crate::secure_boot::SigningKey {
+                key: "/k/db.key".into(),
+                cert: "/k/db.pem".into()
+            }
+        ));
+        assert!(mgr.install_entries(&[kernel]).is_err());
+        assert_eq!(fs::read_to_string(&conf).expect("kept"), "timeout: 5\n");
+        assert_eq!(fs::read_to_string(&binary).expect("kept"), "enrolled");
+        let files = fs::read_dir(root.join("EFI/limine")).expect("dir");
+        assert_eq!(files.count(), 2, "nothing half-made stays");
     }
 
     #[test]
@@ -3004,7 +3608,11 @@ mod tests {
             .expect("install");
         let conf =
             fs::read_to_string(loader.join("loader.conf")).expect("read");
-        assert_eq!(conf, "default zoios-*\ntimeout 7\nauto-firmware yes\n");
+        // The default no longer matches the entries of snapshots.
+        assert_eq!(
+            conf,
+            "default zoios-[0-9]*\ntimeout 7\nauto-firmware yes\n"
+        );
     }
 
     /// A system under another root gets paths from that root, and nothing
@@ -3539,12 +4147,8 @@ mod tests {
     #[test]
     fn loader_conf_hides_the_menu_and_keeps_the_firmware_entry() {
         assert_eq!(
-            loader_conf(
-                "default zoios-*\ntimeout 3\neditor no\n",
-                Some(3),
-                true
-            ),
-            "default zoios-*\ntimeout menu-hidden\neditor no\nauto-firmware \
+            loader_conf("default other\ntimeout 3\neditor no\n", Some(3), true),
+            "default other\ntimeout menu-hidden\neditor no\nauto-firmware \
              yes\n"
         );
         // Shown again: back to a timeout.
@@ -3582,13 +4186,16 @@ mod tests {
 
     /// A stand-in for grub-mkconfig's helpers: the root filesystem is
     /// btrfs, / its `@` subvolume.
-    const FAKE_MKCONFIG_LIB: &str =
-        "grub_probe=zoi_fake_probe\nzoi_fake_probe() { echo /dev/vda2; \
-         }\nprepare_grub_to_access_device_with_variable() {\n\x20   var=$1; \
-         shift\n\x20   echo \"insmod part_gpt\"\n\x20   echo \"insmod \
-         btrfs\"\n\x20   echo \"search --no-floppy --fs-uuid --set=$var \
-         b7d0-$1\"\n}\nmake_system_path_relative_to_its_root() { echo \
-         \"/@$1\"; }\n";
+    const FAKE_MKCONFIG_LIB: &str = r#"grub_probe=zoi_fake_probe
+zoi_fake_probe() { echo /dev/vda2; }
+prepare_grub_to_access_device() {
+    echo "insmod part_gpt"
+    echo "insmod btrfs"
+    echo "set root='hd0,gpt2'"
+    echo "search --no-floppy --fs-uuid --set=root b7d0-$1"
+}
+make_system_path_relative_to_its_root() { echo "/@$1"; }
+"#;
 
     #[test]
     fn grub_finds_the_kernel_in_its_subvolume_and_honours_the_defaults() {
@@ -3654,10 +4261,11 @@ mod tests {
             "menuentry 'ZoiOS 6.12.1' --class gnu-linux --class gnu --class \
              os --class zoios $menuentry_id_option 'zoios-6.12.1' {{\n    \
              load_video\n    set gfxpayload=keep\n    insmod gzio\n    insmod \
-             part_gpt\n    insmod btrfs\n    search --no-floppy --fs-uuid \
-             --set=root b7d0-/dev/vda2\n    linux /@{boot}/vmlinuz-6.12.1 \
-             root=UUID=b7d0 rootflags=subvol=@ rw rd.luks=0 quiet splash\n    \
-             initrd /@{boot}/initramfs-6.12.1.img\n}}\n",
+             part_gpt\n    insmod btrfs\n    set root='hd0,gpt2'\n    search \
+             --no-floppy --fs-uuid --set=root b7d0-/dev/vda2\n    linux \
+             /@{boot}/vmlinuz-6.12.1 root=UUID=b7d0 rootflags=subvol=@ rw \
+             rd.luks=0 quiet splash\n    initrd \
+             /@{boot}/initramfs-6.12.1.img\n}}\n",
             boot = boot.display()
         );
         assert!(menu.contains(&kernel), "{menu}");
@@ -3677,7 +4285,8 @@ mod tests {
                 env.display()
             ))
             .expect("boot state");
-        assert!(menu.contains("--set=zoi_env_device"), "{menu}");
+        assert!(menu.contains("--set=zoi_env_device "), "{menu}");
+        assert!(menu.contains("\nset zoi_env_device='hd0,gpt2'"), "{menu}");
         assert!(state_at < menu.find("menuentry").expect("entries"));
         for line in [
             "save_env -f \"${zoi_grubenv}\" boot_success boot_indeterminate",
@@ -3717,12 +4326,34 @@ mod tests {
         assert!(is_entry_file("zoios-6.12.1-1+3.EFI"));
     }
 
+    /// Signing makes unified kernel images without `uki = true`.
+    #[test]
+    fn a_one_shot_systemd_boot_entry_is_the_one_there_is() {
+        let dir = temp_dir();
+        let images = Some(dir.path());
+        let entry = |uki| systemd_boot_entry("zoios-6.12.1-1", uki, images);
+        assert_eq!(entry(false), "zoios-6.12.1-1.conf");
+        assert_eq!(entry(true), "zoios-6.12.1-1.efi");
+        assert_eq!(
+            systemd_boot_entry("zoios-snapshot-7", true, images),
+            "zoios-snapshot-7.conf"
+        );
+        fs::write(dir.path().join("zoios-6.12.1-1+3.efi"), "image")
+            .expect("image");
+        assert_eq!(entry(false), "zoios-6.12.1-1.efi");
+        assert_eq!(
+            systemd_boot_entry("zoios-6.12.1-1.conf", true, images),
+            "zoios-6.12.1-1.conf"
+        );
+    }
+
     #[test]
     fn a_one_shot_grub_entry_goes_where_grub_can_clear_it() {
         let dir = temp_dir();
         let root = dir.path();
         fs::create_dir_all(root.join("boot/grub")).expect("grub dir");
-        fs::write(root.join("boot/grub/grub.cfg"), "").expect("grub.cfg");
+        let menu = "'zoios-6.12.1-1' 'zoios-6.11.0' 'zoios-snapshot-3'";
+        fs::write(root.join("boot/grub/grub.cfg"), menu).expect("grub.cfg");
         // Without Zoi's boot state: GRUB's own grubenv.
         assert_eq!(grub_oneshot_env(root), root.join("boot/grub/grubenv"));
 
@@ -3759,6 +4390,41 @@ mod tests {
         let block = fs::read_to_string(&env).expect("env");
         assert!(block.contains("\nnext_entry=zoios-6.11.0\n"), "{block}");
         assert!(boot_once(root, Some(&config), "").is_err());
+
+        // A snapshot is in its submenu, and one that is not there is an
+        // error: GRUB would start the default.
+        boot_once(root, Some(&config), "zoios-snapshot-3").expect("snapshot");
+        let block = fs::read_to_string(&env).expect("env");
+        let entry = "\nnext_entry=zoios-snapshots>zoios-snapshot-3\n";
+        assert!(block.contains(entry), "{block}");
+        assert!(boot_once(root, Some(&config), "6.13.0").is_err());
+    }
+
+    #[test]
+    fn a_one_shot_grub_entry_is_looked_up_in_the_menu_in_use() {
+        let dir = temp_dir();
+        let root = dir.path();
+        let config = crate::config::BootloaderConfig {
+            boot_type: "grub2".to_string(),
+            ..Default::default()
+        };
+        for (name, menu) in [
+            ("boot/grub", "'zoios-6.11.0'"),
+            ("boot/grub2", "'zoios-6.12.1-1'")
+        ] {
+            fs::create_dir_all(root.join(name)).expect("grub dir");
+            fs::write(root.join(name).join("grub.cfg"), menu).expect("menu");
+        }
+        // The old menu in /boot/grub is not in use.
+        boot_once(root, Some(&config), "6.12.1-1").expect("listed");
+        assert!(root.join("boot/grub2/grubenv").exists());
+        assert!(!root.join("boot/grub/grubenv").exists());
+        assert!(boot_once(root, Some(&config), "6.11.0").is_err());
+
+        // Without a menu, a directory is not GRUB's in use.
+        fs::remove_file(root.join("boot/grub2/grub.cfg")).expect("remove");
+        assert_eq!(grub_oneshot_env(root), root.join("boot/grub/grubenv"));
+        boot_once(root, Some(&config), "6.11.0").expect("listed");
     }
 
     #[test]

@@ -7,6 +7,61 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use zoi::pkg::{offline, pkgdir, sysroot};
 
+/// The `file://` URL of the directory `path`.
+pub(crate) fn file_url(path: &Path) -> String {
+    let path = zoi_core::utils::with_forward_slashes(&path.to_string_lossy());
+    format!("file:///{}", path.trim_start_matches('/'))
+}
+
+/// `path`, absolute on this platform: Windows has a drive in front of it.
+pub(crate) fn absolute(path: &str) -> PathBuf {
+    std::path::absolute(path).expect("an absolute path")
+}
+
+/// Checks that the `latest` link in `package_dir` leads to `version`: by its
+/// name alone, but on Windows, whose junctions need a whole path.
+pub(crate) fn assert_latest(package_dir: &Path, version: &str) {
+    let target = std::fs::read_link(package_dir.join("latest"))
+        .expect("the latest link");
+    if cfg!(windows) {
+        assert_eq!(target, package_dir.join(version));
+    } else {
+        assert_eq!(target, Path::new(version));
+    }
+}
+
+/// What the shell of a recipe's `cmd` (`pwsh` on Windows, else `bash`)
+/// replaces by the environment variable `name`, or by `unset`.
+pub(crate) fn shell_variable(name: &str) -> String {
+    if cfg!(windows) {
+        format!(
+            "$(if (Test-Path env:{name}) {{ $env:{name} }} else {{ 'unset' }})"
+        )
+    } else {
+        format!("\"${{{name}-unset}}\"")
+    }
+}
+
+/// A command for a recipe's `cmd` that prints `value`, as the shell reads
+/// it.
+pub(crate) fn shell_print(value: &str) -> String {
+    if cfg!(windows) {
+        format!("Write-Output {value}")
+    } else {
+        format!("printf %s {value}")
+    }
+}
+
+/// A command for a recipe's `cmd` that writes `value`, as the shell reads
+/// it, to `file`, without a line break.
+pub(crate) fn shell_write(value: &str, file: &str) -> String {
+    if cfg!(windows) {
+        format!("Set-Content -NoNewline -LiteralPath '{file}' -Value {value}")
+    } else {
+        format!("printf %s {value} > '{file}'")
+    }
+}
+
 fn test_context_mutex() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -54,6 +109,13 @@ impl TestContextGuard {
         };
 
         guard.set_env_var("ZOI_TEST", "1");
+        // macOS reaches it through a link, and the current directory never
+        // has one in its path.
+        if cfg!(target_os = "macos")
+            && let Ok(real) = std::env::temp_dir().canonicalize()
+        {
+            guard.set_env_var("TMPDIR", real);
+        }
         // Every user directory Zoi uses derives from these: a test that
         // forgets to isolate itself still never writes to the real home.
         guard.set_env_var("HOME", &home_path);
@@ -68,10 +130,18 @@ impl TestContextGuard {
         ] {
             guard.remove_env_var(key);
         }
+        // Root's keyring is the system's, whatever `HOME` is.
+        if zoi_core::utils::is_effective_root() {
+            zoi_core::pgp::set_pgp_dir_override(Some(home_path.join("pgps")));
+        }
         guard
     }
 
     pub(crate) fn set_env_var(&mut self, key: &str, value: impl AsRef<OsStr>) {
+        // What names the home directory on Windows.
+        if cfg!(windows) && key == "HOME" {
+            self.set_env_var("USERPROFILE", value.as_ref());
+        }
         if self.captured_keys.insert(key.to_string()) {
             self.previous_env
                 .push((key.to_string(), std::env::var_os(key)));
@@ -134,5 +204,7 @@ impl Drop for TestContextGuard {
         }
         offline::set_offline(self.previous_offline);
         pkgdir::set_pkg_dirs(self.previous_pkg_dirs.clone());
+        let _ = zoi_core::overwrite::set_patterns(&[]);
+        zoi_core::pgp::set_pgp_dir_override(None);
     }
 }

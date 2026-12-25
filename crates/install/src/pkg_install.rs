@@ -9,6 +9,7 @@ use colored::Colorize;
 use tar::Archive;
 use tempfile::{Builder, TempPath};
 use walkdir::WalkDir;
+use zoi_core::capabilities::FileCapabilities;
 use zoi_core::hash::{
     HashAlgorithm, calculate_file_hash, calculate_reader_hash
 };
@@ -17,6 +18,8 @@ use zoi_core::{selinux, types};
 use zoi_db as db;
 use zoi_resolver::local;
 use zstd::stream::read::Decoder as ZstdDecoder;
+
+use crate::journal::{self, Journal, Merged, StoreChange};
 
 /// Returns the root directory where binary shims should be created for a given
 /// scope.
@@ -47,9 +50,8 @@ fn create_completion_symlink(source: &Path, link: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::symlink_file(source, link).map_err(|e| {
-            anyhow!("Failed to create completion symlink: {}", e)
-        })?;
+        std::os::windows::fs::symlink_file(source, link)
+            .map_err(|e| anyhow!("Failed to create completion symlink: {e}"))?;
     }
     Ok(())
 }
@@ -80,7 +82,8 @@ fn link_completions(
     scope: types::Scope,
     yes: bool,
     pb: Option<&indicatif::ProgressBar>,
-    installed_files: &mut Vec<String>
+    installed_files: &mut Vec<String>,
+    changes: &mut Journal
 ) -> Result<()> {
     let shell_dir = version_dir.join("shell");
     let Ok(shells) = fs::read_dir(&shell_dir) else {
@@ -154,6 +157,7 @@ fn link_completions(
                     continue;
                 }
             }
+            changes.before_write(&link_path)?;
             create_completion_symlink(&file_entry.path(), &link_path)?;
             if !installed_files.contains(&tracked) {
                 installed_files.push(tracked);
@@ -205,11 +209,43 @@ struct InstallingPackage<'a> {
 /// manifests and the `package_files` index (e.g. `${usrroot}/usr/bin/zoi`)
 /// and the absolute path it expands to.
 #[derive(Clone)]
-struct IncomingFile {
+pub(crate) struct IncomingFile {
     /// Placeholder form, as recorded in `installed_files`.
-    tracked: String,
+    pub(crate) tracked: String,
     /// Absolute filesystem path the file is written to.
-    path: PathBuf
+    pub(crate) path: PathBuf,
+    /// For a symbolic link, what it points to.
+    pub(crate) link_target: Option<String>,
+    /// The digest of its content, when known.
+    pub(crate) digest: Option<String>,
+    /// Whether it is a configuration (`backup`) file: one that is already
+    /// there is kept, and the new one written next to it.
+    pub(crate) backup: bool
+}
+
+impl IncomingFile {
+    /// Whether installing it loses nothing of what is at its path now: the
+    /// same content is there, or it is kept.
+    pub(crate) fn leaves_existing(&self) -> bool {
+        if self.backup {
+            return true;
+        }
+        if let Some(target) = &self.link_target {
+            return fs::read_link(&self.path)
+                .is_ok_and(|now| now == Path::new(target));
+        }
+        let is_file = fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| meta.file_type().is_file());
+        is_file
+            && self
+                .digest
+                .as_deref()
+                .and_then(zoi_core::hash::parse_digest)
+                .is_some_and(|(algo, hex)| {
+                    calculate_file_hash(&self.path, algo)
+                        .is_ok_and(|now| now.eq_ignore_ascii_case(hex))
+                })
+    }
 }
 
 /// The owner and group an archive records for an entry, when they apply.
@@ -291,11 +327,12 @@ fn real_tracked(file: &IncomingFile) -> Option<String> {
     let base = file.path.to_string_lossy();
     let base = base.strip_suffix(rel)?.trim_end_matches('/');
     let real_base = fs::canonicalize(base).ok()?;
-    let real_rel = real_location(&file.path)
-        .strip_prefix(&real_base)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
+    let real_rel = zoi_core::utils::with_forward_slashes(
+        &real_location(&file.path)
+            .strip_prefix(&real_base)
+            .ok()?
+            .to_string_lossy()
+    );
     (real_rel != rel).then(|| format!("{root}}}/{real_rel}"))
 }
 
@@ -350,12 +387,23 @@ fn incoming_files_from_dir(
             continue;
         }
         let relative_path = entry.path().strip_prefix(source_dir)?;
+        let path = dest_dir.join(relative_path);
+        // Only needed to compare it with what is there.
+        let digest = path
+            .is_file()
+            .then(|| zoi_core::hash::file_digest(entry.path()).ok())
+            .flatten();
         incoming.push(IncomingFile {
             tracked: format!(
                 "{placeholder_root}/{}",
-                relative_path.to_string_lossy().replace('\\', "/")
+                zoi_core::utils::with_forward_slashes(
+                    &relative_path.to_string_lossy()
+                )
             ),
-            path: dest_dir.join(relative_path)
+            path,
+            link_target: None,
+            digest,
+            backup: false
         });
     }
     Ok(incoming)
@@ -387,8 +435,13 @@ fn ensure_can_write_usrroot(package: &str, scope: types::Scope) -> Result<()> {
     ))
 }
 
-/// Checks incoming files against what already exists on disk, prompting the
-/// user for confirmation if conflicts are found.
+/// Checks incoming files against what already exists on disk. Conflicts are
+/// put to the user, or with `yes`, which agrees to no such thing, are an
+/// error. Nothing is asked when `settled`: the whole transaction was checked
+/// before it started (see [`crate::file_conflicts`]).
+///
+/// What `--overwrite` allows, a configuration file (it is kept) and a file
+/// with the same content are no conflicts.
 ///
 /// The check consults the global `package_files` index rather than only the
 /// incoming package's own previous manifest. That distinction is what lets a
@@ -413,6 +466,7 @@ fn check_and_handle_file_conflicts(
     owned_files: &HashSet<String>,
     package: Option<&InstallingPackage<'_>>,
     yes: bool,
+    settled: bool,
     pb: Option<&indicatif::ProgressBar>
 ) -> Result<Vec<PathBuf>> {
     let mut retained_markers: Vec<PathBuf> = Vec::new();
@@ -477,6 +531,18 @@ fn check_and_handle_file_conflicts(
         if is_self_owned {
             continue;
         }
+        let replaced_link = file
+            .link_target
+            .is_some()
+            .then(|| fs::read_link(&file.path).ok())
+            .flatten();
+        // The same link from two packages is no conflict.
+        if replaced_link.is_some()
+            && replaced_link.as_deref()
+                == file.link_target.as_deref().map(Path::new)
+        {
+            continue;
+        }
 
         // `package_files` stores the placeholder form; legacy rows may hold
         // the absolute path, so that is consulted as a fallback.
@@ -507,8 +573,19 @@ fn check_and_handle_file_conflicts(
                 }
                 continue;
             }
+            // A link nobody owns holds nothing that would be lost.
+            if replaced_link.is_some()
+                || settled
+                || zoi_core::overwrite::allows(&file.path)
+                || file.leaves_existing()
+            {
+                continue;
+            }
             stray_files.push(file.path.clone());
-        } else {
+        } else if !settled
+            && !zoi_core::overwrite::allows(&file.path)
+            && !file.leaves_existing()
+        {
             owned_by_others.push(FileConflict {
                 path: file.path.clone(),
                 owners
@@ -518,6 +595,13 @@ fn check_and_handle_file_conflicts(
 
     if stray_files.is_empty() && owned_by_others.is_empty() {
         return Ok(retained_markers);
+    }
+    if yes {
+        let found = stray_files
+            .iter()
+            .map(|path| (path.clone(), Vec::new()))
+            .chain(owned_by_others.into_iter().map(|c| (c.path, c.owners)));
+        return Err(crate::file_conflicts::refusal(found));
     }
 
     // The report and the question are printed with every progress bar
@@ -539,7 +623,7 @@ fn check_and_handle_file_conflicts(
             if !utils::ask_for_confirmation(
                 "Do you want to overwrite these files and continue with the \
                  installation?",
-                yes
+                false
             ) {
                 return Err(anyhow!(
                     "Installation aborted by user due to file conflicts."
@@ -567,7 +651,7 @@ fn check_and_handle_file_conflicts(
             if !utils::ask_for_confirmation(
                 "Do you want to overwrite these files anyway? The packages \
                  listed above may stop working correctly.",
-                yes
+                false
             ) {
                 return Err(anyhow!(
                     "Installation aborted by user due to file conflicts with \
@@ -594,7 +678,7 @@ const RETAINED_MARKER: &str = ".zoi-retained";
 /// Retention keeps a replaced kernel bootable by putting its module tree
 /// back at `/usr/lib/modules/<version>`; downgrading to exactly that kernel
 /// installs the same files there again.
-fn retained_module_marker(path: &Path) -> Option<PathBuf> {
+pub(crate) fn retained_module_marker(path: &Path) -> Option<PathBuf> {
     let mut dir = path.parent();
     while let Some(current) = dir {
         if current.parent().is_some_and(|p| p.ends_with("lib/modules")) {
@@ -638,6 +722,11 @@ impl Drop for RemoveIfEmpty {
 
 /// Performs the low-level extraction and staging of a package archive.
 ///
+/// `yes` answers the questions, but never agrees to overwrite a file that
+/// belongs to another package or to nobody: that is an error unless
+/// [`zoi_core::overwrite`] allows it, or the archive was checked together
+/// with the rest of its transaction (see [`crate::file_conflicts`]).
+///
 /// Atomic Staging Pattern:
 /// - A first pass over the archive reads its manifest and package definition
 ///   without writing anything, and every check runs on those.
@@ -649,8 +738,9 @@ impl Drop for RemoveIfEmpty {
 /// - Only after ALL files are staged and shims are verified does Zoi move the
 ///   staging folder to its final versioned path (`{version}/`).
 ///
-/// This ensures that a crash, power loss, or network failure during extraction
-/// never leaves a partially-installed or broken package in the Zoi store.
+/// So a failure during extraction never leaves a half-installed package. What
+/// is changed is written to a [`Journal`] first: after a crash or a power
+/// loss, the next Zoi undoes it.
 ///
 /// # Errors
 ///
@@ -671,6 +761,52 @@ pub fn run(
     link_bins: bool,
     pb: Option<&indicatif::ProgressBar>
 ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    let Placed {
+        files,
+        digests,
+        mut journal
+    } = place(
+        package_file,
+        scope_override,
+        registry_handle,
+        version_override,
+        yes,
+        sub_packages,
+        link_bins,
+        pb
+    )?;
+    journal.commit();
+    Ok((files, digests))
+}
+
+/// A package whose files are in place and whose manifest is still to be
+/// written.
+pub struct Placed {
+    /// The installed files, as the manifest records them.
+    pub files: Vec<String>,
+    /// The digests of their contents.
+    pub digests: BTreeMap<String, String>,
+    /// What was changed. To be committed once the manifest is written;
+    /// dropped before, all of it is undone.
+    pub journal: Journal
+}
+
+/// [`run`], for a caller that writes the manifest next. If that fails, or Zoi
+/// is killed first, the files do not stay.
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+pub fn place(
+    package_file: &Path,
+    scope_override: Option<types::Scope>,
+    registry_handle: &str,
+    version_override: Option<&str>,
+    yes: bool,
+    sub_packages: Option<Vec<String>>,
+    link_bins: bool,
+    pb: Option<&indicatif::ProgressBar>
+) -> Result<Placed> {
     let scope = scope_override.unwrap_or(types::Scope::User);
     // The sub-packages whose install manifests this run produces: the
     // installer records one manifest per requested sub-package, or the main
@@ -688,8 +824,14 @@ pub fn run(
         if pb.is_none() {
             println!("Initializing meta-package...");
         }
-        return Ok((Vec::new(), BTreeMap::new()));
+        return Ok(Placed {
+            files: Vec::new(),
+            digests: BTreeMap::new(),
+            journal: Journal::default()
+        });
     }
+
+    let settled = crate::file_conflicts::take_settled(package_file);
 
     if pb.is_none() {
         println!(
@@ -759,6 +901,7 @@ pub fn run(
             link_bins,
             pb,
             yes,
+            settled,
             registry_handle
         );
     }
@@ -769,6 +912,7 @@ pub fn run(
         registry_handle,
         version_override,
         yes,
+        settled,
         sub_packages,
         &own_subs,
         link_bins,
@@ -852,6 +996,7 @@ fn read_definition(
         metadata.version = Some(version.to_string());
     }
     narrow_bins_to_subs(&mut metadata, own_subs);
+    narrow_backup_to_subs(&mut metadata, own_subs);
     Ok(metadata)
 }
 
@@ -880,11 +1025,12 @@ fn run_unpacked(
     registry_handle: &str,
     version_override: Option<&str>,
     yes: bool,
+    settled: bool,
     sub_packages: Option<Vec<String>>,
     own_subs: &[Option<String>],
     link_bins: bool,
     pb: Option<&indicatif::ProgressBar>
-) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+) -> Result<Placed> {
     let file = File::open(package_file)
         .map_err(|e| anyhow!("Failed to open package archive: {e}"))?;
     let decoder = ZstdDecoder::new(file)
@@ -1021,6 +1167,7 @@ fn run_unpacked(
             link_bins,
             pb,
             yes,
+            settled,
             registry_handle
         );
     }
@@ -1051,12 +1198,13 @@ fn run_unpacked(
     let _package_dir_guard = RemoveIfEmpty(package_dir.clone());
 
     let staging_dir = tempfile::Builder::new()
-        .prefix(".tmp-install-")
+        .prefix(journal::STAGING_PREFIX)
         .tempdir_in(&package_dir)?;
 
     let mut installed_files: Vec<String> = Vec::new();
-    // What is written outside the store, undone if the install fails.
-    let mut changes = SystemChanges::default();
+    // What the install changes, undone if it fails. Declared after the staging
+    // directory, so it is dropped before it.
+    let mut changes = Journal::open(scope)?;
     // Each build gets its own directory: `[epoch_]version-revision`.
     let version_dir = package_dir.join(zoi_core::version::file_version(
         metadata.epoch,
@@ -1158,8 +1306,10 @@ fn run_unpacked(
                     &owned_files,
                     Some(&installing),
                     yes,
+                    settled,
                     pb
                 )?;
+                plan_tree(&usrroot_src, &root_dest, &mut changes)?;
                 place_tree(&usrroot_src, &root_dest, &mut changes)?;
                 release_retained_trees(&retained);
                 for entry in WalkDir::new(&usrroot_src)
@@ -1175,7 +1325,9 @@ fn run_unpacked(
                             entry.path().strip_prefix(&usrroot_src)?;
                         installed_files.push(format!(
                             "${{usrroot}}/{}",
-                            rel_to_root.to_string_lossy().replace('\\', "/")
+                            zoi_core::utils::with_forward_slashes(
+                                &rel_to_root.to_string_lossy()
+                            )
                         ));
                     }
                 }
@@ -1195,8 +1347,10 @@ fn run_unpacked(
                     &owned_files,
                     Some(&installing),
                     yes,
+                    settled,
                     pb
                 )?;
+                plan_tree(&usrhome_src, &home_dest, &mut changes)?;
                 place_tree(&usrhome_src, &home_dest, &mut changes)?;
                 for entry in WalkDir::new(&usrhome_src)
                     .into_iter()
@@ -1210,7 +1364,9 @@ fn run_unpacked(
                             entry.path().strip_prefix(&usrhome_src)?;
                         installed_files.push(format!(
                             "${{usrhome}}/{}",
-                            rel_to_home.to_string_lossy().replace('\\', "/")
+                            zoi_core::utils::with_forward_slashes(
+                                &rel_to_home.to_string_lossy()
+                            )
                         ));
                     }
                 }
@@ -1232,12 +1388,14 @@ fn run_unpacked(
             let rel_path = entry.path().strip_prefix(staging_dir.path())?;
             installed_files.push(format!(
                 "${{pkgstore}}/{}",
-                rel_path.to_string_lossy().replace('\\', "/")
+                zoi_core::utils::with_forward_slashes(
+                    &rel_path.to_string_lossy()
+                )
             ));
         }
     }
 
-    let replaced = place_version_dir(
+    place_version_dir(
         staging_dir.path(),
         &version_dir,
         own_subs,
@@ -1245,26 +1403,30 @@ fn run_unpacked(
             .sub_packages
             .as_ref()
             .is_some_and(|s| !s.is_empty()),
-        &store_backup_paths(&metadata)
+        &store_backup_paths(&metadata),
+        &mut changes
     )?;
-    finalize_or_restore(
+    finalize_installation(
         &version_dir,
-        replaced,
         &metadata,
         scope,
         link_bins,
         yes,
         pb,
-        &mut installed_files
+        &mut installed_files,
+        &mut changes
     )?;
-    changes.commit();
 
     if let Some(p) = pb {
         p.set_position(100);
     } else {
         println!("{} Installation complete.", "Success:".green());
     }
-    Ok((installed_files, BTreeMap::new()))
+    Ok(Placed {
+        files: installed_files,
+        digests: BTreeMap::new(),
+        journal: changes
+    })
 }
 
 /// Finalizes the installation by creating backups, linking binaries,
@@ -1276,7 +1438,8 @@ fn finalize_installation(
     link_bins: bool,
     yes: bool,
     pb: Option<&indicatif::ProgressBar>,
-    installed_files: &mut Vec<String>
+    installed_files: &mut Vec<String>,
+    changes: &mut Journal
 ) -> Result<()> {
     // Keep pristine copies of the backup files for three-way merges on
     // upgrade, in the version directory (see `utils::backup_original_path`).
@@ -1325,6 +1488,12 @@ fn finalize_installation(
 
     if link_bins && let Some(bins) = &metadata.bins {
         let bin_root = get_bin_root(scope)?;
+        let links: Vec<PathBuf> = bins
+            .iter()
+            .map(|name| bin_root.join(name))
+            .filter(|link| !utils::shim_would_replace_a_file(link))
+            .collect();
+        changes.plan(&links, std::slice::from_ref(&bin_root))?;
         fs::create_dir_all(&bin_root)?;
 
         let mut created_shims = Vec::new();
@@ -1380,7 +1549,7 @@ fn finalize_installation(
         }
     }
 
-    link_completions(version_dir, scope, yes, pb, installed_files)?;
+    link_completions(version_dir, scope, yes, pb, installed_files, changes)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -1400,7 +1569,7 @@ fn finalize_installation(
         for entry in WalkDir::new(version_dir)
             .max_depth(2)
             .into_iter()
-            .filter_map(|e| e.ok())
+            .filter_map(Result::ok)
         {
             if entry.file_type().is_dir()
                 && entry.file_name().to_string_lossy().ends_with(".app")
@@ -1422,7 +1591,7 @@ fn finalize_installation(
                 }
 
                 let app_name = app_path.file_name().ok_or_else(|| {
-                    anyhow!("App path has no filename: {:?}", app_path)
+                    anyhow!("App path has no filename: {}", app_path.display())
                 })?;
                 // `file_name` already yields a single component, but the bundle
                 // name comes from inside the package archive, so pin the link
@@ -1433,16 +1602,18 @@ fn finalize_installation(
                     Path::new(app_name)
                 )?;
 
-                if symlink_path.exists() {
-                    let _ = fs::remove_file(&symlink_path);
-                    let _ = fs::remove_dir_all(&symlink_path);
+                changes.before_write(&symlink_path)?;
+                if !make_way_for_app_link(&symlink_path)? {
+                    continue;
                 }
 
                 if std::os::unix::fs::symlink(&app_path, &symlink_path).is_ok()
                 {
                     installed_files.push(format!(
                         "${{applications}}/{}",
-                        app_name.to_string_lossy().replace('\\', "/")
+                        zoi_core::utils::with_forward_slashes(
+                            &app_name.to_string_lossy()
+                        )
                     ));
                     if pb.is_none() {
                         println!(
@@ -1457,6 +1628,32 @@ fn finalize_installation(
     }
 
     Ok(())
+}
+
+/// Removes the link of an earlier install at `link`, where an application
+/// bundle is about to be linked. Returns `false`, with a warning, when
+/// something else is there: an application installed another way is the
+/// user's and is never replaced.
+///
+/// # Errors
+///
+/// Returns an error if the earlier link cannot be removed.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn make_way_for_app_link(link: &Path) -> Result<bool> {
+    let Ok(existing) = fs::symlink_metadata(link) else {
+        return Ok(true);
+    };
+    if existing.is_symlink() {
+        fs::remove_file(link)?;
+        return Ok(true);
+    }
+    eprintln!(
+        "{} {} already exists and is kept; the packaged application is not \
+         linked there.",
+        "Warning:".yellow(),
+        link.display()
+    );
+    Ok(false)
 }
 
 /// Narrows `metadata.bins` to the programs of the sub-packages this install
@@ -1484,6 +1681,30 @@ pub fn narrow_bins_to_subs(
     metadata.bins = Some(bins);
 }
 
+/// Narrows `metadata.backup` to the configuration files of the sub-packages
+/// this install produces (`subs`), as [`narrow_bins_to_subs`] does for the
+/// programs: a file only `sub_backup` names has to be kept when the user
+/// changed it like any other.
+pub(crate) fn narrow_backup_to_subs(
+    metadata: &mut types::Package,
+    subs: &[Option<String>]
+) {
+    if metadata.sub_backup.is_none() || subs.is_empty() {
+        return;
+    }
+    let mut backup: Vec<String> = Vec::new();
+    for sub in subs {
+        let mut narrowed = metadata.clone();
+        narrowed.apply_sub_package(sub.as_deref());
+        for entry in narrowed.backup.unwrap_or_default() {
+            if !backup.contains(&entry) {
+                backup.push(entry);
+            }
+        }
+    }
+    metadata.backup = Some(backup);
+}
+
 /// Where the pool objects of a pooled archive are read from.
 #[derive(Clone, Copy)]
 enum PoolSource<'a> {
@@ -1505,6 +1726,8 @@ struct Placement {
     mtime: Option<SystemTime>,
     /// The owner and group it is given (system scope only).
     owner: Option<(String, String)>,
+    /// The file capabilities it is given (system scope only).
+    capabilities: Option<String>,
     /// Whether the destination is in the package's staging directory, as
     /// opposed to somewhere on the system.
     in_store: bool,
@@ -1537,7 +1760,7 @@ struct PlaceContext<'a> {
     /// archive records none for, and the latest any file is given.
     started: SystemTime,
     /// What is written outside the store, undone if the install fails.
-    changes: &'a mut SystemChanges
+    changes: &'a mut Journal
 }
 
 impl PlaceContext<'_> {
@@ -1556,9 +1779,7 @@ impl PlaceContext<'_> {
 
 /// Sets the modification time of the file at `path`, if it can be set.
 fn set_mtime(path: &Path, mtime: SystemTime) {
-    if let Ok(file) = File::open(path) {
-        let _ = file.set_times(fs::FileTimes::new().set_modified(mtime));
-    }
+    let _ = utils::set_modified(path, mtime);
 }
 
 /// A reader that writes everything read through it to `out` as well, so a
@@ -1581,86 +1802,14 @@ impl Read for TeeReader<'_> {
     }
 }
 
-/// What an install changed outside its package's staging directory, so a
-/// failed install puts it back: files and links it created are removed,
-/// files it replaced are restored (a hard link to each is kept until the
-/// install completes) and directories it created are removed when empty.
-#[derive(Default)]
-struct SystemChanges {
-    /// Paths that did not exist before.
-    created: Vec<PathBuf>,
-    /// Replaced paths, each with a hard link to what was there.
-    replaced: Vec<(PathBuf, TempPath)>,
-    /// Directories that did not exist before.
-    created_dirs: Vec<PathBuf>,
-    /// Every path recorded, so only the state before the install is kept.
-    seen: HashSet<PathBuf>,
-    /// Set once the install succeeded: nothing is undone.
-    committed: bool
-}
-
-impl SystemChanges {
-    /// Records that `dest` is about to be written or replaced.
-    fn before_write(&mut self, dest: &Path) {
-        if !self.seen.insert(dest.to_path_buf()) {
-            return;
-        }
-        let Ok(meta) = fs::symlink_metadata(dest) else {
-            self.created.push(dest.to_path_buf());
-            return;
-        };
-        let Some(parent) = dest.parent() else {
-            return;
-        };
-        if meta.is_dir() {
-            return;
-        }
-        // On a filesystem without hard links the previous content is not
-        // kept, as before.
-        if let Ok(saved) = Builder::new()
-            .prefix(".zoi-old-")
-            .suffix(".tmp")
-            .make_in(parent, |path| fs::hard_link(dest, path))
-        {
-            self.replaced
-                .push((dest.to_path_buf(), saved.into_temp_path()));
-        }
-    }
-
-    /// Records a directory the install created.
-    fn created_dir(&mut self, dir: &Path) {
-        self.created_dirs.push(dir.to_path_buf());
-    }
-
-    /// Keeps every change: the install succeeded.
-    fn commit(&mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for SystemChanges {
-    fn drop(&mut self) {
-        // Once committed, dropping `replaced` removes the kept links.
-        if self.committed {
-            return;
-        }
-        for path in self.created.iter().rev() {
-            let _ = fs::remove_file(path);
-        }
-        for (dest, saved) in self.replaced.drain(..).rev() {
-            let _ = saved.persist(&dest);
-        }
-        for dir in self.created_dirs.iter().rev() {
-            let _ = fs::remove_dir(dir);
-        }
-    }
-}
-
 /// A builder for the temporary names files are written under before they
 /// are renamed into place.
 fn temp_builder() -> Builder<'static, 'static> {
+    /// What tells them from those of another process.
+    static PREFIX: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| journal::temp_prefix(std::process::id()));
     let mut builder = Builder::new();
-    builder.prefix(".zoi-").suffix(".tmp");
+    builder.prefix(PREFIX.as_str()).suffix(".tmp");
     builder
 }
 
@@ -1676,9 +1825,8 @@ fn parent_dir(path: &Path) -> Result<PathBuf> {
 
 /// Renames the temporary file `temp` over `dest`.
 fn persist(temp: TempPath, dest: &Path) -> Result<()> {
-    temp.persist(dest).map_err(|e| {
-        anyhow!("Failed to install '{}': {}", dest.display(), e.error)
-    })
+    zoi_core::atomic::persist(temp, dest)
+        .map_err(|e| anyhow!("Failed to install '{}': {e}", dest.display()))
 }
 
 /// Creates the symbolic link `dest` pointing to `target`, replacing what is
@@ -1688,7 +1836,7 @@ fn place_symlink(
     target: &Path,
     dest: &Path,
     in_store: bool,
-    changes: &mut SystemChanges
+    changes: &mut Journal
 ) -> Result<()> {
     let parent = parent_dir(dest)?;
     let temp = temp_builder()
@@ -1696,24 +1844,32 @@ fn place_symlink(
         .into_temp_path();
     if !in_store {
         selinux::label_as(&temp, dest);
-        changes.before_write(dest);
+        changes.before_write(dest)?;
     }
     persist(temp, dest)
+}
+
+/// Records in `changes` every file [`place_tree`] is about to write, at once.
+fn plan_tree(src: &Path, root: &Path, changes: &mut Journal) -> Result<()> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(src).min_depth(1) {
+        let entry = entry?;
+        if !entry.file_type().is_dir() {
+            files.push(root.join(entry.path().strip_prefix(src)?));
+        }
+    }
+    changes.plan(&files, &[])
 }
 
 /// Installs the tree `src` (an unpacked legacy `usrroot/` or `usrhome/`)
 /// into `root` as `copy_dir_all` would, except that each file is written
 /// under a temporary name and renamed into place, so no path is ever seen
 /// half-written, and that what it changes is recorded in `changes`.
-fn place_tree(
-    src: &Path,
-    root: &Path,
-    changes: &mut SystemChanges
-) -> Result<()> {
+fn place_tree(src: &Path, root: &Path, changes: &mut Journal) -> Result<()> {
     if fs::symlink_metadata(root).is_err() {
+        changes.plan(&[], &[root.to_path_buf()])?;
         fs::create_dir_all(root)?;
         selinux::label(root);
-        changes.created_dir(root);
     }
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -1731,30 +1887,76 @@ fn place_tree(
                 .into_temp_path();
             if let Ok(meta) = entry.metadata()
                 && let Ok(mtime) = meta.modified()
-                && let Ok(file) = File::options().write(true).open(&temp)
             {
-                let _ =
-                    file.set_times(fs::FileTimes::new().set_modified(mtime));
+                set_mtime(&temp, mtime);
             }
             selinux::label_as(&temp, &dest);
-            changes.before_write(&dest);
+            changes.before_write(&dest)?;
             persist(temp, &dest)?;
         }
     }
     Ok(())
 }
 
-/// Gives `path` the owner (system scope only) and mode of `placement`.
+/// The mode to give `tracked`, meant to have `mode`, after changing its owner
+/// ended with `owned`. If that failed, a set-user-ID program written by root
+/// would run as root instead of as its owner: it loses the bit, with a
+/// warning. Without root (`root`) the owner is the user, as for every other
+/// file.
+#[cfg(unix)]
+fn mode_for_owner(
+    tracked: &str,
+    mode: u32,
+    owned: Result<()>,
+    root: bool
+) -> u32 {
+    /// The set-user-ID and set-group-ID bits.
+    const SET_ID: u32 = 0o6000;
+    let Err(e) = owned else {
+        return mode;
+    };
+    if mode & SET_ID == 0 || !root {
+        return mode;
+    }
+    eprintln!(
+        "{} {tracked} is installed without its set-user-ID/set-group-ID \
+         permission: {e}",
+        "Warning:".yellow()
+    );
+    mode & !SET_ID
+}
+
+/// Gives `path` the owner and file capabilities (system scope only) and the
+/// mode of `placement`.
 #[cfg_attr(not(unix), allow(clippy::unnecessary_wraps, unused_variables))]
 fn apply_owner_and_mode(path: &Path, placement: &Placement) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         // Ownership first: changing it clears setuid/setgid.
-        if let Some((owner, group)) = &placement.owner {
-            let _ = utils::set_path_owner(path, owner, group);
-        }
-        fs::set_permissions(path, fs::Permissions::from_mode(placement.mode))?;
+        let mode = match &placement.owner {
+            Some((owner, group)) => mode_for_owner(
+                &placement.tracked,
+                placement.mode,
+                utils::set_path_owner(path, owner, group),
+                utils::is_effective_root()
+            ),
+            None => placement.mode
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    // Last: a change of owner takes them away. The program still starts
+    // without them, as in a filesystem that cannot hold them.
+    if let Some(capabilities) = &placement.capabilities
+        && let Err(e) = capabilities
+            .parse::<FileCapabilities>()
+            .and_then(|capabilities| Ok(capabilities.set_on(path)?))
+    {
+        eprintln!(
+            "{} {} is installed without its capabilities ({capabilities}): {e}",
+            "Warning:".yellow(),
+            placement.tracked
+        );
     }
     Ok(())
 }
@@ -1798,15 +2000,15 @@ fn write_target(
 /// The content is read once: it is hashed while it is written to a
 /// temporary file next to the first destination, and checked against the
 /// manifest before anything is put in place. Other destinations get a hard
-/// link to it when they are in the store with the same mode and owner and
-/// neither is a configuration file, otherwise a copy (which the kernel
-/// reflinks where the filesystem can): a hard link between the store and the
-/// system, or to a file the administrator edits, would let a change to one
-/// path change the other. Each copy is given its modification time (files
-/// that share one by a hard link get the first one's), owner and mode under
-/// its temporary name and then renamed over its destination, so a destination
-/// is never seen half-written or with the wrong mode, and a symlink there is
-/// replaced, never written through.
+/// link to it when they are in the store with the same mode, owner and
+/// capabilities and neither is a configuration file, otherwise a copy (which
+/// the kernel reflinks where the filesystem can): a hard link between the
+/// store and the system, or to a file the administrator edits, would let a
+/// change to one path change the other. Each copy is given its modification
+/// time (files that share one by a hard link get the first one's), owner and
+/// mode under its temporary name and then renamed over its destination, so a
+/// destination is never seen half-written or with the wrong mode, and a symlink
+/// there is replaced, never written through.
 fn place_pool_object(
     reader: &mut dyn Read,
     key: &str,
@@ -1869,7 +2071,8 @@ fn place_pool_object(
             && !placement.backup
             && !first.backup
             && placement.mode == first.mode
-            && placement.owner == first.owner;
+            && placement.owner == first.owner
+            && placement.capabilities == first.capabilities;
         let linked = if linkable {
             temp_builder()
                 .make_in(&dir, |path| fs::hard_link(&primary, path))
@@ -1897,7 +2100,7 @@ fn place_pool_object(
         apply_owner_and_mode(&temp, placement)?;
         if !placement.in_store {
             selinux::label_as(&temp, target);
-            ctx.changes.before_write(target);
+            ctx.changes.before_write(target)?;
         }
         persist(temp, target)?;
     }
@@ -2020,8 +2223,9 @@ fn extract_pooled_zpa(
     link_bins: bool,
     pb: Option<&indicatif::ProgressBar>,
     yes: bool,
+    settled: bool,
     registry_handle: &str
-) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+) -> Result<Placed> {
     let version = metadata.version.as_ref().ok_or_else(|| {
         anyhow!(
             "Package '{}' is missing version field in its metadata.",
@@ -2049,7 +2253,7 @@ fn extract_pooled_zpa(
     let _package_dir_guard = RemoveIfEmpty(package_dir.clone());
 
     let staging_dir = tempfile::Builder::new()
-        .prefix(".tmp-install-")
+        .prefix(journal::STAGING_PREFIX)
         .tempdir_in(&package_dir)?;
 
     let mut installed_files: Vec<String> = Vec::new();
@@ -2089,8 +2293,6 @@ fn extract_pooled_zpa(
         .map(|entry| normalize_backup_entry(entry))
         .collect();
     let mut incoming = Vec::new();
-    // Symlinks are only used for the collision check below.
-    let mut links = Vec::new();
     let mut writes_usrroot = false;
 
     // ${createpkgdir} resolves to the invocation directory, so its absolute
@@ -2185,20 +2387,26 @@ fn extract_pooled_zpa(
                         &mapped_file.dest,
                         staging_dir.path(),
                         scope
-                    )?
+                    )?,
+                    link_target: None,
+                    digest: Some(mapped_file.hash.clone()),
+                    backup: backup_dests.contains(&mapped_file.dest)
                 });
             }
             for link in &scope_mapping.symlinks {
                 if link.link.starts_with("${pkgstore}") {
                     continue;
                 }
-                links.push(IncomingFile {
+                incoming.push(IncomingFile {
                     tracked: track_dest(&link.link)?,
                     path: expand_pooled_path(
                         &link.link,
                         staging_dir.path(),
                         scope
-                    )?
+                    )?,
+                    link_target: Some(link.target.clone()),
+                    digest: None,
+                    backup: false
                 });
             }
         }
@@ -2209,9 +2417,7 @@ fn extract_pooled_zpa(
     if writes_usrroot {
         ensure_can_write_usrroot(&metadata.name, scope)?;
     }
-    let mut all_entries = incoming.clone();
-    all_entries.append(&mut links);
-    check_alias_collisions(&all_entries, &metadata.name)?;
+    check_alias_collisions(&incoming, &metadata.name)?;
     let retained = check_and_handle_file_conflicts(
         &incoming,
         &owned_files,
@@ -2223,8 +2429,19 @@ fn extract_pooled_zpa(
             scope
         }),
         yes,
+        settled,
         pb
     )?;
+    crate::stale_files::claim_files(
+        crate::stale_files::claimant(
+            registry_handle,
+            &metadata.repo,
+            &metadata.name,
+            own_subs.first().and_then(Option::as_deref),
+            scope
+        ),
+        incoming.iter().map(|file| file.path.as_path())
+    );
 
     // The plan: every pool object with the destinations it is installed
     // at, and the mappings whose directories and links are created.
@@ -2307,6 +2524,10 @@ fn extract_pooled_zpa(
                         UNIX_EPOCH.checked_add(Duration::from_secs(secs))
                     }),
                     owner,
+                    capabilities: mapped_file
+                        .capabilities
+                        .clone()
+                        .filter(|_| scope == types::Scope::System),
                     in_store: mapped_file.dest.starts_with("${pkgstore}"),
                     backup: backup_dests.contains(&mapped_file.dest)
                 });
@@ -2320,8 +2541,33 @@ fn extract_pooled_zpa(
     }
     objects.retain(|_, object| !object.placements.is_empty());
 
-    // What is written outside the store, undone if the install fails.
-    let mut changes = SystemChanges::default();
+    // What the install changes, undone if it fails. Declared after the staging
+    // directory, so it is dropped before it.
+    let mut changes = Journal::open(scope)?;
+    let mut files: Vec<PathBuf> = objects
+        .values()
+        .flat_map(|object| &object.placements)
+        .filter(|placement| !placement.in_store)
+        .map(|placement| placement.dest.clone())
+        .collect();
+    let mut dirs = Vec::new();
+    for mapping in &mappings {
+        for link in mapping.symlinks.iter().map(|link| &link.link) {
+            if !link.starts_with("${pkgstore}") {
+                files.push(expand_pooled_path(
+                    link,
+                    staging_dir.path(),
+                    scope
+                )?);
+            }
+        }
+        for dir in mapping.dirs.iter().map(|dir| &dir.path) {
+            if !dir.starts_with("${pkgstore}") {
+                dirs.push(expand_pooled_path(dir, staging_dir.path(), scope)?);
+            }
+        }
+    }
+    changes.plan(&files, &dirs)?;
 
     // Step 1: Create directories
     for mapped_dir in mappings.iter().flat_map(|m| &m.dirs) {
@@ -2336,25 +2582,30 @@ fn extract_pooled_zpa(
         fs::create_dir_all(&dest_path)?;
         if !existed && !mapped_dir.path.starts_with("${pkgstore}") {
             selinux::label(&dest_path);
-            changes.created_dir(&dest_path);
         }
 
         #[cfg(unix)]
         {
             if !existed {
                 // Ownership first: changing it clears setuid/setgid.
+                let mut owned = Ok(());
                 if let (Some(owner), Some(group)) = recorded_owner(
                     mapped_dir.owner.as_deref(),
                     mapped_dir.group.as_deref(),
                     scope
                 ) {
-                    let _ = utils::set_path_owner(&dest_path, owner, group);
+                    owned = utils::set_path_owner(&dest_path, owner, group);
                 }
                 if let Some(mode) = mapped_dir.mode {
                     use std::os::unix::fs::PermissionsExt;
                     fs::set_permissions(
                         &dest_path,
-                        fs::Permissions::from_mode(installed_mode(mode, scope))
+                        fs::Permissions::from_mode(mode_for_owner(
+                            &mapped_dir.path,
+                            installed_mode(mode, scope),
+                            owned,
+                            utils::is_effective_root()
+                        ))
                     )?;
                 }
             }
@@ -2393,7 +2644,7 @@ fn extract_pooled_zpa(
     }
 
     // Finalize staging-to-store move
-    let replaced = place_version_dir(
+    place_version_dir(
         staging_dir.path(),
         &version_dir,
         own_subs,
@@ -2401,79 +2652,56 @@ fn extract_pooled_zpa(
             .sub_packages
             .as_ref()
             .is_some_and(|s| !s.is_empty()),
-        &store_backup_paths(metadata)
+        &store_backup_paths(metadata),
+        &mut changes
     )?;
-    finalize_or_restore(
+    finalize_installation(
         &version_dir,
-        replaced,
         metadata,
         scope,
         link_bins,
         yes,
         pb,
-        &mut installed_files
+        &mut installed_files,
+        &mut changes
     )?;
-    changes.commit();
     release_retained_trees(&retained);
 
     if let Some(p) = pb {
         p.set_position(100);
     }
 
-    Ok((installed_files, file_digests))
+    Ok(Placed {
+        files: installed_files,
+        digests: file_digests,
+        journal: changes
+    })
 }
 
-/// Runs [`finalize_installation`], putting the previous version directory
-/// back if it fails after [`place_version_dir`] replaced it.
-fn finalize_or_restore(
-    version_dir: &Path,
-    replaced: Option<ReplacedVersionDir>,
-    metadata: &types::Package,
-    scope: types::Scope,
-    link_bins: bool,
-    yes: bool,
-    pb: Option<&indicatif::ProgressBar>,
-    installed_files: &mut Vec<String>
-) -> Result<()> {
-    if let Err(e) = finalize_installation(
-        version_dir,
-        metadata,
-        scope,
-        link_bins,
-        yes,
-        pb,
-        installed_files
-    ) {
-        if let Some(previous) = replaced
-            && let Err(restore_error) = previous.restore(version_dir)
-        {
-            eprintln!(
-                "Warning: failed to restore the previous '{}': {restore_error}",
-                version_dir.display()
-            );
-        }
-        return Err(e);
+/// Moves the file or link `file` of the shared `version_dir` to `previous`, if
+/// it is there.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be moved.
+fn move_aside(version_dir: &Path, previous: &Path, file: &Path) -> Result<()> {
+    let current = version_dir.join(file);
+    if !fs::symlink_metadata(&current).is_ok_and(|m| !m.is_dir()) {
+        return Ok(());
     }
+    let kept = previous.join(file);
+    if let Some(parent) = kept.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&current, &kept)?;
     Ok(())
 }
 
-/// The previous tree of a version directory replaced by
-/// [`place_version_dir`], kept until the install completes so it can be put
-/// back if a later step fails. Dropping it deletes the previous tree.
-struct ReplacedVersionDir {
-    /// Holds the previous tree at `holder/previous`.
-    holder: tempfile::TempDir
-}
-
-impl ReplacedVersionDir {
-    /// Puts the previous tree back at `version_dir`.
-    fn restore(self, version_dir: &Path) -> Result<()> {
-        if fs::symlink_metadata(version_dir).is_ok() {
-            fs::remove_dir_all(version_dir)?;
-        }
-        fs::rename(self.holder.path().join("previous"), version_dir)?;
-        Ok(())
-    }
+/// Copies the file `from` to `to` and waits until it is on the disk.
+fn copy_synced(from: &Path, to: &Path) -> Result<()> {
+    fs::copy(from, to)?;
+    File::options().write(true).open(to)?.sync_all()?;
+    Ok(())
 }
 
 /// The form a `backup` entry takes in archives and manifests: relative
@@ -2567,7 +2795,7 @@ fn preserve_store_backups(
 
 /// Returns whether a top-level version-directory file name is an install
 /// manifest (current JSON or legacy YAML naming).
-fn is_store_manifest_name(name: &str) -> bool {
+pub(crate) fn is_store_manifest_name(name: &str) -> bool {
     name.starts_with("manifest")
         && Path::new(name).extension().is_some_and(|ext| {
             ext.eq_ignore_ascii_case("json")
@@ -2581,8 +2809,8 @@ fn is_store_manifest_name(name: &str) -> bool {
 /// A fresh install renames the staging directory into place. A reinstall of
 /// the same version replaces the existing directory rather than merging into
 /// it, so files the previous build shipped but this one does not cannot
-/// linger. The previous tree is moved aside first and returned so the caller
-/// can restore it if finishing the install fails. Zoi's own records in the
+/// linger. The previous tree is moved aside first and kept until `changes` is
+/// committed, so it comes back if the install fails. Zoi's own records in the
 /// old directory (this package's install manifests and the persisted
 /// `package.pkg.lua`) are carried over unless the new tree ships them, so
 /// they stay in place until the installer rewrites them.
@@ -2591,27 +2819,42 @@ fn is_store_manifest_name(name: &str) -> bool {
 /// sub-packages, which may even be installed concurrently within one
 /// transaction, so it is never replaced wholesale (the same applies when the
 /// directory holds another sub-package's manifest). Instead this install's
-/// own previously recorded store files are removed and the new tree is
-/// merged in.
+/// own previously recorded store files are moved aside and the new tree is
+/// merged in, setting aside what is in the way: also what no manifest lists.
 ///
 /// `own_subs` are the sub-packages whose manifests this install writes
 /// (`None` for the package's main manifest).
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be read or moved. Dropping `changes`
+/// then puts everything back.
 fn place_version_dir(
     staging: &Path,
     version_dir: &Path,
     own_subs: &[Option<String>],
     split: bool,
-    backups: &[String]
-) -> Result<Option<ReplacedVersionDir>> {
-    if split {
-        fs::create_dir_all(version_dir)?;
-    } else if fs::symlink_metadata(version_dir).is_err() {
+    backups: &[String],
+    changes: &mut Journal
+) -> Result<()> {
+    selinux::label_store(staging, version_dir);
+    let parent = version_dir.parent().ok_or_else(|| {
+        anyhow!("Version directory has no parent: {}", version_dir.display())
+    })?;
+    let fresh = fs::symlink_metadata(version_dir).is_err();
+    let mut change = StoreChange {
+        version_dir: version_dir.to_path_buf(),
+        staging: staging.to_path_buf(),
+        latest: journal::latest_version(parent),
+        fresh,
+        holder: None,
+        merged: None
+    };
+    if fresh && !split {
+        changes.store(change)?;
         fs::rename(staging, version_dir)?;
-        return Ok(None);
+        return Ok(());
     }
-    // A reinstall of the same build: configuration the user changed in the
-    // store must survive it.
-    preserve_store_backups(version_dir, staging, backups)?;
 
     let mut own_manifests = HashSet::new();
     for sub in own_subs {
@@ -2624,74 +2867,112 @@ fn place_version_dir(
 
     let mut carried = Vec::new();
     let mut shared = split;
-    for entry in fs::read_dir(version_dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if is_store_manifest_name(&name) {
-            if own_manifests.contains(&name) {
-                carried.push(name);
-            } else {
-                shared = true;
-            }
-        } else if name == "package.pkg.lua" {
-            carried.push(name);
-        }
-    }
-
-    if shared {
-        for name in carried.iter().filter(|n| is_store_manifest_name(n)) {
-            let Ok(previous) =
-                local::read_store_manifest(&version_dir.join(name))
-            else {
+    if !fresh {
+        // A reinstall of the same build: configuration the user changed in
+        // the store must survive it.
+        preserve_store_backups(version_dir, staging, backups)?;
+        for entry in fs::read_dir(version_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
                 continue;
-            };
-            for file in previous.installed_files {
-                if let Some(rel) = file.strip_prefix("${pkgstore}/")
-                    && let Ok(path) =
-                        utils::safe_join(version_dir, Path::new(rel))
-                    && fs::symlink_metadata(&path).is_ok_and(|m| !m.is_dir())
-                {
-                    fs::remove_file(&path)?;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_store_manifest_name(&name) {
+                if own_manifests.contains(&name) {
+                    carried.push(name);
+                } else {
+                    shared = true;
                 }
+            } else if name == "package.pkg.lua" {
+                carried.push(name);
             }
         }
-        copy_dir_all(staging, version_dir)?;
-        return Ok(None);
     }
 
-    for name in &carried {
-        let dest = staging.join(name);
-        if fs::symlink_metadata(&dest).is_err() {
-            fs::copy(version_dir.join(name), &dest)?;
+    let holder = Builder::new()
+        .prefix(journal::HOLDER_PREFIX)
+        .tempdir_in(parent)?;
+    let previous = holder.path().join(journal::PREVIOUS);
+    change.holder = Some(holder.path().to_path_buf());
+
+    if !shared {
+        for name in &carried {
+            let dest = staging.join(name);
+            if fs::symlink_metadata(&dest).is_err() {
+                fs::copy(version_dir.join(name), &dest)?;
+            }
+        }
+        changes.store(change)?;
+        // The journal removes it from here on.
+        let _ = holder.keep();
+        fs::rename(version_dir, &previous)?;
+        return fs::rename(staging, version_dir).map_err(|e| {
+            anyhow!(
+                "Failed to move the staged package into '{}': {e}",
+                version_dir.display()
+            )
+        });
+    }
+
+    let mut own_files = Vec::new();
+    for name in carried.iter().filter(|n| is_store_manifest_name(n)) {
+        let Ok(installed) = local::read_store_manifest(&version_dir.join(name))
+        else {
+            continue;
+        };
+        for file in installed.installed_files {
+            if let Some(rel) = file.strip_prefix("${pkgstore}/")
+                && let Ok(path) = utils::safe_join(version_dir, Path::new(rel))
+                && let Ok(rel) = path.strip_prefix(version_dir)
+            {
+                own_files.push(rel.to_path_buf());
+            }
         }
     }
-
-    let parent = version_dir.parent().ok_or_else(|| {
-        anyhow!("Version directory has no parent: {}", version_dir.display())
-    })?;
-    let holder = tempfile::Builder::new()
-        .prefix(".tmp-previous-")
-        .tempdir_in(parent)?;
-    let previous = holder.path().join("previous");
-    fs::rename(version_dir, &previous)?;
-    if let Err(e) = fs::rename(staging, version_dir) {
-        let _ = fs::rename(&previous, version_dir);
-        return Err(anyhow!(
-            "Failed to move the staged package into '{}': {e}",
-            version_dir.display()
-        ));
+    let mut merged = Merged::default();
+    for entry in WalkDir::new(staging).min_depth(1) {
+        let entry = entry?;
+        let file = entry.path().strip_prefix(staging)?.to_path_buf();
+        if !entry.file_type().is_dir() {
+            merged.added.push(file);
+        } else if fs::symlink_metadata(version_dir.join(&file)).is_err() {
+            merged.created.push(file);
+        }
     }
-    Ok(Some(ReplacedVersionDir { holder }))
+    let new_files = merged.added.clone();
+    let new_dirs = merged.created.clone();
+    // The installer writes these in place once the files are there.
+    fs::create_dir(&previous)?;
+    for name in &carried {
+        copy_synced(&version_dir.join(name), &previous.join(name))?;
+    }
+    merged.added.extend(own_manifests.iter().map(PathBuf::from));
+    change.merged = Some(merged);
+    changes.store(change)?;
+    // The journal removes it from here on.
+    let _ = holder.keep();
+
+    fs::create_dir_all(version_dir)?;
+    for file in own_files.iter().chain(&new_files) {
+        move_aside(version_dir, &previous, file)?;
+    }
+    for dir in &new_dirs {
+        fs::create_dir_all(version_dir.join(dir))?;
+    }
+    for file in &new_files {
+        let dest = version_dir.join(file);
+        fs::rename(staging.join(file), &dest).map_err(|e| {
+            anyhow!("Failed to install '{}': {e}", dest.display())
+        })?;
+    }
+    Ok(())
 }
 
 /// The installed packages that sub-package `sub` of `metadata` replaces (its
 /// `replaces` entries, within their version ranges). Their files become this
 /// package's own: installing over them is not a conflict, and their recorded
 /// digests tell changed configuration files from untouched ones.
-fn replaced_manifests(
+pub(crate) fn replaced_manifests(
     metadata: &types::Package,
     sub: Option<&str>,
     scope: types::Scope
@@ -2764,7 +3045,7 @@ fn keep_modified_config(
 }
 
 /// Expands placeholders in a pooled path to their absolute filesystem paths.
-fn expand_pooled_path(
+pub(crate) fn expand_pooled_path(
     path: &str,
     staging_path: &Path,
     _scope: types::Scope
@@ -2807,6 +3088,134 @@ fn expand_pooled_path(
 mod tests {
     use super::*;
 
+    /// Configuration files that only `sub_backup` names count for the
+    /// sub-packages being installed.
+    #[test]
+    fn backup_is_that_of_the_installed_sub_packages() {
+        let package = types::Package {
+            sub_packages: Some(vec!["main".to_string(), "docs".to_string()]),
+            backup: Some(vec!["etc/shared".to_string()]),
+            sub_backup: Some(HashMap::from([(
+                "main".to_string(),
+                vec!["etc/main".to_string()]
+            )])),
+            ..types::Package::default()
+        };
+        let narrowed = |subs: &[&str]| {
+            let subs: Vec<Option<String>> =
+                subs.iter().map(|sub| Some((*sub).to_string())).collect();
+            let mut metadata = package.clone();
+            narrow_backup_to_subs(&mut metadata, &subs);
+            metadata.backup.unwrap_or_default()
+        };
+        assert_eq!(narrowed(&["main"]), ["etc/main"]);
+        assert_eq!(narrowed(&["docs"]), ["etc/shared"]);
+        assert_eq!(narrowed(&["main", "docs"]), ["etc/main", "etc/shared"]);
+    }
+
+    /// A set-user-ID program whose owner could not be set must not end up
+    /// running as root.
+    #[test]
+    #[cfg(unix)]
+    fn set_id_bits_need_the_right_owner() {
+        let failed = || Err(anyhow!("no such user"));
+        assert_eq!(mode_for_owner("f", 0o4755, Ok(()), true), 0o4755);
+        assert_eq!(mode_for_owner("f", 0o4755, failed(), true), 0o755);
+        assert_eq!(mode_for_owner("f", 0o2750, failed(), true), 0o750);
+        assert_eq!(mode_for_owner("f", 0o1777, failed(), true), 0o1777);
+        assert_eq!(mode_for_owner("f", 0o4755, failed(), false), 0o4755);
+    }
+
+    /// An application the user installed is not replaced; the link of an
+    /// earlier install is.
+    #[test]
+    #[cfg(unix)]
+    fn only_links_make_way_for_an_application() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = dir.path().join("Foo.app");
+        assert!(make_way_for_app_link(&app).expect("nothing there"));
+
+        std::os::unix::fs::symlink("elsewhere", &app).expect("symlink");
+        assert!(make_way_for_app_link(&app).expect("a link"));
+        assert!(fs::symlink_metadata(&app).is_err());
+
+        fs::create_dir(&app).expect("mkdir");
+        fs::write(app.join("data"), "mine").expect("write");
+        assert!(!make_way_for_app_link(&app).expect("an application"));
+        assert!(app.join("data").exists());
+    }
+
+    /// A split package's store directory with a file of the sub-package
+    /// being reinstalled, one of another, and a link that an install which
+    /// was killed left behind; and the staged new build.
+    #[cfg(unix)]
+    fn shared_store(root: &Path) -> (PathBuf, PathBuf) {
+        let version_dir = root.join("1.0-1");
+        let staging = root.join("staging");
+        for dir in [&version_dir, &staging] {
+            fs::create_dir_all(dir.join("bin")).expect("mkdir");
+        }
+        fs::write(version_dir.join("bin/tool"), "old").expect("write");
+        fs::write(version_dir.join("bin/other"), "other").expect("write");
+        fs::write(staging.join("bin/tool"), "new").expect("write");
+        fs::create_dir(staging.join("share")).expect("mkdir");
+        fs::write(staging.join("share/new"), "new").expect("write");
+        for dir in [&version_dir, &staging] {
+            std::os::unix::fs::symlink("tool", dir.join("bin/alias"))
+                .expect("symlink");
+        }
+        (staging, version_dir)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_sub_package_is_merged_over_leftovers() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (staging, version_dir) = shared_store(root.path());
+        let subs = [Some("main".to_string())];
+        let mut changes = Journal::default();
+        place_version_dir(
+            &staging,
+            &version_dir,
+            &subs,
+            true,
+            &[],
+            &mut changes
+        )
+        .expect("a leftover link is replaced");
+        changes.commit();
+        let read = |file: &str| fs::read_to_string(version_dir.join(file)).ok();
+        assert_eq!(read("bin/tool").as_deref(), Some("new"));
+        assert_eq!(read("bin/alias").as_deref(), Some("new"));
+        assert_eq!(read("bin/other").as_deref(), Some("other"));
+        assert_eq!(read("share/new").as_deref(), Some("new"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_sub_package_install_restores_the_store() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (staging, version_dir) = shared_store(root.path());
+        let subs = [Some("main".to_string())];
+        let mut changes = Journal::default();
+        place_version_dir(
+            &staging,
+            &version_dir,
+            &subs,
+            true,
+            &[],
+            &mut changes
+        )
+        .expect("placed");
+        // Not committed: the install failed later on.
+        drop(changes);
+        let read = |file: &str| fs::read_to_string(version_dir.join(file)).ok();
+        assert_eq!(read("bin/tool").as_deref(), Some("old"));
+        assert_eq!(read("bin/alias").as_deref(), Some("old"));
+        assert_eq!(read("bin/other").as_deref(), Some("other"));
+        assert!(!version_dir.join("share").exists());
+    }
+
     #[test]
     fn a_retained_module_tree_is_replaceable_by_its_kernel() {
         let root = tempfile::tempdir().expect("temp dir");
@@ -2832,12 +3241,16 @@ mod tests {
             tracked: "${usrroot}/usr/lib/modules/6.12.1-zoi/kernel/fs/ext4.ko.\
                       zst"
             .to_string(),
-            path: module
+            path: module,
+            link_target: None,
+            digest: None,
+            backup: false
         }];
         let markers = check_and_handle_file_conflicts(
             &incoming,
             &HashSet::new(),
             None,
+            false,
             false,
             None
         )
@@ -2870,6 +3283,7 @@ mod tests {
             mode,
             mtime: None,
             owner: None,
+            capabilities: None,
             in_store,
             backup: false
         }
@@ -2880,7 +3294,7 @@ mod tests {
         staging: &Path,
         content: &[u8],
         object: &PoolObject,
-        changes: &mut SystemChanges
+        changes: &mut Journal
     ) -> Result<()> {
         let previous = BTreeMap::new();
         let mut ctx = PlaceContext {
@@ -2900,7 +3314,7 @@ mod tests {
         let dest = dir.path().join("bin/tool");
         let wrong =
             object(b"expected", vec![placement(dest.clone(), 0o755, false)]);
-        let mut changes = SystemChanges::default();
+        let mut changes = Journal::default();
         let err = place(dir.path(), b"tampered", &wrong, &mut changes)
             .expect_err("the content does not match its digest");
         assert!(err.to_string().contains("does not match"), "{err}");
@@ -2926,15 +3340,22 @@ mod tests {
                 placement(store.join("b"), 0o644, true),
                 placement(store.join("c"), 0o755, true),
                 placement(system.join("d"), 0o644, false),
+                // One inode has one set of capabilities. (Without the right
+                // to set them it is installed all the same.)
+                Placement {
+                    capabilities: Some("cap_net_raw=ep".to_string()),
+                    ..placement(store.join("e"), 0o644, true)
+                },
             ]
         );
-        let mut changes = SystemChanges::default();
+        let mut changes = Journal::default();
         place(&store, content, &obj, &mut changes).expect("placed");
         changes.commit();
         let ino = |name: &Path| fs::metadata(name).expect("metadata").ino();
         assert_eq!(ino(&store.join("a")), ino(&store.join("b")));
         assert_ne!(ino(&store.join("a")), ino(&store.join("c")));
         assert_ne!(ino(&store.join("a")), ino(&system.join("d")));
+        assert_ne!(ino(&store.join("a")), ino(&store.join("e")));
         for name in [store.join("c"), system.join("d")] {
             assert_eq!(fs::read(&name).expect("read"), content);
         }
@@ -2969,7 +3390,7 @@ mod tests {
                 placement(plain.clone(), 0o644, false),
             ]
         );
-        let mut changes = SystemChanges::default();
+        let mut changes = Journal::default();
         place(dir.path(), content, &obj, &mut changes).expect("placed");
         changes.commit();
         assert_eq!(Some(modified(&first)), at(1_700_000_000));
@@ -2987,7 +3408,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("etc")).expect("mkdir");
         fs::write(&replaced, "old").expect("write");
         {
-            let mut changes = SystemChanges::default();
+            let mut changes = Journal::default();
             let obj = object(
                 b"new",
                 vec![
@@ -3009,7 +3430,7 @@ mod tests {
         assert_eq!(left.len(), 1, "{left:?}");
 
         // Once committed, the changes stay and nothing else is left.
-        let mut changes = SystemChanges::default();
+        let mut changes = Journal::default();
         let obj =
             object(b"new", vec![placement(replaced.clone(), 0o644, false)]);
         place(&store, b"new", &obj, &mut changes).expect("placed");
@@ -3055,7 +3476,10 @@ mod tests {
     fn entry(root: &Path, rel: &str) -> IncomingFile {
         IncomingFile {
             tracked: format!("${{usrroot}}/{rel}"),
-            path: root.join(rel)
+            path: root.join(rel),
+            link_target: None,
+            digest: None,
+            backup: false
         }
     }
 

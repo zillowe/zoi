@@ -123,3 +123,41 @@ fn keys_missing_from_the_keyring_are_not_pinned() {
         None
     ));
 }
+
+#[test]
+fn a_key_another_registry_stored_under_the_same_name_is_not_pinned() {
+    if zoi_core::utils::is_effective_root() {
+        return;
+    }
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempdir().expect("tempdir");
+    isolate_keyring(&mut ctx, dir.path());
+    store_key("packages");
+    let source = pgp::get_pgp_dir()
+        .expect("keyring")
+        .join(".packages.source");
+    std::fs::write(&source, "https://other.invalid/packages.asc")
+        .expect("where the key came from");
+
+    let mut reg = registry(None);
+    assert!(!zoi_sync::pin_registry_keys(
+        &mut reg,
+        &repo_config(&["packages"]),
+        None
+    ));
+    assert_eq!(reg.signing_keys, None);
+
+    // Its own key of that name is kept apart, and pinned.
+    let own = store_key("third-packages");
+    let source = pgp::get_pgp_dir()
+        .expect("keyring")
+        .join(".third-packages.source");
+    std::fs::write(&source, "https://example.invalid/packages.asc")
+        .expect("where the key came from");
+    assert!(zoi_sync::pin_registry_keys(
+        &mut reg,
+        &repo_config(&["packages"]),
+        None
+    ));
+    assert_eq!(reg.signing_keys, Some(vec![own]));
+}

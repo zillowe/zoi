@@ -37,5 +37,6 @@ zoi-db.workspace = true
 zoi-install.workspace = true
 zoi-lua.workspace = true
 zoi-project.workspace = true
+zoi-resolver.workspace = true
 zstd.workspace = true
 zync-rs.workspace = true

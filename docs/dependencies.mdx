@@ -19,9 +19,9 @@ Each entry follows the format `manager:package[@version][:description]`. If the 
 
 - **Format:** `manager:package[@version][:description]`
   - Note: For `deno` dependencies, use a `-` separator instead of `:` (e.g. `deno:npm-chalk` or `deno:jsr-@std/bytes`).
-- **Virtual Packages:** You can depend on a virtual package name that is satisfied by any package that includes it in its `provides` list.
+- **Virtual Packages:** You can depend on a virtual package name that is satisfied by any package that includes it in its `provides` list. When several do, see [Smart Provider Selection](/docs/zds/zoi/features#advanced-capabilities) for which one is taken.
 - **Split packages:** Use the dependency group's `sub_packages` map to add dependencies that only apply to a specific sub-package. Any package can depend on a specific sub-package with `zoi:package:subpackage` (e.g. `zoi:linux:main` or `zoi:@core/gcc:libgcc`); only that sub-package is installed. The full Zoi form is `zoi:@repo/name[:subpackage][@version][:description]`. A sub-package is a single word without spaces, so a description that follows the package directly must contain a space (e.g. `zoi:@core/bubblewrap:for isolated builds`).
-- **Version:** Zoi dependencies take an exact version (`1.2.3`), comparisons (`>=`, `>`, `<=`, `<`, `=`, `!=`) joined by commas or spaces (`>=2.0, <3`), SemVer's `^1.2`, `~1.2.3` and `1.2.*`, alternatives joined by `||`, `*`, or a channel name (`stable`). Versions compare the way package versions do (segment by segment, like RPM and pacman), so `>=10.6p2`, `<2026f` or `>=2.41.1.2` work, and `1.0~rc1` is older than `1.0`; an epoch is written `1_2.0`. A requirement Zoi cannot read is an error, never "any version". External dependencies support exact versions and safe version forms beginning with `=`, `^`, or `~`; their package manager ultimately decides whether a version can be enforced. An optional `v` prefix is supported (e.g. `@v1.2.3`).
+- **Version:** Zoi dependencies take an exact version (`1.2.3`), comparisons (`>=`, `>`, `<=`, `<`, `=`, `!=`) joined by commas or spaces (`>=2.0, <3`), SemVer's `^1.2`, `~1.2.3` and `1.2.*`, alternatives joined by `||`, `*`, or a channel name (`stable`). Versions compare the way package versions do (segment by segment, like RPM and pacman), so `>=10.6p2`, `<2026f` or `>=2.41.1.2` work, and `1.0~rc1` is older than `1.0`; an epoch is written `1_2.0`. A requirement without an epoch compares the version alone (`<3` accepts 2.0 of any epoch); with one, the epoch counts first (`>=1_2.0` accepts 2.0 of epoch 1 and every version of epoch 2, since Zoi 1.40.0). A requirement Zoi cannot read is an error, never "any version". External dependencies support exact versions and safe version forms beginning with `=`, `^`, or `~`; their package manager ultimately decides whether a version can be enforced. An optional `v` prefix is supported (e.g. `@v1.2.3`).
   - Examples: `npm:typescript@5.3.2`, `cargo:bat@v0.24.0`, `apt:curl=7.68.0-1ubuntu2.18`.
   - For `zoi` packages, you can use a channel name like `zoi:my-pkg@stable`.
   - External dependency names and versions must not contain shell-control syntax. Zoi rejects these values before invoking the external package manager.
@@ -158,7 +158,7 @@ dependencies({
 
 | Operator              | Meaning                                                                                                                                                                                     |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `a or b [or c ...]`   | One of them. The solver takes an alternative that is already installed, else the first one written that works with the rest of the transaction; when one conflicts it moves on to the next. |
+| `a or b [or c ...]`   | One of them. The solver takes an alternative that is already installed, else the first one written that works with the rest of the transaction; when one conflicts, or needs a package that cannot be found, it moves on to the next. |
 | `a and b`             | All of them.                                                                                                                                                                                |
 | `a with b`            | All of them, together. Zoi has no capabilities, so on different packages this is `and` (`zoi package doctor` warns); on one package the version ranges intersect.                           |
 | `a if c [else b]`     | `a` when `c` holds, else `b` (or nothing).                                                                                                                                                  |
@@ -191,7 +191,7 @@ dependencies({
 })
 ```
 
-- `recommends` entries are installed with the package, unless `--no-recommends` is given (or `ZOI_NO_RECOMMENDS=1` is set). A recommendation that does not exist, has no matching version, or conflicts with the rest of the transaction is left out instead of failing it (Zoi says so). Only Zoi packages can be recommended.
+- `recommends` entries are installed with the package, unless `--no-recommends` is given (or `ZOI_NO_RECOMMENDS=1` is set). A recommendation that does not exist, needs a package that does not, has no matching version, or conflicts with the rest of the transaction is left out instead of failing it (Zoi says so). Only Zoi packages can be recommended.
 - `supplements` is the reverse: the package is added, as if recommended, to every transaction that includes a package one of its entries names (an entry may be a boolean expression, read as a condition). It is found through the synced registry index, so it works for registry packages. A supplement is recorded as a dependency of the package it supplements, and `--no-recommends` leaves it out too.
 - `zoi tree` marks recommended dependencies, and `zoi tree --optional` lists both fields.
 
@@ -212,7 +212,7 @@ Every resolution (install, update, dependencies of other packages) respects the 
 | `zoi pin list` (or `zoi pin`)                 | show the locks and their kinds |
 | `zoi unpin foo`                               | remove the lock                |
 
-A plan that needs another version (or a forbidden package) fails, and the error names the lock. Locks are kept by package name in `pinned.json` in Zoi's state directory; entries written by older versions are "keep" locks. A new lock on a package replaces its old one.
+A plan that needs another version (or a forbidden package) fails, and the error names the lock. Locks are kept by package name in `pinned.json` in Zoi's state directory; entries written by older versions are "keep" locks. A new lock on a package replaces its old one. Root's locks are in the system's state directory; `zoi install`, `zoi update` and `zoi pin list` read them for every user, for packages in the system scope.
 
 ### When resolution fails
 
@@ -275,6 +275,7 @@ When pinning is not supported, Zoi will install the latest version available fro
 Zoi includes intelligence to avoid unnecessary failures when resolving dependencies from external managers:
 
 - **Skip if Missing**: If a dependency specifies an OS-specific manager (like `apt` or `pacman`) that is not available on your current system, Zoi will print a warning and skip that dependency instead of failing the installation. This allows for creating cross-platform `.pkg.lua` files that list requirements for multiple distributions.
+- **Build dependencies**: Zoi packages installed only to build another package are recorded as dependencies nothing needs, so `zoi autoremove` offers to remove them. Before Zoi 1.40.0 they were recorded as if you had installed them.
 - **Already Installed Check**: Zoi checks if a package is already installed via its respective manager before attempting to run an install command. This speeds up builds and avoids noise from managers like `cargo` or `npm`.
 
 ## Supported managers

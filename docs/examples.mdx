@@ -93,6 +93,26 @@ function package()
 end
 ```
 
+A package that ships its own service files lists them instead. This display manager is not restarted by an upgrade, as that would end the session:
+
+```lua
+service({
+  units = {
+    systemd = { "my-login.service" },
+    openrc = { "my-login" },
+  },
+  restart = false,
+})
+```
+
+After the install:
+
+```sh
+zoi service enable redis-server    # start it now and at every boot
+zoi service status redis-server    # does it run? with its last log lines
+zoi service logs -f redis-server   # follow its log
+```
+
 ## 3. Split Package (Library & Headers)
 
 Large projects often split binaries, libraries, and headers into separate sub-packages.
@@ -209,6 +229,7 @@ checks({
     { name = "Git", check = "git --version" },
 })
 
+-- Used once you approved the project with `zoi env allow`
 registries({
     custom = {
         url = "https://github.com/YourOrg/custom-registry.git",
@@ -337,7 +358,7 @@ end
 
 ## 9. Dynamic Versioning from GitHub
 
-Avoid manual version bumps by fetching the latest release tag directly from the GitHub API.
+Avoid manual version bumps by fetching the latest release tag directly from the GitHub API. In a recipe of a registry, write the version down instead: recipes are indexed without network access, and one that fetches its version is [left out of the index](./lua-api#metadata-evaluation).
 
 ```lua
 -- fetch the latest release tag (e.g. "v1.2.3")

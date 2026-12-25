@@ -28,9 +28,18 @@ ExecStart=/usr/bin/zoid start --foreground
 ExecReload=/bin/kill -HUP $MAINPID
 
 # `Restart=always` rather than `on-failure`: the daemon is infrastructure for
-# the whole ZoiOS layer, and a clean exit is as unexpected as a crash.
+# the whole ZoiOS layer, so whatever ends it, it comes back. Except when it was
+# asked to stop: `zoid stop` makes it exit with status 0, which it does for no
+# other reason, or sends SIGTERM when the socket does not answer.
 Restart=always
+RestartPreventExitStatus=0 SIGTERM
 RestartSec=2
+
+# Only zoid is told to stop, not the hooks and boot tools running under it: it
+# lets the package being installed finish, undoes the rest and tells the `zoi`
+# it started to do the same. That can take longer than the default 90 seconds.
+KillMode=mixed
+TimeoutStopSec=5min
 
 User=root
 Group=root

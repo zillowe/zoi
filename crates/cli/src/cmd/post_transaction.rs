@@ -34,6 +34,7 @@ use std::sync::{Mutex, PoisonError};
 
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
+use zoi_core::progress::{self, Phase};
 use zoi_core::types::{self, Scope};
 use zoi_hooks::global::{self as global_hooks, HookTargets, HookWhen};
 use zoi_transaction as transaction;
@@ -53,6 +54,8 @@ struct PostTransactionInput {
 /// The steps deferred while a [`Batch`] is open.
 #[derive(Default)]
 struct Deferred {
+    /// The transactions to commit after the steps (see [`commit`]).
+    commits: Vec<String>,
     /// What each finished transaction changed, by scope.
     targets: Vec<(Scope, HookTargets)>,
     /// The `PreTransaction` hooks that already ran.
@@ -65,6 +68,10 @@ struct Deferred {
 /// How every problem of the kernel pipeline starts (see
 /// [`is_boot_problem`]).
 const BOOT_PROBLEM: &str = "kernel pipeline";
+
+/// How a failure to repair the units of the boot steps starts. It is no
+/// [`BOOT_PROBLEM`]: making the boot files again does not write them.
+pub const UNIT_PROBLEM: &str = "units of the boot steps";
 
 /// Whether `problem` (one of those [`run`] returns) is a failure of the
 /// kernel pipeline: the boot files (module index, initramfs, unified kernel
@@ -109,18 +116,25 @@ static BATCH: Mutex<Option<Deferred>> = Mutex::new(None);
 #[must_use = "the deferred steps run when the batch finishes"]
 pub struct Batch {
     /// Whether this batch opened the shared state (and so runs it).
-    owner: bool
+    owner: bool,
+    /// Keeps the machine from shutting down between the transactions and
+    /// while the steps after them run.
+    _awake: crate::awake::Awake
 }
 
 impl Batch {
     /// Opens a batch.
     pub fn open() -> Self {
+        let awake = crate::awake::hold();
         let mut batch = BATCH.lock().unwrap_or_else(PoisonError::into_inner);
-        if batch.is_some() {
-            return Self { owner: false };
+        let owner = batch.is_none();
+        if owner {
+            *batch = Some(Deferred::default());
         }
-        *batch = Some(Deferred::default());
-        Self { owner: true }
+        Self {
+            owner,
+            _awake: awake
+        }
     }
 
     /// Adds what changed outside a transaction (settings files written into
@@ -164,11 +178,19 @@ impl Batch {
             }
         }
         by_scope.sort_by_key(|(scope, _)| *scope);
-        let problems: Vec<String> = by_scope
+        let mut problems: Vec<String> = by_scope
             .into_iter()
             .flat_map(|(scope, targets)| run_targets(targets, scope))
             .collect();
         record_boot_failure(&deferred.transactions, &problems);
+        for id in &deferred.commits {
+            if let Err(e) = transaction::commit(id) {
+                add(
+                    &mut problems,
+                    format!("transaction {id} was not committed: {e:#}")
+                );
+            }
+        }
         problems
     }
 }
@@ -280,7 +302,15 @@ pub fn run_pre_transaction_hooks(
 /// `zoi helper post-transaction`: global hooks, `/etc/alternatives`,
 /// `/usr/bin` and the kernel pipeline all need it.
 pub fn run(transaction_id: &str, scope: Scope) -> Vec<String> {
+    progress::keep_changes();
     let mut problems = Vec::new();
+    if let Err(e) = transaction::record_in_place(transaction_id) {
+        eprintln!(
+            "{}: could not record that the packages are in place, so an \
+             interruption from here on undoes them: {e:#}",
+            "Warning".yellow().bold()
+        );
+    }
     let targets = match transaction_targets(transaction_id) {
         Ok(targets) => targets,
         Err(e) => {
@@ -310,6 +340,48 @@ pub fn run(transaction_id: &str, scope: Scope) -> Vec<String> {
     problems
 }
 
+/// Commits `transaction_id` ([`transaction::commit`]) after [`run`], in an
+/// open [`Batch`] once that ran the steps: until then an interruption has to
+/// leave it unfinished.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be moved to the history.
+pub fn commit(transaction_id: &str) -> anyhow::Result<()> {
+    if let Some(deferred) = BATCH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        deferred.commits.push(transaction_id.to_string());
+        return Ok(());
+    }
+    transaction::commit(transaction_id)
+}
+
+/// The scope whose steps `transaction` needs: the system's when it touched
+/// the system at all. They are the ones that matter (the kernel pipeline),
+/// and run as root.
+pub fn scope_of(transaction: &types::Transaction) -> Scope {
+    let scopes: Vec<Scope> = transaction
+        .operations
+        .iter()
+        .map(|op| match op {
+            types::TransactionOperation::Install { manifest }
+            | types::TransactionOperation::Uninstall { manifest }
+            | types::TransactionOperation::Upgrade {
+                new_manifest: manifest,
+                ..
+            } => manifest.scope
+        })
+        .collect();
+    if scopes.contains(&Scope::System) {
+        Scope::System
+    } else {
+        scopes.first().copied().unwrap_or(Scope::User)
+    }
+}
+
 /// Undoes `transaction_id` ([`transaction::rollback`]) and runs the
 /// post-transaction steps for what the undo changed back: hooks,
 /// alternatives and, when a kernel was involved, the kernel pipeline, so
@@ -322,31 +394,19 @@ pub fn run(transaction_id: &str, scope: Scope) -> Vec<String> {
 /// Returns an error if the transaction cannot be read or the undo itself
 /// fails.
 pub fn rollback(transaction_id: &str) -> anyhow::Result<Vec<String>> {
-    // Read before the undo: a completed rollback deletes the log.
-    let undone = transaction::read_transaction(transaction_id).ok();
-    transaction::rollback(transaction_id)?;
+    progress::phase(Phase::Undo);
+    // Read before the undo, with what was half done: a completed rollback
+    // deletes the log.
+    let undone = transaction::settle(transaction_id)?;
+    {
+        let _records = zoi_core::recorder::Batch::open();
+        transaction::rollback(transaction_id)?;
+    }
+    progress::undone();
     let Some(undone) = undone else {
         return Ok(Vec::new());
     };
-    // The system scope's steps when it touched the system at all: they are
-    // the ones that matter (the kernel pipeline), and run as root.
-    let scopes: Vec<Scope> = undone
-        .operations
-        .iter()
-        .map(|op| match op {
-            types::TransactionOperation::Install { manifest }
-            | types::TransactionOperation::Uninstall { manifest }
-            | types::TransactionOperation::Upgrade {
-                new_manifest: manifest,
-                ..
-            } => manifest.scope
-        })
-        .collect();
-    let scope = if scopes.contains(&Scope::System) {
-        Scope::System
-    } else {
-        scopes.first().copied().unwrap_or(Scope::User)
-    };
+    let scope = scope_of(&undone);
     let targets = rollback_targets(&undone);
     if let Some(deferred) = BATCH
         .lock()
@@ -408,6 +468,7 @@ fn rollback_targets(undone: &types::Transaction) -> Vec<HookTargets> {
 /// Runs the post-transaction steps for `targets`, as root through the
 /// helper when the system scope needs it (see [`run`]).
 fn run_targets(targets: Vec<HookTargets>, scope: Scope) -> Vec<String> {
+    progress::phase(Phase::Finish);
     let mut problems = Vec::new();
     if targets
         .iter()
@@ -458,12 +519,12 @@ fn run_escalated(targets: Vec<HookTargets>) -> anyhow::Result<Vec<String>> {
         .arg("post-transaction")
         .arg("--input-json")
         .arg(temp_file.path());
-    let status = cmd.status()?;
+    let succeeded = zoi_core::process::helper_succeeded(cmd.status()?);
     let reported: Vec<String> = std::fs::read_to_string(output.path())
         .ok()
         .and_then(|content| serde_json::from_str(&content).ok())
         .unwrap_or_default();
-    if status.success() || !reported.is_empty() {
+    if succeeded || !reported.is_empty() {
         Ok(reported)
     } else {
         Err(anyhow::anyhow!("a step failed (see above)"))
@@ -548,6 +609,20 @@ fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
         }
     }
 
+    // Only now is it known which sub-packages ended up installed. A system
+    // without a service manager has no services to look after.
+    if scope == Scope::System
+        && let Ok(installed) = crate::pkg::local::get_installed_packages()
+        && zoi_core::service::Manager::detect().is_ok()
+        && let Err(e) =
+            zoi_core::service::drop_moved(&installed, &modified_files)
+    {
+        add(
+            &mut problems,
+            format!("could not disable a service that is gone: {e:#}")
+        );
+    }
+
     // A kernel installed, upgraded or removed system-wide needs its module
     // index, initramfs and boot entries rebuilt, or the machine may not boot.
     if scope == Scope::System {
@@ -571,7 +646,28 @@ fn run_steps(targets: &[HookTargets], scope: Scope) -> Vec<String> {
         announce_reboot(targets);
         announce_os_version();
     }
+    announce_kept_services(targets, scope);
     problems
+}
+
+/// Says which upgraded packages still run their old version, as their
+/// services are not restarted by an upgrade
+/// ([`zoi_core::types::Service::restart`]).
+fn announce_kept_services(targets: &[HookTargets], scope: Scope) {
+    let upgraded: Vec<String> = targets
+        .iter()
+        .filter(|t| t.operation == "upgrade")
+        .flat_map(|t| t.packages.iter().cloned())
+        .collect();
+    if upgraded.is_empty() {
+        return;
+    }
+    let Ok(installed) = crate::pkg::local::get_installed_packages() else {
+        return;
+    };
+    for note in zoi_core::service::restart_notes(&installed, &upgraded, scope) {
+        println!("{note}");
+    }
 }
 
 /// On the running system, as root: loads the live patch for the running
@@ -623,7 +719,7 @@ fn announce_os_version() {
 /// ([`zoi_system::kernel::boot_setup_outdated`]), so a machine updated to a
 /// new Zoi gets its boot entries, boot counting and GRUB boot state even
 /// when the update did not touch a kernel. Returns what failed (printed),
-/// as kernel pipeline problems.
+/// as kernel pipeline problems, or as [`UNIT_PROBLEM`].
 pub fn refresh_boot_setup() -> Vec<String> {
     let mut problems = Vec::new();
     if zoi_core::sysroot::get_sysroot().is_some()
@@ -640,7 +736,7 @@ pub fn refresh_boot_setup() -> Vec<String> {
             "::".bold().blue(),
             mended.join(" and ")
         ),
-        Err(e) => add(&mut problems, format!("{BOOT_PROBLEM}: {e:#}"))
+        Err(e) => add(&mut problems, format!("{UNIT_PROBLEM}: {e:#}"))
     }
     match zoi_system::kernel::refresh_boot_setup(std::path::Path::new("/")) {
         None => {}
@@ -742,6 +838,25 @@ pub fn updates_running_kernel(manifest: &types::InstallManifest) -> bool {
             .any(|file| file.contains("/usr/lib/modules/"))
 }
 
+/// Gives the kernel that the build `old` was, now replaced, its modules
+/// back. Called at once: until the boot files are written after the last
+/// package and all hooks, the machine still starts that kernel, and without
+/// its modules a power loss would leave it in emergency mode. The boot files'
+/// step does it again, so a failure here is only told.
+pub fn restore_replaced_kernel(old: &types::InstallManifest) {
+    if !zoi_core::utils::is_effective_root() || !updates_running_kernel(old) {
+        return;
+    }
+    if let Err(e) =
+        zoi_system::kernel::settle_retained_kernels(std::path::Path::new("/"))
+    {
+        eprintln!(
+            "{}: Failed to restore the modules of the replaced kernel: {e:#}",
+            "Warning".yellow().bold()
+        );
+    }
+}
+
 /// Snapshots the installed kernels so an upgrade cannot leave the machine
 /// without a bootable fallback.
 ///
@@ -751,30 +866,25 @@ pub fn updates_running_kernel(manifest: &types::InstallManifest) -> bool {
 ///
 /// Called by `zoi update` (one package or `--all`) and `zoi install` (a
 /// kernel package installed again or upgraded), before any file is
-/// removed. Failures are warnings rather than errors: refusing to update a
-/// package because a kernel snapshot could not be taken would be worse than
-/// proceeding, and the user is told what was not preserved.
-pub fn retain_kernels_before_upgrade() {
+/// removed. With `kernel_retention: 0` no kernel is kept, but the space on
+/// `/boot` is checked all the same.
+///
+/// # Errors
+///
+/// Returns an error if `/boot` has no room for the update, or the kernel
+/// cannot be kept bootable: nothing is removed yet, so the update stops there
+/// rather than risk a machine that does not start.
+pub fn retain_kernels_before_upgrade() -> anyhow::Result<()> {
     let limit =
         zoi_core::config::read_config().map_or(3, |c| c.kernel_retention);
-
-    if limit == 0 {
-        return;
+    let retained = zoi_system::kernel::retain_current_kernels(limit)
+        .map_err(|e| e.context("The kernel was not updated"))?;
+    if !retained.is_empty() {
+        println!(
+            "{} Retaining kernel(s) as boot fallback: {}",
+            "::".bold().blue(),
+            retained.join(", ")
+        );
     }
-
-    match zoi_system::kernel::retain_current_kernels(limit) {
-        Ok(retained) if !retained.is_empty() => {
-            println!(
-                "{} Retaining kernel(s) as boot fallback: {}",
-                "::".bold().blue(),
-                retained.join(", ")
-            );
-        }
-        Ok(_) => {}
-        Err(e) => eprintln!(
-            "{}: Failed to retain the current kernel: {e}. The previous \
-             kernel may not be bootable after this update.",
-            "Warning".yellow().bold()
-        )
-    }
+    Ok(())
 }

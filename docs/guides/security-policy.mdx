@@ -191,14 +191,16 @@ When `enable` is `true`:
 
 ### What a signature covers
 
-- **Archives (`.zpa`):** an embedded signature (`manifest.sig`) signs the archive's root `manifest.json`, which lists the hash of every installed file and the digest of the bundled `.pkg.lua` (`pkg_lua_digest`, `sha512-<hex>`; archives built by Zoi 1.29.x record `pkg_lua_sha256` instead). Zoi checks the `.pkg.lua` against that digest before running it. Archives that contain more than one `manifest.json` or `manifest.sig`, or put them anywhere but the archive root, are rejected.
+- **Archives (`.zpa`):** an embedded signature (`manifest.sig`) signs the archive's root `manifest.json`, which lists the hash of every installed file and the digest of the bundled `.pkg.lua` (`pkg_lua_digest`, `sha512-<hex>`; archives built by Zoi 1.29.x record `pkg_lua_sha256` instead). Zoi checks the `.pkg.lua` against that digest before running it. Since Zoi 1.40.0 the manifest also names the package, sub-package, version and revision the archive is (`package_identity`), and a signed archive that is another package, another version or an older revision than the one being installed is refused. Archives built by older versions do not name it and are not checked for this. Archives that contain more than one `manifest.json` or `manifest.sig`, or put them anywhere but the archive root, are rejected.
 - **Delta updates (`.zdelta`):** when trusted keys apply, a delta's signature is required; a missing or invalid one makes Zoi fall back to downloading the full archive. The archive rebuilt from a delta must pass the same embedded-signature check as a full download before it is installed or cached.
-- **Source bundles (`.zsa`):** the embedded signature covers the bundled `.pkg.lua` and is verified when trusted keys apply. Unsigned bundles install with a warning.
+- **Source bundles (`.zsa`):** an embedded signature covers the `.pkg.lua` and a list of everything else in the bundle (`.zoi-bundle-contents.json`, with the hash of every file), and is verified when trusted keys apply. A bundle with anything changed, added or removed is refused. So is one signed by Zoi 1.39 or older, which signed only the `.pkg.lua`: bundle it again. Unsigned bundles install with a warning.
 
 ### Keyring and trusted keys
 
 - Trusted keys and registry authorities must be exact key names or full fingerprints; a short ID cannot accidentally match another key.
 - A key cannot be replaced by a key with a different fingerprint under the same name (by `zoi pgp add`, registry key sync, or a package's `addPgpKey`); remove the old key first.
+- An update of a stored key (by the same commands) only adds to it: new subkeys, a later expiry, a revocation. Once its owner has revoked a key, nothing it signs is accepted any more, and an older copy of the key does not undo that.
+- A key fetched by its fingerprint must be the one with that fingerprint, whatever the keyserver sends.
 - When Zoi runs as root (including through `sudo`), it uses the system keyring in `/var/lib/zoi/pgps` rather than a user's home directory, so an unprivileged user cannot influence what root trusts.
 
 ---
@@ -222,8 +224,8 @@ remote_policy:
 ### Verification & Caching
 
 1. **Synchronization**: Zoi fetches the remote policy every time `zoi sync` is run.
-2. **Signature Check**: The downloaded YAML is verified against the PGP signature using the `trusted_keys`. If verification fails, the sync is aborted.
-3. **Offline Persistence**: Once verified, the policy is cached locally (e.g. in `/etc/zoi/policy.cache.yaml`). This ensures rules are enforced even without a network connection.
+2. **Signature Check**: The downloaded YAML is verified against the PGP signature using the `trusted_keys`. If it cannot be verified or is not valid, the policy cached last stays in force, and `zoi sync` ends with an error once the registries are synced. When the server cannot be reached, that is only a warning, unless no policy was cached before.
+3. **Offline Persistence**: Once verified, the policy is cached in the system's data directory (`/var/lib/zoi/policy.cache.yaml` on Linux). This ensures rules are enforced even without a network connection. Only root can update it. Zoi stops with an error when that file is damaged: delete it and run `sudo zoi sync`. Removing `remote_policy` from the configuration lifts the policy.
 
 ### How Rules are Merged
 

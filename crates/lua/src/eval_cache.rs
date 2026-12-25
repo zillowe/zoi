@@ -26,7 +26,7 @@ use crate::trace::{EvalTrace, HostContext, host_value};
 
 /// Changed when the entry layout or the meaning of an evaluation changes
 /// in a way the binary's identity would not reveal.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// One kept evaluation.
 #[derive(Serialize, Deserialize)]
@@ -216,7 +216,10 @@ fn store_in(
         return;
     };
     if std::io::Write::write_all(&mut file, &json).is_ok() {
-        let _ = file.persist(entry_file(dir, path, platform, version));
+        let _ = zoi_core::atomic::persist(
+            file.into_temp_path(),
+            &entry_file(dir, path, platform, version)
+        );
     }
 }
 

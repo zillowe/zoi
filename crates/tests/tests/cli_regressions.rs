@@ -92,8 +92,16 @@ fn root_is_refused_for_daemon_backed_system_commands() {
 
     for command in [
         SystemSubcommands::Apply {
-            file: "/etc/zoi/system.lua".to_string()
+            file: "/etc/zoi/system.lua".to_string(),
+            allow_lockout: false,
+            dry_run: false
         },
+        SystemSubcommands::Apply {
+            file: "/etc/zoi/system.lua".to_string(),
+            allow_lockout: false,
+            dry_run: true
+        },
+        SystemSubcommands::Diff { generation: None },
         SystemSubcommands::List,
         SystemSubcommands::Status,
         SystemSubcommands::Rollback {

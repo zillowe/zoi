@@ -8,6 +8,10 @@
 //! changed when the tool finds something wrong: a Windows that is
 //! hibernated (which Fast Startup does at each shutdown) or has errors, or a
 //! Linux that is hibernated.
+//!
+//! An installation that stopped after this can be started again with the same
+//! setting: a partition that has the size already is left as it is, and so is
+//! a filesystem that is small enough for it.
 
 use std::path::Path;
 
@@ -104,14 +108,36 @@ fn number_after(text: &str, before: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// The bytes an NTFS on `node` needs, or why it cannot be shrunk.
-fn ntfs_minimum(node: &str) -> Result<u64> {
+/// The bytes the NTFS whose boot sector is `sector` takes, with the copy of
+/// that sector behind it.
+fn ntfs_size(sector: &[u8]) -> Option<u64> {
+    if sector.get(3..11)? != b"NTFS    " {
+        return None;
+    }
+    let bytes = u16::from_le_bytes(sector.get(11..13)?.try_into().ok()?);
+    let sectors = u64::from_le_bytes(sector.get(40..48)?.try_into().ok()?);
+    sectors.checked_add(1)?.checked_mul(u64::from(bytes))
+}
+
+/// Whether an earlier run made the NTFS on `node` fit into `bytes` and
+/// stopped before its partition. `ntfsresize` writes the size last, and
+/// refuses to run again until Windows has checked the filesystem.
+fn ntfs_fits(node: &str, bytes: u64) -> bool {
+    use std::io::Read;
+    let mut sector = [0; 512];
+    std::fs::File::open(node)
+        .and_then(|mut file| file.read_exact(&mut sector))
+        .is_ok_and(|()| ntfs_size(&sector).is_some_and(|size| size <= bytes))
+}
+
+/// Checks that the Windows on `node` was shut down.
+fn check_windows(node: &str) -> Result<()> {
     let probe = std::process::Command::new("ntfs-3g.probe")
         .args(["--readwrite", node])
         .output()
         .context("starting ntfs-3g.probe")?;
     match probe.status.code() {
-        Some(0) => {}
+        Some(0) => Ok(()),
         // NTFS_VOLUME_HIBERNATED and NTFS_VOLUME_UNCLEAN_UNMOUNT.
         Some(14 | 15) => bail!(
             "Windows is hibernated or was not shut down properly. Start it, \
@@ -120,6 +146,11 @@ fn ntfs_minimum(node: &str) -> Result<u64> {
         ),
         _ => bail!("Windows' filesystem cannot be written to")
     }
+}
+
+/// The bytes an NTFS on `node` needs, or why it cannot be shrunk.
+fn ntfs_minimum(node: &str) -> Result<u64> {
+    check_windows(node)?;
     let info =
         Runner::query("ntfsresize", &["--info", "--no-progress-bar", node])
             .map_err(|_| {
@@ -330,11 +361,12 @@ pub fn candidates(details: &DiskDetails) -> Vec<Candidate> {
         .collect()
 }
 
-/// The partition `shrink` names in `table`, and its new length in sectors.
+/// The partition `shrink` names in `table`, and its new length in sectors:
+/// the one it has when it was shrunk before.
 ///
 /// # Errors
 ///
-/// Returns an error if there is none, or it is not larger than that.
+/// Returns an error if there is none, or it is smaller than that.
 pub fn target<'a>(
     table: &'a PartitionTable,
     shrink: &Shrink
@@ -348,15 +380,26 @@ pub fn target<'a>(
             )
         })?;
     let sectors = shrink.size_gib.saturating_mul(GIB) / table.sectorsize.max(1);
-    if sectors == 0 || sectors >= part.size {
+    if sectors == 0 || sectors > part.size {
         bail!(
-            "{} is {}, not larger than the {} GiB it is to be shrunk to",
+            "{} is {}, smaller than the {} GiB it is to be shrunk to",
             part.node,
             crate::review::gib(table.bytes(part.size)),
             shrink.size_gib
         );
     }
     Ok((part, sectors))
+}
+
+/// The partition `shrink` names in `table`, when it has its new size
+/// already: an installation that stopped shrunk it.
+#[must_use]
+pub fn done<'a>(
+    table: &'a PartitionTable,
+    shrink: &Shrink
+) -> Option<&'a TablePartition> {
+    let (part, sectors) = target(table, shrink).ok()?;
+    (sectors == part.size).then_some(part)
 }
 
 /// `table` once `shrink` is done.
@@ -396,13 +439,24 @@ pub fn apply(
     let node = part.node.as_str();
     let after = shrunk(table, shrink)?;
     let bytes = table.bytes(sectors);
+    if sectors == part.size {
+        runner.note(&format!(
+            "{node} is {} GiB already: it is not shrunk again",
+            shrink.size_gib
+        ));
+        return Ok(after);
+    }
+    let fstype = filesystem(details, node).map_or("", |(f, _)| f);
     runner.stage(&format!(
         "Shrinking {node} from {} to {} GiB (this can take long; do not turn \
          the computer off)",
         crate::review::gib(table.bytes(part.size)),
         shrink.size_gib
     ));
-    if !runner.dry_run() {
+    let fits = !runner.dry_run() && fstype == "ntfs" && ntfs_fits(node, bytes);
+    if fits {
+        check_windows(node)?;
+    } else if !runner.dry_run() {
         let needed = minimum(details, node)?;
         if needed.saturating_add(MARGIN) > bytes {
             bail!(
@@ -413,7 +467,8 @@ pub fn apply(
         }
     }
     let size = bytes - MARGIN;
-    match filesystem(details, node).map_or("", |(f, _)| f) {
+    match fstype {
+        "ntfs" if fits => runner.note("Its filesystem is small enough already"),
         "ntfs" => {
             // It asks once more before it starts.
             runner.run_with_input(
@@ -566,6 +621,11 @@ mod tests {
         let part = now.get(1).expect("Windows");
         assert_eq!(part.start, 206_848);
         assert_eq!(after.bytes(part.size), 200 * GIB);
+        // An installation that stopped after shrinking starts again.
+        let again = shrunk(&after, &shrink).expect("is done");
+        assert_eq!(again, after);
+        assert_eq!(done(&details.table, &shrink), None);
+        assert!(done(&after, &shrink).is_some());
         for size_gib in [0, 600] {
             let shrink = Shrink {
                 size_gib,
@@ -573,6 +633,40 @@ mod tests {
             };
             assert!(shrunk(&details.table, &shrink).is_err());
         }
+    }
+
+    #[test]
+    fn a_partition_that_has_the_size_is_left_alone() {
+        let mut details = details();
+        let shrink = Shrink {
+            partition: "/dev/sda2".to_string(),
+            size_gib: 200
+        };
+        details.table = shrunk(&details.table, &shrink).expect("shrinks");
+        let dir = tempfile::tempdir().expect("dir");
+        let mut runner = Runner::new(true, Some(dir.path()));
+        let table = apply(&mut runner, &details, &shrink).expect("done");
+        assert_eq!(table, details.table);
+        let log = std::fs::read_to_string(dir.path().join("install.log"))
+            .unwrap_or_default();
+        assert!(!log.contains("ntfsresize"), "{log}");
+        assert!(!log.contains("sfdisk"), "{log}");
+    }
+
+    #[test]
+    fn the_size_of_an_ntfs_is_read_from_its_first_sector() {
+        let mut sector = vec![0; 512];
+        assert_eq!(ntfs_size(&sector), None);
+        let mut put = |at: usize, bytes: &[u8]| {
+            for (to, from) in sector.iter_mut().skip(at).zip(bytes) {
+                *to = *from;
+            }
+        };
+        put(3, b"NTFS    ");
+        put(11, &512u16.to_le_bytes());
+        put(40, &2047u64.to_le_bytes());
+        assert_eq!(ntfs_size(&sector), Some(1 << 20));
+        assert_eq!(ntfs_size(b"short"), None);
     }
 
     #[test]

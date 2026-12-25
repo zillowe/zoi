@@ -250,6 +250,8 @@ fn test_transaction_rollback_restores_pkgstore_only_package_from_store() {
     // Simulate the uninstall half of a transaction: the active manifest is
     // gone but the version directory is still in the store.
     let vdir = version_dir("tx-store-pkg", "1.0.0");
+    fs::create_dir_all(vdir.join("bin")).expect("unwrap failed");
+    fs::write(vdir.join("bin/tx-store-pkg"), "tool").expect("unwrap failed");
     let mut trans = transaction::begin().expect("unwrap failed");
     let id = trans.id.clone();
     transaction::record_operation(
@@ -298,15 +300,150 @@ fn test_transaction_logs_are_written_atomically_and_corrupt_logs_skipped() {
         })
         .filter(|n| n != "history")
         .collect();
-    assert_eq!(names, vec![format!("{id}.json")]);
+    assert_eq!(names, vec![format!("{id}.jsonl")]);
 
-    // A truncated log must not hide the others.
+    // A damaged log must not hide the others.
     fs::write(
-        dir.join("0190a000-0000-7000-8000-000000000000.json"),
+        dir.join("0190a000-0000-7000-8000-000000000000.jsonl"),
         "{ \"id\": "
     )
     .expect("unwrap failed");
     let listed = transaction::list_transactions()
         .expect("corrupt logs are skipped, not fatal");
     assert!(listed.iter().any(|t| t.id == id));
+}
+
+/// Records `operations` as one transaction that did not finish, and returns
+/// its ID.
+fn record(operations: Vec<types::TransactionOperation>) -> String {
+    let mut tx = transaction::begin().expect("begin");
+    for operation in operations {
+        transaction::record_operation(&mut tx, operation).expect("record");
+    }
+    tx.id
+}
+
+/// The upgrade from `old` to `new`.
+fn upgrade(
+    old: &types::InstallManifest,
+    new: &types::InstallManifest
+) -> types::TransactionOperation {
+    types::TransactionOperation::Upgrade {
+        old_manifest: Box::new(old.clone()),
+        new_manifest: Box::new(new.clone())
+    }
+}
+
+/// One package cannot come back (its files outside the store are replaced
+/// and its archive cannot be fetched): nothing at all is undone.
+#[test]
+fn an_undo_that_cannot_restore_a_package_changes_nothing() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+
+    let file = "${usrroot}/usr/share/undo-sys/data.txt".to_string();
+    let mut v1 = manifest("undo-sys", "1.0.0");
+    v1.installed_files = vec![file.clone()];
+    let mut v2 = manifest("undo-sys", "2.0.0");
+    v2.installed_files = vec![file];
+    stage(&v1, &root);
+    stage(&v2, &root);
+    let added = manifest("undo-added", "1.0.0");
+    stage(&added, &root);
+    let id = record(vec![
+        upgrade(&v1, &v2),
+        types::TransactionOperation::Install {
+            manifest: Box::new(added)
+        },
+    ]);
+
+    let error = transaction::rollback(&id).expect_err("cannot be restored");
+    assert!(error.to_string().contains("undo-sys"), "{error}");
+    assert_eq!(active_version("undo-sys").as_deref(), Some("2.0.0"));
+    assert_eq!(active_version("undo-added").as_deref(), Some("1.0.0"));
+    assert_eq!(
+        transaction::interrupted().expect("logs").len(),
+        1,
+        "the log stays, so the undo can be tried again"
+    );
+}
+
+/// An upgrade is undone from the store, for each sub-package of a split
+/// package, and the newer build goes.
+#[test]
+fn an_upgrade_is_undone_from_the_store() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+
+    let sub = |sub: &str, version: &str| {
+        let mut m = manifest("undo-split", version);
+        m.sub_package = Some(sub.to_string());
+        m.installed_files = vec![format!("${{pkgstore}}/bin/{sub}")];
+        m
+    };
+    let builds = [
+        sub("a", "1.0.0"),
+        sub("b", "1.0.0"),
+        sub("a", "2.0.0"),
+        sub("b", "2.0.0")
+    ];
+    for build in &builds {
+        stage(build, &root);
+        let bin = version_dir("undo-split", &build.version).join("bin");
+        fs::create_dir_all(&bin).expect("bin");
+        let name = build.sub_package.as_deref().expect("sub");
+        fs::write(bin.join(name), &build.version).expect("file");
+    }
+    let [a1, b1, a2, b2] = &builds;
+    let id = record(vec![upgrade(a1, a2), upgrade(b1, b2)]);
+
+    transaction::rollback(&id).expect("undone");
+    let mut installed: Vec<(Option<String>, String)> =
+        local::get_installed_packages()
+            .expect("installed")
+            .into_iter()
+            .map(|m| (m.sub_package, m.version))
+            .collect();
+    installed.sort();
+    assert_eq!(
+        installed,
+        [
+            (Some("a".to_string()), "1.0.0".to_string()),
+            (Some("b".to_string()), "1.0.0".to_string())
+        ]
+    );
+    for name in ["a", "b"] {
+        let file = version_dir("undo-split", "1.0.0").join("bin").join(name);
+        assert_eq!(fs::read_to_string(file).expect("file"), "1.0.0");
+    }
+    assert!(!version_dir("undo-split", "2.0.0").exists());
+}
+
+/// Undoing a reinstall of the same build keeps the package and gives it its
+/// install reason back.
+#[test]
+fn undoing_a_reinstall_keeps_the_package() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+
+    let mut old = manifest("undo-same", "1.0.0");
+    old.reason = types::InstallReason::Dependency {
+        parent: "app".to_string()
+    };
+    let new = manifest("undo-same", "1.0.0");
+    stage(&new, &root);
+    let id = record(vec![upgrade(&old, &new)]);
+
+    transaction::rollback(&id).expect("undone");
+    let request = resolve::parse_source_string("undo-same").expect("request");
+    let found =
+        local::find_installed_manifests_matching(&request, types::Scope::User)
+            .expect("lookup");
+    assert_eq!(found.first().map(|m| &m.reason), Some(&old.reason));
 }

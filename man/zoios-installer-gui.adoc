@@ -35,10 +35,25 @@ every choice as a tile, grouped as Localization (keyboard, language, time
 and date), Software (profile, kernel, additional packages, installation
 source, firmware), System (installation destination and its encryption,
 swap, bootloader, Secure Boot, access control, network and host name) and User
-settings (root account, user creation). A tile still needed is marked
+settings (root account, user accounts). A tile still needed is marked
 *Required*, and *Review* stays disabled until
 none is. Each tile opens a page whose changes are kept with *Done* and
 dropped with *Cancel*.
+
+Everything can be reached with the keyboard: *Tab* goes from one choice to
+the next, *Enter* or *Space* picks it, the arrow keys move in the lists of
+languages and regions, and *Escape* closes a dialog. The eye beside a
+password shows what was typed.
+
+The live system is switched to the keyboard layout chosen: its consoles, and
+the desktop session where that is KDE Plasma, GNOME or X11. Try it in the
+field beside it before typing a password. *--dry-run* leaves the layout
+alone.
+
+The disks and network interfaces are looked for again each time their page
+opens, and with *Look for disks again*. When a volume labelled `ZOIOS-DRV`
+is plugged in (see *zoios-installer*(8)), the installer offers to load its
+drivers.
 
 When the machine has less than 2 GiB of memory, no disk of 9 GiB, no network
 (nor an offline package set) or runs on battery, a page after Welcome says
@@ -48,12 +63,23 @@ Nothing is written to a disk before the review: it lists everything the
 installation does, with a *Change* link per section, the checks of the
 machine (errors stop the installation, warnings do not), and for a disk
 that is erased, a box where its name (_sda_, _nvme0n1_) must be typed.
-*Install* then starts a 5 second countdown that *Cancel* stops. The
+*Install* then starts a 5 second countdown that *Cancel*, or any key but
+*Enter* and *Tab*, stops. The
 installation's stages, its overall progress and its log are shown while it
 runs; afterwards the new system can be rebooted into, the machine powered
 off (both unmount the target first), a shell opened inside the new system,
 or the live system kept. When the installation stops, *Save the log* writes
-a report without passwords to a USB drive.
+a report without passwords to a USB drive, and *Close the disks and go back*
+closes what the installation opened (mounts, encrypted volumes, LVM, RAID
+arrays and pools), deletes the partitions it added beside other systems, and
+returns to the review with the answers kept, to change them or to try again.
+A disk that was erased stays erased. When the installer itself failed
+unexpectedly, only *Save the log* and *Quit* are offered.
+
+The window cannot be closed while the installation runs, as the system would
+be left half installed, nor while the disks are being closed, nor before a recovery key it shows is marked as
+kept. Before the installation, closing it asks first. A dry run can be
+closed at any time.
 
 Partitioning by hand opens *cfdisk*(8) in a terminal window (Konsole, GNOME
 Console, GNOME Terminal, foot or xterm, the first found), then reads the
@@ -69,7 +95,8 @@ without *--dry-run*, it shows a screen saying so. From a desktop session,
 *zoios-installer-gui-launch* starts it as root: with *sudo* when it needs no
 password, else with *pkexec*(1) (asking through the desktop's polkit agent),
 passing on the session's display variables (*WAYLAND_DISPLAY*, *DISPLAY*,
-*XAUTHORITY*, *XDG_RUNTIME_DIR*) and its arguments. The desktop entry,
+*XAUTHORITY*, *XDG_RUNTIME_DIR*), *ZOI* and its arguments. Files named in
+the arguments may be relative to the current directory. The desktop entry,
 _org.zillowe.ZoiosInstaller.desktop_, runs it.
 
 The window draws with Vulkan, on Wayland or X11. Its typeface is Zeno
@@ -88,14 +115,16 @@ desktop's sans-serif and monospace fonts are used.
   `ZOIOS-CFG` (see *zoios-installer*(8)).
 *--creds-decryption-key* _PASSWORD_::
   The password of an encrypted *--creds* file (default:
-  *ZOIOS_CREDS_DECRYPTION_KEY*, else asked).
+  *ZOIOS_CREDS_DECRYPTION_KEY*, else asked). Other users can see it in the
+  list of processes while the installer runs.
 *--dry-run*::
   Show every step of the installation without changing anything. Needs no
   root.
 *--advanced*::
   Start with the summary of every choice instead of the simple
   installation. As *Advanced* in the installer, it also offers LVM, the
-  removable-media fallback path, extra registries and custom commands.
+  removable-media fallback path, extra registries and custom commands (before
+  the installation, in the new system, and when the installation stops).
 *--distro* _FILE_::
   The distribution definition (see *zoios-installer*(8)). Its *name* titles
   the window, its *logo* (*logo_light* in the light theme) is
@@ -113,7 +142,9 @@ desktop's sans-serif and monospace fonts are used.
 *ZOI*::
   The *zoi* binary to run when *--zoi* is not given.
 *ZOIOS_CREDS_DECRYPTION_KEY*::
-  The password of an encrypted *--creds* file.
+  The password of an encrypted *--creds* file. *zoios-installer-gui-launch*
+  does not pass it on, as other users could see it; the installer asks for
+  the password instead.
 *ZOIOS_INSTALLER_GUI*::
   The binary *zoios-installer-gui-launch* starts (default:
   *zoios-installer-gui* from *PATH*).
@@ -132,8 +163,9 @@ _/etc/os-release_::
 
 == Exit status
 
-*0* when the window was closed, *1* on error (such as a configuration that
-cannot be read).
+*0* when the window was closed, *1* on error, *2* when the options are
+wrong. A configuration that cannot be read is no such error: the window says
+why, and offers to try again or to start without the answers.
 
 == Examples
 

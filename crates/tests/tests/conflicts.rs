@@ -250,3 +250,85 @@ fn test_package_store_paths_are_never_shared() {
         );
     }
 }
+
+/// A link a package installs does not silently replace a file that is
+/// already there; the same link is no conflict.
+#[cfg(unix)]
+#[test]
+fn a_packaged_link_does_not_replace_a_file_unasked() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().join("root");
+    ctx.set_env_var("HOME", tmp.path());
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path().join("db"));
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let platform = zoi_core::utils::get_platform().expect("platform");
+    let recipe = tmp.path().join("vim.pkg.lua");
+    fs::write(
+        &recipe,
+        r#"
+metadata({
+    name = "vim",
+    repo = "core",
+    version = "1.0.0",
+    description = "test",
+    maintainer = { name = "test", email = "test" },
+    types = { "source" }
+})
+
+function prepare()
+end
+
+function package()
+    zln("vim", "${usrroot}/usr/bin/vi")
+end
+"#
+    )
+    .expect("recipe");
+    let out = tmp.path().join("out");
+    fs::create_dir_all(&out).expect("mkdir");
+    zoi_package::build::run(
+        &recipe,
+        Some("source"),
+        std::slice::from_ref(&platform),
+        None,
+        zoi_core::types::SignMode::Embed,
+        Some(&out),
+        Some("1.0.0"),
+        None,
+        true,
+        "native",
+        None,
+        false,
+        false,
+        false
+    )
+    .expect("build");
+    let archive = out.join(format!("vim-1.0.0-1-{platform}.zpa"));
+    let install = || {
+        zoi_install::pkg_install::run(
+            &archive,
+            Some(Scope::System),
+            "local",
+            Some("1.0.0"),
+            false,
+            None,
+            false,
+            None
+        )
+    };
+
+    let vi = root.join("usr/bin/vi");
+    fs::create_dir_all(root.join("usr/bin")).expect("mkdir");
+    fs::write(&vi, "the administrator's").expect("write");
+    install().expect_err("nobody agreed to replace the file");
+    assert_eq!(
+        fs::read_to_string(&vi).expect("still there"),
+        "the administrator's"
+    );
+
+    fs::remove_file(&vi).expect("remove");
+    std::os::unix::fs::symlink("vim", &vi).expect("symlink");
+    install().expect("the same link is no conflict");
+}

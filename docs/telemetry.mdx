@@ -11,8 +11,8 @@ This page aims to be radically transparent about what we collect, why we collect
 
 When you choose to enable telemetry, Zoi sends secure, anonymous events to two services, using small clients built into Zoi (`crates/telemetry/src/posthog.rs` and `sentry.rs`) rather than the vendors' SDKs:
 
-- **PostHog** for usage analytics, sent to an EU PostHog cloud-hosted ([`https://eu.i.posthog.com`](https://posthog.com)) instance when you perform certain actions. Delivery is asynchronous: commands only append small event files to `$XDG_STATE_HOME/zoi/telemetry/queue/` (fast local I/O, no network) and spawn a detached `zoi telemetry flush` worker that uploads them after your command has already exited. A slow network therefore never stalls the CLI, and events that fail to upload stay queued for the next run instead of being lost. The queue holds at most 100 files and drops anything older than 30 days.
-- **Sentry** for error tracking and release health. While opted-in, failed commands are reported (error message and cause chain, tagged with the command name), a panic is reported with its stack trace, and each command counts as one session so crash-free rates per release can be measured. Events and the session are sent when the command ends, waiting at most half a second, so a slow network never stalls the CLI. No user, IP address or host name is sent. Crash files you approve are uploaded the same way.
+- **PostHog** for usage analytics, sent to an EU PostHog cloud-hosted ([`https://eu.i.posthog.com`](https://posthog.com)) instance when you perform certain actions. Delivery is asynchronous: commands only append small event files to `$XDG_STATE_HOME/zoi/telemetry/queue/` (fast local I/O, no network) and spawn a detached `zoi telemetry flush` worker that uploads them, up to 100 in one request, after your command has already exited. A slow network therefore never stalls the CLI, and events that fail to upload stay queued for the next run instead of being lost. The queue holds at most 1000 files and drops anything older than 30 days. An event keeps the time it happened, also when it is sent later.
+- **Sentry** for error tracking and release health. While opted-in, failed commands are reported (error message and cause chain, tagged with the command name), a panic is reported with its stack trace, and each command counts as one session so crash-free rates per release can be measured. Events and the session are sent when the command ends, waiting at most half a second, or two seconds after a failure or a panic, so a slow network never stalls the CLI. What runs without you typing it (the shell hook at each prompt, Tab completion, the `zoi telemetry flush` worker) sends nothing to Sentry. No user, IP address or host name is sent. Crash files you approve are uploaded the same way.
 
 Scope: telemetry applies to the main `zoi` CLI and follows the user's opt-in. The lightweight `zoi-mini` helper never sends telemetry, even when telemetry is enabled.
 
@@ -43,8 +43,10 @@ The data we collect is strictly limited to the following fields:
   - Your Linux distribution (e.g. `ubuntu`, `arch`).
   - Your detected shell (e.g. `zsh`, `fish`).
   - The version of the Zoi application you are using.
+  - For `dau`, the `environment`: `production`, `development` for a debug build, or `ci` when Zoi runs in a CI job (`SENTRY_ENVIRONMENT` overrides it).
+- **The sender:** The name and version of the client built into Zoi (`$lib`, `$lib_version`), and `$geoip_disable`, which tells PostHog not to derive a location.
 
-**Success analytics (PostHog) never include personal information.** We do not track your IP address, hostname, or any data not explicitly listed above. Failure reports (Sentry) are different by nature: error messages and stacktraces can inadvertently contain local file paths, so treat them as potentially sensitive. The code that collects and sends this data is fully open-source and can be reviewed in [`crates/telemetry/src/lib.rs`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/telemetry/src/lib.rs).
+**Success analytics (PostHog) never include personal information.** We do not track your IP address, hostname, or any data not explicitly listed above. Failure reports (Sentry) are different by nature: error messages and stacktraces can inadvertently contain local file paths, so treat them as potentially sensitive. User names, passwords, tokens and query strings in URLs are removed from them, and your home directory is written as `~`. The code that collects and sends this data is fully open-source and can be reviewed in [`crates/telemetry/src/lib.rs`](https://gitlab.com/zillowe/zillwen/zusty/zoi/-/blob/main/crates/telemetry/src/lib.rs).
 
 ## Why We Collect It
 
@@ -53,7 +55,7 @@ The data we collect helps us answer important questions that guide the developme
 - Which packages are the most popular? This helps us focus our maintenance efforts on the tools that matter most to the community.
 - Which operating systems and architectures are most widely used? This informs our decisions about which platforms to prioritize for testing and binary releases.
 - Which custom registries are being used? This helps us understand how the community is extending Zoi.
-- Are there errors we need to address? Failed commands send their error message, cause chain, and a stacktrace to Sentry.
+- Are there errors we need to address? Failed commands send their error message and cause chain to Sentry, and panics a stacktrace.
 
 By understanding how Zoi is used, we can make it a better tool for everyone.
 
@@ -69,6 +71,16 @@ To see whether telemetry is currently enabled or disabled, run:
 zoi telemetry status
 ```
 
+### See What Is Sent
+
+`zoi telemetry show` (since Zoi 1.40.0) prints the events that wait to be sent to PostHog, as a JSON list, exactly as they are sent:
+
+```sh
+zoi telemetry show
+```
+
+Events are usually sent within seconds, so the list is often empty. With `ZOI_TELEMETRY_NO_SPAWN=1` set, a command queues its events and starts no upload, which leaves time to look at them; they are sent with the next event queued without it, unless you run `zoi telemetry disable` first, which deletes them. Events are only queued while telemetry is enabled.
+
 ### Enable Telemetry
 
 If you would like to help us improve Zoi, you can enable telemetry by running:
@@ -79,7 +91,7 @@ zoi telemetry enable
 
 ### Disable Telemetry
 
-You can disable telemetry at any time. Zoi will immediately stop sending anonymous data.
+You can disable telemetry at any time. Zoi will immediately stop sending anonymous data and delete the events it has not sent yet.
 
 ```sh
 zoi telemetry disable
@@ -97,7 +109,7 @@ Zoi has a built-in crash reporter inspired by Ghostty. When Zoi panics, it saves
 
 Crash files use the `.zoicrash` extension and contain a Sentry envelope (header line, item-header line, event-payload line with panic message, backtrace, OS/arch, release, and environment). You can upload these with `zoi telemetry crash send`, or to your own Sentry account with `sentry-cli`, and any tool that reads Sentry envelopes can inspect them.
 
-If telemetry is enabled, the next time you start Zoi after a crash it will ask whether to upload each pending report. If telemetry is disabled, reports are only saved locally and you are never prompted.
+If telemetry is enabled, the next time you start Zoi in a terminal after a crash it will ask, once, whether to upload each new report (not with `--yes`). A report you decline stays on disk, and you can still upload it with `zoi telemetry crash send`. If telemetry is disabled, reports are only saved locally and you are never prompted.
 
 ```sh
 # List stored crash reports

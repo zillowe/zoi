@@ -15,14 +15,12 @@ use gpui_kit::{
 use napled::prelude::ButtonVariant;
 use zoios_installer::autologin::DisplayManager;
 use zoios_installer::beside::other_loaders;
-use zoios_installer::config::{
-    DiskConfig, Filesystem, valid_hostname, valid_username
-};
+use zoios_installer::config::{DiskConfig, Filesystem, valid_hostname};
 use zoios_installer::guess;
 
 use crate::app::{Installer, Screen};
-use crate::pages::destination::{DiskMode, reinstall_plan};
-use crate::pages::users::password_feedback;
+use crate::pages::destination::{DiskMode, DiskUi, reinstall_plan};
+use crate::pages::users::{addable, password_feedback};
 use crate::pages::{grid, section};
 use crate::summary::{self, Page};
 use crate::theme;
@@ -30,6 +28,27 @@ use crate::widgets::{
     any, button, check_row, column, error_line, field, hint, panel, radio_card,
     row
 };
+
+/// What was typed and chosen on a step left before it was complete.
+#[derive(Debug, Clone)]
+pub struct KeptStep {
+    /// The text of its inputs, by key.
+    inputs: Vec<(String, String)>,
+    /// The choices of the disk.
+    disk: DiskUi,
+    /// The user is logged in at every start.
+    autologin: bool
+}
+
+/// The inputs whose text is an answer, and not a suggestion.
+const ANSWERS: [&str; 6] = [
+    "pass1",
+    "pass2",
+    "user-full-name",
+    "user-name",
+    "user-pass1",
+    "user-pass2"
+];
 
 /// The steps between the welcome screen and the review, in order.
 pub const STEPS: [Page; 3] = [Page::Profile, Page::Destination, Page::Users];
@@ -141,7 +160,8 @@ impl Installer {
             self.next_step(page, window, cx);
             return;
         }
-        self.keep_if_accepted(page, window, cx);
+        // Without its reason: going back is not finishing the step.
+        let _ = self.keep_if_accepted(page, window, cx);
         match step_before(page) {
             Some(before) => self.open_page(before, window, cx),
             None => self.open_welcome(window, cx)
@@ -155,37 +175,98 @@ impl Installer {
         cx: &mut Context<Self>
     ) {
         self.review = None;
+        self.reviewing = None;
         if let Some(last) = STEPS.last() {
             self.open_page(*last, window, cx);
         }
     }
 
-    /// Keeps the draft of `page` when it is complete, and drops it
-    /// otherwise. Replacing a system is only kept with Next, which looks at
-    /// the old one.
+    /// Keeps the draft of `page` when it is complete, and otherwise only
+    /// remembers what was typed, to show it again. Replacing a system is
+    /// only kept with Next, which looks at the old one.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it is not complete, when something was answered.
     fn keep_if_accepted(
         &mut self,
         page: Page,
         window: &mut Window,
         cx: &mut Context<Self>
-    ) {
+    ) -> Result<(), String> {
         let reinstall = self
             .draft
             .as_ref()
             .is_some_and(|d| d.disk.mode == DiskMode::Reinstall);
-        if !reinstall && self.commit_page(page, window, cx) == Ok(None) {
-            self.keep_draft(page);
-        }
+        let step = self.draft.as_ref().map(|d| KeptStep {
+            inputs: self
+                .form
+                .inputs
+                .iter()
+                .map(|(key, state)| {
+                    (key.clone(), state.read(cx).value().to_string())
+                })
+                .collect(),
+            disk: d.disk.clone(),
+            autologin: d.autologin
+        });
+        let result = if reinstall {
+            Err("Installing again is only chosen with Next.".to_string())
+        } else {
+            self.commit_page(page, window, cx).map(|_| ())
+        };
+        let answered = match (&result, step) {
+            (Ok(()), _) => {
+                self.keep_draft(page);
+                false
+            }
+            (Err(_), Some(step)) => {
+                let answered = reinstall
+                    || step.inputs.iter().any(|(key, text)| {
+                        ANSWERS.contains(&key.as_str()) && !text.is_empty()
+                    });
+                self.kept_steps.insert(page, step);
+                answered
+            }
+            (Err(_), None) => false
+        };
         self.draft = None;
         self.notice = None;
+        if answered { result } else { Ok(()) }
+    }
+
+    /// Shows again what was typed on `page` before it was left incomplete.
+    pub fn restore_step(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let Some(step) = self.kept_steps.remove(&page) else {
+            return;
+        };
+        for (key, text) in &step.inputs {
+            self.set_value(key, text, window, cx);
+        }
+        if let Some(draft) = &mut self.draft {
+            draft.autologin = step.autologin;
+            draft.disk = step.disk;
+            // Whatever was reading the disk told the draft of then.
+            draft.disk.reading = false;
+        }
+        if page == Page::Destination {
+            self.suggest_disk(cx);
+        }
     }
 
     /// Advanced: every choice, with the answers so far.
     pub fn to_advanced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The step's own checks, before they are the summary's.
-        if let Screen::Detail(page) = self.screen {
-            self.keep_if_accepted(page, window, cx);
-        }
+        let kept = match self.screen {
+            Screen::Detail(page) => self.keep_if_accepted(page, window, cx),
+            _ => Ok(())
+        };
+        self.kept_steps.clear();
         self.simple = false;
         self.advanced = true;
         self.changing = false;
@@ -193,6 +274,16 @@ impl Installer {
             self.leave_welcome(window, cx);
         } else {
             self.open_hub(cx);
+        }
+        if let Err(e) = kept {
+            self.message(
+                "Not everything was kept",
+                &format!(
+                    "The step was not complete, so the summary does not have \
+                     what you entered on it. {e}"
+                ),
+                cx
+            );
         }
     }
 
@@ -354,9 +445,9 @@ impl Installer {
             if self
                 .draft
                 .as_ref()
-                .is_some_and(|d| d.disk.details.is_none())
+                .is_some_and(|d| d.disk.details.is_none() && !d.disk.reading)
             {
-                self.read_details();
+                self.read_details(cx);
             }
             return;
         }
@@ -384,18 +475,12 @@ impl Installer {
             |ui| {
                 ui.device = Some(path);
                 ui.mode = DiskMode::Whole;
+                // Once it is read (see `take_details`).
+                ui.suggest_beside = true;
             },
             cx
         );
-        self.read_details();
-        let own = self.distro().id.clone();
-        if self.facts.uefi
-            && let Some(draft) = &mut self.draft
-            && let Some(Ok(details)) = &draft.disk.details
-            && !other_loaders(&details.esp_files, &own).is_empty()
-        {
-            draft.disk.mode = DiskMode::Beside;
-        }
+        self.read_details(cx);
     }
 
     /// Where to install: the disk, and what becomes of what is on it.
@@ -411,7 +496,7 @@ impl Installer {
                 "Choose a disk. Nothing is written to it until you confirm \
                  the review."
             ))
-            .child(section("Disk", self.disk_cards(cx)));
+            .child(section("Disk", self.disk_section(cx)));
         if ui.device.is_none() {
             return content.into_any_element();
         }
@@ -501,7 +586,13 @@ impl Installer {
             .map(|(id, mode, title, description)| {
                 radio_card(id, title, description, ui.mode == mode)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change_disk(|ui| ui.mode = mode, cx);
+                        this.change_disk(
+                            |ui| {
+                                ui.mode = mode;
+                                ui.suggest_beside = false;
+                            },
+                            cx
+                        );
                     }))
                     .into_any_element()
             })
@@ -535,7 +626,12 @@ impl Installer {
         cx: &mut Context<Self>
     ) -> Result<(), String> {
         let hostname = self.value("hostname", cx).trim().to_string();
-        if self.value("user-name", cx).trim().is_empty() {
+        // Of a user without a password too: it is the only administrator.
+        if self.value("user-name", cx).trim().is_empty()
+            || (self.value("user-pass1", cx).is_empty()
+                && self.value("user-pass2", cx).is_empty()
+                && !self.has_kept_password())
+        {
             return Err("Type a user name and a password.".to_string());
         }
         if !valid_hostname(&hostname) {
@@ -557,14 +653,13 @@ impl Installer {
             return div().into_any_element();
         };
         let autologin = draft.autologin;
-        let known = draft.user.is_some();
+        let known = self.has_kept_password();
         let graphical =
             DisplayManager::installed(self.distro(), &draft.config).is_some();
         let first = self.value("user-pass1", cx);
         let second = self.value("user-pass2", cx);
         let name = self.value("user-name", cx).trim().to_string();
-        let name_ok =
-            name.is_empty() || (valid_username(&name) && name != "root");
+        let name_ok = name.is_empty() || addable(&name);
         column()
             .child(Self::heading(
                 "Create your account",
@@ -599,7 +694,9 @@ impl Installer {
                             } else {
                                 error_line(
                                     "user-name-error",
-                                    format!("'{name}' cannot be a user name.")
+                                    format!(
+                                        "'{name}' is not a user name to add."
+                                    )
                                 )
                                 .into_any_element()
                             })

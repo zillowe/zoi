@@ -3,14 +3,20 @@
 //! This crate provides the command-line interface logic for Zoi, including
 //! command parsing, execution, and utility functions for interacting with Zoi.
 
+/// Holding off a shutdown while packages change.
+pub mod awake;
 /// Command-line argument parsing and definitions.
 pub mod cli;
 /// Implementation of CLI commands.
 pub mod cmd;
+/// Stopping an install or update cleanly on Ctrl+C.
+pub mod interrupt;
 /// Package-related CLI logic.
 pub mod pkg;
 /// Project management.
 pub use zoi_project as project;
+/// Finishing a change when the terminal or the output's reader is gone.
+pub mod unattended;
 /// CLI-specific utility functions.
 pub mod utils;
 
@@ -40,6 +46,7 @@ fn to_install_scope(scope: Scope) -> cli::InstallScope {
 }
 
 /// Installs one or more packages from source strings (PURLs or names).
+/// Returns how it ended.
 ///
 /// # Errors
 ///
@@ -49,7 +56,7 @@ fn to_install_scope(scope: Scope) -> cli::InstallScope {
 pub fn install_sources(
     sources: &[String],
     options: &SourceInstallOptions
-) -> Result<()> {
+) -> Result<cmd::install::Outcome> {
     let _lock = lock::acquire_lock()?;
     let plugin_manager = if crate::pkg::utils::is_mini_mode() {
         None

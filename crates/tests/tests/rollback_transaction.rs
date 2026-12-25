@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use tempfile::tempdir;
+use zoi::cmd;
 use zoi::pkg::{local, resolve, transaction, types, uninstall};
+use zoi_core::types::Scope;
 
 mod common;
 
@@ -185,7 +187,9 @@ fn pending_install(name: &str) -> types::PendingOperation {
         action: "install".to_string(),
         label: format!("@core/{name} 1.0.0-1"),
         store_dir: dir.to_string_lossy().into_owned(),
-        sub_package: None
+        sub_package: None,
+        previous: None,
+        removed: None
     }
 }
 
@@ -255,8 +259,369 @@ fn an_interrupted_transaction_can_be_kept() {
     let tool = manifest("tool", &[]);
     install(&tool, &root);
     let mut tx = transaction::begin().expect("begin");
-    transaction::record_pending(&mut tx, pending_install("tool"))
-        .expect("pending");
+    let again = types::PendingOperation {
+        previous: Some("1.0.0-1".to_string()),
+        ..pending_install("tool")
+    };
+    transaction::record_pending(&mut tx, again).expect("pending");
     transaction::rollback(&tx.id).expect("undo completes");
     assert!(is_installed("tool"), "an installed build is kept");
+}
+
+/// The lockfile is written at the end of a transaction, so one that was
+/// killed did not write it: keeping its changes does.
+#[test]
+fn keeping_an_interrupted_transaction_records_its_packages() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    ctx.set_current_dir(&root);
+
+    let added = manifest("added", &[]);
+    let removed = manifest("removed", &[]);
+    install(&removed, &root);
+    uninstall::record_installed(&removed).expect("record");
+    let recorded = |m: &types::InstallManifest| {
+        zoi_core::recorder::is_recorded(m).expect("lockfile")
+    };
+    assert!(recorded(&removed));
+
+    // Both changes are made, but Zoi is killed before it records them.
+    let mut tx = transaction::begin().expect("begin");
+    install(&added, &root);
+    fs::remove_dir_all(package_dir("removed")).expect("remove");
+    for operation in [
+        types::TransactionOperation::Install {
+            manifest: Box::new(added.clone())
+        },
+        types::TransactionOperation::Uninstall {
+            manifest: Box::new(removed.clone())
+        }
+    ] {
+        transaction::record_operation(&mut tx, operation).expect("record");
+    }
+    assert!(!recorded(&added));
+
+    zoi::cmd::transaction::commit(&tx.id).expect("commit");
+
+    assert!(recorded(&added));
+    assert!(!recorded(&removed));
+    assert_eq!(transaction::interrupted().expect("interrupted").len(), 0);
+}
+
+/// The next command undoes an interrupted transaction by itself. Showing what
+/// that would do changes nothing.
+#[test]
+fn the_next_command_undoes_an_interrupted_transaction() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    ctx.set_current_dir(&root);
+
+    let before = manifest("before", &[]);
+    install(&before, &root);
+    let mut tx = transaction::begin().expect("begin");
+    // `lib` is installed, but Zoi was killed before it noted that.
+    transaction::record_pending(&mut tx, pending_install("lib"))
+        .expect("pending");
+    install(&manifest("lib", &[]), &root);
+    let interrupted = || transaction::interrupted().expect("logs").len();
+
+    zoi::cmd::transaction::undo(Some(&tx.id), true, true).expect("a dry run");
+    assert!(is_installed("lib"));
+    assert_eq!(interrupted(), 1);
+
+    zoi::cmd::transaction::recover_interrupted();
+    assert!(!is_installed("lib"));
+    assert!(is_installed("before"));
+    assert_eq!(interrupted(), 0);
+}
+
+/// Interrupted in the steps after its packages, a transaction is finished: its
+/// old builds can be nowhere to be found by then.
+#[test]
+fn the_next_command_finishes_a_transaction_whose_packages_are_in_place() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    ctx.set_current_dir(&root);
+
+    let lib = manifest("lib", &[]);
+    install(&lib, &root);
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Install {
+            manifest: Box::new(lib.clone())
+        }
+    )
+    .expect("record");
+    let interrupted = || transaction::interrupted().expect("logs").len();
+
+    // In a batch the steps are still to come, so it is not finished.
+    let batch = zoi::cmd::post_transaction::Batch::open();
+    zoi::cmd::post_transaction::run(&tx.id, types::Scope::User);
+    zoi::cmd::post_transaction::commit(&tx.id).expect("commit");
+    assert_eq!(interrupted(), 1);
+    assert!(transaction::read_transaction(&tx.id).expect("log").in_place);
+    assert_eq!(batch.finish(), Vec::<String>::new());
+    assert_eq!(interrupted(), 0);
+
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Install {
+            manifest: Box::new(lib.clone())
+        }
+    )
+    .expect("record");
+    transaction::record_in_place(&tx.id).expect("in place");
+    zoi::cmd::transaction::recover_interrupted();
+    assert!(is_installed("lib"), "finished, not undone");
+    assert!(zoi_core::recorder::is_recorded(&lib).expect("lockfile"));
+    assert_eq!(interrupted(), 0);
+}
+
+/// What cannot come back is kept, or every later command would try again. A
+/// removal that was begun is finished.
+#[test]
+fn the_next_command_keeps_a_transaction_that_cannot_be_undone() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    ctx.set_current_dir(&root);
+
+    let lib = manifest("lib", &[]);
+    install(&lib, &root);
+    let mut half = manifest("half", &[]);
+    half.installed_files = ["a", "b"]
+        .map(|file| format!("${{pkgstore}}/{file}"))
+        .to_vec();
+    install(&half, &root);
+    fs::write(package_dir("half").join("1.0.0-1/a"), "a").expect("write");
+
+    let mut tx = transaction::begin().expect("begin");
+    // The old build is nowhere: not in the store, and in no registry.
+    let mut old = lib.clone();
+    old.version = "0.9.0".to_string();
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Upgrade {
+            old_manifest: Box::new(old),
+            new_manifest: Box::new(lib.clone())
+        }
+    )
+    .expect("record");
+    let pending = transaction::removal_pending(&half).expect("pending");
+    transaction::record_pending(&mut tx, pending).expect("pending");
+
+    zoi::cmd::transaction::recover_interrupted();
+
+    assert!(is_installed("lib"));
+    assert!(zoi_core::recorder::is_recorded(&lib).expect("lockfile"));
+    assert!(!is_installed("half"), "the removal is finished");
+    assert_eq!(transaction::interrupted().expect("logs").len(), 0);
+    assert!(
+        transaction::read_transaction(&tx.id).is_ok(),
+        "in the history"
+    );
+}
+
+/// The packages of a project are only found from its directory, so its
+/// transaction is not touched elsewhere.
+#[test]
+fn a_transaction_of_another_project_is_left_alone() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    let (here, there) = (root.join("here"), root.join("there"));
+    fs::create_dir(&here).expect("mkdir");
+    fs::create_dir(&there).expect("mkdir");
+
+    ctx.set_current_dir(&there);
+    let mut tool = manifest("tool", &[]);
+    tool.scope = types::Scope::Project;
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Install {
+            manifest: Box::new(tool)
+        }
+    )
+    .expect("record");
+    let interrupted = || transaction::interrupted().expect("logs").len();
+
+    ctx.set_current_dir(&here);
+    zoi::cmd::transaction::recover_interrupted();
+    assert_eq!(interrupted(), 1);
+    let error = transaction::rollback(&tx.id).expect_err("another project");
+    assert!(error.to_string().contains("there"), "{error}");
+    let error = zoi::cmd::transaction::commit(&tx.id).expect_err("nor kept");
+    assert!(error.to_string().contains("there"), "{error}");
+    assert_eq!(interrupted(), 1);
+
+    ctx.set_current_dir(&there);
+    transaction::rollback(&tx.id).expect("nothing is left of it");
+    assert_eq!(interrupted(), 0);
+}
+
+/// A removal in a project that was killed before it was recorded leaves the
+/// package in the project's `zoi.lock` until the transaction is kept.
+#[test]
+fn a_package_removed_from_a_project_leaves_its_record() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    let project = root.join("project");
+    fs::create_dir(&project).expect("mkdir");
+    fs::write(project.join("zoi.lua"), "project({ name = \"test\" })\n")
+        .expect("zoi.lua");
+    ctx.set_current_dir(&project);
+
+    let mut tool = manifest("tool", &[]);
+    tool.scope = types::Scope::Project;
+    install(&tool, &root);
+    uninstall::record_installed(&tool).expect("record");
+    let recorded = || zoi_core::recorder::is_recorded(&tool).expect("lockfile");
+    assert!(recorded());
+
+    let dir = local::get_package_dir(tool.scope, "local", "core", "tool")
+        .expect("package dir");
+    fs::remove_dir_all(dir).expect("remove");
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Uninstall {
+            manifest: Box::new(tool.clone())
+        }
+    )
+    .expect("record");
+
+    zoi::cmd::transaction::commit(&tx.id).expect("commit");
+    assert!(!recorded());
+}
+
+/// Keeping a transaction that was killed halfway through a removal finishes
+/// the removal. One that had not begun is not made up for.
+#[test]
+fn keeping_an_interrupted_removal_finishes_it() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    ctx.set_current_dir(&root);
+
+    for (name, begun) in [("half", true), ("whole", false)] {
+        let mut package = manifest(name, &[]);
+        package.installed_files = ["a", "b"]
+            .map(|file| format!("${{pkgstore}}/{file}"))
+            .to_vec();
+        install(&package, &root);
+        let dir = package_dir(name).join("1.0.0-1");
+        for file in ["a", "b"] {
+            fs::write(dir.join(file), file).expect("write");
+        }
+        let mut tx = transaction::begin().expect("begin");
+        let pending = transaction::removal_pending(&package).expect("pending");
+        transaction::record_pending(&mut tx, pending).expect("pending");
+        if begun {
+            fs::remove_file(dir.join("a")).expect("remove");
+        }
+
+        zoi::cmd::transaction::commit(&tx.id).expect("commit");
+
+        assert_eq!(is_installed(name), !begun, "{name}");
+        assert_eq!(transaction::interrupted().expect("logs").len(), 0);
+    }
+}
+
+/// Zoi can be killed while it undoes a transaction, too: what it was putting
+/// back only seems to be installed, so the undo may not count it as done.
+#[test]
+fn an_interrupted_undo_is_not_taken_for_a_finished_one() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    ctx.set_current_dir(&root);
+
+    // The transaction removed `app`. Undoing it, Zoi was killed after it
+    // wrote the manifest and before the install was finished.
+    let app = manifest("app", &[]);
+    install(&app, &root);
+    let mut tx = transaction::begin().expect("begin");
+    transaction::record_operation(
+        &mut tx,
+        types::TransactionOperation::Uninstall {
+            manifest: Box::new(app)
+        }
+    )
+    .expect("record");
+    let journals = local::get_store_base_dir(SCOPE)
+        .expect("store")
+        .join(".zoi-journal");
+    fs::create_dir_all(&journals).expect("mkdir");
+    let journal = journals.join("left.jsonl");
+    let changes = serde_json::json!({ "Changes": { "store": {
+        "version_dir": package_dir("app").join("1.0.0-1"),
+        "staging": package_dir("app").join(".tmp-install-gone"),
+        "latest": null,
+        "fresh": true,
+        "holder": null,
+        "merged": null
+    } } });
+    fs::write(&journal, format!("{changes}\n")).expect("journal");
+
+    // There is no archive of it, so it cannot come back here.
+    transaction::rollback(&tx.id).expect_err("nothing to restore it from");
+
+    assert!(!journal.exists(), "the half-done install was undone first");
+    assert!(!is_installed("app"));
+    assert_eq!(transaction::interrupted().expect("logs").len(), 1);
+}
+
+/// A journal that is in a project came with it, from anybody. It is not one
+/// of Zoi's, whatever it says.
+#[test]
+fn a_journal_in_a_checkout_is_not_read() {
+    use zoi_install::journal;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    isolate(&mut ctx, &root);
+    let project = root.join("project");
+    let victim = root.join("victim");
+    let journals = project.join(".zoi/pkgs/store/.zoi-journal");
+    fs::create_dir_all(&journals).expect("mkdir");
+    fs::create_dir_all(victim.join("documents")).expect("mkdir");
+    fs::write(victim.join("key"), "secret").expect("write");
+    let own = project.join("own");
+    fs::write(&own, "").expect("write");
+    ctx.set_current_dir(&project);
+
+    let store = serde_json::json!({ "Changes": { "store": {
+        "version_dir": victim, "staging": "/nowhere/s", "latest": null,
+        "fresh": true, "holder": null, "merged": null
+    } } });
+    let files = serde_json::json!({ "Changes": {
+        "created": [victim.join("key"), own]
+    } });
+    let planted = journals.join("x.jsonl");
+    for changes in [store, files] {
+        fs::write(&planted, format!("{changes}\n")).expect("journal");
+        assert!(!journal::is_waiting(Scope::Project));
+        journal::recover(Scope::Project).expect("nothing to do");
+        drop(journal::Journal::open(Scope::Project).expect("open"));
+        cmd::transaction::recover_interrupted();
+        assert!(planted.exists() && own.exists());
+        assert!(victim.join("documents").is_dir());
+        assert!(victim.join("key").is_file());
+    }
 }

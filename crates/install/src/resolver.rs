@@ -1,16 +1,19 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use pubgrub::{DependencyProvider, Ranges, resolve as pubgrub_resolve};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use zoi_core::autodeps::DetectedDeps;
 use zoi_core::types::{self, InstallReason, Package};
 use zoi_deps as dependencies;
 use zoi_project::lockfile::FrozenLockPackage;
 use zoi_resolver::resolve;
 
-use crate::pubgrub::{PkgName, SemVersion, ZoiDependencyProvider};
+use crate::pubgrub::{
+    PkgName, SemVersion, ZoiDependencyProvider, ZoiSolverError
+};
 
 /// Represents a single package node within the resolved dependency graph.
 ///
@@ -54,6 +57,16 @@ pub struct InstallNode {
 }
 
 impl InstallNode {
+    /// How [`zoi_core::progress`] names the package.
+    pub fn progress_name(&self) -> String {
+        zoi_core::progress::package_name(
+            &self.registry_handle,
+            &self.pkg.repo,
+            &self.pkg.name,
+            self.sub_package.as_deref()
+        )
+    }
+
     /// The name of this build's directory in the store: the full version,
     /// `[epoch_]version-revision`.
     pub fn store_version(&self) -> String {
@@ -65,11 +78,12 @@ impl InstallNode {
     }
 
     /// The transaction intent for `action` (`install` or `upgrade`) on this
-    /// node, recorded before it is installed.
+    /// node, recorded before it is installed, with the build it replaces.
     ///
     /// # Errors
     ///
-    /// Returns an error if its store directory cannot be determined.
+    /// Returns an error if its store directory cannot be determined or the
+    /// installed packages cannot be read.
     pub fn pending(
         &self,
         action: &str
@@ -85,6 +99,12 @@ impl InstallNode {
             || self.pkg.name.clone(),
             |sub| format!("{}:{sub}", self.pkg.name)
         );
+        let previous = zoi_resolver::local::is_package_installed(
+            &self.pkg.name,
+            Some(&self.pkg.repo),
+            self.sub_package.as_deref(),
+            self.pkg.scope
+        )?;
         Ok(zoi_core::types::PendingOperation {
             action: action.to_string(),
             label: format!(
@@ -93,7 +113,9 @@ impl InstallNode {
                 self.store_version()
             ),
             store_dir: store_dir.to_string_lossy().into_owned(),
-            sub_package: self.sub_package.clone()
+            sub_package: self.sub_package.clone(),
+            previous: previous.map(|installed| installed.store_version()),
+            removed: None
         })
     }
 }
@@ -122,7 +144,177 @@ pub struct DependencyGraph {
     /// The edges (dependent, dependency) added for a requirement detected
     /// in the dependent's archive rather than declared, with the
     /// capability (`so:libssl.so.3`) the dependency provides.
-    pub auto: HashMap<(String, String), String>
+    pub auto: HashMap<(String, String), String>,
+    /// The versions each dependency edge (dependent, dependency) accepts.
+    /// Recommendations and supplements are not in it.
+    pub ranges: HashMap<(String, String), Ranges<SemVersion>>
+}
+
+/// An installed package that a package about to be installed cannot use: it
+/// needs another version.
+#[derive(Debug, Clone)]
+pub struct OutdatedDependency {
+    /// The installed package.
+    pub installed: types::InstallManifest,
+    /// The version of it that was resolved.
+    pub resolved: String,
+    /// The package that needs another version, as `@repo/name[:sub]`.
+    pub needed_by: String,
+    /// The graph node ID of that package.
+    pub parent: String,
+    /// The versions it accepts, or the library it needs from it.
+    pub needs: String
+}
+
+impl OutdatedDependency {
+    /// `@repo/name[:sub]` of the installed package.
+    #[must_use]
+    pub fn name(&self) -> String {
+        let name = format!("@{}/{}", self.installed.repo, self.installed.name);
+        match &self.installed.sub_package {
+            Some(sub) => format!("{name}:{sub}"),
+            None => name
+        }
+    }
+}
+
+impl std::fmt::Display for OutdatedDependency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} needs {} {}, but {} is installed",
+            self.needed_by,
+            self.name(),
+            self.needs,
+            zoi_core::version::display_version(
+                self.installed.epoch,
+                &self.installed.version,
+                &self.installed.revision
+            )
+        )
+    }
+}
+
+/// The packages in `kept` (graph node IDs, each with the installed package
+/// used instead of installing the node) whose installed version a package
+/// that `graph` does install cannot use: it is outside the declared range,
+/// or lacks a library (or a symbol version of one) that the package was
+/// linked against and the resolved version has.
+#[must_use]
+pub fn outdated_dependencies(
+    graph: &DependencyGraph,
+    kept: &[(String, types::InstallManifest)]
+) -> Vec<OutdatedDependency> {
+    // What will be there: the installed packages that stay, and the new ones.
+    let provided: Vec<&DetectedDeps> = kept
+        .iter()
+        .filter_map(|(_, installed)| installed.detected_deps.as_ref())
+        .chain(
+            graph
+                .nodes
+                .iter()
+                .filter(|(id, _)| !kept.iter().any(|(kept, _)| kept == *id))
+                .filter_map(|(_, node)| node.pkg.detected_deps.as_ref())
+        )
+        .collect();
+    let kept: HashMap<&str, &types::InstallManifest> = kept
+        .iter()
+        .map(|(id, installed)| (id.as_str(), installed))
+        .collect();
+    let mut outdated: Vec<OutdatedDependency> = Vec::new();
+    for (from, to) in graph
+        .adj
+        .iter()
+        .flat_map(|(from, children)| children.iter().map(move |to| (from, to)))
+    {
+        // A package that is not installed anew has what it had before.
+        if kept.contains_key(from.as_str()) {
+            continue;
+        }
+        let (Some(installed), Some(parent), Some(node)) = (
+            kept.get(to.as_str()),
+            graph.nodes.get(from),
+            graph.nodes.get(to)
+        ) else {
+            continue;
+        };
+        let edge = (from.clone(), to.clone());
+        let needs = graph
+            .ranges
+            .get(&edge)
+            .filter(|range| !fits(installed, node, range))
+            .map(ToString::to_string)
+            .or_else(|| {
+                if graph.recommended.contains(&edge) {
+                    return None;
+                }
+                let library =
+                    missing_library(parent, node, installed, &provided)?;
+                Some(format!("with {library}"))
+            });
+        if let Some(needs) = needs {
+            outdated.push(OutdatedDependency {
+                installed: (*installed).clone(),
+                resolved: node.version.clone(),
+                needed_by: crate::compat::display_name(parent),
+                parent: from.clone(),
+                needs
+            });
+        }
+    }
+    outdated.sort_by_key(|o| (o.name(), o.needed_by.clone()));
+    outdated
+}
+
+/// Whether the installed build is in `range`, which was read for the epoch of
+/// `node`, the build that was resolved. Versions of an earlier epoch cannot
+/// be compared with it, so only a range that allows everything has them.
+fn fits(
+    installed: &types::InstallManifest,
+    node: &InstallNode,
+    range: &Ranges<SemVersion>
+) -> bool {
+    if installed.epoch < node.pkg.epoch {
+        return *range == Ranges::full();
+    }
+    SemVersion::parse(&installed.version)
+        .map_or(true, |version| range.contains(&version))
+}
+
+/// The first library that `parent` was linked against and `node`, the
+/// resolved build of a package, provides, but neither its `installed` build
+/// nor anything in `provided` nor the host. `None` also when nothing was
+/// recorded about the installed build.
+fn missing_library(
+    parent: &InstallNode,
+    node: &InstallNode,
+    installed: &types::InstallManifest,
+    provided: &[&DetectedDeps]
+) -> Option<String> {
+    installed.detected_deps.as_ref()?;
+    let new = node.pkg.detected_deps.as_ref()?;
+    let requirements = parent.pkg.detected_deps.as_ref()?.requirements();
+    requirements
+        .into_iter()
+        .find(|req| {
+            let has = |build: &DetectedDeps| {
+                req.capabilities()
+                    .iter()
+                    .all(|capability| build.provides.contains(capability))
+            };
+            has(new)
+                && !provided.iter().any(|build| has(build))
+                && !ZoiDependencyProvider::host_meets(req)
+        })
+        .map(|req| {
+            let versions: Vec<&str> =
+                req.symbol_versions.iter().map(String::as_str).collect();
+            if versions.is_empty() {
+                req.describe()
+            } else {
+                format!("{} ({})", req.describe(), versions.join(", "))
+            }
+        })
 }
 
 impl DependencyGraph {
@@ -131,77 +323,148 @@ impl DependencyGraph {
         Self::default()
     }
 
-    /// Performs a topological sort of the graph, returning packages grouped
-    /// into installation stages.
+    /// What each package is installed after: its dependencies that are part
+    /// of the graph.
     ///
-    /// Packages with no dependencies (leaf nodes) appear in the first stage,
-    /// followed by packages that only depend on those in the first stage,
-    /// and so on. This ensures that dependencies are always installed
-    /// before their dependents.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a cycle is detected in the dependency graph or if
-    /// there's an internal inconsistency in the graph structure.
-    pub fn toposort(&self) -> Result<Vec<Vec<String>>> {
-        let mut in_degree: HashMap<String, usize> =
-            self.nodes.keys().map(|id| (id.clone(), 0)).collect();
-
-        for (from, to_set) in &self.adj {
-            if from == "$root" {
-                continue;
-            }
-            for to in to_set {
-                if let Some(degree) = in_degree.get_mut(to) {
-                    *degree += 1;
+    /// Packages can need each other. All of them are installed in the end,
+    /// so one dependency of such a circle is left out here: a recommendation
+    /// if there is one, else the one that leads back to where the circle is
+    /// entered from the requested packages.
+    #[must_use]
+    pub fn install_order(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut order: BTreeMap<String, BTreeSet<String>> = self
+            .nodes
+            .keys()
+            .map(|id| (id.clone(), BTreeSet::new()))
+            .collect();
+        let mut required: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut recommended: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (from, children) in &self.adj {
+            for to in children.iter().filter(|to| order.contains_key(*to)) {
+                let edge = (from.clone(), to.clone());
+                if order.contains_key(from) && self.recommended.contains(&edge)
+                {
+                    recommended.insert((from.as_str(), to.as_str()));
+                } else {
+                    required
+                        .entry(from.as_str())
+                        .or_default()
+                        .insert(to.as_str());
                 }
             }
         }
 
-        let mut queue: VecDeque<String> = in_degree
+        let needs = |id: &str| {
+            required.get(id).cloned().unwrap_or_default().into_iter()
+        };
+        // Depth first: a dependency on a package still open closes a circle.
+        let mut open: HashMap<&str, bool> = HashMap::new();
+        let ids: BTreeSet<&str> =
+            self.nodes.keys().map(String::as_str).collect();
+        for start in needs("$root").chain(ids) {
+            if open.contains_key(start) {
+                continue;
+            }
+            open.insert(start, true);
+            let mut path = vec![(start, needs(start))];
+            while let Some((id, rest)) = path.last_mut() {
+                let id = *id;
+                let Some(to) = rest.next() else {
+                    open.insert(id, false);
+                    path.pop();
+                    continue;
+                };
+                let known = open.get(to).copied();
+                if known == Some(true) {
+                    continue;
+                }
+                if let Some(after) = order.get_mut(id) {
+                    after.insert(to.to_string());
+                }
+                if known.is_none() {
+                    open.insert(to, true);
+                    path.push((to, needs(to)));
+                }
+            }
+        }
+
+        for (from, to) in recommended {
+            let closes_a_circle = leads_to(to, from, |id| {
+                order.get(id).into_iter().flatten().collect()
+            });
+            if !closes_a_circle && let Some(after) = order.get_mut(from) {
+                after.insert(to.to_string());
+            }
+        }
+        order
+    }
+
+    /// The packages grouped into installation stages, in
+    /// [`Self::install_order`]: the packages of a stage only need those of
+    /// earlier ones.
+    #[must_use]
+    pub fn toposort(&self) -> Vec<Vec<String>> {
+        let order = self.install_order();
+        let mut dependents: BTreeMap<&str, usize> =
+            order.keys().map(|id| (id.as_str(), 0)).collect();
+        for id in order.values().flatten() {
+            if let Some(count) = dependents.get_mut(id.as_str()) {
+                *count += 1;
+            }
+        }
+        let mut stage: Vec<&str> = dependents
             .iter()
-            .filter(|&(_, d)| *d == 0)
-            .map(|(id, _)| id.clone())
+            .filter(|(_, count)| **count == 0)
+            .map(|(id, _)| *id)
             .collect();
-
         let mut stages = Vec::new();
-        let mut count = 0;
-
-        while !queue.is_empty() {
-            let mut stage = Vec::new();
-            for _ in 0..queue.len() {
-                let u = queue.pop_front().ok_or_else(|| {
-                    anyhow!("Queue length inconsistency in toposort")
-                })?;
-                stage.push(u.clone());
-                count += 1;
-
-                if let Some(neighbors) = self.adj.get(&u) {
-                    for v_id in neighbors {
-                        // An edge can point to a package that is not part of
-                        // this install (already installed, so it was left
-                        // out of the graph); it orders nothing.
-                        let Some(degree) = in_degree.get_mut(v_id) else {
-                            continue;
-                        };
-                        *degree -= 1;
-                        if *degree == 0 {
-                            queue.push_back(v_id.clone());
-                        }
+        while !stage.is_empty() {
+            let mut next = Vec::new();
+            for to in stage.iter().filter_map(|id| order.get(*id)).flatten() {
+                if let Some(count) = dependents.get_mut(to.as_str()) {
+                    *count -= 1;
+                    if *count == 0 {
+                        next.push(to.as_str());
                     }
                 }
             }
-            stages.push(stage);
+            stages.push(stage.iter().map(|id| (*id).to_string()).collect());
+            stage = next;
         }
-
-        if count != self.nodes.len() {
-            return Err(anyhow!("Cycle detected in dependency graph."));
-        }
-
         stages.reverse();
-
-        Ok(stages)
+        stages
     }
+
+    /// Whether the package `from` is or needs `to`, directly or through
+    /// others.
+    #[must_use]
+    pub fn reaches<'a>(&'a self, from: &'a str, to: &str) -> bool {
+        leads_to(from, to, |id| {
+            self.adj.get(id).into_iter().flatten().collect()
+        })
+    }
+}
+
+/// Whether `from` is `to` or leads to it, where `next` lists what a package
+/// leads to.
+fn leads_to<'a>(
+    from: &'a str,
+    to: &str,
+    next: impl Fn(&str) -> Vec<&'a String>
+) -> bool {
+    let mut seen = HashSet::from([from]);
+    let mut open = vec![from];
+    while let Some(id) = open.pop() {
+        if id == to {
+            return true;
+        }
+        for id in next(id) {
+            if seen.insert(id.as_str()) {
+                open.push(id);
+            }
+        }
+    }
+    false
 }
 
 /// Extracts Zoi-specific dependencies from a `DependenciesV2` struct.
@@ -539,6 +802,40 @@ fn solved_node_id(
     }
 }
 
+/// The exact source of the Zoi dependency `source` when it names a package
+/// that several match or that others only provide: such a dependency is met
+/// by one of them (see [`resolve::Asked`]), where the same name typed by the
+/// user could be an error. `others` are the dependencies installed with it.
+/// `source` itself when it is exact or cannot be resolved, which the install
+/// then reports.
+#[must_use]
+pub fn exact_dependency(
+    source: &str,
+    others: &[String],
+    scope: Option<types::Scope>,
+    yes: bool
+) -> String {
+    let with = resolve::requested_packages(others);
+    let asked = resolve::Asked {
+        dependency: true,
+        with: &with
+    };
+    let Ok(request) = resolve::parse_source_string(source) else {
+        return source.to_string();
+    };
+    let Ok(resolved) =
+        resolve::resolve_source_for(source, asked, scope, true, yes)
+    else {
+        return source.to_string();
+    };
+    if let Some(choice) = &resolved.choice {
+        choice.announce();
+    }
+    resolved
+        .moved_source(&request)
+        .unwrap_or_else(|| source.to_string())
+}
+
 /// Computes the complete dependency graph for a set of input sources.
 ///
 /// This is the core "Resolution Engine" of Zoi. It:
@@ -577,6 +874,9 @@ pub fn resolve_dependency_graph(
     // What was asked for, with the old IDs of moved packages replaced by
     // their new ones.
     let mut sources = initial_sources.to_vec();
+    // A requested package goes first where another name asked for is only
+    // provided by several.
+    let requested = resolve::requested_packages(initial_sources);
 
     for source in &mut sources {
         let parse_result = dependencies::parse_dependency_string(source);
@@ -588,8 +888,19 @@ pub fn resolve_dependency_graph(
         }
 
         let mut request = resolve::parse_source_string(source)?;
-        let resolved =
-            resolve::resolve_source(source, scope_override, quiet, yes)?;
+        let resolved = resolve::resolve_source_for(
+            source,
+            resolve::Asked {
+                dependency: false,
+                with: &requested
+            },
+            scope_override,
+            quiet,
+            yes
+        )?;
+        if let Some(choice) = &resolved.choice {
+            choice.announce();
+        }
         if let Some(moved) = resolved.moved_source(&request) {
             request = resolve::parse_source_string(&moved)?;
             *source = moved;
@@ -648,8 +959,11 @@ pub fn resolve_dependency_graph(
             .ok_or_else(|| {
                 anyhow!("version spec missing despite check for '{source}'")
             })?;
-            crate::pubgrub::requirement_range(&resolved_version)
-                .map_err(|e| anyhow!("{source}: {e}"))?
+            crate::pubgrub::requirement_range_for(
+                &resolved_version,
+                requested_pkg.epoch
+            )
+            .map_err(|e| anyhow!("{source}: {e}"))?
         } else {
             Ranges::full()
         };
@@ -683,10 +997,12 @@ pub fn resolve_dependency_graph(
         build_type: build_type.map(std::string::ToString::to_string)
     };
 
-    let mut final_nodes = HashMap::new();
+    let mut final_nodes: HashMap<String, InstallNode> = HashMap::new();
     let mut final_adj: HashMap<String, HashSet<String>> = HashMap::new();
     let mut recommended: HashSet<(String, String)> = HashSet::new();
     let mut auto: HashMap<(String, String), String> = HashMap::new();
+    let mut ranges: HashMap<(String, String), Ranges<SemVersion>> =
+        HashMap::new();
 
     let provider = request.provider(&Relaxation::default(), None)?;
     // Warnings about libraries no known package provides, with the node of
@@ -695,6 +1011,11 @@ pub fn resolve_dependency_graph(
     let unknown_provider_warnings: Vec<(Option<String>, String)> =
         match solve(provider) {
             Ok((provider, solution)) => {
+                let picked: Vec<(PkgName, SemVersion)> = solution
+                    .iter()
+                    .map(|(name, version)| (name.clone(), version.clone()))
+                    .collect();
+                provider.announce_provider_choices(&picked);
                 // The node ID of each solved package. It is built from the
                 // resolved recipe (its real name and version), which for an
                 // archive or a local recipe is not the name the request was
@@ -760,6 +1081,18 @@ pub fn resolve_dependency_graph(
                     } else {
                         format!("{}@{}", pkg.name, version_str)
                     };
+                    // Another repository can have a package of the same name
+                    // at the same version.
+                    let registry = handle.as_deref().unwrap_or("zoidberg");
+                    let taken = final_nodes.get(&pkg_id).is_some_and(|other| {
+                        other.pkg.repo != pkg.repo
+                            || other.registry_handle != registry
+                    });
+                    let pkg_id = if taken {
+                        format!("#{registry}@{}/{pkg_id}", pkg.repo)
+                    } else {
+                        pkg_id
+                    };
 
                     let cache_key = (name.clone(), version.clone());
                     let (chosen_options, chosen_optionals, all_req_deps) =
@@ -817,7 +1150,7 @@ pub fn resolve_dependency_graph(
                     if let Ok(pubgrub::Dependencies::Available(deps)) =
                         provider.get_dependencies(name, version)
                     {
-                        for (dep_name, _) in deps {
+                        for (dep_name, range) in deps {
                             let weak = provider.is_weak(name, &dep_name);
                             let capability =
                                 provider.auto_capability(name, &dep_name);
@@ -839,12 +1172,15 @@ pub fn resolve_dependency_graph(
                                 from_id.clone()
                             };
                             let mut externals = Vec::new();
-                            for (target, target_version) in solved_targets(
-                                &provider,
-                                &solution,
-                                &dep_name,
-                                &mut externals
-                            ) {
+                            for (target, target_version, accepted) in
+                                solved_targets(
+                                    &provider,
+                                    &solution,
+                                    &dep_name,
+                                    &range,
+                                    &mut externals
+                                )
+                            {
                                 let to_id = solved_node_id(
                                     &node_ids,
                                     &target,
@@ -855,6 +1191,16 @@ pub fn resolve_dependency_graph(
                                         parent_id.clone(),
                                         to_id.clone()
                                     ));
+                                } else if !name.is_root() {
+                                    ranges
+                                        .entry((
+                                            parent_id.clone(),
+                                            to_id.clone()
+                                        ))
+                                        .and_modify(|r| {
+                                            *r = r.intersection(&accepted);
+                                        })
+                                        .or_insert(accepted);
                                 }
                                 if let Some(capability) = &capability {
                                     auto.insert(
@@ -1000,7 +1346,8 @@ pub fn resolve_dependency_graph(
                         );
                     }
                 }
-                return Err(anyhow!("Dependency resolution failed: {message}"));
+                return Err(zoi_core::progress::Code::Dependencies
+                    .mark(anyhow!("Dependency resolution failed: {message}")));
             }
         };
 
@@ -1009,6 +1356,7 @@ pub fn resolve_dependency_graph(
         adj: final_adj,
         recommended,
         auto,
+        ranges,
         ..DependencyGraph::default()
     };
     // Every install installs what this host needs: on a system other than
@@ -1244,6 +1592,8 @@ fn solve(
     mut provider: ZoiDependencyProvider
 ) -> Result<(ZoiDependencyProvider, Solution), SolveFailure> {
     let mut rounds = 0;
+    // The dependency that could not be resolved, while solving around it.
+    let mut unresolvable: Option<anyhow::Error> = None;
     loop {
         rounds += 1;
         let result = pubgrub_resolve::<ZoiDependencyProvider>(
@@ -1254,6 +1604,14 @@ fn solve(
         match result {
             Ok(solution) => {
                 if rounds < MAX_SOLVE_ROUNDS {
+                    let picked: Vec<(PkgName, SemVersion)> = solution
+                        .iter()
+                        .map(|(name, version)| (name.clone(), version.clone()))
+                        .collect();
+                    if provider.update_provider_choices(&picked) {
+                        provider.reset_solve();
+                        continue;
+                    }
                     let names: Vec<PkgName> = solution
                         .iter()
                         .map(|(name, _)| name)
@@ -1273,6 +1631,10 @@ fn solve(
                 let mut weak = Vec::new();
                 weak_edges_in(&provider, &tree, &mut weak);
                 if weak.is_empty() || rounds >= MAX_SOLVE_ROUNDS {
+                    // Nothing goes around it: it is what has to be fixed.
+                    if let Some(e) = unresolvable {
+                        return Err(SolveFailure::Error(e));
+                    }
                     return Err(SolveFailure::NoSolution(Box::new((
                         provider, tree
                     ))));
@@ -1293,33 +1655,53 @@ fn solve(
                 }
                 provider.reset_solve();
             }
-            Err(e) => return Err(SolveFailure::Error(solver_error(&e)))
+            Err(e) => {
+                let is_dependency = matches!(
+                    &e,
+                    pubgrub::PubGrubError::ErrorRetrievingDependencies {
+                        source: ZoiSolverError::Dependency(_),
+                        ..
+                    }
+                );
+                if is_dependency
+                    && !provider.skip_unresolvable
+                    && provider.has_choices()
+                {
+                    unresolvable = Some(solver_error(&e));
+                    provider.skip_unresolvable = true;
+                    provider.reset_solve();
+                    continue;
+                }
+                return Err(SolveFailure::Error(solver_error(&e)));
+            }
         }
     }
 }
 
-/// The packages the solved dependency `dep` stands for, with their
-/// versions: itself, or for an `or` dependency what its chosen alternative
-/// needs (whose other managers' packages are added to `externals`).
+/// The packages the solved dependency `dep`, needed in `range`, stands for,
+/// with their versions and the versions accepted of each: itself, or for an
+/// `or` dependency what its chosen alternative needs (whose other managers'
+/// packages are added to `externals`).
 fn solved_targets(
     provider: &ZoiDependencyProvider,
     solution: &Solution,
     dep: &PkgName,
+    range: &Ranges<SemVersion>,
     externals: &mut Vec<String>
-) -> Vec<(PkgName, SemVersion)> {
+) -> Vec<(PkgName, SemVersion, Ranges<SemVersion>)> {
     let Some(version) = solution.get(dep) else {
         return Vec::new();
     };
     if !dep.is_virtual() {
-        return vec![(dep.clone(), version.clone())];
+        return vec![(dep.clone(), version.clone(), range.clone())];
     }
     let Some(alternative) = provider.alternative(dep, version) else {
         return Vec::new();
     };
     externals.extend(alternative.external.iter().cloned());
     let mut out = Vec::new();
-    for name in alternative.deps.keys() {
-        out.extend(solved_targets(provider, solution, name, externals));
+    for (name, range) in &alternative.deps {
+        out.extend(solved_targets(provider, solution, name, range, externals));
     }
     out
 }

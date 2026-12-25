@@ -1,5 +1,8 @@
 //! Integration tests for `zoi package test`: `test()` sees the files
 //! `package()` stages with zcp, zln and zchmod.
+//!
+//! The recipes are written for `bash` and stage symlinks and modes.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,6 +65,7 @@ fn test_args(package_file: PathBuf) -> zoi::cmd::package::build::BuildCommand {
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
         keep_zsa: false,
+        offline_build: false,
         secret: Vec::new()
     }
 }
@@ -245,4 +249,73 @@ fn build_with_test_fails_when_test_fails() {
         zoi::cmd::package::build::run(args).is_err(),
         "a failing test() must fail the build"
     );
+}
+
+/// Isolation that would not happen is refused before the recipe runs.
+#[test]
+fn package_test_refuses_options_it_would_ignore() {
+    let missing = || test_args(PathBuf::from("missing.pkg.lua"));
+    let mut pure = missing();
+    pure.pure = true;
+    let mut docker = missing();
+    docker.method = "docker".to_string();
+    let mut image = missing();
+    image.image = Some("alpine".to_string());
+    for args in [pure, docker, image] {
+        let error = zoi::pkg::package::test::run(&args)
+            .expect_err("the option should be refused");
+        assert!(error.to_string().contains("without isolation"), "{error}");
+    }
+
+    let mut platforms = missing();
+    platforms.platform =
+        vec!["linux-amd64".to_string(), "linux-arm64".to_string()];
+    let error = zoi::pkg::package::test::run(&platforms)
+        .expect_err("two platforms should be refused");
+    assert!(error.to_string().contains("single platform"), "{error}");
+}
+
+/// The declared `sources` are in place, as in a build.
+#[test]
+fn package_test_places_the_declared_sources() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_current_dir(&root);
+    ctx.set_env_var("HOME", &root);
+
+    let pkg_dir = root.join("sourced-pkg");
+    fs::create_dir_all(&pkg_dir).expect("failed to create package dir");
+    fs::write(pkg_dir.join("extra.txt"), "extra").expect("extra.txt");
+    let pkg_lua = pkg_dir.join("sourced-pkg.pkg.lua");
+    fs::write(
+        &pkg_lua,
+        r#"
+metadata({
+    name = "sourced-pkg",
+    repo = "test",
+    version = "1.0.0",
+    description = "Test package",
+    maintainer = { name = "test", email = "test@example.com" },
+    types = { "source" },
+    sources = { { path = "extra.txt" } }
+})
+
+function prepare()
+    cmd([[test -f extra.txt]], { check = true })
+end
+
+function package()
+    zcp(SOURCES["extra.txt"], "${pkgstore}/extra.txt")
+end
+
+function test()
+    return UTILS.FS.exists(LOCATION.PKGSTORE .. "/extra.txt")
+end
+"#
+    )
+    .expect("failed to write pkg.lua");
+
+    zoi::pkg::package::test::run(&test_args(pkg_lua))
+        .expect("the sources should be fetched and placed");
 }

@@ -84,7 +84,7 @@ fn test_transaction_lifecycle() {
     let transaction_path = zoi::pkg::utils::get_user_state_dir()
         .expect("unwrap failed")
         .join("transactions")
-        .join(format!("{id}.json"));
+        .join(format!("{id}.jsonl"));
 
     assert!(
         !transaction_path.exists(),
@@ -168,7 +168,7 @@ fn test_transaction_begin_does_not_write_log_file() {
     let transaction_path = tmp
         .path()
         .join(".zoi/transactions")
-        .join(format!("{}.json", transaction.id));
+        .join(format!("{}.jsonl", transaction.id));
 
     assert!(
         !transaction_path.exists(),
@@ -212,6 +212,45 @@ fn test_transaction_read_and_list() {
     assert!(listed.iter().all(|entry| entry.operation_count == 1));
 }
 
+/// The logs of earlier versions are moved aside, once, and are neither
+/// listed nor taken for interrupted transactions.
+#[test]
+fn old_transaction_logs_are_moved_aside() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let dir = zoi_core::utils::get_user_state_dir()
+        .expect("state")
+        .join("transactions");
+    let history = dir.join("history");
+    fs::create_dir_all(&history).expect("dir");
+    let ids = [(); 2].map(|()| transaction::begin().expect("begin").id);
+    let logs: Vec<_> = [&history, &dir]
+        .into_iter()
+        .zip(&ids)
+        .map(|(dir, id)| dir.join(format!("{id}.json")))
+        .collect();
+    for (log, id) in logs.iter().zip(&ids) {
+        let content = format!(
+            r#"{{"id": "{id}", "start_time": "2026-01-01T00:00:00Z",
+               "operations": []}}"#
+        );
+        fs::write(log, content).expect("old log");
+    }
+    let other = dir.join("notes.json");
+    fs::write(&other, "{}").expect("other file");
+
+    assert!(transaction::interrupted().expect("reads").is_empty());
+    assert!(transaction::list_transactions().expect("lists").is_empty());
+    for (log, id) in logs.iter().zip(&ids) {
+        assert!(!log.exists());
+        assert!(log.with_extension("json.old").is_file());
+        let error = transaction::read_transaction(id).expect_err("old");
+        assert!(error.to_string().contains("earlier version"), "{error}");
+    }
+    assert!(other.is_file());
+}
+
 #[test]
 fn transaction_operations_should_reject_path_traversal_ids() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -249,7 +288,7 @@ fn rollback_should_retain_log_when_an_operation_fails() {
     let transaction_path = zoi::pkg::utils::get_user_state_dir()
         .expect("unwrap failed")
         .join("transactions")
-        .join(format!("{id}.json"));
+        .join(format!("{id}.jsonl"));
     assert!(
         transaction_path.exists(),
         "failed rollback should retain the transaction log"

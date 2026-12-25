@@ -94,7 +94,8 @@ fn pooled_archive(
             mode: 0o644,
             mtime: None,
             owner: None,
-            group: None
+            group: None,
+            capabilities: None
         });
         entries.push((format!("pool/{hash}"), content.as_bytes().to_vec()));
     }
@@ -606,4 +607,329 @@ fn packages_of_one_transaction_are_checked_against_each_other() {
         ]),
         Vec::<String>::new()
     );
+}
+
+/// The version directory of `name` at `version` in user scope.
+fn dir_of(name: &str, version: &str) -> PathBuf {
+    local::get_package_version_dir(
+        Scope::User,
+        "local",
+        "core",
+        name,
+        &format!("{version}-1")
+    )
+    .expect("version dir")
+}
+
+/// Puts a build with one file in the store by hand and makes it active.
+fn stage(manifest: &types::InstallManifest) {
+    let dir = dir_of(&manifest.name, &manifest.version);
+    fs::create_dir_all(dir.join("lib")).expect("mkdir");
+    fs::write(dir.join("lib/data"), &manifest.version).expect("write");
+    fs::write(dir.join("package.pkg.lua"), definition(&manifest.name, ""))
+        .expect("definition");
+    local::write_manifest(manifest).expect("manifest");
+}
+
+/// Whether `name` is installed in user scope.
+fn is_installed(name: &str) -> bool {
+    local::is_package_installed(name, Some("core"), None, Scope::User)
+        .expect("lookup")
+        .is_some()
+}
+
+/// The versions kept from before an update go with the package.
+#[test]
+fn uninstall_removes_the_kept_older_versions() {
+    let (_ctx, _tmp) = isolated();
+    for version in ["1.0.0", "2.0.0"] {
+        stage(&types::InstallManifest {
+            installed_files: vec!["${pkgstore}/lib/data".to_string()],
+            ..base_manifest("updated", version)
+        });
+    }
+    uninstall("updated");
+    let package_dir = dir_of("updated", "1.0.0");
+    let package_dir = package_dir.parent().expect("parent");
+    assert!(!package_dir.exists());
+}
+
+/// A pinned uninstall does not go back to a version whose files outside the
+/// store are gone.
+#[test]
+fn a_version_with_files_outside_the_store_is_not_activated() {
+    let (_ctx, _tmp) = isolated();
+    for version in ["1.0.0", "2.0.0"] {
+        stage(&types::InstallManifest {
+            installed_files: vec!["${usrhome}/.outside".to_string()],
+            ..base_manifest("outside", version)
+        });
+    }
+    zoi_uninstall::run("outside@2.0.0", Some(Scope::User), true, true, false)
+        .expect("pinned uninstall");
+    assert!(!is_installed("outside"));
+}
+
+/// A file another package's manifest lists stays, although the database
+/// knows neither package.
+#[test]
+fn a_shared_file_stays_without_a_database_row() {
+    let (_ctx, _tmp) = isolated();
+    let entry = "${usrhome}/.shared";
+    for name in ["sharing-a", "sharing-b"] {
+        stage(&types::InstallManifest {
+            installed_files: vec![entry.to_string()],
+            ..base_manifest(name, "1.0.0")
+        });
+    }
+    let file = PathBuf::from(
+        utils::expand_placeholders(entry, Path::new(""), Scope::User)
+            .expect("expand")
+    );
+    fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+    fs::write(&file, "shared").expect("write");
+
+    uninstall("sharing-a");
+    assert!(file.exists());
+    uninstall("sharing-b");
+    assert!(!file.exists());
+}
+
+/// Two configuration files with one name are both saved.
+#[test]
+fn configuration_files_with_the_same_name_are_all_saved() {
+    let (_ctx, tmp) = isolated();
+    let extra = r#"backup = { "etc/a/app.conf", "etc/b/app.conf" },"#;
+    let archive = pooled_archive(
+        tmp.path(),
+        "twocfg",
+        extra,
+        &[
+            ("${pkgstore}/etc/a/app.conf", "default a"),
+            ("${pkgstore}/etc/b/app.conf", "default b")
+        ]
+    );
+    install(&archive, "twocfg", extra);
+    let dir = version_dir("twocfg");
+    let package_dir = dir.parent().expect("parent").to_owned();
+    for name in ["a", "b"] {
+        fs::write(dir.join("etc").join(name).join("app.conf"), name)
+            .expect("edit");
+    }
+    uninstall("twocfg");
+    for name in ["a", "b"] {
+        let saved = package_dir.join(format!("etc-{name}-app.conf.zoisave"));
+        assert_eq!(fs::read_to_string(saved).expect("saved"), name);
+    }
+}
+
+/// The directories in the names of saved files are told apart from a `-` in
+/// a name.
+#[test]
+fn saved_configuration_files_never_share_a_name() {
+    let (_ctx, tmp) = isolated();
+    let files = [
+        "etc/a-b/c.toml",
+        "etc/a/b/c.toml",
+        "etc/a%2Db/c.toml",
+        "etc/a/b-c.toml",
+        "etc-a-b-c.toml",
+        "etc/d/c.toml"
+    ];
+    let extra = format!("backup = {{ \"{}\" }},", files.join("\", \""));
+    let placed: Vec<(String, String)> = files
+        .iter()
+        .map(|file| {
+            (format!("${{pkgstore}}/{file}"), format!("default {file}"))
+        })
+        .collect();
+    let placed: Vec<(&str, &str)> = placed
+        .iter()
+        .map(|(file, content)| (file.as_str(), content.as_str()))
+        .collect();
+    let archive = pooled_archive(tmp.path(), "names", &extra, &placed);
+    install(&archive, "names", &extra);
+    let dir = version_dir("names");
+    let package_dir = dir.parent().expect("parent").to_owned();
+    for file in files {
+        fs::write(dir.join(file), file).expect("edit");
+    }
+    uninstall("names");
+    let mut saved: Vec<String> = fs::read_dir(&package_dir)
+        .expect("package directory")
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().ends_with(".zoisave")
+        })
+        .map(|entry| fs::read_to_string(entry.path()).expect("saved"))
+        .collect();
+    saved.sort();
+    let mut files = files.map(ToString::to_string).to_vec();
+    files.sort();
+    assert_eq!(saved, files);
+    // One that nothing collides with keeps its plain name.
+    assert!(package_dir.join("etc-d-c.toml.zoisave").is_file());
+}
+
+/// A changed configuration file that cannot be saved is not deleted.
+#[test]
+fn an_unsaved_configuration_file_stops_the_uninstall() {
+    let (_ctx, tmp) = isolated();
+    let extra = r#"backup = { "etc/app.conf" },"#;
+    let archive = pooled_archive(
+        tmp.path(),
+        "nosave",
+        extra,
+        &[("${pkgstore}/etc/app.conf", "default")]
+    );
+    install(&archive, "nosave", extra);
+    let conf = version_dir("nosave").join("etc/app.conf");
+    fs::write(&conf, "changed").expect("edit");
+    let dir = version_dir("nosave");
+    let package_dir = dir.parent().expect("parent");
+    // A directory is in the way of the saved file.
+    fs::create_dir_all(package_dir.join("app.conf.zoisave")).expect("mkdir");
+
+    zoi_uninstall::run("nosave", Some(Scope::User), true, true, false)
+        .expect_err("the file cannot be saved");
+    assert_eq!(fs::read_to_string(&conf).expect("conf"), "changed");
+}
+
+/// Only directories that belong to no version are cleaned up.
+#[test]
+fn store_cleanup_takes_only_what_no_version_uses() {
+    use zoi_uninstall::leftovers;
+
+    let (_ctx, _tmp) = isolated();
+    stage(&base_manifest("tidy", "1.0.0"));
+    stage(&base_manifest("tidy", "2.0.0"));
+    assert_eq!(
+        leftovers::find(Scope::User).expect("find"),
+        Vec::<PathBuf>::new()
+    );
+
+    let package_dir = dir_of("tidy", "2.0.0");
+    let package_dir = package_dir.parent().expect("parent");
+    let orphan = package_dir.join("0.9.0-1");
+    let half = package_dir.join(".tmp-install-1");
+    for dir in [&orphan, &half] {
+        fs::create_dir_all(dir.join("bin")).expect("mkdir");
+        fs::write(dir.join("bin/x"), "12345").expect("write");
+    }
+    let found = leftovers::find(Scope::User).expect("find");
+    assert_eq!(found, [half.clone(), orphan.clone()]);
+    assert_eq!(leftovers::size(&orphan), 5);
+    for dir in &found {
+        leftovers::remove(dir).expect("remove");
+    }
+    assert!(!orphan.exists() && !half.exists());
+    assert!(is_installed("tidy"));
+    assert!(dir_of("tidy", "1.0.0").exists());
+}
+
+/// A checkout can bring a link as its store. The directories it leads to are
+/// nobody's leftovers.
+#[cfg(unix)]
+#[test]
+fn store_cleanup_does_not_follow_a_link_in_a_project() {
+    use zoi_uninstall::leftovers;
+
+    let (mut ctx, tmp) = isolated();
+    let project = tmp.path().join("project");
+    let documents = tmp.path().join("victim/documents");
+    fs::create_dir_all(documents.join("work")).expect("mkdir");
+    fs::write(documents.join("work/thesis"), "").expect("write");
+    let store = project.join(".zoi/pkgs/store");
+    fs::create_dir_all(store.join("id-app/1.0.0-1")).expect("mkdir");
+    ctx.set_current_dir(&project);
+    assert_eq!(leftovers::find(Scope::Project).expect("find").len(), 1);
+
+    for link in [&store, &project.join(".zoi/pkgs"), &project.join(".zoi")] {
+        fs::remove_dir_all(project.join(".zoi")).expect("remove");
+        fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+        let victim = tmp.path().join("victim");
+        // Whatever part of the path is the link, it leads to `victim`.
+        let rest = store.strip_prefix(link).expect("below");
+        let target = tmp.path().join("target");
+        let _ = fs::remove_dir_all(&target);
+        let place = target.join(rest);
+        let link_target = if rest.as_os_str().is_empty() {
+            victim
+        } else {
+            fs::create_dir_all(place.parent().expect("parent")).expect("mkdir");
+            fs::create_dir_all(place.join("documents/work")).expect("mkdir");
+            target
+        };
+        std::os::unix::fs::symlink(link_target, link).expect("link");
+        assert_eq!(
+            leftovers::find(Scope::Project).expect("find"),
+            Vec::<PathBuf>::new(),
+            "{}",
+            link.display()
+        );
+        fs::remove_file(link).expect("remove the link");
+        fs::create_dir_all(project.join(".zoi")).expect("mkdir");
+    }
+}
+
+/// The root helper records the files of what it installs in its own
+/// database, where the next install looks for their owner, and an uninstall
+/// drops them.
+#[test]
+fn the_install_helper_records_the_owner_of_files() {
+    let (_ctx, tmp) = isolated();
+    let archive =
+        pooled_archive(tmp.path(), "owned", "", &[("${usrhome}/.owned", "x")]);
+    let recipe = tmp.path().join("owned.pkg.lua");
+    fs::write(&recipe, definition("owned", "")).expect("recipe");
+    let mut pkg = zoi_lua::parser::parse_lua_package(
+        recipe.to_str().expect("utf-8"),
+        Some("1.0.0"),
+        Some(Scope::User),
+        true
+    )
+    .expect("parse definition");
+    pkg.scope = Scope::User;
+    let node = zoi_install::resolver::InstallNode {
+        version: "1.0.0".to_string(),
+        revision: pkg.revision.clone(),
+        pkg,
+        sub_package: None,
+        repo_type: "official".to_string(),
+        description: String::new(),
+        reason: InstallReason::Direct,
+        source: recipe.to_string_lossy().into_owned(),
+        registry_handle: "local".to_string(),
+        chosen_options: Vec::new(),
+        chosen_optionals: Vec::new(),
+        dependencies: Vec::new(),
+        git_sha: None
+    };
+    let mut input = tempfile::NamedTempFile::new().expect("input");
+    std::io::Write::write_all(
+        &mut input,
+        &serde_json::to_vec(&node).expect("json")
+    )
+    .expect("write");
+    zoi::pkg::helper::elevate_install_node(
+        &zoi::cmd::helper::ElevateInstallNodeCommand {
+            node_json: input.path().to_path_buf(),
+            archive,
+            install_method: "pre-compiled".to_string(),
+            yes: true,
+            link_bins: true,
+            files_checked: false,
+            claimed_json: None
+        }
+    )
+    .expect("installs");
+
+    let owners = || {
+        let conn = zoi::pkg::db::open_connection("local").expect("database");
+        zoi::pkg::db::get_other_owners(&conn, "${usrhome}/.owned", None)
+            .expect("owners")
+    };
+    assert_eq!(owners(), ["owned"]);
+    uninstall("owned");
+    assert_eq!(owners(), Vec::<String>::new());
 }

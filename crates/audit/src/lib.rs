@@ -6,6 +6,7 @@
 //! order of the log entries.
 
 use std::fs;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -52,15 +53,6 @@ pub struct AuditEntry {
     pub scope: types::Scope,
     /// Registry handle.
     pub registry: String
-}
-
-/// The complete audit log structure.
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct AuditLog {
-    /// Version of the audit log format.
-    pub version: String,
-    /// List of audit log lines.
-    pub entries: Vec<AuditLogLine>
 }
 
 /// A single line in the audit log, including cryptographic hashes.
@@ -145,64 +137,112 @@ fn calculate_entry_hash(
     ))
 }
 
-/// Reads the audit log from disk.
-fn read_audit_log() -> Result<AuditLog> {
+/// What the audit log holds.
+#[derive(Default)]
+struct AuditLog {
+    /// The entries, oldest first.
+    entries: Vec<AuditLogLine>,
+    /// The numbers (from 1) of the lines that are not entries: cut short by
+    /// a crash, or changed by hand.
+    damaged: Vec<usize>
+}
+
+/// Whether `start`, the start of an audit log, is that of the format before
+/// JSON Lines: one object with the Zoi version and all entries. A line of
+/// today's log begins with its time.
+fn is_old_format(start: &[u8]) -> bool {
+    start
+        .trim_ascii_start()
+        .strip_prefix(b"{")
+        .is_some_and(|rest| rest.trim_ascii_start().starts_with(b"\"version\""))
+}
+
+/// The path of the audit log, after moving a log in the old format (see
+/// [`is_old_format`]) aside, which is said once.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be read or moved.
+fn current_audit_log() -> Result<PathBuf> {
     let path = get_audit_log_path()?;
-    if !path.exists() {
-        return Ok(AuditLog {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            entries: Vec::new()
-        });
+    let mut start = Vec::new();
+    match fs::File::open(&path) {
+        Ok(file) => file.take(256).read_to_end(&mut start)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(e) => return Err(e.into())
+    };
+    if is_old_format(&start)
+        && let Some(old) = zoi_core::atomic::set_aside(&path)?
+    {
+        eprintln!(
+            ":: The audit log of an earlier version of Zoi is now {}; a new \
+             one was started.",
+            old.display()
+        );
     }
+    Ok(path)
+}
 
-    let content = fs::read_to_string(&path)?;
-    if content.trim().is_empty() {
-        return Ok(AuditLog {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            entries: Vec::new()
-        });
-    }
-
-    if let Ok(log) = serde_json::from_str::<AuditLog>(&content) {
-        return Ok(log);
-    }
-
-    let mut entries = Vec::new();
-    for line in content.lines() {
-        if !line.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<AuditLogLine>(line)
-        {
-            entries.push(parsed);
+/// Reads the audit log from disk.
+///
+/// # Errors
+///
+/// Returns an error if the file exists and cannot be read.
+fn read_audit_log() -> Result<AuditLog> {
+    let content = match fs::read(current_audit_log()?) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into())
+    };
+    let mut log = AuditLog::default();
+    for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        match serde_json::from_slice(line) {
+            Ok(entry) => log.entries.push(entry),
+            Err(_) => log.damaged.push(index + 1)
         }
     }
+    Ok(log)
+}
 
-    if !entries.is_empty() {
-        return Ok(AuditLog {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            entries
-        });
+/// How much of the end of the log is read to find the last entry. An entry
+/// is well below a kilobyte.
+const TAIL: u64 = 64 * 1024;
+
+/// The hash of the last entry in the log `file`, which the next one
+/// continues from, and whether the log ends in the middle of a line.
+/// Damaged lines are passed over.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read.
+fn last_hash(file: &mut fs::File) -> Result<(Option<String>, bool)> {
+    let length = file.metadata()?.len();
+    let mut start = length.saturating_sub(TAIL);
+    loop {
+        let mut content = Vec::new();
+        file.seek(SeekFrom::Start(start))?;
+        file.read_to_end(&mut content)?;
+        let torn = content.last().is_some_and(|byte| *byte != b'\n');
+        let last = content
+            .rsplit(|byte| *byte == b'\n')
+            .find_map(|line| serde_json::from_slice::<AuditLogLine>(line).ok());
+        if last.is_some() || start == 0 {
+            return Ok((last.and_then(|line| line.hash), torn));
+        }
+        start = 0;
     }
-
-    Ok(AuditLog {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        entries: Vec::new()
-    })
 }
 
-/// Writes the audit log to disk.
-fn write_audit_log(log: &AuditLog) -> Result<()> {
-    let path = get_audit_log_path()?;
-    let content = serde_json::to_string_pretty(log)?;
-    fs::write(path, content)?;
-    Ok(())
-}
-
-/// Logs a new event to the audit log.
+/// Adds a new event to the audit log. Nothing already in the log is
+/// changed, not even a damaged line.
 ///
 /// # Errors
 ///
 /// Returns an error if the configuration or audit log cannot be read,
-/// or if writing the updated log fails.
+/// or if writing the event fails.
 pub fn log_event(
     action: AuditAction,
     manifest: &types::InstallManifest
@@ -212,8 +252,12 @@ pub fn log_event(
         return Ok(());
     }
 
-    let mut log = read_audit_log()?;
-    let prev_hash = log.entries.last().and_then(|l| l.hash.clone());
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(current_audit_log()?)?;
+    let (prev_hash, torn) = last_hash(&mut file)?;
 
     let user = get_username();
     let entry = AuditEntry {
@@ -229,14 +273,16 @@ pub fn log_event(
     };
 
     let hash = Some(calculate_entry_hash(&entry, prev_hash.as_deref())?);
-    log.entries.push(AuditLogLine {
+    let mut line = serde_json::to_vec(&AuditLogLine {
         entry,
         prev_hash,
         hash
-    });
-    log.version = env!("CARGO_PKG_VERSION").to_string();
-
-    write_audit_log(&log)?;
+    })?;
+    line.push(b'\n');
+    if torn {
+        line.insert(0, b'\n');
+    }
+    file.write_all(&line)?;
     Ok(())
 }
 
@@ -292,6 +338,18 @@ pub fn export_history(export_path: &Path, ndjson: bool) -> Result<usize> {
 /// Returns an error if the audit log cannot be read from disk.
 pub fn verify_chain() -> Result<AuditVerification> {
     let log = read_audit_log()?;
+    if let Some(line) = log.damaged.first() {
+        return Ok(AuditVerification {
+            valid: false,
+            total_entries: log.entries.len(),
+            hashed_entries: 0,
+            legacy_entries: 0,
+            message: format!(
+                "Line {line} of the audit log is damaged ({} damaged in all).",
+                log.damaged.len()
+            )
+        });
+    }
     let mut total_entries = 0usize;
     let mut hashed_entries = 0usize;
     let mut legacy_entries = 0usize;

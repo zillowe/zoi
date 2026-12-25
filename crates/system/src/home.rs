@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -196,13 +196,30 @@ fn backup_path(target: &Path) -> std::path::PathBuf {
 ///
 /// An existing symlink is replaced. A real file or directory there is never
 /// deleted: it is moved aside to [`backup_path`] first, and the move is
-/// reported.
+/// reported. It is moved back if the link cannot be created.
 ///
 /// # Errors
 ///
-/// Returns an error if the existing target cannot be moved or the link
-/// cannot be created.
+/// Returns an error if there is no `source`, if the existing target cannot
+/// be moved or if the link cannot be created. A file or directory there is
+/// then as it was.
 pub fn link_dotfile(source: &Path, target: &Path) -> Result<()> {
+    // A relative source counts from the directory the link is in.
+    let resolved = target.parent().unwrap_or(target).join(source);
+    if !resolved.exists() {
+        return Err(anyhow!(
+            "'{}' does not exist, so '{}' is not linked to it",
+            source.display(),
+            target.display()
+        ));
+    }
+    let link = || {
+        if resolved.is_dir() {
+            zoi_core::utils::symlink_dir(source, target)
+        } else {
+            zoi_core::utils::symlink_file(source, target)
+        }
+    };
     if target.is_symlink() {
         if fs::read_link(target).is_ok_and(|current| current == source) {
             return Ok(());
@@ -217,18 +234,19 @@ pub fn link_dotfile(source: &Path, target: &Path) -> Result<()> {
                 backup.display()
             )
         })?;
+        if let Err(e) = link() {
+            fs::rename(&backup, target)?;
+            return Err(e.into());
+        }
         eprintln!(
             "Moved existing '{}' to '{}'.",
             target.display(),
             backup.display()
         );
+        return Ok(());
     }
 
-    if source.is_dir() {
-        zoi_core::utils::symlink_dir(source, target)?;
-    } else {
-        zoi_core::utils::symlink_file(source, target)?;
-    }
+    link()?;
     Ok(())
 }
 
@@ -265,30 +283,38 @@ pub fn dotfile_target(home: &Path, target: &str) -> Result<std::path::PathBuf> {
     })
 }
 
+/// Links one dotfile of `home.lua`: `target` in `home_dir` to `source`.
+fn apply_dotfile(home_dir: &Path, target: &str, source: &str) -> Result<()> {
+    let target_path = dotfile_target(home_dir, target)?;
+
+    // Decrypt source path if it's a secret
+    let decrypted_source = crate::secret::decrypt_secret(source)?;
+    let expanded_source = zoi_core::utils::expand_tilde(&decrypted_source);
+
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    link_dotfile(Path::new(&expanded_source), &target_path)
+}
+
 /// Symlinks the configured dotfiles and writes the environment file.
 ///
 /// # Errors
 ///
 /// Returns an error if a dotfile symlink or the environment file cannot
-/// be written, or if a declared secret cannot be decrypted.
+/// be written, or if a declared secret cannot be decrypted. A dotfile that
+/// fails does not stop the others or the environment file.
 pub fn apply_home_config(config: &HomeConfig) -> Result<()> {
     // Manage dotfiles symlinks
     let home_dir = zoi_core::utils::get_user_home()
         .ok_or_else(|| anyhow!("Could not find home directory"))?;
 
-    for (target, source) in &config.dotfiles {
-        let target_path = dotfile_target(&home_dir, target)?;
-
-        // Decrypt source path if it's a secret
-        let decrypted_source = crate::secret::decrypt_secret(source)?;
-        let expanded_source = zoi_core::utils::expand_tilde(&decrypted_source);
-        let source_path = Path::new(&expanded_source);
-
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
+    let dotfiles: BTreeMap<&String, &String> = config.dotfiles.iter().collect();
+    let mut failed = Vec::new();
+    for (target, source) in dotfiles {
+        if let Err(e) = apply_dotfile(&home_dir, target, source) {
+            failed.push(format!("{e:#}"));
         }
-
-        link_dotfile(source_path, &target_path)?;
     }
 
     // Apply Environment Variables
@@ -297,7 +323,9 @@ pub fn apply_home_config(config: &HomeConfig) -> Result<()> {
         "# Zoi Environment Variables\n# Generated from home.lua\n\n"
     );
 
-    for (key, value) in &config.env {
+    // In a fixed order, so the file changes only when a value does.
+    let env: BTreeMap<&String, &String> = config.env.iter().collect();
+    for (key, value) in env {
         let decrypted_value = crate::secret::decrypt_secret(value)?;
         // Escape single quotes for shell safety
         let escaped_value = decrypted_value.replace('\'', "'\\''");
@@ -307,11 +335,18 @@ pub fn apply_home_config(config: &HomeConfig) -> Result<()> {
         );
     }
 
-    if let Some(parent) = zoi_env_path.parent() {
-        fs::create_dir_all(parent)?;
+    // Only its owner may read it: the secrets in it are decrypted. An
+    // existing file keeps its mode when it is replaced, so that is set first.
+    #[cfg(unix)]
+    if zoi_env_path.exists() {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&zoi_env_path, fs::Permissions::from_mode(0o600))?;
     }
-    fs::write(zoi_env_path, env_content)?;
+    zoi_core::atomic::write(&zoi_env_path, env_content, 0o600)?;
 
+    if !failed.is_empty() {
+        return Err(anyhow!("{}", failed.join("\n")));
+    }
     Ok(())
 }
 

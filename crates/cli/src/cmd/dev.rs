@@ -8,7 +8,7 @@ use colored::Colorize;
 use indicatif::MultiProgress;
 use zoi_project::config as project_config;
 
-use crate::pkg::{install, local, resolve};
+use crate::pkg::{install, resolve};
 
 /// Runs the `dev` command to enter a development shell for a project.
 /// # Errors
@@ -23,6 +23,12 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
         // provider as if it were a `user/repo` name.
         let local_path = repo_url
             .strip_prefix("file://")
+            // `file:///C:/repo` names the Windows path `C:/repo`.
+            .map(|path| {
+                path.strip_prefix('/')
+                    .filter(|path| cfg!(windows) && path.contains(':'))
+                    .unwrap_or(path)
+            })
             .map(std::path::PathBuf::from)
             .or_else(|| {
                 std::path::Path::new(&repo_url)
@@ -37,7 +43,10 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
                 ));
             }
             path.canonicalize()?.to_string_lossy().into_owned()
-        } else if repo_url.starts_with("http") || repo_url.contains('@') {
+        } else if repo_url.starts_with("http://")
+            || repo_url.starts_with("https://")
+            || repo_url.contains('@')
+        {
             repo_url
         } else if let Some((provider, path)) = repo_url.split_once(':') {
             match provider {
@@ -90,7 +99,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
     } else {
         project_config::load()?
     };
-    config.apply_registries(std::path::Path::new("."))?;
+    config.apply_registries()?;
     zoi_project::lockfile::record_project_config(
         &config,
         std::path::Path::new("zoi.lua")
@@ -112,6 +121,8 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
     // released before the shell starts: holding it for the whole session
     // would block every other Zoi command.
     let install_lock = crate::pkg::lock::acquire_lock()?;
+    // A closed terminal must not end Zoi while it installs.
+    let unattended = crate::unattended::start();
 
     let (graph, _non_zoi_deps) = install::resolver::resolve_dependency_graph(
         &config.pkgs,
@@ -126,6 +137,9 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
     )?;
 
     let mut missing_nodes = HashMap::new();
+    // The store version of the packages already installed, which can be
+    // another revision than the registry's.
+    let mut kept = HashMap::new();
     for (id, node) in &graph.nodes {
         let request_source = crate::pkg::local::package_source_string(
             &node.registry_handle,
@@ -138,10 +152,12 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             let matches = crate::pkg::local::find_installed_manifests_matching(
                 &request, scope
             )?;
-            if !matches
+            if let Some(manifest) = matches
                 .iter()
-                .any(|manifest| manifest.version == node.version)
+                .find(|manifest| manifest.version == node.version)
             {
+                kept.insert(id.clone(), manifest.store_version());
+            } else {
                 missing_nodes.insert(id.clone(), node.clone());
             }
         } else {
@@ -157,7 +173,8 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             host_provided: graph.host_provided.clone(),
             private: graph.private.clone(),
             recommended: graph.recommended.clone(),
-            auto: graph.auto.clone()
+            auto: graph.auto.clone(),
+            ranges: graph.ranges.clone()
         };
         install::preflight::check_graph(
             &to_install,
@@ -217,10 +234,16 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
                 &prepared,
                 &graph.host_provided
             )?;
+            install::file_conflicts::check_prepared(
+                prepared.iter().filter_map(|(id, prepared)| {
+                    Some((graph.nodes.get(id)?, prepared))
+                }),
+                false
+            )?;
         }
 
         let m = indicatif::MultiProgress::new();
-        let stages = graph.toposort()?;
+        let stages = graph.toposort();
         for stage in stages {
             stage.into_par_iter().try_for_each(|pkg_id| -> Result<()> {
                 let prepared = {
@@ -263,12 +286,10 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
 
     let sep = if cfg!(windows) { ";" } else { ":" };
 
-    for node in graph.nodes.values() {
-        let handle = &node.registry_handle;
-        let pkg = &node.pkg;
-        let package_dir =
-            local::get_package_dir(pkg.scope, handle, &pkg.repo, &pkg.name)?;
-        let version_dir = package_dir.join(node.store_version());
+    let ordered =
+        crate::cmd::shell::nodes_by_priority(&graph.nodes, &config.pkgs);
+    for (id, node) in ordered {
+        let version_dir = crate::cmd::shell::node_version_dir(id, node, &kept)?;
 
         bin_paths.extend(crate::cmd::shell::store_bin_dirs(&version_dir));
 
@@ -368,6 +389,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
 
     if let Some(cmd_str) = run_cmd {
         println!("{} Running: {}", "::".bold().blue(), cmd_str.cyan());
+        unattended.hand_over();
         let mut child = if cfg!(windows) {
             Command::new("pwsh")
                 .arg("-Command")
@@ -382,10 +404,12 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
                 .spawn()?
         };
         let status = child.wait()?;
+        let unattended = crate::unattended::start();
+        // `process::exit` runs no destructors: the clone of `--repo` is
+        // removed first.
+        drop(temp_dir);
+        drop(unattended);
         if !status.success() {
-            // `process::exit` runs no destructors: the clone of `--repo` is
-            // removed first.
-            drop(temp_dir);
             std::process::exit(status.code().unwrap_or(1));
         }
     } else {
@@ -397,6 +421,7 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             "{} Entering dev shell (type 'exit' to leave)...",
             "::".bold().green()
         );
+        unattended.hand_over();
 
         let mut child = Command::new(&shell_bin)
             .envs(&env_vars)
@@ -404,6 +429,8 @@ pub fn run(run_cmd: Option<String>, repo: Option<String>) -> Result<()> {
             .spawn()?;
 
         let _ = child.wait()?;
+        let _unattended = crate::unattended::start();
+        drop(temp_dir);
         println!("{} Exited dev shell.", "::".bold().blue());
     }
 

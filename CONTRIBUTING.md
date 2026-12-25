@@ -15,6 +15,7 @@ making our project better. Every contribution, no matter how small, is valuable 
   - [Installation locally](#installation-locally)
   - [Faster builds](#faster-builds)
   - [Development Commands](#development-commands)
+  - [Measuring speed](#measuring-speed)
 - [Crash Reports](#crash-reports)
 - [Commit Messages](#commit-messages)
 - [Code of Conduct](#code-of-conduct)
@@ -142,6 +143,22 @@ CI links its test, lint and Linux release builds with mold too, and its lint and
 
 - **`check`, `lint`, `test`**: `cargo check`, clippy and the tests over the
   workspace, as CI runs them, the graphical programs (below) included.
+
+### Measuring speed
+
+`scripts/bench.py` times the commands users wait for (`search`, `sync`,
+`install`, `update`, ...) on a generated system: a registry of 5000 packages,
+2000 of them installed, with 500,000 files. It works in a temporary directory,
+offline, and changes nothing of your system. It needs Python and about 3 GB of
+disk space, and CI does not run it: run it by hand before and after a change
+that is about speed.
+
+```sh
+just build
+scripts/bench.py                  # all commands
+scripts/bench.py --files 50000    # the same with fewer files, made faster
+scripts/bench.py --strace         # count file accesses and programs instead
+```
 
 ### The graphical installer
 

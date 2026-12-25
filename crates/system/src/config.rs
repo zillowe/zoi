@@ -94,7 +94,12 @@ pub struct BootloaderConfig {
     /// Limine's theme, a directory in [`crate::limine::THEMES_DIR`]. Unset
     /// is the installed one, empty none.
     #[serde(default)]
-    pub theme: Option<String>
+    pub theme: Option<String>,
+    /// FAT partitions kept the same as the EFI system partition, on the
+    /// other disks of a mirror: `UUID=...`, `PARTUUID=...` or a path in
+    /// `/dev`. See [`crate::esp_copies`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub esp_copies: Vec<String>
 }
 
 /// Default number of boot counting tries of a new systemd-boot entry.
@@ -299,7 +304,12 @@ pub struct SystemConfig {
     /// The Lua source the configuration was read from, kept with each
     /// system generation. `None` for a configuration built in code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>
+    pub source: Option<String>,
+    /// Not from the file: `zoi system apply --allow-lockout`, which goes on
+    /// even if nobody can administer the system afterwards. It is for one
+    /// apply and never recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_lockout: bool
 }
 
 /// Parses a `system.lua` file.
@@ -565,6 +575,7 @@ pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
         .map_err(|e| anyhow!("Failed to execute system.lua: {e}"))?;
 
     Ok(SystemConfig {
+        allow_lockout: false,
         system: system_data
             .lock()
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?

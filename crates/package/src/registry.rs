@@ -729,7 +729,9 @@ pub fn generate_metadata(registry_root: &Path) -> Result<()> {
                     let rel_path = entry.path().strip_prefix(registry_root)?;
                     advisories_map.insert(
                         content.id.clone(),
-                        rel_path.to_string_lossy().to_string()
+                        zoi_core::utils::with_forward_slashes(
+                            &rel_path.to_string_lossy()
+                        )
                     );
                 }
             }

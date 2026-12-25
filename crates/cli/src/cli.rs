@@ -91,8 +91,8 @@ const MAIN_HELP_TEMPLATE: &str = "\
                                   template
   \x1b[32malt\x1b[0m                 Inspect and choose alternative \
                                   implementations
-  \x1b[32mservice, svc\x1b[0m        Manage background services for installed \
-                                  packages
+  \x1b[32mservice, svc\x1b[0m        Start, stop and show services, of \
+                                  packages or the system
 
 \x1b[1;33mPackaging & Registries:\x1b[0m
   \x1b[32mpackage, pkg\x1b[0m        Build, bundle, test, verify, and migrate \
@@ -194,6 +194,29 @@ pub struct Cli {
     )]
     pub no_recommends: bool,
 
+    /// Files that may be overwritten although they are not the package's.
+    #[arg(
+        long = "overwrite",
+        value_name = "GLOB",
+        help = "Let packages overwrite files matching this pattern that \
+                belong to another package or to none (--yes does not); \
+                repeatable",
+        global = true
+    )]
+    pub overwrite: Vec<String>,
+
+    /// The file descriptor to write the progress to, for programs.
+    #[cfg(unix)]
+    #[arg(
+        long = "progress-fd",
+        value_name = "FD",
+        help = "Write the progress and outcome as JSON lines to this open \
+                file descriptor, for programs that run Zoi; with 1, messages \
+                go to standard error",
+        global = true
+    )]
+    pub progress_fd: Option<i32>,
+
     /// Pick a dependency in the options groups that list it.
     #[arg(
         long = "choose",
@@ -216,7 +239,11 @@ pub struct Cli {
 
     /// Install offline from an offline package set (or a folder of
     /// archives).
+    // The identifier must not be that of an argument of a subcommand, such
+    // as the archives of `package lint`: clap copies a global argument's
+    // value into any argument with the same one, and mismatched types panic.
     #[arg(
+        id = "offline_archives",
         long = "archives",
         value_name = "DIR",
         help = "Install offline from DIR: an offline package set (zoi sync \
@@ -428,8 +455,9 @@ enum Commands {
         #[arg(long = "no-pm", conflicts_with = "local")]
         no_package_managers: bool,
 
-        /// Force re-sync by removing existing databases and re-cloning from
-        /// scratch
+        /// Fetch and index every registry again, and accept one that went
+        /// back to an older state, which a sync refuses otherwise. What is on
+        /// disk stays until the new copy is complete
         #[arg(long)]
         force: bool,
 
@@ -712,9 +740,12 @@ enum Commands {
     #[command(long_about = "Checks for required packages and runs setup \
                             commands for a defined environment. If no \
                             environment is specified, it launches an \
-                            interactive prompt.")]
+                            interactive prompt.\n\n`zoi env allow` lets the \
+                            shell hook activate this project and the project \
+                            add its registries, with its zoi.lua as it is \
+                            now; `zoi env deny` takes that back.")]
     Env {
-        /// The alias of the environment to set up
+        /// The alias of the environment to set up, or `allow` or `deny`
         env_alias: Option<String>,
 
         /// Export environment variables for the current shell
@@ -768,7 +799,11 @@ enum Commands {
     Autoremove {
         /// Do not actually remove packages, just show what would be done
         #[arg(long)]
-        dry_run: bool
+        dry_run: bool,
+
+        /// Only remove packages installed in this scope
+        #[arg(long, value_enum)]
+        scope: Option<InstallScope>
     },
 
     /// Explains why a package is installed
@@ -814,7 +849,10 @@ enum Commands {
         export: Option<std::path::PathBuf>,
         /// Export in newline-delimited JSON (ndjson) instead of a JSON array
         #[arg(long, requires = "export")]
-        ndjson: bool
+        ndjson: bool,
+        /// Print the history as JSON
+        #[arg(long, conflicts_with_all = ["verify", "export"])]
+        json: bool
     },
 
     /// Searches for packages by name or description
@@ -858,14 +896,14 @@ enum Commands {
         sub_packages: bool
     },
 
-    /// Manage background services for installed packages
-    #[command(alias = "svc")]
+    /// Start, stop and show services, of installed packages or the system
+    #[command(alias = "svc", long_about = cmd::service::LONG_ABOUT)]
     Service(cmd::service::ServiceCommand),
 
     /// Set up shell completions or enter an ephemeral environment with specific
     /// packages
     #[command(
-        long_about = "If a shell is provided, it installs completion scripts. If 'hook' is provided, it outputs shell-specific hook scripts for auto-activation. If packages are provided via --package/-p, it enters a temporary subshell with those packages available in PATH.",
+        long_about = "If a shell is provided, it installs completion scripts and adds Zoi's programs to PATH; with --remove it takes both back. If 'hook' is provided, it outputs shell-specific hook scripts for auto-activation. If packages are provided via --package/-p, it enters a temporary subshell with those packages available in PATH.",
         arg_required_else_help = true,
         group(clap::ArgGroup::new("shell_action").required(true).args(["shell", "hook", "packages"]).multiple(true))
     )]
@@ -876,6 +914,14 @@ enum Commands {
         /// Generate a shell hook for automatic environment activation
         #[arg(long)]
         hook: bool,
+        /// Remove what setting up the shell added: the completions and Zoi's
+        /// directory on PATH
+        #[arg(
+            long,
+            requires = "shell",
+            conflicts_with_all = ["hook", "packages", "run"]
+        )]
+        remove: bool,
         /// The scope to apply the setup to (user or system-wide)
         #[arg(long, value_enum, default_value = "user")]
         scope: SetupScope,
@@ -1000,15 +1046,20 @@ enum Commands {
     /// Downgrade a package to a specific version from local cache or store
     #[command(
         alias = "dg",
-        long_about = "Interactively choose and install an older version of a \
-                      package from the local store or archive cache. This is \
-                      useful if a recent update has introduced bugs or \
-                      compatibility issues."
+        long_about = "Install an older version of a package. Without a \
+                      version, choose one from the local store or archive \
+                      cache. This is useful if a recent update has introduced \
+                      bugs or compatibility issues."
     )]
     Downgrade {
         /// The package identifier.
         #[arg(value_name = "INST_PACKAGES", help = PKG_SOURCE_HELP)]
-        package: String
+        package: String,
+
+        /// The older version to install (1.2.0, or 1.2.0-2 for that build);
+        /// asked for when left out
+        #[arg(value_name = "VERSION")]
+        version: Option<String>
     },
 
     /// Manage Zoi extensions
@@ -1054,9 +1105,18 @@ enum Commands {
     Helper(cmd::helper::HelperCommand),
 
     /// Checks for common issues and provides actionable suggestions
-    Doctor,
+    Doctor {
+        /// Rebuild the database of installed packages and their files from
+        /// the package store, instead of running the checks
+        #[arg(long)]
+        rebuild_db: bool
+    },
 
     /// Audit installed or all packages for security vulnerabilities
+    #[command(long_about = "Checks the installed packages against the \
+                            security advisories of the synced registries. \
+                            Exits with 3 when it finds vulnerable packages, \
+                            and with 1 when something could not be checked.")]
     Audit {
         /// Show all vulnerabilities from the database, not just for installed
         /// packages
@@ -1067,7 +1127,10 @@ enum Commands {
         registry: Option<String>,
         /// Filter by repository
         #[arg(long)]
-        repo: Option<String>
+        repo: Option<String>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool
     },
 
     /// Execute an external subcommand.
@@ -1137,7 +1200,11 @@ pub enum CacheCommands {
     Clear {
         /// Do not actually clear the cache, just show what would be done
         #[arg(long)]
-        dry_run: bool
+        dry_run: bool,
+        /// Remove leftover directories of interrupted installs and old
+        /// versions from the package store instead of clearing the cache
+        #[arg(long)]
+        store: bool
     },
     /// List all archives currently in the cache
     #[command(alias = "ls")]
@@ -1173,7 +1240,11 @@ pub enum CacheMirrorCommands {
 pub enum TransactionCommands {
     /// List known transaction logs
     #[command(alias = "ls")]
-    List,
+    List {
+        /// Print the list as JSON
+        #[arg(long)]
+        json: bool
+    },
     /// Show details for a transaction
     Show {
         /// Transaction ID
@@ -1196,10 +1267,9 @@ pub enum TransactionCommands {
     Undo {
         /// Transaction ID (defaults to the last transaction)
         id: Option<String>,
-
-        /// Do not prompt for confirmation
+        /// Do not actually undo it, just show what would be done
         #[arg(long)]
-        yes: bool
+        dry_run: bool
     }
 }
 
@@ -1212,6 +1282,8 @@ pub enum TelemetrySubcommand {
     Enable,
     /// Disable anonymous telemetry.
     Disable,
+    /// Print the events that wait to be sent, exactly as they are sent.
+    Show,
     /// Manage local crash reports (`.zoicrash` files in
     /// `$XDG_STATE_HOME/zoi/crash`).
     Crash {
@@ -1239,17 +1311,57 @@ pub enum CrashSubcommand {
     /// Upload a crash report to Sentry (requires telemetry opt-in).
     Send {
         /// Crash report file name or full path.
-        file: PathBuf,
-        /// Skip the confirmation prompt.
-        #[arg(long)]
-        yes: bool
+        file: PathBuf
     },
     /// Delete all locally stored crash reports.
-    Clear {
-        /// Skip the confirmation prompt.
-        #[arg(long)]
-        yes: bool
-    }
+    Clear
+}
+
+/// The tool to run when Zoi was started as `program` (argv[0]) through one of
+/// its shims, a link named after the tool. `None` when it was started as
+/// itself: by its own name `own_name`, as a downloaded release
+/// (`zoi-linux-amd64`), or by whatever name its file `exe` (with links
+/// resolved, where shims are always links) has.
+fn shim_name_for(
+    program: &std::path::Path,
+    own_name: &str,
+    exe: Option<&std::path::Path>
+) -> Option<String> {
+    let name = program.file_name()?.to_string_lossy().into_owned();
+    // The own name in any case and with `.exe`, as Windows starts it.
+    let lower = name.to_lowercase();
+    let is_own = name == own_name
+        || (cfg!(windows)
+            && lower.strip_suffix(".exe").unwrap_or(&lower) == own_name);
+    let is_release = lower
+        .strip_prefix(own_name)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|rest| {
+            ["linux-", "macos-", "windows-"]
+                .iter()
+                .any(|os| rest.starts_with(os))
+        });
+    let is_file = exe
+        .and_then(std::path::Path::file_name)
+        .is_some_and(|file| file.to_string_lossy() == name);
+    (!is_own && !is_release && !is_file).then_some(name)
+}
+
+/// The tool this process has to run, when it was started through a shim
+/// (see [`shim_name_for`]); `program` is argv[0] and `own_name` the name of
+/// this program.
+#[must_use]
+pub fn shim_name(
+    program: Option<&std::ffi::OsString>,
+    own_name: &str
+) -> Option<String> {
+    // On Windows a shim can be a copy, so the file's name says nothing.
+    let exe = if cfg!(unix) {
+        std::env::current_exe().and_then(std::fs::canonicalize).ok()
+    } else {
+        None
+    };
+    shim_name_for(std::path::Path::new(program?), own_name, exe.as_deref())
 }
 
 /// Returns the analytics name for a subcommand.
@@ -1306,10 +1418,100 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Package(_) => "package",
         Commands::Pgp(_) => "pgp",
         Commands::Helper(_) => "helper",
-        Commands::Doctor => "doctor",
+        Commands::Doctor { .. } => "doctor",
         Commands::Audit { .. } => "audit",
         Commands::External(_) => "external"
     }
+}
+
+/// Whether the shell runs `command` by itself (at each prompt, on Tab, for a
+/// missing command), so that nothing else may prompt or print.
+fn runs_in_a_hook(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Env {
+            export_shell: Some(_),
+            ..
+        } | Commands::Shell { hook: true, .. }
+            | Commands::CommandNotFound { .. }
+            | Commands::Complete { .. }
+    )
+}
+
+/// Runs `command` if it is one of those [`runs_in_a_hook`] knows, and returns
+/// `None` for the others.
+///
+/// These run at every prompt, so [`run`] prepares only what they use before:
+/// the sysroot, the configuration with the system's policy, offline mode and
+/// the package directories. They check no signature, which the builtin keys
+/// are for, use no store directory by its version, and load no plugins.
+/// Installing a missing command starts another Zoi, which prepares it all.
+fn run_hook_command(command: &Commands) -> Option<anyhow::Result<()>> {
+    Some(match command {
+        Commands::Env {
+            env_alias,
+            export_shell: shell @ Some(_)
+        } => cmd::env::run(env_alias.as_deref(), *shell),
+        Commands::Shell {
+            shell: named,
+            hook: true,
+            ..
+        } => cmd::shell::print_hook(
+            named
+                .or_else(crate::pkg::utils::get_current_shell)
+                .unwrap_or(Shell::Bash)
+        ),
+        Commands::CommandNotFound {
+            shell,
+            no_run,
+            command,
+            args
+        } => cmd::command_not_found::run(shell, command, args, *no_run),
+        Commands::Complete {
+            shell,
+            index,
+            words
+        } => cmd::complete::run(*shell, *index, words),
+        _ => return None
+    })
+}
+
+/// Reports the `error` that `command_name` failed with, and exits.
+fn fail(command_name: &str, error: &anyhow::Error) -> ! {
+    zoi_telemetry::sentry_capture_error(command_name, error.as_ref());
+    // With its causes: the outermost message alone can be as little as which
+    // source failed.
+    eprintln!("Error: {error:#}");
+    zoi_core::progress::end(Some(error));
+    // A task or environment step that failed: Zoi exits with its code, as
+    // `zoi exec` does with the program's.
+    let code = error
+        .downcast_ref::<zoi_project::executor::CommandFailed>()
+        .map_or(1, zoi_project::executor::CommandFailed::exit_code);
+    // Flush queued Sentry events (e.g. the failure report above) before
+    // exiting: `process::exit` skips destructors, so without this the
+    // telemetry guard would never drain the transport queue. Bounded to ~2s
+    // inside `shutdown_sentry`, then the process exits regardless of
+    // delivery.
+    zoi_telemetry::shutdown_sentry();
+    std::process::exit(code);
+}
+
+/// Whether `command` may use the registries of the approved project in the
+/// current directory. Not those that sync or change the user's or the
+/// system's own registries.
+fn uses_project_registries(command: &Commands) -> bool {
+    !runs_in_a_hook(command)
+        && !matches!(
+            command,
+            Commands::Sync { .. }
+                | Commands::Registry(_)
+                | Commands::Config(_)
+                | Commands::System(_)
+                | Commands::Helper(_)
+                | Commands::Env { .. }
+                | Commands::Telemetry { .. }
+        )
 }
 
 /// Whether a parse error comes from running `zoi` with no arguments at all.
@@ -1332,6 +1534,17 @@ pub fn is_bare_invocation(err: &clap::Error, arg_count: usize) -> bool {
 /// Returns an error if argument parsing fails, plugin loading fails, or if any
 /// subcommand fails.
 pub fn run() -> anyhow::Result<()> {
+    let result = run_command_line();
+    zoi_core::progress::end(result.as_ref().err());
+    result
+}
+
+/// Does the work of [`run`].
+///
+/// # Errors
+///
+/// Returns an error in the cases named there.
+fn run_command_line() -> anyhow::Result<()> {
     let styles = styling::Styles::styled()
         .header(
             styling::AnsiColor::Yellow.on_default() | styling::Effects::BOLD
@@ -1361,11 +1574,46 @@ pub fn run() -> anyhow::Result<()> {
         }
     };
 
+    #[cfg(unix)]
+    if let Some(fd) = cli.progress_fd {
+        zoi_core::progress::start(fd)?;
+    }
+
     if let Some(root) = cli.root {
         crate::pkg::sysroot::set_sysroot(root);
     }
 
-    let config = crate::pkg::config::read_config().unwrap_or_default();
+    // What the shell hook runs at every prompt: its stdout is evaluated by
+    // the shell, so nothing may prompt or print there (plugins included).
+    // The command-not-found handler too: it answers a mistyped command, so
+    // it prints only its own message. And completion: it runs when Tab is
+    // pressed, with its messages hidden, so a prompt would look like a hang.
+    let is_hook_command = cli.command.as_ref().is_some_and(runs_in_a_hook);
+    if is_hook_command {
+        crate::pkg::config::silence_warnings();
+    }
+
+    // The helper runs as root for a command that already chose the packages,
+    // and a local sync makes the project's database anew.
+    if matches!(
+        cli.command,
+        Some(Commands::Helper(_) | Commands::Sync { local: true, .. })
+    ) {
+        zoi_core::project_trust::ignore_projects();
+    }
+
+    // Without its configuration Zoi would run without the system's policy,
+    // so it stops. Not for `zoi config`, which helps to repair the file, nor
+    // where the shell only expects an answer.
+    let config = match crate::pkg::config::read_config() {
+        Ok(config) => config,
+        Err(_) if is_hook_command => crate::pkg::types::Config::default(),
+        Err(e) if matches!(cli.command, Some(Commands::Config(_))) => {
+            eprintln!("{}: {e:#}", "Warning".yellow());
+            crate::pkg::types::Config::default()
+        }
+        Err(e) => return Err(e)
+    };
 
     let is_offline = cli.offline || config.offline_mode;
     crate::pkg::offline::set_offline(is_offline);
@@ -1383,24 +1631,23 @@ pub fn run() -> anyhow::Result<()> {
     //   except for telemetry-management commands: opting out (or inspecting
     //   crashes) must never be gated behind an upload prompt for potentially
     //   sensitive reports.
-    // What the shell hook runs at every prompt: its stdout is evaluated by
-    // the shell, so nothing may prompt or print there (plugins included).
-    // The command-not-found handler too: it answers a mistyped command, so
-    // it prints only its own message.
-    let is_hook_command = matches!(
-        cli.command,
-        Some(
-            Commands::Env {
-                export_shell: Some(_),
-                ..
-            } | Commands::Shell { hook: true, .. }
-                | Commands::CommandNotFound { .. }
-        )
-    );
-    let prompt_pending_crashes = !is_hook_command
-        && !matches!(cli.command, Some(Commands::Telemetry { .. }));
-    let _telemetry_guards =
-        zoi_telemetry::init_telemetry(prompt_pending_crashes);
+    let prompt_pending_crashes =
+        !cli.yes && !matches!(cli.command, Some(Commands::Telemetry { .. }));
+    // What nobody typed, the queue flusher included, is no session: sending
+    // one would hold up every prompt.
+    let _telemetry_guards = if is_hook_command
+        || matches!(
+            cli.command,
+            Some(Commands::Telemetry {
+                command: TelemetrySubcommand::Flush
+            })
+        ) {
+        zoi_telemetry::init_crash_reports()
+    } else {
+        zoi_telemetry::init_telemetry(prompt_pending_crashes)
+    };
+
+    zoi_core::overwrite::set_patterns(&cli.overwrite)?;
 
     let mut all_pkg_dirs = cli.pkg_dirs;
     for dir in config.pkg_dirs {
@@ -1411,7 +1658,14 @@ pub fn run() -> anyhow::Result<()> {
     }
     crate::pkg::pkgdir::set_pkg_dirs(all_pkg_dirs);
 
-    if let Err(e) = crate::pkg::pgp::ensure_builtin_keys() {
+    if cli.version_flag {
+        cmd::version::run(BRANCH, STATUS, NUMBER, commit);
+        return Ok(());
+    }
+
+    if (!is_hook_command || cli.archives.is_some())
+        && let Err(e) = crate::pkg::pgp::ensure_builtin_keys()
+    {
         eprintln!(
             "{}: Failed to ensure builtin PGP keys: {}",
             "Warning".yellow(),
@@ -1422,6 +1676,21 @@ pub fn run() -> anyhow::Result<()> {
     // After the builtin keys: the set is verified against them.
     if let Some(dir) = &cli.archives {
         cmd::offline_set::activate(dir)?;
+    }
+
+    if is_hook_command && let Some(command) = &cli.command {
+        let command_name = command_name(command);
+        // For the crash reporter, as below.
+        // SAFETY: Set at startup before worker threads do telemetry work.
+        unsafe {
+            std::env::set_var("ZOI_CRASH_COMMAND", command_name);
+        }
+        if let Some(result) = run_hook_command(command) {
+            if let Err(e) = result {
+                fail(command_name, &e);
+            }
+            return Ok(());
+        }
     }
 
     // Store directories are named after the full version since builds
@@ -1442,16 +1711,14 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let plugin_manager = crate::pkg::plugin::PluginManager::new()?;
-    if !is_hook_command && let Err(e) = plugin_manager.load_all(cli.yes) {
+    if let Err(e) = plugin_manager.load_all(cli.yes) {
         eprintln!("{}: Failed to load plugins: {}", "Warning".yellow(), e);
     }
 
-    if cli.version_flag {
-        cmd::version::run(BRANCH, STATUS, NUMBER, commit);
-        return Ok(());
-    }
-
     if let Some(command) = cli.command {
+        if uses_project_registries(&command) {
+            crate::project::config::apply_approved_registries();
+        }
         let command_name = command_name(&command);
         // - The detached queue flusher delivers; it must never enqueue (and
         //   re-spawn) itself. The library reentrancy guard
@@ -1469,36 +1736,40 @@ pub fn run() -> anyhow::Result<()> {
             std::env::set_var("ZOI_CRASH_COMMAND", command_name);
         }
 
-        let needs_lock = matches!(
-            command,
-            Commands::Install { .. }
-                | Commands::Uninstall { .. }
-                | Commands::Update { .. }
-                | Commands::Autoremove { .. }
-                | Commands::Rollback { .. }
-                | Commands::Downgrade { .. }
-                | Commands::Transaction {
-                    command: TransactionCommands::Undo { .. }
-                        | TransactionCommands::Commit { .. }
-                }
-                | Commands::Package(_)
-        ) || matches!(&command, Commands::Home(home) if home.needs_lock());
+        let needs_lock = needs_store_lock(&command);
         // `shell -p`, `exec` and `dev` also install packages into the store,
         // but they take the lock themselves around the install and cleanup
         // phases only, so it is not held while the user's program or shell
         // runs.
 
+        if needs_lock {
+            zoi_core::progress::phase(zoi_core::progress::Phase::Resolve);
+        }
         let _lock_guard = if needs_lock {
             Some(lock::acquire_lock()?)
         } else {
             None
         };
         // With the lock held no other Zoi is running a transaction, so an
-        // unfinished one was interrupted. Not repeated by the commands that
-        // resolve it.
-        if needs_lock && !matches!(command, Commands::Transaction { .. }) {
-            cmd::transaction::warn_interrupted();
+        // unfinished one was interrupted. The commands that resolve one do
+        // that themselves.
+        if needs_lock
+            && !lock::is_skipped()
+            && !matches!(command, Commands::Transaction { .. })
+        {
+            if is_dry_run(&command) {
+                cmd::transaction::warn_interrupted();
+            } else {
+                cmd::transaction::recover_interrupted();
+            }
         }
+
+        // A closed terminal or window must not end these halfway.
+        let unattended = (needs_lock
+            || matches!(command, Commands::Helper(_))
+            || matches!(&command, Commands::System(system)
+                if !system.is_interactive()))
+        .then(crate::unattended::start);
 
         let result = match command {
             Commands::GenerateCompletions { shell } => {
@@ -1514,11 +1785,10 @@ pub fn run() -> anyhow::Result<()> {
                 io::stdout().write_all(script.as_bytes())?;
                 Ok(())
             }
-            Commands::Complete {
-                shell,
-                index,
-                words
-            } => cmd::complete::run(shell, index, &words),
+            // Already run above.
+            Commands::Complete { .. } | Commands::CommandNotFound { .. } => {
+                Ok(())
+            }
             Commands::Version => {
                 cmd::version::run(BRANCH, STATUS, NUMBER, commit);
                 Ok(())
@@ -1637,12 +1907,6 @@ pub fn run() -> anyhow::Result<()> {
             Commands::Provides { term, refresh } => {
                 cmd::provides::run(&term, refresh)
             }
-            Commands::CommandNotFound {
-                shell,
-                no_run,
-                command,
-                args
-            } => cmd::command_not_found::run(&shell, &command, &args, no_run),
             Commands::Debuginfo(args) => cmd::debuginfo::run(args),
             Commands::Tree {
                 packages,
@@ -1737,8 +2001,21 @@ pub fn run() -> anyhow::Result<()> {
                 }
                 Ok(())
             }
-            Commands::Autoremove { dry_run } => {
-                cmd::autoremove::run(cli.yes, dry_run)
+            Commands::Autoremove { dry_run, scope } => {
+                cmd::autoremove::run_scoped(
+                    scope.map(|scope| match scope {
+                        InstallScope::User => crate::pkg::types::Scope::User,
+                        InstallScope::System => {
+                            crate::pkg::types::Scope::System
+                        }
+                        InstallScope::Project => {
+                            crate::pkg::types::Scope::Project
+                        }
+                    }),
+                    cli.yes,
+                    dry_run,
+                    Some(&plugin_manager)
+                )
             }
             Commands::Why { package_name } => cmd::why::run(&package_name),
             Commands::Owner { path } => cmd::owner::run(&path),
@@ -1747,8 +2024,9 @@ pub fn run() -> anyhow::Result<()> {
             Commands::History {
                 verify,
                 export,
-                ndjson
-            } => cmd::history::run(verify, export, ndjson),
+                ndjson,
+                json
+            } => cmd::history::run(verify, export, ndjson, json),
             Commands::Search {
                 search_term,
                 registry,
@@ -1775,7 +2053,9 @@ pub fn run() -> anyhow::Result<()> {
             Commands::Service(args) => cmd::service::run(args),
             Commands::Shell {
                 shell,
-                hook,
+                // Already run above.
+                hook: _,
+                remove,
                 scope,
                 packages,
                 run,
@@ -1784,8 +2064,8 @@ pub fn run() -> anyhow::Result<()> {
                 let target_shell = shell
                     .or_else(crate::pkg::utils::get_current_shell)
                     .unwrap_or(Shell::Bash);
-                if hook {
-                    cmd::shell::print_hook(target_shell)
+                if remove {
+                    cmd::shell::remove(target_shell, scope)
                 } else if !packages.is_empty() {
                     cmd::shell::enter_ephemeral_shell(
                         &packages,
@@ -1858,7 +2138,13 @@ pub fn run() -> anyhow::Result<()> {
             }
             Commands::Cache { command } => match command {
                 CacheCommands::Add { files } => cmd::cache::add(&files),
-                CacheCommands::Clear { dry_run } => cmd::cache::clear(dry_run),
+                CacheCommands::Clear {
+                    dry_run,
+                    store: true
+                } => cmd::cache::clear_store(dry_run),
+                CacheCommands::Clear { dry_run, .. } => {
+                    cmd::cache::clear(dry_run)
+                }
                 CacheCommands::List => cmd::cache::list(),
                 CacheCommands::Mirror { command } => match command {
                     CacheMirrorCommands::Add { url } => {
@@ -1871,7 +2157,9 @@ pub fn run() -> anyhow::Result<()> {
                 }
             },
             Commands::Transaction { command } => match command {
-                TransactionCommands::List => cmd::transaction::list(),
+                TransactionCommands::List { json } => {
+                    cmd::transaction::list(json)
+                }
                 TransactionCommands::Show { id } => cmd::transaction::show(&id),
                 TransactionCommands::Files { id } => {
                     cmd::transaction::files(&id)
@@ -1879,8 +2167,8 @@ pub fn run() -> anyhow::Result<()> {
                 TransactionCommands::Commit { id } => {
                     cmd::transaction::commit(&id)
                 }
-                TransactionCommands::Undo { id, yes } => {
-                    cmd::transaction::undo(id.as_deref(), yes, cli.yes)
+                TransactionCommands::Undo { id, dry_run } => {
+                    cmd::transaction::undo(id.as_deref(), dry_run, cli.yes)
                 }
             },
             Commands::Repo(args) => cmd::repo::run(args),
@@ -1894,6 +2182,7 @@ pub fn run() -> anyhow::Result<()> {
                     TelemetrySubcommand::Status => TelemetryCommand::Status,
                     TelemetrySubcommand::Enable => TelemetryCommand::Enable,
                     TelemetrySubcommand::Disable => TelemetryCommand::Disable,
+                    TelemetrySubcommand::Show => TelemetryCommand::Show,
                     TelemetrySubcommand::Flush => TelemetryCommand::Flush,
                     TelemetrySubcommand::Crash { command } => {
                         TelemetryCommand::Crash(match command {
@@ -1901,16 +2190,11 @@ pub fn run() -> anyhow::Result<()> {
                             CrashSubcommand::Show { file } => {
                                 CrashCommand::Show { file }
                             }
-                            CrashSubcommand::Send { file, yes } => {
-                                CrashCommand::Send {
-                                    file,
-                                    yes: yes || cli.yes
-                                }
+                            CrashSubcommand::Send { file } => {
+                                CrashCommand::Send { file, yes: cli.yes }
                             }
-                            CrashSubcommand::Clear { yes } => {
-                                CrashCommand::Clear {
-                                    yes: yes || cli.yes
-                                }
+                            CrashSubcommand::Clear => {
+                                CrashCommand::Clear { yes: cli.yes }
                             }
                         })
                     }
@@ -1923,9 +2207,12 @@ pub fn run() -> anyhow::Result<()> {
                 Some(&plugin_manager)
             ),
             Commands::Init { force } => cmd::init::run(cli.yes, force),
-            Commands::Downgrade { package } => {
-                cmd::downgrade::run(&package, cli.yes, Some(&plugin_manager))
-            }
+            Commands::Downgrade { package, version } => cmd::downgrade::run(
+                &package,
+                version.as_deref(),
+                cli.yes,
+                Some(&plugin_manager)
+            ),
             Commands::Extension(args) => {
                 cmd::extension::run(args, cli.yes, Some(&plugin_manager))
             }
@@ -1948,12 +2235,19 @@ pub fn run() -> anyhow::Result<()> {
             Commands::Package(args) => cmd::package::run(args),
             Commands::Pgp(args) => cmd::pgp::run(args),
             Commands::Helper(args) => cmd::helper::run(args),
-            Commands::Doctor => cmd::doctor::run(),
+            Commands::Doctor { rebuild_db: true } => cmd::doctor::rebuild_db(),
+            Commands::Doctor { .. } => cmd::doctor::run(),
             Commands::Audit {
                 all,
                 registry,
-                repo
-            } => cmd::audit::run(all, registry, repo.as_deref()),
+                repo,
+                json
+            } => {
+                if cmd::audit::run(all, registry, repo.as_deref(), json)? {
+                    std::process::exit(cmd::audit::VULNERABLE_EXIT_CODE);
+                }
+                Ok(())
+            }
             Commands::External(args) => {
                 let (cmd_name, cmd_args) =
                     if let Some((first, rest)) = args.split_first() {
@@ -1971,7 +2265,7 @@ pub fn run() -> anyhow::Result<()> {
 
                         let err = shadow_cmd
                             .clone()
-                            .try_get_matches_from(std::env::args())
+                            .try_get_matches_from(std::env::args_os())
                             .err()
                             .unwrap_or_else(|| {
                                 shadow_cmd.error(
@@ -2009,48 +2303,73 @@ pub fn run() -> anyhow::Result<()> {
             }
         };
 
+        // `process::exit` below would lose the last messages.
+        drop(unattended);
+
         // SAFETY: Paired with the `set_var` above; no telemetry worker reads
         // this after dispatch completes.
         unsafe {
             std::env::remove_var("ZOI_CRASH_COMMAND");
         }
 
-        match &result {
-            Ok(()) => {
-                // Daily active-user ping (at most one per 24h, no command
-                // identity attached). Queued to disk with a detached
-                // flusher, so this never blocks on the network. Failures
-                // are deliberately excluded here; they go to Sentry below.
-                // Telemetry failures must never break the CLI, so the
-                // outcome is ignored.
-                if !is_flush_command {
-                    let _ = zoi_telemetry::posthog_capture_dau_ping();
-                }
-            }
-            Err(e) => {
-                zoi_telemetry::sentry_capture_error(command_name, e.as_ref());
-            }
-        }
-
         if let Err(e) = result {
-            // With its causes: the outermost message alone can be as little
-            // as which source failed.
-            eprintln!("Error: {e:#}");
-            // A task or environment step that failed: Zoi exits with its
-            // code, as `zoi exec` does with the program's.
-            let code = e
-                .downcast_ref::<zoi_project::executor::CommandFailed>()
-                .map_or(1, zoi_project::executor::CommandFailed::exit_code);
-            // Flush queued Sentry events (e.g. the failure report above)
-            // before exiting: `process::exit` skips destructors, so without
-            // this the telemetry guard would never drain the transport queue.
-            // Bounded to ~2s inside `shutdown_sentry`, then the process exits
-            // regardless of delivery.
-            zoi_telemetry::shutdown_sentry();
-            std::process::exit(code);
+            fail(command_name, &e);
+        }
+        // Daily active-user ping (at most one per 24h, no command identity
+        // attached). Queued to disk with a detached flusher, so this never
+        // blocks on the network. Failures are deliberately excluded here;
+        // they go to Sentry. Telemetry failures must never break the CLI, so
+        // the outcome is ignored.
+        if !is_flush_command {
+            let _ = zoi_telemetry::posthog_capture_dau_ping();
         }
     }
     Ok(())
+}
+
+/// Whether `command` only shows what it would change.
+fn is_dry_run(command: &Commands) -> bool {
+    match command {
+        Commands::Install(args) => args.dry_run,
+        Commands::Uninstall(args) => args.dry_run,
+        Commands::Update { dry_run, .. }
+        | Commands::Autoremove { dry_run, .. }
+        | Commands::Cache {
+            command: CacheCommands::Clear { dry_run, .. }
+        } => *dry_run,
+        _ => false
+    }
+}
+
+/// Whether `command` changes the store for the whole of its run, so that it
+/// holds the lock no other Zoi can have at the same time.
+fn needs_store_lock(command: &Commands) -> bool {
+    match command {
+        Commands::Install { .. }
+        | Commands::Uninstall { .. }
+        | Commands::Update { .. }
+        | Commands::Autoremove { .. }
+        | Commands::Rollback { .. }
+        | Commands::Downgrade { .. }
+        | Commands::Mark { .. }
+        | Commands::Unpin { .. }
+        | Commands::Doctor { rebuild_db: true }
+        | Commands::Cache {
+            command: CacheCommands::Clear { store: true, .. }
+        }
+        | Commands::Transaction {
+            command:
+                TransactionCommands::Undo { dry_run: false, .. }
+                | TransactionCommands::Commit { .. }
+        } => true,
+        // Without a package, or for `list`, the locks are only shown.
+        Commands::Pin { package, .. } => {
+            package.as_ref().is_some_and(|package| package != "list")
+        }
+        Commands::Home(home) => home.needs_lock(),
+        Commands::Package(package) => package.needs_lock(),
+        _ => false
+    }
 }
 
 #[cfg(test)]
@@ -2058,6 +2377,114 @@ mod tests {
     use clap::Parser;
 
     use super::{Cli, Commands};
+
+    /// Pressing Tab must not load plugins, whose trust prompt nobody sees.
+    #[test]
+    fn completion_runs_in_a_hook() {
+        let hook = |argv: &[&str]| {
+            Cli::try_parse_from(argv)
+                .expect("arguments should parse")
+                .command
+                .is_some_and(|command| super::runs_in_a_hook(&command))
+        };
+        assert!(hook(&["zoi", "complete", "bash", "3", "zoi", "show", ""]));
+        assert!(!hook(&["zoi", "show", "rust"]));
+    }
+
+    /// What counts as a hook command is also run as one, and nothing else.
+    /// (The handler for missing commands ends the process, so not here.)
+    #[test]
+    fn hook_commands_run_without_the_full_startup() {
+        let runs = |argv: &[&str]| {
+            let command = Cli::try_parse_from(argv)
+                .expect("arguments should parse")
+                .command
+                .expect("a command");
+            let ran = super::run_hook_command(&command);
+            assert_eq!(ran.is_some(), super::runs_in_a_hook(&command));
+            ran.is_some_and(|result| result.is_ok())
+        };
+        assert!(runs(&["zoi", "shell", "--hook", "bash"]));
+        assert!(runs(&["zoi", "complete", "bash", "0", "zoi"]));
+        assert!(!runs(&["zoi", "shell", "bash"]));
+        assert!(!runs(&["zoi", "env"]));
+    }
+
+    /// Removing needs to know which shell, and does nothing else.
+    #[test]
+    fn shell_remove_names_a_shell() {
+        let parses = |argv: &[&str]| Cli::try_parse_from(argv).is_ok();
+        assert!(parses(&["zoi", "shell", "--remove", "bash"]));
+        assert!(parses(&["zoi", "shell", "zsh", "--remove"]));
+        assert!(!parses(&["zoi", "shell", "--remove"]));
+        assert!(!parses(&["zoi", "shell", "bash", "--remove", "--hook"]));
+        assert!(!parses(&["zoi", "shell", "bash", "--remove", "-p", "eza"]));
+    }
+
+    /// Only installing changes the store for the whole of a `zoi package`
+    /// command, so only that holds its lock throughout.
+    #[test]
+    fn package_builds_do_not_hold_the_store_lock() {
+        let locks = |argv: &[&str]| {
+            let cli =
+                Cli::try_parse_from(argv).expect("arguments should parse");
+            matches!(
+                &cli.command,
+                Some(Commands::Package(package)) if package.needs_lock()
+            )
+        };
+        assert!(locks(&["zoi", "package", "install", "a.zpa"]));
+        assert!(!locks(&["zoi", "package", "build", "a.pkg.lua"]));
+        assert!(!locks(&["zoi", "package", "lint", "a.zpa"]));
+    }
+
+    /// Showing what an undo would do needs no lock, and showing what an
+    /// install would do undoes no interrupted transaction.
+    #[test]
+    fn dry_runs_change_nothing() {
+        let command = |argv: &[&str]| {
+            Cli::try_parse_from(argv)
+                .expect("arguments should parse")
+                .command
+                .expect("a command")
+        };
+        let undo = command(&["zoi", "transaction", "undo", "--dry-run"]);
+        assert!(!super::needs_store_lock(&undo));
+        let undo = command(&["zoi", "transaction", "undo"]);
+        assert!(super::needs_store_lock(&undo));
+        for argv in [
+            &["zoi", "install", "rust", "--dry-run"][..],
+            &["zoi", "update", "--all", "--dry-run"],
+            &["zoi", "autoremove", "--dry-run"],
+            &["zoi", "uninstall", "rust", "--dry-run"],
+            &["zoi", "cache", "clear", "--store", "--dry-run"]
+        ] {
+            assert!(super::is_dry_run(&command(argv)), "{argv:?}");
+        }
+        assert!(!super::is_dry_run(&command(&["zoi", "install", "rust"])));
+        let rebuild = command(&["zoi", "doctor", "--rebuild-db"]);
+        assert!(super::needs_store_lock(&rebuild));
+        assert!(!super::needs_store_lock(&command(&["zoi", "doctor"])));
+    }
+
+    /// The commands that change pins and install reasons read and write the
+    /// same files as an install.
+    #[test]
+    fn commands_that_change_installed_packages_hold_the_store_lock() {
+        let locks = |argv: &[&str]| {
+            Cli::try_parse_from(argv)
+                .expect("arguments should parse")
+                .command
+                .is_some_and(|command| super::needs_store_lock(&command))
+        };
+        assert!(locks(&["zoi", "install", "rust"]));
+        assert!(locks(&["zoi", "mark", "--as-dependency", "rust"]));
+        assert!(locks(&["zoi", "pin", "rust", "1.0.0"]));
+        assert!(locks(&["zoi", "unpin", "rust"]));
+        assert!(!locks(&["zoi", "pin"]));
+        assert!(!locks(&["zoi", "pin", "list"]));
+        assert!(!locks(&["zoi", "show", "rust"]));
+    }
 
     /// The task and its arguments `zoi run` parsed from `argv`.
     fn parse_run(argv: &[&str]) -> Vec<String> {
@@ -2150,5 +2577,83 @@ mod tests {
         assert_eq!(bin.as_deref(), Some("a"));
         assert!(verbose);
         assert_eq!(rest, ["pkg", "-v"]);
+    }
+
+    /// A link named after a tool runs that tool, whatever the name is; Zoi's
+    /// own names, and the name of its own file, start Zoi.
+    #[test]
+    fn only_shims_run_a_tool() {
+        let zoi_file = std::path::Path::new("/usr/bin/zoi");
+        let shim = |program: &str| {
+            super::shim_name_for(
+                std::path::Path::new(program),
+                "zoi",
+                Some(zoi_file)
+            )
+        };
+        for tool in ["node", "targetcli", "zoi-foo", "zoid"] {
+            assert_eq!(
+                shim(&format!("/home/u/.zoi/bin/{tool}")).as_deref(),
+                Some(tool)
+            );
+        }
+        assert_eq!(shim("zoi"), None);
+        assert_eq!(shim("./zoi-linux-amd64"), None);
+        assert_eq!(shim("/tmp/zoi-macos-arm64"), None);
+
+        // A copy of Zoi under another name is no shim.
+        let renamed = std::path::Path::new("/opt/zoi-1.40");
+        assert_eq!(super::shim_name_for(renamed, "zoi", Some(renamed)), None);
+    }
+
+    /// `-y` works after every command, those that ask before undoing or
+    /// deleting something included.
+    #[test]
+    fn the_short_yes_works_after_every_command() {
+        for argv in [
+            ["zoi", "transaction", "undo", "-y"].as_slice(),
+            ["zoi", "transaction", "undo", "--yes"].as_slice(),
+            ["zoi", "telemetry", "crash", "clear", "-y"].as_slice(),
+            ["zoi", "telemetry", "crash", "send", "a.zoicrash", "-y"]
+                .as_slice()
+        ] {
+            let cli =
+                Cli::try_parse_from(argv).expect("arguments should parse");
+            assert!(cli.yes, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn downgrade_takes_a_version() {
+        let parse = |argv: &[&str]| {
+            let cli =
+                Cli::try_parse_from(argv).expect("arguments should parse");
+            let Some(Commands::Downgrade { package, version }) = cli.command
+            else {
+                panic!("expected the downgrade command");
+            };
+            (package, version)
+        };
+        assert_eq!(
+            parse(&["zoi", "downgrade", "foo", "1.0"]),
+            ("foo".to_string(), Some("1.0".to_string()))
+        );
+        assert_eq!(
+            parse(&["zoi", "downgrade", "foo"]),
+            ("foo".to_string(), None)
+        );
+    }
+
+    /// An argument ends up in the shell's history and in `ps`.
+    #[test]
+    fn secrets_are_not_taken_as_arguments() {
+        for command in ["hash", "encrypt", "import-key"] {
+            let argv = ["zoi", "system", "secret", command];
+            assert!(Cli::try_parse_from(argv).is_ok(), "{command}");
+            assert!(
+                Cli::try_parse_from(argv.iter().chain(&["hunter2"])).is_err(),
+                "{command}"
+            );
+        }
     }
 }

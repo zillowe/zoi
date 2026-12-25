@@ -13,6 +13,7 @@ use super::build;
 ///
 /// Returns an error if the tests fail or dependencies cannot be installed.
 pub fn run(args: &build::BuildCommand) -> Result<()> {
+    crate::pkg::package::test::check_options(args)?;
     if args.install_deps {
         build::install_dependencies_for_build(args, true)?;
     }

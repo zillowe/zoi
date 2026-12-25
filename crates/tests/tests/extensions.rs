@@ -665,3 +665,166 @@ fn test_extension_post_add_hook_receives_manifest() {
     assert_eq!(handle, "string");
     assert_eq!(platform, "string");
 }
+
+/// An extension does not replace a plugin the user already has.
+#[test]
+fn test_extension_does_not_replace_an_existing_plugin() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let plugins = plugin::get_plugin_dir().expect("plugin directory");
+    fs::create_dir_all(&plugins).expect("plugin directory");
+    fs::write(plugins.join("git.lua"), "-- mine").expect("plugin");
+    let path = write_extension(
+        &root,
+        "git-ext",
+        r#"{ { type = "plugin", name = "git", script = "-- theirs" } }"#
+    );
+    let err = extension::add(path.to_str().expect("utf-8 path"), true, None)
+        .expect_err("the plugin is there already");
+    assert!(err.to_string().contains("already is a plugin"), "{err}");
+    assert_eq!(
+        fs::read_to_string(plugins.join("git.lua")).expect("plugin"),
+        "-- mine"
+    );
+}
+
+/// Removing an extension keeps the default registry the user chose after
+/// adding it.
+#[test]
+fn test_extension_remove_keeps_a_registry_chosen_since() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let path = write_extension(
+        &root,
+        "registry-since-ext",
+        r#"{ { type = "registry-repo", add = "https://example.com/theirs.git" } }"#
+    );
+    let source = path.to_str().expect("utf-8 path");
+    extension::add(source, true, None).expect("add");
+    config::set_default_registry("https://example.com/mine.git")
+        .expect("registry");
+    extension::remove(source, true, None).expect("remove");
+    let registry = config::read_user_config()
+        .expect("config")
+        .default_registry
+        .expect("registry");
+    assert_eq!(registry.url, "https://example.com/mine.git");
+}
+
+/// An extension does not replace a hook the user already has.
+#[test]
+fn test_extension_does_not_replace_an_existing_hook() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let hook = zoi_hooks::global::get_user_hooks_dir()
+        .expect("hooks directory")
+        .join("fonts.hook.yaml");
+    fs::write(&hook, "# mine").expect("hook");
+    let path = write_extension(
+        &root,
+        "hook-ext",
+        r##"{ { type = "hook", name = "fonts", content = "# theirs" } }"##
+    );
+    let err = extension::add(path.to_str().expect("utf-8 path"), true, None)
+        .expect_err("the hook is there already");
+    assert!(err.to_string().contains("already is a hook"), "{err}");
+    assert_eq!(fs::read_to_string(&hook).expect("hook"), "# mine");
+}
+
+/// Removing an extension deletes the PGP key it added, but not the one the
+/// user had before.
+#[test]
+fn test_extension_remove_keeps_a_key_from_before() {
+    use std::io::{Read, Write};
+
+    use zoi_core::pgp;
+    use zoi_core::pgp::sequoia_openpgp::cert::CertBuilder;
+    use zoi_core::pgp::sequoia_openpgp::serialize::SerializeInto;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let (cert, _) = CertBuilder::general_purpose(["key@example.com"])
+        .generate()
+        .expect("certificate");
+    let key = cert.armored().to_vec().expect("armored key");
+    pgp::add_key_from_bytes(&key, "mine", true).expect("the user's key");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: \
+                 close\r\n\r\n",
+                key.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&key);
+        }
+    });
+    let path = write_extension(
+        &root,
+        "key-ext",
+        &format!(
+            r#"{{
+            {{ type = "pgp", name = "mine", key = "http://{address}/k.asc" }},
+            {{ type = "pgp", name = "new", key = "http://{address}/k.asc" }}
+        }}"#
+        )
+    );
+    let source = path.to_str().expect("utf-8 path");
+    let keys = pgp::get_pgp_dir().expect("keyring");
+    extension::add(source, true, None).expect("add");
+    server.join().expect("server");
+    assert!(keys.join("new.asc").is_file());
+
+    extension::remove(source, true, None).expect("remove");
+    assert!(!keys.join("new.asc").exists());
+    assert!(keys.join("mine.asc").is_file());
+}
+
+/// Without `--yes` nothing changes before the user agreed.
+#[test]
+fn test_extension_add_asks_first() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let path = write_extension(
+        &root,
+        "asking-ext",
+        r#"{ { type = "plugin", name = "asked", script = "-- code" } }"#
+    );
+    let source = path.to_str().expect("utf-8 path");
+    let plugin = zoi_core::utils::get_user_data_dir()
+        .expect("data directory")
+        .join("plugins/asked.lua");
+    // The answer is "no" in tests, here to installing from a local file.
+    extension::add(source, false, None).expect_err("the answer was no");
+    assert!(!plugin.exists());
+    extension::remove(source, true, None).expect_err("it was not added");
+
+    extension::add(source, true, None).expect("add");
+    assert!(plugin.exists());
+}

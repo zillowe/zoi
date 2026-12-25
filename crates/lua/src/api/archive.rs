@@ -7,8 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ar::Archive as ArArchive;
-use bzip2::read::BzDecoder;
-use flate2::read::GzDecoder;
+use bzip2::read::MultiBzDecoder;
+use flate2::read::MultiGzDecoder;
 use liblzma::read::XzDecoder;
 use mlua::{self, Lua, Table};
 use sevenz_rust2;
@@ -29,12 +29,14 @@ fn tar_stream(
 ) -> Result<Option<Box<dyn std::io::Read>>, mlua::Error> {
     let lower = name.to_ascii_lowercase();
     let has = |suffixes: &[&str]| suffixes.iter().any(|s| lower.ends_with(s));
+    // The multi-stream decoders: `pbzip2`, `pixz` and concatenated files make
+    // several streams, of which the plain ones only read the first.
     let stream: Box<dyn std::io::Read> = if has(&[".tar.gz", ".tgz"]) {
-        Box::new(GzDecoder::new(file))
+        Box::new(MultiGzDecoder::new(file))
     } else if has(&[".tar.xz", ".txz"]) {
-        Box::new(XzDecoder::new(file))
+        Box::new(XzDecoder::new_multi_decoder(file))
     } else if has(&[".tar.bz2", ".tbz2", ".tbz"]) {
-        Box::new(BzDecoder::new(file))
+        Box::new(MultiBzDecoder::new(file))
     } else if has(&[".tar.zst", ".tzst", ".zpa", ".zsa"]) {
         Box::new(
             ZstdDecoder::new(file)
@@ -107,9 +109,9 @@ pub fn decompressed_reader(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let reader: Box<dyn std::io::Read + Send> = match extension.as_str() {
-        "gz" => Box::new(GzDecoder::new(file)),
-        "xz" => Box::new(XzDecoder::new(file)),
-        "bz2" => Box::new(BzDecoder::new(file)),
+        "gz" => Box::new(MultiGzDecoder::new(file)),
+        "xz" => Box::new(XzDecoder::new_multi_decoder(file)),
+        "bz2" => Box::new(MultiBzDecoder::new(file)),
         "zst" => Box::new(ZstdDecoder::new(file)?),
         _ => Box::new(file)
     };
@@ -150,7 +152,7 @@ pub fn add_extract_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
             let build_dir_str = super::build_dir(lua)?;
             let build_dir = Path::new(&build_dir_str);
 
-            let archive_file = if source.starts_with("http") {
+            let archive_file = if super::is_http_url(&source) {
                 let file_name = source
                     .split(['?', '#'])
                     .next()
@@ -377,6 +379,7 @@ pub fn add_extract_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("deb"))
             {
                 let mut ar = ArArchive::new(file);
+                let mut found_data = false;
                 while let Some(entry_result) = ar.next_entry() {
                     let mut entry = entry_result.map_err(|e| {
                         mlua::Error::RuntimeError(e.to_string())
@@ -409,49 +412,32 @@ pub fn add_extract_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                                      {e}"
                                 ))
                             })?;
-                        let data_path = Path::new(&name);
-                        if data_path
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
-                        {
-                            let mut archive =
-                                tar::Archive::new(GzDecoder::new(data_file));
-                            archive.unpack(&out_dir).map_err(|e| {
+                        let unpacked = tar_stream(data_file, &name)?
+                            .ok_or_else(|| {
                                 mlua::Error::RuntimeError(format!(
-                                    "Failed to unpack {name}: {e}"
+                                    "Unsupported compression in the .deb \
+                                     package: {name}"
                                 ))
-                            })?;
-                        } else if data_path
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("xz"))
-                        {
-                            let mut archive =
-                                tar::Archive::new(XzDecoder::new(data_file));
-                            archive.unpack(&out_dir).map_err(|e| {
-                                mlua::Error::RuntimeError(format!(
-                                    "Failed to unpack {name}: {e}"
-                                ))
-                            })?;
-                        } else if data_path
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"))
-                        {
-                            let mut archive = tar::Archive::new(
-                                ZstdDecoder::new(data_file).map_err(|e| {
-                                    mlua::Error::RuntimeError(format!(
-                                        "Failed to initialize zstd for \
-                                         {name}: {e}"
-                                    ))
-                                })?
-                            );
-                            archive.unpack(&out_dir).map_err(|e| {
-                                mlua::Error::RuntimeError(format!(
-                                    "Failed to unpack {name}: {e}"
-                                ))
-                            })?;
-                        }
+                            })
+                            .and_then(|stream| {
+                                tar::Archive::new(stream)
+                                    .unpack(&out_dir)
+                                    .map_err(|e| {
+                                        mlua::Error::RuntimeError(format!(
+                                            "Failed to unpack {name}: {e}"
+                                        ))
+                                    })
+                            });
                         fs::remove_file(temp_data_path).ok();
+                        unpacked?;
+                        found_data = true;
                     }
+                }
+                if !found_data {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{archive_path_str} has no data.tar member: it is not \
+                         a .deb package"
+                    )));
                 }
             } else {
                 return Err(mlua::Error::RuntimeError(format!(
@@ -466,6 +452,140 @@ pub fn add_extract_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
     let utils_table: Table = lua.globals().get("UTILS")?;
     utils_table.set("EXTRACT", extract_fn)?;
 
+    Ok(())
+}
+
+/// What `UTILS.MAKE_ARCHIVE` packs: each source with the name it was given
+/// by.
+type ArchiveSources = [(PathBuf, String)];
+
+/// The name a source gets in the archive: as given, or the last component
+/// of an absolute path (archives hold no absolute paths).
+fn entry_name(given: &str) -> std::io::Result<String> {
+    let path = Path::new(given);
+    if !path.is_absolute() {
+        return Ok(given.to_string());
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            std::io::Error::other(format!("cannot archive '{given}'"))
+        })
+}
+
+/// Writes the sources, one after another, into `file` with gzip.
+///
+/// # Errors
+///
+/// Returns an error if a source cannot be read or `file` not be written.
+fn gzip_files(file: fs::File, sources: &ArchiveSources) -> std::io::Result<()> {
+    let mut encoder =
+        flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    for (path, _) in sources {
+        std::io::copy(&mut fs::File::open(path)?, &mut encoder)?;
+    }
+    encoder.finish()?;
+    Ok(())
+}
+
+/// Writes the sources into a tar stream and returns the writer, for the
+/// caller to finish. Links stay links.
+///
+/// # Errors
+///
+/// Returns an error if a source cannot be read or `writer` not be written.
+fn write_tar<W: std::io::Write>(
+    writer: W,
+    sources: &ArchiveSources
+) -> std::io::Result<W> {
+    let mut tar = tar::Builder::new(writer);
+    tar.follow_symlinks(false);
+    for (path, given) in sources {
+        let name = entry_name(given)?;
+        if path.is_dir() {
+            tar.append_dir_all(name, path)?;
+        } else {
+            tar.append_path_with_name(path, name)?;
+        }
+    }
+    tar.into_inner()
+}
+
+/// Writes the sources into a zip archive, with their permissions. Links in
+/// a directory stay links.
+///
+/// # Errors
+///
+/// Returns an error if a source cannot be read or `file` not be written.
+fn write_zip(file: fs::File, sources: &ArchiveSources) -> std::io::Result<()> {
+    let mut zip = zip::ZipWriter::new(file);
+    for (path, given) in sources {
+        if !path.is_dir() {
+            add_zip_file(&mut zip, path, &entry_name(given)?)?;
+            continue;
+        }
+        let parent = path.parent().unwrap_or(path);
+        for entry in walkdir::WalkDir::new(path) {
+            let entry = entry.map_err(std::io::Error::other)?;
+            let name = zoi_core::utils::with_forward_slashes(
+                &entry
+                    .path()
+                    .strip_prefix(parent)
+                    .map_err(std::io::Error::other)?
+                    .to_string_lossy()
+            );
+            if entry.file_type().is_dir() {
+                zip.add_directory(name, zip_options(&entry.path().metadata()?))
+                    .map_err(std::io::Error::other)?;
+            } else if entry.file_type().is_symlink() {
+                let target = fs::read_link(entry.path())?;
+                zip.add_symlink(
+                    name,
+                    target.to_string_lossy(),
+                    zip::write::SimpleFileOptions::default()
+                )
+                .map_err(std::io::Error::other)?;
+            } else {
+                add_zip_file(&mut zip, entry.path(), &name)?;
+            }
+        }
+    }
+    zip.finish().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+/// The options of a zip entry for a file with this metadata: compressed,
+/// and with its permissions where the system has them.
+fn zip_options(metadata: &fs::Metadata) -> zip::write::SimpleFileOptions {
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        options.unix_permissions(metadata.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        options
+    }
+}
+
+/// Adds the file at `path` to `zip` as `name`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or the archive not be
+/// written.
+fn add_zip_file(
+    zip: &mut zip::ZipWriter<fs::File>,
+    path: &Path,
+    name: &str
+) -> std::io::Result<()> {
+    let mut source = fs::File::open(path)?;
+    zip.start_file(name, zip_options(&source.metadata()?))
+        .map_err(std::io::Error::other)?;
+    std::io::copy(&mut source, zip)?;
     Ok(())
 }
 
@@ -485,12 +605,6 @@ pub fn add_extract_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
 /// - Filesystem operations (open, create, metadata, read, write) fail.
 /// - Archive processing (zip, tar, etc.) fails.
 /// - Unsupported archive format or algorithm is provided.
-///
-/// # Panics
-///
-/// This function may panic if:
-/// - Stripping path prefixes fails during ZIP creation.
-/// - The parent of a source path cannot be determined.
 pub fn add_archive_util(lua: &Lua) -> Result<(), mlua::Error> {
     let archive_table = lua.create_table()?;
 
@@ -667,134 +781,35 @@ pub fn add_archive_util(lua: &Lua) -> Result<(), mlua::Error> {
             let file = fs::File::create(&output_path)
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
 
-            match algo.as_str() {
-                "gz" => {
-                    let mut encoder = flate2::write::GzEncoder::new(
+            let made = match algo.as_str() {
+                "gz" => gzip_files(file, &source_paths),
+                "zip" => write_zip(file, &source_paths),
+                "tar" => write_tar(file, &source_paths).map(drop),
+                "tar.gz" => write_tar(
+                    flate2::write::GzEncoder::new(
                         file,
                         flate2::Compression::default()
-                    );
-                    for (path, _) in source_paths {
-                        let mut f = fs::File::open(path).map_err(|e| {
-                            mlua::Error::RuntimeError(e.to_string())
-                        })?;
-                        std::io::copy(&mut f, &mut encoder).map_err(|e| {
-                            mlua::Error::RuntimeError(e.to_string())
-                        })?;
-                    }
-                    encoder.finish().map_err(|e| {
-                        mlua::Error::RuntimeError(e.to_string())
-                    })?;
-                }
-                "zip" => {
-                    let mut zip = zip::ZipWriter::new(file);
-                    let options = zip::write::SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated);
-
-                    for (path, rel_name) in source_paths {
-                        if path.is_dir() {
-                            let parent = path
-                                .parent()
-                                .expect("source path should have a parent");
-                            for entry in walkdir::WalkDir::new(&path)
-                                .into_iter()
-                                .filter_map(Result::ok)
-                            {
-                                let rel =
-                                    entry.path().strip_prefix(parent).expect(
-                                        "entry path should be within source \
-                                         path"
-                                    );
-                                if entry.file_type().is_dir() {
-                                    zip.add_directory(
-                                        rel.to_string_lossy(),
-                                        options
-                                    )
-                                    .map_err(|e| {
-                                        mlua::Error::RuntimeError(e.to_string())
-                                    })?;
-                                } else {
-                                    zip.start_file(
-                                        rel.to_string_lossy(),
-                                        options
-                                    )
-                                    .map_err(|e| {
-                                        mlua::Error::RuntimeError(e.to_string())
-                                    })?;
-                                    let mut f = fs::File::open(entry.path())
-                                        .map_err(|e| {
-                                            mlua::Error::RuntimeError(
-                                                e.to_string()
-                                            )
-                                        })?;
-                                    std::io::copy(&mut f, &mut zip).map_err(
-                                        |e| {
-                                            mlua::Error::RuntimeError(
-                                                e.to_string()
-                                            )
-                                        }
-                                    )?;
-                                }
-                            }
-                        } else {
-                            zip.start_file(rel_name, options).map_err(|e| {
-                                mlua::Error::RuntimeError(e.to_string())
-                            })?;
-                            let mut f = fs::File::open(path).map_err(|e| {
-                                mlua::Error::RuntimeError(e.to_string())
-                            })?;
-                            std::io::copy(&mut f, &mut zip).map_err(|e| {
-                                mlua::Error::RuntimeError(e.to_string())
-                            })?;
-                        }
-                    }
-                    zip.finish().map_err(|e| {
-                        mlua::Error::RuntimeError(e.to_string())
-                    })?;
-                }
-                "tar" | "tar.gz" | "tar.xz" | "tar.zst" | "zst" => {
-                    let writer: Box<dyn std::io::Write> = match algo.as_str() {
-                        "tar" => Box::new(file),
-                        "tar.gz" => Box::new(flate2::write::GzEncoder::new(
-                            file,
-                            flate2::Compression::default()
-                        )),
-                        "tar.xz" => {
-                            Box::new(liblzma::write::XzEncoder::new(file, 6))
-                        }
-                        "tar.zst" | "zst" => Box::new(
-                            zstd::stream::write::Encoder::new(file, 0)
-                                .map_err(|e| {
-                                    mlua::Error::RuntimeError(e.to_string())
-                                })?
-                                .auto_finish()
-                        ),
-                        _ => unreachable!()
-                    };
-
-                    let mut tar = tar::Builder::new(writer);
-                    for (path, rel_name) in source_paths {
-                        if path.is_dir() {
-                            tar.append_dir_all(rel_name, path).map_err(
-                                |e| mlua::Error::RuntimeError(e.to_string())
-                            )?;
-                        } else {
-                            tar.append_path_with_name(path, rel_name).map_err(
-                                |e| mlua::Error::RuntimeError(e.to_string())
-                            )?;
-                        }
-                    }
-                    tar.finish().map_err(|e| {
-                        mlua::Error::RuntimeError(e.to_string())
-                    })?;
-                }
+                    ),
+                    &source_paths
+                )
+                .and_then(|encoder| encoder.finish().map(drop)),
+                "tar.xz" => write_tar(
+                    liblzma::write::XzEncoder::new(file, 6),
+                    &source_paths
+                )
+                .and_then(|encoder| encoder.finish().map(drop)),
+                "tar.zst" | "zst" => zstd::stream::write::Encoder::new(file, 0)
+                    .and_then(|encoder| write_tar(encoder, &source_paths))
+                    .and_then(|encoder| encoder.finish().map(drop)),
                 _ => {
                     return Err(mlua::Error::RuntimeError(format!(
                         "MAKE_ARCHIVE: unsupported algorithm: {algo}"
                     )));
                 }
-            }
-
-            Ok(())
+            };
+            made.map_err(|e| {
+                mlua::Error::RuntimeError(format!("MAKE_ARCHIVE: {e}"))
+            })
         }
     )?;
 

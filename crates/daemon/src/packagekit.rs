@@ -28,11 +28,10 @@
 //! the specification and must return immediately. Each one therefore does its
 //! work on a worker thread and reports back through signals.
 //!
-//! Signals are emitted only from those worker threads, never from inside a
-//! D-Bus method call. zbus declares signals `async`, so emitting requires an
-//! executor, and calling one from the object server's own thread risks a
-//! deadlock. Keeping emission strictly on threads this module spawns removes
-//! that hazard entirely.
+//! Results are emitted from those worker threads. What a D-Bus method emits
+//! itself (a refused request, a changed property) is written straight to the
+//! connection, without taking a lock of the object server, which holds one
+//! for the interface while the method runs: that could deadlock.
 //!
 //! zbus 6 has no blocking connection, so every await point here is driven by
 //! `async_io::block_on` on one of those worker threads. The connection itself
@@ -48,6 +47,15 @@
 //! `PackageKit`'s action ids, before anything is touched. Root callers are
 //! allowed without asking polkit; anything that cannot be positively
 //! authorized fails with `NOT_AUTHORIZED`.
+//!
+//! A transaction belongs to the connection that created it: nobody else may
+//! call its methods (root may cancel it), and it does one thing only, as
+//! upstream has it.
+//!
+//! Package ids name packages of the registries. One that Zoi would read as a
+//! file or a URL is refused before anything else is done with it (see
+//! [`is_registry_source`]): only `InstallFiles`, which asks for the stronger
+//! authorization, takes files.
 //!
 //! ## Package identifiers
 //!
@@ -92,6 +100,7 @@ use colored::Colorize;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant};
 use zoi::pkg::uninstall::plan::same_package;
+use zoi_core::progress::{Cancel, Changed, Code, Event, Line, Phase, State};
 
 // ---------------------------------------------------------------------------
 // Enumerations, transcribed from PackageKit's pk-enum.h
@@ -259,10 +268,16 @@ mod role {
     pub(super) const INSTALL_FILES: u32 = 10;
     /// Install packages.
     pub(super) const INSTALL_PACKAGES: u32 = 11;
+    /// Install a signing key.
+    pub(super) const INSTALL_SIGNATURE: u32 = 12;
     /// Refresh the metadata cache.
     pub(super) const REFRESH_CACHE: u32 = 13;
     /// Remove packages.
     pub(super) const REMOVE_PACKAGES: u32 = 14;
+    /// Enable or disable a repository.
+    pub(super) const REPO_ENABLE: u32 = 15;
+    /// Set a parameter of a repository.
+    pub(super) const REPO_SET_DATA: u32 = 16;
     /// Turn package names into package ids.
     pub(super) const RESOLVE: u32 = 17;
     /// Search package details.
@@ -279,6 +294,8 @@ mod role {
     pub(super) const GET_DISTRO_UPGRADES: u32 = 26;
     /// Get the transactions run before.
     pub(super) const GET_OLD_TRANSACTIONS: u32 = 28;
+    /// Remove a repository.
+    pub(super) const REPO_REMOVE: u32 = 32;
     /// Upgrade the whole system.
     pub(super) const UPGRADE_SYSTEM: u32 = 33;
 }
@@ -298,6 +315,8 @@ mod error_code {
     pub(super) const NO_NETWORK: u32 = 2;
     /// Signature or key verification failure.
     pub(super) const GPG_FAILURE: u32 = 5;
+    /// A package could not be downloaded.
+    pub(super) const PACKAGE_DOWNLOAD_FAILED: u32 = 10;
     /// Invalid package ID provided.
     pub(super) const PACKAGE_ID_INVALID: u32 = 6;
     /// Requested package is not installed.
@@ -318,6 +337,12 @@ mod error_code {
     pub(super) const TRANSACTION_CANCELLED: u32 = 17;
     /// The transaction is past the point where it can be cancelled.
     pub(super) const CANNOT_CANCEL: u32 = 25;
+    /// Another program holds the lock.
+    pub(super) const CANNOT_GET_LOCK: u32 = 26;
+    /// Files of other packages are in the way.
+    pub(super) const FILE_CONFLICTS: u32 = 35;
+    /// Packages conflict with each other.
+    pub(super) const PACKAGE_CONFLICTS: u32 = 36;
     /// No packages to update.
     pub(super) const NO_PACKAGES_TO_UPDATE: u32 = 27;
     /// The package file is invalid.
@@ -481,11 +506,11 @@ const BACKEND_AUTHOR: &str = "Zillowe Foundation";
 /// Distro id in the `id;version;arch` form the specification requires.
 const DISTRO_ID: &str = "zoios;;amd64";
 
-/// How long an idle transaction is kept before being reclaimed.
+/// How long a transaction that finished, or was never used, is kept before
+/// being reclaimed. One that is running is kept however long it takes.
 ///
 /// The specification says the daemon destroys unused transactions after "a few
-/// minutes". Frontends legitimately sit on a transaction between operations, so
-/// this is generous.
+/// minutes"; this is generous, for clients that read its properties later.
 const TRANSACTION_IDLE_TIMEOUT_SECS: u64 = 600;
 
 /// Entries `PackageKit` advertises for its category browser.
@@ -583,8 +608,11 @@ struct TransactionState {
     packages: Vec<String>,
     /// Last package touched, surfaced as `LastPackage`.
     last_package: String,
-    /// Milliseconds since the transaction started.
+    /// When the transaction was created.
     started: Instant,
+    /// Since when nothing has been running: from its creation until it is
+    /// given something to do, and again once it finished.
+    idle_since: Option<Instant>,
     /// `PkTransactionFlagEnum` bitfield set by the caller, echoed back through
     /// the `TransactionFlags` property.
     transaction_flags: u64,
@@ -594,42 +622,157 @@ struct TransactionState {
     error: Option<(u32, String)>,
     /// Set once `Finished` has been emitted, so it is emitted exactly once.
     finished: bool,
-    /// A cancellation request arrived. Accepted only while nothing has been
-    /// changed, and honoured before `zoi` is started.
+    /// A cancellation request arrived. Honoured before `zoi` is started, and
+    /// passed on to it while it runs.
     cancel_requested: bool,
     /// The transaction changes the system (install, remove, update). Such a
-    /// transaction is only reported cancelled when it did not run.
+    /// transaction is only reported cancelled when `zoi` did not run, or says
+    /// that it stopped.
     mutating: bool,
-    /// `zoi` has been started to change the system: from here on the
+    /// `zoi` finishes what it is doing now, whatever it is told: the
     /// transaction cannot be cancelled.
-    committed: bool
+    committed: bool,
+    /// The process ID of the `zoi` that runs, until it is waited for.
+    running: Option<i32>
 }
 
 impl TransactionState {
     /// Creates a freshly queued transaction.
     fn new(role: u32) -> Self {
+        let now = Instant::now();
         Self {
             role,
             status: status::WAIT,
             percentage: 0,
             packages: Vec::new(),
             last_package: String::new(),
-            started: Instant::now(),
+            started: now,
+            idle_since: Some(now),
             transaction_flags: 0,
             hints: Vec::new(),
             error: None,
             finished: false,
             cancel_requested: false,
             mutating: false,
-            committed: false
+            committed: false,
+            running: None
         }
     }
 
     /// Whether a cancellation can still be accepted: the transaction has
-    /// not finished, and has not started changing the system.
+    /// not finished, and nothing runs that would not stop.
     fn can_cancel(&self) -> bool {
         !self.finished && !self.committed
     }
+
+    /// Cancels the transaction, stopping the `zoi` that runs. False when it
+    /// cannot be cancelled.
+    fn cancel(&mut self) -> bool {
+        if !self.can_cancel() {
+            return false;
+        }
+        if !self.cancel_requested {
+            self.cancel_requested = true;
+            self.status = status::CANCEL;
+            self.stop_running();
+        }
+        true
+    }
+
+    /// Asks the `zoi` that runs, if any, to stop. Before it changes packages
+    /// it ends at once, and after that it undoes what it did.
+    fn stop_running(&self) {
+        if let Some(pid) = self.running {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGTERM
+            );
+        }
+    }
+
+    /// Takes the transaction for `role`. False when it has a role already:
+    /// one transaction does one thing, else the end of the first would be
+    /// taken for the end of the second.
+    fn claim(&mut self, role: u32) -> bool {
+        if self.role != role::UNKNOWN || self.finished {
+            return false;
+        }
+        self.role = role;
+        self.status = status::WAIT;
+        self.idle_since = None;
+        true
+    }
+
+    /// Marks the transaction finished. False when it was already.
+    fn finish(&mut self) -> bool {
+        if self.finished {
+            return false;
+        }
+        self.finished = true;
+        self.status = status::FINISHED;
+        self.idle_since = Some(Instant::now());
+        true
+    }
+
+    /// Whether the transaction has been idle too long at `now` to be kept.
+    fn is_expired(&self, now: Instant) -> bool {
+        self.idle_since.is_some_and(|since| {
+            now.saturating_duration_since(since).as_secs()
+                > TRANSACTION_IDLE_TIMEOUT_SECS
+        })
+    }
+
+    /// What clients follow while the transaction runs.
+    fn visible(&self) -> VisibleState {
+        VisibleState {
+            role: self.role,
+            status: self.status,
+            percentage: self.percentage,
+            last_package: self.last_package.clone(),
+            allow_cancel: self.can_cancel()
+        }
+    }
+}
+
+/// The properties of a transaction that change while it runs. Clients learn
+/// of a change from `PropertiesChanged`; they do not poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisibleState {
+    /// The `Role` property.
+    role: u32,
+    /// The `Status` property.
+    status: u32,
+    /// The `Percentage` property.
+    percentage: u32,
+    /// The `LastPackage` property.
+    last_package: String,
+    /// The `AllowCancel` property.
+    allow_cancel: bool
+}
+
+/// The properties that differ between `before` and `after`, with their new
+/// values.
+fn changed_properties(
+    before: &VisibleState,
+    after: &VisibleState
+) -> HashMap<&'static str, OwnedVariant> {
+    let mut changed = HashMap::new();
+    if before.role != after.role {
+        changed.insert("Role", OwnedVariant::from(after.role));
+    }
+    if before.status != after.status {
+        changed.insert("Status", OwnedVariant::from(after.status));
+    }
+    if before.percentage != after.percentage {
+        changed.insert("Percentage", OwnedVariant::from(after.percentage));
+    }
+    if before.last_package != after.last_package {
+        changed.insert("LastPackage", owned_str(&after.last_package));
+    }
+    if before.allow_cancel != after.allow_cancel {
+        changed.insert("AllowCancel", OwnedVariant::from(after.allow_cancel));
+    }
+    changed
 }
 
 /// The error a transaction cancelled before it changed anything fails with.
@@ -648,7 +791,10 @@ struct Reporter {
     /// Object path signals are emitted from.
     path: Arc<str>,
     /// Shared transaction state.
-    state: Arc<Mutex<TransactionState>>
+    state: Arc<Mutex<TransactionState>>,
+    /// The names of the signals sent, for the tests, which have no bus.
+    #[cfg(test)]
+    sent: Arc<Mutex<Vec<String>>>
 }
 
 impl Reporter {
@@ -656,8 +802,53 @@ impl Reporter {
     fn new(path: &str, state: Arc<Mutex<TransactionState>>) -> Self {
         Self {
             path: Arc::from(path),
-            state
+            state,
+            #[cfg(test)]
+            sent: Arc::default()
         }
+    }
+
+    /// Changes the state with `apply` and tells the client which properties
+    /// that changed, after the state's lock is released. `None` when the
+    /// state cannot be locked.
+    fn change<T>(
+        &self,
+        apply: impl FnOnce(&mut TransactionState) -> T
+    ) -> Option<T> {
+        let (outcome, changed) = {
+            let mut state = self.state.lock().ok()?;
+            let before = state.visible();
+            let outcome = apply(&mut state);
+            (outcome, changed_properties(&before, &state.visible()))
+        };
+        if !changed.is_empty() {
+            let _ = self.emit(
+                properties_interface(),
+                "PropertiesChanged",
+                &(IFACE_TRANSACTION, changed, Vec::<&str>::new())
+            );
+        }
+        Some(outcome)
+    }
+
+    /// Emits the root object's `signal` (one without arguments), which tells
+    /// every client that what it shows may be out of date.
+    fn announce(&self, signal: &str) {
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push(signal.to_string());
+        }
+        let Ok(conn) = dbus_connection() else {
+            return;
+        };
+        let Ok(emitter) = SignalEmitter::new(&conn, ROOT_PATH) else {
+            return;
+        };
+        let _ = async_io::block_on(emitter.emit::<_, _, _>(
+            root_interface(),
+            signal,
+            &()
+        ));
     }
 
     /// Emits a signal on the transaction interface.
@@ -674,20 +865,37 @@ impl Reporter {
     where
         B: serde::ser::Serialize + zbus::zvariant::DynamicType
     {
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push(signal.to_string());
+        }
         let conn = dbus_connection()?;
         let emitter = SignalEmitter::new(&conn, self.path.as_ref())
             .with_context(|| {
                 format!("Failed to build a signal emitter for {}", self.path)
             })?;
 
-        // Emission is async in zbus. This runs on a worker thread this module
-        // spawned, never on the object server's own thread, so blocking on the
-        // runtime here cannot deadlock against it.
+        // Emission is async in zbus, but it only writes to the connection: it
+        // waits for no lock of the object server.
         let result = async_io::block_on(
             emitter.emit::<_, _, _>(interface, signal, body)
         );
         let _ = result;
         Ok(())
+    }
+
+    /// Tells that the package `id` is in the state `info`, and that `status`
+    /// is what happens to it.
+    fn package_is(&self, id: &str, info: u32, status: u32) {
+        let _ = self.change(|state| {
+            state.last_package = id.to_string();
+            if !state.packages.iter().any(|p| p == id) {
+                state.packages.push(id.to_string());
+            }
+        });
+        self.packages(vec![(info, id.to_string(), String::new())]);
+        let percentage = if info == info::FINISHED { 100 } else { 0 };
+        self.item_progress(id, status, percentage);
     }
 
     /// Emits a `Packages` signal.
@@ -712,11 +920,10 @@ impl Reporter {
             &(restart_type, package_id)
         );
     }
+
     /// Updates the in-memory status and mirrors it to the client.
     fn set_status(&self, new_status: u32) {
-        if let Ok(mut state) = self.state.lock() {
-            state.status = new_status;
-        }
+        let _ = self.change(|state| state.status = new_status);
     }
 
     /// Advances progress without ever reporting a false completion.
@@ -725,33 +932,39 @@ impl Reporter {
     /// may hide its progress UI and then show nothing while the transaction is
     /// still running.
     fn set_percentage(&self, percentage: u32) {
-        if let Ok(mut state) = self.state.lock() {
-            state.percentage = percentage.min(99);
-        }
+        let _ = self.change(|state| state.percentage = percentage.min(99));
     }
 
-    /// Records a package as touched and reports it.
+    /// Records a package as touched and reports it. Only by a full id: the
+    /// client libraries reject anything else (a bare name a client sent, a
+    /// file).
     fn touch(&self, package_id: &str, info: u32) {
-        if let Ok(mut state) = self.state.lock() {
+        let package_id = package_id.trim();
+        if package_id.split(';').count() != 4 {
+            return;
+        }
+        let _ = self.change(|state| {
             state.last_package = package_id.to_string();
             if !state.packages.iter().any(|p| p == package_id) {
                 state.packages.push(package_id.to_string());
             }
-        }
+        });
         self.packages(vec![(info, package_id.to_string(), String::new())]);
         self.item_progress(package_id, status::RUNNING, 0);
     }
 
     /// Emits `ErrorCode` and `Finished(failed)`.
     fn fail(&self, code: u32, details: String) {
-        if let Ok(mut state) = self.state.lock() {
-            if state.finished {
-                return;
+        let first = self.change(|state| {
+            if !state.finish() {
+                return false;
             }
-            state.finished = true;
-            state.status = status::FINISHED;
             state.percentage = 100;
             state.error = Some((code, details.clone()));
+            true
+        });
+        if first != Some(true) {
+            return;
         }
 
         let _ =
@@ -766,20 +979,14 @@ impl Reporter {
 
     /// Emits `Finished(success)` exactly once.
     fn succeed(&self) {
-        let already = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
-            if state.finished {
-                return;
+        let first = self.change(|state| {
+            if !state.finish() {
+                return false;
             }
-            state.finished = true;
-            state.status = status::FINISHED;
             state.percentage = 100;
-            false
-        };
-
-        if already {
+            true
+        });
+        if first != Some(true) {
             return;
         }
 
@@ -803,20 +1010,6 @@ impl Reporter {
     fn cancel_requested(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.cancel_requested)
     }
-
-    /// Returns the properties a client polls while work runs.
-    fn properties(&self) -> (u32, u32, String, u32, bool) {
-        let Ok(state) = self.state.lock() else {
-            return (0, 0, String::new(), 0, false);
-        };
-        (
-            state.role,
-            state.status,
-            state.last_package.clone(),
-            state.percentage,
-            state.cancel_requested
-        )
-    }
 }
 
 /// The root interface name, for signal emission.
@@ -837,6 +1030,14 @@ fn transaction_interface() -> zbus::names::InterfaceName<'static> {
         .expect("the transaction interface name is a valid D-Bus name")
 }
 
+/// The standard properties interface, whose `PropertiesChanged` tells clients
+/// about a transaction's progress.
+fn properties_interface() -> zbus::names::InterfaceName<'static> {
+    "org.freedesktop.DBus.Properties"
+        .try_into()
+        .expect("the properties interface name is a valid D-Bus name")
+}
+
 /// Converts a string into an `OwnedVariant` for a `a{sv}` dictionary.
 ///
 /// `zvariant` only implements `From<&str>` for the borrowed `Value`, so the
@@ -846,24 +1047,23 @@ fn owned_str(value: &str) -> OwnedVariant {
     OwnedVariant::from(zbus::Str::from(value))
 }
 
-/// One record of the `UpdateDetails` signal.
-///
-/// The field order and types are fixed by the `PackageKit` specification. Zoi
-/// does not populate this signal: update severity is instead carried on the
-/// `Packages` signal's `info` field, which is where frontends read it from.
+/// One record of the `UpdateDetails` signal: `(sasasasasasussuss)`, fixed by
+/// the `PackageKit` specification. In order: the package id, the ids it
+/// updates, the ids it makes obsolete, the URLs of its vendor, of bug reports
+/// and of vulnerabilities, the restart it needs, what it changes, its
+/// changelog, its stability, and when it was issued and updated.
 type UpdateDetail = (
     String,
-    String,
-    String,
-    String,
-    String,
-    String,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    u32,
     String,
     String,
     u32,
-    u32,
     String,
-    u32,
     String
 );
 
@@ -916,9 +1116,39 @@ fn installed_id(manifest: &zoi_core::types::InstallManifest) -> String {
     )
 }
 
-/// The id of a registry package (or sub-package) at `version`.
+/// The id of a registry package (or sub-package, see
+/// [`available_packages`]) at `version`.
 fn available_id(pkg: &zoi_core::types::Package, version: &str) -> String {
-    package_id(&pkg.name, pkg.sub_package.as_deref(), version, &pkg.repo)
+    package_id(
+        &pkg.name,
+        pkg.sub_package.as_deref(),
+        version,
+        &repository_data(pkg.registry_handle.as_deref(), &pkg.repo)
+    )
+}
+
+/// The `data` of the id of an available package: its repository, and for one
+/// of an added registry (`added`) that registry too, as in a Zoi source
+/// (`#handle@repo`), or the id would name a package of the default registry.
+fn repository_data(added: Option<&str>, repo: &str) -> String {
+    added.map_or_else(|| repo.to_string(), |handle| format!("#{handle}@{repo}"))
+}
+
+/// The handle of the default registry, when there is one.
+fn default_registry_handle() -> Option<String> {
+    zoi_core::config::read_config()
+        .ok()?
+        .default_registry
+        .map(|r| r.handle)
+        .filter(|h| !h.is_empty())
+}
+
+/// `handle` when it names a registry other than the `default` one.
+fn added_registry<'a>(
+    handle: &'a str,
+    default: Option<&str>
+) -> Option<&'a str> {
+    (!handle.is_empty() && default != Some(handle)).then_some(handle)
 }
 
 /// Whether `repo` (`main`, or a nested `main/gnome`) is one of the
@@ -932,9 +1162,18 @@ fn repo_is_active(repo: &str, active: &[String]) -> bool {
     })
 }
 
-/// The packages the default registry offers in its active repositories,
-/// as the last sync indexed them: one entry per package, and one per
-/// sub-package of a split package (with `sub_package` set).
+/// Whether the registry `handle` was synced. Opening the index of one that
+/// was not would create it.
+fn has_index(handle: &str) -> bool {
+    !handle.is_empty()
+        && zoi_db::get_db_path(handle).is_ok_and(|path| path.is_file())
+}
+
+/// The packages the registries offer, as the last sync indexed them: one
+/// entry per package, and one per sub-package of a split package (with
+/// `sub_package` set). First those of the default registry in its active
+/// repositories, then every one of the added registries, which are the only
+/// ones with a `registry_handle`.
 ///
 /// Read from the registry's index rather than by evaluating every recipe,
 /// so a frontend resolving hundreds of catalog components at start-up is
@@ -944,23 +1183,32 @@ fn available_packages() -> Vec<zoi_core::types::Package> {
     let Ok(config) = zoi_core::config::read_config() else {
         return Vec::new();
     };
-    let Some(handle) = config
-        .default_registry
-        .as_ref()
-        .map(|r| r.handle.clone())
-        .filter(|h| !h.is_empty())
-    else {
-        return Vec::new();
+    let offered = |handle: &str| {
+        if has_index(handle) {
+            zoi_db::list_all_packages(handle).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
     };
-    zoi_db::list_all_packages(&handle)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| repo_is_active(&p.repo, &config.repos))
-        .map(|mut p| {
-            p.registry_handle.get_or_insert_with(|| handle.clone());
+    let mut packages = Vec::new();
+    if let Some(registry) = &config.default_registry {
+        packages.extend(
+            offered(&registry.handle)
+                .into_iter()
+                .filter(|p| repo_is_active(&p.repo, &config.repos))
+                .map(|mut p| {
+                    p.registry_handle = None;
+                    p
+                })
+        );
+    }
+    for registry in &config.added_registries {
+        packages.extend(offered(&registry.handle).into_iter().map(|mut p| {
+            p.registry_handle = Some(registry.handle.clone());
             p
-        })
-        .collect()
+        }));
+    }
+    packages
 }
 
 /// Returns a registry package's version, falling back when it is unresolved.
@@ -987,7 +1235,10 @@ struct PkId {
     /// Version, when the id has one.
     version: Option<String>,
     /// Repository (`core`, `main`, ...), when the id has one.
-    repo: Option<String>
+    repo: Option<String>,
+    /// The handle of the added registry the repository is in, when the id
+    /// names one (see [`repository_data`]).
+    registry: Option<String>
 }
 
 impl PkId {
@@ -1000,7 +1251,8 @@ impl PkId {
                 name: trimmed.to_string(),
                 sub: None,
                 version: None,
-                repo: None
+                repo: None,
+                registry: None
             };
         }
         let mut parts = trimmed.split(';');
@@ -1028,6 +1280,16 @@ impl PkId {
             .filter(|r| {
                 !r.is_empty() && !matches!(r.as_str(), "installed" | "local")
             });
+        let (registry, repo) = match repo
+            .as_deref()
+            .and_then(|r| r.strip_prefix('#'))
+            .and_then(|r| r.split_once('@'))
+        {
+            Some((registry, inside)) => {
+                (Some(registry.to_string()), Some(inside.to_string()))
+            }
+            None => (None, repo)
+        };
         // `name:sub`, unless the name is a Zoi source, whose own syntax
         // the resolver reads.
         let is_source = full_name.contains(['@', '/', '#']);
@@ -1043,17 +1305,23 @@ impl PkId {
             name,
             sub,
             version,
-            repo
+            repo,
+            registry
         }
     }
 
     /// The Zoi source installing (or removing) exactly this package:
-    /// `@repo/name:sub@version` with the parts the id has.
+    /// `#handle@repo/name:sub@version` with the parts the id has.
     fn source(&self) -> String {
         let name = pk_name(&self.name, self.sub.as_deref());
         let mut source = match &self.repo {
             Some(repo) if !self.name.starts_with('@') => {
-                format!("@{repo}/{name}")
+                let registry = self
+                    .registry
+                    .as_ref()
+                    .map(|handle| format!("#{handle}"))
+                    .unwrap_or_default();
+                format!("{registry}@{repo}/{name}")
             }
             _ => name
         };
@@ -1074,6 +1342,10 @@ impl PkId {
                 .is_none_or(|s| manifest.sub_package.as_ref() == Some(s))
             && self.version.as_ref().is_none_or(|v| *v == manifest.version)
             && self.repo.as_ref().is_none_or(|r| *r == manifest.repo)
+            && self
+                .registry
+                .as_ref()
+                .is_none_or(|r| *r == manifest.registry_handle)
     }
 
     /// Whether a registry package (or sub-package, see
@@ -1082,6 +1354,7 @@ impl PkId {
         pkg.name == self.name
             && pkg.sub_package == self.sub
             && self.repo.as_ref().is_none_or(|r| *r == pkg.repo)
+            && (self.registry.is_none() || self.registry == pkg.registry_handle)
             && self
                 .version
                 .as_ref()
@@ -1101,9 +1374,85 @@ impl PkId {
     }
 }
 
-/// The Zoi sources for the ids a client sent, validated.
+/// The Zoi sources for the ids a client sent.
 fn sources_from_ids(ids: &[String]) -> Vec<String> {
     ids.iter().map(|id| PkId::parse(id).source()).collect()
+}
+
+/// The Zoi sources that update the packages of `ids`, whatever version the
+/// ids name.
+fn update_sources(ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .map(|id| {
+            PkId {
+                version: None,
+                ..PkId::parse(id)
+            }
+            .source()
+        })
+        .collect()
+}
+
+/// Whether `source` can only name a package of a registry:
+/// `#handle@repo/name:sub@version`, with the parts it has.
+///
+/// `zoi` also takes recipes, archives and Git repositories by path and URL.
+/// Those are for `InstallFiles`: evaluating what the caller wrote is more
+/// than installing or updating a registry's package, and simulating asks for
+/// no authorization at all.
+fn is_registry_source(source: &str) -> bool {
+    /// A name as registries, repositories and packages have them.
+    fn plain(part: &str) -> bool {
+        !part.is_empty()
+            && !part.starts_with(['.', '-'])
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._+-".contains(c))
+    }
+    /// Whether `zoi` takes what ends like this for a file.
+    fn is_file(part: &str) -> bool {
+        let part = part.to_lowercase();
+        [
+            ".pkg.lua",
+            ".manifest.yaml",
+            ".manifest.json",
+            ".zpa",
+            ".zsa"
+        ]
+        .iter()
+        .any(|extension| part.ends_with(extension))
+    }
+
+    let (handle, in_repo, rest) = if let Some(rest) = source.strip_prefix('#') {
+        let Some((handle, rest)) = rest.split_once('@') else {
+            return false;
+        };
+        (Some(handle), true, rest)
+    } else if let Some(rest) = source.strip_prefix('@') {
+        (None, true, rest)
+    } else {
+        (None, false, source)
+    };
+    let (path, version) = match rest.split_once('@') {
+        Some((path, version)) => (path, Some(version)),
+        None => (rest, None)
+    };
+    let (repo, name) = match path.rsplit_once('/') {
+        Some((repo, name)) => (Some(repo), name),
+        None => (None, path)
+    };
+    let (name, sub) = match name.split_once(':') {
+        Some((name, sub)) => (name, Some(sub)),
+        None => (name, None)
+    };
+    handle.is_none_or(plain)
+        && repo.is_some() == in_repo
+        && repo.is_none_or(|repo| repo.split('/').all(plain))
+        && plain(name)
+        && sub.is_none_or(plain)
+        && version
+            .is_none_or(|v| !v.is_empty() && !v.contains(['/', '\\', '\0']))
+        && !source.split(['@', ':', '/']).any(is_file)
 }
 
 /// Whether `filter` lets through a package that is (`installed`) or is not
@@ -1116,41 +1465,55 @@ fn filter_allows(filter: u64, installed: bool) -> bool {
     !(filter_wants_available(filter) && installed)
 }
 
-/// Maps the worst advisory affecting a version onto a `PkInfoEnum` value.
+/// The advisories that affect the installed build `manifest`: what an update
+/// of it fixes.
+fn advisories_affecting(
+    manifest: &zoi_core::types::InstallManifest
+) -> Vec<zoi_core::types::Advisory> {
+    let mut advisories = zoi_db::get_advisories_for_package_in_repo(
+        &manifest.registry_handle,
+        Some(&manifest.repo),
+        &manifest.name,
+        manifest.sub_package.as_deref()
+    )
+    .unwrap_or_default();
+    advisories.retain(|advisory| affects(advisory, manifest));
+    advisories
+}
+
+/// Whether `advisory` affects the build `manifest`. One whose range cannot
+/// be read is taken to.
+fn affects(
+    advisory: &zoi_core::types::Advisory,
+    manifest: &zoi_core::types::InstallManifest
+) -> bool {
+    zoi_core::version::version_in_range(
+        &advisory.affected_range,
+        zoi_core::version::FullVersion::new(
+            manifest.epoch,
+            &manifest.version,
+            &manifest.revision
+        )
+    )
+    .unwrap_or(true)
+}
+
+/// Maps the worst of `advisories` onto a `PkInfoEnum` value.
 ///
 /// This is what lets a desktop frontend sort updates by importance the way
 /// GNOME Software does, instead of showing a flat list. Zoi already tracks
 /// advisories per package, so the information is available and using it is
 /// strictly better than assuming every update is routine.
 ///
-/// Returns `None` when the installed version is not affected by any advisory.
+/// Returns `None` when there are none.
 fn update_info_from_advisories(
-    registry_handle: &str,
-    package: &str,
-    sub_package: Option<&str>,
-    installed_version: &str
+    advisories: &[zoi_core::types::Advisory]
 ) -> Option<u32> {
     use zoi_core::types::Severity;
-
-    let advisories = zoi_db::get_advisories_for_package(
-        registry_handle,
-        package,
-        sub_package
-    )
-    .unwrap_or_default();
 
     let mut worst: Option<(u32, Severity)> = None;
 
     for advisory in advisories {
-        // An advisory that names a fix in the currently installed version does
-        // not apply; a newer release is needed, which is exactly the situation
-        // where the frontend should say "security update available".
-        if let Some(fixed_in) = advisory.fixed_in.as_deref()
-            && fixed_in == installed_version
-        {
-            continue;
-        }
-
         let info = match advisory.severity {
             Severity::Critical => info::CRITICAL,
             Severity::High => info::SECURITY,
@@ -1303,88 +1666,314 @@ fn validate_file_paths(paths: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Runs `zoi` with a prepared argument vector, streaming its output and
-/// mapping failure to an error.
+/// Whether `zoi <argv>` installs, updates or removes packages, rather than
+/// only fetching something.
+fn changes_packages(argv: &[String]) -> bool {
+    argv.first().is_some_and(|command| {
+        matches!(command.as_str(), "install" | "uninstall" | "update")
+    }) && !argv.iter().any(|arg| arg == "--download-only")
+}
+
+/// Asks logind not to shut down or suspend the machine until what this
+/// returns is dropped: a package transaction cut short can leave a system
+/// that does not boot. `None` when logind does not answer, which does not
+/// keep the change from being made.
+fn hold_off_shutdown() -> Option<zbus::OwnedFd> {
+    let conn = dbus_connection().ok()?;
+    let held = async_io::block_on(async {
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "Inhibit",
+                &(
+                    "shutdown:sleep:idle",
+                    "Zoi",
+                    "Software is being installed or removed",
+                    "block"
+                )
+            )
+            .await?;
+        let body = reply.body();
+        let held: zbus::OwnedFd = body.deserialize()?;
+        Ok::<_, zbus::Error>(held)
+    });
+    held.inspect_err(|e| {
+        eprintln!(
+            "Warning: cannot hold off a shutdown while packages change: {e}"
+        );
+    })
+    .ok()
+}
+
+/// Runs `zoi` with a prepared argument vector, following what it tells about
+/// itself (`--progress-fd`) and mapping failure to an error. While it changes
+/// packages, the machine is kept from shutting down (see
+/// [`hold_off_shutdown`]). `Cancel` reaches it while it runs, as long as it
+/// can be stopped without leaving something half done.
 ///
 /// Both pipes are drained while the child runs. Reading only one would let the
 /// other fill its pipe buffer and block the child forever, which with a chatty
 /// `zoi update` is a matter of when, not if.
 fn run_zoi(argv: &[String], reporter: &Reporter) -> Result<()> {
+    run_zoi_with(argv, None, reporter)
+}
+
+/// [`run_zoi`] with the registries in the directory `registries` instead of
+/// the synced ones, if one is given.
+fn run_zoi_with(
+    argv: &[String],
+    registries: Option<&std::path::Path>,
+    reporter: &Reporter
+) -> Result<()> {
     use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Command, Stdio};
 
-    // The last point a cancellation is honoured: once `zoi` runs it is
-    // changing the system, and stopping it halfway would be worse than
-    // letting it finish. `Cancel` refuses from here on.
-    {
-        let mut state = reporter
-            .state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("transaction state is poisoned"))?;
-        if state.cancel_requested {
-            return Err(cancelled());
-        }
-        state.mutating = true;
-        state.committed = true;
+    let goes_on = reporter
+        .change(|state| {
+            if state.cancel_requested {
+                return false;
+            }
+            state.mutating = true;
+            state.percentage = PERCENTAGE_UNKNOWN;
+            true
+        })
+        .context("transaction state is poisoned")?;
+    if !goes_on {
+        return Err(cancelled());
     }
+    let _awake = changes_packages(argv).then(hold_off_shutdown).flatten();
 
     let mut cmd = Command::new("zoi");
-    cmd.args(argv);
+    // Its messages go to standard error then, the progress to the pipe.
+    cmd.args(["--progress-fd", "1"]).args(argv);
+    if let Some(registries) = registries {
+        cmd.env("ZOI_DB_DIR", registries);
+    }
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
+    let (mut child, _program) = crate::ending::Program::start(&mut cmd)
         .with_context(|| format!("Failed to run 'zoi {}'", argv.join(" ")))?;
+    let _ = reporter.change(|state| {
+        state.running = i32::try_from(child.id()).ok();
+        if state.cancel_requested {
+            // Asked while it was being started.
+            state.stop_running();
+        }
+    });
 
-    // stdout is drained on its own thread so stderr can be read here.
-    let stdout_drain = child.stdout.take().map(|stdout| {
+    // stderr is drained on its own thread so stdout can be read here.
+    let messages = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
             let mut captured = String::new();
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                println!("{}", line.dimmed());
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("{}", line.dimmed());
                 captured.push_str(&line);
                 captured.push('\n');
             }
             captured
         })
     });
-
-    // Progress is inferred from the lines printed on stderr.
-    let mut captured = String::new();
-    if let Some(stderr) = child.stderr.take() {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            eprintln!("{}", line.dimmed());
-            captured.push_str(&line);
-            captured.push('\n');
-            reporter.set_percentage(reporter.properties().3.saturating_add(2));
-        }
-    }
-
+    let doing = argv.first().map_or("", String::as_str);
+    let outcome = child
+        .stdout
+        .take()
+        .and_then(|stdout| follow(BufReader::new(stdout), doing, reporter));
+    // Its process ID is another program's once it was waited for.
+    let _ = reporter.change(|state| {
+        state.running = None;
+        state.committed = true;
+    });
     let status = child.wait().context("Failed to wait for 'zoi'")?;
-    let stdout_text = stdout_drain
+    // What this process remembers of the store and the registries is from
+    // before.
+    zoi_core::utils::invalidate_run_caches();
+    let captured = messages
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
 
-    if !status.success() {
-        // Classify the failure so a frontend can show something more useful
-        // than "transaction failed". The text is matched because `zoi`
-        // reports the specifics as text and there is no machine-readable
-        // status to read. stderr is checked first, as that is where errors
-        // go.
-        let code = match classify_failure(&captured) {
-            error_code::TRANSACTION_ERROR => classify_failure(&stdout_text),
-            code => code
-        };
-        let message = if captured.trim().is_empty() {
-            stdout_text.trim().to_string()
-        } else {
-            captured.trim().to_string()
-        };
-        return Err(PkError { code, message }.into());
+    if status.success() {
+        return Ok(());
     }
+    let terminated = nix::sys::signal::Signal::SIGTERM as i32;
+    if outcome.is_none() && status.signal() == Some(terminated) {
+        // It only lets itself be ended like this before it changes anything.
+        return Err(cancelled());
+    }
+    if changes_packages(argv)
+        && outcome.as_ref().is_none_or(|o| o.changed != Changed::No)
+    {
+        invalidate_offline_update();
+        announce_changed_packages(reporter);
+    }
+    let (code, message) =
+        outcome.map_or((Code::Failed, None), |o| (o.code, o.message));
+    // What `zoi` has no code for may still be told by its text.
+    let code =
+        failure_code(code).unwrap_or_else(|| classify_failure(&captured));
+    let message = message.unwrap_or_else(|| captured.trim().to_string());
+    Err(PkError { code, message }.into())
+}
 
-    Ok(())
+/// The percentage that says that it is not known, as the specification has
+/// it.
+const PERCENTAGE_UNKNOWN: u32 = 101;
+
+/// How `zoi` says it ended.
+#[derive(Debug, PartialEq, Eq)]
+struct Outcome {
+    /// Whether packages changed.
+    changed: Changed,
+    /// Why it failed.
+    code: Code,
+    /// The same, for people.
+    message: Option<String>
+}
+
+/// Tells the client what the running `zoi <doing>` writes to `output`, line by
+/// line, until it ends. Returns how it says it ended; `None` when it does
+/// not, as it was ended.
+fn follow(
+    output: impl std::io::BufRead,
+    doing: &str,
+    reporter: &Reporter
+) -> Option<Outcome> {
+    let default_registry = default_registry_handle();
+    let mut outcome = None;
+    for line in output.lines().map_while(Result::ok) {
+        let Some(line) = Line::parse(&line) else {
+            continue;
+        };
+        if let Some(percent) = line.percent {
+            reporter.set_percentage(u32::from(percent));
+        }
+        match line.event {
+            // It goes on as another process.
+            Event::Start { .. } => outcome = None,
+            Event::Phase { phase, cancel } => {
+                let _ = reporter.change(|state| {
+                    state.committed =
+                        !matches!(cancel, Cancel::Now | Cancel::Undo);
+                    if !state.cancel_requested {
+                        state.status = phase_status(phase, doing);
+                    }
+                });
+            }
+            Event::Package {
+                package,
+                version,
+                state,
+                ..
+            } => {
+                let Some((info, status)) = package_state(state, doing) else {
+                    continue;
+                };
+                let removed = doing == "uninstall";
+                let default = default_registry.as_deref();
+                if let Some(id) = told_id(&package, &version, removed, default)
+                {
+                    reporter.package_is(&id, info, status);
+                }
+            }
+            Event::End {
+                changed,
+                code,
+                message,
+                ..
+            } => {
+                outcome = Some(Outcome {
+                    changed,
+                    code: code.unwrap_or(Code::Failed),
+                    message
+                });
+            }
+            _ => {}
+        }
+    }
+    outcome
+}
+
+/// The `PkStatusEnum` value for the `phase` of `zoi <doing>`.
+fn phase_status(phase: Phase, doing: &str) -> u32 {
+    match phase {
+        Phase::Sync => status::REFRESH_CACHE,
+        Phase::Resolve => status::DEP_RESOLVE,
+        Phase::Download => status::DOWNLOAD,
+        Phase::Verify => status::SIG_CHECK,
+        Phase::Change => match doing {
+            "uninstall" => status::REMOVE,
+            "update" => status::UPDATE,
+            _ => status::INSTALL
+        },
+        Phase::Undo | Phase::Finish => status::CLEANUP,
+        Phase::Other => status::RUNNING
+    }
+}
+
+/// The `PkInfoEnum` and `PkStatusEnum` values for a package `zoi <doing>`
+/// tells is in `state`; `None` when there is nothing to tell a client.
+fn package_state(state: State, doing: &str) -> Option<(u32, u32)> {
+    match state {
+        State::Download => Some((info::DOWNLOADING, status::DOWNLOAD)),
+        State::Install if doing == "update" => {
+            Some((info::UPDATING, status::UPDATE))
+        }
+        State::Install => Some((info::INSTALLING, status::INSTALL)),
+        State::Remove => Some((info::REMOVING, status::REMOVE)),
+        State::Done => Some((info::FINISHED, status::FINISHED)),
+        State::Ready | State::Failed | State::Other => None
+    }
+}
+
+/// The id of the `package` that `zoi` names as a source
+/// (`#handle@repo/name:sub`), at its full `version`: an installed one's when
+/// it is `removed`, else an available one's.
+fn told_id(
+    package: &str,
+    version: &str,
+    removed: bool,
+    default_registry: Option<&str>
+) -> Option<String> {
+    let (handle, path) = package.strip_prefix('#')?.split_once('@')?;
+    let (repo, name) = path.rsplit_once('/')?;
+    let (name, sub) = match name.split_once(':') {
+        Some((name, sub)) => (name, Some(sub)),
+        None => (name, None)
+    };
+    let (_, version) = zoi_core::version::split_epoch(version);
+    let (version, _) = zoi_core::version::split_revision(version);
+    let data = if removed {
+        installed_data(repo)
+    } else {
+        let added = (default_registry != Some(handle)).then_some(handle);
+        repository_data(added, repo)
+    };
+    Some(package_id(name, sub, version, &data))
+}
+
+/// The `PkErrorEnum` value for why `zoi` failed; `None` when it does not know
+/// itself.
+fn failure_code(code: Code) -> Option<u32> {
+    Some(match code {
+        Code::Cancelled => error_code::TRANSACTION_CANCELLED,
+        Code::Offline => error_code::NO_NETWORK,
+        Code::Download | Code::NotPublished => {
+            error_code::PACKAGE_DOWNLOAD_FAILED
+        }
+        Code::Verification => error_code::GPG_FAILURE,
+        Code::NotFound => error_code::PACKAGE_NOT_FOUND,
+        Code::NotInstalled => error_code::PACKAGE_NOT_INSTALLED,
+        Code::Dependencies => error_code::DEP_RESOLUTION_FAILED,
+        Code::Conflict => error_code::PACKAGE_CONFLICTS,
+        Code::FileConflict => error_code::FILE_CONFLICTS,
+        Code::NoSpace => error_code::NO_SPACE_ON_DEVICE,
+        Code::Permission => error_code::NOT_AUTHORIZED,
+        Code::Busy => error_code::CANNOT_GET_LOCK,
+        Code::Failed => return None
+    })
 }
 
 /// A failure carrying the `PackageKit` error code that describes it.
@@ -1408,7 +1997,8 @@ impl std::fmt::Display for PkError {
 
 impl std::error::Error for PkError {}
 
-/// Maps `zoi`'s stderr onto the closest `PkErrorEnum` value.
+/// Maps `zoi`'s messages onto the closest `PkErrorEnum` value, for failures
+/// it has no code for ([`failure_code`]).
 ///
 /// Deliberately coarse. A wrong-but-close code makes a frontend offer the wrong
 /// remedy, so only unambiguous cases are classified and everything else falls
@@ -1448,16 +2038,27 @@ fn classify_failure(output: &str) -> u32 {
     }
 }
 
-/// Installs the given packages.
-fn do_install(packages: &[String], reporter: &Reporter) -> Result<()> {
+/// Tells every client that the installed packages, and with them the updates
+/// there are, changed.
+fn announce_changed_packages(reporter: &Reporter) {
+    reporter.announce("InstalledChanged");
+    reporter.announce("UpdatesChanged");
+}
+
+/// Installs `packages`, which a client named by `ids` (none for files).
+fn do_install(
+    packages: &[String],
+    ids: &[String],
+    reporter: &Reporter
+) -> Result<()> {
     if packages.is_empty() {
         return Ok(());
     }
     validate_package_names(packages)?;
 
     reporter.set_status(status::DOWNLOAD);
-    for pkg in packages {
-        reporter.touch(pkg, info::INSTALLING);
+    for id in ids {
+        reporter.touch(id, info::INSTALLING);
     }
 
     // What is installed is noted first, so what the install changed (a
@@ -1466,6 +2067,7 @@ fn do_install(packages: &[String], reporter: &Reporter) -> Result<()> {
     run_zoi(&zoi_argv("install", &[], packages), reporter)?;
     report_restarts(&before, reporter);
     invalidate_offline_update();
+    announce_changed_packages(reporter);
     Ok(())
 }
 
@@ -1567,21 +2169,29 @@ fn do_remove(
     }
 
     let flags: &[&str] = if autoremove { &["--recursive"] } else { &[] };
-    run_zoi(&zoi_argv("uninstall", flags, &sources), reporter)
+    run_zoi(&zoi_argv("uninstall", flags, &sources), reporter)?;
+    invalidate_offline_update();
+    announce_changed_packages(reporter);
+    Ok(())
 }
 
-/// Updates the given packages, or everything when none are named.
+/// Updates `packages`, which a client named by `ids`, or everything when
+/// none are named.
 ///
 /// An empty package list is what a "Update all" button sends, and mapping it to
 /// `zoi update --all` is what makes `update --all` the distribution upgrade
 /// path over `PackageKit` as well as from the CLI.
-fn do_update(packages: &[String], reporter: &Reporter) -> Result<()> {
+fn do_update(
+    packages: &[String],
+    ids: &[String],
+    reporter: &Reporter
+) -> Result<()> {
     let argv = if packages.is_empty() {
         zoi_argv("update", &["--all"], &[])
     } else {
         validate_package_names(packages)?;
-        for pkg in packages {
-            reporter.touch(pkg, info::UPDATING);
+        for id in ids {
+            reporter.touch(id, info::UPDATING);
         }
         zoi_argv("update", &[], packages)
     };
@@ -1591,6 +2201,7 @@ fn do_update(packages: &[String], reporter: &Reporter) -> Result<()> {
     run_zoi(&argv, reporter)?;
     report_restarts(&before, reporter);
     invalidate_offline_update();
+    announce_changed_packages(reporter);
     Ok(())
 }
 
@@ -1600,30 +2211,59 @@ fn do_update(packages: &[String], reporter: &Reporter) -> Result<()> {
 /// ([`zoi_system::offline`]), for `Offline.Trigger` to install at the next
 /// boot. `ids` are the `PackageKit` ids the desktop asked for; empty for
 /// every update.
+///
+/// The registries are copied first, and the updates resolved with the copy
+/// now and at that boot: a sync in between changes nothing about them. One
+/// update is prepared at a time, as there is one place for the copy.
 fn do_prepare_offline(ids: &[String], reporter: &Reporter) -> Result<()> {
-    let sources: Vec<String> = ids
-        .iter()
-        .map(|p| {
-            PkId {
-                version: None,
-                ..PkId::parse(p)
-            }
-            .source()
-        })
-        .collect();
+    use zoi_system::offline;
+
+    /// Held while an update is prepared.
+    static PREPARING: Mutex<()> = Mutex::new(());
+
+    let sources = update_sources(ids);
     validate_package_names(&sources)?;
+    reporter.set_status(status::WAIT);
+    let _preparing = wait_for(&PREPARING, || reporter.cancel_requested())
+        .ok_or_else(cancelled)?;
     reporter.set_status(status::DOWNLOAD);
     for id in ids {
         reporter.touch(id, info::DOWNLOADING);
     }
+    let root = std::path::Path::new("/");
+    let registries = offline::new_registries(root)?;
+    let copied = copy_what_was_read(
+        || {
+            // A sync is a process of its own.
+            zoi_core::utils::invalidate_run_caches();
+            update_candidates()
+        },
+        || {
+            let registries = offline::new_registries(root)?;
+            let synced = zoi_core::utils::get_db_root()?;
+            zoi_sync::copy_registries(&synced, &registries)
+        }
+    );
+    let updates = match copied {
+        Ok(updates) => updates,
+        Err(e) => {
+            // A full disk is not to stay full of them.
+            let _ = offline::new_registries(root);
+            return Err(
+                e.context("Failed to copy the registries for the update")
+            );
+        }
+    };
+    let all = names_every_update(ids, &updates);
     // Everything is downloaded even for a few ids: what they need comes
     // along, and the cache keeps the rest for later.
-    run_zoi(
+    let downloaded = run_zoi_with(
         &zoi_argv("update", &["--all", "--download-only"], &[]),
+        Some(&registries),
         reporter
-    )?;
+    );
     let package_ids = if ids.is_empty() {
-        update_candidates()
+        updates
             .into_iter()
             .filter(|(info, _, _)| *info != info::BLOCKED)
             .map(|(_, id, _)| id)
@@ -1631,19 +2271,28 @@ fn do_prepare_offline(ids: &[String], reporter: &Reporter) -> Result<()> {
     } else {
         ids.to_vec()
     };
-    if package_ids.is_empty() {
-        return Err(PkError {
-            code: error_code::NO_PACKAGES_TO_UPDATE,
-            message: "There are no updates to prepare.".to_string()
+    let nothing = || PkError {
+        code: error_code::NO_PACKAGES_TO_UPDATE,
+        message: "There are no updates to prepare.".to_string()
+    };
+    if let Err(e) = downloaded.and_then(|()| {
+        if package_ids.is_empty() {
+            return Err(nothing().into());
         }
-        .into());
+        Ok(())
+    }) {
+        // They are large, and of no use without the archives.
+        let _ = offline::new_registries(root);
+        return Err(e);
     }
-    zoi_system::offline::write_prepared(
-        std::path::Path::new("/"),
-        &zoi_system::offline::OfflinePlan {
+    offline::keep_registries(root)?;
+    offline::write_prepared(
+        root,
+        &offline::OfflinePlan {
             package_ids,
-            all: ids.is_empty(),
+            all,
             sources,
+            registries: true,
             prepared_at: jiff::Timestamp::now().to_string()
         }
     )?;
@@ -1651,18 +2300,80 @@ fn do_prepare_offline(ids: &[String], reporter: &Reporter) -> Result<()> {
     Ok(())
 }
 
-/// Refreshes registry metadata.
-fn do_refresh_cache(force: bool, reporter: &Reporter) -> Result<()> {
-    reporter.set_status(status::REFRESH_CACHE);
+/// Locks `mutex` once nobody else has it. `None` when `cancelled` says so
+/// before that.
+fn wait_for(
+    mutex: &Mutex<()>,
+    cancelled: impl Fn() -> bool
+) -> Option<std::sync::MutexGuard<'_, ()>> {
+    use std::sync::TryLockError;
 
-    let flags: &[&str] = if force { &["--force"] } else { &[] };
-    run_zoi(&zoi_argv("sync", flags, &[]), reporter)
+    loop {
+        if cancelled() {
+            return None;
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            // It guards files, which are made anew.
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Copies something with `copy` and returns what `read` finds in it, which
+/// reads the original: when that changed meanwhile, both are done again.
+///
+/// # Errors
+///
+/// Returns an error if copying fails, or the original keeps changing.
+fn copy_what_was_read<T: PartialEq>(
+    mut read: impl FnMut() -> T,
+    mut copy: impl FnMut() -> Result<()>
+) -> Result<T> {
+    let mut before = read();
+    for _ in 0..5 {
+        copy()?;
+        let after = read();
+        if after == before {
+            return Ok(after);
+        }
+        before = after;
+    }
+    anyhow::bail!("They keep changing; try again after the sync")
+}
+
+/// Whether `ids` are all of `updates` ([`update_candidates`]) that can be
+/// installed, or none: then everything is updated, in one transaction, rather
+/// than each package in its own.
+fn names_every_update(
+    ids: &[String],
+    updates: &[(u32, String, String)]
+) -> bool {
+    ids.is_empty()
+        || updates
+            .iter()
+            .filter(|(info, _, _)| *info != info::BLOCKED)
+            .all(|(_, id, _)| ids.contains(id))
+}
+
+/// Refreshes registry metadata.
+///
+/// Never with `--force`, whatever the client asked: that accepts a registry
+/// state older than the one there is, which is an administrator's decision,
+/// and any local user may refresh. A sync always asks the registries, so
+/// there is no cached answer to skip.
+fn do_refresh_cache(reporter: &Reporter) -> Result<()> {
+    reporter.set_status(status::REFRESH_CACHE);
+    run_zoi(&zoi_argv("sync", &[], &[]), reporter)
 }
 
 /// Installs local package files.
 fn do_install_files(paths: &[String], reporter: &Reporter) -> Result<()> {
     validate_file_paths(paths)?;
-    do_install(paths, reporter)
+    do_install(paths, &[], reporter)
 }
 
 /// The name of the Zoi package an `installed_dependencies` entry refers
@@ -1788,16 +2499,17 @@ fn simulate_install(sources: &[String], reporter: &Reporter) -> Result<()> {
     })?;
     let installed =
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
+    let default = default_registry_handle();
     let mut entries = Vec::new();
     for node in resolution.graph.nodes.values() {
         let same_package = |m: &&zoi_core::types::InstallManifest| {
             m.name == node.pkg.name && m.sub_package == node.sub_package
         };
-        if installed
-            .iter()
-            .filter(same_package)
-            .any(|m| m.version == node.version)
-        {
+        if installed.iter().filter(same_package).any(|m| {
+            m.version == node.version
+                && m.epoch == node.pkg.epoch
+                && m.revision == node.revision
+        }) {
             continue;
         }
         let info = if installed.iter().any(|m| same_package(&m)) {
@@ -1811,7 +2523,10 @@ fn simulate_install(sources: &[String], reporter: &Reporter) -> Result<()> {
                 &node.pkg.name,
                 node.sub_package.as_deref(),
                 &node.version,
-                &node.pkg.repo
+                &repository_data(
+                    added_registry(&node.registry_handle, default.as_deref()),
+                    &node.pkg.repo
+                )
             ),
             node.pkg.description.clone()
         ));
@@ -1843,6 +2558,8 @@ fn simulate_update(ids: &[String], reporter: &Reporter) -> Result<()> {
                         && w.repo.as_ref().is_none_or(|r| {
                             candidate.repo.as_ref().is_none_or(|c| c == r)
                         })
+                        && (w.registry.is_none()
+                            || w.registry == candidate.registry)
                 })
         })
         .map(|(_, id, summary)| (info::UPDATING, id, summary))
@@ -2149,6 +2866,7 @@ fn do_get_updates(filter: u64, reporter: &Reporter) -> Result<()> {
 fn update_candidates() -> Vec<(u32, String, String)> {
     let installed =
         zoi_resolver::local::get_installed_packages().unwrap_or_default();
+    let default = default_registry_handle();
     let mut entries = Vec::new();
     let mut blocked: Vec<(u32, String, String)> = Vec::new();
 
@@ -2164,22 +2882,6 @@ fn update_candidates() -> Vec<(u32, String, String)> {
                 manifest.registry_handle, manifest.repo, manifest.name
             )
         };
-
-        // A pinned package is reported as `blocked` rather than omitted. The
-        // specification reserves this for "an update exists but cannot be
-        // installed", which is exactly a pin: hiding it would make an
-        // administrator think they are up to date when they are not.
-        if zoi_core::pin::is_pinned(&source).unwrap_or(false)
-            || zoi_core::pin::is_pinned(&manifest.name).unwrap_or(false)
-        {
-            blocked.push((
-                info::BLOCKED,
-                installed_id(manifest),
-                "Pinned to this version; run 'zoi unpin' to receive updates."
-                    .to_string()
-            ));
-            continue;
-        }
 
         let Ok((new_pkg, new_version, _, _, _, _, _)) =
             zoi_resolver::resolve::resolve_package_and_version(
@@ -2211,26 +2913,40 @@ fn update_candidates() -> Vec<(u32, String, String)> {
             continue;
         }
 
-        // Severity comes from Zoi's own advisory data, so a frontend can rank
-        // a security update above a routine one.
-        let info = update_info_from_advisories(
-            &manifest.registry_handle,
+        let id = package_id(
             &manifest.name,
             manifest.sub_package.as_deref(),
-            &manifest.version
-        )
-        .unwrap_or(info::NORMAL);
-
-        entries.push((
-            info,
-            package_id(
-                &manifest.name,
-                manifest.sub_package.as_deref(),
-                &new_version,
+            &new_version,
+            &repository_data(
+                added_registry(&manifest.registry_handle, default.as_deref()),
                 &manifest.repo
-            ),
-            manifest.description.clone()
-        ));
+            )
+        );
+
+        // An update a pin holds back is reported as `blocked` rather than
+        // omitted. The specification reserves this for "an update exists but
+        // cannot be installed", which is exactly a pin: hiding it would make
+        // an administrator think they are up to date when they are not.
+        if zoi_core::pin::is_pinned(&source).unwrap_or(false)
+            || zoi_core::pin::is_pinned(&manifest.name).unwrap_or(false)
+        {
+            blocked.push((
+                info::BLOCKED,
+                id,
+                format!(
+                    "Pinned to {}; run 'zoi unpin' to receive updates.",
+                    manifest.version
+                )
+            ));
+            continue;
+        }
+
+        // Severity comes from Zoi's own advisory data, so a frontend can rank
+        // a security update above a routine one.
+        let info = update_info_from_advisories(&advisories_affecting(manifest))
+            .unwrap_or(info::NORMAL);
+
+        entries.push((info, id, manifest.description.clone()));
     }
 
     // Blocked entries come last so a frontend's "important" filter keeps them
@@ -2239,11 +2955,8 @@ fn update_candidates() -> Vec<(u32, String, String)> {
     entries
 }
 
-/// Answers `GetDetails`, emitting one `Details` signal per package.
-///
-/// The emitted dictionary always carries every documented key. A frontend
-/// renders its panel straight from this map, and a missing key leaves a blank
-/// field with no indication that anything went wrong.
+/// Answers `GetDetails`, emitting one `Details` signal per package (see
+/// [`package_details`]).
 fn do_get_details(package_ids: &[String], reporter: &Reporter) -> Result<()> {
     reporter.set_status(status::QUERY);
 
@@ -2252,79 +2965,170 @@ fn do_get_details(package_ids: &[String], reporter: &Reporter) -> Result<()> {
     let available = available_packages();
 
     for raw in package_ids {
-        let wanted = PkId::parse(raw);
-        let id = raw.trim().to_string();
-
-        let mut details: HashMap<String, OwnedVariant> = HashMap::new();
-        let mut put = |k: &str, v: OwnedVariant| {
-            details.insert(k.to_string(), v);
-        };
-
-        // Defaults, so the map is always complete.
-        put("package_id", owned_str(&id));
-        put("license", owned_str(""));
-        put("group", OwnedVariant::from(info::UNKNOWN));
-        put("detail", owned_str(""));
-        put("url", owned_str(""));
-        put("size", OwnedVariant::from(0u64));
-        put("summary", owned_str(""));
-
-        // The registry metadata is consulted for every package, installed or
-        // not, because licence and homepage live there.
-        // `InstallManifest` records neither, and a licence-compliance
-        // frontend needs the licence to be right rather than merely
-        // present.
-        // The index lists no homepage: the recipe as the sync evaluated it
-        // has it.
-        let registry_entry = available
-            .iter()
-            .find(|p| {
-                PkId {
-                    version: None,
-                    ..wanted.clone()
-                }
-                .matches_available(p)
-            })
-            .cloned();
-
-        if let Some(entry) = &registry_entry {
-            put("license", owned_str(&entry.license));
-            let website = entry
-                .registry_handle
-                .as_deref()
-                .and_then(|handle| {
-                    zoi_db::get_indexed_package(
-                        handle,
-                        &entry.repo,
-                        &entry.name
-                    )
-                    .ok()
-                    .flatten()
-                })
-                .and_then(|recipe| recipe.website);
-            put("url", owned_str(website.as_deref().unwrap_or("")));
-        }
-
-        if let Some(manifest) = installed.iter().find(|m| wanted.matches(m)) {
-            put("package_id", owned_str(&installed_id(manifest)));
-            put("summary", owned_str(&manifest.description));
-            put("detail", owned_str(&manifest.description));
-            put(
-                "size",
-                OwnedVariant::from(manifest.installed_size.unwrap_or(0))
-            );
-        } else if let Some(pkg) = registry_entry
-            && let Some(version) = package_version(&pkg)
-        {
-            put("package_id", owned_str(&available_id(&pkg, version)));
-            put("summary", owned_str(&pkg.description));
-            put("detail", owned_str(&pkg.description));
-        }
-
+        let details = package_details(raw, &installed, &available);
         let _ = reporter.emit(transaction_interface(), "Details", &details);
     }
 
     Ok(())
+}
+
+/// The homepage of the registry package `entry`, from the recipe as the sync
+/// evaluated it: the index lists none.
+fn homepage(entry: &zoi_core::types::Package) -> Option<String> {
+    let handle = entry
+        .registry_handle
+        .clone()
+        .or_else(default_registry_handle)
+        .filter(|handle| has_index(handle))?;
+    zoi_db::get_indexed_package(&handle, &entry.repo, &entry.name)
+        .ok()
+        .flatten()?
+        .website
+}
+
+/// The registry package `wanted` names, at whatever version it has now.
+fn registry_entry<'a>(
+    wanted: &PkId,
+    available: &'a [zoi_core::types::Package]
+) -> Option<&'a zoi_core::types::Package> {
+    let any_version = PkId {
+        version: None,
+        ..wanted.clone()
+    };
+    available.iter().find(|p| any_version.matches_available(p))
+}
+
+/// The dictionary of a `Details` signal for the package `raw` names.
+///
+/// It always carries every documented key. A frontend renders its panel
+/// straight from this map, and a missing key leaves a blank field with no
+/// indication that anything went wrong. The id and the description are in it
+/// twice: the interface's documentation names them `package_id` and `detail`,
+/// `PackageKit`'s own daemon sends, and its client libraries read,
+/// `package-id` and `description`.
+fn package_details(
+    raw: &str,
+    installed: &[zoi_core::types::InstallManifest],
+    available: &[zoi_core::types::Package]
+) -> HashMap<String, OwnedVariant> {
+    let wanted = PkId::parse(raw);
+    // The registry metadata is consulted for every package, installed or
+    // not, because licence and homepage live there: `InstallManifest` records
+    // neither.
+    let entry = registry_entry(&wanted, available);
+    let mut id = raw.trim().to_string();
+    let mut summary = String::new();
+    let mut size = 0u64;
+    if let Some(manifest) = installed.iter().find(|m| wanted.matches(m)) {
+        id = installed_id(manifest);
+        summary.clone_from(&manifest.description);
+        size = manifest.installed_size.unwrap_or(0);
+    } else if let Some(pkg) = entry
+        && let Some(version) = package_version(pkg)
+    {
+        id = available_id(pkg, version);
+        summary.clone_from(&pkg.description);
+    }
+    let license = entry.map_or("", |pkg| pkg.license.as_str());
+    let url = entry.and_then(homepage).unwrap_or_default();
+
+    let mut details: HashMap<String, OwnedVariant> = HashMap::new();
+    for (key, value) in [
+        ("package-id", id.as_str()),
+        ("package_id", id.as_str()),
+        ("license", license),
+        ("description", summary.as_str()),
+        ("detail", summary.as_str()),
+        ("url", url.as_str()),
+        ("summary", summary.as_str())
+    ] {
+        details.insert(key.to_string(), owned_str(value));
+    }
+    details.insert("group".to_string(), OwnedVariant::from(info::UNKNOWN));
+    details.insert("size".to_string(), OwnedVariant::from(size));
+    details
+}
+
+/// Answers `GetUpdateDetail`: what the updates `package_ids` change, as far as
+/// Zoi knows, which is the security advisories they fix.
+fn do_get_update_detail(
+    package_ids: &[String],
+    reporter: &Reporter
+) -> Result<()> {
+    reporter.set_status(status::QUERY);
+    let installed =
+        zoi_resolver::local::get_installed_packages().unwrap_or_default();
+    let available = available_packages();
+    let mut details = Vec::new();
+    for raw in package_ids {
+        // The id has the version of the update.
+        let wanted = PkId {
+            version: None,
+            ..PkId::parse(raw)
+        };
+        let Some(manifest) = installed.iter().find(|m| wanted.matches(m))
+        else {
+            continue;
+        };
+        details.push(update_detail(
+            raw.trim(),
+            manifest,
+            &advisories_affecting(manifest),
+            registry_entry(&wanted, &available).and_then(homepage)
+        ));
+    }
+    let _ =
+        reporter.emit(transaction_interface(), "UpdateDetails", &(details,));
+    Ok(())
+}
+
+/// The `UpdateDetails` record of the update `id` of `manifest`, which fixes
+/// `advisories`.
+fn update_detail(
+    id: &str,
+    manifest: &zoi_core::types::InstallManifest,
+    advisories: &[zoi_core::types::Advisory],
+    website: Option<String>
+) -> UpdateDetail {
+    let text = advisories
+        .iter()
+        .map(|a| {
+            let text = format!("{}: {}", a.id, a.summary);
+            if a.description.trim().is_empty() {
+                text
+            } else {
+                format!("{text}\n\n{}", a.description.trim())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let references = advisories
+        .iter()
+        .flat_map(|a| a.references.iter().flatten().cloned())
+        .collect();
+    let restart = if zoi_system::reboot::package_needs_reboot(
+        &manifest.name,
+        &manifest.installed_files
+    ) {
+        restart::SYSTEM
+    } else {
+        restart::NONE
+    };
+    (
+        id.to_string(),
+        vec![installed_id(manifest)],
+        Vec::new(),
+        website.into_iter().collect(),
+        Vec::new(),
+        references,
+        restart,
+        text,
+        String::new(),
+        // PkUpdateStateEnum: unknown.
+        0,
+        String::new(),
+        String::new()
+    )
 }
 
 /// Answers `GetFiles`, emitting one `Files` signal per package.
@@ -2366,14 +3170,6 @@ fn do_get_files(package_ids: &[String], reporter: &Reporter) -> Result<()> {
 /// path that does not exist.
 fn do_get_distro_upgrades(reporter: &Reporter) -> Result<()> {
     reporter.set_status(status::QUERY);
-
-    let _ = reporter.emit(
-        transaction_interface(),
-        "DistroUpgrade",
-        // PkDistroUpgradeEnum::UNKNOWN, name, summary
-        &(0u32, "ZoiOS".to_string(), String::new())
-    );
-
     Ok(())
 }
 
@@ -2392,6 +3188,9 @@ where
     let worker = reporter.clone();
 
     std::thread::spawn(move || {
+        // A `zoi` run elsewhere since (a sync, an install) is not seen
+        // through what this process remembers from earlier.
+        zoi_core::utils::invalidate_run_caches();
         worker.set_status(status::RUNNING);
 
         let outcome = if worker.cancel_requested() {
@@ -2402,8 +3201,8 @@ where
 
         // A cancellation is reported as cancelled rather than failed: the user
         // asked for it, so it is not an error condition. A change to the
-        // system is only reported cancelled when it did not run (`zoi` was
-        // not started); one that ran reports what actually happened. A query
+        // system is only reported cancelled when `zoi` was not started, or
+        // says that it stopped; else it reports what actually happened. A query
         // cancelled while it ran is reported cancelled: it changed nothing.
         let mutating = worker.state.lock().is_ok_and(|s| s.mutating);
         let was_cancelled = match &outcome {
@@ -2413,12 +3212,8 @@ where
             Ok(()) => !mutating && worker.cancel_requested()
         };
         if was_cancelled {
-            if let Ok(mut state) = worker.state.lock() {
-                if state.finished {
-                    return;
-                }
-                state.finished = true;
-                state.status = status::FINISHED;
+            if worker.change(TransactionState::finish) != Some(true) {
+                return;
             }
             let runtime = worker.elapsed_ms();
             let _ = worker.emit(
@@ -2441,25 +3236,6 @@ where
             }
         }
     });
-}
-
-/// Emits the root-level `UpdatesChanged` signal.
-///
-/// Sent after a cache refresh. A frontend showing an update badge waits for
-/// this, so it is emitted whether or not the refresh found anything: "no
-/// updates" is still an answer.
-fn refreshed() {
-    let Ok(conn) = dbus_connection() else {
-        return;
-    };
-    let Ok(emitter) = SignalEmitter::new(&conn, ROOT_PATH) else {
-        return;
-    };
-    let _ = async_io::block_on(emitter.emit::<_, _, _>(
-        root_interface(),
-        "UpdatesChanged",
-        &()
-    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -2539,7 +3315,14 @@ fn not_authorized(message: String) -> anyhow::Error {
     .into()
 }
 
-/// Authorizes `sender` for `action_id`, allowing interactive authentication.
+/// Whether the client lets polkit ask the user for a password: unless it
+/// said `interactive=false`, as a refresh in the background does.
+fn allows_interaction(hints: &[String]) -> bool {
+    !hints.iter().any(|hint| hint == "interactive=false")
+}
+
+/// Authorizes `sender` for `action_id`. With `interactive`, polkit may ask
+/// the user to authenticate.
 ///
 /// Root callers are always allowed. Anything that cannot be positively
 /// authorized - no sender, polkit unreachable, a malformed reply, or a denial
@@ -2547,7 +3330,8 @@ fn not_authorized(message: String) -> anyhow::Error {
 async fn authorize_sender(
     conn: &Connection,
     sender: Option<&str>,
-    action_id: &str
+    action_id: &str,
+    interactive: bool
 ) -> Result<()> {
     let Some(sender) = sender else {
         return Err(not_authorized(
@@ -2559,7 +3343,7 @@ async fn authorize_sender(
         return Ok(());
     }
 
-    match polkit_check(conn, sender, action_id, true).await {
+    match polkit_check(conn, sender, action_id, interactive).await {
         Ok((true, _)) => Ok(()),
         Ok((false, _)) => Err(not_authorized(format!(
             "Not authorized to perform {action_id}"
@@ -2584,6 +3368,17 @@ fn authorize_result(authorized: bool, challenge: bool) -> u32 {
 /// Returns the unique bus name a method call came from.
 fn header_sender(header: &zbus::message::Header<'_>) -> Option<String> {
     header.sender().map(|s| s.as_str().to_string())
+}
+
+/// Refuses a caller other than `owner`, who created the transaction. Its
+/// path is easy to guess and listed by `GetTransactionList`.
+fn check_owner(owner: &str, caller: Option<&str>) -> zbus::fdo::Result<()> {
+    if caller == Some(owner) {
+        return Ok(());
+    }
+    Err(zbus::fdo::Error::AccessDenied(
+        "This transaction belongs to another client".to_string()
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2637,16 +3432,14 @@ impl PackageKitRoot {
         // same lock to answer the call that got us here.
         let mut expired = Vec::new();
         if let Ok(mut table) = self.transactions.lock() {
-            // Reclaim anything idle for too long. Unbounded growth would
+            // Reclaim what is done or was never used. Unbounded growth would
             // otherwise leak one object path per transaction forever.
+            let now = Instant::now();
             expired.extend(
                 table
                     .iter()
                     .filter(|(_, tx)| {
-                        tx.lock().is_ok_and(|s| {
-                            s.started.elapsed().as_secs()
-                                > TRANSACTION_IDLE_TIMEOUT_SECS
-                        })
+                        tx.lock().is_ok_and(|s| s.is_expired(now))
                     })
                     .map(|(path, _)| path.clone())
             );
@@ -2924,15 +3717,11 @@ impl PackageKitRoot {
 
     /// Suggests the daemon quit so a native tool can run unopposed.
     ///
-    /// Honoured by clearing the transaction table: `zoi` from a terminal takes
-    /// the same database lock, and a long-lived daemon holding it would block
-    /// the administrator from ever fixing things by hand.
+    /// Accepted, and nothing needs doing: `zoid` holds no lock between
+    /// transactions, so `zoi` in a terminal is not in its way. Anyone may
+    /// call this, so it must not touch the transactions of others.
     #[zbus(name = "SuggestDaemonQuit")]
-    fn suggest_daemon_quit(&self) {
-        if let Ok(mut table) = self.transactions.lock() {
-            table.clear();
-        }
-    }
+    fn suggest_daemon_quit(&self) {}
 
     /// Returns per-package history.
     ///
@@ -3055,17 +3844,80 @@ impl PackageKitTransaction {
         Reporter::new(&path, self.state.clone())
     }
 
-    /// Spawns work for this transaction.
-    fn start<F>(&self, role: u32, work: F)
+    /// Takes this transaction for `role`, on behalf of `caller`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a D-Bus error for anyone but the client that created the
+    /// transaction, and when it was used already.
+    fn claim_for(
+        &self,
+        caller: Option<&str>,
+        role: u32
+    ) -> zbus::fdo::Result<()> {
+        check_owner(&self.sender, caller)?;
+        if self.reporter().change(|state| state.claim(role)) == Some(true) {
+            return Ok(());
+        }
+        Err(zbus::fdo::Error::Failed(
+            "This transaction has been used; create another one".to_string()
+        ))
+    }
+
+    /// Takes this transaction for `role`, on behalf of the caller in
+    /// `header` (see [`Self::claim_for`]).
+    fn claim(
+        &self,
+        role: u32,
+        header: &zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.claim_for(header_sender(header).as_deref(), role)
+    }
+
+    /// Takes this transaction for `role` and spawns `work` for it.
+    fn start<F>(
+        &self,
+        role: u32,
+        header: &zbus::message::Header<'_>,
+        work: F
+    ) -> zbus::fdo::Result<()>
     where
         F: FnOnce(&Reporter) -> Result<()> + Send + 'static
     {
-        if let Ok(mut state) = self.state.lock() {
-            state.role = role;
-            state.status = status::WAIT;
-        }
-
+        self.claim(role, header)?;
         spawn(&self.reporter(), work);
+        Ok(())
+    }
+
+    /// Answers a request for something Zoi does not do over D-Bus. Without a
+    /// worker: there is no work, and the client waits for `Finished`.
+    fn refuse(
+        &self,
+        role: u32,
+        header: &zbus::message::Header<'_>,
+        message: &str
+    ) -> zbus::fdo::Result<()> {
+        self.claim(role, header)?;
+        self.reporter()
+            .fail(error_code::NOT_SUPPORTED, message.to_string());
+        Ok(())
+    }
+
+    /// Fails the transaction with `PACKAGE_ID_INVALID` when one of `sources`,
+    /// made from the ids a client sent, is not a registry's package (see
+    /// [`is_registry_source`]). Returns whether to go on.
+    fn accept_sources(&self, sources: &[String]) -> bool {
+        let Some(bad) = sources.iter().find(|s| !is_registry_source(s)) else {
+            return true;
+        };
+        self.reporter().fail(
+            error_code::PACKAGE_ID_INVALID,
+            format!(
+                "'{bad}' is not a package of a registry. Files are installed \
+                 with InstallFiles or 'zoi install'."
+            )
+        );
+        false
     }
 
     /// Records the caller's transaction flags (the `TransactionFlags`
@@ -3097,7 +3949,6 @@ impl PackageKitTransaction {
             state.transaction_flags = flags;
         }
         self.start_authorized(
-            role::UPDATE_PACKAGES,
             header_sender(header),
             action::SYSTEM_UPDATE,
             move |r| do_prepare_offline(&package_ids, r)
@@ -3110,26 +3961,29 @@ impl PackageKitTransaction {
     /// method: an interactive polkit check lasts as long as the user takes to
     /// type a password, and the method has to return immediately. Until it
     /// succeeds nothing is touched; a denial finishes the transaction with
-    /// `NOT_AUTHORIZED`.
+    /// `NOT_AUTHORIZED`. The transaction must have been taken
+    /// ([`Self::claim`]).
     fn start_authorized<F>(
         &self,
-        role: u32,
         sender: Option<String>,
         action_id: &'static str,
         work: F
     ) where
         F: FnOnce(&Reporter) -> Result<()> + Send + 'static
     {
+        let mut interactive = true;
         if let Ok(mut state) = self.state.lock() {
             state.mutating = true;
+            interactive = allows_interaction(&state.hints);
         }
-        self.start(role, move |r| {
+        spawn(&self.reporter(), move |r| {
             r.set_status(status::WAITING_FOR_AUTH);
             let conn = dbus_connection()?;
             async_io::block_on(authorize_sender(
                 &conn,
                 sender.as_deref(),
-                action_id
+                action_id,
+                interactive
             ))?;
             r.set_status(status::RUNNING);
             work(r)
@@ -3183,9 +4037,8 @@ impl PackageKitTransaction {
 
     /// Whether the transaction can be cancelled.
     ///
-    /// True only before any file has been written. Once Zoi has started
-    /// committing, cancelling leaves a partially applied package, which is
-    /// worse than finishing, so the honest answer is to refuse.
+    /// False once every package is in place and only hooks and boot files are
+    /// left, and while a change is undone: `zoi` finishes that.
     #[zbus(property)]
     fn allow_cancel(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.can_cancel())
@@ -3233,15 +4086,20 @@ impl PackageKitTransaction {
 
     /// Sets transaction hints such as `locale` or `interactive`.
     ///
-    /// Accepted and ignored, except that `interactive=true` is honoured by the
-    /// install path running non-interactively anyway: a D-Bus caller has no
-    /// terminal to answer questions on, so `zoi` is always invoked with
-    /// `--yes`.
+    /// `interactive=false` keeps polkit from asking the user for a password:
+    /// what needs one is refused then. The others are ignored; `zoi` itself
+    /// always runs with `--yes`, as there is no terminal to answer on.
     #[zbus(name = "SetHints")]
-    fn set_hints(&self, hints: Vec<String>) {
+    fn set_hints(
+        &self,
+        hints: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        check_owner(&self.sender, header_sender(&header).as_deref())?;
         if let Ok(mut state) = self.state.lock() {
             state.hints = hints;
         }
+        Ok(())
     }
 
     /// Records acceptance of an end-user licence agreement.
@@ -3249,30 +4107,47 @@ impl PackageKitTransaction {
     /// Zoi package definitions carry an SPDX licence expression, not a
     /// clickable EULA, so there is nothing to record.
     #[zbus(name = "AcceptEula")]
-    fn accept_eula(&self, _eula_id: &str) {}
+    fn accept_eula(
+        &self,
+        _eula_id: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        check_owner(&self.sender, header_sender(&header).as_deref())
+    }
 
     /// Requests cancellation.
     ///
-    /// Accepted while the transaction has not started changing the system
-    /// (queued, waiting for authorization, resolving, or a query): it then
-    /// finishes as cancelled without running `zoi`. Once `zoi` runs, killing
-    /// it could leave a package half-written, so the request is refused with
-    /// `CannotCancel` (and `AllowCancel` is false) and the transaction reports
-    /// its real outcome.
+    /// Before `zoi` runs, the transaction finishes as cancelled without
+    /// running it. While it runs, it is asked to stop: it ends at once while
+    /// it resolves and downloads, and undoes what it did once it changes
+    /// packages. When every package is in place it finishes instead: the
+    /// request is refused with `CannotCancel` (and `AllowCancel` is false).
+    /// The transaction reports what really happened, also when the request
+    /// came too late. Only its creator and root may cancel a transaction.
     #[zbus(name = "Cancel")]
-    fn cancel(&self) -> zbus::fdo::Result<()> {
-        let mut state = self.state.lock().map_err(|_| {
-            zbus::fdo::Error::Failed("transaction state is poisoned".into())
-        })?;
-        if !state.can_cancel() {
+    async fn cancel(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection
+    ) -> zbus::fdo::Result<()> {
+        let caller = header_sender(&header);
+        let is_root = match &caller {
+            Some(caller) if *caller != self.sender => {
+                caller_uid(conn, caller).await == Some(0)
+            }
+            _ => false
+        };
+        if !is_root {
+            check_owner(&self.sender, caller.as_deref())?;
+        }
+        let accepted = self.reporter().change(TransactionState::cancel);
+        if accepted != Some(true) {
             return Err(zbus::fdo::Error::Failed(format!(
-                "CannotCancel (error {}): the transaction is already changing \
-                 the system or has finished",
+                "CannotCancel (error {}): the transaction is finishing or has \
+                 finished",
                 error_code::CANNOT_CANCEL
             )));
         }
-        state.cancel_requested = true;
-        state.status = status::CANCEL;
         Ok(())
     }
 
@@ -3280,75 +4155,127 @@ impl PackageKitTransaction {
 
     /// Lists packages, honouring the filter bitfield.
     #[zbus(name = "GetPackages")]
-    fn get_packages(&self, filter: u64) {
-        self.start(role::GET_PACKAGES, move |r| do_get_packages(filter, r));
+    fn get_packages(
+        &self,
+        filter: u64,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::GET_PACKAGES, &header, move |r| {
+            do_get_packages(filter, r)
+        })
     }
 
     /// Searches package names.
     #[zbus(name = "SearchNames")]
-    fn search_names(&self, filter: u64, values: Vec<String>) {
-        self.start(role::SEARCH_NAME, move |r| {
+    fn search_names(
+        &self,
+        filter: u64,
+        values: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::SEARCH_NAME, &header, move |r| {
             do_search(&values, false, filter, r)
-        });
+        })
     }
 
     /// Searches package names, summaries, licences and URLs.
     #[zbus(name = "SearchDetails")]
-    fn search_details(&self, filter: u64, values: Vec<String>) {
-        self.start(role::SEARCH_DETAILS, move |r| {
+    fn search_details(
+        &self,
+        filter: u64,
+        values: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::SEARCH_DETAILS, &header, move |r| {
             do_search(&values, true, filter, r)
-        });
+        })
     }
 
     /// Resolves names to package ids.
     #[zbus(name = "Resolve")]
-    fn resolve(&self, filter: u64, packages: Vec<String>) {
-        self.start(role::RESOLVE, move |r| do_resolve(&packages, filter, r));
+    fn resolve(
+        &self,
+        filter: u64,
+        packages: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::RESOLVE, &header, move |r| {
+            do_resolve(&packages, filter, r)
+        })
     }
 
     /// Returns details for specific packages.
     #[zbus(name = "GetDetails")]
-    fn get_details(&self, package_ids: Vec<String>) {
-        self.start(role::GET_DETAILS, move |r| do_get_details(&package_ids, r));
+    fn get_details(
+        &self,
+        package_ids: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::GET_DETAILS, &header, move |r| {
+            do_get_details(&package_ids, r)
+        })
     }
 
     /// Returns the file list for specific packages.
     #[zbus(name = "GetFiles")]
-    fn get_files(&self, package_ids: Vec<String>) {
-        self.start(role::GET_FILES, move |r| do_get_files(&package_ids, r));
+    fn get_files(
+        &self,
+        package_ids: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::GET_FILES, &header, move |r| {
+            do_get_files(&package_ids, r)
+        })
     }
 
     /// Lists installed packages with available updates.
     #[zbus(name = "GetUpdates")]
-    fn get_updates(&self, filter: u64) {
-        self.start(role::GET_UPDATES, move |r| do_get_updates(filter, r));
+    fn get_updates(
+        &self,
+        filter: u64,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::GET_UPDATES, &header, move |r| {
+            do_get_updates(filter, r)
+        })
     }
 
     /// Returns details of specific updates.
     ///
-    /// Delegates to `GetDetails`: Zoi does not distinguish update metadata from
-    /// package metadata, so a frontend asking for update specifics gets the
-    /// same information a details panel would show.
+    /// The answer is one `UpdateDetails` signal: the security advisories an
+    /// update fixes, whether it needs a restart, and the homepage. Zoi's
+    /// registries publish no changelogs.
     #[zbus(name = "GetUpdateDetail")]
-    fn get_update_detail(&self, package_ids: Vec<String>) {
-        self.start(role::GET_UPDATE_DETAIL, move |r| {
-            do_get_details(&package_ids, r)
-        });
+    fn get_update_detail(
+        &self,
+        package_ids: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::GET_UPDATE_DETAIL, &header, move |r| {
+            do_get_update_detail(&package_ids, r)
+        })
     }
 
     /// Lists distribution upgrades. Always empty for a rolling distribution.
     #[zbus(name = "GetDistroUpgrades")]
-    fn get_distro_upgrades(&self) {
-        self.start(role::GET_DISTRO_UPGRADES, do_get_distro_upgrades);
+    fn get_distro_upgrades(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::GET_DISTRO_UPGRADES, &header, do_get_distro_upgrades)
     }
 
     /// Lists configured repositories.
     #[zbus(name = "GetRepoList")]
-    fn get_repo_list(&self, _filter: u64) {
-        self.start(role::GET_REPO_LIST, |r| {
+    fn get_repo_list(
+        &self,
+        _filter: u64,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::GET_REPO_LIST, &header, |r| {
             do_repo_list(r);
             Ok(())
-        });
+        })
     }
 
     /// Returns packages a package depends on.
@@ -3361,9 +4288,10 @@ impl PackageKitTransaction {
         &self,
         filter: u64,
         package_ids: Vec<String>,
-        _recursive: bool
-    ) {
-        self.start(role::DEPENDS_ON, move |r| {
+        _recursive: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::DEPENDS_ON, &header, move |r| {
             r.set_status(status::QUERY);
             let installed = zoi_resolver::local::get_installed_packages()
                 .unwrap_or_default();
@@ -3390,7 +4318,7 @@ impl PackageKitTransaction {
 
             r.packages(entries);
             Ok(())
-        });
+        })
     }
 
     /// Returns packages that depend on a package.
@@ -3399,9 +4327,10 @@ impl PackageKitTransaction {
         &self,
         filter: u64,
         package_ids: Vec<String>,
-        _recursive: bool
-    ) {
-        self.start(role::REQUIRED_BY, move |r| {
+        _recursive: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::REQUIRED_BY, &header, move |r| {
             r.set_status(status::QUERY);
             let installed = zoi_resolver::local::get_installed_packages()
                 .unwrap_or_default();
@@ -3421,13 +4350,18 @@ impl PackageKitTransaction {
 
             r.packages(entries);
             Ok(())
-        });
+        })
     }
 
     /// Finds packages providing a file or command.
     #[zbus(name = "WhatProvides")]
-    fn what_provides(&self, filter: u64, values: Vec<String>) {
-        self.start(role::WHAT_PROVIDES, move |r| {
+    fn what_provides(
+        &self,
+        filter: u64,
+        values: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::WHAT_PROVIDES, &header, move |r| {
             r.set_status(status::QUERY);
             // Only installed packages record what they provide.
             let installed = if filter_allows(filter, true) {
@@ -3457,43 +4391,48 @@ impl PackageKitTransaction {
 
             r.packages(entries);
             Ok(())
-        });
+        })
     }
 
     /// Returns old transaction records. Zoi keeps its own transaction log
     /// (`zoi transaction list`), not `PackageKit`'s, so the answer is empty:
     /// no `Transaction` signal, then `Finished`.
     #[zbus(name = "GetOldTransactions")]
-    fn get_old_transactions(&self, _number: u32) {
-        self.start(role::GET_OLD_TRANSACTIONS, |r| {
+    fn get_old_transactions(
+        &self,
+        _number: u32,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.start(role::GET_OLD_TRANSACTIONS, &header, |r| {
             r.set_status(status::QUERY);
             Ok(())
-        });
+        })
     }
 
     // --- mutations ---
 
-    /// Re-downloads repository metadata.
+    /// Re-downloads repository metadata. `force` makes no difference (see
+    /// [`do_refresh_cache`]).
     #[zbus(name = "RefreshCache")]
     fn refresh_cache(
         &self,
-        force: bool,
+        _force: bool,
         #[zbus(header)] header: zbus::message::Header<'_>
-    ) {
-        let sender = header_sender(&header);
+    ) -> zbus::fdo::Result<()> {
+        self.claim(role::REFRESH_CACHE, &header)?;
         self.start_authorized(
-            role::REFRESH_CACHE,
-            sender,
+            header_sender(&header),
             action::SYSTEM_SOURCES_REFRESH,
             move |r| {
                 // The root signal is what makes a running frontend's update
                 // badge refresh. It is emitted either way, because "there are
                 // no updates" is itself information a frontend needs.
-                let outcome = do_refresh_cache(force, r);
-                refreshed();
+                let outcome = do_refresh_cache(r);
+                r.announce("UpdatesChanged");
                 outcome
             }
         );
+        Ok(())
     }
 
     /// Installs packages.
@@ -3503,25 +4442,27 @@ impl PackageKitTransaction {
         transaction_flags: u64,
         package_ids: Vec<String>,
         #[zbus(header)] header: zbus::message::Header<'_>
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        self.claim(role::INSTALL_PACKAGES, &header)?;
         if !self.accept_flags(transaction_flags) {
-            return;
+            return Ok(());
         }
         // The version and repository a full id names are kept, so the
         // package the client picked is the one installed.
         let packages = sources_from_ids(&package_ids);
+        if !self.accept_sources(&packages) {
+            return Ok(());
+        }
         if transaction_flags & transaction_flag::SIMULATE != 0 {
-            self.start(role::INSTALL_PACKAGES, move |r| {
-                simulate_install(&packages, r)
-            });
-            return;
+            spawn(&self.reporter(), move |r| simulate_install(&packages, r));
+            return Ok(());
         }
         self.start_authorized(
-            role::INSTALL_PACKAGES,
             header_sender(&header),
             action::PACKAGE_INSTALL,
-            move |r| do_install(&packages, r)
+            move |r| do_install(&packages, &package_ids, r)
         );
+        Ok(())
     }
 
     /// Removes packages.
@@ -3533,25 +4474,26 @@ impl PackageKitTransaction {
         allow_deps: bool,
         autoremove: bool,
         #[zbus(header)] header: zbus::message::Header<'_>
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        self.claim(role::REMOVE_PACKAGES, &header)?;
         if !self.accept_flags(transaction_flags) {
-            return;
+            return Ok(());
         }
         if transaction_flags & transaction_flag::SIMULATE != 0 {
-            self.start(role::REMOVE_PACKAGES, move |r| {
+            spawn(&self.reporter(), move |r| {
                 r.set_status(status::DEP_RESOLVE);
                 let plan = removal_plan(&package_ids, allow_deps)?;
                 r.packages(plan.iter().map(removing_entry).collect());
                 Ok(())
             });
-            return;
+            return Ok(());
         }
         self.start_authorized(
-            role::REMOVE_PACKAGES,
             header_sender(&header),
             action::PACKAGE_REMOVE,
             move |r| do_remove(&package_ids, allow_deps, autoremove, r)
         );
+        Ok(())
     }
 
     /// Updates packages, or all of them when the list is empty.
@@ -3561,40 +4503,33 @@ impl PackageKitTransaction {
         transaction_flags: u64,
         package_ids: Vec<String>,
         #[zbus(header)] header: zbus::message::Header<'_>
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        self.claim(role::UPDATE_PACKAGES, &header)?;
+        // An update moves to the newest build, so only the name and
+        // repository of an id matter.
+        let packages = update_sources(&package_ids);
+        if !self.accept_sources(&packages) {
+            return Ok(());
+        }
         if transaction_flags & transaction_flag::SIMULATE == 0
             && transaction_flags & transaction_flag::ONLY_DOWNLOAD != 0
         {
             self.prepare_offline(transaction_flags, package_ids, &header);
-            return;
+            return Ok(());
         }
         if !self.accept_flags(transaction_flags) {
-            return;
+            return Ok(());
         }
         if transaction_flags & transaction_flag::SIMULATE != 0 {
-            self.start(role::UPDATE_PACKAGES, move |r| {
-                simulate_update(&package_ids, r)
-            });
-            return;
+            spawn(&self.reporter(), move |r| simulate_update(&package_ids, r));
+            return Ok(());
         }
-        // An update moves to the newest build, so only the name and
-        // repository of an id matter (its version is the one to leave).
-        let packages: Vec<String> = package_ids
-            .iter()
-            .map(|p| {
-                PkId {
-                    version: None,
-                    ..PkId::parse(p)
-                }
-                .source()
-            })
-            .collect();
         self.start_authorized(
-            role::UPDATE_PACKAGES,
             header_sender(&header),
             action::SYSTEM_UPDATE,
-            move |r| do_update(&packages, r)
+            move |r| do_update(&packages, &package_ids, r)
         );
+        Ok(())
     }
 
     /// Downloads packages without installing them.
@@ -3607,17 +4542,15 @@ impl PackageKitTransaction {
     fn download_packages(
         &self,
         _store_in_cache: bool,
-        _package_ids: Vec<String>
-    ) {
-        // Fails immediately rather than going through a worker: there is no
-        // work to schedule, and a client waiting on `Finished` needs it
-        // now.
-        self.reporter().fail(
-            error_code::NOT_SUPPORTED,
+        _package_ids: Vec<String>,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::DOWNLOAD_PACKAGES,
+            &header,
             "Zoi has no separate download step; archives are fetched and \
              installed in one transaction."
-                .to_string()
-        );
+        )
     }
 
     /// Installs packages from local files.
@@ -3631,12 +4564,13 @@ impl PackageKitTransaction {
         transaction_flags: u64,
         full_paths: Vec<String>,
         #[zbus(header)] header: zbus::message::Header<'_>
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        self.claim(role::INSTALL_FILES, &header)?;
         if !self.accept_flags(transaction_flags) {
-            return;
+            return Ok(());
         }
         if transaction_flags & transaction_flag::SIMULATE != 0 {
-            self.start(role::INSTALL_FILES, move |r| {
+            spawn(&self.reporter(), move |r| {
                 validate_file_paths(&full_paths)?;
                 r.packages(
                     full_paths
@@ -3646,16 +4580,16 @@ impl PackageKitTransaction {
                 );
                 Ok(())
             });
-            return;
+            return Ok(());
         }
         // Local files bypass repository signatures, so they need the
         // stronger "untrusted" action, exactly as upstream PackageKit does.
         self.start_authorized(
-            role::INSTALL_FILES,
             header_sender(&header),
             action::PACKAGE_INSTALL_UNTRUSTED,
             move |r| do_install_files(&full_paths, r)
         );
+        Ok(())
     }
 
     /// Performs a distribution upgrade.
@@ -3669,48 +4603,59 @@ impl PackageKitTransaction {
         _distro_id: &str,
         _upgrade_kind: u32,
         #[zbus(header)] header: zbus::message::Header<'_>
-    ) {
+    ) -> zbus::fdo::Result<()> {
+        self.claim(role::UPGRADE_SYSTEM, &header)?;
         if transaction_flags & transaction_flag::SIMULATE == 0
             && transaction_flags & transaction_flag::ONLY_DOWNLOAD != 0
         {
             self.prepare_offline(transaction_flags, Vec::new(), &header);
-            return;
+            return Ok(());
         }
         if !self.accept_flags(transaction_flags) {
-            return;
+            return Ok(());
         }
         if transaction_flags & transaction_flag::SIMULATE != 0 {
-            self.start(role::UPGRADE_SYSTEM, |r| simulate_update(&[], r));
-            return;
+            spawn(&self.reporter(), |r| simulate_update(&[], r));
+            return Ok(());
         }
         self.start_authorized(
-            role::UPGRADE_SYSTEM,
             header_sender(&header),
             action::SYSTEM_UPDATE,
-            move |r| do_update(&[], r)
+            move |r| do_update(&[], &[], r)
         );
+        Ok(())
     }
 
     /// Enables or disables a repository.
     #[zbus(name = "RepoEnable")]
-    fn repo_enable(&self, _repo_id: &str, _enabled: bool) {
-        let reporter = self.reporter();
-        reporter.fail(
-            error_code::NOT_SUPPORTED,
+    fn repo_enable(
+        &self,
+        _repo_id: &str,
+        _enabled: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::REPO_ENABLE,
+            &header,
             "Repositories are configured with 'zoi sync add' and 'zoi repo', \
              not over D-Bus."
-                .to_string()
-        );
+        )
     }
 
     /// Sets a backend-specific repository parameter.
     #[zbus(name = "RepoSetData")]
-    fn repo_set_data(&self, _repo_id: &str, _parameter: &str, _value: &str) {
-        let reporter = self.reporter();
-        reporter.fail(
-            error_code::NOT_SUPPORTED,
-            "Repository data is set in repo.yaml, not over D-Bus.".to_string()
-        );
+    fn repo_set_data(
+        &self,
+        _repo_id: &str,
+        _parameter: &str,
+        _value: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::REPO_SET_DATA,
+            &header,
+            "Repository data is set in repo.yaml, not over D-Bus."
+        )
     }
 
     /// Removes a repository.
@@ -3719,13 +4664,14 @@ impl PackageKitTransaction {
         &self,
         _transaction_flags: u64,
         _repo_id: &str,
-        _autoremove: bool
-    ) {
-        let reporter = self.reporter();
-        reporter.fail(
-            error_code::NOT_SUPPORTED,
-            "Repositories are managed with 'zoi repo remove'.".to_string()
-        );
+        _autoremove: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::REPO_REMOVE,
+            &header,
+            "Repositories are managed with 'zoi repo remove'."
+        )
     }
 
     /// Installs a signing key.
@@ -3734,13 +4680,14 @@ impl PackageKitTransaction {
         &self,
         _sig_type: u32,
         _key_id: &str,
-        _package_id: &str
-    ) {
-        let reporter = self.reporter();
-        reporter.fail(
-            error_code::NOT_SUPPORTED,
-            "Signing keys are managed with 'zoi pgp import'.".to_string()
-        );
+        _package_id: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>
+    ) -> zbus::fdo::Result<()> {
+        self.refuse(
+            role::INSTALL_SIGNATURE,
+            &header,
+            "Signing keys are managed with 'zoi pgp import'."
+        )
     }
 
     // --- signals ---
@@ -3979,7 +4926,8 @@ impl PackageKitOffline {
         authorize_sender(
             conn,
             sender.as_deref(),
-            action::TRIGGER_OFFLINE_UPDATE
+            action::TRIGGER_OFFLINE_UPDATE,
+            true
         )
         .await
         .map_err(|e| offline_error(&e))?;
@@ -4014,7 +4962,8 @@ impl PackageKitOffline {
         authorize_sender(
             conn,
             sender.as_deref(),
-            action::TRIGGER_OFFLINE_UPDATE
+            action::TRIGGER_OFFLINE_UPDATE,
+            true
         )
         .await
         .map_err(|e| offline_error(&e))?;
@@ -4034,9 +4983,14 @@ impl PackageKitOffline {
         #[zbus(connection)] conn: &Connection
     ) -> zbus::fdo::Result<()> {
         let sender = header_sender(&header);
-        authorize_sender(conn, sender.as_deref(), action::CLEAR_OFFLINE_UPDATE)
-            .await
-            .map_err(|e| offline_error(&e))?;
+        authorize_sender(
+            conn,
+            sender.as_deref(),
+            action::CLEAR_OFFLINE_UPDATE,
+            true
+        )
+        .await
+        .map_err(|e| offline_error(&e))?;
         zoi_system::offline::clear_results(system_root_path())
             .map_err(|e| offline_error(&e))
     }
@@ -4135,12 +5089,91 @@ pub(crate) fn start_packagekit() -> Result<()> {
 }
 
 #[cfg(test)]
+mod bus_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// Recovers the `PkErrorEnum` code carried by an error.
     fn pk_code(e: &anyhow::Error) -> Option<u32> {
         e.downcast_ref::<PkError>().map(|p| p.code)
+    }
+
+    #[test]
+    fn being_offline_is_told_as_no_network() {
+        assert_eq!(failure_code(Code::Offline), Some(error_code::NO_NETWORK));
+    }
+
+    /// Desktops name every update rather than none.
+    #[test]
+    fn naming_every_update_updates_everything() {
+        let update = |info, id: &str| (info, id.to_string(), String::new());
+        let updates = [
+            update(info::NORMAL, "vim;9.1;amd64;core"),
+            update(info::SECURITY, "git;2.50;amd64;core"),
+            update(info::BLOCKED, "zsh;5.9;amd64;core")
+        ];
+        let vim = "vim;9.1;amd64;core".to_string();
+        let git = "git;2.50;amd64;core".to_string();
+        assert!(names_every_update(&[], &updates));
+        assert!(names_every_update(&[git, vim.clone()], &updates));
+        assert!(!names_every_update(&[vim], &updates));
+    }
+
+    /// A sync may end between copying the registries and reading them.
+    #[test]
+    fn what_is_read_is_what_was_copied() {
+        use std::cell::Cell;
+
+        for syncs in 0..4 {
+            let live = Cell::new(1);
+            let left = Cell::new(syncs);
+            let copied = Cell::new(0);
+            let read = copy_what_was_read(
+                || live.get(),
+                || {
+                    copied.set(live.get());
+                    if left.get() > 0 {
+                        left.set(left.get() - 1);
+                        live.set(live.get() + 1);
+                    }
+                    Ok(())
+                }
+            )
+            .expect("it settles");
+            assert_eq!(read, copied.get(), "after {syncs} syncs");
+            assert_eq!(read, 1 + syncs);
+        }
+        let live = Cell::new(0);
+        let endless = copy_what_was_read(
+            || live.get(),
+            || {
+                live.set(live.get() + 1);
+                Ok(())
+            }
+        );
+        assert!(endless.is_err());
+    }
+
+    #[test]
+    fn one_waits_for_the_other_unless_cancelled() {
+        let mutex = Mutex::new(());
+        let first = wait_for(&mutex, || false).expect("free");
+        assert!(wait_for(&mutex, || true).is_none());
+        std::thread::scope(|scope| {
+            let (tell, told) = std::sync::mpsc::channel();
+            let mutex = &mutex;
+            scope.spawn(move || {
+                let _second = wait_for(mutex, || false).expect("in turn");
+                tell.send(()).expect("told");
+            });
+            let early =
+                told.recv_timeout(std::time::Duration::from_millis(250));
+            assert!(early.is_err());
+            drop(first);
+            told.recv().expect("it went on");
+        });
     }
 
     #[test]
@@ -4208,10 +5241,6 @@ mod tests {
         assert_eq!(
             zoi_argv("sync", &[], &[]),
             ["sync", "--yes", "--scope", "system"]
-        );
-        assert_eq!(
-            zoi_argv("sync", &["--force"], &[]),
-            ["sync", "--yes", "--scope", "system", "--force"]
         );
     }
 
@@ -4512,14 +5541,13 @@ mod tests {
     }
 
     #[test]
-    fn cancel_is_accepted_only_before_zoi_runs() {
+    fn cancel_is_refused_once_zoi_finishes() {
         let mut state = TransactionState::new(role::INSTALL_PACKAGES);
         state.mutating = true;
         assert!(state.can_cancel(), "queued work can be cancelled");
-        state.status = status::DOWNLOAD;
-        assert!(state.can_cancel(), "zoi has not started yet");
         state.committed = true;
-        assert!(!state.can_cancel(), "zoi is changing the system");
+        assert!(!state.cancel(), "zoi is finishing");
+        assert!(!state.cancel_requested);
         let mut done = TransactionState::new(role::GET_PACKAGES);
         done.finished = true;
         assert!(!done.can_cancel(), "a finished transaction cannot be");
@@ -4678,14 +5706,15 @@ mod tests {
         let state = Arc::new(Mutex::new(TransactionState::new(role::UNKNOWN)));
         let reporter =
             Reporter::new("/org/freedesktop/PackageKit/0", state.clone());
+        let percentage = || state.lock().expect("state lock").percentage;
 
         reporter.set_percentage(50);
-        assert_eq!(reporter.properties().3, 50);
+        assert_eq!(percentage(), 50);
 
         // A client seeing 100% may hide its progress UI, so the reporter must
         // hold below 100 while work continues.
         reporter.set_percentage(100);
-        assert_eq!(reporter.properties().3, 99);
+        assert_eq!(percentage(), 99);
     }
 
     #[test]
@@ -4700,17 +5729,104 @@ mod tests {
     }
 
     #[test]
+    fn cancel_stops_the_running_zoi_once() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("it runs");
+        let mut state = TransactionState::new(role::INSTALL_PACKAGES);
+        state.running = i32::try_from(child.id()).ok();
+        assert!(state.cancel());
+        let status = child.wait().expect("it ends");
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(nix::sys::signal::Signal::SIGTERM as i32)
+        );
+        assert_eq!(state.status, status::CANCEL);
+        // Nobody is told a second time.
+        state.running = None;
+        assert!(state.cancel(), "asking again is no error");
+    }
+
+    #[test]
+    fn what_zoi_tells_reaches_the_client() {
+        let state = Arc::new(Mutex::new(TransactionState::new(role::UNKNOWN)));
+        let reporter =
+            Reporter::new("/org/freedesktop/PackageKit/0", state.clone());
+        let tell = |lines: &[&str]| {
+            follow(lines.join("\n").as_bytes(), "update", &reporter)
+        };
+        let seen = || {
+            let state = state.lock().expect("state lock");
+            (state.status, state.percentage, state.can_cancel())
+        };
+
+        let ended = tell(&[
+            r#"{"event":"start","format":1,"zoi":"1.40.0"}"#,
+            "no line of this output",
+            r#"{"event":"phase","phase":"download","cancel":"now","percent":7}"#
+        ]);
+        assert_eq!(ended, None, "it was ended");
+        assert_eq!(seen(), (status::DOWNLOAD, 7, true));
+
+        let package = concat!(
+            r##"{"event":"package","package":"#extra@main/gcc:libs","##,
+            r#""version":"1_15.2-3","state":"install","percent":60}"#
+        );
+        tell(&[
+            r#"{"event":"phase","phase":"change","cancel":"undo"}"#,
+            package
+        ]);
+        assert_eq!(seen(), (status::UPDATE, 60, true));
+        assert_eq!(
+            state.lock().expect("state lock").last_package,
+            "gcc:libs;15.2;noarch;#extra@main"
+        );
+
+        let ended = tell(&[
+            r#"{"event":"phase","phase":"finish","cancel":"no","percent":95}"#,
+            concat!(
+                r#"{"event":"end","ok":false,"changed":"undone","#,
+                r#""code":"no-space","message":"full","percent":95}"#
+            )
+        ]);
+        assert_eq!(seen(), (status::CLEANUP, 95, false));
+        let ended = ended.expect("it tells how it ended");
+        assert_eq!(ended.changed, Changed::Undone);
+        assert_eq!(
+            failure_code(ended.code),
+            Some(error_code::NO_SPACE_ON_DEVICE)
+        );
+        assert_eq!(ended.message.as_deref(), Some("full"));
+    }
+
+    #[test]
+    fn packages_zoi_names_have_the_ids_clients_know() {
+        let name = "#zoidberg@main/gnome/gnome-text-editor";
+        let id = |removed| told_id(name, "48.2-1", removed, Some("zoidberg"));
+        assert_eq!(
+            id(false).as_deref(),
+            Some("gnome-text-editor;48.2;noarch;main/gnome")
+        );
+        assert_eq!(
+            id(true).as_deref(),
+            Some("gnome-text-editor;48.2;noarch;installed:main/gnome")
+        );
+        assert_eq!(told_id("/tmp/a.zpa", "1-1", false, None), None);
+    }
+
+    #[test]
     fn touch_records_and_deduplicates_packages() {
         let state = Arc::new(Mutex::new(TransactionState::new(role::UNKNOWN)));
         let reporter =
             Reporter::new("/org/freedesktop/PackageKit/0", state.clone());
 
-        reporter.touch("firefox;1;noarch;core;", info::INSTALLING);
-        reporter.touch("firefox;1;noarch;core;", info::INSTALLING);
+        reporter.touch("firefox;1;noarch;core", info::INSTALLING);
+        reporter.touch("firefox;1;noarch;core", info::INSTALLING);
 
         let s = state.lock().expect("state lock");
         assert_eq!(s.packages.len(), 1, "duplicates must collapse");
-        assert_eq!(s.last_package, "firefox;1;noarch;core;");
+        assert_eq!(s.last_package, "firefox;1;noarch;core");
     }
 
     #[test]
@@ -4884,5 +6000,377 @@ mod tests {
                 "filter bit {bit} must be advertised to be used"
             );
         }
+    }
+
+    /// A transaction object of the client `sender`, and its state.
+    fn transaction(
+        sender: &str
+    ) -> (PackageKitTransaction, Arc<Mutex<TransactionState>>) {
+        let state = Arc::new(Mutex::new(TransactionState::new(role::UNKNOWN)));
+        let transaction = PackageKitTransaction {
+            state: state.clone(),
+            transaction_path: Arc::new(Mutex::new(format!("{ROOT_PATH}/0"))),
+            sender: sender.to_string(),
+            uid: 1000
+        };
+        (transaction, state)
+    }
+
+    /// The error code a transaction failed with.
+    fn failure(state: &Arc<Mutex<TransactionState>>) -> Option<u32> {
+        let state = state.lock().expect("state lock");
+        state.error.as_ref().map(|(code, _)| *code)
+    }
+
+    #[test]
+    fn only_registry_packages_are_accepted_as_ids() {
+        for id in [
+            "/tmp/x.pkg.lua",
+            "./x.pkg.lua",
+            "x.pkg.lua",
+            "x.pkg.lua;1;noarch;core",
+            "x.zpa",
+            "tmp/x",
+            "https://h/x.pkg.lua",
+            "https://h/x",
+            "x@https://h/x.pkg.lua",
+            "x;1.pkg.lua;noarch;",
+            "x;1.zpa:sub;noarch;",
+            "x;1;noarch;../../tmp",
+            "x;1;noarch;https://h",
+            "#git:github.com/a/b@core/x",
+            "#handle",
+            "@core",
+            "--repo=evil",
+            "",
+            "/tmp/x.manifest.yaml"
+        ] {
+            let ids = [id.to_string()];
+            for sources in [sources_from_ids(&ids), update_sources(&ids)] {
+                let (transaction, state) = transaction(":1.5");
+                let accepted = transaction.accept_sources(&sources);
+                // An update drops the version, whatever it was.
+                if id.starts_with("x;1.") && sources == ["x"] {
+                    assert!(accepted, "{id}");
+                    continue;
+                }
+                assert!(!accepted, "{id}");
+                assert_eq!(
+                    failure(&state),
+                    Some(error_code::PACKAGE_ID_INVALID),
+                    "{id}"
+                );
+            }
+        }
+        for id in [
+            "firefox",
+            "firefox;1;noarch;main/gnome",
+            "firefox;1_2.0~rc1-3;noarch;installed:core",
+            "audit:plugins;4.2.2;noarch;core",
+            "libstdc++;14;noarch;#mine@main",
+            "@core/name",
+            "#zoidberg@core/python/six@1.0"
+        ] {
+            let ids = [id.to_string()];
+            for sources in [sources_from_ids(&ids), update_sources(&ids)] {
+                let (transaction, state) = transaction(":1.5");
+                assert!(transaction.accept_sources(&sources), "{sources:?}");
+                assert_eq!(failure(&state), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_transaction_does_one_thing_for_its_creator() {
+        let (transaction, state) = transaction(":1.5");
+        for other in [Some(":1.6"), None] {
+            assert!(matches!(
+                transaction.claim_for(other, role::GET_UPDATES),
+                Err(zbus::fdo::Error::AccessDenied(_))
+            ));
+        }
+        assert_eq!(state.lock().expect("state lock").role, role::UNKNOWN);
+
+        transaction
+            .claim_for(Some(":1.5"), role::INSTALL_PACKAGES)
+            .expect("its creator uses it");
+        transaction
+            .claim_for(Some(":1.5"), role::GET_UPDATES)
+            .expect_err("it has a role");
+        let state = state.lock().expect("state lock");
+        assert_eq!(state.role, role::INSTALL_PACKAGES);
+        assert!(!state.finished);
+    }
+
+    #[test]
+    fn asking_the_daemon_to_quit_keeps_the_transactions() {
+        let root = PackageKitRoot::new();
+        root.new_transaction_path().expect("path");
+        root.suggest_daemon_quit();
+        assert_eq!(root.transaction_paths().len(), 1);
+    }
+
+    #[test]
+    fn only_idle_transactions_expire() {
+        let later = Instant::now()
+            + std::time::Duration::from_secs(TRANSACTION_IDLE_TIMEOUT_SECS + 5);
+        let mut state = TransactionState::new(role::UNKNOWN);
+        assert!(!state.is_expired(Instant::now()));
+        assert!(state.is_expired(later), "it was never used");
+
+        assert!(state.claim(role::UPDATE_PACKAGES));
+        assert!(!state.is_expired(later), "it is running");
+
+        assert!(state.finish());
+        assert!(!state.is_expired(Instant::now()), "it just finished");
+        assert!(state.is_expired(later));
+    }
+
+    #[test]
+    fn a_new_transaction_does_not_remove_a_running_one() {
+        let long_ago = Instant::now().checked_sub(
+            std::time::Duration::from_secs(TRANSACTION_IDLE_TIMEOUT_SECS + 5)
+        );
+        // The clock of a machine that just started does not go back so far.
+        let Some(long_ago) = long_ago else {
+            return;
+        };
+        let root = PackageKitRoot::new();
+        let (running, state) = root.new_transaction_path().expect("path");
+        {
+            let mut state = state.lock().expect("state lock");
+            assert!(state.claim(role::UPDATE_PACKAGES));
+            state.started = long_ago;
+        }
+        let (unused, state) = root.new_transaction_path().expect("path");
+        state.lock().expect("state lock").idle_since = Some(long_ago);
+
+        root.new_transaction_path().expect("path");
+        let paths = root.transaction_paths();
+        assert!(paths.contains(&running));
+        assert!(!paths.contains(&unused));
+    }
+
+    #[test]
+    fn clients_are_told_what_changes_while_a_transaction_runs() {
+        let state = Arc::new(Mutex::new(TransactionState::new(role::UNKNOWN)));
+        let reporter = Reporter::new("/org/freedesktop/PackageKit/0", state);
+        let sent =
+            || std::mem::take(&mut *reporter.sent.lock().expect("signals"));
+
+        reporter.set_status(status::DOWNLOAD);
+        assert_eq!(sent(), ["PropertiesChanged"]);
+        reporter.set_status(status::DOWNLOAD);
+        assert!(sent().is_empty(), "nothing changed");
+        reporter.set_percentage(10);
+        assert_eq!(sent(), ["PropertiesChanged"]);
+        reporter.touch("firefox;1;noarch;core", info::INSTALLING);
+        assert_eq!(sent(), ["PropertiesChanged", "Packages", "ItemProgress"]);
+        // The client libraries reject these as package ids.
+        reporter.touch("@core/firefox@1", info::INSTALLING);
+        reporter.touch("/tmp/firefox.zpa", info::INSTALLING);
+        assert_eq!(sent(), [] as [std::string::String; 0]);
+        reporter.succeed();
+        assert_eq!(sent(), ["PropertiesChanged", "Finished"]);
+    }
+
+    #[test]
+    fn the_changed_properties_are_named_as_the_interface_has_them() {
+        let mut state = TransactionState::new(role::UNKNOWN);
+        let before = state.visible();
+        assert!(changed_properties(&before, &before).is_empty());
+        state.role = role::INSTALL_PACKAGES;
+        state.status = status::INSTALL;
+        state.percentage = 40;
+        state.last_package = "firefox;1;noarch;core".to_string();
+        state.committed = true;
+        let changed = changed_properties(&before, &state.visible());
+        let mut names: Vec<&str> = changed.keys().copied().collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["AllowCancel", "LastPackage", "Percentage", "Role", "Status"]
+        );
+    }
+
+    #[test]
+    fn a_change_of_packages_is_announced() {
+        let state = Arc::new(Mutex::new(TransactionState::new(role::UNKNOWN)));
+        let reporter = Reporter::new("/org/freedesktop/PackageKit/0", state);
+        announce_changed_packages(&reporter);
+        assert_eq!(
+            *reporter.sent.lock().expect("signals"),
+            ["InstalledChanged", "UpdatesChanged"]
+        );
+    }
+
+    #[test]
+    fn no_distribution_upgrade_is_reported() {
+        let state = Arc::new(Mutex::new(TransactionState::new(role::UNKNOWN)));
+        let reporter = Reporter::new("/org/freedesktop/PackageKit/0", state);
+        do_get_distro_upgrades(&reporter).expect("answered");
+        assert_eq!(
+            *reporter.sent.lock().expect("signals"),
+            ["PropertiesChanged"]
+        );
+    }
+
+    #[test]
+    fn details_have_the_keys_clients_read() {
+        let installed = [manifest("htop", None, "main", "3.5.3")];
+        // Its registry is named, or the default one's would be looked up in
+        // the configuration of the machine.
+        let mut pkg = available("htop", None, "main", "3.6");
+        pkg.registry_handle = Some("no-such-registry".to_string());
+        pkg.license = "GPL-2.0-only".to_string();
+        let details =
+            package_details("htop;3.5.3;noarch;main", &installed, &[pkg]);
+        let id = "htop;3.5.3;noarch;installed:main";
+        for (key, value) in [
+            ("package-id", id),
+            ("package_id", id),
+            ("description", "htop description"),
+            ("detail", "htop description"),
+            ("summary", "htop description"),
+            ("license", "GPL-2.0-only"),
+            ("url", "")
+        ] {
+            assert_eq!(details.get(key), Some(&owned_str(value)), "{key}");
+        }
+        assert!(details.contains_key("size") && details.contains_key("group"));
+    }
+
+    /// An advisory for the versions in `range`.
+    fn advisory(id: &str, range: &str) -> zoi_core::types::Advisory {
+        zoi_core::types::Advisory {
+            id: id.to_string(),
+            package: "htop".to_string(),
+            sub_package: None,
+            summary: "a flaw".to_string(),
+            severity: zoi_core::types::Severity::High,
+            cvss: None,
+            affected_range: range.to_string(),
+            fixed_in: None,
+            description: "What it does.".to_string(),
+            references: Some(vec!["https://example.invalid/1".to_string()])
+        }
+    }
+
+    #[test]
+    fn update_details_name_the_advisories_an_update_fixes() {
+        let installed = manifest("htop", None, "main", "3.5.3");
+        let current = advisory("ZSA-2", "<3.6");
+        assert!(affects(&current, &installed));
+        assert!(!affects(&advisory("ZSA-1", "<3.0"), &installed));
+
+        let id = "htop;3.6;noarch;main";
+        let detail = update_detail(
+            id,
+            &installed,
+            &[current],
+            Some("https://htop.example".to_string())
+        );
+        assert_eq!(detail.0, id);
+        assert_eq!(detail.1, ["htop;3.5.3;noarch;installed:main"]);
+        assert_eq!(detail.3, ["https://htop.example"]);
+        assert_eq!(detail.5, ["https://example.invalid/1"]);
+        assert_eq!(detail.6, restart::NONE);
+        assert_eq!(detail.7, "ZSA-2: a flaw\n\nWhat it does.");
+        // What the client libraries unpack.
+        assert_eq!(
+            <UpdateDetail as zbus::Type>::SIGNATURE.to_string(),
+            "(sasasasasasussuss)"
+        );
+    }
+
+    #[test]
+    fn packages_of_added_registries_keep_their_registry() {
+        let mut pkg = available("tool", None, "main", "1.0");
+        pkg.registry_handle = Some("mine".to_string());
+        let id = available_id(&pkg, "1.0");
+        assert_eq!(id, "tool;1.0;noarch;#mine@main");
+        let parsed = PkId::parse(&id);
+        assert_eq!(parsed.source(), "#mine@main/tool@1.0");
+        assert!(parsed.matches_available(&pkg));
+
+        // Neither the default registry's nor another one's of that name.
+        assert!(
+            !parsed.matches_available(&available("tool", None, "main", "1.0"))
+        );
+        assert!(!parsed.matches(&manifest("tool", None, "main", "1.0")));
+        assert_eq!(added_registry("mine", Some("zoidberg")), Some("mine"));
+        assert_eq!(added_registry("zoidberg", Some("zoidberg")), None);
+    }
+
+    #[test]
+    fn a_background_request_does_not_ask_for_a_password() {
+        let hints = |hints: &[&str]| -> Vec<String> {
+            hints.iter().map(ToString::to_string).collect()
+        };
+        assert!(allows_interaction(&[]));
+        assert!(allows_interaction(&hints(&["interactive=true"])));
+        assert!(!allows_interaction(&hints(&[
+            "locale=C",
+            "interactive=false"
+        ])));
+    }
+
+    #[test]
+    fn a_shutdown_is_held_off_only_while_packages_change() {
+        let packages = ["htop".to_string()];
+        assert!(changes_packages(&zoi_argv("install", &[], &packages)));
+        assert!(changes_packages(&zoi_argv("uninstall", &[], &packages)));
+        assert!(changes_packages(&zoi_argv("update", &["--all"], &[])));
+        assert!(!changes_packages(&zoi_argv(
+            "update",
+            &["--all", "--download-only"],
+            &[]
+        )));
+        assert!(!changes_packages(&zoi_argv("sync", &[], &[])));
+    }
+
+    #[test]
+    fn the_bus_policy_allows_every_interface() {
+        let policy = include_str!("../org.freedesktop.PackageKit.conf");
+        let interfaces: Vec<&str> = include_str!("packagekit.rs")
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("#[zbus::interface(name = \"")?
+                    .strip_suffix("\")]")
+            })
+            .collect();
+        assert_eq!(interfaces.len(), 3, "{interfaces:?}");
+        for interface in interfaces {
+            assert!(
+                policy.contains(&format!("send_interface=\"{interface}\"/>")),
+                "the bus would refuse calls to {interface}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_requested_stop_is_not_undone_by_systemd() {
+        // `zoid stop` ends the daemon with status 0, or with SIGTERM.
+        assert!(
+            include_str!("../zoid.service")
+                .lines()
+                .any(|line| line == "RestartPreventExitStatus=0 SIGTERM")
+        );
+    }
+
+    #[test]
+    fn a_new_transaction_forgets_what_was_resolved_before() {
+        let before = zoi_core::utils::run_cache_generation();
+        let state = Arc::new(Mutex::new(TransactionState::new(role::UNKNOWN)));
+        let reporter = Reporter::new("/org/freedesktop/PackageKit/0", state);
+        let (done, wait) = std::sync::mpsc::channel();
+        spawn(&reporter, move |_| {
+            done.send(zoi_core::utils::run_cache_generation())?;
+            Ok(())
+        });
+        let during = wait
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the worker ran");
+        assert!(during > before);
     }
 }

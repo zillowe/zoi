@@ -39,10 +39,8 @@ fn compile(dir: &Path) -> Option<PathBuf> {
 /// tampered with).
 fn write_zpa(path: &Path, build_id: &str, content: &[u8], pool_content: &[u8]) {
     let digest = zoi_core::hash::bytes_digest(content);
-    let dest = format!(
-        "usr/lib/debug/{}",
-        debuginfo::debug_file_rel(build_id).display()
-    );
+    let dest =
+        format!("usr/lib/debug{}", debuginfo::debug_file_suffix(build_id));
     let mut scopes = BTreeMap::new();
     scopes.insert(
         types::Scope::System,
@@ -53,7 +51,8 @@ fn write_zpa(path: &Path, build_id: &str, content: &[u8], pool_content: &[u8]) {
                 mode: 0o644,
                 mtime: None,
                 owner: None,
-                group: None
+                group: None,
+                capabilities: None
             }],
             ..Default::default()
         }
@@ -200,8 +199,8 @@ fn the_registry_file_lists_say_which_package_ships_a_build_id() {
     )
     .expect("insert package");
     let file = format!(
-        "${{usrroot}}/usr/lib/debug/{}",
-        debuginfo::debug_file_rel(BUILD_ID).display()
+        "${{usrroot}}/usr/lib/debug{}",
+        debuginfo::debug_file_suffix(BUILD_ID)
     );
     db::index_package_files(
         &conn,
@@ -215,8 +214,8 @@ fn the_registry_file_lists_say_which_package_ships_a_build_id() {
     drop(conn);
     db::close_cached_connections();
 
-    let suffix = format!("/{}", debuginfo::debug_file_rel(BUILD_ID).display());
-    let found = db::find_files_ending_with(handle, &suffix).expect("query");
+    let wanted = debuginfo::debug_file_suffix(BUILD_ID);
+    let found = db::find_build_id_files(handle, &wanted).expect("query");
     assert_eq!(found.len(), 1, "{found:?}");
     let found = found.into_iter().next().expect("one match");
     assert_eq!(found.path, file);
@@ -227,12 +226,48 @@ fn the_registry_file_lists_say_which_package_ships_a_build_id() {
     };
     assert_eq!(owner.source(), "#zoidberg@core/hello:debug");
 
-    // `%` and `_` in the suffix are not wildcards.
-    assert_eq!(
-        db::find_files_ending_with(handle, "/.build-id/ab/%.debug")
-            .expect("query"),
-        Vec::new()
-    );
+    // Only the whole path from the build-id directory on is a match.
+    for other in ["/.build-id/ab/%.debug", "/ffff.debug"] {
+        assert_eq!(
+            db::find_build_id_files(handle, other).expect("query"),
+            Vec::new()
+        );
+    }
+}
+
+/// A debugger asks for every library a program loads, most of which no
+/// package has debug info for: a lookup must not read all file lists, also
+/// in a database made before there was an index for it.
+#[test]
+fn build_ids_are_looked_up_by_index() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempdir().expect("tempdir");
+    ctx.set_env_var("ZOI_DB_DIR", dir.path());
+    let plan = |conn: &db::Connection| -> String {
+        conn.prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            db::BUILD_ID_FILES_QUERY
+        ))
+        .expect("prepare")
+        .query_map(["/.build-id/ab/ffff.debug"], |row| row.get::<_, String>(3))
+        .expect("plan")
+        .map(|step| step.expect("step"))
+        .collect::<Vec<_>>()
+        .join("\n")
+    };
+
+    let conn = db::open_connection("zoidberg").expect("open db");
+    let steps = plan(&conn);
+    assert!(steps.contains("idx_package_files_build_id"), "{steps}");
+
+    conn.execute_batch(
+        "DROP INDEX idx_package_files_build_id; PRAGMA user_version = 3;"
+    )
+    .expect("back to version 3");
+    drop(conn);
+    let conn = db::open_connection("zoidberg").expect("migrate");
+    let steps = plan(&conn);
+    assert!(steps.contains("idx_package_files_build_id"), "{steps}");
 }
 
 /// Sends `request` to `listener`'s server and returns the response.

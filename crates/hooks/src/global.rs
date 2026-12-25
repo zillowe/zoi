@@ -8,6 +8,7 @@ use colored::Colorize;
 use glob::Pattern;
 use serde::{Deserialize, Serialize};
 use zoi_core::{sysroot, types, utils};
+use zoi_resolver::local;
 
 include!(concat!(env!("OUT_DIR"), "/generated_builtin_hooks.rs"));
 
@@ -166,6 +167,60 @@ pub fn package_signature_verified(version_dir: &Path, as_root: bool) -> bool {
         })
 }
 
+/// The version directories the packages in the store at `store_root` are
+/// installed from, of those packages that bundle hooks.
+///
+/// Older versions kept for a rollback, and what an uninstalled package left
+/// behind, are not among them. Sorted by package, so which of two packages
+/// wins with a hook of the same name does not depend on the directory order.
+fn installed_version_dirs(store_root: &Path) -> Vec<PathBuf> {
+    let subdirs = |dir: &Path| -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        dirs
+    };
+    let mut found = Vec::new();
+    for package_dir in subdirs(store_root) {
+        // Few packages have hooks: only their manifests are looked for.
+        if !subdirs(&package_dir)
+            .iter()
+            .any(|dir| dir.join("hooks").is_dir())
+        {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for manifest in local::installed_manifest_paths(&package_dir) {
+            // Sub-packages share a directory, which `latest` links to.
+            if let Some(dir) = manifest.parent()
+                && let Ok(dir) = fs::canonicalize(dir)
+                && seen.insert(dir.clone())
+            {
+                found.push(dir);
+            }
+        }
+    }
+    found
+}
+
+/// Where the hooks of a directory come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookSource {
+    /// The system's or the user's hooks directory.
+    Configured,
+    /// An installed package, with whether its signature verified.
+    Package {
+        /// Whether its archive's signature verified.
+        verified: bool
+    }
+}
+
 /// Loads global hooks, restricting the search to root-controlled locations when
 /// `as_root` is `true`.
 ///
@@ -178,6 +233,10 @@ pub fn package_signature_verified(version_dir: &Path, as_root: bool) -> bool {
 ///   (and the directory containing it) must additionally be owned by root and
 ///   must not be group- or world-writable; other files are skipped with a
 ///   warning.
+///
+/// Of a package, only the installed version's hooks are loaded, and they never
+/// replace a builtin hook of the same name; one in the system or user hooks
+/// directory does.
 ///
 /// # Errors
 ///
@@ -198,11 +257,11 @@ pub fn load_hooks_for_privilege(as_root: bool) -> Result<Vec<GlobalHook>> {
         }
     }
 
-    // Each directory with whether its hooks come from a signature-verified
-    // package.
-    let mut dirs = vec![(get_system_hooks_dir()?, false)];
+    let builtin_names: HashSet<String> = hook_map.keys().cloned().collect();
+
+    let mut dirs = vec![(get_system_hooks_dir()?, HookSource::Configured)];
     if !as_root {
-        dirs.push((get_user_hooks_dir()?, false));
+        dirs.push((get_user_hooks_dir()?, HookSource::Configured));
     }
 
     let store_scopes: &[types::Scope] = if as_root {
@@ -215,51 +274,22 @@ pub fn load_hooks_for_privilege(as_root: bool) -> Result<Vec<GlobalHook>> {
         ]
     };
 
-    // Scan the package store for bundled hooks
+    // The hooks installed packages bundle: {id}-{name}/{version}/hooks/
     for &scope in store_scopes {
-        if let Ok(store_root) = utils::get_store_base_dir(scope) {
-            if !store_root.exists() {
-                continue;
-            }
-            // Each package has a directory: {hash}-{name}/{version}/hooks/
-            if let Ok(pkg_dirs) = fs::read_dir(store_root) {
-                for pkg_dir_entry in pkg_dirs.flatten() {
-                    let pkg_dir = pkg_dir_entry.path();
-                    if !pkg_dir.is_dir() {
-                        continue;
-                    }
-                    // Iterate over version directories
-                    if let Ok(version_dirs) = fs::read_dir(&pkg_dir) {
-                        for version_dir_entry in version_dirs.flatten() {
-                            let version_dir = version_dir_entry.path();
-                            if !version_dir.is_dir()
-                                || version_dir
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    == Some("latest")
-                                || version_dir
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    == Some("dependents")
-                            {
-                                continue;
-                            }
-                            let hooks_dir = version_dir.join("hooks");
-                            if hooks_dir.exists() && hooks_dir.is_dir() {
-                                let verified = package_signature_verified(
-                                    &version_dir,
-                                    as_root
-                                );
-                                dirs.push((hooks_dir, verified));
-                            }
-                        }
-                    }
-                }
+        let Ok(store_root) = utils::get_store_base_dir(scope) else {
+            continue;
+        };
+        for version_dir in installed_version_dirs(&store_root) {
+            let hooks_dir = version_dir.join("hooks");
+            if hooks_dir.is_dir() {
+                let verified =
+                    package_signature_verified(&version_dir, as_root);
+                dirs.push((hooks_dir, HookSource::Package { verified }));
             }
         }
     }
 
-    for (dir, verified) in dirs {
+    for (dir, source) in dirs {
         if !dir.exists() {
             continue;
         }
@@ -303,7 +333,12 @@ pub fn load_hooks_for_privilege(as_root: bool) -> Result<Vec<GlobalHook>> {
                     && let Ok(mut hook) =
                         serde_yaml::from_str::<GlobalHook>(&content)
                 {
-                    hook.from_verified_package = verified;
+                    if let HookSource::Package { verified } = source {
+                        if builtin_names.contains(&hook.name) {
+                            continue;
+                        }
+                        hook.from_verified_package = verified;
+                    }
                     hook_map.insert(hook.name.clone(), hook);
                 }
             }
@@ -322,15 +357,19 @@ pub fn load_hooks_for_privilege(as_root: bool) -> Result<Vec<GlobalHook>> {
 /// [`zoi_core::utils::strip_staging_placeholder`] helper so hook matching
 /// agrees with `expand_placeholders` in `zoi-core`, `expand_pooled_path` in
 /// `zoi-install`, and the staging mapping in `zoi-package`.
-fn normalized_relative_path(file: &str, sysroot: Option<&Path>) -> String {
+fn normalized_relative_path(
+    file: &str,
+    sysroot: Option<&Path>,
+    home: Option<&Path>
+) -> String {
     let without_placeholder = utils::strip_staging_placeholder(file);
     let mut owned = PathBuf::from(&without_placeholder);
     // Map old expanded-absolute home records back to home-relative form so
     // placeholder triggers keep matching them (e.g.
     // `/home/user/.local/...` -> `.local/...`).
     if owned.is_absolute()
-        && let Some(home) = utils::get_user_home()
-        && let Ok(stripped) = owned.strip_prefix(&home)
+        && let Some(home) = home
+        && let Ok(stripped) = owned.strip_prefix(home)
     {
         owned = stripped.to_path_buf();
     }
@@ -345,9 +384,7 @@ fn normalized_relative_path(file: &str, sysroot: Option<&Path>) -> String {
         &file_path
     };
 
-    relative_file
-        .to_string_lossy()
-        .replace('\\', "/")
+    utils::with_forward_slashes(&relative_file.to_string_lossy())
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string()
@@ -355,21 +392,11 @@ fn normalized_relative_path(file: &str, sysroot: Option<&Path>) -> String {
 
 /// Normalizes a hook trigger path.
 fn normalized_hook_path(path: &str) -> String {
-    path.replace('\\', "/")
+    utils::with_forward_slashes(path)
         .trim_start_matches("./")
         .trim_start_matches('/')
         .trim_end_matches('/')
         .to_string()
-}
-
-/// Checks if a modified file matches a trigger directory.
-fn matches_trigger_dir(dir: &str, modified_file: &str) -> bool {
-    let dir = normalized_hook_path(&utils::strip_staging_placeholder(dir));
-    !dir.is_empty()
-        && (modified_file == dir
-            || modified_file
-                .strip_prefix(&dir)
-                .is_some_and(|suffix| suffix.starts_with('/')))
 }
 
 /// Checks if a hook trigger matches any of the modified files or packages.
@@ -393,6 +420,9 @@ pub fn trigger_matched_paths(
     modified_packages: &[String]
 ) -> Option<Vec<String>> {
     let sysroot = sysroot::get_sysroot();
+    let home = utils::get_user_home();
+    // Once for all files: a large transaction has 100,000 of them.
+    let compiled = CompiledTrigger::new(trigger);
 
     let package_matched = modified_packages.iter().any(|pkg| {
         trigger.packages.iter().any(|pattern| pkg == pattern)
@@ -403,89 +433,94 @@ pub fn trigger_matched_paths(
 
     let matched: Vec<String> = modified_files
         .iter()
-        .filter(|file| file_matches_trigger(trigger, file, sysroot.as_deref()))
+        .filter(|file| {
+            compiled.matches(
+                file,
+                &normalized_relative_path(
+                    file,
+                    sysroot.as_deref(),
+                    home.as_deref()
+                )
+            )
+        })
         .map(|file| hook_visible_path(file, sysroot.as_deref()))
         .collect();
 
     (package_matched || !matched.is_empty()).then_some(matched)
 }
 
-/// Whether the modified `file` matches one of `trigger`'s directories or
-/// path globs.
-fn file_matches_trigger(
-    trigger: &HookTrigger,
-    file: &str,
-    sysroot: Option<&Path>
-) -> bool {
-    let relative_file = normalized_relative_path(file, sysroot);
+/// A trigger's directories and path globs, prepared once and then matched
+/// against each file of a transaction.
+struct CompiledTrigger {
+    /// The directories, relative to the root, without a trailing slash.
+    dirs: Vec<String>,
+    /// Every form of the path globs a recorded file can match.
+    patterns: Vec<Pattern>
+}
 
-    if trigger
-        .dirs
-        .iter()
-        .any(|dir| matches_trigger_dir(dir, &relative_file))
-    {
-        return true;
+impl CompiledTrigger {
+    /// Prepares `trigger`. A glob that is not valid never matches.
+    fn new(trigger: &HookTrigger) -> Self {
+        // Paths ending in / are directory triggers too (Arch style).
+        let dirs = trigger
+            .dirs
+            .iter()
+            .chain(trigger.paths.iter().filter(|path| path.ends_with('/')))
+            .map(|dir| {
+                normalized_hook_path(&utils::strip_staging_placeholder(dir))
+            })
+            .filter(|dir| !dir.is_empty())
+            .collect();
+
+        let mut patterns = Vec::new();
+        for path_pattern in &trigger.paths {
+            // Hook authors may write absolute globs (e.g.
+            // `/usr/share/fonts/**`) while modified files normalize to
+            // sysroot-relative form (e.g. `usr/share/fonts/...`). Normalize
+            // the pattern the same way so both styles match. Triggers use
+            // the same `${usrroot}`/`${usrhome}` placeholders as `zcp`
+            // destinations; installed files are recorded with those
+            // placeholders, while older manifests may hold expanded
+            // absolute paths - so try stripped, normalized, and
+            // location-expanded forms.
+            let placeholder_stripped =
+                utils::strip_staging_placeholder(path_pattern);
+            // Expanded against the canonical locations (sysroot, home) so
+            // placeholder triggers also match old expanded-absolute
+            // manifests and vice versa.
+            let location_expanded =
+                utils::expand_staging_root_placeholders(path_pattern);
+            let mut candidates = vec![path_pattern.clone()];
+            for extra in [
+                normalized_hook_path(path_pattern),
+                normalized_hook_path(&placeholder_stripped),
+                normalized_hook_path(&location_expanded),
+                location_expanded
+            ] {
+                if !candidates.contains(&extra) {
+                    candidates.push(extra);
+                }
+            }
+            patterns.extend(
+                candidates
+                    .iter()
+                    .filter_map(|candidate| Pattern::new(candidate).ok())
+            );
+        }
+        Self { dirs, patterns }
     }
 
-    for path_pattern in &trigger.paths {
-        // Support treating paths ending in / as directory triggers (Arch
-        // style)
-        if path_pattern.ends_with('/') {
-            let dir_pattern = path_pattern.trim_end_matches('/');
-            if matches_trigger_dir(dir_pattern, &relative_file) {
-                return true;
-            }
-        }
-
-        // Hook authors may write absolute globs (e.g.
-        // `/usr/share/fonts/**`) while modified files normalize to
-        // sysroot-relative form (e.g. `usr/share/fonts/...`). Normalize
-        // the pattern the same way so both styles match. Triggers use
-        // the same `${usrroot}`/`${usrhome}` placeholders as `zcp`
-        // destinations; installed files are recorded with those
-        // placeholders, while older manifests may hold expanded
-        // absolute paths - so try stripped, normalized, and
-        // location-expanded forms.
-        let normalized_pattern = normalized_hook_path(path_pattern);
-        let placeholder_stripped =
-            utils::strip_staging_placeholder(path_pattern);
-        let placeholder_normalized =
-            normalized_hook_path(&placeholder_stripped);
-        // Expanded against the canonical locations (sysroot, home) so
-        // placeholder triggers also match old expanded-absolute
-        // manifests and vice versa.
-        let location_expanded =
-            utils::expand_staging_root_placeholders(path_pattern);
-        let location_expanded_normalized =
-            normalized_hook_path(&location_expanded);
-
-        let mut candidates = vec![path_pattern.as_str()];
-        for extra in [
-            &normalized_pattern,
-            &placeholder_normalized,
-            &location_expanded,
-            &location_expanded_normalized
-        ] {
-            if !candidates.contains(&extra.as_str()) {
-                candidates.push(extra);
-            }
-        }
-
-        for candidate in candidates {
-            let Ok(pattern) = Pattern::new(candidate) else {
-                continue;
-            };
-
-            if pattern.matches_path(Path::new(&relative_file))
-                || pattern.matches(&relative_file)
-                || pattern.matches(file)
-            {
-                return true;
-            }
-        }
+    /// Whether the modified `file`, whose path relative to the root is
+    /// `relative_file`, is in one of the directories or matches a glob.
+    fn matches(&self, file: &str, relative_file: &str) -> bool {
+        self.dirs.iter().any(|dir| {
+            relative_file
+                .strip_prefix(dir.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        }) || self.patterns.iter().any(|pattern| {
+            pattern.matches(relative_file) || pattern.matches(file)
+        })
     }
-
-    false
 }
 
 /// A recorded file path as a hook sees it: an absolute path in the root the
@@ -942,7 +977,8 @@ pub fn run_matching_hooks<S: std::hash::BuildHasher>(
     Ok(())
 }
 
-/// Runs `command` with `input` on its standard input and waits for it.
+/// Runs the hook `command` with `input` on its standard input and waits for
+/// it. Closing the terminal or Ctrl+C does not end it.
 ///
 /// The input is written from another thread, so a hook that never reads
 /// it (or reads only part of it) cannot block on a full pipe; one that
@@ -958,7 +994,8 @@ fn run_with_stdin(
 ) -> Result<std::process::ExitStatus> {
     use std::io::Write as _;
 
-    let mut child = command.stdin(std::process::Stdio::piped()).spawn()?;
+    command.stdin(std::process::Stdio::piped());
+    let mut child = zoi_core::process::outlive_terminal(command).spawn()?;
     let stdin = child.stdin.take();
     let input = input.to_string();
     std::thread::spawn(move || {

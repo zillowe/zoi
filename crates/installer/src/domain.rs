@@ -20,6 +20,7 @@ const MAX_COMPUTER_NAME: usize = 15;
 
 /// The domain to join. The password is in [`Credentials`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Domain {
     /// Its DNS name (`ad.example.org`).
     pub name: String,

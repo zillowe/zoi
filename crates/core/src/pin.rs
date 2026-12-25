@@ -1,8 +1,9 @@
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
+
+use crate::types::Scope;
 
 /// What a lock (`zoi pin`) allows for its package. Every operation that
 /// resolves packages (install, update, dependency resolution) treats it as
@@ -98,10 +99,19 @@ impl PinnedPackage {
 /// Whether two versions name the same upstream version, ignoring an epoch
 /// or revision either one carries.
 fn same_version(a: &str, b: &str) -> bool {
-    /// The upstream version of `v`.
+    /// The upstream version of `v`. The day of a date (`2026-12-07`) is no
+    /// revision.
     fn upstream(v: &str) -> &str {
         let (_, rest) = crate::version::split_epoch(v);
-        crate::version::split_revision(rest).0
+        let (version, revision) = crate::version::split_revision(rest);
+        let digits = |part: &str, count: usize| {
+            part.len() == count && part.bytes().all(|c| c.is_ascii_digit())
+        };
+        let is_date = revision.is_some_and(|day| digits(day, 2))
+            && version.split_once('-').is_some_and(|(year, month)| {
+                digits(year, 4) && digits(month, 2)
+            });
+        if is_date { rest } else { version }
     }
     a == b || upstream(a) == upstream(b)
 }
@@ -122,19 +132,44 @@ fn get_pinned_json_path() -> Result<PathBuf, io::Error> {
 ///
 /// Returns an `io::Error` if the home directory cannot be found, if creating
 /// the `.zoi` directory fails, or if reading the `pinned.json` file fails.
+/// A damaged file is an error of the kind `InvalidData`: without it, locked
+/// packages would be upgraded.
 pub fn get_pinned_packages() -> Result<Vec<PinnedPackage>, io::Error> {
-    let path = get_pinned_json_path()?;
+    read_locks(&get_pinned_json_path()?)
+}
+
+/// Loads the locks root made with `zoi pin`, which hold the system's packages
+/// for everyone. None when they are the caller's own, which
+/// [`get_pinned_packages`] returns.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if the file is there but cannot be read.
+pub fn get_system_pinned_packages() -> Result<Vec<PinnedPackage>, io::Error> {
+    let path = crate::utils::get_system_state_dir().join("pinned.json");
+    if get_pinned_json_path().is_ok_and(|own| own == path) {
+        return Ok(Vec::new());
+    }
+    read_locks(&path)
+}
+
+/// Loads the locks from the file `path`; none when it does not exist.
+fn read_locks(path: &Path) -> Result<Vec<PinnedPackage>, io::Error> {
     if !path.exists() {
         return Ok(Vec::new());
     }
 
-    let mut file = File::open(path)?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
-
-    let packages: Vec<PinnedPackage> =
-        serde_json::from_str(&contents).unwrap_or_else(|_| Vec::new());
-    Ok(packages)
+    let contents = fs::read_to_string(path)?;
+    serde_json::from_str(&contents).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the pins in {} cannot be read: {e}. Repair the file, or \
+                 delete it to remove every pin",
+                path.display()
+            )
+        )
+    })
 }
 
 /// Saves the locks to `pinned.json`.
@@ -147,10 +182,9 @@ pub fn write_pinned_packages(
     packages: &[PinnedPackage]
 ) -> Result<(), io::Error> {
     let path = get_pinned_json_path()?;
-    let mut file = File::create(path)?;
     let contents = serde_json::to_string_pretty(packages)?;
-    file.write_all(contents.as_bytes())?;
-    Ok(())
+    crate::atomic::write(&path, contents, 0o644)
+        .map_err(|e| io::Error::other(format!("{e:#}")))
 }
 
 /// The lock on the package `name`, if there is one.
@@ -160,6 +194,26 @@ pub fn write_pinned_packages(
 /// Returns an `io::Error` if loading the locks fails.
 pub fn lock_for(name: &str) -> Result<Option<PinnedPackage>, io::Error> {
     Ok(get_pinned_packages()?.into_iter().find(|p| p.is_for(name)))
+}
+
+/// The lock on the package `name` installed in `scope`, if there is one: the
+/// caller's, else for a package of the system root's, which updating it
+/// respects.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if loading the locks fails.
+pub fn lock_for_scope(
+    name: &str,
+    scope: Scope
+) -> Result<Option<PinnedPackage>, io::Error> {
+    let own = lock_for(name)?;
+    if own.is_some() || scope != Scope::System {
+        return Ok(own);
+    }
+    Ok(get_system_pinned_packages()?
+        .into_iter()
+        .find(|p| p.is_for(name)))
 }
 
 /// Retrieves the pinned version for a given source, if it has a `Keep`

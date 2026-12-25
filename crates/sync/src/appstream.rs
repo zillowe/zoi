@@ -448,11 +448,12 @@ pub fn install_catalog(
     let partial = xml_dir.join(format!(".zoi-{handle}.xml.gz.partial"));
     fs::write(&partial, &catalog)?;
 
+    // The icons last: their stamp tells that all of it is in place.
+    fs::rename(&partial, &paths.xml)?;
     if paths.icons.exists() {
         fs::remove_dir_all(&paths.icons)?;
     }
     fs::rename(&staging, &paths.icons)?;
-    fs::rename(&partial, &paths.xml)?;
     Ok(Outcome::Installed)
 }
 

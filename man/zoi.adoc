@@ -65,7 +65,10 @@ authoritative per-command help.
 These options may appear before any command.
 
 *-y*, *--yes*::
-  Automatically answer yes to all prompts.
+  Automatically answer yes to all prompts, except those about overwriting
+  files and about packages that declare a conflict: both are errors. For
+  files see *--overwrite*; of two conflicting packages remove one first, or
+  answer the prompt without *-y*.
 
 *--root*=_DIR_::
   Operate on a different root directory.
@@ -76,6 +79,21 @@ These options may appear before any command.
 
 *--pkg-dir*=_DIR_::
   Additional directory to search for .zpa archives. Repeatable.
+
+*--overwrite*=_GLOB_::
+  Let packages overwrite files matching _GLOB_ that belong to another package
+  or to none, without asking. Without it, Zoi lists such files and their
+  owners before it changes anything, and asks, or fails with *--yes*. The
+  pattern is matched against the whole path inside the root, with or without
+  its leading slash, and *\** also matches slashes. Repeatable.
+
+*--progress-fd*=_FD_::
+  For programs that run Zoi: write what the command does to the open file
+  descriptor _FD_, as one JSON object per line: its phase and whether it can
+  be cancelled, the packages, the bytes downloaded, the percentage, and the
+  outcome with an error code. With 1, standard output has only these lines,
+  and messages go to standard error. The format is described in the
+  documentation of the command line. Not on Windows.
 
 *--archives*=_DIR_::
   Install offline from _DIR_: an offline package set (made with
@@ -114,6 +132,22 @@ These options may appear before any command.
   already existed, verifies the project against it. Without a zoi.lua, a
   plugin's *on_project_install* hook may handle the directory.
 +
+An install that fails, or is stopped with Ctrl-C, is rolled back: new
+packages are removed, and packages installed before get their previous build
+back. A second Ctrl-C ends Zoi at once. SIGTERM works like the first Ctrl-C.
+Running hooks are not ended by either, nor by closing the terminal. As root,
+a shutdown or suspend is held off meanwhile (*systemd-inhibit*(1)).
++
+An installed dependency that is too old for a new package, by its version or
+by the libraries it has, is updated first. A build that an installed package
+does not accept is refused; *--force* and *--frozen* install it with a
+warning. Packages that need each other are installed together.
++
+With no sources, an installed package is not replaced: when its version is not
+one that zoi.lua or zoi.lock asks for, a warning names both versions.
+*--frozen* installs the version in zoi.lock, and
+`zoi update --scope project` _PACKAGE_ updates it.
++
 *--repo*=_REPO_:: Clone a repository and install a package exported by its
   root `zoi.lua` (conflicts with sources). Select a named export with
   `owner/repo:name`; URL sources use a `#name` fragment.
@@ -138,7 +172,8 @@ These options may appear before any command.
 *--frozen*:: Enforce zoi.lock exactly (project scope only). Fails when
   zoi.lua changed since zoi.lock was written.
 *--explain*:: Explain package selection decisions.
-*--plan-json*:: Print a machine-readable plan (requires *--dry-run*).
+*--plan-json*:: Print a machine-readable plan, with the space needed and free
+  on each file system (requires *--dry-run*).
 *--retry*=_N_:: Failed download retries, minimum 1 (default 3).
 *-v*, *--verbose*:: Show origins and preflight details.
 *--purl*:: Resolve sources using the PURL specification.
@@ -146,6 +181,9 @@ These options may appear before any command.
 *uninstall*, *un*, *rm*, *remove* _PACKAGES_... [_OPTIONS_]::
   Uninstall one or more previously installed packages, removing their files
   from the store and their binary shims.
++
+Ctrl-C finishes the package being removed and puts back those already
+removed; a second Ctrl-C ends Zoi at once.
 +
 With no scope flag, the scope is resolved as in *install*: a directory
 containing a _zoi.lua_ uses the project scope (the user scope when it
@@ -181,11 +219,20 @@ the old package is removed. Installed packages listed in the registry's
 `obsolete.yaml` are reported with their reason and, if nothing depends on
 them, offered for removal. Each asks for confirmation unless *-y* is given.
 +
+With *--all*, every update is resolved, checked, downloaded and verified (or
+built) before the first package changes. When one cannot be prepared, nothing
+is changed. The updates of a scope are resolved together and installed in
+dependency order. One that another update or an installed package cannot work
+with, because it needs an older version, is held back with those that need
+it: they are listed and stay as they are. Named on its own, it is an error.
+The plan shows the space needed and free on each file system.
++
 The installed sub-packages of a split package are upgraded together, in one
 transaction, so they all move to the new version. Upgraded packages keep
 their install reason (a dependency stays a dependency), and dependencies the
 new version adds are recorded in the transaction, so rolling it back removes
-them too. The package's *pre_upgrade* and *post_upgrade* hooks run around the
+them too. Ctrl-C rolls the upgrade back as well, as in *install*. The
+package's *pre_upgrade* and *post_upgrade* hooks run around the
 upgrade. Packages locked to a version or forbidden (*pin*) are skipped,
 whichever way they are named; one held to a range only when the new version
 is outside it.
@@ -196,8 +243,10 @@ false*, and any version a sub-package that was not upgraded still uses.
 *--all*:: Update all installed packages (conflicts with package list).
 *--scope*=_SCOPE_:: Only update packages installed in _SCOPE_ (*user*,
 *system* or *project*).
-*--dry-run*:: Show what would be done. *--explain*:: Explain decisions.
-*--plan-json*:: Machine-readable plan (requires *--dry-run*).
+*--dry-run*:: Show what would be done, new dependencies included. With
+*--all* it fails when the updates cannot be resolved. *--explain*:: Explain
+decisions. *--plan-json*:: Machine-readable plan (requires *--dry-run*); an
+update that cannot be resolved is its *error*, not a failure.
 *-v*, *--verbose*:: Verbose output. *--interactive*:: Interactively pick
 updates (requires *--all*).
 *--download-only*:: Only download and verify the updates' archives into the
@@ -219,19 +268,27 @@ distribution (os-release's *VERSION_ID*, last seen in
 /var/lib/zoi/os-version), with os-release's *ZOIOS_RELEASE_NOTES_URL* (else
 *HOME_URL*).
 
-*downgrade*, *dg* _PACKAGE_::
-  Interactively choose and install an older version of an installed package
-  from the local store or archive cache, in the scope it is installed in. The
-  command takes no version argument; the available versions (full versions,
-  *[epoch_]version-revision*) are offered in a selection prompt.
+*downgrade*, *dg* _PACKAGE_ [_VERSION_]::
+  Install an older version of an installed package, in the scope it is
+  installed in. Without _VERSION_, the versions in the local store and archive
+  cache (full versions, *[epoch_]version-revision*) are offered in a selection
+  prompt. _VERSION_ is a version (its newest build kept here), a full version
+  or a channel; one that is not kept here is asked of the registry, and one
+  that is not older than the installed one is an error. It is required without
+  a terminal or with *-y*. The package keeps its install reason. A
+  version in the local store is activated from there, unless it needs its
+  archive (it has files outside the store, or is a system package and you are
+  not root). Offline, a cached archive needs the checksum noted when it was
+  last checked or a valid signature.
 
 *rollback* _PACKAGE_::
   Roll a package back to the newest stored version that is older than the
   installed one, restoring its shims, completions, database record and
-  lockfile entry. Rollback refuses, without changing anything, when that
-  version installed files outside the store (such as system files), since
-  the store keeps no copy of them; reinstall that version instead. System
-  packages require root. A package installed in several scopes is asked
+  lockfile entry. A version that cannot be activated from the store (it
+  installed files outside it, such as system files, or files or packages it
+  needs are missing), and a system package when you are not root, is
+  installed again from its archive, from the archive cache or its registry.
+  Nothing is changed if there is none. A package installed in several scopes is asked
   about, and the one chosen is rolled back in its own scope. Configuration
   files the removed version saved (its *backup* files) are restored into the
   version rolled back to. The rollback is recorded as a transaction, so
@@ -260,9 +317,10 @@ distribution (os-release's *VERSION_ID*, last seen in
   package is read and changed (its manifest, database record and lockfile
   entry), so packages no longer in any registry can be marked too.
 
-*autoremove* [*--dry-run*]::
+*autoremove* [*--dry-run*] [*--scope*=_SCOPE_]::
   Remove packages that were installed as dependencies and that no package
-  you installed needs any more.
+  you installed needs any more, in every scope or only in _SCOPE_
+  (*user*, *system* or *project*).
 
 *download*, *dl* _PACKAGES_... [_OPTIONS_]::
   Download package archives or source bundles without installing them.
@@ -288,6 +346,9 @@ repeatable; default its default one), every installer feature's packages
 firmware. Implies *--for*. Packages may then be omitted.
 *--platform* _PLATFORM_:: Only this machine's platform is supported.
 *--scope* _user_|_system_:: The scope to resolve for.
+A split package's archives are all downloaded, one for each of its main
+sub-packages. A download that does not match its published checksum is
+deleted and is an error.
 *--db* _DIR_:: Resolve with the offline package set at _DIR_ (verified
 first), download into its _archives/_ and record them in its manifest.
 
@@ -298,8 +359,10 @@ first), download into its _archives/_ and record them in its manifest.
 *exec*, *x* [_OPTIONS_] _SOURCE_ [_ARGS_...]::
   Execute a package binary directly with its dependencies resolved,
   without a permanent install. The packages it installed (and their
-  completion links) are removed afterwards, also after Ctrl-C, which goes
-  to the program; Zoi exits with the program's exit code.
+  completion links) leave the store afterwards, also after Ctrl-C, which
+  goes to the program, as does SIGTERM; Zoi exits with the program's exit
+  code. Those downloaded from a registry are kept for a week after their
+  last use, for the next run; *cache clear* removes them.
 +
 *--bin*=_BIN_:: Select the binary. Without it, the package's only binary
 or the one named after the package runs; other multi-binary packages need
@@ -479,19 +542,23 @@ names).
 +
 *--verify*:: Verify history integrity. *--export*=_FILE_:: Export history
 to a file. *--ndjson*:: Export in NDJSON format (requires *--export*).
+*--json*:: Print the history as JSON.
 
 *transaction*, *tx* _SUBCOMMAND_::
   Inspect recorded transactions.
 +
-*list*, *ls*:: List known transaction logs (*boot failed* marks one whose
-kernel pipeline failed). *show* _ID_:: Show transaction details, with the
+*list*, *ls* [*--json*]:: List known transaction logs (*boot failed* marks one
+whose kernel pipeline failed; with *--json*, its *failed_steps* are listed). *show* _ID_:: Show transaction details, with the
 steps that failed. *files* _ID_:: List files modified by a transaction. *commit*
-_ID_:: Keep the changes of an interrupted transaction, so it is no longer
-reported as unfinished. *undo*,
-*rollback* [_ID_] [*--yes*]:: Undo a transaction (default: the last one).
+_ID_:: Keep the changes of an interrupted transaction and record them in
+*zoi.lock*, so it is not undone; the hooks and boot files' steps run. *undo*,
+*rollback* [_ID_] [*--yes*] [*--dry-run*]:: Undo a transaction (default: the
+last one). *--dry-run* only shows what would be done.
 Packages it installed are removed regardless of dependencies among them,
 packages installed before it are left alone, and an incomplete rollback can
-be run again to finish it.
+be run again to finish it. Nothing is changed unless every removed or
+upgraded package can come back as the build it was, from the store or from an
+archive that is fetched and verified first.
 
 == Maintenance and health
 
@@ -511,11 +578,14 @@ this machine's database, which is left untouched, as are its keyring and
 configuration: the registries into _DIR/db_ (each .zrepo snapshot with
 its verified signature, or the Git clone), their keys into _DIR/keys_, and
 _DIR/zoi-offline.json_. Not with *--local*, *--scope*, *--force*.
-*--force*:: Force a fresh clone. *--full-history*:: Clone registries
+*--force*:: Fetch and index every registry again, and accept one that went
+back to an older state. *--full-history*:: Clone registries
 with their full Git history (and deepen shallow clones) instead of only
 the latest commit; `--pure` builds use it to find a package's last
 published version. *--local*:: Sync into ./.zoi/pkgs/db
-from zoi.lua. *--frozen*:: With *--local*, use zoi.lock.
+from zoi.lua, replacing a database that came with the project's checkout.
+Zoi uses that database only when you synced it or approved the project
+(*zoi env allow*). *--frozen*:: With *--local*, use zoi.lock.
 *--scope*=_user|system_:: Sync scope (conflicts with *--local*).
 *--notice* _FILE_:: Write how many updates there are to _FILE_, for the login
   message (or remove it when there are none), instead of listing them. It
@@ -524,12 +594,19 @@ from zoi.lua. *--frozen*:: With *--local*, use zoi.lock.
 *--no-outdated*:: Do not list, after the sync, the installed packages that
 have updates (as *list --outdated* does), which it does by default.
 +
-A global sync syncs every registry the merged system, user and project
+A global sync syncs every registry the merged system and user
 configuration names, writes to the scope's database (or *ZOI_DB_DIR*),
 never to a project's ./.zoi/pkgs/db, and writes back to the user
 configuration only what it learned about the user's own registries
 (handle, pinned signing keys). Offline, registries already on disk are
-used as they are.
+used as they are. A registry state older than the one on disk is refused
+without *--force*, and a new one replaces it only once it was verified. A
+registry that fails does not keep the others from being synced.
++
+Afterwards it tells how many packages are new, updated and removed, which
+mirror a registry came from if not from the first one, and the new security
+advisories for installed packages. It warns when a registry's newest state is
+older than its *max_age_days* allows.
 +
 Registry management subcommands: *add* _URL_:: Add a registry. A URL to a
 `repo.yaml` document is resolved immediately to its handle and metadata;
@@ -553,22 +630,36 @@ instead of a delta patch.
 *--tag*=_TAG_:: Upgrade to a specific release tag.
 *--branch*=_BRANCH_:: Upgrade from a release branch such as Prod or Pub.
 
-*doctor*::
+*doctor* [*--rebuild-db*]::
   Check the installation for common issues and print actionable
-  suggestions.
+  suggestions. On ZoiOS, as root, this includes whether the boot menu starts
+  what it lists.
++
+*--rebuild-db*:: Instead, write your database of installed packages and
+their files anew from the package store. A damaged one is kept as
+*local.db.old*. Run it as root for the one used for system packages.
+Nothing is changed if an installed package's manifest cannot be read.
 
 *audit* [_OPTIONS_]::
   Audit installed packages for known security vulnerabilities.
 +
 *-a*, *--all*:: Audit all packages in the database, not just installed
 ones. *--registry*=_HANDLE_, *--repo*=_REPO_:: Scope the audit.
+*--json*:: Machine-readable output.
++
+Exits with 3 when installed packages are vulnerable, and with 1 when
+something could not be checked.
 
 *cache* _SUBCOMMAND_::
   Manage Zoi's local cache of package archives.
 +
 *add* _FILES_...:: Add .zpa archives to the cache. *clear*, *clean*
-[*--dry-run*]:: Clear the entire cache. *list*, *ls*:: List cached
-archives. *mirror add* _URL_, *mirror remove* _URL_, *mirror list*
+[*--dry-run*]:: Clear the entire cache, and the packages kept from *exec* and
+*shell -p*. *clear --store*
+[*--dry-run*]:: Remove what interrupted installs and old versions left in
+the package store instead; the cache, installed packages and versions kept
+for *rollback* stay. *list*, *ls*:: List cached
+archives, and the size of the packages kept from *exec* and *shell -p*. *mirror add* _URL_, *mirror remove* _URL_, *mirror list*
 (*ls*):: Manage fallback cache-mirror base URLs.
 +
 Run as root, *list* and *clear* also cover the system-wide archive cache,
@@ -608,7 +699,8 @@ file(s) _KEYS_ (comma-separated, or `env:VAR`), to _FILE_.sig unless
 
 *telemetry* _ACTION_::
   Manage opt-in anonymous telemetry (disabled by default). _ACTION_ is
-  one of *status*, *enable*, or *disable*. Crash reports are managed
+  one of *status*, *enable*, *disable*, or *show*, which prints the
+  events that wait to be sent as JSON. Crash reports are managed
   under *telemetry crash*: *list* (*ls*) shows locally stored
   `.zoicrash` files in `$XDG_STATE_HOME/zoi/crash`, *show* _FILE_
   prints one, *send* _FILE_ uploads it to Sentry (requires opt-in),
@@ -645,7 +737,9 @@ lines instead of summary progress bars.
 *--version-override*=_V_:: Override the package version.
 *--method*=_M_:: Build method: `native` (default), `bwrap`, or `docker`.
 With `bwrap` and `docker`, the source bundle is made inside the sandbox,
-so `prepare()` never runs on the host.
+so `prepare()` never runs on the host. The build does not see environment
+variables that look like secrets, and only archives of this package are
+taken from it.
 *--image*=_IMG_:: Container image for docker builds. *--fakeroot*:: Record
 UID/GID 0 (`root:root`) for every file in the archive; without it, only
 files given an owner with `zchown` record one. *--pure*:: Build in a clean sysroot (forces
@@ -665,9 +759,14 @@ synced as a Git clone with full history, `zoi sync --full-history`).
 *--no-zsa*:: Skip writing the .zsa source bundle; `prepare()` and
 `build()` still run once.
 *--keep-zsa*:: Keep the .zsa source bundle in the output directory
+instead of discarding it (not with *--no-zsa*). With several platforms,
+each bundle has its platform in its name.
+*--offline-build*:: Fetch the sources and run `prepare()` first, then run
+`build()`, `package()` and `test()` in a sandbox without a network. Needs
+*--pure* or *--method* `bwrap`. Recipes with `build_network = true` keep the
+network.
 *--secret*=_NAME_=_FILE_:: Give a *--pure* build a secret such as a signing
-key, readable at /run/zoi-secrets/_NAME_ during the build only (repeatable)
-instead of discarding it (not with *--no-zsa*).
+key, readable at /run/zoi-secrets/_NAME_ during the build only (repeatable).
 +
 Packages with `zpa = false` (or `no_zpa = true`) are only distributed as
 their package file: *build* skips them without producing anything.
@@ -677,11 +776,13 @@ their package file: *build* skips them without producing anything.
   fetches into a .zsa source archive. Archives, sidecars and output
   directories of earlier builds are left out. Accepts *-o*,
   *--output-dir*, *--sign*, *--sign-mode*, *--version-override*, and
-  *-t*/*--build-type* as in *build*.
+  *-t*/*--build-type* as in *build*, and *-p*, *--platform*=_P_, the
+  platform to fetch the sources for (default `current`).
 
 *test* _FILE_ [_OPTIONS_]::
   Run the `prepare`, `build`, `package`, and `test` phases of a `.pkg.lua`
-  definition (same options as *build*; one platform, default `current`).
+  definition on this machine (options as for *build*, but one platform,
+  default `current`, and no *--pure*, *--method* or *--image*).
 
 *install* _FILE_ [_OPTIONS_]::
   Install a local .zpa archive.
@@ -714,7 +815,7 @@ when the previous build is in the archive cache.
   permissions, licenses, ...). Exits with status 1 when there are errors.
 +
 *--recipe*=_FILE_:: The package's recipe, whose `lint_ignore` waives
-checks. *--ignore*=_CHECKS_:: Checks to leave out, comma-separated.
+checks, and whose versions and sources are checked too. *--ignore*=_CHECKS_:: Checks to leave out, comma-separated.
 *--strict*:: Fail on warnings too. *--json*:: Print the findings as JSON.
 *--list*:: List every check with its level and exit.
 
@@ -828,15 +929,22 @@ shell. *--repo*=_REPO_:: Use a temporary clone of _REPO_ (a URL,
   Manage and set up project environments defined in zoi.lua.
   *--export-shell* is internal: it prints what the shell hook evaluates
   (nothing outside a project, and it always exits 0).
++
+*env allow* approves the current project for the shell hook and lets it
+add its registries, with its zoi.lua as it is now: after a change by
+anything but Zoi it must be approved again.
+*env deny* takes the approval back.
 
 *shell* [_SHELL_] [_OPTIONS_]::
   Set up shell completions, print the shell hook, or enter an ephemeral
   environment with extra packages.
 +
-*--hook*:: Print the shell hook script. In a project (searched upward from
-the current directory) it puts the project's bin first on PATH, when
-`config.local` is true, and exports the `shell()` environment, quoted;
+*--hook*:: Print the shell hook script. In a project approved with
+*zoi env allow* (searched upward from the current directory) it puts the
+project's bin first on PATH, when `config.local` is true, and exports the `shell()` environment, quoted;
 leaving the project restores the previous values, and PATH never grows.
+*--remove*:: Take back what *shell* _SHELL_ set up: the completions, and
+Zoi's bin directory on PATH. What Zoi did not add stays.
 *--scope*=_user|system_ (default
 user). *-p*, *--package*=_PKG_:: Extra packages for the ephemeral
 environment, repeatable. *-r*, *--run*=_CMD_:: Run a command.
@@ -845,20 +953,40 @@ completions for that shell.
 
 == Services and the system
 
-*service*, *svc* _SUBCOMMAND_::
-  Manage the background services declared by installed packages, through
-  the system's service manager (systemd, OpenRC, launchd or sc.exe).
-  Services a package ships are managed as they are; for a command, Zoi
-  generates a *zoi-*_PACKAGE_ service at install. Installing with
-  *run_at_load* enables and starts a service, upgrading restarts it if it
-  runs, and uninstalling stops and disables it. In a *--root* only
-  *enable* and *disable* work.
+*service*, *svc* _SUBCOMMAND_ [_NAME_...]::
+  Start, stop, enable and look at services through the system's service
+  manager (systemd, OpenRC, launchd or sc.exe). _NAME_ is an installed
+  package (*openssh*, *@core/openssh*, *pipewire:pulse*), which stands for
+  the services it declares or else for the obvious one it ships, or a
+  service the manager knows (*sshd*, *fstrim.timer*, *getty@tty1*). The
+  services acted on are always printed. Rights are asked for through sudo
+  or doas. In a *--root*, a chroot or a container only *enable*, *disable*,
+  *list* and *info* work. *--user*, with every subcommand, means your own
+  services instead of the system's; OpenRC has none.
 
-*start* _PACKAGE_:: Start a package's services. *stop* _PACKAGE_:: Stop
-them. *restart* _PACKAGE_:: Restart them. *status* _PACKAGE_:: Show their
-status. *enable* _PACKAGE_:: Start them at boot, and now.
-*disable* _PACKAGE_:: Stop them, and not at boot. *list*, *ls*::
-List each package's services, their state and the service manager.
+*start*, *stop*, *restart* _NAME_...:: Start, stop or restart services.
+*reload* _NAME_...:: Make them read their configuration again; one that
+cannot is restarted. *enable* _NAME_... [*--no-start*]:: Start them at boot
+(or login), and now unless *--no-start* is given. *disable* _NAME_...
+[*--no-stop*]:: No longer start them at boot, and stop them unless
+*--no-stop* is given. *status* [_NAME_...] [*--json*]:: Show whether they
+run, with their last log lines; without a name, how many run and which
+failed. Exits with 0 when all named services run, 3 when one does not (or
+when the service a socket starts failed) and 4 when there is no such service. *logs*, *log* _NAME_... [*-f*]
+[*-n* _N_] [*--since* _TIME_] [*-b*] [*--json*]:: Show what they logged,
+the last 100 lines by default; *-f* follows (one
+service at a time on OpenRC and launchd), *--since* takes *10m*, *today*
+or a date, *-b* starts at the last boot. *list*, *ls* [*-a*] [*--failed*]
+[*--running*] [*--enabled*] [*--json*]:: List the services of installed
+packages, or with *--all* every one there is. *info* _NAME_...
+[*--json*]:: Show the package and file a service comes from and what it
+needs. *block*, *mask* _NAME_...:: Keep anything from starting services;
+*unblock*, *unmask* undoes it (systemd and Windows).
+
+Installing a package with *run_at_load* enables and starts its services,
+upgrading restarts those that run, and uninstalling stops and disables
+them. With *restart = false* in the recipe they are left running, and Zoi
+says when the new version is used.
 
 *config* _SUBCOMMAND_::
   Show or change the settings of config.yaml.
@@ -869,6 +997,8 @@ List each package's services, their state and the service manager.
 list. *--system* changes the whole system's configuration, as root.
 *unset* _KEY_ [*--system*]:: Remove a setting, going back to the system's
 value or the default.
+*check*:: Look for mistakes in the system's, the user's and the project's
+configuration files.
 *edit* _FILE_ [*--system*]:: Make several changes at once, from a JSON object
 of settings and their values, where null removes one (*-* reads standard
 input).
@@ -899,10 +1029,16 @@ could be carried out. With *--no-apply* they only change the file.
 *system* _SUBCOMMAND_ (ZoiOS only, except *secret* and *distro*)::
   Manage the underlying ZoiOS system.
 
-*apply* [_FILE_]::
+*apply* [_FILE_] [*--allow-lockout*] [*--dry-run*]::
   Apply a system configuration (default: /etc/zoi/system.lua). These
   subcommands act on the running system through *zoid* and reject the
-  global *--root* option.
+  global *--root* option. No account is changed if nobody could log in
+  and administer the system afterwards, unless *--allow-lockout* is given.
+  *--dry-run* shows what would change (packages, users and groups,
+  settings, services, boot) and changes nothing. It needs root.
+*diff* [_GENERATION_]:: Show what /etc/zoi/system.lua declares differently
+from generation _GENERATION_, or from the configuration applied last. Needs
+root.
 *show*, *add*, *remove*, *set*, *unset*, *edit*:: Show or change
 /etc/zoi/system.lua and apply it, as for *home* above. Changing it needs
 root.
@@ -917,14 +1053,22 @@ again.
 /.snapshots subvolume): number, date, kind (*pre*, *manual*,
 *pre-rollback*), generation, kernel and what they were taken for.
 *snapshot create* [*-d*, *--description*=_TEXT_]:: Take a snapshot now.
-*snapshot rollback* _N_:: Make snapshot _N_ the root at the next boot: the
-current root subvolume is snapshotted (so this can be undone), moved aside
-and replaced by a writable copy of _N_. Reboot afterwards.
+*snapshot rollback* [_N_] [*--force*]:: Make snapshot _N_ (default: the one
+the system was booted into) the root at the next boot. The root it replaces is
+snapshotted first, so this can be undone. Reboot afterwards. It is refused
+when /boot has no kernel whose modules are in the snapshot, or the replaced
+root cannot be put in the boot menu, unless *--force* is given.
 *snapshot delete* _N_:: Delete a snapshot. *snapshot pin* _N_, *snapshot
 unpin* _N_:: Keep a snapshot from being pruned, or not.
+*snapshot status* _N_ [*--to*=_M_]:: List the packages and files that changed
+since snapshot _N_ (or from _N_ to snapshot _M_). *snapshot diff* _N_
+[*--to*=_M_] [_PATH_...]:: Show the lines that changed in text files.
+*snapshot restore* _N_ _PATH_...:: Bring files back from snapshot _N_ without
+a rollback, after asking. Files that are not in the snapshot stay.
 *boot regenerate*:: Run the kernel pipeline again for every installed
-kernel (module index, initramfs, boot entries, signatures), as root; after
-a transaction whose boot step failed.
+kernel (module index, DKMS modules, initramfs, boot entries, signatures), as
+root; after a transaction whose boot step failed. Every initramfs and unified
+kernel image is built again, also those that are up to date.
 *boot once* _ENTRY_:: Boot _ENTRY_ (a kernel version such as 6.12.1-1, or
 an entry id such as zoios-6.12.1-1) at the next boot only. GRUB gets
 *next_entry* in the environment file of its boot state (ZOI_GRUBENV in
@@ -934,6 +1078,11 @@ variable *LoaderEntryOneShot*. Both accept *--root* (*once*: GRUB only).
 *boot confirm*:: Make the running kernel the default if it was on trial
 with Limine, which tries a new kernel once; run at boot by
 *zoi-limine-boot-success.service*.
+*kernel list*:: List the kernels in /boot with their size: installed, or kept
+from an earlier update, and which one is running.
+*kernel prune* _VERSION_:: Remove a kernel kept from an earlier update, with
+its boot entry and modules, as root. The running kernel, an installed one, and
+the only one known to start the machine are refused.
 *livepatch status*:: Show whether the running kernel is live patched, what
 that fixes, and which fixes need a reboot.
 *livepatch load* [*--boot*]:: Load the live patch installed for the running
@@ -942,27 +1091,32 @@ themselves; *zoi-livepatch.service* loads it at boot, with *--boot*, which
 does nothing after *livepatch disable*.
 *livepatch disable*:: Stop using live patches until *livepatch load*, as
 root.
-*secret hash* _PASSWORD_ [*-a*, *--algorithm*=*yescrypt*|*argon2*]::
-One-way password hash for system.lua. The default, *yescrypt*, is what PAM
+*secret hash* [*-a*, *--algorithm*=*yescrypt*|*argon2*]::
+One-way password hash for system.lua. *hash*, *encrypt* and *import-key* ask
+for the secret, or read it from standard input. The default, *yescrypt*, is what PAM
 (through libxcrypt) checks at login; *argon2* hashes cannot be used for
 logins.
-*secret encrypt* _VALUE_:: Encrypt a string for this machine.
+*secret encrypt*:: Encrypt a string for this machine and user. Values
+for system.lua are encrypted as root.
 *secret decrypt* _SECRET_:: Decrypt a machine-local secret.
 *secret export-key*:: Export the master key (base64).
-*secret import-key* _KEY_:: Import a master key.
+*secret import-key*:: Import a master key. Another one that is there is
+kept as master.key.bak.
 *secure-boot status*:: Show the firmware's Secure Boot state (enabled,
 disabled, setup mode, not supported), whether the boot chain is signed and
 whether that is required, the signing key (sbctl's
 /var/lib/sbctl/keys/db/db.key by default), the running LSMs and lockdown,
 and each boot file that has to be signed, with its signature.
+Without root, the parts only root can read are named as such.
 *secure-boot sign*:: Sign the boot chain again (as root): rebuild the
 unified kernel images, signed, and sign the bootloader's files (see
 *zoid*(8)). These two run locally and accept *--root*.
 *distro build* (*-t*, *--target*=_DEV|IMG_ and *-c*, *--config*=_LUA_
-required) [*--dry-run*]:: Build a ZoiOS image or install to disk: install the
+required) [*--dry-run*] [*--optional-service*=_UNIT_]:: Build a ZoiOS image or install to disk: install the
 configured packages into the target, then apply its accounts, `system({...})`
 settings (hostname, time zone, locales, keyboard, network), `/etc/fstab` and
-services.
+services. A service that cannot be enabled fails the build, unless it is named
+with *--optional-service* (can be repeated): then it is a warning.
 *distro chroot* _TARGET_ [*-r*, *--run*=_CMD_] [*-v*, *--verbose*]:: Enter
 a sysroot chroot with automatic mounts.
 
@@ -975,7 +1129,8 @@ a sysroot chroot with automatic mounts.
   Print concise version and build information.
 
 *extension*, *ext* (*add* | *remove*) _NAME_::
-  Add or remove a Zoi extension.
+  Add or remove a Zoi extension. *add* lists what the extension changes and
+  asks first; without a terminal it needs *--yes*.
 
 *helper* _SUBCOMMAND_::
   Small utilities. *get-hash* _SOURCE_ [*--hash*=_sha512|sha256_]:: Hash
@@ -983,7 +1138,8 @@ a sysroot chroot with automatic mounts.
   `.pkg.lua` recipe, `repo.yaml`, built-in registry, `packages.json`,
   `*.hook.yaml`, `*.sec.yaml` or `advisories.json` file. Hidden
   subcommands (*elevate-install-node*, *elevate-uninstall*,
-  *activate-services*, *post-transaction*, *finish-upgrade*,
+  *activate-services*, *post-transaction*, *finish-upgrade*, *finish-undo*,
+  *recover-installs*,
   *pre-upgrade-hooks*, *snapshot-pre*, *snapshot-record*) are what Zoi runs
   as root through *sudo* or
   *doas*; they are not meant to be run directly.
@@ -1008,10 +1164,14 @@ a setting. See the online configuration reference for every key.
   *system_generations_limit* (also how many btrfs snapshots are kept).
   *snapshots* (*upgrades* by default, *auto*, *apply-only* or *off*) is read
   from the system file only: when ZoiOS snapshots / before a change (see
-  *system snapshot*).
+  *system snapshot*). So are *snapshots_keep_important*, how many from before a
+  change of a kernel, a bootloader, systemd or glibc are kept besides the others
+  (default 4, 0 is no limit), and *snapshots_min_free*, the percentage of the
+  disk snapshots are deleted for (default 10, 0 turns it off).
 
 *Project* (./.zoi/pkgs/config.yaml)::
-  Per-project overrides for the current directory.
+  Per-project overrides for the current directory. Registries, package
+  directories, mirrors and policy are ignored there.
 
 == Files
 
@@ -1121,6 +1281,13 @@ a setting. See the online configuration reference for every key.
   Invalid command-line usage, or *package abi-diff* found a library the
   new build no longer provides.
 
+*3*::
+  *service status*: a named service does not run. *audit*: installed
+  packages are vulnerable.
+
+*4*::
+  *service status*: there is no such service.
+
 == Examples
 
 Install a package from the default registry, answering yes to prompts:
@@ -1150,6 +1317,11 @@ Enter a development shell for the current project:
 Execute a binary without installing it:
 
   zoi exec @core/ripgrep --version
+
+Start a service now and at every boot, and follow its log:
+
+  zoi service enable openssh
+  zoi service logs -f openssh
 
 == Bugs
 

@@ -39,7 +39,7 @@ fn test_install_save_updates_zoi_lua() {
 
     let content = fs::read_to_string(&zoi_lua_path).expect("unwrap failed");
     assert!(
-        content.contains(&pkg_spec),
+        content.contains(&pkg_spec.replace('\\', r"\\")),
         "expected {pkg_spec} to be recorded in zoi.lua, got:\n{content}"
     );
 
@@ -89,7 +89,7 @@ fn test_install_save_records_already_installed_package() {
 
     let content = fs::read_to_string(&zoi_lua_path).expect("unwrap failed");
     assert!(
-        content.contains(&pkg_spec),
+        content.contains(&pkg_spec.replace('\\', r"\\")),
         "already-installed package must still be recorded, got:\n{content}"
     );
 }
@@ -289,4 +289,40 @@ hooks({{ post_install = {{ "touch '{}'" }} }})"#,
         !marker.exists(),
         "the package needing the failed dependency was installed"
     );
+}
+
+/// A dry run changes nothing, `zoi.lua` included, also when the package is
+/// installed already.
+#[test]
+fn test_install_save_dry_run_leaves_zoi_lua_alone() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+
+    ctx.set_current_dir(&root);
+
+    let empty = "project({ name = \"test-project\" })\n";
+    let zoi_lua_path = root.join("zoi.lua");
+    fs::write(&zoi_lua_path, empty).expect("unwrap failed");
+
+    let pkg_lua_path = root.join("tool.pkg.lua");
+    fs::write(&pkg_lua_path, r#"metadata({ name = "tool", repo = "core", version = "1.0.0", description = "test fixture", types = {"source"}, maintainer = {name="test", email="test"} })"#).expect("unwrap failed");
+    let pkg_spec = pkg_lua_path.to_str().expect("unwrap failed").to_string();
+
+    for dry_run in [false, true] {
+        zoi::install_sources(
+            std::slice::from_ref(&pkg_spec),
+            &zoi::SourceInstallOptions {
+                yes: true,
+                save: dry_run,
+                dry_run,
+                scope_override: Some(zoi::Scope::Project),
+                ..Default::default()
+            }
+        )
+        .expect("install should succeed");
+    }
+
+    let content = fs::read_to_string(&zoi_lua_path).expect("unwrap failed");
+    assert_eq!(content, empty);
 }

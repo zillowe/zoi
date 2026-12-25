@@ -9,6 +9,8 @@ use zoi::pkg::install::preflight::{conflict_entry_matches, get_conflicts};
 use zoi::pkg::lua::parser;
 use zoi::pkg::types::{self, Package};
 
+mod common;
+
 /// Parses a recipe whose metadata ends with `extra`.
 fn parse(extra: &str) -> Package {
     let tmp = tempdir().expect("tempdir");
@@ -291,5 +293,26 @@ fn reinstalling_the_same_sub_package_is_not_a_conflict() {
 
     let found =
         get_conflicts(&legacy, Some("legacy"), &[installed]).expect("ok");
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// The commands of the running system are no conflict for an install into
+/// another root.
+#[cfg(unix)]
+#[test]
+fn host_commands_do_not_conflict_with_another_root() {
+    let _ctx = common::TestContextGuard::acquire();
+    let pkg = Package {
+        name: "shell".to_string(),
+        repo: "core".to_string(),
+        conflicts: Some(vec!["sh".to_string()]),
+        ..Default::default()
+    };
+    let found = get_conflicts(&pkg, None, &[]).expect("conflicts");
+    assert_eq!(found.len(), 1, "{found:?}");
+
+    let root = tempdir().expect("tempdir");
+    common::TestContextGuard::set_sysroot(root.path().to_path_buf());
+    let found = get_conflicts(&pkg, None, &[]).expect("conflicts");
     assert!(found.is_empty(), "{found:?}");
 }

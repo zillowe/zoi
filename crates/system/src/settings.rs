@@ -19,6 +19,7 @@ use colored::Colorize;
 
 use crate::config::{AccessControl, KeyboardConfig, SystemConfig};
 use crate::dns::{DNS_FILE, Dns, DnsSetting};
+use crate::plan::Change;
 
 /// First line of a block Zoi manages inside a shared file.
 const BLOCK_BEGIN: &str = "# BEGIN zoi system.lua (managed, do not edit)";
@@ -85,7 +86,9 @@ pub struct SettingsReport {
     pub managed: Vec<String>,
     /// Services to enable (`true`) or disable (`false`): the ones the
     /// settings imply (networkd, timesyncd), overridden by `services({...})`.
-    pub services: BTreeMap<String, bool>
+    pub services: BTreeMap<String, bool>,
+    /// In a dry run, each change with the lines of the file it concerns.
+    pub changes: Vec<Change>
 }
 
 impl SettingsReport {
@@ -153,16 +156,34 @@ pub fn managed_paths(config: &SystemConfig) -> Vec<String> {
     if system.timezone.is_some() {
         add(&["/etc/localtime"]);
     }
-    if system.locale.is_some()
-        || system.locales.is_some()
-        || system.locale_settings.is_some()
-    {
-        add(&["block:/etc/locale.gen", "/etc/locale.conf"]);
+    // Only the files there is something to write to: one a part of the
+    // setting wrote before is removed when nothing asks for it any more.
+    let locale_settings = system.locale_settings.iter().flatten();
+    let generated = match &system.locales {
+        Some(list) => !list.is_empty(),
+        None => {
+            system.locale.is_some()
+                || locale_settings.clone().any(|(key, _)| key != "LANGUAGE")
+        }
+    };
+    if generated {
+        add(&["block:/etc/locale.gen"]);
+    }
+    if system.locale.is_some() || locale_settings.count() > 0 {
+        add(&["/etc/locale.conf"]);
     }
     if system.keymap.is_some() || system.console_font.is_some() {
         add(&["/etc/vconsole.conf"]);
     }
-    if system.keyboard.is_some() {
+    let keyboard = system.keyboard.iter().flat_map(|keyboard| {
+        [
+            &keyboard.layout,
+            &keyboard.variant,
+            &keyboard.model,
+            &keyboard.options
+        ]
+    });
+    if keyboard.flatten().any(|value| !value.is_empty()) {
         add(&[KEYBOARD_FILE]);
     }
     if system.network.as_deref().is_some_and(|n| n != "none") {
@@ -227,7 +248,7 @@ pub fn apply_settings(
     }
     if !config.filesystems.is_empty() {
         let fstab = crate::mount::generate_fstab(&config.filesystems);
-        check(w.write("/etc/fstab", &fstab));
+        check(apply_fstab(&mut w, &fstab));
     }
 
     let mut services = BTreeMap::new();
@@ -381,6 +402,8 @@ pub fn unmanage(
 ) {
     for path in paths {
         if let Err(e) = unmanage_one(root, path, dry_run, report) {
+            // Still there, so the next apply has to try again.
+            report.managed.push(path.clone());
             report
                 .errors
                 .push(format!("Could not remove {path}: {e:#}"));
@@ -397,14 +420,17 @@ fn unmanage_one(
 ) -> Result<()> {
     if let Some(file) = path.strip_prefix(BLOCK_PREFIX) {
         let host = root.join(file.trim_start_matches('/'));
-        let Ok(existing) = fs::read_to_string(&host) else {
-            return Ok(());
-        };
+        let existing = read_or_empty(&host)?;
         if !existing.lines().any(|l| l == BLOCK_BEGIN) {
             return Ok(());
         }
-        if !dry_run {
-            fs::write(&host, with_managed_block(&existing, &[]))?;
+        let rest = with_managed_block(&existing, &[]);
+        if dry_run {
+            report
+                .changes
+                .push(Change::file(file, Some(&existing), &rest));
+        } else {
+            zoi_core::atomic::write(&host, rest, 0o644)?;
         }
         report.removed.push(format!("Zoi's block in {file}"));
         return Ok(());
@@ -425,7 +451,9 @@ fn unmanage_one(
     if meta.is_dir() {
         return Ok(());
     }
-    if !dry_run {
+    if dry_run {
+        report.changes.push(Change::remove(path));
+    } else {
         fs::remove_file(&host)?;
     }
     report.removed.push(path.to_string());
@@ -523,7 +551,14 @@ impl Writer<'_> {
         {
             return Ok(());
         }
-        if !self.dry_run {
+        if self.dry_run {
+            let old = current_text(&path);
+            self.report.changes.push(Change::file(
+                guest,
+                old.as_deref(),
+                content
+            ));
+        } else {
             // A symlink (e.g. a resolv.conf pointing elsewhere) is replaced,
             // never written through.
             zoi_core::atomic::replace(&path, content, 0o644)
@@ -539,7 +574,14 @@ impl Writer<'_> {
         if fs::read_link(&path).is_ok_and(|t| t == Path::new(target)) {
             return Ok(());
         }
-        if !self.dry_run {
+        if self.dry_run {
+            let old = current_text(&path);
+            self.report.changes.push(Change::file(
+                guest,
+                old.as_deref(),
+                &format!("-> {target}")
+            ));
+        } else {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -558,7 +600,7 @@ impl Writer<'_> {
     /// Replaces Zoi's block in `guest` (keeping the rest of the file), or
     /// appends it.
     fn managed_block(&mut self, guest: &str, lines: &[String]) -> Result<()> {
-        let existing = fs::read_to_string(self.path(guest)).unwrap_or_default();
+        let existing = read_or_empty(&self.path(guest))?;
         let content = with_managed_block(&existing, lines);
         self.write(guest, &content)
     }
@@ -566,6 +608,29 @@ impl Writer<'_> {
     /// Records a setting that could not be applied.
     fn warn(&mut self, message: String) {
         self.report.warnings.push(message);
+    }
+}
+
+/// What a dry run shows of what is at `path`: a file's text or a link's
+/// target (`-> ...`), or `None` when nothing is there.
+fn current_text(path: &Path) -> Option<String> {
+    fs::symlink_metadata(path).ok()?;
+    Some(fs::read_link(path).map_or_else(
+        |_| fs::read_to_string(path).unwrap_or_default(),
+        |target| format!("-> {}", target.display())
+    ))
+}
+
+/// The text of the file at `path`, empty when there is none. A file that is
+/// there and cannot be read is an error: taken as empty, writing it back
+/// would lose everything in it.
+fn read_or_empty(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => {
+            Err(e).with_context(|| format!("Failed to read {}", path.display()))
+        }
     }
 }
 
@@ -584,15 +649,21 @@ fn make_symlink(_target: &str, _path: &Path) -> std::io::Result<()> {
     ))
 }
 
-/// `existing` with Zoi's block replaced by (or extended with) `lines`.
+/// `existing` with Zoi's block replaced by (or extended with) `lines`. When
+/// the block's last line is missing, only its first line goes: where it
+/// ended is not known, and what follows may be anybody's.
 #[must_use]
 pub fn with_managed_block(existing: &str, lines: &[String]) -> String {
     let mut out = String::new();
     let mut skipping = false;
     let mut had_block = false;
-    for line in existing.lines() {
+    let mut rest = existing.lines();
+    while let Some(line) = rest.next() {
         if line == BLOCK_BEGIN {
-            skipping = true;
+            skipping = rest
+                .clone()
+                .take_while(|l| *l != BLOCK_BEGIN)
+                .any(|l| l == BLOCK_END);
             had_block = true;
         } else if line == BLOCK_END && skipping {
             skipping = false;
@@ -637,6 +708,104 @@ pub fn normalize_guest_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Where the `/etc/fstab` that [`apply_fstab`] replaces is kept.
+const FSTAB_BACKUP: &str = "/etc/fstab.zoi-bak";
+
+/// Writes `/etc/fstab`, keeping the one before it in [`FSTAB_BACKUP`]. On
+/// the running system `findmnt` checks it first: a mistake in it can stop
+/// the next start.
+fn apply_fstab(w: &mut Writer, fstab: &str) -> Result<()> {
+    let old = read_or_empty(&w.path("/etc/fstab"))?;
+    if old == fstab {
+        return Ok(());
+    }
+    if w.root == Path::new("/") {
+        verify_fstab(fstab)?;
+    }
+    let has_entries = old
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && !line.starts_with('#'));
+    if has_entries && !w.dry_run {
+        zoi_core::atomic::replace(&w.path(FSTAB_BACKUP), &old, 0o644)
+            .with_context(|| format!("Failed to write {FSTAB_BACKUP}"))?;
+    }
+    w.write("/etc/fstab", fstab)
+}
+
+/// Checks the text of an `/etc/fstab` with `findmnt --verify`, when the
+/// system has it.
+fn verify_fstab(fstab: &str) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut file = tempfile::NamedTempFile::new()
+        .context("Failed to make a file to check /etc/fstab with")?;
+    file.write_all(fstab.as_bytes())?;
+    file.flush()?;
+    let Ok(output) = Command::new("findmnt")
+        .args(["--verify", "--tab-file"])
+        .arg(file.path())
+        .env("LC_ALL", "C")
+        .output()
+    else {
+        return Ok(());
+    };
+    let problems = fstab_problems(
+        fstab,
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr)
+    );
+    if !problems.is_empty() {
+        bail!(
+            "filesystems({{...}}) in system.lua would make a wrong \
+             /etc/fstab, so it was left as it is: {}",
+            problems.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// The errors in what `findmnt --verify` printed about `fstab`, each with
+/// its mount point. Not all of them stop a start: systemd makes a missing
+/// mount point, and a device with `nofail` need not be there.
+fn fstab_problems(fstab: &str, stdout: &str, stderr: &str) -> Vec<String> {
+    let may_be_missing = |target: &str| {
+        fstab.lines().any(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            fields
+                .next()
+                .map(|field| field.replace("\\040", " "))
+                .as_deref()
+                == Some(target)
+                && fields
+                    .nth(1)
+                    .is_some_and(|o| o.split(',').any(|o| o == "nofail"))
+        })
+    };
+    let mut problems: Vec<String> = stderr
+        .lines()
+        .filter(|line| line.contains("parse error at line"))
+        .map(|line| line.trim().to_string())
+        .collect();
+    let mut target = "";
+    for line in stdout.lines() {
+        let Some(error) = line.trim_start().strip_prefix("[E] ") else {
+            // Each entry's messages are indented under its mount point.
+            if !line.starts_with(char::is_whitespace) {
+                target = line;
+            }
+            continue;
+        };
+        let harmless = error.contains("boot required target")
+            || (error.contains("boot required source")
+                && may_be_missing(target));
+        if !harmless {
+            problems.push(format!("{target}: {error}"));
+        }
+    }
+    problems
 }
 
 /// Fails unless every character of `value` is allowed by `ok`.
@@ -761,7 +930,7 @@ fn apply_locale(w: &mut Writer, config: &SystemConfig) -> Result<()> {
         w.managed_block("/etc/locale.gen", &entries)?;
         let gen_changed = w.report.changed.len() > before;
         let archive = w.path("/usr/lib/locale/locale-archive");
-        if (gen_changed || !archive.exists()) && !w.dry_run {
+        if gen_changed || !archive.exists() {
             run_locale_gen(w);
         }
     }
@@ -812,6 +981,12 @@ fn run_locale_gen(w: &mut Writer) {
              @core/glibc)"
                 .to_string()
         );
+        return;
+    }
+    if w.dry_run {
+        w.report.changes.push(Change::update(
+            "/usr/lib/locale/locale-archive: locale-gen compiles the locales"
+        ));
         return;
     }
     let mut cmd = Command::new("/usr/bin/locale-gen");
@@ -959,7 +1134,7 @@ fn apply_dns(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1009,5 +1184,30 @@ mod tests {
         ntp_services(root.path(), true, &mut services);
         assert_eq!(services.get(NTP_SERVICE), Some(&true));
         assert!(!services.contains_key("chronyd.service"));
+    }
+    #[test]
+    fn a_block_without_an_end_loses_nothing_below_it() {
+        let text = format!("a\n{BLOCK_BEGIN}\nold\nb\n");
+        assert_eq!(with_managed_block(&text, &[]), "a\nold\nb\n");
+        let twice =
+            format!("{BLOCK_BEGIN}\nx\n{BLOCK_BEGIN}\ny\n{BLOCK_END}\n");
+        assert_eq!(with_managed_block(&twice, &[]), "x\n");
+    }
+
+    #[test]
+    fn only_errors_that_matter_keep_an_fstab_back() {
+        let fstab = "# comment\nUUID=1 / btrfs defaults 0 1\nUUID=2 /usb ext4 \
+                     noatime,nofail 0 2\nUUID=3 /data ext4 defaults 0 2\n";
+        let output = "/usb\n   [E] unreachable on boot required target: No \
+                      such file\n   [E] unreachable on boot required source: \
+                      UUID=2\n/data\n   [W] non-canonical target path (real: \
+                      /x)\n   [E] unreachable on boot required source: \
+                      UUID=3\n";
+        assert_eq!(
+            fstab_problems(fstab, output, "\n0 parse errors, 3 errors\n"),
+            ["/data: unreachable on boot required source: UUID=3"]
+        );
+        let broken = "findmnt: /tmp/x: parse error at line 3 -- ignored\n";
+        assert_eq!(fstab_problems(fstab, "", broken).len(), 1);
     }
 }

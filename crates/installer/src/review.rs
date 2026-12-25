@@ -17,8 +17,8 @@ use zoi_system::dns::Dns;
 
 use crate::beside::DiskDetails;
 use crate::config::{
-    Bootloader, Credentials, DiskConfig, Filesystem, Firewall, Firmware,
-    InstallConfig, Network, Swap, Unlock, WholeDisk
+    After, Bootloader, Credentials, DiskConfig, Filesystem, Firewall, Firmware,
+    InstallConfig, Network, Swap, Unlock, User, WholeDisk
 };
 use crate::disk::{self, DiskUse, PartitionRole};
 use crate::distro::Distro;
@@ -61,7 +61,14 @@ pub struct Machine {
     /// The disk to install beside other systems on, or partitioned by hand,
     /// as read (see [`Machine::with_disk_details`]), or why it could not
     /// be.
-    pub details: Option<std::result::Result<DiskDetails, String>>
+    pub details: Option<std::result::Result<DiskDetails, String>>,
+    /// What the configuration names and this system does not have, for
+    /// people: the time zone, locale or keymap (see
+    /// [`Machine::with_disk_details`]).
+    pub unknown_settings: Vec<String>,
+    /// The services the user added that no package is known to have (see
+    /// [`Machine::with_unknown_services`]).
+    pub unknown_services: Vec<String>
 }
 
 impl Machine {
@@ -102,25 +109,65 @@ impl Machine {
             zfs: crate::zfs::usable(),
             stratis: crate::stratis::usable(),
             secure_boot: zoi_system::secure_boot::firmware_state(),
-            details: None
+            details: None,
+            unknown_settings: Vec::new(),
+            unknown_services: Vec::new()
         }
     }
 
     /// Reads the disk `config` installs beside other systems on, or that
     /// was partitioned by hand (its partitions, and the ESP's room and
-    /// loaders), when it does.
+    /// loaders), when it does. Also looks for the time zone, locale and
+    /// keymap of `config` on this system.
     #[must_use]
-    pub fn with_disk_details(mut self, config: &InstallConfig) -> Self {
+    pub fn with_disk_details(self, config: &InstallConfig) -> Self {
+        let mut machine = self.with_unknown_settings(config);
         let device = match &config.disk {
             Some(DiskConfig::Beside(beside)) => Some(&beside.device),
             Some(DiskConfig::Manual(manual)) => Some(&manual.device),
             _ => None
         };
         if let Some(device) = device {
-            self.details = Some(
+            machine.details = Some(
                 crate::beside::inspect(device, true)
                     .map_err(|e| format!("{e:#}"))
             );
+        }
+        machine
+    }
+
+    /// Looks for the time zone, locale and keymap of `config` on this
+    /// system.
+    #[must_use]
+    pub fn with_unknown_settings(mut self, config: &InstallConfig) -> Self {
+        self.unknown_settings = unknown_settings(config, Path::new("/"));
+        self
+    }
+
+    /// Asks `zoi` for the packages with the services the user added, when
+    /// the registries it has synced are all there is to install from.
+    #[must_use]
+    pub fn with_unknown_services(
+        mut self,
+        config: &InstallConfig,
+        distro: &Distro,
+        zoi: &str
+    ) -> Self {
+        let others = config.offline_packages.is_some()
+            || !config.registries.is_empty()
+            || !distro.registries.is_empty();
+        if !others {
+            let added = crate::system_lua::added_services(
+                config,
+                distro,
+                &disk::Layout::default(),
+                &crate::system_lua::Extras::default()
+            );
+            self.unknown_services = unknown_services(added, |file| {
+                let path = format!("systemd/system/{file}");
+                Runner::query(zoi, &["provides", &path])
+                    .is_ok_and(|found| !found.contains("No packages found"))
+            });
         }
         self
     }
@@ -129,6 +176,60 @@ impl Machine {
     fn disk(&self, path: &str) -> Option<&DiskUse> {
         self.disks.iter().find(|d| d.disk.path == path)
     }
+}
+
+/// The time zone, locale and keymap of `config` that the system at `root`
+/// does not have: the new system, made of the same packages, would not
+/// either, and its installation fail at its end. Those `root` has no list of
+/// are not checked.
+fn unknown_settings(config: &InstallConfig, root: &Path) -> Vec<String> {
+    let mut unknown = Vec::new();
+    let zones = root.join("usr/share/zoneinfo");
+    if zones.is_dir() && !zones.join(&config.timezone).is_file() {
+        unknown.push(format!(
+            "there is no time zone '{}': see timedatectl list-timezones",
+            config.timezone
+        ));
+    }
+    if let Ok(list) =
+        std::fs::read_to_string(root.join("usr/share/i18n/SUPPORTED"))
+        && !list.lines().any(|line| {
+            line.split_whitespace().next() == Some(config.locale.as_str())
+        })
+    {
+        unknown.push(format!(
+            "there is no locale '{}': see /usr/share/i18n/SUPPORTED",
+            config.locale
+        ));
+    }
+    let keymaps = crate::tui::keymaps_in(&root.join("usr/share/kbd/keymaps"));
+    if !keymaps.is_empty() && !keymaps.contains(&config.keymap) {
+        unknown.push(format!(
+            "there is no keyboard layout '{}': see localectl list-keymaps",
+            config.keymap
+        ));
+    }
+    unknown
+}
+
+/// The services in `added` whose unit files no package has, as `provided`
+/// tells. None when not even systemd's own are found: then the registries'
+/// file lists are not there.
+fn unknown_services(
+    mut added: Vec<String>,
+    provided: impl Fn(&str) -> bool
+) -> Vec<String> {
+    added.retain(|unit| {
+        // Zoi writes the units of its packages' services itself.
+        !unit.starts_with("zoi-")
+            && !zoi_system::service::unit_files(unit)
+                .iter()
+                .any(|file| provided(file))
+    });
+    if !added.is_empty() && !provided("multi-user.target") {
+        added.clear();
+    }
+    added
 }
 
 /// The free bytes in `df -B1 --output=avail` output.
@@ -162,6 +263,9 @@ fn on_disk(partition: &str, disk: &str) -> bool {
 /// What a recovery key is, in the review.
 const RECOVERY_KEY: &str = "Recovery key: made and shown once when the \
                             installation is done; keep it somewhere safe";
+
+/// What the review says of a disk that is not encrypted.
+const NOT_ENCRYPTED: &str = "Encryption: none";
 
 /// Why the disk cannot be unlocked with a TPM2.
 const NO_TPM2: &str = "this machine has no TPM 2.0 to unlock the disk with \
@@ -216,11 +320,72 @@ pub(crate) fn gib(bytes: u64) -> String {
     format!("{gib:.1} GiB")
 }
 
+/// What to know about the `credentials` that come with `config`: accounts
+/// nobody can log in to, and a passphrase that encrypts nothing, which may be
+/// a mistake in an answer file.
+#[must_use]
+pub fn credential_findings(
+    config: &InstallConfig,
+    credentials: &Credentials
+) -> Vec<Finding> {
+    let mut found: Vec<Finding> = config
+        .users
+        .iter()
+        .filter(|user| {
+            credentials.user_hash(&user.name).is_none()
+                && user.ssh_keys.is_empty()
+        })
+        .map(|user| {
+            Finding::warning(format!(
+                "{} has no password and no SSH key, and so cannot log in",
+                user.name
+            ))
+        })
+        .collect();
+    let passphrase = credentials
+        .encryption_password
+        .as_deref()
+        .is_some_and(|p| !p.is_empty());
+    // Filesystems mounted already may be on volumes it opens.
+    if passphrase
+        && !config.encrypts()
+        && !matches!(config.disk, Some(DiskConfig::PreMounted))
+    {
+        found.push(Finding::warning(
+            "a passphrase for the disk is given, but the disk is not encrypted"
+                .to_string()
+        ));
+    }
+    found
+}
+
+/// Warnings for the services of `machine` no package is known to have.
+#[must_use]
+pub fn service_findings(machine: &Machine) -> Vec<Finding> {
+    machine
+        .unknown_services
+        .iter()
+        .map(|unit| {
+            Finding::warning(format!(
+                "no package has the service {unit}, so it will probably not \
+                 be enabled: check its name"
+            ))
+        })
+        .collect()
+}
+
 /// Checks `machine` for installing `config`.
 #[must_use]
 pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
-    let mut found = Vec::new();
+    let mut found: Vec<Finding> = machine
+        .unknown_settings
+        .iter()
+        .cloned()
+        .map(Finding::error)
+        .collect();
+    found.extend(service_findings(machine));
     let bootloader = config.bootloader.as_ref();
+    let swap = config.swap_file_gib(machine.memory_kib).unwrap_or(0);
     if let Some(setup) = &config.secure_boot {
         use zoi_system::secure_boot::SecureBootState;
         match machine.secure_boot {
@@ -239,6 +404,15 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
             }
             _ => {}
         }
+    } else if machine.secure_boot
+        == zoi_system::secure_boot::SecureBootState::Enabled
+    {
+        found.push(Finding::warning(
+            "Secure Boot is on in this machine's firmware, and the new system \
+             is not signed, so it will not start: turn Secure Boot off in the \
+             firmware settings before you restart"
+                .to_string()
+        ));
     }
     if crate::netdisk::holds_system(config) {
         found.push(Finding::warning(
@@ -267,7 +441,7 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                         whole.device
                     ))),
                     (Some(Ok(details)), Some(boot)) => {
-                        if let Err(e) = crate::beside::check_shared_esp(
+                        match crate::beside::check_shared_esp(
                             boot.kind, details, own
                         )
                         .and_then(|()| {
@@ -275,16 +449,32 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                                 &details.table,
                                 whole,
                                 boot.kind,
-                                details.esp_free
+                                details.boot_room()
                             )
                         }) {
-                            found.push(Finding::error(format!("{e:#}")));
+                            Ok(plan) => {
+                                found.extend(
+                                    crate::disk_checks::swap_room_beside(
+                                        whole,
+                                        &details.table,
+                                        &plan,
+                                        swap
+                                    )
+                                );
+                            }
+                            Err(e) => {
+                                found.push(Finding::error(format!("{e:#}")));
+                            }
                         }
                     }
                     (Some(Ok(_)), None) => {}
                 }
             }
-            let swap = config.swap_file_gib(machine.memory_kib).unwrap_or(0);
+            if !beside {
+                found.extend(crate::disk_checks::swap_room_whole_disk(
+                    whole, swap
+                ));
+            }
             let plan = bootloader
                 .map(|b| disk::partition_plan(whole, machine.uefi, b.kind));
             let mut members = vec![whole.device.as_str()];
@@ -383,14 +573,6 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                     crate::zfs::POOL
                 )));
             }
-            if whole.raid.is_some() && machine.uefi {
-                found.push(Finding::warning(format!(
-                    "only {}'s EFI system partition is used: the other disks \
-                     get one too, empty; to boot from them if {0} fails, copy \
-                     it over after each kernel update",
-                    whole.device
-                )));
-            }
         }
         Some(DiskConfig::Manual(manual)) => {
             check_disk(&mut found, machine, &manual.device);
@@ -422,6 +604,9 @@ pub fn preflight(config: &InstallConfig, machine: &Machine) -> Vec<Finding> {
                         machine.uefi,
                         boot.kind,
                         own
+                    ));
+                    found.extend(crate::disk_checks::swap_room_manual(
+                        manual, details, swap
                     ));
                 }
                 (Some(Err(e)), _) => found.push(Finding::error(format!(
@@ -873,6 +1058,16 @@ fn manual_lines(
                 let luks = manual.encrypt && root;
                 if manual.keep_home && root {
                     ("REPLACE", format!("/, the system on it (now {current})"))
+                } else if crate::manual::random_key_swap(manual, details, p)
+                    .is_some()
+                {
+                    (
+                        "FORMAT",
+                        format!(
+                            "swap, encrypted with a new random key at each \
+                             start (now {current})"
+                        )
+                    )
                 } else if p.format || luks {
                     (
                         "FORMAT",
@@ -900,6 +1095,23 @@ fn manual_lines(
              packages, /etc, /root, /var and /srv) and its snapshots"
                 .to_string()
         );
+        let btrfs = manual
+            .at(crate::config::ManualMount::Root)
+            .is_some_and(|p| p.filesystem == Some(Filesystem::Btrfs));
+        if btrfs {
+            lines.push(format!(
+                "Also kept, where the old system has them: the btrfs \
+                 subvolumes {}",
+                disk::BTRFS_SUBVOLUMES
+                    .iter()
+                    .filter(|(name, _)| {
+                        disk::BTRFS_DATA_SUBVOLUMES.contains(name)
+                    })
+                    .map(|(name, mount)| format!("{name} ({mount})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         lines.push(
             "A user created with the same name gets their /home directory back"
                 .to_string()
@@ -918,6 +1130,8 @@ fn manual_lines(
     }
     if manual.encrypt {
         lines.extend(key_lines(config));
+    } else {
+        lines.push(NOT_ENCRYPTED.to_string());
     }
     lines
 }
@@ -985,6 +1199,13 @@ fn multi_disk_lines(
                 parts(plan.root)
             ));
         }
+        if machine.uefi && level != crate::config::RaidLevel::Raid0 {
+            lines.push(
+                "The other disks' EFI system partitions are kept the same as \
+                 the first, to start from when it fails"
+                    .to_string()
+            );
+        }
     }
     if let Some(home) = &whole.home_disk {
         lines.push(format!(
@@ -1018,7 +1239,7 @@ fn beside_lines(
         .as_ref()
         .map_or(Bootloader::SystemdBoot, |b| b.kind);
     let Ok(plan) =
-        crate::beside::plan(&details.table, whole, boot, details.esp_free)
+        crate::beside::plan(&details.table, whole, boot, details.boot_room())
     else {
         lines.push("(the new system does not fit: see the checks)".to_string());
         return lines;
@@ -1027,7 +1248,8 @@ fn beside_lines(
     let shrunk = whole
         .shrink
         .as_ref()
-        .and_then(|shrink| crate::shrink::target(table, shrink).ok());
+        .and_then(|shrink| crate::shrink::target(table, shrink).ok())
+        .filter(|(part, sectors)| *sectors < part.size);
     if let Some((part, sectors)) = shrunk {
         lines.push(format!(
             "SHRINK {} from {} to {}: have a backup of what is on it. Do not \
@@ -1208,10 +1430,25 @@ fn layout_lines(config: &InstallConfig, whole: &WholeDisk) -> Vec<String> {
                     whole.unlock.label()
                 ));
                 lines.extend(key_lines(config));
+            } else {
+                lines.push(NOT_ENCRYPTED.to_string());
             }
         }
     }
     lines
+}
+
+/// What the review adds to a user's line when there is no password.
+fn password_note(user: &User, credentials: &Credentials) -> &'static str {
+    if credentials.user_hash(&user.name).is_some() {
+        ""
+    } else if user.ssh_keys.is_empty() {
+        ", no password: locked"
+    } else if user.sudo {
+        ", no password: only its SSH keys log in, and sudo does not work"
+    } else {
+        ", no password: only its SSH keys log in"
+    }
 }
 
 /// What `config` will install on `machine`, part by part.
@@ -1222,7 +1459,13 @@ pub fn review(
     distro: &Distro,
     machine: &Machine
 ) -> Review {
-    let mut sections = vec![disk_section(config, machine, &distro.id)];
+    let mut disk = disk_section(config, machine, &distro.id);
+    if config.encrypts() && credentials.backup_passphrase.is_some() {
+        disk.lines.push(
+            "Backup passphrase: opens the encrypted disk too".to_string()
+        );
+    }
+    let mut sections = vec![disk];
 
     let mut boot = vec![format!(
         "Firmware: {}",
@@ -1307,7 +1550,7 @@ pub fn review(
 
     let mut accounts = vec![format!(
         "root: {}",
-        if credentials.root_password_hash.is_some() {
+        if credentials.root_hash().is_some() {
             "password set"
         } else {
             "locked"
@@ -1323,10 +1566,11 @@ pub fn review(
         if !groups.is_empty() {
             notes.push(format!("groups: {}", groups.join(", ")));
         }
+        let password = password_note(user, credentials);
         accounts.push(if notes.is_empty() {
-            user.name.clone()
+            format!("{}{password}", user.name)
         } else {
-            format!("{} ({})", user.name, notes.join("; "))
+            format!("{} ({}){password}", user.name, notes.join("; "))
         });
         for key in &user.ssh_keys {
             accounts.push(format!("  SSH key: {}", short_key(key)));
@@ -1395,7 +1639,15 @@ pub fn review(
         match &config.network {
             Network::Networkd => "systemd-networkd (DHCP)".to_string(),
             Network::NetworkManager => "NetworkManager".to_string(),
-            Network::Static(n) => format!("{} on {}", n.address, n.interface),
+            Network::Static(n) => format!(
+                "{} on {}, {}",
+                n.address,
+                n.interface,
+                n.gateway.as_ref().map_or_else(
+                    || "no gateway".to_string(),
+                    |gateway| format!("gateway {gateway}")
+                )
+            ),
             Network::None => "none".to_string()
         }
     ));
@@ -1518,7 +1770,29 @@ pub fn review(
                 .collect()
         });
     }
+    if let Some(after) = config.after {
+        sections.push(Section {
+            title: "After an installation with --silent".to_string(),
+            lines: vec![
+                match after {
+                    After::Reboot => "The computer restarts",
+                    After::Poweroff => "The computer turns off"
+                }
+                .to_string(),
+            ]
+        });
+    }
 
+    // One that has its new size already is not shrunk again.
+    let shrinks = match (&config.disk, &machine.details) {
+        (Some(DiskConfig::Beside(beside)), details) => {
+            beside.shrink.as_ref().is_some_and(|shrink| {
+                !matches!(details, Some(Ok(details))
+                    if crate::shrink::done(&details.table, shrink).is_some())
+            })
+        }
+        _ => false
+    };
     Review {
         sections,
         erases: match &config.disk {
@@ -1526,13 +1800,13 @@ pub fn review(
             _ => None
         },
         changes: match &config.disk {
-            Some(DiskConfig::Beside(beside)) if beside.shrink.is_none() => {
+            Some(DiskConfig::Beside(beside)) if !shrinks => {
                 Some(beside.device.clone())
             }
             _ => None
         },
         shrinks: match &config.disk {
-            Some(DiskConfig::Beside(beside)) if beside.shrink.is_some() => {
+            Some(DiskConfig::Beside(beside)) if shrinks => {
                 Some(beside.device.clone())
             }
             _ => None
@@ -1559,7 +1833,7 @@ pub fn review(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BootloaderConfig, User, WholeDisk};
+    use crate::config::{BootloaderConfig, StaticNetwork};
     use crate::disk::Disk;
 
     /// A free 500 GB disk.
@@ -1624,7 +1898,9 @@ mod tests {
             zfs: true,
             stratis: true,
             secure_boot: zoi_system::secure_boot::SecureBootState::Disabled,
-            details: None
+            details: None,
+            unknown_settings: Vec::new(),
+            unknown_services: Vec::new()
         };
         (distro, config, machine)
     }
@@ -1633,6 +1909,16 @@ mod tests {
     fn a_free_disk_passes() {
         let (_, config, machine) = setup();
         assert_eq!(preflight(&config, &machine), []);
+    }
+
+    #[test]
+    fn an_unsigned_system_is_warned_about_with_secure_boot_on() {
+        let (_, config, mut machine) = setup();
+        assert!(config.secure_boot.is_none());
+        machine.secure_boot = zoi_system::secure_boot::SecureBootState::Enabled;
+        let found = preflight(&config, &machine);
+        assert!(!has_errors(&found));
+        assert!(found.iter().any(|f| f.text.contains("will not start")));
     }
 
     #[test]
@@ -1715,6 +2001,184 @@ mod tests {
     }
 
     #[test]
+    fn a_swap_file_has_to_fit_beside_the_system() {
+        let (_, mut config, mut machine) = setup();
+        machine.memory_kib = 64 << 20;
+        config.hibernate = true;
+        let refused = |config: &InstallConfig, machine: &Machine| {
+            preflight(config, machine)
+                .iter()
+                .any(|f| f.text.contains("64 GiB swap file"))
+        };
+        // The whole disk is /, with room for it.
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.filesystem = Filesystem::Ext4;
+        }
+        assert!(!refused(&config, &machine));
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.separate_home = true;
+        }
+        assert!(refused(&config, &machine));
+
+        // By hand, on a partition of 40 GiB.
+        let details = DiskDetails {
+            table: crate::beside::parse_sfdisk(
+                r#"{"partitiontable": {"label": "gpt", "device": "/dev/vda",
+                "firstlba": 2048, "lastlba": 209715166, "sectorsize": 512,
+                "partitions": [
+                  {"node": "/dev/vda1", "start": 2048, "size": 2097152,
+                   "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"},
+                  {"node": "/dev/vda2", "start": 2099200, "size": 83886080,
+                   "type": "0FC63DAF-8483-4772-8E79-3D69D8477DE4"}]}}"#
+            )
+            .expect("table"),
+            filesystems: Vec::new(),
+            esp_free: 0,
+            esp_files: Vec::new()
+        };
+        let mut manual =
+            crate::manual::prefill(&details, Bootloader::SystemdBoot);
+        manual.partitions.push(crate::config::ManualPartition {
+            partition: "/dev/vda2".to_string(),
+            mount: crate::config::ManualMount::Root,
+            filesystem: Some(Filesystem::Ext4),
+            format: true,
+            format_anyway: false
+        });
+        config.disk = Some(DiskConfig::Manual(manual));
+        machine.details = Some(Ok(details));
+        assert!(refused(&config, &machine));
+        config.swap_size_gib = Some(16);
+        assert!(!has_errors(&preflight(&config, &machine)));
+    }
+
+    #[test]
+    fn settings_this_system_does_not_have_are_errors() {
+        let (_, mut config, mut machine) = setup();
+        let root = tempfile::tempdir().expect("tempdir");
+        // Without lists nothing is checked.
+        assert_eq!(
+            unknown_settings(&config, root.path()),
+            Vec::<String>::new()
+        );
+        let write = |path: &str, text: &str| {
+            let path = root.path().join("usr/share").join(path);
+            let dir = path.parent().expect("a folder");
+            std::fs::create_dir_all(dir).expect("folder");
+            std::fs::write(path, text).expect("file");
+        };
+        write("zoneinfo/Europe/Berlin", "");
+        write("i18n/SUPPORTED", "de_DE.UTF-8 UTF-8\nhi_IN UTF-8\n");
+        write("kbd/keymaps/i386/qwertz/de-latin1.map.gz", "");
+        config.timezone = "Europe/Berlin".to_string();
+        config.locale = "hi_IN".to_string();
+        config.keymap = "de-latin1".to_string();
+        assert_eq!(
+            unknown_settings(&config, root.path()),
+            Vec::<String>::new()
+        );
+        config.timezone = "Europe/Berln".to_string();
+        config.locale = "de_DE.utf8".to_string();
+        config.keymap = "de-latin".to_string();
+        machine.unknown_settings = unknown_settings(&config, root.path());
+        assert_eq!(machine.unknown_settings.len(), 3);
+        let found = preflight(&config, &machine);
+        for name in ["Europe/Berln", "de_DE.utf8", "de-latin"] {
+            assert!(
+                found.iter().any(|f| f.severity == Severity::Error
+                    && f.text.contains(&format!("'{name}'"))),
+                "{name}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn services_no_package_has_are_warnings() {
+        let added = || {
+            [
+                "sshd",
+                "getty@tty5.service",
+                "shhd.service",
+                "zoi-a.service"
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        let known = ["sshd.service", "getty@.service", "multi-user.target"];
+        let unknown = unknown_services(added(), |file| known.contains(&file));
+        assert_eq!(unknown, ["shhd.service"]);
+        // Without file lists nothing is known.
+        assert_eq!(unknown_services(added(), |_| false), Vec::<String>::new());
+
+        let (_, config, mut machine) = setup();
+        machine.unknown_services = unknown;
+        let found = preflight(&config, &machine);
+        assert!(!has_errors(&found), "{found:?}");
+        assert!(found.iter().any(|f| f.text.contains("shhd.service")));
+    }
+
+    #[test]
+    fn missing_passwords_and_an_unused_passphrase_are_told() {
+        let (distro, mut config, machine) = setup();
+        let mut credentials = Credentials {
+            encryption_password: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let found = credential_findings(&config, &credentials);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found.iter().all(|f| f.text.starts_with("zaid has no")));
+        let text = |config: &InstallConfig, credentials: &Credentials| {
+            review(config, credentials, &distro, &machine).text()
+        };
+        let shown = text(&config, &credentials);
+        assert!(
+            shown.contains("zaid (groups: wheel), no password: locked"),
+            "{shown}"
+        );
+        if let Some(user) = config.users.first_mut() {
+            user.ssh_keys = vec!["ssh-ed25519 AAAA zaid".to_string()];
+        }
+        assert_eq!(credential_findings(&config, &credentials), []);
+        let shown = text(&config, &credentials);
+        assert!(shown.contains("sudo does not work"), "{shown}");
+        credentials
+            .users
+            .insert("zaid".to_string(), "$y$x".to_string());
+        credentials.backup_passphrase = Some("another".to_string());
+        let shown = text(&config, &credentials);
+        assert!(!shown.contains("no password"), "{shown}");
+        assert!(shown.contains("Backup passphrase"), "{shown}");
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.encrypt = false;
+        }
+        let found = credential_findings(&config, &credentials);
+        assert!(
+            found.iter().any(|f| f.text.contains("not encrypted")),
+            "{found:?}"
+        );
+        assert!(text(&config, &credentials).contains("Encryption: none"));
+    }
+
+    #[test]
+    fn the_gateway_and_what_happens_afterwards_are_shown() {
+        let (distro, mut config, machine) = setup();
+        config.network = Network::Static(StaticNetwork {
+            interface: "enp1s0".to_string(),
+            address: "10.0.0.2/24".to_string(),
+            gateway: Some("10.0.0.1".to_string()),
+            dns: Vec::new()
+        });
+        config.after = Some(After::Reboot);
+        let text =
+            review(&config, &Credentials::default(), &distro, &machine).text();
+        assert!(
+            text.contains("10.0.0.2/24 on enp1s0, gateway 10.0.0.1"),
+            "{text}"
+        );
+        assert!(text.contains("The computer restarts"), "{text}");
+    }
+
+    #[test]
     fn a_pre_mounted_target_needs_room() {
         let (_, mut config, mut machine) = setup();
         config.disk = Some(DiskConfig::PreMounted);
@@ -1740,7 +2204,7 @@ mod tests {
             "/dev/vda1",
             "1 GiB  EFI system partition, FAT32, at /boot",
             "the rest  /, btrfs in LUKS2",
-            "@snapshots (/.snapshots); zstd compression",
+            "@libvirt (/var/lib/libvirt/images); zstd compression",
             "Snapshots of / (into @snapshots): before system changes and",
             "Bootloader: systemd-boot, menu timeout 3 s",
             "root: locked",
@@ -1879,12 +2343,12 @@ mod tests {
             .extend([free_disk("/dev/vdb"), free_disk("/dev/vdc")]);
         let found = preflight(&config, &machine);
         assert!(!has_errors(&found), "{found:?}");
-        assert!(found.iter().any(|f| f.text.contains("only /dev/vda's EFI")));
         let text =
             review(&config, &Credentials::default(), &distro, &machine).text();
         for wanted in [
             "ERASE /dev/vdb  500.0 GB  Disk (nvme) too, laid out the same",
             "/dev/md/root: RAID1 (mirrored) of /dev/vda2 + /dev/vdb2",
+            "The other disks' EFI system partitions are kept the same",
             "ERASE /dev/vdc  500.0 GB  Disk (nvme) too: one partition, /home, \
              ext4 in LUKS2"
         ] {
@@ -1902,17 +2366,21 @@ mod tests {
         let (distro, mut config, mut machine) = setup();
         let details = DiskDetails {
             table: crate::beside::parse_sfdisk(
-                r#"{"partitiontable": {"label": "gpt", "device": "/dev/vda",
+                &r#"{"partitiontable": {"label": "gpt", "device": "/dev/vda",
                 "firstlba": 2048, "lastlba": 209715166, "sectorsize": 512,
                 "partitions": [
                   {"node": "/dev/vda1", "start": 2048, "size": 2097152,
                    "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "uuid": "A-1"},
                   {"node": "/dev/vda2", "start": 2099200, "size": 83886080,
-                   "type": "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709", "uuid": "B-2"},
+                   "type": "ROOT", "uuid": "B-2"},
                   {"node": "/dev/vda3", "start": 85985280, "size": 104857600,
                    "type": "933AC7E1-2EB4-4F13-B844-0E14E2AEF915", "uuid": "C-3"},
                   {"node": "/dev/vda4", "start": 190842880, "size": 2048,
                    "type": "0FC63DAF-8483-4772-8E79-3D69D8477DE4"}]}}"#
+                    .replace(
+                        "ROOT",
+                        &crate::parttype::sfdisk(crate::parttype::ROOT)
+                    )
             )
             .expect("table"),
             filesystems: vec![(

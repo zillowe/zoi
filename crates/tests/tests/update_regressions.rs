@@ -78,6 +78,86 @@ fn installed(name: &str) -> Vec<types::InstallManifest> {
         .expect("installed")
 }
 
+/// A user who declines the install of a package's replacement keeps the
+/// package.
+#[test]
+fn a_package_stays_until_its_replacement_is_installed() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+
+    let old = manifest("old-name", None, "1.0.0", "1");
+    local::write_manifest(&old).expect("write");
+    let replacement = types::Package {
+        name: "new-name".to_string(),
+        repo: "core".to_string(),
+        ..Default::default()
+    };
+    let replaced = zoi::cmd::update::finish_replacement(
+        &old,
+        &replacement,
+        None,
+        true,
+        true
+    )
+    .expect("a declined install is not an error");
+    assert!(!replaced);
+    assert_eq!(installed("old-name").len(), 1);
+}
+
+/// `--force` downloads an archive again, but the cached one is the only
+/// copy when that is not possible.
+#[test]
+fn a_forced_install_keeps_the_cached_archive_it_cannot_replace() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+
+    let cache = zoi_core::cache::get_archive_cache_root().expect("cache");
+    fs::create_dir_all(&cache).expect("mkdir");
+    let archive = cache.join("tool-1.0.0-1-test.zpa");
+    fs::write(&archive, "archive").expect("write");
+
+    let node = zoi_install::resolver::InstallNode {
+        pkg: types::Package {
+            name: "tool".to_string(),
+            repo: "core".to_string(),
+            ..Default::default()
+        },
+        version: "1.0.0".to_string(),
+        revision: "1".to_string(),
+        sub_package: None,
+        repo_type: "official".to_string(),
+        description: String::new(),
+        reason: types::InstallReason::Direct,
+        source: "tool".to_string(),
+        registry_handle: "local".to_string(),
+        chosen_options: vec![],
+        chosen_optionals: vec![],
+        dependencies: vec![],
+        git_sha: None
+    };
+    let details = zoi_install::plan::PrebuiltDetails {
+        info: types::PrebuiltInfo {
+            final_url: "https://example.invalid/tool-1.0.0-1-test.zpa"
+                .to_string(),
+            pgp_url: None,
+            hash_url: None,
+            size_url: None,
+            files_url: None,
+            mirror_urls: vec![]
+        },
+        download_size: 7,
+        installed_size: 7
+    };
+    let (path, _) = zoi_install::installer::download_and_cache_archive(
+        &node, &details, None, false, true
+    )
+    .expect("the cached archive is used");
+    assert_eq!(path.file_name(), archive.file_name());
+    assert_eq!(fs::read_to_string(&archive).expect("read"), "archive");
+}
+
 #[test]
 fn cleanup_considers_every_build_and_honours_rollback_false() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -119,6 +199,30 @@ fn cleanup_considers_every_build_and_honours_rollback_false() {
     assert!(!dir.join("1.0.0-1").exists());
     for version in ["1.1.0-1", "1.2.0-1", "1.10.0-1"] {
         assert!(dir.join(version).exists(), "{version} is kept");
+    }
+}
+
+/// After a downgrade the active build can be older than all that are kept.
+#[test]
+fn cleanup_keeps_the_active_build() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+
+    for version in ["2.0.0", "3.0.0", "4.0.0", "1.1.0"] {
+        local::write_manifest(&manifest("back", None, version, "1"))
+            .expect("write");
+    }
+    for rollback in [None, Some(false)] {
+        zoi::cmd::update::cleanup_old_versions(
+            "back",
+            types::Scope::User,
+            "core",
+            "local",
+            rollback
+        )
+        .expect("cleanup");
+        assert!(package_dir("back").join("1.1.0-1").exists());
     }
 }
 
@@ -528,6 +632,78 @@ fn system_packages_have_their_own_lockfile() {
             .expect("system")
             .contains("user-tool")
     );
+}
+
+/// Records `m` in the lockfile of its scope.
+fn record(m: &types::InstallManifest) {
+    zoi_core::recorder::record_package(
+        &m.clone().into_package(),
+        &m.reason,
+        &[],
+        &m.registry_handle,
+        &m.repo_type,
+        &[],
+        &[],
+        None,
+        "",
+        None
+    )
+    .expect("record");
+}
+
+/// The names of all recorded packages, sorted.
+fn recorded_names() -> Vec<String> {
+    let mut names: Vec<String> = zoi_core::recorder::get_recorded_packages()
+        .expect("read")
+        .into_iter()
+        .map(|detail| detail.name)
+        .collect();
+    names.sort();
+    names
+}
+
+/// The changes of a batch are written once, at its end, and to what the
+/// lockfile holds by then: another process may have written it meanwhile.
+#[test]
+fn a_batch_writes_the_lockfile_once_at_its_end() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+    let lock = zoi_core::utils::get_user_state_dir()
+        .expect("state dir")
+        .join("pkgs/zoi.lock");
+    let gone = manifest("gone", None, "1.0.0", "1");
+    let other = manifest("other", None, "1.0.0", "1");
+    record(&other);
+    let with_other = fs::read_to_string(&lock).expect("lockfile");
+    zoi_core::recorder::remove_package_from_record(&other).expect("remove");
+    record(&gone);
+    let before = fs::read_to_string(&lock).expect("lockfile");
+
+    let outer = zoi_core::recorder::Batch::open();
+    let inner = zoi_core::recorder::Batch::open();
+    let mut system = manifest("system", None, "1.0.0", "1");
+    system.scope = types::Scope::System;
+    for m in [&manifest("first", None, "1.0.0", "1"), &system] {
+        record(m);
+    }
+    zoi_core::recorder::remove_package_from_record(&gone).expect("remove");
+    assert_eq!(fs::read_to_string(&lock).expect("lockfile"), before);
+    assert_eq!(recorded_names(), ["first", "system"], "reads see them");
+
+    fs::write(&lock, with_other).expect("another process");
+    drop(inner);
+    assert_eq!(recorded_names(), ["first", "other", "system"]);
+    let system_lock =
+        zoi_core::utils::get_system_data_dir().join("pkgs/zoi.lock");
+    let text = fs::read_to_string(&system_lock).expect("system lockfile");
+    assert!(text.contains("@core/system"), "{text}");
+    drop(outer);
+
+    // Without a batch, a change is written at once.
+    record(&manifest("last", None, "1.0.0", "1"));
+    let text = fs::read_to_string(&lock).expect("lockfile");
+    assert!(text.contains("@core/last"), "{text}");
 }
 
 #[test]

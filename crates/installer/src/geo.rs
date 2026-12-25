@@ -40,24 +40,36 @@ pub fn parse(json: &str, zones: &[String]) -> Result<String> {
 /// Returns an error if it does not answer within ten seconds, or with no
 /// time zone.
 pub fn time_zone(url: &str, zones: &[String]) -> Result<String> {
-    let json = Runner::query(
-        "curl",
-        &[
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--max-time",
-            "10",
-            "--max-filesize",
-            "65536",
-            "--",
-            url
-        ]
-    )
-    .context("asking the network for the time zone")?;
+    time_zone_through(url, zones, None)
+}
+
+/// [`time_zone`], through the HTTP proxy `proxy` when there is one.
+///
+/// # Errors
+///
+/// Returns an error if it does not answer within ten seconds, or with no
+/// time zone.
+pub fn time_zone_through(
+    url: &str,
+    zones: &[String],
+    proxy: Option<&str>
+) -> Result<String> {
+    let mut args = vec![
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--max-time",
+        "10",
+        "--max-filesize",
+        "65536",
+    ];
+    args.extend(crate::netlink::curl_proxy_args(proxy));
+    args.extend(["--", url]);
+    let json = Runner::query("curl", &args)
+        .context("asking the network for the time zone")?;
     parse(&json, zones)
 }
 

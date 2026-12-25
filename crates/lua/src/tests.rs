@@ -234,3 +234,207 @@ fn fetch_url_fails_on_error_status() {
         .expect_err("a 404 must raise");
     assert!(err.to_string().contains("404"));
 }
+
+/// The first stream of `bytes` is half of them, the second the rest: what
+/// `compress` makes of each, one after the other.
+fn two_streams(
+    bytes: &[u8],
+    compress: impl Fn(&[u8]) -> std::io::Result<Vec<u8>>
+) -> Vec<u8> {
+    let (first, second) = bytes.split_at(bytes.len() / 2);
+    let mut joined = compress(first).expect("compress");
+    joined.extend(compress(second).expect("compress"));
+    joined
+}
+
+/// Archives of several streams (as `pbzip2` makes) are read to the end.
+#[test]
+fn extract_reads_every_stream() {
+    let build = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(build.path().join("src")).expect("mkdir");
+    for name in ["a", "b"] {
+        fs::write(build.path().join("src").join(name), [b'x'; 4000])
+            .expect("write");
+    }
+    let lua = env(build.path(), None);
+    lua.load(r#"UTILS.MAKE_ARCHIVE("src", "src.tar", "tar")"#)
+        .exec()
+        .expect("make tar");
+    let tar = fs::read(build.path().join("src.tar")).expect("read");
+    let gz = two_streams(&tar, |part| {
+        let mut encoder = flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default()
+        );
+        encoder.write_all(part)?;
+        encoder.finish()
+    });
+    let xz = two_streams(&tar, |part| {
+        let mut encoder = liblzma::write::XzEncoder::new(Vec::new(), 6);
+        encoder.write_all(part)?;
+        encoder.finish()
+    });
+    let bz2 = two_streams(&tar, |part| {
+        let mut encoder = bzip2::write::BzEncoder::new(
+            Vec::new(),
+            bzip2::Compression::default()
+        );
+        encoder.write_all(part)?;
+        encoder.finish()
+    });
+    for (extension, bytes) in [("gz", gz), ("xz", xz), ("bz2", bz2)] {
+        // A name that starts like a URL is still a file.
+        let name = format!("httpd.tar.{extension}");
+        fs::write(build.path().join(&name), bytes).expect("write");
+        lua.load(format!(r#"UTILS.EXTRACT("{name}", "{extension}")"#))
+            .exec()
+            .expect("extract");
+        for file in ["a", "b"] {
+            let path = build.path().join(extension).join("src").join(file);
+            assert_eq!(fs::read(path).expect("file").len(), 4000);
+        }
+    }
+}
+
+/// Writes a `.deb` with one member, `name`.
+fn write_deb(path: &Path, name: &str, content: &[u8]) {
+    let mut deb = ar::Builder::new(fs::File::create(path).expect("deb"));
+    let header =
+        ar::Header::new(name.as_bytes().to_vec(), content.len() as u64);
+    deb.append(&header, content).expect("member");
+}
+
+/// A `.deb` with an uncompressed payload is unpacked, and one Zoi cannot
+/// unpack is an error.
+#[test]
+fn extract_unpacks_a_deb_or_fails() {
+    let build = tempfile::tempdir().expect("tempdir");
+    fs::write(build.path().join("hello"), "hi").expect("write");
+    let lua = env(build.path(), None);
+    lua.load(r#"UTILS.MAKE_ARCHIVE("hello", "data.tar", "tar")"#)
+        .exec()
+        .expect("make tar");
+    let tar = fs::read(build.path().join("data.tar")).expect("read");
+    write_deb(&build.path().join("good.deb"), "data.tar", &tar);
+    write_deb(&build.path().join("odd.deb"), "data.tar.lz", b"?");
+    write_deb(&build.path().join("empty.deb"), "control.tar", b"?");
+
+    lua.load(r#"UTILS.EXTRACT("good.deb", "good")"#)
+        .exec()
+        .expect("extract");
+    assert!(build.path().join("good/hello").is_file());
+    for name in ["odd", "empty"] {
+        lua.load(format!(r#"UTILS.EXTRACT("{name}.deb", "{name}")"#))
+            .exec()
+            .expect_err("nothing was unpacked");
+    }
+}
+
+/// `UTILS.MAKE_ARCHIVE` keeps permissions and links, also a dangling one,
+/// and names an absolute source by its last component.
+#[cfg(unix)]
+#[test]
+fn make_archive_keeps_modes_and_links() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let build = tempfile::tempdir().expect("tempdir");
+    let src = build.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir");
+    fs::write(src.join("tool"), "x").expect("write");
+    fs::set_permissions(src.join("tool"), fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    std::os::unix::fs::symlink("nowhere", src.join("link")).expect("link");
+    let lua = env(build.path(), None);
+
+    for (name, algorithm) in [
+        ("a.zip", "zip"),
+        ("a.tar", "tar"),
+        ("a.tar.gz", "tar.gz"),
+        ("a.tar.xz", "tar.xz"),
+        ("a.tar.zst", "zst")
+    ] {
+        lua.load(format!(
+            r#"UTILS.MAKE_ARCHIVE([[{}]], "{name}", "{algorithm}")
+            UTILS.EXTRACT("{name}", "out-{name}")"#,
+            src.display()
+        ))
+        .exec()
+        .expect("make and extract");
+        let out = build.path().join(format!("out-{name}")).join("src");
+        let mode = fs::metadata(out.join("tool"))
+            .expect("tool")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755, "{name}");
+        assert_eq!(
+            fs::read_link(out.join("link")).expect("link"),
+            Path::new("nowhere"),
+            "{name}"
+        );
+    }
+}
+
+/// `cmd` reads output that is not UTF-8, on stdout and stderr, and the
+/// session goes on working.
+#[cfg(unix)]
+#[test]
+fn cmd_reads_output_that_is_not_utf8() {
+    let build = tempfile::tempdir().expect("tempdir");
+    let lua = env(build.path(), None);
+    let (out, err, code): (String, String, i32) = lua
+        .load(r"return cmd([[printf '\351\n'; printf '\351\n' >&2]], true)")
+        .eval()
+        .expect("cmd");
+    assert_eq!(out, "\u{fffd}");
+    assert_eq!((err.as_str(), code), ("\u{fffd}\n", 0));
+    let (_, err, code): (String, String, i32) = lua
+        .load(r"return cmd('/bin/sh -c \'echo again >&2\'', true)")
+        .eval()
+        .expect("cmd");
+    assert_eq!((err.as_str(), code), ("again\n", 0));
+}
+
+/// `cmd` returns with everything the command wrote to stderr, and only
+/// that, also in a session that traces its commands.
+#[cfg(unix)]
+#[test]
+fn cmd_returns_all_of_stderr() {
+    let build = tempfile::tempdir().expect("tempdir");
+    let lua = env(build.path(), None);
+    for i in 0..50 {
+        let (out, err, code): (String, String, i32) = lua
+            .load(format!("return cmd('printf {i} >&2; (exit 3)', true)"))
+            .eval()
+            .expect("cmd");
+        assert_eq!((out.as_str(), err, code), ("", i.to_string(), 3));
+    }
+    lua.load("cmd('set -x', true)").exec().expect("cmd");
+    let (out, err): (String, String) = lua
+        .load("return cmd('echo out; echo err >&2', true)")
+        .eval()
+        .expect("cmd");
+    assert_eq!(out, "out");
+    assert!(err.lines().any(|line| line == "err"), "{err}");
+}
+
+/// A patch that does not apply says which part failed.
+#[cfg(target_os = "linux")]
+#[test]
+fn zpatch_failure_names_the_hunk() {
+    if !zoi_core::utils::command_exists("patch") {
+        return;
+    }
+    let build = tempfile::tempdir().expect("tempdir");
+    fs::write(build.path().join("f"), "a\nb\n").expect("write");
+    fs::write(
+        build.path().join("p.diff"),
+        "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n x\n-y\n+z\n"
+    )
+    .expect("write");
+    let lua = env(build.path(), None);
+    let error = lua
+        .load(r#"zpatch("p.diff")"#)
+        .exec()
+        .expect_err("the patch does not apply");
+    assert!(error.to_string().contains("FAILED"), "{error}");
+}

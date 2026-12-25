@@ -106,4 +106,40 @@ mod tests {
         }
         assert!(UNIT.contains(&format!("ExecStart={SCRIPT_PATH}\n")));
     }
+
+    /// An account whose password was never set is asked for again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_account_without_a_password_is_not_finished() {
+        let start = SCRIPT.find("accounts() {").expect("the function");
+        let function = SCRIPT
+            .get(start..)
+            .and_then(|text| text.split_inclusive("\n}\n").next())
+            .expect("its end");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let write = |name: &str, text: &str| {
+            std::fs::write(dir.path().join(name), text).expect("write");
+        };
+        write(
+            "passwd",
+            "root:x:0:0::/root:/bin/bash\nalex:x:1000:1000::/home/alex:/bin/\
+             bash\nsam:x:1001:1001::/home/sam:/bin/bash\nnobody:x:65534:\
+             65534::/:/sbin/nologin\n"
+        );
+        write(
+            "shadow",
+            "root:!*:1::::::\nalex:!:1:0:99999:7:::\nsam:$y$j9T$abc:1:0:99999:\
+             7:::\nnobody:!*:1::::::\n"
+        );
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("{function}accounts passwd shadow"))
+            .current_dir(dir.path())
+            .output()
+            .expect("bash");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "unfinished alex /home/alex\nready sam /home/sam\n"
+        );
+    }
 }

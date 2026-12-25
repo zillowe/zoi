@@ -7,6 +7,7 @@ use std::process::Command;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
+use zoi_core::process::outlive_terminal;
 use zoi_core::types::{self, Hooks, PlatformOrStringVec};
 use zoi_core::utils;
 
@@ -121,7 +122,12 @@ fn execute_commands(
 }
 
 /// Builds the command that runs one hook, or `None` if it cannot run (a
-/// sysroot without a shell yet).
+/// sysroot without a shell yet). It finishes even when the terminal is
+/// closed or Ctrl+C is typed: Zoi finishes the package as well.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(clippy::unnecessary_wraps, reason = "only a sysroot can fail")
+)]
 fn hook_command(cmd_str: &str, scope_str: &str) -> Result<Option<Command>> {
     #[cfg(target_os = "linux")]
     if let Some(root) = zoi_core::sysroot::get_sysroot() {
@@ -149,7 +155,10 @@ fn hook_command(cmd_str: &str, scope_str: &str) -> Result<Option<Command>> {
             &[],
             false
         )
-        .map(Some);
+        .map(|mut command| {
+            outlive_terminal(&mut command);
+            Some(command)
+        });
     }
 
     let mut command = if cfg!(target_os = "windows") {
@@ -161,7 +170,7 @@ fn hook_command(cmd_str: &str, scope_str: &str) -> Result<Option<Command>> {
         c.arg("-c").arg(cmd_str);
         c
     };
-    command.env("ZOI_SCOPE", scope_str);
+    outlive_terminal(command.env("ZOI_SCOPE", scope_str));
     Ok(Some(command))
 }
 
@@ -270,6 +279,26 @@ mod tests {
     use std::collections::HashMap;
 
     use super::select_platform_commands;
+
+    /// A hook is not ended by closing the terminal or by Ctrl+C.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hooks_outlive_the_terminal() {
+        // Fails unless SIGHUP and SIGINT, bits 0 and 1, are ignored.
+        let check = "mask=$(sed -n 's/^SigIgn:[[:space:]]*//p' \
+                     /proc/self/status); [ $((0x$mask & 3)) -eq 3 ]";
+        let hooks = zoi_core::types::Hooks {
+            post_install: Some(super::PlatformOrStringVec::StringVec(vec![
+                check.to_string(),
+            ])),
+            ..Default::default()
+        };
+        let scope = zoi_core::types::Scope::User;
+        let hook = super::HookType::PostInstall;
+        super::run_hooks(&hooks, hook, scope).expect("streaming");
+        super::run_hooks_for(&hooks, hook, scope, "pkg", None)
+            .expect("captured");
+    }
 
     #[test]
     fn a_platform_map_falls_back_to_the_os_then_default() {

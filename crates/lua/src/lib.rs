@@ -10,6 +10,8 @@ pub mod api;
 mod eval_cache;
 /// High-level Lua environment setup and execution functions.
 pub mod functions;
+/// Limits on evaluations that only read metadata.
+pub mod limits;
 /// Lua script parser and validator.
 pub mod parser;
 /// Tests of the Lua API in a full build environment.

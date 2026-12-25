@@ -285,3 +285,115 @@ fn test_single_line_block_keeps_nested_commas_intact() {
     let cfg = zoi::project::config::load().expect("zoi.lua should load");
     assert_eq!(cfg.pkgs, vec!["@c/plain".to_string()]);
 }
+
+/// A table that opens with an entry and goes on over more lines stays
+/// valid Lua, whichever way it is edited.
+#[test]
+fn test_block_with_an_entry_on_its_first_line() {
+    let body = "project({ name = \"p\" })\npackages({ [\"@core/fzf\"] = { \
+                version = \"1\" },\n    \"@core/bat\",\n})\n";
+    let (_ctx, _tmp, root) = project(body);
+    zoi::project::config::add_packages_to_config(&["@core/eza".to_string()])
+        .expect("add should succeed");
+    let cfg = zoi::project::config::load().expect("zoi.lua should load");
+    assert_eq!(cfg.pkgs, ["@core/bat", "@core/eza", "@core/fzf@1"]);
+
+    zoi::project::config::remove_packages_from_config(&[
+        "@core/fzf".to_string()
+    ])
+    .expect("remove should succeed");
+    let cfg = zoi::project::config::load().expect("zoi.lua should load");
+    assert_eq!(cfg.pkgs, ["@core/bat", "@core/eza"], "{}", read(&root));
+}
+
+/// Every way to write an entry is recognised.
+#[test]
+fn test_remove_recognises_every_entry_form() {
+    let (_ctx, _tmp, root) = project(
+        "project({ name = \"p\" })\npackages({\n    \"@core/a\", -- the \
+         pager\n    'b',\n    c = { version = \"1\" },\n    \"d\", \"e\",\n    \
+         -- kept\n    \"f\"\n})\n"
+    );
+    let names = ["@core/a", "b", "c", "d"].map(str::to_string);
+    zoi::project::config::remove_packages_from_config(&names)
+        .expect("remove should succeed");
+    assert_eq!(
+        read(&root),
+        "project({ name = \"p\" })\npackages({\n    \"e\",\n    -- kept\n    \
+         \"f\"\n})\n"
+    );
+}
+
+/// Only `packages({...})` counts: a task that depends on `lint` does not
+/// declare the package `lint`.
+#[test]
+fn test_add_ignores_strings_elsewhere() {
+    let (_ctx, _tmp, _root) = project(
+        "project({ name = \"p\" })\npackages({\n    \
+         \"@core/a\",\n})\ntasks({\n    { cmd = \"x\", run = \"true\", \
+         depends_on = {\n        \"lint\",\n    } },\n})\n"
+    );
+    zoi::project::config::add_packages_to_config(&["lint".to_string()])
+        .expect("add should succeed");
+    let cfg = zoi::project::config::load().expect("zoi.lua should load");
+    assert_eq!(cfg.pkgs, ["@core/a", "lint"]);
+}
+
+/// Packages of the same name in two repositories are two packages.
+#[test]
+fn test_repository_is_significant() {
+    let (_ctx, _tmp, _root) = project(
+        "project({ name = \"p\" })\npackages({\n    \"@core/foo\",\n    \
+         \"@community/foo\",\n})\n"
+    );
+    zoi::project::config::remove_packages_from_config(&[
+        "@core/foo".to_string()
+    ])
+    .expect("remove should succeed");
+    let cfg = zoi::project::config::load().expect("zoi.lua should load");
+    assert_eq!(cfg.pkgs, ["@community/foo"]);
+}
+
+/// An approval for the shell hook covers what Zoi itself changes, but only
+/// from exactly the content that was approved.
+#[test]
+fn test_zois_own_edits_keep_an_approval() {
+    use zoi::project::config::{
+        add_packages_to_config, remove_packages_from_config
+    };
+    use zoi::project::trust;
+
+    let (_ctx, _tmp, root) = project("project({ name = \"p\" })\n");
+    let approved = || trust::is_approved(&root).expect("approvals");
+    let names = ["@core/eza".to_string()];
+
+    add_packages_to_config(&names).expect("add");
+    assert!(!approved(), "it was never approved");
+
+    trust::approve(&root).expect("approve");
+    remove_packages_from_config(&names).expect("remove");
+    assert!(approved());
+    add_packages_to_config(&names).expect("add");
+    assert!(approved());
+
+    let edited = format!("{}-- by hand\n", read(&root));
+    fs::write(root.join("zoi.lua"), edited).expect("edit");
+    remove_packages_from_config(&names).expect("remove");
+    assert!(!approved(), "the edit by hand was not approved");
+}
+
+/// `zoi init --force` replaces an approved `zoi.lua` as any edit of Zoi's.
+#[test]
+fn test_init_force_keeps_an_approval() {
+    use zoi::project::trust;
+
+    let (_ctx, _tmp, root) = project("project({ name = \"p\" })\n");
+    zoi::cmd::init::run(true, true).expect("init");
+    assert!(!trust::is_approved(&root).expect("approvals"));
+
+    fs::write(root.join("zoi.lua"), "project({ name = \"q\" })\n")
+        .expect("write");
+    trust::approve(&root).expect("approve");
+    zoi::cmd::init::run(true, true).expect("init");
+    assert!(trust::is_approved(&root).expect("approvals"));
+}

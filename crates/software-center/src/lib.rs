@@ -15,6 +15,8 @@ pub mod form;
 pub mod launch;
 pub mod machine;
 pub mod model;
+#[cfg(target_os = "linux")]
+pub mod notify;
 pub mod pages;
 pub mod palette;
 pub mod pictures;
@@ -22,6 +24,7 @@ pub mod questions;
 pub mod settings;
 pub mod testing;
 pub mod theme;
+pub mod timer;
 pub mod widgets;
 pub mod zoi;
 
@@ -99,6 +102,12 @@ pub struct Args {
     #[arg(long, conflicts_with = "package")]
     pub updates: bool,
 
+    /// Look for updates and tell of them in a notification, without a
+    /// window. The timer zoi-software-center-notify.timer runs it daily
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with_all = ["package", "updates"])]
+    pub notify: bool,
+
     /// The distribution's set-up (default:
     /// /etc/zoi-software-center/config.yaml, else
     /// /usr/share/zoi-software-center/config.yaml)
@@ -141,13 +150,18 @@ pub fn options(args: &Args) -> Result<Options> {
     })
 }
 
-/// Opens the window and runs until it is closed.
+/// Opens the window and runs until it is closed, or only tells of updates.
 ///
 /// # Errors
 ///
-/// Returns an error if the set-up cannot be read.
+/// Returns an error if the set-up cannot be read, or the updates cannot be
+/// told of.
 pub fn run(args: &Args) -> Result<()> {
     let options = options(args)?;
+    #[cfg(target_os = "linux")]
+    if args.notify {
+        return notify::run(&options);
+    }
     let title = options.config.name.clone();
     let args = args.clone();
     gpui_kit::application().with_assets(ASSETS).run(move |cx| {

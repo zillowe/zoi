@@ -334,7 +334,7 @@ pub fn plan(
     let rest_min_mib = if separate_home {
         MIN_HOME_GIB * 1024
     } else if lvm && disk.separate_home {
-        (disk.root_size_gib + MIN_HOME_GIB) * 1024
+        crate::disk::lvm_min_mib(disk)
     } else {
         MIN_ROOT_GIB * 1024
     };
@@ -405,11 +405,12 @@ pub fn probe(
 ) -> Result<BesidePlan> {
     let mut disk = WholeDisk::plain(&details.table.device);
     disk.shrink = shrink.cloned();
+    check_esp_filesystem(details)?;
     plan(
         &details.table,
         &disk,
         Bootloader::SystemdBoot,
-        details.esp_free
+        details.boot_room()
     )
 }
 
@@ -440,6 +441,25 @@ pub fn holds_limine(files: &[String]) -> bool {
     })
 }
 
+/// A kernel or initramfs lying on the ESP itself among `files`: that of
+/// another system whose `/boot` the ESP is. The new system's have the same
+/// names (`vmlinuz-linux`) and would replace them.
+#[must_use]
+pub(crate) fn foreign_kernel(files: &[String]) -> Option<&str> {
+    files
+        .iter()
+        .map(|file| file.trim_start_matches('/'))
+        .find(|file| !file.contains('/') && is_boot_image(file))
+}
+
+/// Whether `name` is what a kernel or an initramfs is called in `/boot`.
+fn is_boot_image(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["vmlinuz", "initramfs", "initrd"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// The partition of `details`'s disk that holds a hibernated Linux, if any.
 #[must_use]
 pub fn hibernated(details: &DiskDetails) -> Option<&str> {
@@ -453,7 +473,7 @@ pub fn hibernated(details: &DiskDetails) -> Option<&str> {
 /// Whether `files` (paths on the ESP) has boot files of a system installed
 /// with Zoi: the distribution `own`'s EFI directory, or boot entries and
 /// kernel images, which are named alike on all of them.
-fn holds_own(files: &[String], own: &str) -> bool {
+pub(crate) fn holds_own(files: &[String], own: &str) -> bool {
     let directory = format!("efi/{}/", own.to_ascii_lowercase());
     files.iter().any(|file| {
         let file = file.trim_start_matches('/').to_ascii_lowercase();
@@ -461,6 +481,25 @@ fn holds_own(files: &[String], own: &str) -> bool {
             || file.starts_with("efi/linux/zoios-")
             || file.starts_with("loader/entries/zoios-")
     })
+}
+
+/// Checks that the ESP to share has a filesystem.
+fn check_esp_filesystem(details: &DiskDetails) -> Result<()> {
+    if let Some(esp) = details.table.esp()
+        && details
+            .filesystems
+            .iter()
+            .any(|(node, fstype, _)| *node == esp.node && fstype.is_empty())
+        && details.esp_files.is_empty()
+        && details.esp_free == 0
+    {
+        bail!(
+            "the EFI system partition {} has no filesystem yet: partition \
+             manually, which can format it, or use the whole disk",
+            esp.node
+        );
+    }
+    Ok(())
 }
 
 /// Checks that installing `bootloader` beside the systems `details`
@@ -476,6 +515,7 @@ pub fn check_shared_esp(
     own: &str
 ) -> Result<()> {
     let files = &details.esp_files;
+    check_esp_filesystem(details)?;
     let has = |kind| {
         details
             .table
@@ -491,7 +531,12 @@ pub fn check_shared_esp(
         );
     }
     // Files alone may be left of one whose partitions are gone.
-    if let Some(root) = has(parttype::ROOT).or_else(|| has(parttype::LVM))
+    let root = details
+        .table
+        .partitions
+        .iter()
+        .find(|p| parttype::is_root(&p.kind));
+    if let Some(root) = root.or_else(|| has(parttype::LVM))
         && holds_own(files, own)
     {
         bail!(
@@ -503,7 +548,7 @@ pub fn check_shared_esp(
         );
     }
     if bootloader == Bootloader::SystemdBoot
-        && details.esp_free < ESP_BOOT_ROOM
+        && details.boot_room() < ESP_BOOT_ROOM
         && let Some(boot) = has(parttype::XBOOTLDR)
     {
         bail!(
@@ -658,9 +703,25 @@ pub struct DiskDetails {
     pub filesystems: Vec<(String, String, String)>,
     /// Free bytes on the ESP.
     pub esp_free: u64,
-    /// The files under the ESP's `EFI` directory (`EFI/x/y.efi`), and its
-    /// boot entries (`loader/entries/x.conf`).
+    /// The files under the ESP's `EFI` directory (`EFI/x/y.efi`), its boot
+    /// entries (`loader/entries/x.conf`), and the kernels and initramfs
+    /// images lying on it (`vmlinuz-linux`).
     pub esp_files: Vec<String>
+}
+
+impl DiskDetails {
+    /// The free bytes on the ESP for it to be the new system's `/boot` too.
+    /// None when it already is another system's, whose kernels would be
+    /// replaced: the new one then gets a `/boot` of its own.
+    #[must_use]
+    pub fn boot_room(&self) -> u64 {
+        if foreign_kernel(&self.esp_files).is_some() {
+            // GRUB, whose kernels are elsewhere, still fits.
+            self.esp_free.min(ESP_BOOT_ROOM - 1)
+        } else {
+            self.esp_free
+        }
+    }
 }
 
 /// `lsblk` output of partitions' filesystems.
@@ -705,9 +766,17 @@ pub fn parse_filesystems(json: &str) -> Result<Vec<(String, String, String)>> {
 }
 
 /// Lists the files under `dir/EFI`, three levels deep, as `EFI/...`, and
-/// those in `dir/loader/entries`.
+/// those in `dir/loader/entries`, and the kernels and initramfs images in
+/// `dir` itself.
 fn list_efi(dir: &Path) -> Vec<String> {
-    let mut found = Vec::new();
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| !entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| is_boot_image(name))
+        .collect();
     let mut stack = vec![
         (dir.join("EFI"), "EFI".to_string(), 0),
         (dir.join("loader/entries"), "loader/entries".to_string(), 3),
@@ -729,13 +798,24 @@ fn list_efi(dir: &Path) -> Vec<String> {
     found
 }
 
+/// Whether `node` has a filesystem in `filesystems` ([`parse_filesystems`]).
+fn has_filesystem(
+    filesystems: &[(String, String, String)],
+    node: &str
+) -> bool {
+    filesystems
+        .iter()
+        .any(|(path, fstype, _)| path == node && !fstype.is_empty())
+}
+
 /// Reads `device`'s partition table and filesystems, and its ESP's free
 /// space and EFI loaders: where the ESP is mounted, or with `mount_esp`
 /// mounting it read-only for a moment (else it counts as full).
 ///
 /// # Errors
 ///
-/// Returns an error if the table cannot be read or the ESP mounted.
+/// Returns an error if the table cannot be read, or the filesystem of the
+/// ESP not be mounted. An ESP without one, as cfdisk makes it, is empty.
 pub fn inspect(device: &str, mount_esp: bool) -> Result<DiskDetails> {
     let table = parse_sfdisk(&Runner::query("sfdisk", &["--json", device])?)?;
     let filesystems = parse_filesystems(&Runner::query(
@@ -764,10 +844,24 @@ pub fn inspect(device: &str, mount_esp: bool) -> Result<DiskDetails> {
         } else {
             let dir = "/run/zoios-installer/esp".to_string();
             std::fs::create_dir_all(&dir)?;
-            Runner::query("mount", &["-o", "ro", &esp.node, &dir])
-                .with_context(|| {
-                    format!("mounting {} to look at it", esp.node)
-                })?;
+            // Tried even when no filesystem is known, which may only be
+            // lsblk not having noticed yet: other systems must be seen.
+            if let Err(e) =
+                Runner::query("mount", &["-o", "ro", &esp.node, &dir])
+            {
+                if has_filesystem(&filesystems, &esp.node) {
+                    return Err(e.context(format!(
+                        "mounting {} to look at it",
+                        esp.node
+                    )));
+                }
+                return Ok(DiskDetails {
+                    table,
+                    filesystems,
+                    esp_free,
+                    esp_files
+                });
+            }
             (dir, true)
         };
         esp_free = Runner::query("df", &["-B1", "--output=avail", &dir])
@@ -808,7 +902,7 @@ pub fn set_up(
     target: &Path
 ) -> Result<crate::disk::Layout> {
     check_shared_esp(bootloader, details, own)?;
-    let plan = plan(&details.table, disk, bootloader, details.esp_free)?;
+    let plan = plan(&details.table, disk, bootloader, details.boot_room())?;
     crate::disk::ensure_free(runner, &[&disk.device])?;
     crate::disk::log_table(runner, &disk.device);
     if let Some(shrink) = &disk.shrink {
@@ -832,6 +926,10 @@ pub fn set_up(
         ],
         &plan.script
     )?;
+    runner.added_partitions(
+        &disk.device,
+        plan.partitions.iter().map(|p| p.node.clone()).collect()
+    );
     runner.run("udevadm", &["settle"])?;
     let mut fat = vec![crate::disk::FatMount {
         device: plan.esp.clone(),
@@ -935,11 +1033,17 @@ mod tests {
         assert_eq!(plan.xbootldr.as_deref(), Some("/dev/nvme0n1p5"));
         assert_eq!(plan.root, "/dev/nvme0n1p6");
         assert_eq!(
-            plan.script,
-            "/dev/nvme0n1p5 : start=421105664, size=2097152, \
-             type=BC13C2FF-59E6-4262-A352-B275FD6F7172, \
-             name=\"boot\"\n/dev/nvme0n1p6 : start=423202816, size=650536960, \
-             type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709, name=\"root\"\n"
+            plan.script.lines().collect::<Vec<_>>(),
+            [
+                "/dev/nvme0n1p5 : start=421105664, size=2097152, \
+                 type=BC13C2FF-59E6-4262-A352-B275FD6F7172, name=\"boot\""
+                    .to_string(),
+                format!(
+                    "/dev/nvme0n1p6 : start=423202816, size=650536960, \
+                     type={}, name=\"root\"",
+                    parttype::sfdisk(parttype::ROOT)
+                )
+            ]
         );
         // Room on the ESP: it is /boot, and no XBOOTLDR is made.
         let roomy = plan_ok(&table, Bootloader::SystemdBoot, 2 << 30);
@@ -1117,6 +1221,61 @@ mod tests {
                 log.lines().any(|l| l.contains("mkfs") && l.contains(never));
             assert!(!formatted && !log.contains("wipefs"), "{never}\n{log}");
         }
+    }
+
+    #[test]
+    fn an_esp_with_another_system_s_kernels_is_not_boot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("EFI/BOOT")).expect("mkdir");
+        for file in ["vmlinuz-linux", "readme.txt", "EFI/BOOT/BOOTX64.EFI"] {
+            std::fs::write(dir.path().join(file), "").expect("write");
+        }
+        let mut details = DiskDetails {
+            table: windows_disk(),
+            filesystems: Vec::new(),
+            esp_free: 2 << 30,
+            esp_files: list_efi(dir.path())
+        };
+        assert_eq!(
+            details.esp_files,
+            ["EFI/BOOT/BOOTX64.EFI", "vmlinuz-linux"]
+        );
+        let plan_with = |details: &DiskDetails, boot| {
+            plan_ok(&details.table, boot, details.boot_room())
+        };
+        let plan = plan_with(&details, Bootloader::SystemdBoot);
+        assert_eq!(plan.esp_mount, "/efi");
+        assert!(plan.xbootldr.is_some());
+        plan_with(&details, Bootloader::Grub);
+        details.esp_files.pop();
+        let plan = plan_with(&details, Bootloader::SystemdBoot);
+        assert_eq!(plan.esp_mount, "/boot");
+    }
+
+    #[test]
+    fn an_esp_without_a_filesystem_cannot_be_shared() {
+        let esp = |fstype: &str| {
+            vec![(
+                "/dev/nvme0n1p1".to_string(),
+                fstype.to_string(),
+                String::new()
+            )]
+        };
+        assert!(!has_filesystem(&esp(""), "/dev/nvme0n1p1"));
+        assert!(has_filesystem(&esp("vfat"), "/dev/nvme0n1p1"));
+        let mut details = DiskDetails {
+            table: windows_disk(),
+            filesystems: esp(""),
+            esp_free: 0,
+            esp_files: Vec::new()
+        };
+        let err = probe(&details, None).expect_err("blank");
+        assert!(err.to_string().contains("no filesystem yet"), "{err}");
+        assert!(
+            check_shared_esp(Bootloader::Limine, &details, "parlex").is_err()
+        );
+        details.filesystems = esp("vfat");
+        probe(&details, None).expect("room for a /boot of its own");
     }
 
     #[test]

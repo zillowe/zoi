@@ -1,22 +1,28 @@
 //! A minimal `PostHog` capture client.
 //!
-//! Zoi only ever sends one analytics event at a time from the detached
-//! flusher (see [`crate::queue`]), so this is a single blocking request to
-//! `PostHog`'s capture endpoint (`/i/v1/analytics/events`), using the same
-//! request format as the official SDK: a `batch` of events, authenticated
-//! with the project key as a bearer token, answered with a result per event
-//! UUID.
+//! Only the detached flusher (see [`crate::queue`]) sends events, up to
+//! [`MAX_BATCH`] in one blocking request to `PostHog`'s capture endpoint
+//! (`/i/v1/analytics/events`). The request has the format of the official
+//! SDK: a `batch` of events, authenticated with the project key as a bearer
+//! token, answered with a result per event UUID.
 //!
 //! Privacy: every event carries `$geoip_disable: true`, so `PostHog` does not
 //! derive a location from the connection, and nothing beyond the queued
 //! properties is added except the library name and version.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
+use reqwest::StatusCode;
 use serde::Deserialize;
+
+use crate::queue::QueuedEvent;
 
 /// Path of `PostHog`'s capture endpoint, relative to the ingest host.
 const CAPTURE_PATH: &str = "/i/v1/analytics/events";
+
+/// The most events in one request.
+pub const MAX_BATCH: usize = 100;
 
 /// Identifies this client to `PostHog` (`$lib`, `user-agent`).
 const LIB_NAME: &str = "zoi.telemetry";
@@ -49,7 +55,7 @@ pub struct Client {
 struct CaptureResponse {
     /// Result per event UUID.
     #[serde(default)]
-    results: std::collections::HashMap<String, EventResult>
+    results: HashMap<String, EventResult>
 }
 
 /// The result `PostHog` reports for one event.
@@ -81,7 +87,8 @@ impl Client {
         })
     }
 
-    /// Sends one event and reports what `PostHog` did with it.
+    /// Sends `events` in one request and reports what `PostHog` did with
+    /// each, in their order.
     ///
     /// # Errors
     ///
@@ -90,13 +97,10 @@ impl Client {
     /// stop sending then, since every other event would fail the same way.
     pub fn capture(
         &self,
-        event: &str,
-        distinct_id: &str,
-        properties: &serde_json::Map<String, serde_json::Value>
-    ) -> Result<Delivery, reqwest::Error> {
-        let uuid = new_uuid();
+        events: &[QueuedEvent]
+    ) -> Result<Vec<Delivery>, reqwest::Error> {
         let now = jiff::Timestamp::now().to_string();
-        let body = build_request(event, distinct_id, properties, &uuid, &now);
+        let body = build_request(events, &now);
         let user_agent = format!("{LIB_NAME}/{}", env!("CARGO_PKG_VERSION"));
         let response = self
             .http
@@ -106,91 +110,132 @@ impl Client {
             .header("user-agent", &user_agent)
             .header("posthog-sdk-info", &user_agent)
             .header("posthog-attempt", "1")
-            .header("posthog-request-id", new_uuid())
+            .header("posthog-request-id", crate::new_uuid())
             .header("posthog-request-timestamp", &now)
             .body(body.to_string())
             .send()?;
-        if !response.status().is_success() {
-            return Ok(Delivery::Retry);
+        let status = response.status();
+        if is_about_an_event(status) && events.len() > 1 {
+            // One that is refused must not hold up the others.
+            let mut deliveries = Vec::with_capacity(events.len());
+            for event in events {
+                deliveries.extend(self.capture(std::slice::from_ref(event))?);
+            }
+            return Ok(deliveries);
+        }
+        if !status.is_success() {
+            return Ok(vec![Delivery::Retry; events.len()]);
         }
         let text = response.text()?;
-        Ok(delivery_from_response(&text, &uuid))
+        Ok(deliveries_from_response(&text, events))
     }
 }
 
-/// Builds the JSON body of a capture request for one event.
+/// Whether a request refused with `status` may be refused because of what is
+/// in it.
+fn is_about_an_event(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNPROCESSABLE_ENTITY
+    )
+}
+
+/// `event` as it is sent. It keeps the time it happened, and its UUID on
+/// every attempt, by which `PostHog` knows one it has already.
 #[must_use]
-pub fn build_request(
-    event: &str,
-    distinct_id: &str,
-    properties: &serde_json::Map<String, serde_json::Value>,
-    uuid: &str,
-    timestamp: &str
-) -> serde_json::Value {
-    let mut properties = properties.clone();
+pub fn event_body(event: &QueuedEvent) -> serde_json::Value {
+    let mut properties = event.props.clone();
     properties.insert("$geoip_disable".into(), true.into());
     properties.entry("$lib").or_insert_with(|| LIB_NAME.into());
     properties
         .entry("$lib_version")
         .or_insert_with(|| env!("CARGO_PKG_VERSION").into());
     serde_json::json!({
-        "created_at": timestamp,
-        "batch": [{
-            "event": event,
-            "uuid": uuid,
-            "distinct_id": distinct_id,
-            "timestamp": timestamp,
-            "options": {},
-            "properties": properties,
-        }],
+        "event": event.event,
+        "uuid": event.uuid,
+        "distinct_id": event.distinct_id,
+        "timestamp": event.timestamp,
+        "options": {},
+        "properties": properties,
     })
 }
 
-/// Reads what happened to the event `uuid` from a capture response body.
+/// Builds the JSON body of a capture request for `events`, sent at
+/// `sent_at`.
 #[must_use]
-pub fn delivery_from_response(body: &str, uuid: &str) -> Delivery {
-    let Ok(response) = serde_json::from_str::<CaptureResponse>(body) else {
-        return Delivery::Retry;
-    };
-    match response.results.get(uuid).map(|r| r.result.as_str()) {
-        Some("ok" | "warning") => Delivery::Stored,
-        Some("drop") => Delivery::Dropped,
-        _ => Delivery::Retry
-    }
+pub fn build_request(
+    events: &[QueuedEvent],
+    sent_at: &str
+) -> serde_json::Value {
+    serde_json::json!({
+        "created_at": sent_at,
+        "batch": events.iter().map(event_body).collect::<Vec<_>>(),
+    })
 }
 
-/// A new time-ordered (v7) UUID, as `PostHog`'s own SDKs use.
-fn new_uuid() -> String {
-    let ts = uuid::Timestamp::from_unix(
-        uuid::NoContext,
-        jiff::Timestamp::now().as_millisecond().cast_unsigned(),
-        0
-    );
-    uuid::Uuid::new_v7(ts).to_string()
+/// Reads what happened to each of `events` from a capture response body.
+#[must_use]
+pub fn deliveries_from_response(
+    body: &str,
+    events: &[QueuedEvent]
+) -> Vec<Delivery> {
+    let results = serde_json::from_str::<CaptureResponse>(body)
+        .map(|response| response.results)
+        .unwrap_or_default();
+    events
+        .iter()
+        .map(|event| {
+            match results.get(&event.uuid).map(|r| r.result.as_str()) {
+                Some("ok" | "warning") => Delivery::Stored,
+                Some("drop") => Delivery::Dropped,
+                _ => Delivery::Retry
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Delivery, build_request, delivery_from_response};
+    use super::{Delivery, build_request, deliveries_from_response};
+    use crate::queue::QueuedEvent;
+
+    /// An event with this UUID.
+    fn event(uuid: &str) -> QueuedEvent {
+        QueuedEvent {
+            version: crate::queue::QUEUE_FORMAT_VERSION,
+            event: "install".into(),
+            distinct_id: "client-1".into(),
+            uuid: uuid.into(),
+            timestamp: "2026-11-28T00:00:00Z".into(),
+            props: serde_json::Map::new()
+        }
+    }
 
     #[test]
     fn request_carries_the_event_and_disables_geoip() {
-        let mut props = serde_json::Map::new();
-        props.insert("command".into(), "install".into());
-        let body = build_request(
-            "install",
-            "client-1",
-            &props,
-            "0190-uuid",
-            "2026-11-28T00:00:00Z"
+        let mut first = event("0190-uuid");
+        first.props.insert("command".into(), "install".into());
+        let body =
+            build_request(&[first, event("0191")], "2026-12-01T00:00:00Z");
+        assert_eq!(
+            body.get("created_at"),
+            Some(&"2026-12-01T00:00:00Z".into())
         );
         let event = body
             .get("batch")
             .and_then(|b| b.get(0))
-            .expect("one event in the batch");
+            .expect("an event in the batch");
+        assert_eq!(body.pointer("/batch/1/uuid"), Some(&"0191".into()));
         assert_eq!(event.get("event"), Some(&"install".into()));
         assert_eq!(event.get("uuid"), Some(&"0190-uuid".into()));
         assert_eq!(event.get("distinct_id"), Some(&"client-1".into()));
+        assert_eq!(
+            event.get("timestamp"),
+            Some(&"2026-11-28T00:00:00Z".into()),
+            "it counts on the day it happened"
+        );
         let props = event.get("properties").expect("properties");
         assert_eq!(props.get("command"), Some(&"install".into()));
         assert_eq!(props.get("$geoip_disable"), Some(&true.into()));
@@ -199,26 +244,26 @@ mod tests {
 
     #[test]
     fn results_map_to_deliveries() {
-        let body =
-            |r: &str| format!(r#"{{"results":{{"u1":{{"result":"{r}"}}}}}}"#);
-        assert_eq!(delivery_from_response(&body("ok"), "u1"), Delivery::Stored);
+        let results = concat!(
+            r#"{"results":{"u1":{"result":"ok"},"u2":{"result":"warning"},"#,
+            r#""u3":{"result":"drop"},"u4":{"result":"retry"}}}"#
+        );
+        // In the order of the events; the last is missing from the results,
+        // so it was not stored.
+        let events = ["u3", "u1", "u2", "u4", "other"].map(event);
         assert_eq!(
-            delivery_from_response(&body("warning"), "u1"),
-            Delivery::Stored
+            deliveries_from_response(results, &events),
+            [
+                Delivery::Dropped,
+                Delivery::Stored,
+                Delivery::Stored,
+                Delivery::Retry,
+                Delivery::Retry
+            ]
         );
         assert_eq!(
-            delivery_from_response(&body("drop"), "u1"),
-            Delivery::Dropped
+            deliveries_from_response("not json", &events),
+            [Delivery::Retry; 5]
         );
-        assert_eq!(
-            delivery_from_response(&body("retry"), "u1"),
-            Delivery::Retry
-        );
-        assert_eq!(
-            delivery_from_response(&body("ok"), "other"),
-            Delivery::Retry,
-            "an event missing from the results was not stored"
-        );
-        assert_eq!(delivery_from_response("not json", "u1"), Delivery::Retry);
     }
 }

@@ -52,11 +52,13 @@ pub fn add(files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Clears the entire Zoi cache.
+/// Clears the entire Zoi cache, and the packages kept from `zoi exec` and
+/// `zoi shell -p`.
 ///
 /// # Errors
 ///
-/// Returns an error if the cache clearing operation fails.
+/// Returns an error if the cache clearing operation fails, or another Zoi
+/// process holds the store lock while kept packages are to be removed.
 ///
 /// # Panics
 ///
@@ -67,9 +69,83 @@ pub fn clear(dry_run: bool) -> Result<()> {
     } else {
         println!("{} Cleaning cache...", "::".bold().blue());
     }
+    super::ephemeral::clear(dry_run)?;
     crate::pkg::cache::clear(dry_run)?;
     if !dry_run {
         println!("{}", "Cache cleaned successfully.".green());
+    }
+    Ok(())
+}
+
+/// Removes leftover directories from the package store: versions without an
+/// install manifest and the staging directories of interrupted installs (see
+/// `zoi_uninstall::leftovers`). Installed packages, the versions kept for
+/// `zoi rollback` and the cache are not touched.
+///
+/// The system store is only cleaned by who may write to it.
+///
+/// # Errors
+///
+/// Returns an error if an interrupted transaction still needs them, the
+/// store cannot be determined, or a directory cannot be removed.
+pub fn clear_store(dry_run: bool) -> Result<()> {
+    use crate::pkg::types::Scope;
+    use crate::pkg::uninstall::leftovers;
+    use crate::pkg::{install, transaction, utils};
+
+    if !transaction::interrupted()?.is_empty() {
+        return Err(anyhow!(
+            "A package transaction was interrupted, and undoing it may need \
+             what it left in the store. Run `zoi transaction undo` or `zoi \
+             transaction commit` first."
+        ));
+    }
+    let mut count = 0_usize;
+    let mut bytes = 0;
+    let mut failed = 0_usize;
+    for scope in [Scope::User, Scope::System, Scope::Project] {
+        if utils::system_scope_needs_escalation(scope) {
+            continue;
+        }
+        if install::journal::is_waiting(scope) {
+            return Err(anyhow!(
+                "An install into the {scope:?} store is running or was \
+                 interrupted, and what it left there is needed to finish or \
+                 undo it. The next `zoi install` undoes an interrupted one."
+            ));
+        }
+        for dir in leftovers::find(scope)? {
+            let size = leftovers::size(&dir);
+            if dry_run {
+                println!("Would remove {}", dir.display());
+            } else if let Err(e) = leftovers::remove(&dir) {
+                eprintln!(
+                    "{}: Could not remove {}: {e}",
+                    "Error".red().bold(),
+                    dir.display()
+                );
+                failed += 1;
+                continue;
+            } else {
+                println!("Removed {}", dir.display());
+            }
+            count += 1;
+            bytes += size;
+        }
+    }
+    if failed > 0 {
+        return Err(anyhow!(
+            "{failed} leftover directories could not be removed."
+        ));
+    }
+    if count == 0 {
+        println!("{}", "Nothing is left over in the store.".green());
+    } else {
+        println!(
+            "{} {count} leftover directories, {}",
+            "::".bold().blue(),
+            utils::format_bytes(bytes)
+        );
     }
     Ok(())
 }
@@ -122,6 +198,13 @@ pub fn list() -> Result<()> {
         crate::pkg::utils::format_bytes(archive_bytes),
         crate::pkg::utils::format_bytes(other)
     );
+    if let Some(dir) = super::ephemeral::kept_dir() {
+        println!(
+            "{} Packages kept from `zoi exec` and `zoi shell -p`: {}",
+            "::".bold().blue(),
+            crate::pkg::utils::format_bytes(dir_size(&dir)).bold()
+        );
+    }
     Ok(())
 }
 
@@ -167,6 +250,13 @@ fn list_dir(dir: &std::path::Path, show_path: bool) -> Result<(usize, u64)> {
         let filename = entry.file_name().to_string_lossy().to_string();
         let size = fs::metadata(&path)?.len();
         bytes += size;
+        // Notes about the archive next to it.
+        if path
+            .extension()
+            .is_some_and(|ext| ext == "hash" || ext == "rebuilt")
+        {
+            continue;
+        }
         let is_partial = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));

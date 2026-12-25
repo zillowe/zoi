@@ -1,14 +1,151 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Result, anyhow};
 
 use crate::types;
 
-/// Global mutex for recording package changes to prevent concurrent writes to
-/// the lockfile.
-static RECORD_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// A change to a lockfile. Returns whether it changed anything.
+type Change = Box<dyn Fn(&mut types::ZoiLockV2) -> Result<bool> + Send>;
+
+/// The changes the open [`Batch`]es have not written yet.
+struct Pending {
+    /// How many batches are open.
+    open: usize,
+    /// The changes, in order, each with the scope whose lockfile it is for.
+    changes: Vec<(types::Scope, Change)>
+}
+
+/// The changes to write later. Held while a lockfile is changed, so two
+/// threads never write one at the same time.
+static PENDING: Mutex<Pending> = Mutex::new(Pending {
+    open: 0,
+    changes: Vec::new()
+});
+
+/// Locks [`PENDING`]. A thread that panicked while it held the lock leaves
+/// at most changes that were not written.
+fn lock_pending() -> MutexGuard<'static, Pending> {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// While one of these exists, changes to the lockfiles are collected; they
+/// are written, each lockfile once, when it is dropped. Without one, every
+/// change reads and writes the whole file, and in the system scope without
+/// root starts `sudo` for it.
+///
+/// Open one around the packages of a transaction and drop it before the
+/// transaction is committed or rolled back: if Zoi is killed in between, the
+/// transaction's log still tells which records are missing.
+///
+/// Only the changes are kept, not the file: what another process (a helper
+/// running as root) writes in the meantime is not lost.
+#[derive(Debug)]
+#[must_use = "changes are only collected while this is held"]
+pub struct Batch(());
+
+impl Batch {
+    /// Starts collecting changes.
+    pub fn open() -> Self {
+        lock_pending().open += 1;
+        Self(())
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let mut pending = lock_pending();
+        pending.open = pending.open.saturating_sub(1);
+        let changes = std::mem::take(&mut pending.changes);
+        let mut problems = Vec::new();
+        // The user scope first: the first write of the system scope's
+        // lockfile takes entries out of the user's.
+        for scope in [
+            types::Scope::User,
+            types::Scope::Project,
+            types::Scope::System
+        ] {
+            if let Err(e) = write_changes(scope, &changes, &mut problems) {
+                problems.push(format!("{e:#}"));
+            }
+        }
+        if !problems.is_empty() {
+            eprintln!(
+                "Warning: the package record (zoi.lock) could not be updated: \
+                 {}",
+                problems.join("; ")
+            );
+        }
+    }
+}
+
+/// Applies those of `changes` that are for `scope` to `lockfile`, and
+/// returns whether they changed it. A change that fails is added to
+/// `problems`, and the others are still made.
+fn apply_changes(
+    lockfile: &mut types::ZoiLockV2,
+    scope: types::Scope,
+    changes: &[(types::Scope, Change)],
+    problems: &mut Vec<String>
+) -> bool {
+    let mut any = false;
+    for (_, change) in changes.iter().filter(|(s, _)| *s == scope) {
+        match change(lockfile) {
+            Ok(did) => any |= did,
+            Err(e) => problems.push(format!("{e:#}"))
+        }
+    }
+    any
+}
+
+/// Writes those of `changes` that are for `scope` to its lockfile (see
+/// [`apply_changes`]).
+fn write_changes(
+    scope: types::Scope,
+    changes: &[(types::Scope, Change)],
+    problems: &mut Vec<String>
+) -> Result<()> {
+    if !changes.iter().any(|(s, _)| *s == scope) {
+        return Ok(());
+    }
+    let mut lockfile = read_lockfile(scope)?;
+    if apply_changes(&mut lockfile, scope, changes, problems) {
+        lockfile.version = "2".to_string();
+        write_lockfile(&mut lockfile, scope)?;
+    }
+    Ok(())
+}
+
+/// Makes `change` to the lockfile of `scope`: now, or when the open
+/// [`Batch`] ends.
+fn change_lockfile(
+    scope: types::Scope,
+    change: impl Fn(&mut types::ZoiLockV2) -> Result<bool> + Send + 'static
+) -> Result<()> {
+    let mut pending = lock_pending();
+    if pending.open > 0 {
+        if !crate::frozen::is_frozen() {
+            pending.changes.push((scope, Box::new(change)));
+        }
+        return Ok(());
+    }
+    let mut lockfile = read_lockfile(scope)?;
+    if change(&mut lockfile)? {
+        lockfile.version = "2".to_string();
+        write_lockfile(&mut lockfile, scope)?;
+    }
+    Ok(())
+}
+
+/// The key of a package in a lockfile: `@repo/name[:sub]`.
+fn package_key(repo: &str, name: &str, sub_package: Option<&str>) -> String {
+    let base = format!("@{}/{}", repo.trim(), name.trim());
+    match sub_package {
+        Some(sub) => format!("{base}:{}", sub.trim()),
+        None => base
+    }
+}
 
 /// The user scope's lockfile, in the user's state directory. Before system
 /// packages had their own, it recorded those too.
@@ -18,13 +155,54 @@ fn user_lockfile_path() -> Result<PathBuf> {
         .join("zoi.lock"))
 }
 
+/// Whether `lockfile` was written on `platform`, or on one it covers.
+fn is_lock_for(lockfile: &types::ZoiLockV2, platform: &str) -> bool {
+    let covers = |recorded: &str| {
+        recorded.is_empty()
+            || recorded == platform
+            || crate::utils::is_platform_compatible(
+                platform,
+                &[recorded.to_string()]
+            )
+    };
+    lockfile.platform.as_deref().is_none_or(covers)
+        && lockfile
+            .installed_packages
+            .values()
+            .all(|package| covers(&package.platform))
+}
+
+/// The lockfile of the project in `dir` for this platform: `zoi.lock`, or
+/// `zoi.<platform>.lock` when `zoi.lock` was written on another platform,
+/// whose lock it stays.
+///
+/// # Errors
+///
+/// Returns an error if the platform cannot be determined.
+pub fn project_lockfile_path(dir: &Path) -> Result<PathBuf> {
+    let shared = dir.join("zoi.lock");
+    let platform = crate::utils::get_platform()?;
+    // A damaged zoi.lock is reported by whoever reads it.
+    let foreign = read_lockfile_at(&shared)
+        .ok()
+        .flatten()
+        .is_some_and(|lockfile| !is_lock_for(&lockfile, &platform));
+    Ok(if foreign {
+        dir.join(format!("zoi.{platform}.lock"))
+    } else {
+        shared
+    })
+}
+
 /// Returns the path to the lockfile for the given scope: `zoi.lock` in the
 /// project for project packages, next to the system store
 /// (`/var/lib/zoi/pkgs/zoi.lock` on Linux) for system packages, and in the
 /// user's state directory for user packages.
 fn get_lockfile_path(scope: types::Scope) -> Result<PathBuf> {
     let path = match scope {
-        types::Scope::Project => std::env::current_dir()?.join("zoi.lock"),
+        types::Scope::Project => {
+            project_lockfile_path(&std::env::current_dir()?)?
+        }
         types::Scope::System => crate::utils::get_system_data_dir()
             .join("pkgs")
             .join("zoi.lock"),
@@ -122,14 +300,8 @@ fn drop_migrated_entries(system: &types::ZoiLockV2) -> Result<()> {
 
 /// Persists the state of the Zoi environment into the lockfile (`zoi.lock`).
 ///
-/// Specification v2 uses a "Snapshot" model for reproducibility. Instead of
-/// just recording versions, Zoi computes:
-/// - `packages_hash`: A recursive SHA-512 hash of the entire package store.
-/// - `registries_hash`: A recursive SHA-512 hash of the metadata database.
-/// - Per-Package Hash: A hash of the specific version directory.
-///
-/// This ensures that a project environment can be verified for 100% bit-for-bit
-/// identicality across different machines.
+/// Each package is recorded with the hash of its version directory, by which
+/// `zoi install` verifies the project's packages.
 fn write_lockfile(
     lockfile: &mut types::ZoiLockV2,
     scope: types::Scope
@@ -138,29 +310,6 @@ fn write_lockfile(
         return Ok(());
     }
     let path = get_lockfile_path(scope)?;
-
-    if let Ok(store_dir) = crate::utils::get_store_base_dir(scope) {
-        lockfile.packages_hash = Some(format!(
-            "sha512-{}",
-            crate::hash::calculate_dir_hash(&store_dir).unwrap_or_default()
-        ));
-    }
-
-    let db_dir = if scope == types::Scope::Project {
-        std::env::current_dir()?
-            .join(".zoi")
-            .join("pkgs")
-            .join("db")
-    } else {
-        crate::utils::get_db_root().unwrap_or_default()
-    };
-
-    if db_dir.exists() {
-        lockfile.registries_hash = Some(format!(
-            "sha512-{}",
-            crate::hash::calculate_dir_hash(&db_dir).unwrap_or_default()
-        ));
-    }
 
     let first_system_write =
         scope == types::Scope::System && read_lockfile_at(&path)?.is_none();
@@ -250,7 +399,6 @@ pub fn write_system_lockfile(content: &str) -> Result<()> {
 ///
 /// Returns an error if:
 /// - The lockfile cannot be read or written.
-/// - The lockfile mutex is poisoned.
 pub fn record_package(
     pkg: &types::Package,
     reason: &types::InstallReason,
@@ -350,7 +498,6 @@ fn lock_source(
 ///
 /// Returns an error if:
 /// - The lockfile cannot be read or written.
-/// - The lockfile mutex is poisoned.
 pub fn record_package_as(
     pkg: &types::Package,
     reason: &types::InstallReason,
@@ -364,16 +511,7 @@ pub fn record_package_as(
     git_sha: Option<&str>,
     built: Option<bool>
 ) -> Result<()> {
-    let _lock = RECORD_MUTEX
-        .lock()
-        .map_err(|e| anyhow!("Mutex poisoned: {e}"))?;
-    let mut lockfile = read_lockfile(pkg.scope)?;
-
-    let package_key = if let Some(sub) = sub_package {
-        format!("@{}/{}:{}", pkg.repo.trim(), pkg.name.trim(), sub.trim())
-    } else {
-        format!("@{}/{}", pkg.repo.trim(), pkg.name.trim())
-    };
+    let key = package_key(&pkg.repo, &pkg.name, sub_package);
 
     let os = std::env::consts::OS;
     let arch = match std::env::consts::ARCH {
@@ -403,23 +541,14 @@ pub fn record_package_as(
         git_sha,
         definition_hash.as_ref()
     );
-    let previous_method = lockfile
-        .installed_packages
-        .get(&package_key)
-        .map(|detail| detail.install_method.clone())
-        .filter(|method| !method.is_empty());
-    let install_method = match built {
-        Some(true) => "source".to_string(),
-        Some(false) => "pre-compiled".to_string(),
-        None => previous_method.unwrap_or_else(|| {
-            if pkg.types.contains(&"source".to_string())
-                && !pkg.types.contains(&"pre-compiled".to_string())
-            {
-                "source".to_string()
-            } else {
-                "pre-compiled".to_string()
-            }
-        })
+    let from_source = built.unwrap_or_else(|| {
+        pkg.types.contains(&"source".to_string())
+            && !pkg.types.contains(&"pre-compiled".to_string())
+    });
+    let install_method = if from_source {
+        "source".to_string()
+    } else {
+        "pre-compiled".to_string()
     };
 
     let detail = types::LockPackageDetailV2 {
@@ -454,18 +583,25 @@ pub fn record_package_as(
         host_provided: Vec::new()
     };
 
-    lockfile.installed_packages.insert(package_key, detail);
-    lockfile.version = "2".to_string();
-
-    if !lockfile.registries.contains_key(registry_handle)
-        && let Some(reg_info) = resolve_registry_info(registry_handle)
-    {
-        lockfile
-            .registries
-            .insert(registry_handle.to_string(), reg_info);
-    }
-
-    write_lockfile(&mut lockfile, pkg.scope)
+    let registry_handle = registry_handle.to_string();
+    change_lockfile(pkg.scope, move |lockfile| {
+        let mut detail = detail.clone();
+        if built.is_none()
+            && let Some(previous) = lockfile.installed_packages.get(&key)
+            && !previous.install_method.is_empty()
+        {
+            detail.install_method.clone_from(&previous.install_method);
+        }
+        lockfile.installed_packages.insert(key.clone(), detail);
+        if !lockfile.registries.contains_key(&registry_handle)
+            && let Some(reg_info) = resolve_registry_info(&registry_handle)
+        {
+            lockfile
+                .registries
+                .insert(registry_handle.clone(), reg_info);
+        }
+        Ok(true)
+    })
 }
 
 /// Calculates the current SHA-512 directory hash for an installed package
@@ -574,36 +710,27 @@ fn is_commit_id(id: &str) -> bool {
 ///
 /// Returns an error if:
 /// - The lockfile cannot be read or written.
-/// - The lockfile mutex is poisoned.
 /// - The package is not found in the lockfile.
 pub fn update_package_reason(
     manifest: &types::InstallManifest,
     new_reason: &types::InstallReason
 ) -> Result<()> {
-    let _lock = RECORD_MUTEX
-        .lock()
-        .map_err(|e| anyhow!("Mutex poisoned: {e}"))?;
-    let mut lockfile = read_lockfile(manifest.scope)?;
-    let repo = manifest.repo.trim();
-    let name = manifest.name.trim();
-
-    let package_key = if let Some(sub) = &manifest.sub_package {
-        format!("@{}/{}:{}", repo, name, sub.trim())
-    } else {
-        format!("@{repo}/{name}")
+    let key = package_key(
+        &manifest.repo,
+        &manifest.name,
+        manifest.sub_package.as_deref()
+    );
+    let why = match new_reason {
+        types::InstallReason::Direct => "direct",
+        types::InstallReason::Dependency { .. } => "dependency"
     };
-
-    if let Some(pkg) = lockfile.installed_packages.get_mut(&package_key) {
-        pkg.why = match new_reason {
-            types::InstallReason::Direct => "direct".to_string(),
-            types::InstallReason::Dependency { .. } => "dependency".to_string()
+    change_lockfile(manifest.scope, move |lockfile| {
+        let Some(detail) = lockfile.installed_packages.get_mut(&key) else {
+            return Err(anyhow!("Package '{key}' not found in record."));
         };
-        lockfile.version = "2".to_string();
-        write_lockfile(&mut lockfile, manifest.scope)?;
-        Ok(())
-    } else {
-        Err(anyhow!("Package '{}' not found in record.", manifest.name))
-    }
+        detail.why = why.to_string();
+        Ok(true)
+    })
 }
 
 /// Records, on the lockfile entry `package_key` (`@repo/name[:sub]`) of
@@ -612,56 +739,72 @@ pub fn update_package_reason(
 ///
 /// # Errors
 ///
-/// Returns an error if the lockfile cannot be read or written, or if the
-/// lockfile mutex is poisoned.
+/// Returns an error if the lockfile cannot be read or written.
 pub fn record_host_provided(
     scope: types::Scope,
     package_key: &str,
     host_provided: Vec<types::HostProvidedDep>
 ) -> Result<()> {
-    let _lock = RECORD_MUTEX
-        .lock()
-        .map_err(|e| anyhow!("Mutex poisoned: {e}"))?;
-    let mut lockfile = read_lockfile(scope)?;
-    let Some(detail) = lockfile.installed_packages.get_mut(package_key) else {
-        return Ok(());
-    };
-    if detail.host_provided == host_provided {
-        return Ok(());
-    }
-    detail.host_provided = host_provided;
-    lockfile.version = "2".to_string();
-    write_lockfile(&mut lockfile, scope)
+    let key = package_key.to_string();
+    change_lockfile(scope, move |lockfile| {
+        let Some(detail) = lockfile.installed_packages.get_mut(&key) else {
+            return Ok(false);
+        };
+        if detail.host_provided == host_provided {
+            return Ok(false);
+        }
+        detail.host_provided.clone_from(&host_provided);
+        Ok(true)
+    })
 }
 
 /// Removes a package from the lockfile record.
 ///
 /// # Errors
 ///
-/// Returns an error if the lockfile cannot be read or written, or if the
-/// lockfile mutex is poisoned.
+/// Returns an error if the lockfile cannot be read or written.
 pub fn remove_package_from_record(
     manifest: &types::InstallManifest
 ) -> Result<()> {
-    let _lock = RECORD_MUTEX
-        .lock()
-        .map_err(|e| anyhow!("Mutex poisoned: {e}"))?;
-    let mut lockfile = read_lockfile(manifest.scope)?;
-    let repo = manifest.repo.trim();
-    let name = manifest.name.trim();
+    let key = package_key(
+        &manifest.repo,
+        &manifest.name,
+        manifest.sub_package.as_deref()
+    );
+    change_lockfile(manifest.scope, move |lockfile| {
+        Ok(lockfile.installed_packages.remove(&key).is_some())
+    })
+}
 
-    let package_key = if let Some(sub) = &manifest.sub_package {
-        format!("@{}/{}:{}", repo, name, sub.trim())
-    } else {
-        format!("@{repo}/{name}")
-    };
+/// Whether the lockfile records the build `manifest` describes.
+///
+/// # Errors
+///
+/// Returns an error if the lockfile cannot be read.
+pub fn is_recorded(manifest: &types::InstallManifest) -> Result<bool> {
+    let key = package_key(
+        &manifest.repo,
+        &manifest.name,
+        manifest.sub_package.as_deref()
+    );
+    let lockfile = read_recorded(manifest.scope, &lock_pending())?;
+    Ok(lockfile.installed_packages.get(&key).is_some_and(|detail| {
+        detail.registry == manifest.registry_handle
+            && detail.version == manifest.version
+            && detail.epoch == manifest.epoch
+            && detail.revision == manifest.revision
+    }))
+}
 
-    if lockfile.installed_packages.remove(&package_key).is_some() {
-        lockfile.version = "2".to_string();
-        write_lockfile(&mut lockfile, manifest.scope)?;
-    }
-
-    Ok(())
+/// [`read_lockfile`], with the changes that are not written yet.
+fn read_recorded(
+    scope: types::Scope,
+    pending: &Pending
+) -> Result<types::ZoiLockV2> {
+    let mut lockfile = read_lockfile(scope)?;
+    // Changes that fail are reported when they are written.
+    apply_changes(&mut lockfile, scope, &pending.changes, &mut Vec::new());
+    Ok(lockfile)
 }
 
 /// Returns all recorded packages across all scopes.
@@ -671,8 +814,9 @@ pub fn remove_package_from_record(
 /// Returns an error if reading the lockfile for any scope fails.
 pub fn get_recorded_packages() -> Result<Vec<types::LockPackageDetailV2>> {
     let mut all_packages = Vec::new();
-    let system = read_lockfile(types::Scope::System).ok();
-    if let Ok(user) = read_lockfile(types::Scope::User) {
+    let pending = lock_pending();
+    let system = read_recorded(types::Scope::System, &pending).ok();
+    if let Ok(user) = read_recorded(types::Scope::User, &pending) {
         // A user lockfile from before system packages had their own may
         // still hold them: they are the system's (read above) unless the
         // package is installed for the user as well.
@@ -689,7 +833,7 @@ pub fn get_recorded_packages() -> Result<Vec<types::LockPackageDetailV2>> {
     if let Some(system) = system {
         all_packages.extend(system.installed_packages.into_values());
     }
-    if let Ok(project) = read_lockfile(types::Scope::Project) {
+    if let Ok(project) = read_recorded(types::Scope::Project, &pending) {
         all_packages.extend(project.installed_packages.into_values());
     }
     Ok(all_packages)

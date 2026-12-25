@@ -24,6 +24,7 @@ zoi-system.workspace = true
 zoi-transaction.workspace = true
 zoi-db.workspace = true
 zoi-resolver.workspace = true
+zoi-sync.workspace = true
 anyhow.workspace = true
 nix.workspace = true
 clap.workspace = true
@@ -35,3 +36,4 @@ colored.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true

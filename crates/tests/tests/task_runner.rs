@@ -113,12 +113,19 @@ fn test_task_runner_passes_arguments_quoted() {
     let root = tmp.path().to_path_buf();
     ctx.set_current_dir(&root);
 
-    let lua = r#"
-project({ name = "test-task-args" })
-tasks({
-    { cmd = "args", run = "printf '%s\\n' > args.txt" },
-})
-"#;
+    let print = if cfg!(windows) {
+        "Write-Output"
+    } else {
+        r"printf '%s\\n'"
+    };
+    let lua = format!(
+        r#"
+project({{ name = "test-task-args" }})
+tasks({{
+    {{ cmd = "args", run = "{print} > args.txt" }},
+}})
+"#
+    );
     fs::write(root.join("zoi.lua"), lua).expect("unwrap failed");
 
     let cfg = config::load().expect("unwrap failed");
@@ -127,21 +134,23 @@ tasks({
         "--flag".to_string(),
         "$(touch pwned)".to_string(),
         "it's; touch pwned2".to_string(),
+        // PowerShell takes these for quotes too.
+        "it\u{2019}s; touch pwned3; \u{2018}".to_string(),
     ];
     runner::run(Some("args"), &args, &cfg).expect("task should run");
 
     let written = fs::read_to_string(root.join("args.txt")).expect("output");
-    assert_eq!(
-        written,
-        "two words\n--flag\n$(touch pwned)\nit's; touch pwned2\n"
-    );
-    assert!(!root.join("pwned").exists());
-    assert!(!root.join("pwned2").exists());
+    assert_eq!(written.lines().collect::<Vec<_>>(), args);
+    for pwned in ["pwned", "pwned2", "pwned3"] {
+        assert!(!root.join(pwned).exists(), "{pwned}");
+    }
 }
 
-/// How many lines a task appended to `output.txt` under `root`.
+/// How many times a task wrote to `output.txt` under `root`. The `echo` of
+/// PowerShell gives an argument a line of its own.
 fn run_count(root: &std::path::Path) -> usize {
-    fs::read_to_string(root.join("output.txt")).map_or(0, |s| s.lines().count())
+    fs::read_to_string(root.join("output.txt"))
+        .map_or(0, |s| s.lines().filter(|line| *line != "--release").count())
 }
 
 /// `cache_files` patterns with `**` match the files below, and the cache
@@ -241,9 +250,19 @@ fn test_task_sees_project_bin_dir() {
     ctx.set_current_dir(&root);
     let bin = root.join(".zoi/pkgs/bin");
     fs::create_dir_all(&bin).expect("bin");
-    let tool = bin.join("zoi-test-project-tool");
-    fs::write(&tool, "#!/bin/sh\necho from-project > output.txt\n")
-        .expect("tool");
+    let (name, script) = if cfg!(windows) {
+        (
+            "zoi-test-project-tool.cmd",
+            "@echo from-project> output.txt\r\n"
+        )
+    } else {
+        (
+            "zoi-test-project-tool",
+            "#!/bin/sh\necho from-project > output.txt\n"
+        )
+    };
+    let tool = bin.join(name);
+    fs::write(&tool, script).expect("tool");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -259,7 +278,61 @@ fn test_task_sees_project_bin_dir() {
     let cfg = config::load().expect("config");
     runner::run(Some("t"), &[], &cfg).expect("task should find the tool");
     assert_eq!(
-        fs::read_to_string(root.join("output.txt")).expect("output"),
-        "from-project\n"
+        fs::read_to_string(root.join("output.txt"))
+            .expect("output")
+            .trim_end(),
+        "from-project"
     );
+}
+
+/// A cached task runs again when one of its outputs is gone.
+#[test]
+fn test_task_runs_again_without_its_outputs() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_current_dir(&root);
+    fs::write(root.join("input.txt"), "input").expect("input");
+    fs::create_dir(root.join("dist")).expect("dist");
+    fs::write(
+        root.join("zoi.lua"),
+        r#"
+project({ name = "outputs" })
+tasks({
+    {
+        cmd = "build",
+        run = "echo x > dist/app; echo run >> output.txt",
+        cache_files = {"input.txt"},
+        outputs = {"dist/**", "output.txt"},
+    },
+    { cmd = "useless", run = "echo run >> output.txt", outputs = {"dist"} },
+})
+"#
+    )
+    .expect("zoi.lua");
+    let cfg = config::load().expect("config");
+    let build = || runner::run(Some("build"), &[], &cfg).expect("build");
+
+    build();
+    build();
+    assert_eq!(run_count(&root), 1, "the outputs are there");
+    fs::remove_file(root.join("dist/app")).expect("remove");
+    build();
+    assert_eq!(run_count(&root), 2, "an output was gone");
+    build();
+    assert_eq!(run_count(&root), 2);
+
+    let err = runner::run(Some("useless"), &[], &cfg)
+        .expect_err("outputs need cache_files");
+    assert!(err.to_string().contains("no 'cache_files'"), "{err}");
+    assert_eq!(run_count(&root), 2);
+}
+
+/// Tasks without `outputs` hash as before in `zoi.lock`.
+#[test]
+fn test_unused_outputs_are_not_serialized() {
+    let task: config::CommandSpec =
+        serde_json::from_str(r#"{ "cmd": "a", "run": "b" }"#).expect("task");
+    let json = serde_json::to_string(&task).expect("json");
+    assert!(!json.contains("outputs"), "{json}");
 }

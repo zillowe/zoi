@@ -12,7 +12,7 @@ use gpui_kit::{
     relative
 };
 use zoi_core::types::SnapshotPolicy;
-use zoios_installer::beside::DiskDetails;
+use zoios_installer::beside::{DiskDetails, TablePartition};
 use zoios_installer::config::{
     Bootloader, BootloaderConfig, DiskConfig, Filesystem, ManualLayout, Opal,
     RaidLevel, Shrink, Unlock, WholeDisk
@@ -22,13 +22,13 @@ use zoios_installer::shrink::Candidate;
 use zoios_installer::strength::{Strength, strength};
 use zoios_installer::{netdisk, reinstall};
 
-use crate::app::Installer;
+use crate::app::{Installer, Screen};
 use crate::pages::{grid, section};
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
     self, button, check_row, column, field, hint, icon, icon_well, info_box,
-    label, meter, panel, radio_card, row, switch
+    label, meter, panel, radio_card, reachable, reachable_text, row, switch
 };
 
 /// How the disk is used.
@@ -101,7 +101,11 @@ pub struct DiskUi {
     /// The uses given to partitions made by hand.
     pub manual: Option<zoios_installer::config::ManualLayout>,
     /// The partition selected on the manual page.
-    pub selected: Option<usize>
+    pub selected: Option<usize>,
+    /// The disk is being read.
+    pub reading: bool,
+    /// Suggest installing beside other systems, if reading finds some.
+    pub suggest_beside: bool
 }
 
 impl Default for DiskUi {
@@ -126,7 +130,9 @@ impl Default for DiskUi {
             advanced_open: false,
             details: None,
             manual: None,
-            selected: None
+            selected: None,
+            reading: false,
+            suggest_beside: false
         }
     }
 }
@@ -182,6 +188,24 @@ impl DiskUi {
     }
 }
 
+impl DiskUi {
+    /// The partition to shrink, when it has its new size already: an
+    /// installation that stopped shrunk it.
+    fn shrunk_before(&self) -> Option<&TablePartition> {
+        let Some(Ok(details)) = &self.details else {
+            return None;
+        };
+        zoios_installer::shrink::done(&details.table, self.shrink.as_ref()?)
+    }
+}
+
+/// Shown while a disk is read.
+const READING: &str = "Reading the disk…";
+
+/// Said to who goes on before the disk was read.
+const STILL_READING: &str =
+    "The disk is still being read. Try again in a moment.";
+
 /// The disk chosen in `ui`, and the layout replacing the system on it.
 ///
 /// # Errors
@@ -192,6 +216,7 @@ pub fn reinstall_plan(
 ) -> Result<(DiskDetails, ManualLayout), String> {
     let details = match &ui.details {
         Some(details) => details.clone()?,
+        None if ui.reading => return Err(READING.to_string()),
         None => return Err("The disk was not read.".to_string())
     };
     let plan = reinstall::layout(&details, Bootloader::SystemdBoot)?;
@@ -411,43 +436,126 @@ impl Installer {
             window,
             cx
         );
-        let others: Vec<(String, String)> = self
-            .facts
-            .disks
-            .iter()
-            .map(|d| (d.disk.path.clone(), d.disk.describe()))
-            .collect();
-        let home = ui.home_disk.clone().unwrap_or_default();
-        self.choice("home-disk", others, &home, false, window, cx);
-        let level = ui.raid.map(|l| format!("{l:?}")).unwrap_or_default();
-        // ZFS has only one, which is not asked for.
-        let levels = RaidLevel::ALL
-            .iter()
-            .filter(|l| **l != RaidLevel::ZfsMirror)
-            .map(|l| (format!("{l:?}"), l.label().to_string()))
-            .collect();
-        self.choice("raid-level", levels, &level, false, window, cx);
+        self.more_disk_choices(&ui, window, cx);
         let needs_details =
             matches!(ui.mode, DiskMode::Beside | DiskMode::Reinstall);
         if let Some(draft) = &mut self.draft {
             draft.disk = ui;
         }
         if needs_details {
-            self.read_details();
+            self.read_details(cx);
         }
         if self.simple {
             self.suggest_disk(cx);
         }
     }
 
-    /// Reads the chosen disk's table, to install beside its systems.
-    pub fn read_details(&mut self) {
-        let inspect = self.facts.inspect.clone();
-        if let Some(draft) = &mut self.draft
-            && let Some(device) = &draft.disk.device
-        {
-            draft.disk.details = Some(inspect(device));
+    /// Adds the selects of the `/home` disk and the RAID level, with what
+    /// can be chosen beside the disk and filesystem of `ui`.
+    fn more_disk_choices(
+        &mut self,
+        ui: &DiskUi,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let others: Vec<(String, String)> = self
+            .facts
+            .disks
+            .iter()
+            .filter(|d| Some(&d.disk.path) != ui.device.as_ref())
+            .map(|d| (d.disk.path.clone(), d.disk.describe()))
+            .collect();
+        let home = ui.home_disk.clone().unwrap_or_default();
+        self.choice("home-disk", others, &home, false, window, cx);
+        let level = ui.raid.map(|l| format!("{l:?}")).unwrap_or_default();
+        // ZFS has only one, which is not asked for.
+        let levels = RaidLevel::offered(ui.filesystem)
+            .iter()
+            .filter(|l| **l != RaidLevel::ZfsMirror)
+            .map(|l| (format!("{l:?}"), l.label().to_string()))
+            .collect();
+        self.choice("raid-level", levels, &level, false, window, cx);
+    }
+
+    /// Makes the selects of the page again whose options changed.
+    pub fn refresh_selects(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        match self.screen {
+            Screen::Detail(Page::Destination) => {
+                let Some(ui) = self.draft.as_ref().map(|d| d.disk.clone())
+                else {
+                    return;
+                };
+                self.more_disk_choices(&ui, window, cx);
+            }
+            Screen::Detail(Page::Network) => {
+                let current = self
+                    .chosen("interface", cx)
+                    .unwrap_or_else(|| self.value("interface", cx));
+                self.interface_choice(&current, window, cx);
+            }
+            _ => {}
         }
+    }
+
+    /// Reads the chosen disk's table in the background, to install beside
+    /// its systems or over one: a disk that sleeps takes seconds.
+    pub fn read_details(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.draft else { return };
+        let Some(device) = draft.disk.device.clone() else {
+            return;
+        };
+        draft.disk.details = None;
+        draft.disk.reading = true;
+        self.disk_read += 1;
+        let read = self.disk_read;
+        cx.notify();
+        let inspect = self.facts.inspect.clone();
+        let asked = device.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { inspect(&asked) });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |this, cx| {
+                // The same disk may be read again since.
+                if this.disk_read == read {
+                    this.take_details(&device, found, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Takes in what reading `device` found, if that is still wanted.
+    pub fn take_details(
+        &mut self,
+        device: &str,
+        found: Result<DiskDetails, String>,
+        cx: &mut Context<Self>
+    ) {
+        let own = self.distro().id.clone();
+        let uefi = self.facts.uefi;
+        let Some(ui) = self.draft.as_mut().map(|d| &mut d.disk) else {
+            return;
+        };
+        if !ui.reading || ui.device.as_deref() != Some(device) {
+            return;
+        }
+        ui.reading = false;
+        if std::mem::take(&mut ui.suggest_beside)
+            && uefi
+            && let Ok(details) = &found
+            && !zoios_installer::beside::other_loaders(&details.esp_files, &own)
+                .is_empty()
+        {
+            ui.mode = DiskMode::Beside;
+        }
+        ui.details = Some(found);
+        cx.notify();
     }
 
     /// Sets up the encryption page.
@@ -471,6 +579,9 @@ impl Installer {
         cx: &mut Context<Self>
     ) {
         let offered = Filesystem::offered(self.distro());
+        if key == "filesystem" {
+            self.selects_pending = true;
+        }
         let Some(draft) = &mut self.draft else { return };
         let ui = &mut draft.disk;
         match key {
@@ -551,6 +662,13 @@ impl Installer {
         };
         let ui = &draft.disk;
         let device = ui.device.as_deref();
+        if draft.checking {
+            return Self::footer_note(
+                IconName::Info,
+                theme::muted_foreground(),
+                "Looking at the system to replace…"
+            );
+        }
         match (ui.mode, device) {
             (DiskMode::Whole, Some(device)) => {
                 let mut disks = vec![self.disk_name(device)];
@@ -578,7 +696,7 @@ impl Installer {
                 theme::muted_foreground(),
                 format!(
                     "{} {}; the systems on it are kept.",
-                    if ui.shrink.is_some() {
+                    if ui.shrink.is_some() && ui.shrunk_before().is_none() {
                         "A partition is shrunk, and others are added to"
                     } else {
                         "Partitions are added to"
@@ -607,6 +725,11 @@ impl Installer {
                      {}.",
                     self.options.target.display()
                 )
+            ),
+            (_, None) if self.scanning => Self::footer_note(
+                IconName::Info,
+                theme::muted_foreground(),
+                "Looking for disks…"
             ),
             (_, None) => Self::footer_note(
                 IconName::Info,
@@ -642,6 +765,7 @@ impl Installer {
                 || before.is_none_or(|(_, device)| device != draft.disk.device)
             {
                 draft.disk.details = None;
+                draft.disk.reading = false;
                 draft.disk.shrink = None;
                 draft.disk.shrinkable = None;
             }
@@ -652,10 +776,14 @@ impl Installer {
             if draft.disk.home_disk == draft.disk.device {
                 draft.disk.home_disk = None;
             }
-            if matches!(draft.disk.mode, DiskMode::Beside | DiskMode::Reinstall)
-                && draft.disk.details.is_none()
-            {
-                self.read_details();
+            let unread = matches!(
+                draft.disk.mode,
+                DiskMode::Beside | DiskMode::Reinstall
+            ) && draft.disk.details.is_none()
+                && !draft.disk.reading;
+            self.selects_pending = true;
+            if unread {
+                self.read_details(cx);
             }
         }
         cx.notify();
@@ -779,6 +907,12 @@ impl Installer {
             .encryption_password
             .as_deref()
             .is_some_and(|p| !p.is_empty());
+        let warning = self
+            .distro()
+            .passwords
+            .warning(&first, None)
+            .filter(|_| !first.is_empty())
+            .map(|w| w.replace("This password", "This passphrase"));
         let strength_line = if first.is_empty() {
             div().w(px(64.)).into_any_element()
         } else {
@@ -836,6 +970,17 @@ impl Installer {
                         "The two passphrases differ."
                     ))
                 })
+                .when_some(warning, |c, warning| {
+                    c.child(
+                        div()
+                            .id("pass-warning")
+                            .aria_label(warning.clone())
+                            .child(hint(format!(
+                                "{warning} You can still use it."
+                            )))
+                            .test_support()
+                    )
+                })
                 .when(existing && first.is_empty(), |c| {
                     c.child(hint(
                         "A passphrase is set; leave these empty to keep it."
@@ -888,13 +1033,18 @@ impl Installer {
                 } else {
                     d.model.clone()
                 };
-                div()
-                    .id(SharedString::from(format!(
-                        "disk-{}",
-                        d.path.trim_start_matches("/dev/")
-                    )))
+                let card = div().id(SharedString::from(format!(
+                    "disk-{}",
+                    d.path.trim_start_matches("/dev/")
+                )));
+                reachable(card)
                     .role(gpui_kit::Role::RadioButton)
                     .aria_label(SharedString::from(title.clone()))
+                    .aria_toggled(if selected {
+                        gpui_kit::Toggled::True
+                    } else {
+                        gpui_kit::Toggled::False
+                    })
                     .px(px(14.))
                     .py(px(12.))
                     .rounded(theme::radius())
@@ -978,6 +1128,39 @@ impl Installer {
         }
     }
 
+    /// The disks to choose from, with what finds more: looking again, and
+    /// drivers plugged in.
+    pub fn disk_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        column()
+            .gap(px(8.))
+            .child(self.disk_cards(cx))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(
+                        button(
+                            "rescan-disks",
+                            if self.scanning {
+                                "Looking…"
+                            } else {
+                                "Look for disks again"
+                            }
+                        )
+                        .ghost()
+                        .icon(IconName::RotateCcw)
+                        .disabled(self.scanning)
+                        .on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.rescan(cx);
+                            }
+                        ))
+                    )
+                    .children(self.drivers_offer(cx))
+            )
+            .into_any_element()
+    }
+
     /// The destination page.
     pub fn render_destination(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(draft) = &self.draft else {
@@ -985,7 +1168,7 @@ impl Installer {
         };
         let ui = draft.disk.clone();
         let name = self.distro().name.clone();
-        let disk_section = self.disk_cards(cx);
+        let disk_section = self.disk_section(cx);
         let mode_card = |id: &'static str,
                          mode: DiskMode,
                          title: String,
@@ -1207,7 +1390,7 @@ impl Installer {
                 }
                 match result {
                     Ok(found) => {
-                        this.facts.disks = found;
+                        this.set_disks(found);
                         // They stay attached whatever becomes of the page.
                         for (config, credentials) in
                             [(&mut this.config, &mut this.credentials)]
@@ -1247,8 +1430,9 @@ impl Installer {
         let what = info_box(
             "/home and everything in it stays, and the partitions too. The \
              rest of the old system goes: its packages, /etc, /root, /var, \
-             /srv and its snapshots. Create a user with the same name to get \
-             their files back."
+             /srv and its snapshots. On btrfs, /srv, containers and virtual \
+             machines stay when they have subvolumes of their own. Create a \
+             user with the same name to get their files back."
         );
         if !plan.encrypt {
             return what.into_any_element();
@@ -1402,8 +1586,9 @@ impl Installer {
                             )))
                             .when(show_more, |r| {
                                 r.child(
-                                    div()
-                                        .id("advanced-layout")
+                                    reachable_text(div().id("advanced-layout"))
+                                        .role(gpui_kit::Role::Button)
+                                        .aria_label(link_text)
                                         .mb(px(7.))
                                         .flex()
                                         .flex_row()
@@ -1608,7 +1793,7 @@ impl Installer {
                 .into_any_element();
         };
         match &ui.details {
-            None => info_box("Reading the disk…").into_any_element(),
+            None => info_box(READING).into_any_element(),
             Some(Err(e)) => crate::widgets::findings_box(
                 "beside-error",
                 "This disk cannot be read",
@@ -1746,6 +1931,37 @@ impl Installer {
                 if draft.disk.device.as_ref() != Some(&device) {
                     return;
                 }
+                // Shrunk before, it left the free space there is now.
+                if draft.disk.shrunk_before().is_some() {
+                    draft.disk.shrink = None;
+                }
+                // The one chosen before, which may be named by its device.
+                let before = draft.disk.shrink.clone().map(|shrink| {
+                    let node = match &draft.disk.details {
+                        Some(Ok(details)) => zoios_installer::manual::find(
+                            details,
+                            &shrink.partition
+                        )
+                        .map(|part| part.node.clone()),
+                        _ => None
+                    };
+                    let found =
+                        found.iter().find(|c| Some(&c.node) == node.as_ref());
+                    (shrink, found.cloned())
+                });
+                if let Some((shrink, candidate)) = &before
+                    && candidate.as_ref().is_none_or(|c| c.min_gib.is_err())
+                {
+                    let why = candidate.as_ref().map_or_else(
+                        || format!("{} was not found", shrink.partition),
+                        Candidate::describe
+                    );
+                    this.notice = Some(format!(
+                        "{why}. The size chosen before, {} GiB, is kept.",
+                        shrink.size_gib
+                    ));
+                    return;
+                }
                 let mut options =
                     vec![(String::new(), "None: use the free space".into())];
                 options.extend(
@@ -1761,12 +1977,12 @@ impl Installer {
                     })
                 });
                 let first = found.iter().find(|c| c.min_gib.is_ok());
-                let size = draft.disk.shrink.as_ref().map_or_else(
+                let size = before.as_ref().map_or_else(
                     || first.map_or(0, Candidate::suggested_gib),
-                    |s| s.size_gib
+                    |(shrink, _)| shrink.size_gib
                 );
-                let chosen = match (&draft.disk.shrink, first) {
-                    (Some(s), _) => s.partition.clone(),
+                let chosen = match (&before, first) {
+                    (Some((_, Some(c))), _) => c.reference.clone(),
                     (None, Some(c)) if !fits => c.reference.clone(),
                     _ => String::new()
                 };
@@ -1886,7 +2102,7 @@ impl Installer {
                 &details.table,
                 &whole,
                 bootloader,
-                details.esp_free
+                details.boot_room()
             ) {
                 for p in plan.planned(table) {
                     segments.push((
@@ -2073,6 +2289,13 @@ impl Installer {
         let Some(device) = ui.device.clone() else {
             return Err("Choose a disk.".to_string());
         };
+        // What it holds may change how it is used.
+        if ui.reading
+            && (self.simple
+                || matches!(ui.mode, DiskMode::Beside | DiskMode::Reinstall))
+        {
+            return Err(STILL_READING.to_string());
+        }
         if ui.mode == DiskMode::Reinstall {
             self.commit_reinstall(&ui, cx)?;
             return Ok(None);
@@ -2193,6 +2416,92 @@ impl Installer {
         Ok(None)
     }
 
+    /// The passphrase that opens the system to replace: the one typed, else
+    /// the one kept.
+    fn old_passphrase(&self, cx: &mut Context<Self>) -> Option<String> {
+        let typed = self.value("pass1", cx);
+        let kept = self
+            .draft
+            .as_ref()
+            .and_then(|d| d.credentials.encryption_password.clone());
+        Some(typed).filter(|p| !p.is_empty()).or(kept)
+    }
+
+    /// Looks, in the background, whether the system on the disk can be
+    /// replaced: that opens the encrypted disk and mounts it. Done goes on
+    /// by itself when it can. Whether that is still to wait for.
+    pub fn check_replaced(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) -> bool {
+        let Some(draft) = &self.draft else {
+            return false;
+        };
+        if draft.checking {
+            return true;
+        }
+        if draft.disk.mode != DiskMode::Reinstall {
+            return false;
+        }
+        // Without these, Done says what is missing.
+        let Some(device) = draft.disk.device.clone() else {
+            return false;
+        };
+        let Ok((details, layout)) = reinstall_plan(&draft.disk) else {
+            return false;
+        };
+        let passphrase = if layout.encrypt {
+            self.old_passphrase(cx)
+        } else {
+            None
+        };
+        if layout.encrypt && passphrase.is_none() {
+            return false;
+        }
+        let wanted = (device, passphrase);
+        let Some(draft) = &mut self.draft else {
+            return false;
+        };
+        if draft.checked.as_ref() == Some(&wanted) {
+            return false;
+        }
+        draft.checking = true;
+        self.notice = None;
+        cx.notify();
+        let check = self.facts.replaceable.clone();
+        let passphrase = wanted.1.clone();
+        let work = cx.background_executor().spawn(async move {
+            check(&layout, &details, passphrase.as_deref())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(draft) = &mut this.draft else { return };
+                if !std::mem::take(&mut draft.checking) {
+                    return;
+                }
+                cx.notify();
+                // Something else was chosen meanwhile.
+                if this.screen != Screen::Detail(Page::Destination)
+                    || draft.disk.mode != DiskMode::Reinstall
+                    || draft.disk.device.as_ref() != Some(&wanted.0)
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        draft.checked = Some(wanted);
+                        this.page_done(window, cx);
+                    }
+                    Err(e) => this.notice = Some(e)
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
     /// Keeps the choice to replace the system on the disk, once it was
     /// looked at.
     fn commit_reinstall(
@@ -2202,12 +2511,7 @@ impl Installer {
     ) -> Result<(), String> {
         let (details, mut layout) = reinstall_plan(ui)?;
         let passphrase = if layout.encrypt {
-            let typed = self.value("pass1", cx);
-            let kept = self
-                .draft
-                .as_ref()
-                .and_then(|d| d.credentials.encryption_password.clone());
-            let passphrase = Some(typed).filter(|p| !p.is_empty()).or(kept);
+            let passphrase = self.old_passphrase(cx);
             if passphrase.is_none() {
                 return Err("Type the disk's passphrase.".to_string());
             }
@@ -2215,7 +2519,12 @@ impl Installer {
         } else {
             None
         };
-        (self.facts.replaceable)(&layout, &details, passphrase.as_deref())?;
+        let checked = (details.table.device.clone(), passphrase.clone());
+        if self.draft.as_ref().and_then(|d| d.checked.as_ref())
+            != Some(&checked)
+        {
+            (self.facts.replaceable)(&layout, &details, passphrase.as_deref())?;
+        }
         if layout.encrypt {
             layout.unlock = ui.unlock;
         }
@@ -2510,6 +2819,15 @@ pub fn beside_text(
                     ""
                 }
             );
+            if let Some(shrink) = shrink
+                && let Some(part) = zoios_installer::shrink::done(table, shrink)
+            {
+                let _ = write!(
+                    text,
+                    " {} is {} GiB already: it is not shrunk again.",
+                    part.node, shrink.size_gib
+                );
+            }
             (text, Ok(()))
         }
         Err(e) => (text, Err(format!("{e:#}")))

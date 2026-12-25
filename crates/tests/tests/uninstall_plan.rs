@@ -336,6 +336,28 @@ fn what_system_lua_no_longer_lists_is_removed_completely() {
             packages: vec!["@core/split".to_string(), "listed".to_string()],
             ..Default::default()
         };
+        // A dry run says so first, and touches nothing.
+        let before = installed(Scope::System);
+        let mut plan = zoi_system::plan::Plan::default();
+        cmd::system_plan::add_packages(&config, &mut plan);
+        let changes = plan.section(zoi_system::plan::PACKAGES);
+        for (kind, name) in [
+            (zoi_system::plan::Kind::Remove, "core/dropped 1.0.0"),
+            (zoi_system::plan::Kind::Remove, "core/dropped-lib 1.0.0"),
+            (zoi_system::plan::Kind::Remove, "core/split:dev 1.0.0"),
+            (zoi_system::plan::Kind::Change, "core/still-needed stays")
+        ] {
+            assert!(
+                changes
+                    .iter()
+                    .any(|c| c.kind == kind && c.text.contains(name)),
+                "{name}: {changes:?}"
+            );
+        }
+        let going = zoi_system::plan::Kind::Remove;
+        assert_eq!(changes.iter().filter(|c| c.kind == going).count(), 3);
+        assert_eq!(installed(Scope::System), before);
+
         let problems = cmd::system::remove_undeclared_packages(&config);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(

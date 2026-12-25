@@ -28,7 +28,7 @@ impl From<SignModeArg> for zoi_core::types::SignMode {
 }
 
 /// Arguments for the `package build` command.
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 pub struct BuildCommand {
     /// Path to the package file (e.g. path/to/name.pkg.lua)
     #[arg(required = true)]
@@ -115,6 +115,13 @@ pub struct BuildCommand {
     #[arg(long, conflicts_with = "no_zsa")]
     pub keep_zsa: bool,
 
+    /// Build without a network: the sources are fetched and `prepare()` runs
+    /// first, then `build()`, `package()` and `test()` in a sandbox without
+    /// one. Needs --pure or --method bwrap. Recipes with
+    /// `build_network = true` keep the network.
+    #[arg(long, conflicts_with = "no_zsa")]
+    pub offline_build: bool,
+
     /// Give a --pure build a secret, such as a key it signs with: the
     /// contents of FILE, readable at /run/zoi-secrets/NAME during the build
     /// only. Can be specified multiple times.
@@ -163,7 +170,17 @@ pub fn parse_secrets(secrets: &[String]) -> Result<Vec<(String, PathBuf)>> {
 ///
 /// Returns an error if the build fails, dependencies cannot be installed, or
 /// the pure environment cannot be initialized.
-pub fn run(mut args: BuildCommand) -> Result<()> {
+pub fn run(args: BuildCommand) -> Result<()> {
+    run_for(args, false)
+}
+
+/// Runs the build of `args`, which is one of `several` for different
+/// platforms or the only one.
+///
+/// # Errors
+///
+/// See [`run`].
+fn run_for(mut args: BuildCommand, several: bool) -> Result<()> {
     // A key that cannot sign (no passphrase, a wrong one) fails now, not
     // after the whole build.
     if let Some(keys) = &args.sign {
@@ -171,6 +188,30 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
     }
 
     let secrets = parse_secrets(&args.secret)?;
+    if args.offline_build {
+        let (offline, online) = split_by_network(&args)?;
+        if offline.is_empty() {
+            args.offline_build = false;
+        } else if !online.is_empty() {
+            // The recipe says something else for some of the platforms.
+            let without = run_for(
+                BuildCommand {
+                    platform: offline,
+                    ..args.clone()
+                },
+                true
+            );
+            let with = run_for(
+                BuildCommand {
+                    platform: online,
+                    offline_build: false,
+                    ..args
+                },
+                true
+            );
+            return without.and(with);
+        }
+    }
 
     // A package distributed only as its package file (`zpa = false`) has no
     // archives to publish: whoever installs it builds it on their own
@@ -276,19 +317,23 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
         // inside the sysroot: on the host, `prepare()` would only find the
         // host's tools, not the build dependencies just installed.
         return crate::pkg::package::bwrap::run_pure(
-            crate::pkg::package::bwrap::PureBuild {
+            &crate::pkg::package::bwrap::SandboxedBuild {
                 package_file: &args.package_file,
                 build_type: args.r#type.as_deref(),
                 platforms: &args.platform,
-                sign_key: args.sign.clone(),
+                sign_key: args.sign.as_deref(),
                 sign_mode: args.sign_mode.into(),
                 output_dir: args.output_dir.as_deref(),
                 version_override: args.version_override.as_deref(),
                 sub_packages: args.sub.clone(),
                 fakeroot: args.fakeroot,
+                // Already in the sysroot.
+                install_deps: false,
                 test: args.test,
                 no_zsa: args.no_zsa,
                 keep_zsa: args.keep_zsa,
+                several,
+                offline: args.offline_build,
                 secrets: &secrets
             }
         );
@@ -329,61 +374,24 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
     // Docker and Bubblewrap builds run `zoi package build` again inside the
     // container, which bundles the `.zsa` there: bundling on the host would
     // run the package's prepare() on the host.
-    if is_pkg_lua && (args.method == "docker" || args.method == "bwrap") {
-        return run_isolated(&args);
+    if args.offline_build
+        || is_pkg_lua && (args.method == "docker" || args.method == "bwrap")
+    {
+        return run_isolated(&args, several);
     }
 
     // Two-stage build: bundle the package into a .zsa source archive first,
-    // then build the distributable .zpa from that archive. The bundle is
-    // temporary and discarded after the build. --no-zsa opts out and keeps
-    // the legacy direct-from-source behavior; --keep-zsa copies the bundle
-    // to the output directory once the build succeeds.
-    let mut _temp_zsa_bundle = None;
-    let mut kept_zsa = None;
+    // then build the distributable .zpa from that archive. --no-zsa opts
+    // out and builds directly from the source.
     if !args.no_zsa && is_pkg_lua {
-        let temp = tempfile::Builder::new()
-            .prefix("zoi-build-zsa-")
-            .tempdir()?;
-        println!("{} Bundling source archive...", "::".bold().blue());
-        // The output directory may sit in the package directory: never
-        // bundle it (or the archives of earlier builds in it).
-        let exclude: Vec<PathBuf> = args.output_dir.iter().cloned().collect();
-        let zsa_path = crate::pkg::package::bundle::run_excluding(
-            &args.package_file,
-            Some(temp.path()),
-            None,
-            args.sign_mode.into(),
-            args.version_override.as_deref(),
-            args.r#type.as_deref(),
-            &exclude
-        )?;
-
-        if !zsa_path.as_os_str().is_empty() {
-            // Pin the output dir to the original package's directory when
-            // unset. Otherwise the build would default its output to the temp
-            // bundle directory, which gets deleted right after this function
-            // returns.
-            if args.output_dir.is_none() {
-                args.output_dir =
-                    Some(crate::pkg::package::bundle::package_dir(
-                        &args.package_file
-                    ));
-            }
-
-            println!("{} Building from source bundle...", "::".bold().blue());
-            if args.keep_zsa {
-                kept_zsa = Some(zsa_path.clone());
-            }
-            args.package_file = zsa_path;
-            _temp_zsa_bundle = Some(temp);
-        }
+        return build_from_bundles(&args);
     }
 
     crate::pkg::package::build::run(
         &args.package_file,
         args.r#type.as_deref(),
         &args.platform,
-        args.sign,
+        args.sign.as_deref(),
         args.sign_mode.into(),
         args.output_dir.as_deref(),
         args.version_override.as_deref(),
@@ -394,20 +402,171 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
         args.fakeroot,
         args.install_deps,
         args.test
+    )
+}
+
+/// The platforms of the build `args` ask for with `--offline-build`: those
+/// that can do without a network, and those for which the recipe says that it
+/// needs one.
+///
+/// # Errors
+///
+/// Returns an error if the build does not run in a sandbox of Zoi's, or the
+/// recipe cannot be read.
+pub fn split_by_network(
+    args: &BuildCommand
+) -> Result<(Vec<String>, Vec<String>)> {
+    if args.method == "docker" || !args.pure && args.method != "bwrap" {
+        return Err(anyhow::anyhow!(
+            "--offline-build needs a sandbox: add --pure or --method bwrap"
+        ));
+    }
+    let path = args.package_file.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Path contains invalid UTF-8 characters: {}",
+            args.package_file.display()
+        )
+    })?;
+    let platforms = crate::pkg::package::build::platforms_to_build(
+        &args.package_file,
+        &args.platform,
+        &crate::pkg::utils::get_platform()?,
+        args.version_override.as_deref()
+    )?;
+    let (mut offline, mut online) = (Vec::new(), Vec::new());
+    for platform in platforms {
+        let pkg = crate::pkg::lua::parser::parse_lua_package_for_platform(
+            path,
+            &platform,
+            args.version_override.as_deref(),
+            None,
+            true
+        )?;
+        if pkg.build_network == Some(true) {
+            println!(
+                "{} '{}' needs the network while it builds for {platform} \
+                 (build_network = true): building without --offline-build.",
+                "::".bold().yellow(),
+                pkg.name
+            );
+            online.push(platform);
+        } else {
+            offline.push(platform);
+        }
+    }
+    Ok((offline, online))
+}
+
+/// Bundles and builds a `.pkg.lua` for each of its platforms. Every platform
+/// gets a bundle of its own: `sources` and `prepare()` may fetch other files
+/// for each.
+///
+/// # Errors
+///
+/// Returns an error if a platform fails. The others are still built.
+fn build_from_bundles(args: &BuildCommand) -> Result<()> {
+    let platforms = crate::pkg::package::build::platforms_to_build(
+        &args.package_file,
+        &args.platform,
+        &crate::pkg::utils::get_platform()?,
+        args.version_override.as_deref()
+    )?;
+    let [platform] = platforms.as_slice() else {
+        let mut failed = Vec::new();
+        for platform in &platforms {
+            if let Err(e) = build_from_bundle(args, platform, true) {
+                eprintln!("{} {platform}: {e:#}", "Error:".red().bold());
+                failed.push(platform.as_str());
+            }
+        }
+        if failed.is_empty() {
+            return Ok(());
+        }
+        return Err(anyhow::anyhow!(
+            "The build failed for {}",
+            failed.join(", ")
+        ));
+    };
+    build_from_bundle(args, platform, false)
+}
+
+/// Bundles a `.pkg.lua` for `platform` and builds that bundle. It is
+/// temporary, unless `--keep-zsa` copies it to the output directory once the
+/// build succeeds, with the platform in its name when there are `several`.
+///
+/// # Errors
+///
+/// Returns an error if bundling or building fails.
+fn build_from_bundle(
+    args: &BuildCommand,
+    platform: &str,
+    several: bool
+) -> Result<()> {
+    let temp =
+        crate::pkg::package::scratch::ScratchDir::create("zoi-build-zsa-")?;
+    println!("{} Bundling source archive...", "::".bold().blue());
+    // The output directory may sit in the package directory: never bundle
+    // it (or the archives of earlier builds in it).
+    let exclude: Vec<PathBuf> = args.output_dir.iter().cloned().collect();
+    let zsa_path = crate::pkg::package::bundle::run_for_platform(
+        &args.package_file,
+        Some(temp.path()),
+        None,
+        args.sign_mode.into(),
+        args.version_override.as_deref(),
+        args.r#type.as_deref(),
+        &exclude,
+        platform
+    )?;
+    // Empty for a package that is not distributed as a bundle.
+    let bundled = !zsa_path.as_os_str().is_empty();
+    if bundled {
+        println!("{} Building from source bundle...", "::".bold().blue());
+    }
+    // Without --output-dir the archives go next to the recipe, not next to
+    // the temporary bundle.
+    let output_dir = args.output_dir.clone().unwrap_or_else(|| {
+        crate::pkg::package::bundle::package_dir(&args.package_file)
+    });
+
+    crate::pkg::package::build::run(
+        if bundled {
+            &zsa_path
+        } else {
+            &args.package_file
+        },
+        args.r#type.as_deref(),
+        &[platform.to_string()],
+        args.sign.as_deref(),
+        args.sign_mode.into(),
+        Some(&output_dir),
+        args.version_override.as_deref(),
+        args.sub.clone(),
+        false,
+        &args.method,
+        args.image.as_deref(),
+        args.fakeroot,
+        args.install_deps,
+        args.test
     )?;
 
-    if let (Some(zsa), Some(dir)) = (kept_zsa, args.output_dir.as_deref())
-        && let Some(name) = zsa.file_name()
+    if args.keep_zsa
+        && bundled
+        && let Some(stem) = zsa_path.file_stem()
     {
-        let dest = dir.join(name);
-        std::fs::copy(&zsa, &dest)?;
+        let mut name = stem.to_os_string();
+        if several {
+            name.push(format!("-{platform}"));
+        }
+        name.push(".zsa");
+        let dest = output_dir.join(name);
+        std::fs::copy(&zsa_path, &dest)?;
         println!(
             "{} Kept source bundle: {}",
             "::".bold().blue(),
             dest.display()
         );
     }
-
     Ok(())
 }
 
@@ -416,13 +575,37 @@ pub fn run(mut args: BuildCommand) -> Result<()> {
 ///
 /// Nothing of the package runs on the host: the inner `zoi package build`
 /// bundles the `.zsa` (running `prepare()`) inside the container, and
-/// `--no-zsa` and `--keep-zsa` are passed on to it.
+/// `--no-zsa` and `--keep-zsa` are passed on to it. `several` is whether this
+/// is one of several builds for different platforms (Bubblewrap only).
 ///
 /// # Errors
 ///
 /// Returns an error if no image is given for Docker, or the isolated build
 /// fails.
-fn run_isolated(args: &BuildCommand) -> Result<()> {
+fn run_isolated(args: &BuildCommand, several: bool) -> Result<()> {
+    if args.method != "docker" {
+        return crate::pkg::package::bwrap::run(
+            &crate::pkg::package::bwrap::SandboxedBuild {
+                package_file: &args.package_file,
+                build_type: args.r#type.as_deref(),
+                platforms: &args.platform,
+                sign_key: args.sign.as_deref(),
+                sign_mode: args.sign_mode.into(),
+                output_dir: args.output_dir.as_deref(),
+                version_override: args.version_override.as_deref(),
+                sub_packages: args.sub.clone(),
+                fakeroot: args.fakeroot,
+                install_deps: args.install_deps,
+                test: args.test,
+                no_zsa: args.no_zsa,
+                keep_zsa: args.keep_zsa,
+                several,
+                offline: args.offline_build,
+                secrets: &[]
+            }
+        );
+    }
+
     let mut inner_args = Vec::new();
     if args.no_zsa {
         inner_args.push("--no-zsa".to_string());
@@ -430,44 +613,26 @@ fn run_isolated(args: &BuildCommand) -> Result<()> {
     if args.keep_zsa {
         inner_args.push("--keep-zsa".to_string());
     }
-    if args.method == "docker" {
-        let image = args.image.as_deref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "An image must be specified when using the 'docker' build \
-                 method."
-            )
-        })?;
-        crate::pkg::package::docker::run(
-            &args.package_file,
-            args.r#type.as_deref(),
-            &args.platform,
-            args.sign.clone(),
-            args.sign_mode.into(),
-            args.output_dir.as_deref(),
-            args.version_override.as_deref(),
-            args.sub.clone(),
-            image,
-            args.fakeroot,
-            args.install_deps,
-            args.test,
-            &inner_args
+    let image = args.image.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "An image must be specified when using the 'docker' build method."
         )
-    } else {
-        crate::pkg::package::bwrap::run(
-            &args.package_file,
-            args.r#type.as_deref(),
-            &args.platform,
-            args.sign.clone(),
-            args.sign_mode.into(),
-            args.output_dir.as_deref(),
-            args.version_override.as_deref(),
-            args.sub.clone(),
-            args.fakeroot,
-            args.install_deps,
-            args.test,
-            &inner_args
-        )
-    }
+    })?;
+    crate::pkg::package::docker::run(
+        &args.package_file,
+        args.r#type.as_deref(),
+        &args.platform,
+        args.sign.as_deref(),
+        args.sign_mode.into(),
+        args.output_dir.as_deref(),
+        args.version_override.as_deref(),
+        args.sub.clone(),
+        image,
+        args.fakeroot,
+        args.install_deps,
+        args.test,
+        &inner_args
+    )
 }
 
 /// Clears the global sysroot and the host package manager restriction set up
@@ -639,6 +804,11 @@ fn install_dependency_sets(
         return Ok(());
     }
 
+    let _lock = crate::pkg::lock::acquire_lock()?;
+    // As for `zoi install`, but only here: the build itself changes nothing
+    // and ends with the terminal or at Ctrl+C.
+    let _unattended = crate::unattended::start();
+    let _interrupts = crate::interrupt::start();
     println!(
         "{} Installing the build environment and build dependencies...",
         "::".bold().blue()
@@ -727,7 +897,7 @@ pub fn collect_build_dependencies(
     Ok(dep_sets)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{PURE_OWNER_FILE, remove_abandoned_sysroots, remove_tree};
 

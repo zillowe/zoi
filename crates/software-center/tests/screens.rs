@@ -18,9 +18,10 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext,
     Window, px, size
 };
+use zoi_core::progress::Phase;
 use zoi_core::types::Scope;
 use zoi_software_center::app::{
-    Dialog, Failure, Job, Load, SoftwareCenter, View
+    Dialog, Failure, Job, Load, Progress, SoftwareCenter, View
 };
 use zoi_software_center::catalogue::{Catalogue, Filter};
 use zoi_software_center::config::{Config, Section};
@@ -199,6 +200,7 @@ fn context() -> HeadlessAppContext {
 /// Reads what this user's registries hold, and prints how long it took and
 /// what looks wrong.
 fn read_live(config: Config, cache: &Path) -> Live {
+    println!("new catalogues: {}", zoi::fetch_catalogues(cache));
     let start = Instant::now();
     let knowledge = zoi::read(cache).expect("Zoi's registries are readable");
     println!("read in {:?}", start.elapsed());
@@ -290,7 +292,12 @@ fn read_live(config: Config, cache: &Path) -> Live {
     }
     let start = Instant::now();
     let updates = match zoi::updates(all) {
-        Ok(updates) => Load::Ready(updates),
+        Ok(found) => {
+            for reason in &found.unchecked {
+                println!("not checked: {reason}");
+            }
+            Load::Ready(found.updates)
+        }
         Err(e) => Load::Failed(format!("{e:#}"))
     };
     println!("updates in {:?}: {updates:?}", start.elapsed());
@@ -415,7 +422,13 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             c.jobs.push_back(Job {
                 title: "Installing Inkscape".to_string(),
                 action,
-                log: vec![":: Downloading inkscape 1.4.2-1".to_string()]
+                log: vec![":: Downloading inkscape 1.4.2-1".to_string()],
+                progress: Progress {
+                    phase: Some(Phase::Download),
+                    percent: Some(42),
+                    can_cancel: true,
+                    ..Progress::default()
+                }
             });
         }
     });

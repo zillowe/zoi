@@ -732,3 +732,103 @@ fn a_verified_snapshot_keeps_its_signature_beside_it() {
             .expect("served signature")
     );
 }
+
+#[test]
+fn a_snapshot_signed_before_the_one_on_disk_is_refused() {
+    use zoi_core::pgp::sequoia_openpgp::cert::CertBuilder;
+    use zoi_core::pgp::sequoia_openpgp::serialize::SerializeInto;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("XDG_DATA_HOME", tmp.path().join("data"));
+    let (cert, _) = CertBuilder::general_purpose(["<ages@test>"])
+        .generate()
+        .expect("certificate");
+    let secret = tmp.path().join("ages.asc");
+    fs::write(&secret, cert.as_tsk().armored().to_vec().expect("tsk"))
+        .expect("secret");
+    zoi_core::pgp::add_key_from_bytes(
+        &cert.armored().to_vec().expect("public"),
+        "ages",
+        true
+    )
+    .expect("keyring");
+
+    let serve_root = tmp.path().join("serve");
+    let tree = tmp.path().join("registry");
+    for version in ["old", "new"] {
+        let dir = serve_root.join(version);
+        fs::create_dir_all(&dir).expect("serve dir");
+        make_registry_tree(
+            &tree,
+            &format!("metadata({{name=\"ripgrep\",version=\"{version}\"}})"),
+            1
+        )
+        .expect("tree");
+        let snapshot = dir.join("testreg.zrepo");
+        zrepo::create_zrepo(&tree, &snapshot, None).expect("snapshot");
+        zoi_core::pgp::sign_detached(
+            &snapshot,
+            &dir.join("testreg.zrepo.sig"),
+            &secret.to_string_lossy()
+        )
+        .expect("signature");
+        // Signatures are dated in whole seconds.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+
+    let (base, _served) = serve(serve_root);
+    let db_root = tmp.path().join("db");
+    let installed = db_root.join("testreg");
+    let sync = |version: &str| {
+        let mut link = served_link(&format!("{base}/{version}"));
+        link.pgp = Some(format!("{base}/{version}/testreg.zrepo.sig"));
+        zrepo::sync_zrepo(
+            &[&link],
+            &db_root,
+            "testreg",
+            &installed,
+            &[cert.fingerprint().to_hex()],
+            None,
+            false
+        )
+    };
+    sync("new").expect("the current snapshot");
+    let error = sync("old").expect_err("a replayed one");
+    assert!(error.to_string().contains("older"), "{error:#}");
+    let recipe =
+        fs::read_to_string(installed.join("main/ripgrep/ripgrep.pkg.lua"))
+            .expect("recipe");
+    assert!(recipe.contains("new"), "{recipe}");
+    sync("new").expect("the same one again");
+
+    // Everything was staged in the database directory, on its filesystem,
+    // and nothing of that is left.
+    let left: Vec<String> = fs::read_dir(&db_root)
+        .expect("db")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with('.'))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // A clone took its place since, as when the snapshot could not be had.
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&installed)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_COMMITTER_DATE", "@4000000000 +0000")
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "newer"]);
+    let error = sync("new").expect_err("the clone is newer");
+    assert!(error.to_string().contains("older"), "{error:#}");
+    assert!(installed.join(".git").exists(), "the clone stays");
+}

@@ -29,6 +29,9 @@ pub enum LuaEnvMode {
     /// Lifecycle functions (`prepare`, `build`, `package`, ...) may still be
     /// *defined*; they only run later in a [`LuaEnvMode::Full`] environment.
     Metadata,
+    /// [`LuaEnvMode::Metadata`] for reading recipes nobody asked for, as when
+    /// a registry is indexed: whatever would use the network fails too.
+    Index,
     /// The full build/install/uninstall environment with every API.
     Full
 }
@@ -46,6 +49,7 @@ const METADATA_BLOCKED_GLOBALS: &[&str] = &[
     "zln",
     "zchmod",
     "zchown",
+    "zsetcap",
     "zmkdir",
     "zrm",
     "addPgpKey"
@@ -126,7 +130,7 @@ pub fn setup_lua_environment(
 /// Bootstraps the Lua environment for a package definition in the given
 /// [`LuaEnvMode`].
 ///
-/// In [`LuaEnvMode::Metadata`] the `build_dir` and `staging_dir` arguments
+/// Except in [`LuaEnvMode::Full`] the `build_dir` and `staging_dir` arguments
 /// are ignored, dangerous APIs are replaced by stubs and the Luau sandbox is
 /// enabled once setup is complete.
 ///
@@ -149,7 +153,7 @@ pub fn setup_lua_environment_with_mode(
 ) -> Result<(), mlua::Error> {
     let (build_dir, staging_dir) = match mode {
         LuaEnvMode::Full => (build_dir, staging_dir),
-        LuaEnvMode::Metadata => (None, None)
+        LuaEnvMode::Metadata | LuaEnvMode::Index => (None, None)
     };
 
     // The directories every privileged API works in live on the Rust side, so
@@ -158,6 +162,10 @@ pub fn setup_lua_environment_with_mode(
         build_dir: build_dir.map(ToString::to_string),
         staging_dir: staging_dir.map(ToString::to_string)
     });
+
+    if mode == LuaEnvMode::Index {
+        lua.set_app_data(api::http::NoNetwork);
+    }
 
     // Initialize the global PKG table for script use
     let pkg_table = if let Ok(table) = lua.globals().get::<mlua::Table>("PKG") {
@@ -218,7 +226,7 @@ pub fn setup_lua_environment_with_mode(
 
     // In metadata mode every host value a recipe reads is recorded (see
     // `crate::trace`), so its evaluation can be reused while they hold.
-    let metadata = mode == LuaEnvMode::Metadata;
+    let metadata = mode != LuaEnvMode::Full;
     let trace = crate::trace::SharedTrace::default();
     let host_ctx = crate::trace::HostContext { file_path, scope };
     if metadata {
@@ -313,6 +321,11 @@ pub fn setup_lua_environment_with_mode(
     if let Some(sub) = sub_package {
         lua.globals().set("SUBPKG", sub)?;
     }
+
+    // Luau's own `require` loads any file it can reach, outside the package
+    // and compiled code included. `IMPORT`, `INCLUDE` and `REQUIRE` are the
+    // ways to load one.
+    lua.globals().set("require", Value::Nil)?;
 
     if metadata {
         install_metadata_stubs(lua)?;
@@ -506,6 +519,7 @@ fn add_apis(
     api::fs::add_zln(lua)?;
     api::fs::add_zchmod(lua)?;
     api::fs::add_zchown(lua)?;
+    api::fs::add_zsetcap(lua)?;
     api::fs::add_zmkdir(lua)?;
     api::crypto::add_verify_hash(lua, quiet)?;
     api::fs::add_zrm(lua)?;

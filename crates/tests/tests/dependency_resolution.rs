@@ -61,11 +61,11 @@ fn test_semver_to_range_comparison() {
 fn test_get_versions_does_not_leak_across_distinct_explicit_sources() {
     let source_a = format!(
         "{}/tests/assets/source_a/shared.pkg.lua@1.0.0",
-        env!("CARGO_MANIFEST_DIR")
+        std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo")
     );
     let source_b = format!(
         "{}/tests/assets/source_b/shared.pkg.lua@2.0.0",
-        env!("CARGO_MANIFEST_DIR")
+        std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo")
     );
 
     let provider = pubgrub::ZoiDependencyProvider::new(
@@ -217,4 +217,39 @@ fn requirements_compare_distribution_versions() {
         assert!(pubgrub::requirement_range(req).is_err(), "{req}");
     }
     assert!(!pubgrub::version_in_range("1.0", Some(">=")));
+}
+
+/// The solver lists versions without their package's epoch: a requirement
+/// that names one is read for it, and one that does not still means the
+/// version alone.
+#[test]
+fn requirements_may_name_the_epoch_of_a_package() {
+    let cases = [
+        // Requirement, epoch and version of the package, whether it fits.
+        (">=1_2.0", 1, "2.0", true),
+        (">=1_2.0", 1, "1.9", false),
+        (">=1_2.0", 0, "9.0", false),
+        (">=1_2.0", 2, "0.1", true),
+        ("<1_2.0", 0, "9.0", true),
+        ("<1_2.0", 1, "1.9", true),
+        ("<1_2.0", 2, "0.1", false),
+        ("1_2.0", 1, "2.0", true),
+        ("1_2.0", 2, "2.0", false),
+        ("!=1_2.0", 2, "2.0", true),
+        ("^1_2.0", 1, "2.5", true),
+        ("^1_2.0", 1, "3.0", false),
+        ("1_2.*", 1, "2.5", true),
+        ("1_2.*", 2, "2.5", false),
+        ("<3", 1, "2.0", true),
+        ("<3", 1, "3.0", false),
+        ("2.0", 1, "2.0", true),
+        (">=2, <1_3", 1, "2.5", true)
+    ];
+    for (req, epoch, version, inside) in cases {
+        assert_eq!(
+            pubgrub::build_in_range(version, epoch, Some(req)),
+            inside,
+            "{epoch}_{version} in {req}"
+        );
+    }
 }

@@ -22,14 +22,15 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement, Styled, TestSupportExt as _, Window,
     div, img, linear_color_stop, linear_gradient, px
 };
-use napled::prelude::{Button, Kbd, Spinner};
+use napled::prelude::{Button, Kbd, Progress, Spinner};
+use zoi_core::progress::Phase;
 
-use crate::app::{Load, SoftwareCenter, View};
+use crate::app::{Closing, Load, SoftwareCenter, View};
 use crate::form::Target;
 use crate::model::{Kind, Software};
 use crate::theme;
 use crate::widgets::{
-    self, Look, button, column, heading, icon, icon_button, row, text
+    self, Look, button, column, heading, icon, icon_button, link, row, text
 };
 
 /// The sidebar's width.
@@ -294,13 +295,25 @@ impl SoftwareCenter {
     }
 
     /// What is being done, above the last places of the sidebar.
-    fn render_job(&self, _: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_job(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let job = self.jobs.front()?;
         let waiting = self.jobs.len() - 1;
-        let line = job.log.last().map_or_else(
-            || "Starting…".to_string(),
-            |line| line.trim_start_matches([':', ' ']).to_string()
-        );
+        let progress = job.progress;
+        let percent = progress.percent;
+        let line = if progress.cancelled {
+            "Cancelling…".to_string()
+        } else if let Some(doing) = progress.phase.and_then(doing) {
+            percent.map_or_else(
+                || format!("{doing}…"),
+                |percent| format!("{doing} · {percent}%")
+            )
+        } else {
+            job.log.last().map_or_else(
+                || "Starting…".to_string(),
+                |line| line.trim_start_matches([':', ' ']).to_string()
+            )
+        };
+        let can_cancel = progress.can_cancel && !progress.cancelled;
         Some(
             column()
                 .id("job")
@@ -322,13 +335,46 @@ impl SoftwareCenter {
                     )
                 )
                 .child(
-                    text(line, 12.5, theme::muted_foreground())
-                        .min_w_0()
-                        .truncate()
+                    row()
+                        .gap(px(9.))
+                        .child(
+                            text(line, 12.5, theme::muted_foreground())
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                        )
+                        .when(can_cancel, |r| {
+                            r.child(
+                                link("job-cancel", "Cancel")
+                                    .text_size(px(12.5))
+                                    .aria_label(SharedString::from(format!(
+                                        "Cancel: {}",
+                                        job.title
+                                    )))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel(cx);
+                                    }))
+                                    .test_support()
+                            )
+                        })
                 )
+                .when_some(percent, |c, percent| {
+                    c.child(
+                        Progress::new("job-progress")
+                            .value(f32::from(percent))
+                            .my(px(3.))
+                    )
+                })
                 .when(waiting > 0, |c| {
                     c.child(text(
                         format!("{waiting} more after this"),
+                        12.5,
+                        theme::muted_foreground()
+                    ))
+                })
+                .when(self.closing == Closing::WhenDone, |c| {
+                    c.child(text(
+                        "Closes when it is done",
                         12.5,
                         theme::muted_foreground()
                     ))
@@ -342,6 +388,12 @@ impl SoftwareCenter {
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let back = !self.back.is_empty();
         TitleBar::new()
+            // Its button closes the window without asking otherwise.
+            .on_close_window(cx.listener(|this, _, window, cx| {
+                if this.may_close(window, cx) {
+                    window.remove_window();
+                }
+            }))
             .h(px(62.))
             .pl(px(MARGIN))
             .pr(px(10.))
@@ -496,6 +548,7 @@ impl SoftwareCenter {
         }
         if let Some(update) = self.update_of(&source) {
             let scope = update.scope;
+            let source = update.source.clone();
             return button(id, "Update", Look::Update)
                 .aria_label(format!("Update {}", software.title))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -510,10 +563,7 @@ impl SoftwareCenter {
                 .into_any_element();
         }
         if software.is_installed() {
-            let launch = software.launch.clone().filter(|launch| {
-                !self.options.live || crate::launch::is_ready(launch)
-            });
-            return match launch {
+            return match software.launch.clone() {
                 Some(launch) => button(id, "Open", Look::Open)
                     .aria_label(format!("Open {}", software.title))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -609,6 +659,20 @@ impl SoftwareCenter {
             .test_support()
             .into_any_element()
     }
+}
+
+/// What Zoi does in `phase`, in words.
+fn doing(phase: Phase) -> Option<&'static str> {
+    Some(match phase {
+        Phase::Sync => "Fetching the lists of software",
+        Phase::Resolve => "Working out what to do",
+        Phase::Download => "Downloading",
+        Phase::Verify => "Checking the downloads",
+        Phase::Change => "Making the changes",
+        Phase::Undo => "Undoing what was changed",
+        Phase::Finish => "Finishing",
+        Phase::Other => return None
+    })
 }
 
 /// A page with nothing on it: what is missing, and what to do about it.

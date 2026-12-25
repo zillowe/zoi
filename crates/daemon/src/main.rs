@@ -23,6 +23,7 @@ use zoi_system::client::send_request;
 use zoi_system::generation::GenerationManager;
 use zoi_system::protocol::{NOTHING_CHANGED, Request, Response};
 
+mod ending;
 mod offline_update;
 mod packagekit;
 
@@ -66,6 +67,11 @@ enum Commands {
 /// pid directly.
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    // The daemon serves the whole system: neither it nor the `zoi` it runs
+    // may take the directory it was started in for a project.
+    std::env::set_current_dir("/")?;
+    zoi_core::project_trust::ignore_projects();
 
     match cli.command {
         Commands::OfflineUpdate => offline_update::run()?,
@@ -116,7 +122,10 @@ fn main() -> Result<()> {
                             anyhow::anyhow!("Failed to kill process {pid}: {e}")
                         }
                     )?;
-                    println!("Killed process {pid}.");
+                    println!(
+                        "Asked process {pid} to stop. It finishes the package \
+                         it is working on first."
+                    );
                     let _ = fs::remove_file(PID_PATH);
                 }
                 Ok(_) => {
@@ -198,6 +207,7 @@ fn start_daemon(no_packagekit: bool) -> Result<()> {
     }
 
     println!("zoid listening on {SOCKET_PATH}");
+    ending::catch_signals();
 
     // PackageKit is what makes desktop software work, so it is on by default.
     // A failure here costs GNOME Software and friends but must not cost the
@@ -213,22 +223,23 @@ fn start_daemon(no_packagekit: bool) -> Result<()> {
 
     let gen_manager = GenerationManager::new()?;
 
-    // SIGHUP is accepted and ignored deliberately. The unit offers
+    // SIGHUP is accepted and does nothing, deliberately. The unit offers
     // `systemctl reload zoid`, and having that be an error would be worse than
     // having it be a no-op: configuration is re-read from disk on every
     // request, so there is genuinely nothing to reload.
     install_sighup_handler();
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => match handle_client(stream, &gen_manager) {
-                Ok(true) => {
-                    println!("Shutdown requested. Exiting...");
-                    if Path::new(PID_PATH).exists() {
-                        let _ = fs::remove_file(PID_PATH);
-                    }
-                    break;
-                }
+    // Not in a booted snapshot, where the store's lock cannot be taken.
+    if zoi_system::snapshot::BtrfsLayout::detect()
+        .is_some_and(|layout| layout.booted_snapshot().is_none())
+    {
+        finish_rollback();
+    }
+
+    while ending::wait_for_client(&listener) {
+        match listener.accept() {
+            Ok((stream, _)) => match handle_client(stream, &gen_manager) {
+                Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => eprintln!("Error handling client: {e}")
             },
@@ -236,6 +247,11 @@ fn start_daemon(no_packagekit: bool) -> Result<()> {
                 eprintln!("Error accepting connection: {e}");
             }
         }
+    }
+    println!("Shutdown requested. Exiting...");
+    ending::end_programs();
+    if Path::new(PID_PATH).exists() {
+        let _ = fs::remove_file(PID_PATH);
     }
 
     Ok(())
@@ -301,13 +317,17 @@ fn pid_is_zoid(pid: i32) -> bool {
     })
 }
 
-/// Ignores `SIGHUP` so the process does not die from a `systemctl reload`.
+/// Does nothing about a signal.
+extern "C" fn go_on(_signal: std::os::raw::c_int) {}
+
+/// Catches `SIGHUP` so the process does not die from a `systemctl reload`.
 ///
 /// The default action for `SIGHUP` is to terminate. The systemd unit declares
 /// `ExecReload=/bin/kill -HUP $MAINPID`, so without this a reload would
 /// silently kill the daemon and systemd would restart it. Since the daemon
-/// re-reads configuration per request, ignoring the signal is the correct
-/// behaviour rather than a workaround.
+/// re-reads configuration per request, doing nothing is the correct
+/// behaviour rather than a workaround. The signal is caught, not ignored: the
+/// hooks and programs the daemon starts would inherit an ignored one.
 fn install_sighup_handler() {
     use std::sync::OnceLock;
 
@@ -317,12 +337,11 @@ fn install_sighup_handler() {
     // function is somehow reached twice.
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
-        // SAFETY: `SIG_IGN` is a valid handler and carries no state, so there
-        // is nothing for the signal machinery to access and no `SigHandler`
-        // lifetime to uphold.
-        let result = unsafe { signal(Signal::SIGHUP, SigHandler::SigIgn) };
+        // SAFETY: `go_on` does nothing, so it is safe in a signal handler.
+        let result =
+            unsafe { signal(Signal::SIGHUP, SigHandler::Handler(go_on)) };
         if let Err(e) = result {
-            eprintln!("Warning: failed to ignore SIGHUP: {e}");
+            eprintln!("Warning: failed to catch SIGHUP: {e}");
         }
     });
 }
@@ -340,7 +359,12 @@ fn handle_client(
     mut stream: UnixStream,
     gen_manager: &GenerationManager
 ) -> Result<bool> {
+    // A client that asks nothing must not keep the daemon from ending.
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
     let request: Request = zoi_system::protocol::receive_message(&mut stream)?;
+    // What an earlier request looked up may be out of date: `zoi` syncs and
+    // installs in its own processes.
+    zoi_core::utils::invalidate_run_caches();
     let mut should_exit = false;
     let response = match request {
         Request::Shutdown => {
@@ -371,17 +395,21 @@ fn handle_client(
             apply_system_config(&config, gen_manager)
         }
         Request::RollbackGenerationSnapshot(id) => {
-            match gen_manager.snapshot_of(id) {
-                Ok(number) => rollback_snapshot(number, Some(id)),
+            match gen_manager.snapshot_after(id) {
+                Ok((number, next)) => {
+                    rollback_snapshot(number, Some((id, next)), false)
+                }
                 Err(e) => Response::Error(e.to_string())
             }
         }
-        Request::RollbackSnapshot(number) => rollback_snapshot(number, None),
+        Request::RollbackSnapshot(number, force) => {
+            rollback_snapshot(number, None, force)
+        }
         Request::ListSnapshots => {
             with_snapshots(|manager| Ok(Response::Snapshots(manager.list()?)))
         }
         Request::CreateSnapshot(description) => with_snapshots(|manager| {
-            let _lock = acquire_store_lock()?;
+            let _locks = acquire_snapshot_locks(manager)?;
             let description = if description.trim().is_empty() {
                 "manual snapshot".to_string()
             } else {
@@ -391,15 +419,14 @@ fn handle_client(
                 zoi_system::snapshot::SnapshotKind::Manual,
                 &description
             )?;
-            let notes =
-                manager.housekeeping(zoi_system::snapshot::retention_limit());
+            let notes = manager.housekeeping(zoi_system::snapshot::retention());
             Ok(Response::Success(with_notes(
                 format!("Snapshot {} of / taken.", info.number),
                 &notes
             )))
         }),
         Request::DeleteSnapshot(number) => with_snapshots(|manager| {
-            let _lock = acquire_store_lock()?;
+            let _locks = acquire_snapshot_locks(manager)?;
             manager.delete(number)?;
             let notes = manager.sync_boot_entries().unwrap_or_else(|e| {
                 vec![format!("could not rewrite the boot entries: {e:#}")]
@@ -410,6 +437,7 @@ fn handle_client(
             )))
         }),
         Request::PinSnapshot(number, pinned) => with_snapshots(|manager| {
+            let _lock = manager.lock()?;
             manager.set_pinned(number, pinned)?;
             Ok(Response::Success(format!(
                 "Snapshot {number} {}.",
@@ -445,22 +473,43 @@ fn with_snapshots(
     }
 }
 
-/// Makes snapshot `number` the root at the next boot (for `generation`,
-/// when the rollback was asked by generation), and rewrites the snapshot
-/// boot entries so the snapshot of the replaced root is bootable too.
-fn rollback_snapshot(number: u32, generation: Option<u32>) -> Response {
+/// Checks that snapshot `number` holds generation `id`: that its record names
+/// `next`, the generation after it, as what it was taken before.
+fn check_generation(
+    manager: &zoi_system::snapshot::SnapshotManager<'_>,
+    number: u32,
+    id: u32,
+    next: u32
+) -> Result<()> {
+    if manager.read(number)?.generation != Some(next) {
+        anyhow::bail!(
+            "Snapshot {number} is not the one that holds generation {id}. See \
+             'zoi system snapshot list'."
+        );
+    }
+    Ok(())
+}
+
+/// Makes snapshot `number` the root at the next boot. Asked by generation,
+/// `generation` is that one and the one the snapshot was taken before
+/// ([`check_generation`]). `force` is for a snapshot no kernel in `/boot` has
+/// the modules in, or when the way back cannot be put in the boot menu.
+fn rollback_snapshot(
+    number: u32,
+    generation: Option<(u32, u32)>,
+    force: bool
+) -> Response {
     with_snapshots(|manager| {
-        let _lock = acquire_store_lock()?;
+        let _locks = acquire_snapshot_locks(manager)?;
+        if let Some((id, next)) = generation {
+            check_generation(manager, number, id, next)?;
+        }
         let cmdline =
             zoi_system::kernel::configured_boot(Path::new("/")).cmdline;
-        let outcome = manager.rollback(number, &cmdline)?;
-        let mut notes = outcome.notes;
-        notes.extend(manager.sync_boot_entries().unwrap_or_else(|e| {
-            vec![format!("could not rewrite the boot entries: {e:#}")]
-        }));
+        let outcome = manager.rollback(number, &cmdline, force)?;
         let what = generation.map_or_else(
             || format!("snapshot {number}"),
-            |id| format!("generation {id} (snapshot {number})")
+            |(id, _)| format!("generation {id} (snapshot {number})")
         );
         Ok(Response::Success(with_notes(
             format!(
@@ -471,7 +520,7 @@ fn rollback_snapshot(number: u32, generation: Option<u32>) -> Response {
                  to undo this).",
                 outcome.root_subvolume, outcome.previous
             ),
-            &notes
+            &outcome.notes
         )))
     })
 }
@@ -489,6 +538,56 @@ fn acquire_store_lock() -> Result<zoi_core::lock::LockGuard> {
              has finished."
         )
     })
+}
+
+/// The locks a change to the snapshots needs: the store's, so that no package
+/// is half installed in one, and that of the snapshots.
+///
+/// In a booted snapshot `/` is read-only: the store's lock cannot be taken,
+/// and nothing can change the store either.
+fn acquire_snapshot_locks(
+    manager: &zoi_system::snapshot::SnapshotManager<'_>
+) -> Result<(Option<zoi_core::lock::LockGuard>, fs::File)> {
+    snapshot_locks(manager, acquire_store_lock)
+}
+
+/// [`acquire_snapshot_locks`], taking the store's lock with `store`.
+fn snapshot_locks<S>(
+    manager: &zoi_system::snapshot::SnapshotManager<'_>,
+    store: impl FnOnce() -> Result<S>
+) -> Result<(Option<S>, fs::File)> {
+    let store = if manager.layout().booted_snapshot().is_some() {
+        None
+    } else {
+        Some(store()?)
+    };
+    Ok((store, manager.lock()?))
+}
+
+/// Finishes a rollback to a snapshot at the first start of the restored
+/// system: its boot files are written and the old root is deleted. In the
+/// background, as making an initramfs takes a while.
+/// Ending the daemon waits for it.
+fn finish_rollback() {
+    let Some(work) = ending::Work::start() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _work = work;
+        let result = acquire_store_lock().and_then(|_lock| {
+            zoi_system::snapshot::finish_rollback(
+                &zoi_system::snapshot::SystemRunner
+            )
+        });
+        match result {
+            Ok(true) => println!("Wrote the boot files after a rollback."),
+            Ok(false) => {}
+            Err(e) => eprintln!(
+                "Warning: could not finish the rollback to a snapshot: {e:#}. \
+                 It is tried again when zoid starts."
+            )
+        }
+    });
 }
 
 /// The `zoi system status` answer: the active generation, the transactions
@@ -537,6 +636,34 @@ fn status_message(gen_manager: &GenerationManager) -> String {
     lines.join("\n")
 }
 
+/// The generations a rollback from `current` to `target` undoes, newest
+/// first.
+///
+/// # Errors
+///
+/// Returns an error if the target is not there or was rolled back, or the
+/// record of one in between cannot be read: leaving it out would undo the
+/// others and keep its packages.
+fn generations_to_undo(
+    gen_manager: &GenerationManager,
+    target: u32,
+    current: u32
+) -> Result<Vec<zoi_system::generation::Generation>> {
+    if !gen_manager.root.join(target.to_string()).exists() {
+        anyhow::bail!("Generation {target} does not exist");
+    }
+    let mut gens = gen_manager.read_range(target, current)?;
+    if gens.first().is_some_and(|g| g.rolled_back) {
+        anyhow::bail!(
+            "Generation {target} was rolled back already; its packages are \
+             gone, so it cannot be returned to"
+        );
+    }
+    gens.retain(|g| g.id > target && !g.rolled_back);
+    gens.reverse();
+    Ok(gens)
+}
+
 /// Rolls the system back to an older generation.
 ///
 /// The transactions of every generation after the target (that has not been
@@ -554,9 +681,6 @@ fn rollback_generation(
 ) -> Result<Response> {
     let _lock = acquire_store_lock()?;
 
-    let mut gens = gen_manager.list_generations()?;
-    gens.sort_by_key(|g| g.id);
-
     let current_id = gen_manager.get_current_generation_id()?.unwrap_or(0);
 
     if target_id >= current_id {
@@ -565,26 +689,15 @@ fn rollback_generation(
              generation {current_id}"
         )));
     }
-    match gens.iter().find(|g| g.id == target_id) {
-        None => {
-            return Ok(Response::Error(format!(
-                "Generation {target_id} does not exist"
-            )));
-        }
-        Some(target) if target.rolled_back => {
-            return Ok(Response::Error(format!(
-                "Generation {target_id} was rolled back already; its packages \
-                 are gone, so it cannot be returned to"
-            )));
-        }
-        Some(_) => {}
-    }
-
-    let gens_to_rollback: Vec<_> = gens
-        .into_iter()
-        .filter(|g| g.id > target_id && g.id <= current_id && !g.rolled_back)
-        .rev()
-        .collect();
+    let gens_to_rollback =
+        match generations_to_undo(gen_manager, target_id, current_id) {
+            Ok(gens) => gens,
+            Err(e) => {
+                return Ok(Response::Error(format!(
+                    "{e:#}. {NOTHING_CHANGED}"
+                )));
+            }
+        };
 
     // A snapshot of `/` before the transactions are undone (on btrfs, as
     // the `snapshots` setting asks), held until the rollback ends.
@@ -592,6 +705,10 @@ fn rollback_generation(
         zoi_system::snapshot::Trigger::Rollback,
         &format!("zoi system rollback {target_id}")
     );
+
+    // The hooks, alternatives and kernel steps of the undone transactions run
+    // once for all of them.
+    let hooks = zoi::cmd::post_transaction::Batch::open();
 
     let mut rolled_back_ids = Vec::new();
     let mut notes = Vec::new();
@@ -609,7 +726,7 @@ fn rollback_generation(
                 "Rolling back transaction {} for generation {}...",
                 tid, g.id
             );
-            if let Err(e) = zoi_transaction::rollback(tid) {
+            if let Err(e) = zoi::cmd::post_transaction::rollback(tid) {
                 return Ok(Response::Error(format!(
                     "Failed to roll back transaction {} for generation {}: \
                      {}{}",
@@ -644,7 +761,7 @@ fn rollback_generation(
     }
 
     // Packages are back; the rest of the target's configuration follows.
-    let mut problems = Vec::new();
+    let mut problems = hooks.finish();
     let root = gen_manager.system_root();
     let config = gen_manager.generation_config(target_id);
     match &config {
@@ -675,12 +792,7 @@ fn rollback_generation(
     match zoi_system::kernel::regenerate_all_in(&root, &boot) {
         Ok(report) => {
             report.print();
-            problems.extend(
-                report
-                    .errors
-                    .iter()
-                    .map(|e| format!("Boot update failed: {e}"))
-            );
+            settle_boot(&mut problems, &report);
             notes.extend(report.warnings);
         }
         Err(e) => problems.push(format!("Boot update failed: {e}"))
@@ -702,6 +814,24 @@ fn rollback_generation(
             problems.join("\n  ")
         )))
     }
+}
+
+/// Puts the errors of `report`, the last run of the kernel pipeline, into
+/// `problems`. It made every boot file, so what an earlier run could not do,
+/// with the settings from before, is over when it had none.
+fn settle_boot(
+    problems: &mut Vec<String>,
+    report: &zoi_system::kernel::SyncReport
+) {
+    if report.errors.is_empty() {
+        problems.retain(|p| !zoi::cmd::post_transaction::is_boot_problem(p));
+    }
+    problems.extend(
+        report
+            .errors
+            .iter()
+            .map(|e| format!("Boot update failed: {e}"))
+    );
 }
 
 /// Reconciles the machine against a `system.lua` configuration.
@@ -761,10 +891,6 @@ fn apply_system_config(
     // generation so a rollback restores the package.
     problems.extend(zoi::cmd::system::remove_undeclared_packages(config));
     problems.extend(hooks.finish());
-    // A kernel pipeline that failed leaves a generation that may not boot.
-    let mut boot_failed = problems
-        .iter()
-        .any(|p| zoi::cmd::post_transaction::is_boot_problem(p));
     let transactions = zoi::cmd::system::new_transactions(&before);
 
     // --- Accounts, settings, services ---
@@ -789,19 +915,15 @@ fn apply_system_config(
     // to produce a bootable system on its own, and because the hooks ran
     // before this configuration's kernel parameters and bootloader were
     // recorded.
+    let boot_failed;
     match zoi_system::kernel::regenerate_all_in(
         root,
         &zoi_system::kernel::BootSettings::for_config(root, config)
     ) {
         Ok(report) => {
             report.print();
-            boot_failed |= !report.errors.is_empty();
-            problems.extend(
-                report
-                    .errors
-                    .iter()
-                    .map(|e| format!("Boot update failed: {e}"))
-            );
+            boot_failed = !report.errors.is_empty();
+            settle_boot(&mut problems, &report);
             notes.extend(report.warnings.iter().cloned());
             if !report.is_empty() {
                 notes.push(format!(
@@ -884,5 +1006,117 @@ fn apply_system_config(
             problems.len(),
             problems.join("\n  ")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zoi_system::snapshot::{BtrfsLayout, SnapshotManager, SystemRunner};
+
+    use super::*;
+
+    /// A manager of the snapshots in `dir`, on a system that runs from the
+    /// subvolume `root`. Nothing the tests do runs a command.
+    fn manager(dir: &Path, root: &str) -> SnapshotManager<'static> {
+        SnapshotManager::new(
+            &SystemRunner,
+            BtrfsLayout {
+                device: "/dev/null".into(),
+                root_subvolume: root.into(),
+                snapshots_subvolume: "@snapshots".into(),
+                separate_boot: false,
+                fat_mounts: Vec::new()
+            },
+            dir.join("root"),
+            dir.to_path_buf(),
+            dir.join("top")
+        )
+    }
+
+    /// The hooks' run uses the settings from before the change.
+    #[test]
+    fn the_last_boot_update_decides() {
+        let earlier = || {
+            vec![
+                "kernel pipeline: no such module".to_string(),
+                "hook 'fonts' failed".to_string(),
+                format!(
+                    "{}: no space left",
+                    zoi::cmd::post_transaction::UNIT_PROBLEM
+                ),
+            ]
+        };
+        let mut report = zoi_system::kernel::SyncReport::default();
+        let mut problems = earlier();
+        settle_boot(&mut problems, &report);
+        // It does not write the units.
+        assert_eq!(Some(problems.as_slice()), earlier().get(1..));
+
+        report.errors.push("the menu is full".to_string());
+        let mut problems = earlier();
+        settle_boot(&mut problems, &report);
+        assert_eq!(problems.len(), 4);
+    }
+
+    #[test]
+    fn a_rollback_knows_all_it_undoes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = GenerationManager::with_root(dir.path().join("gens"))
+            .expect("store");
+        for _ in 0..4 {
+            store.create_generation(Vec::new()).expect("create");
+        }
+        store.mark_rolled_back(3).expect("mark");
+        let ids = |target| {
+            generations_to_undo(&store, target, 4)
+                .map(|gens| gens.iter().map(|g| g.id).collect::<Vec<_>>())
+                .map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(ids(1), Ok(vec![4, 2]));
+        assert!(ids(3).is_err_and(|e| e.contains("rolled back already")));
+        assert!(ids(9).is_err_and(|e| e.contains("does not exist")));
+        fs::write(store.root.join("2/generation.json"), "{").expect("damage");
+        assert!(ids(1).is_err_and(|e| e.contains("generation 2")));
+    }
+
+    #[test]
+    fn a_generation_is_only_in_the_snapshot_that_names_the_next() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (number, generation) in [(1, Some(42)), (2, None)] {
+            let record = dir.path().join(format!("{number}/info.json"));
+            fs::create_dir(dir.path().join(number.to_string())).expect("mkdir");
+            let info = serde_json::json!({
+                "number": number,
+                "created_at": "2026-01-01T00:00:00Z",
+                "kind": "pre",
+                "description": "zoi system apply",
+                "generation": generation
+            });
+            fs::write(record, info.to_string()).expect("write");
+        }
+        let manager = manager(dir.path(), "@");
+        check_generation(&manager, 1, 41, 42).expect("it holds 41");
+        // Its number was given to another snapshot, or it has none.
+        assert!(check_generation(&manager, 1, 42, 43).is_err());
+        let error = check_generation(&manager, 2, 41, 42).expect_err("none");
+        assert!(error.to_string().contains("generation 41"), "{error}");
+        assert!(check_generation(&manager, 3, 41, 42).is_err());
+    }
+
+    #[test]
+    fn a_booted_snapshot_does_not_lock_the_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // As on its read-only root.
+        let read_only = || -> Result<()> { anyhow::bail!("read-only") };
+        let booted = manager(dir.path(), "@snapshots/1/snapshot");
+        let (store, file) =
+            snapshot_locks(&booted, read_only).expect("snapshots only");
+        assert!(store.is_none());
+        drop(file);
+
+        let normal = manager(dir.path(), "@");
+        assert!(snapshot_locks(&normal, read_only).is_err());
+        let (store, _file) = snapshot_locks(&normal, || Ok(1)).expect("both");
+        assert_eq!(store, Some(1));
     }
 }

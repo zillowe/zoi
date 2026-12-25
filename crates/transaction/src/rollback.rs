@@ -82,6 +82,21 @@ pub fn run_installed(
     current_manifest: &types::InstallManifest,
     yes: bool
 ) -> Result<()> {
+    run_to(current_manifest, None, yes)
+}
+
+/// [`run_installed`], to the stored build `version` (a full version,
+/// `[epoch_]version-revision`) instead of the previous one if it is given.
+///
+/// # Errors
+///
+/// Returns an error if that build is not in the store or not an older one, it
+/// cannot be restored from the store, or the uninstall/activation fails.
+pub fn run_to(
+    current_manifest: &types::InstallManifest,
+    version: Option<&str>,
+    yes: bool
+) -> Result<()> {
     let current_manifest = current_manifest.clone();
     println!(
         "Attempting to roll back '{}'...",
@@ -96,8 +111,15 @@ pub fn run_installed(
     )?;
 
     let Some((previous_version, previous_manifest)) =
-        find_previous_version(&package_dir, &current_manifest)
+        find_previous_version(&package_dir, &current_manifest, version)
     else {
+        if let Some(version) = version {
+            return Err(anyhow!(
+                "Version {version} of '{}' is not an older version in the \
+                 store.",
+                current_manifest.name
+            ));
+        }
         return Err(anyhow!(
             "No previous version older than {} found in the store for package \
              '{}'.",
@@ -119,12 +141,25 @@ pub fn run_installed(
     }
 
     let mut transaction = crate::begin()?;
-    uninstall::rollback_to_stored_version(
+    crate::record_pending(
+        &mut transaction,
+        crate::removal_pending(&current_manifest)?
+    )?;
+    let missing = crate::undo::missing_files(&current_manifest);
+    zoi_core::process::note_install_started();
+    if let Err(e) = uninstall::rollback_to_stored_version(
         &current_manifest,
         &previous_version,
         yes,
         false
-    )?;
+    ) {
+        if crate::undo::missing_files(&current_manifest) == missing {
+            // It was refused before anything was removed.
+            let _ = crate::delete_log(&transaction.id);
+            return Err(e);
+        }
+        return Err(put_back(&transaction.id, &current_manifest, e));
+    }
 
     // The manifest as activated (the version directory is the same).
     let previous_manifest = local::find_store_manifest(
@@ -160,6 +195,46 @@ pub fn run_installed(
     );
 
     Ok(())
+}
+
+/// Puts `current` back after its rollback, the transaction `id`, failed with
+/// `error`. Returns the error to end with.
+fn put_back(
+    id: &str,
+    current: &types::InstallManifest,
+    error: anyhow::Error
+) -> anyhow::Error {
+    match crate::rollback(id) {
+        Ok(()) => error.context(format!(
+            "The rollback failed, and {} {} was put back",
+            current.name,
+            current.store_version()
+        )),
+        Err(e) => error.context(format!(
+            "The rollback failed, and {} {} could not be put back ({e:#})",
+            current.name,
+            current.store_version()
+        ))
+    }
+}
+
+/// The build [`run_installed`] would restore in place of `current`, if an
+/// older one is kept in the store.
+///
+/// # Errors
+///
+/// Returns an error if the location of the store cannot be determined.
+pub fn previous_build(
+    current: &types::InstallManifest
+) -> Result<Option<types::InstallManifest>> {
+    let package_dir = local::get_package_dir(
+        current.scope,
+        &current.registry_handle,
+        &current.repo,
+        &current.name
+    )?;
+    Ok(find_previous_version(&package_dir, current, None)
+        .map(|(_, manifest)| manifest))
 }
 
 /// Restores the configuration files a removed version of the package saved
@@ -204,11 +279,12 @@ pub(crate) fn restore_saved_configs(manifest: &types::InstallManifest) {
                 version_dir.join(path)
             }
         };
-        let Some(file_name) = path.file_name() else {
-            continue;
-        };
-        let saved = package_dir
-            .join(format!("{}.zoisave", file_name.to_string_lossy()));
+        let saved = uninstall::saved_config_path(
+            backup_files,
+            package_dir,
+            &version_dir,
+            &path
+        );
         if !saved.is_file() {
             continue;
         }
@@ -260,7 +336,7 @@ fn full_version(
 
 /// Finds the build to roll back to: the newest stored build (by epoch,
 /// version and revision) older than the active one, so an earlier revision
-/// of the same version counts too.
+/// of the same version counts too. With `wanted`, only that build does.
 ///
 /// Only real version directories are considered: entries that are not
 /// directories (such as `*.zoisave` backups), hidden directories (such as
@@ -270,13 +346,17 @@ fn full_version(
 /// directory name.
 fn find_previous_version(
     package_dir: &Path,
-    current: &types::InstallManifest
+    current: &types::InstallManifest,
+    wanted: Option<&str>
 ) -> Option<(String, types::InstallManifest)> {
     let entries = fs::read_dir(package_dir).ok()?;
     let mut candidates: Vec<(String, types::InstallManifest)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name == "latest" || name == "dependents" || name.starts_with('.') {
+            continue;
+        }
+        if wanted.is_some_and(|wanted| wanted != name) {
             continue;
         }
         let version_dir = entry.path();

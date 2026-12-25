@@ -11,6 +11,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -254,9 +255,14 @@ pub fn places(
 }
 
 /// Finds the candidates on this machine's volumes, mounting the unmounted
-/// ones labelled [`LABEL`] read-only under [`MOUNT_ROOT`] to look.
+/// ones labelled [`LABEL`] read-only under [`MOUNT_ROOT`] to look. One search
+/// at a time does so: they mount at the same places.
 #[must_use]
 pub fn detect(target: &Path) -> Vec<Candidate> {
+    /// Held while looking.
+    static LOOKING: Mutex<()> = Mutex::new(());
+
+    let _looking = LOOKING.lock().unwrap_or_else(PoisonError::into_inner);
     let Ok(json) = Runner::query(
         "lsblk",
         &["-J", "-l", "-o", "PATH,LABEL,FSTYPE,MOUNTPOINTS"]

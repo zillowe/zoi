@@ -5,12 +5,28 @@
 //! decentralized Git-backed registries.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, anyhow};
 use purl::GenericPurl;
 use serde::{Deserialize, Serialize};
 use zoi_core::types::MiniVulnerability;
+
+/// Where this run put the recipes it fetched by PURL, by registry handle.
+static FETCHED: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
+
+/// The directory with the recipes of the registry `handle` that this run
+/// fetched by PURL. They were not verified as a sync does, so they are kept
+/// out of the package database, and no other run finds them.
+#[must_use]
+pub fn fetched_registry(handle: &str) -> Option<PathBuf> {
+    FETCHED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(handle)
+        .cloned()
+}
 
 /// Returns the default version ("1") for the central database.
 fn default_version() -> String {
@@ -393,9 +409,48 @@ pub fn fetch_and_store_purl_package_with_db<S: ::std::hash::BuildHasher>(
     let resolved = resolve_purl_with_db(purl_str, central_db)?;
     let db_root = zoi_core::utils::get_db_root()?;
 
-    let mut fetched = std::collections::HashSet::new();
+    check_relative(&resolved.registry_handle)?;
     let repo_path =
         format!("{}/{}", resolved.package_info.repo, resolved.package_path);
+
+    // `zoi sync` verified what is in a synced registry: nothing from the
+    // network goes in there unverified.
+    let registry_dir = db_root.join(&resolved.registry_handle);
+    if is_synced(&registry_dir) {
+        check_relative(&repo_path)?;
+        let recipe = registry_dir
+            .join(&repo_path)
+            .join(format!("{}.pkg.lua", resolved.package_path));
+        if !recipe.is_file() {
+            return Err(anyhow!(
+                "Package '@{repo_path}' is not in the synced registry '{}'. \
+                 Run 'zoi sync' to update it.",
+                resolved.registry_handle
+            ));
+        }
+        let purl: GenericPurl<String> =
+            purl_str.parse().map_err(|e| anyhow!("Invalid PURL: {e}"))?;
+        // The newest version is the synced one, not the one of the index.
+        let version = purl
+            .version()
+            .filter(|version| *version != "latest")
+            .map(|version| format!("@{version}"))
+            .unwrap_or_default();
+        return Ok(format!(
+            "#{}@{repo_path}{version}",
+            resolved.registry_handle
+        ));
+    }
+
+    // The recipes of another registry that had this handle stay apart.
+    let fetched_dir = zoi_core::cache::get_pkgdef_cache_root()?
+        .join("purl")
+        .join(zoi_core::hash::calculate_string_hash(
+            &resolved.registry.git,
+            zoi_core::hash::DEFAULT_ALGORITHM
+        ))
+        .join(&resolved.registry_handle);
+    let mut fetched = std::collections::HashSet::new();
     // The leading `@` marks the key as repo-scoped for the index lookup.
     let packages_key = format!("@{repo_path}");
     fetch_and_store_recursive(
@@ -403,9 +458,13 @@ pub fn fetch_and_store_purl_package_with_db<S: ::std::hash::BuildHasher>(
         &resolved.registry,
         &resolved.index,
         &packages_key,
-        &db_root,
+        &fetched_dir,
         &mut fetched
     )?;
+    FETCHED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(resolved.registry_handle.clone(), fetched_dir);
 
     let ident = format!(
         "#{}@{repo_path}@{}",
@@ -414,16 +473,83 @@ pub fn fetch_and_store_purl_package_with_db<S: ::std::hash::BuildHasher>(
     Ok(ident)
 }
 
-/// Recursively fetches and stores package definitions.
+/// Whether `registry_dir` holds a registry that `zoi sync` fetched, rather
+/// than recipes that earlier versions of Zoi put there for a PURL.
+#[must_use]
+pub fn is_synced(registry_dir: &Path) -> bool {
+    [".git", "repo.yaml", "packages.json"]
+        .iter()
+        .any(|name| registry_dir.join(name).exists())
+}
+
+/// Makes sure that `path`, which a downloaded index names, stays below the
+/// directory it is joined to.
 ///
 /// # Errors
-/// Returns an error if fetching or writing to disk fails.
+///
+/// Returns an error if it is empty or holds anything but plain names
+/// separated by `/`.
+fn check_relative(path: &str) -> Result<()> {
+    let plain = !path.is_empty()
+        && !path.contains(['\\', ':'])
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+    if plain {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "The registry index names an invalid package path: '{path}'"
+        ))
+    }
+}
+
+/// The key in `index` of the package a `zoi` dependency of a package in
+/// `current_repo` stands for: `@repo/name` or `name`, with or without a
+/// sub-package, a version requirement and a description. `None` when the
+/// index has none (another registry's package, or a name that packages
+/// provide).
+fn dependency_key(
+    index: &RegistryIndex,
+    current_repo: &str,
+    dependency: &str
+) -> Option<String> {
+    let (scoped, spec) = match dependency.strip_prefix('@') {
+        Some(spec) => (true, spec),
+        None => (false, dependency)
+    };
+    let path = spec
+        .split(|c: char| "@:=<>^~".contains(c) || c.is_whitespace())
+        .next()
+        .filter(|path| !path.is_empty())?;
+    if scoped {
+        let key = format!("@{path}");
+        return index.packages.contains_key(&key).then_some(key);
+    }
+    let key = format!("@{current_repo}/{path}");
+    if index.packages.contains_key(&key) {
+        return Some(key);
+    }
+    let suffix = format!("/{path}");
+    index
+        .packages
+        .keys()
+        .find(|key| key.ends_with(&suffix))
+        .cloned()
+}
+
+/// Recursively fetches package definitions and stores them in
+/// `registry_dir`.
+///
+/// # Errors
+/// Returns an error if the index names a path outside the registry, or
+/// fetching or writing to disk fails.
 fn fetch_and_store_recursive(
     registry_handle: &str,
     registry: &RegistryInfo,
     index: &RegistryIndex,
     packages_key: &str,
-    db_root: &Path,
+    registry_dir: &Path,
     fetched: &mut std::collections::HashSet<String>
 ) -> Result<()> {
     if fetched.contains(packages_key) {
@@ -441,10 +567,15 @@ fn fetch_and_store_recursive(
     let package_name =
         packages_key.split('/').next_back().unwrap_or(packages_key);
 
+    if !pkg_info.repo.is_empty() {
+        check_relative(&pkg_info.repo)?;
+    }
+    check_relative(package_name)?;
+
     let lua_content =
         fetch_package_lua(registry, &pkg_info.repo, package_name)?;
 
-    let mut dest_dir = db_root.join(registry_handle);
+    let mut dest_dir = registry_dir.to_path_buf();
     if !pkg_info.repo.is_empty() {
         dest_dir = dest_dir.join(&pkg_info.repo);
     }
@@ -473,43 +604,21 @@ fn fetch_and_store_recursive(
 
         let current_repo = packages_key
             .strip_prefix('@')
-            .and_then(|k| k.split_once('/'))
+            .and_then(|k| k.rsplit_once('/'))
             .map_or("", |(repo, _)| repo);
 
         for dep_str in to_fetch {
-            if let Some(zoi_dep) = dep_str.strip_prefix("zoi:") {
-                let found_key = if zoi_dep.starts_with('@') {
-                    if index.packages.contains_key(zoi_dep) {
-                        Some(zoi_dep.to_string())
-                    } else {
-                        None
-                    }
-                } else {
-                    let dep_pkg_name =
-                        zoi_dep.split('@').next().unwrap_or(zoi_dep);
-                    let scoped = format!("@{current_repo}/{dep_pkg_name}");
-
-                    if index.packages.contains_key(&scoped) {
-                        Some(scoped)
-                    } else {
-                        index
-                            .packages
-                            .keys()
-                            .find(|k| k.ends_with(&format!("/{dep_pkg_name}")))
-                            .cloned()
-                    }
-                };
-
-                if let Some(key) = found_key {
-                    let _ = fetch_and_store_recursive(
-                        registry_handle,
-                        registry,
-                        index,
-                        &key,
-                        db_root,
-                        fetched
-                    );
-                }
+            if let Some(zoi_dep) = dep_str.strip_prefix("zoi:")
+                && let Some(key) = dependency_key(index, current_repo, zoi_dep)
+            {
+                fetch_and_store_recursive(
+                    registry_handle,
+                    registry,
+                    index,
+                    &key,
+                    registry_dir,
+                    fetched
+                )?;
             }
         }
     }

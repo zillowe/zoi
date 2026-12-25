@@ -22,7 +22,9 @@ use zoi_core::hash::{HashAlgorithm, calculate_reader_hash};
 use zoi_core::pgp;
 /// Key under which builds record the bundled `.pkg.lua` digest inside the
 /// pooled `manifest.json`.
-pub use zoi_package::build::{LEGACY_PKG_LUA_HASH_KEY, PKG_LUA_HASH_KEY};
+pub use zoi_package::build::{
+    LEGACY_PKG_LUA_HASH_KEY, PACKAGE_IDENTITY_KEY, PKG_LUA_HASH_KEY
+};
 
 /// The kind of a trust-relevant archive entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +292,80 @@ pub fn check_pkg_lua_binding(
     Ok(true)
 }
 
+/// Checks that a manifest names the package and build its archive is, for a
+/// registry that sets `require_package_identity`.
+///
+/// # Errors
+///
+/// Returns an error if it does not, or cannot be read.
+pub fn require_identity(manifest_bytes: &[u8]) -> Result<()> {
+    let manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)?;
+    if manifest.get(PACKAGE_IDENTITY_KEY).is_some() {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "the archive does not say which package it is, which its registry \
+         requires. It was built with a version of Zoi before 1.40"
+    ))
+}
+
+/// Checks that an archive is the one asked for, against the package and
+/// build its manifest names: a signature only says who made the archive, so
+/// without this a mirror could serve an old build with a known hole, or
+/// another package, under the name of this one.
+///
+/// Manifests that name no package (archives of older versions of Zoi) pass,
+/// unless the registry requires it (see [`require_identity`]).
+/// A newer revision than asked for passes too: the registry can publish one
+/// after the last sync.
+///
+/// # Errors
+///
+/// Returns an error naming what the archive is when it is something else.
+pub fn check_identity(
+    manifest_bytes: &[u8],
+    name: &str,
+    sub_package: Option<&str>,
+    version: &str,
+    revision: &str
+) -> Result<()> {
+    let manifest: serde_json::Value = serde_json::from_slice(manifest_bytes)?;
+    let Some(identity) = manifest.get(PACKAGE_IDENTITY_KEY) else {
+        return Ok(());
+    };
+    let field = |key: &str| {
+        identity
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let (is_name, is_sub) = (field("name"), field("sub_package"));
+    let (is_version, is_revision) = (field("version"), field("revision"));
+    let sub_differs = sub_package.is_some_and(|sub| {
+        !is_sub.is_empty() && !is_sub.eq_ignore_ascii_case(sub)
+    });
+    if is_name.eq_ignore_ascii_case(name)
+        && !sub_differs
+        && zoi_core::version::vercmp(is_version, version).is_eq()
+        && zoi_core::version::vercmp(is_revision, revision).is_ge()
+    {
+        return Ok(());
+    }
+    let label = |name: &str, sub: &str| {
+        if sub.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}:{sub}")
+        }
+    };
+    Err(anyhow!(
+        "the archive is {} {is_version}-{is_revision}, not {} \
+         {version}-{revision}",
+        label(is_name, is_sub),
+        label(name, sub_package.unwrap_or_default())
+    ))
+}
+
 /// Verifies a detached signature over in-memory data against any of the
 /// trusted certificates.
 fn verify_bytes(
@@ -326,6 +402,20 @@ pub fn verify_embedded_manifest_signature(
     archive_path: &Path,
     trusted_certs: Vec<pgp::sequoia_openpgp::Cert>
 ) -> Result<bool> {
+    verify_signed_manifest(archive_path, trusted_certs, |_| Ok(()))
+}
+
+/// [`verify_embedded_manifest_signature`], with `check` run on the manifest
+/// once its signature is verified.
+///
+/// # Errors
+///
+/// As [`verify_embedded_manifest_signature`], and if `check` fails.
+pub fn verify_signed_manifest(
+    archive_path: &Path,
+    trusted_certs: Vec<pgp::sequoia_openpgp::Cert>,
+    check: impl FnOnce(&[u8]) -> Result<()>
+) -> Result<bool> {
     let entries = scan_archive(archive_path)?;
     let (Some(manifest), Some(sig)) =
         (&entries.manifest, &entries.manifest_sig)
@@ -335,6 +425,7 @@ pub fn verify_embedded_manifest_signature(
     verify_bytes(manifest, sig, trusted_certs)?;
     let pkg_lua = entries.single_pkg_lua()?.map(|(_, bytes)| bytes);
     check_pkg_lua_binding(manifest, pkg_lua)?;
+    check(manifest)?;
     Ok(true)
 }
 
@@ -347,13 +438,16 @@ pub fn verify_embedded_manifest_signature(
 /// `zoi_package::bundle::select_bundle_pkg_lua`), or `None` when the bundle
 /// carries no embedded signature.
 ///
-/// Note that the signature covers the package definition only, not the
-/// sources and assets bundled next to it.
+/// The bundle must also carry a signed list of its contents
+/// (`zoi_package::bundle::CONTENTS_FILE`), and hold exactly what that lists:
+/// the signature then covers the sources and assets that are built, not
+/// only the definition.
 ///
 /// # Errors
 ///
-/// Returns an error if the bundle cannot be read, is ambiguous, or a
-/// signature does not verify.
+/// Returns an error if the bundle cannot be read, is ambiguous, a signature
+/// does not verify, only its definition is signed, or its contents are not
+/// the listed ones.
 pub fn verify_embedded_bundle_signature(
     bundle_path: &Path,
     trusted_certs: &[pgp::sequoia_openpgp::Cert]
@@ -372,7 +466,44 @@ pub fn verify_embedded_bundle_signature(
             verified = Some(pkg_name.to_string());
         }
     }
+    if verified.is_some() {
+        verify_bundle_contents(bundle_path, trusted_certs)?;
+    }
     Ok(verified)
+}
+
+/// Verifies the signed list of contents of a source bundle, and that the
+/// bundle holds exactly what it lists.
+fn verify_bundle_contents(
+    bundle_path: &Path,
+    trusted_certs: &[pgp::sequoia_openpgp::Cert]
+) -> Result<()> {
+    let contents = zoi_package::bundle::read_contents(bundle_path)?;
+    let (Some(list), Some(signature)) = (&contents.list, &contents.signature)
+    else {
+        return Err(anyhow!(
+            "only its package definition is signed, not the sources it \
+             carries. Bundle and sign it again with this version of Zoi"
+        ));
+    };
+    verify_bytes(list, signature, trusted_certs.to_vec())?;
+    let listed: Vec<zoi_package::bundle::BundleEntry> =
+        serde_json::from_slice(list)?;
+    if listed == contents.entries {
+        return Ok(());
+    }
+    let changed = contents
+        .entries
+        .iter()
+        .zip(&listed)
+        .find(|(found, expected)| found != expected)
+        .map_or_else(
+            || "entries were added or removed".to_string(),
+            |(found, _)| format!("'{}' is not as signed", found.path)
+        );
+    Err(anyhow!(
+        "its contents were changed after it was signed: {changed}"
+    ))
 }
 
 /// What an archive's embedded `manifest.sig` says, checked against the keys

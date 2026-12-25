@@ -71,24 +71,19 @@ fn main() {
     #[cfg(windows)]
     colored::control::set_virtual_terminal(true).ok();
 
-    let args: Vec<String> = std::env::args().collect();
+    // Not `args()`: a tool's arguments can be file names that are not UTF-8.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if args.is_empty() {
         return;
     }
-    let program_name =
-        std::path::Path::new(args.first().expect("Args should not be empty"))
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-
-    if !program_name.is_empty()
-        && program_name != "zoi-mini"
-        && !program_name.starts_with("zoi-")
-        && !program_name.contains("target")
+    // It installs from Zoidberg only, whatever directory it runs in.
+    zoi_core::project_trust::ignore_projects();
+    if let Some(program_name) =
+        zoi_cli::cli::shim_name(args.first(), "zoi-mini")
     {
         let shim_args = args.get(1..).unwrap_or(&[]).to_vec();
         if let Err(e) =
-            zoi_cli::pkg::shim::run_shim(program_name, shim_args, None, None)
+            zoi_cli::pkg::shim::run_shim(&program_name, shim_args, None, None)
         {
             eprintln!("{}: {}", "Shim Error".red().bold(), e);
             std::process::exit(1);
@@ -132,6 +127,26 @@ fn set_registry_handle() -> String {
         .map_or_else(|| "zoidberg".to_string(), |r| r.handle)
 }
 
+/// The source that installs the package `name` of `repo`: the sub-package
+/// `sub` and the version `version`, when the request names them.
+fn install_source(
+    registry_handle: &str,
+    repo: &str,
+    name: &str,
+    sub: Option<&str>,
+    version: Option<&str>
+) -> String {
+    zoi_cli::pkg::local::package_source_string(
+        registry_handle,
+        repo,
+        name,
+        sub,
+        version.unwrap_or_default()
+    )
+    .trim_end_matches('@')
+    .to_string()
+}
+
 /// Resolves and installs a package from the central registry.
 fn install(package_spec: &str, yes: bool) -> Result<()> {
     let registry_handle = set_registry_handle();
@@ -147,6 +162,7 @@ fn install(package_spec: &str, yes: bool) -> Result<()> {
 
     let request = parse_source_string(package_spec)?;
     let pkg_name = request.name;
+    let version = request.version_spec;
 
     let (repo, pkg_info_opt) = if let Some(explicit_repo) = request.repo {
         let match_in_index = index
@@ -183,20 +199,19 @@ fn install(package_spec: &str, yes: bool) -> Result<()> {
         && !mini_resolve::check_vulnerabilities(
             &pkg_name,
             pkg_info,
-            &pkg_info.version
+            version.as_deref().unwrap_or(&pkg_info.version)
         )?
     {
         return Ok(());
     }
 
-    let source = zoi_cli::pkg::local::package_source_string(
+    let source = install_source(
         &registry_handle,
         &repo,
         &pkg_name,
-        None,
-        ""
+        request.sub_package.as_deref(),
+        version.as_deref()
     );
-    let normalized_source = source.trim_end_matches('@');
 
     let options = zoi_cli::SourceInstallOptions {
         yes,
@@ -204,7 +219,7 @@ fn install(package_spec: &str, yes: bool) -> Result<()> {
         ..Default::default()
     };
 
-    zoi_cli::install_sources(&[normalized_source.to_string()], &options)
+    zoi_cli::install_sources(&[source], &options).map(|_| ())
 }
 
 /// Updates a previously installed package.
@@ -221,7 +236,14 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
     let repo_config = mini_resolve::fetch_registry_config()?;
 
     let request = parse_source_string(package_name)?;
+    if request.version_spec.is_some() {
+        return Err(anyhow!(
+            "An update installs the newest version: name the package without \
+             one."
+        ));
+    }
     let pkg_name = request.name;
+    let sub_package = request.sub_package;
 
     let (repo, pkg_info_opt) = if let Some(explicit_repo) = request.repo {
         let match_in_index = index
@@ -267,7 +289,7 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
     let installed = zoi_cli::pkg::local::is_package_installed(
         &pkg_name,
         Some(repo.as_str()),
-        None,
+        sub_package.as_deref(),
         Scope::User
     )?
     .ok_or_else(|| {
@@ -315,7 +337,7 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
         &registry_handle,
         &repo,
         &pkg_name,
-        None,
+        sub_package.as_deref(),
         ""
     );
     let normalized_source = source.trim_end_matches('@');
@@ -336,7 +358,12 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
         ..Default::default()
     };
 
-    zoi_cli::install_sources(&[normalized_source.to_string()], &options)?;
+    let outcome =
+        zoi_cli::install_sources(&[normalized_source.to_string()], &options)?;
+    if outcome != zoi_cli::cmd::install::Outcome::Installed {
+        println!("{} was not updated.", pkg_name.cyan());
+        return Ok(());
+    }
     println!(
         "{} Updated {} to {}.",
         "::".bold().green(),
@@ -349,6 +376,8 @@ fn update(package_name: &str, yes: bool) -> Result<()> {
 /// Uninstalls an installed package.
 fn uninstall(package_name: &str, yes: bool) -> Result<()> {
     let _lock = zoi_cli::lock::acquire_lock()?;
+    let _unattended = zoi_cli::unattended::start();
+    let _interrupts = zoi_cli::interrupt::start_change();
     zoi_cli::pkg::uninstall::run(
         package_name,
         Some(Scope::User),
@@ -383,4 +412,32 @@ fn list() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The source installed for the request `spec`.
+    fn source_for(spec: &str) -> String {
+        let request = parse_source_string(spec).expect("the request parses");
+        install_source(
+            "zoidberg",
+            "core",
+            &request.name,
+            request.sub_package.as_deref(),
+            request.version_spec.as_deref()
+        )
+    }
+
+    #[test]
+    fn the_requested_sub_package_and_version_are_installed() {
+        assert_eq!(source_for("hello"), "#zoidberg@core/hello");
+        assert_eq!(source_for("hello@1.0"), "#zoidberg@core/hello@1.0");
+        assert_eq!(source_for("hello:dev"), "#zoidberg@core/hello:dev");
+        assert_eq!(
+            source_for("@core/hello:dev@1.0"),
+            "#zoidberg@core/hello:dev@1.0"
+        );
+    }
 }

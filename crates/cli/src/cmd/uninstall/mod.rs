@@ -12,6 +12,7 @@ use colored::Colorize;
 use mlua::LuaSerdeExt;
 use serde_json::json;
 use walkdir::WalkDir;
+use zoi_core::progress::{self, Code, Phase, State};
 
 use crate::cmd::{utils, ux};
 use crate::pkg::uninstall::plan::{Installed, same_package};
@@ -106,9 +107,9 @@ pub fn run(
     }
 
     if failed_resolution {
-        return Err(anyhow!(
+        return Err(Code::NotInstalled.mark(anyhow!(
             "Failed to resolve some packages for uninstallation."
-        ));
+        )));
     }
 
     let installed = Installed::new(installed_packages)?;
@@ -308,10 +309,10 @@ pub fn run(
         for (manifest, needed_by) in &dangerous {
             eprintln!("\n{}", needed_error(manifest, needed_by));
         }
-        return Err(anyhow!(
+        return Err(Code::Dependencies.mark(anyhow!(
             "Nothing was removed: other packages need {} of the packages.",
             dangerous.len()
-        ));
+        )));
     }
 
     if dry_run {
@@ -325,7 +326,7 @@ pub fn run(
         return Ok(());
     }
 
-    if !crate::utils::ask_for_confirmation(":: Proceed with removal?", yes) {
+    if !crate::utils::confirm_command(":: Proceed with removal?", yes)? {
         ux::print_transaction_summary(&ux::TransactionSummary {
             command: "uninstall".to_string(),
             success: 0,
@@ -385,6 +386,29 @@ pub(crate) fn remove_all(
             )
         });
 
+    // A plugin can refuse a removal, so all of them are asked before the
+    // first package goes.
+    let mut plugin_values = Vec::new();
+    if let Some(pm) = plugin_manager {
+        pm.set_context(scope)?;
+        for manifest in manifests_to_uninstall {
+            let value = pm
+                .lua
+                .to_value(manifest)
+                .map_err(|e: mlua::Error| anyhow!(e.to_string()))?;
+            pm.trigger_hook("on_pre_uninstall", Some(&value))?;
+            plugin_values.push(value);
+        }
+    }
+
+    // Ctrl+C from here on puts back what was removed.
+    let _interrupts = crate::interrupt::start_change();
+    progress::plan(
+        manifests_to_uninstall
+            .iter()
+            .map(|manifest| (progress_name(manifest), 0))
+    );
+    progress::phase(Phase::Change);
     let mut transaction = transaction::begin()?;
 
     // Hooks that must see the packages before they go (removing a cache the
@@ -398,22 +422,18 @@ pub(crate) fn remove_all(
     let mut failed_packages = Vec::new();
     let mut successfully_uninstalled = Vec::new();
 
-    if let Some(pm) = plugin_manager {
-        pm.set_context(scope)?;
-    }
-
-    for manifest in manifests_to_uninstall {
-        let mut pkg_val = None;
-        if let Some(pm) = plugin_manager {
-            let v = pm
-                .lua
-                .to_value(manifest)
-                .map_err(|e: mlua::Error| anyhow!(e.to_string()))?;
-            pm.trigger_hook("on_pre_uninstall", Some(&v.clone()))?;
-            pkg_val = Some(v);
-        }
-
+    // Written once, before the transaction is committed or rolled back.
+    let records = pkg::recorder::Batch::open();
+    for (index, manifest) in manifests_to_uninstall.iter().enumerate() {
         let source_str = uninstall_source_str(manifest, version_pinned);
+        if zoi_core::process::stop_requested() {
+            eprintln!("\nInterrupted before '{source_str}' was removed.");
+            progress::note_failure(
+                &Code::Cancelled.mark(anyhow!("interrupted"))
+            );
+            failed_packages.push(source_str);
+            break;
+        }
 
         println!(
             "{} Uninstalling package '{}'...",
@@ -421,11 +441,38 @@ pub(crate) fn remove_all(
             source_str.blue().bold()
         );
 
+        // An older version kept in the store is not the installed package:
+        // undoing its removal would install it over that one.
+        let is_kept_version = pkg::uninstall::installed_build(manifest)
+            .is_some_and(|active| {
+                !pkg::uninstall::same_build(&active, manifest)
+            });
         // Written before anything is removed, so an interrupted removal is
-        // reported on the next run.
-        let pending = transaction::removal_pending(manifest)?;
-        transaction::record_pending(&mut transaction, pending.clone())?;
+        // undone on the next run.
+        let missing = transaction::undo::missing_files(manifest);
+        let pending =
+            match transaction::removal_pending(manifest).and_then(|pending| {
+                if !is_kept_version {
+                    transaction::record_pending(
+                        &mut transaction,
+                        pending.clone()
+                    )?;
+                }
+                Ok(pending)
+            }) {
+                Ok(pending) => pending,
+                Err(e) => {
+                    eprintln!(
+                        "\nError: could not write the transaction log: {e:#}"
+                    );
+                    failed_packages.push(source_str);
+                    break;
+                }
+            };
 
+        let package = progress_name(manifest);
+        let version = manifest.store_version();
+        progress::package(&package, &version, State::Remove);
         let removed = if version_pinned.contains(&unversioned_key(manifest)) {
             pkg::uninstall::run(
                 &source_str,
@@ -439,12 +486,18 @@ pub(crate) fn remove_all(
         };
         match removed {
             Ok(uninstalled_manifest) => {
-                if let Err(e) = transaction::record_operation(
-                    &mut transaction,
-                    types::TransactionOperation::Uninstall {
-                        manifest: Box::new(uninstalled_manifest)
-                    }
-                ) {
+                progress::package(&package, &version, State::Done);
+                let recorded = if is_kept_version {
+                    Ok(())
+                } else {
+                    transaction::record_operation(
+                        &mut transaction,
+                        types::TransactionOperation::Uninstall {
+                            manifest: Box::new(uninstalled_manifest)
+                        }
+                    )
+                };
+                if let Err(e) = recorded {
                     eprintln!(
                         "Failed to record transaction operation for \
                          {source_str}: {e}"
@@ -452,8 +505,13 @@ pub(crate) fn remove_all(
                     failed_packages.push(source_str.clone());
                 } else {
                     successfully_uninstalled.push(source_str.clone());
-                    if let (Some(pm), Some(v)) = (plugin_manager, pkg_val) {
-                        pm.trigger_hook_nonfatal("on_post_uninstall", Some(&v));
+                    if let (Some(pm), Some(value)) =
+                        (plugin_manager, plugin_values.get(index))
+                    {
+                        pm.trigger_hook_nonfatal(
+                            "on_post_uninstall",
+                            Some(value)
+                        );
                     }
                     println!(
                         "\n{} Uninstallation complete.",
@@ -463,9 +521,14 @@ pub(crate) fn remove_all(
             }
             Err(e) => {
                 eprintln!("\nError: {e}");
+                progress::package_failed(&package, &version, &e);
                 failed_packages.push(source_str.clone());
-                if let Err(e) =
-                    transaction::clear_pending(&mut transaction, &pending)
+                // Only when it was refused before anything was removed. What
+                // is half removed stays noted, for the rollback to put back.
+                if !is_kept_version
+                    && transaction::undo::missing_files(manifest) == missing
+                    && let Err(e) =
+                        transaction::clear_pending(&mut transaction, &pending)
                 {
                     eprintln!("Failed to update the transaction log: {e}");
                 }
@@ -474,6 +537,7 @@ pub(crate) fn remove_all(
             }
         }
     }
+    drop(records);
 
     if !failed_packages.is_empty() {
         eprintln!("\nError: Uninstallation failed for some packages.");
@@ -484,7 +548,7 @@ pub(crate) fn remove_all(
             let transaction_path =
                 crate::pkg::utils::get_user_state_dir().map(|dir| {
                     dir.join("transactions")
-                        .join(format!("{}.json", transaction.id))
+                        .join(format!("{}.jsonl", transaction.id))
                 });
             eprintln!(
                 "The system may be in an inconsistent state. The transaction \
@@ -511,10 +575,15 @@ pub(crate) fn remove_all(
 
     // Global hooks, alternatives and, for a removed kernel, its boot entry
     // and module index.
-    let mut problems =
-        crate::cmd::post_transaction::run(&transaction.id, scope);
+    let mut problems = if transaction.operations.is_empty() {
+        // Only kept versions went, which nothing uses.
+        progress::keep_changes();
+        Vec::new()
+    } else {
+        crate::cmd::post_transaction::run(&transaction.id, scope)
+    };
 
-    if let Err(e) = transaction::commit(&transaction.id) {
+    if let Err(e) = crate::cmd::post_transaction::commit(&transaction.id) {
         eprintln!("{} Failed to commit transaction: {e}", "Error:".red());
         problems.push(format!("the transaction was not committed: {e}"));
     }
@@ -545,6 +614,16 @@ pub(crate) fn remove_all(
     Ok(())
 }
 
+/// How [`progress`] names the package of `manifest`.
+fn progress_name(manifest: &types::InstallManifest) -> String {
+    progress::package_name(
+        &manifest.registry_handle,
+        &manifest.repo,
+        &manifest.name,
+        manifest.sub_package.as_deref()
+    )
+}
+
 /// Identity key for a manifest without the version, used to track
 /// user-pinned `package@version` requests through the removal flow.
 fn unversioned_key(manifest: &types::InstallManifest) -> String {
@@ -570,7 +649,8 @@ fn uninstall_source_str(
     let mut source = unversioned_manifest_source(manifest);
     if version_pinned.contains(&unversioned_key(manifest)) {
         use std::fmt::Write as _;
-        let _ = write!(source, "@{}", manifest.version);
+        // The full version: another revision can be the active one.
+        let _ = write!(source, "@{}", manifest.store_version());
     }
     source
 }

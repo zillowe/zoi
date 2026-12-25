@@ -52,6 +52,8 @@ pub enum ConfigSubcommands {
         #[arg(long)]
         system: bool
     },
+    /// Look for mistakes in the configuration files
+    Check,
     /// Make several changes at once, given as JSON
     Edit {
         /// The file with them, or - for standard input: an object of settings
@@ -92,6 +94,7 @@ pub fn run(args: ConfigCommand) -> Result<()> {
         ConfigSubcommands::Unset { key, system } => {
             change(&[(find(&key)?, None)], system)
         }
+        ConfigSubcommands::Check => check(),
         ConfigSubcommands::Edit { file, system } => {
             let mut text = String::new();
             if file == "-" {
@@ -110,6 +113,25 @@ pub fn run(args: ConfigCommand) -> Result<()> {
             change(&changes, system)
         }
     }
+}
+
+/// Prints what is wrong in the configuration files.
+fn check() -> Result<()> {
+    let problems = settings::check()?;
+    if problems.is_empty() {
+        println!("{}", "The configuration is valid.".green());
+        return Ok(());
+    }
+    for problem in &problems {
+        let path = problem.path.display();
+        match &problem.key {
+            Some(key) => {
+                println!("{path}: {}: {}", key.cyan(), problem.message);
+            }
+            None => println!("{path}: {}", problem.message)
+        }
+    }
+    bail!("problems found in the configuration: {}", problems.len())
 }
 
 /// Writes settings; `None` removes one.

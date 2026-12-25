@@ -16,7 +16,7 @@ ZoiOS (and its reference implementation, Parlex Linux) features a declarative sy
 
 The `zoi system` suite is used to manage system-level generations and configuration.
 
-Apart from `distro build` and `distro chroot`, its commands talk to zoid over a socket only root can open, so even the ones that only read (`list`, `status`, `snapshot list`) need `sudo`.
+Apart from `apply --dry-run`, `diff`, `distro build`, `distro chroot` and `snapshot status`, `diff` and `restore`, its commands talk to zoid over a socket only root can open, so even the ones that only read (`list`, `status`, `snapshot list`) need `sudo`.
 
 ### `zoi system apply [file]`
 
@@ -43,6 +43,48 @@ sudo zoi system apply
 sudo zoi system apply ./my-server.lua
 ```
 
+Since Zoi 1.40.0, users and groups are not changed if nobody could log in and administer the system afterwards (see [`users({...})`](/docs/zds/zoi/guides/system-lua#userstable)). `--allow-lockout` applies them anyway.
+
+#### `--dry-run`
+
+Since Zoi 1.40.0, `sudo zoi system apply --dry-run` shows what an apply would change on this system, and changes nothing. It needs root, to read the accounts and the record of the last apply, but not `zoid`. A line starts with `+` for something new, `-` for something removed and `~` for something changed:
+
+```
+Packages
+  + @core/openssh 10.2
+  ~ @core/linux: 6.18.1 -> 6.18.3
+
+Users and groups
+  ~ user alice: shell /bin/sh -> /bin/zsh; in group video
+
+Settings
+  ~ /etc/hostname
+      - box
+      + tower
+
+Services
+  ~ enable and start sshd.service
+```
+
+- **Packages**: what is installed with its dependencies, updated and removed.
+- **Users and groups**: accounts, homes, SSH keys and subordinate IDs. A password is only said to change. The check that somebody can still administer the system runs too.
+- **Settings**: each file with the lines it loses and gets.
+- **Services**: the ones that are not yet as declared.
+- **Boot**: the kernel command line, and the `bootloader`, `security` and `secure_boot` settings compared with the last apply.
+
+It exits with an error when a part could not be applied. The other sections are compared with the packages installed now, so users, groups and services that come with a new package are not known yet. Packages from a URL or a git repository are named without their version and dependencies, as reading them would download them. Reading recipes can fill Zoi's own cache.
+
+### `zoi system diff [generation]`
+
+Since Zoi 1.40.0. Shows, in the same sections, what `/etc/zoi/system.lua` declares differently from the configuration of a generation, or without one from the configuration applied last. `+` is what `system.lua` adds.
+
+```sh
+sudo zoi system diff      # what I changed since the last apply
+sudo zoi system diff 41   # what changed since generation 41
+```
+
+It compares the two configurations, not the system: changes made by hand, and newer versions in the registry, are only in `apply --dry-run`. A [rollback](#zoi-system-rollback-id) also undoes the package transactions since the generation, updates included, which this does not show. Generations recorded without their configuration cannot be compared.
+
 ### `zoi system distro build --target <path> --config <file>`
 
 The primary command for bootstrapping new ZoiOS systems onto manually partitioned and formatted disks.
@@ -51,7 +93,7 @@ The primary command for bootstrapping new ZoiOS systems onto manually partitione
 
 - **Pre-flight Validation**: Automatically verifies that all base packages exist in your registry before touching the disk.
 - **Build Plan Summary**: Shows a detailed table of configured filesystems and packages before proceeding.
-- **Dry-Run Mode**: Use `--dry-run` to see exactly what commands will be executed without modifying your hardware.
+- **Dry-Run Mode**: `--dry-run` shows the build plan and what would be written to the target, in the sections of [`apply --dry-run`](#--dry-run), without changing anything.
 
 ```sh
 # Preview the build plan
@@ -62,6 +104,8 @@ sudo zoi system distro build --target /mnt --config ./system.lua
 ```
 
 The build marks the target as ZoiOS, writes the configuration to the target's `/etc/zoi/system.lua` (so kernel updates there use its kernel parameters and bootloader, and the booted system can run `zoi system apply`), installs the packages into it, then applies users, groups, settings and services to it. Nothing is written before the packages are installed, so nothing clashes with a file a package ships; a system that declares no hostname gets `zoios` unless a package provided `/etc/hostname`. Everything, `--dry-run` included, reads and writes only the target: account databases, bootloader configuration (boot entries, `grub-mkconfig`, which runs inside the target) and services.
+
+A service that cannot be enabled fails the build. With `--optional-service <unit>` (since Zoi 1.40.0, can be repeated), that one is only a warning; `zoios-installer` uses it for the services you add to a distribution's own.
 
 ### `zoi system distro chroot <target>`
 
@@ -134,11 +178,22 @@ sudo zoi system unpin 42
 
 Manages the btrfs [snapshots](#snapshots) of `/`.
 
-- `list`: the snapshots: number, date, kind (`pre`: before a change, `manual`, `pre-rollback`: the root a rollback replaced), the generation that followed, the kernel it was taken with, state (`pinned`, `running`) and what it was taken before.
+- `list`: the snapshots: number, date, kind (`pre`: before a change, `manual`, `pre-rollback`: the root a rollback replaced), the generation that followed, the kernel it was taken with, state (`important`, `pinned`, `running`) and what it was taken before.
 - `create [-d <description>]`: take one now.
-- `rollback <n>`: make snapshot `n` the root at the next boot. The current root is snapshotted first (roll back to that one to undo), then replaced: reboot right after, as changes made before the reboot are lost.
+- `rollback [<n>] [--force]`: make snapshot `n` the root at the next boot; without a number, the snapshot the system was booted into. The root it replaces is snapshotted first (roll back to that one to undo): reboot right after, as changes made before the reboot are lost. It is refused when `/boot` has no kernel whose modules are in the snapshot, or when the replaced root cannot be put in the boot menu; `--force` rolls back anyway.
 - `delete <n>`: delete one (not the one the system runs from).
 - `pin <n>` / `unpin <n>`: keep one from being pruned, or not.
+- `status <n> [--to <m>]`: the packages and files that changed since snapshot `n`, or from `n` to snapshot `m`. `+` is added, `-` removed, `~` changed (`type`, `contents`, `mode`, `owner`, `attributes`: SELinux labels, ACLs and other extended attributes). Of an added or removed directory only the directory is listed. Since Zoi 1.40.0.
+- `diff <n> [--to <m>] [<path>...]`: the lines that changed, in text files of up to 1 MiB; everything else is only named. Since Zoi 1.40.0.
+- `restore <n> <path>...`: bring files, or all changed files in a directory, back from snapshot `n` without a rollback, with their owner, permissions, extended attributes and SELinux labels. It lists them and asks first (`-y` answers yes). Each file is replaced in one step. Files that are not in the snapshot stay, and so do the permissions of directories that are still there. Since Zoi 1.40.0.
+
+`status`, `diff` and `restore` need root. Paths are whole paths from `/`; links in them are not followed, and other filesystems and subvolumes, which are not in a snapshot, are left out. `restore` refuses Zoi's own records in `/var/lib/zoi`, and does nothing in a booted snapshot. It warns when a file belongs to an installed package.
+
+```sh
+sudo zoi system snapshot status 12
+sudo zoi system snapshot diff 12 /etc
+sudo zoi system snapshot restore 12 /etc/ssh/sshd_config
+```
 
 ```sh
 sudo zoi system snapshot list
@@ -150,13 +205,25 @@ sudo reboot
 
 Works on the boot entries of the running system (or of `--root`).
 
-- **`zoi system boot regenerate`**: runs the kernel pipeline again (module index, initramfs, one boot entry per kernel, signatures) for every installed kernel, with the bootloader `system.lua` configures. Use it after a transaction whose boot step failed (see [When the boot step fails](#updates)). Needs root.
-- **`zoi system boot once <entry>`**: makes only the next boot start `<entry>`, a kernel version as `zoi system list` and `/usr/lib/modules` name it (`6.12.1-1`), or an entry id (`zoios-6.12.1-1`, or a systemd-boot file such as `zoios-6.12.1-1.conf`). The boot after it starts the default again. With GRUB it sets `next_entry` in the GRUB environment file the boot state uses (`ZOI_GRUBENV`; see [Bootloaders and Kernels](#bootloaders-and-kernels)), which the boot that uses it clears; with systemd-boot it runs `bootctl set-oneshot`, and with Limine on UEFI (since Zoi 1.40.0) it sets the EFI variable `LoaderEntryOneShot`. Limine on BIOS has no one-shot entry.
+- **`zoi system boot regenerate`**: runs the kernel pipeline again (module index, [DKMS modules](#modules-built-with-dkms), initramfs, one boot entry per kernel, signatures) for every installed kernel, with the bootloader `system.lua` configures. It builds every initramfs and unified kernel image again, also those that are up to date. Use it after a transaction whose boot step failed (see [When the boot step fails](#updates)). Needs root.
+- **`zoi system boot once <entry>`**: makes only the next boot start `<entry>`, a kernel version as `zoi system list` and `/usr/lib/modules` name it (`6.12.1-1`), or an entry id (`zoios-6.12.1-1`, or a systemd-boot file such as `zoios-6.12.1-1.conf`; with GRUB and systemd-boot also a snapshot, `zoios-snapshot-3`). The boot after it starts the default again. With GRUB it sets `next_entry` in the GRUB environment file the boot state uses (`ZOI_GRUBENV`; see [Bootloaders and Kernels](#bootloaders-and-kernels)), which the boot that uses it clears; with systemd-boot it runs `bootctl set-oneshot`, and with Limine on UEFI (since Zoi 1.40.0) it sets the EFI variable `LoaderEntryOneShot`. Limine on BIOS has no one-shot entry.
 - **`zoi system boot confirm`**: makes the running kernel the default if it was on trial with Limine (see [Bootloaders and Kernels](#bootloaders-and-kernels)). `zoi-limine-boot-success.service` runs it at boot; since Zoi 1.40.0.
 
 ```sh
 sudo zoi system boot regenerate
 sudo zoi system boot once 6.12.1-1 && sudo reboot
+```
+
+### `zoi system kernel`
+
+Works on the kernels in `/boot` of the running system (or of `--root`). Since Zoi 1.40.0.
+
+- **`zoi system kernel list`**: the kernels, newest first, with the size of their image and initramfs, whether a package has them installed or they are kept from an earlier update, and which one is running.
+- **`zoi system kernel prune <version>`**: removes a kernel kept from an earlier update: its boot entry, then its files and modules. Use it when `/boot` is full. It refuses an installed kernel, the running one, and any while the running kernel is not in `/boot` itself, as no other is known to start the machine then. Needs root.
+
+```sh
+zoi system kernel list
+sudo zoi system kernel prune 6.11.4-1
 ```
 
 ### `zoi system livepatch`
@@ -193,11 +260,13 @@ A package of live patches installs, for each kernel build it covers:
 
 Manage sensitive information like passwords, API keys, and ZoiSEC master keys.
 
-- **`zoi system secret hash <password>`**: Generates a one-way yescrypt hash (`$y$...`) of a password. Use this in your `system.lua` for user passwords. yescrypt is what Arch, Debian and Fedora use for new passwords, and the strongest hash PAM can check at login. `--algorithm argon2` makes an Argon2id hash instead, for programs that check Argon2 themselves; logins cannot use it, because PAM checks passwords with libxcrypt, which has no Argon2.
-- **`zoi system secret encrypt <value>`**: Encrypts a string so only Zoi on this specific machine can decrypt it. It returns a `ZOISEC:v1:...` string.
+`hash`, `encrypt` and `import-key` ask for the secret without showing it, or read it from standard input (`zoi system secret import-key < key.txt`). They do not take it as an argument, which would stay in the shell's history and be visible to other users in the process list.
+
+- **`zoi system secret hash`**: Generates a one-way yescrypt hash (`$y$...`) of a password. Use this in your `system.lua` for user passwords. yescrypt is what Arch, Debian and Fedora use for new passwords, and the strongest hash PAM can check at login. `--algorithm argon2` makes an Argon2id hash instead, for programs that check Argon2 themselves; logins cannot use it, because PAM checks passwords with libxcrypt, which has no Argon2.
+- **`zoi system secret encrypt`**: Encrypts a string so only Zoi on this specific machine, run by the same user, can decrypt it. It returns a `ZOISEC:v1:...` string. Values for `system.lua` need `sudo`, since it is applied by root; values for `home.lua` do not.
 - **`zoi system secret decrypt <ZOISEC>`**: Decrypts a `ZOISEC` string back to plaintext.
 - **`zoi system secret export-key`**: Exports the machine-specific ZoiSEC master key as a base64 string. Use this to make your secrets portable to other machines.
-- **`zoi system secret import-key <key>`**: Imports a base64-encoded ZoiSEC master key.
+- **`zoi system secret import-key`**: Imports a base64-encoded ZoiSEC master key. Another key that was there is kept next to it as `master.key.bak`. Use `sudo` for the key of `system.lua`.
 
 <Callout type="error" title="Security Warning">
   The ZoiSEC master key is the root of trust for all your encrypted secrets.
@@ -210,6 +279,7 @@ Manage sensitive information like passwords, API keys, and ZoiSEC master keys.
 UEFI Secure Boot with the machine owner's keys (see [Secure Boot](#secure-boot)).
 
 - **`zoi system secure-boot status`**: the firmware's state (enabled, disabled, setup mode, or not supported), whether the boot chain is signed and whether that is required, the key, the running LSMs and lockdown, the kernel command line, and each boot file that has to be signed (the bootloader's, the unified kernel images, fwupd's) with its signature: signed, unsigned or missing.
+  Without root it shows what everybody can read, and says which parts need root.
 - **`zoi system secure-boot sign`**: runs the kernel pipeline and signs everything again: the unified kernel images are rebuilt and signed, and the bootloader's files are signed. Use it after enrolling keys on an installed system. Needs root.
 
 ```sh
@@ -226,7 +296,7 @@ sudo zoi system secure-boot sign
 
 **Advanced** opens every choice, like archinstall, and keeps the answers given so far. It is the first question of `zoios-installer` (and is offered again after its review), and a button on every step of the graphical installer, whose summary has **Simple installation** to go back while the disk's layout is one the simple installation has. `--advanced`, or a configuration to start from, skips the simple installation.
 
-The menu lists every choice (keyboard layout, locale, disk layout and encryption, swap, bootloader, Secure Boot, access control (SELinux, AppArmor or none), hostname, root password, users, profile, network, extra packages, time zone, firmware), and nothing is written to a disk until **Install** is confirmed.
+The menu lists every choice (keyboard layout, locale, disk layout and encryption, swap, bootloader, Secure Boot, access control (SELinux, AppArmor or none), hostname, root password, users, profile, network, extra packages, time zone, firmware), and nothing is written to a disk until **Install** is confirmed. Under **User accounts**, choosing a user changes its password, full name, sudo, groups or SSH keys, or removes it.
 
 **Install** checks the machine first (the disk exists, is big enough, and is neither the live medium nor in use; the EFI variables are there for a boot entry), then shows a review of exactly what will happen: the disk erased, every partition with its size, filesystem, encryption and mount point, the bootloader, accounts and software. Erasing a disk is confirmed by typing its name (`sda`, `nvme0n1`), and a 5 second countdown follows that any key cancels. `--silent` prints the review and the checks, stops on a failed check, and counts down too (Ctrl-C stops it). Once installed, a menu offers to reboot, power off, open a shell inside the new system, or exit. Passwords show their strength as they are typed, and a weak one is only taken after asking. On Parlex Linux it is also available as `parlex-installer`, `parlexinstall` and `zoiosinstall`.
 
@@ -234,6 +304,7 @@ The menu lists every choice (keyboard layout, locale, disk layout and encryption
 zoios-installer                 # guided
 zoios-installer --dry-run       # show every step of the installation, change nothing
 zoios-installer --config zoios-install.json --creds zoios-credentials.json --silent
+zoios-installer --config zoios-install.json --creds zoios-credentials.json --check
 zoios-installer --list-disks
 ```
 
@@ -242,6 +313,7 @@ Options:
 - `--config <file|url>` and `--creds <file|url>`: start from a saved configuration and credentials; with `--silent`, install them without asking anything.
 - `--creds-decryption-key <password>`: the password of an encrypted credentials file (else `$ZOIOS_CREDS_DECRYPTION_KEY`, else it is asked for).
 - `--dry-run`: show every step of the installation without changing anything.
+- `--check` (since Zoi 1.40.0): check the `--config` and `--creds`, show the review and what is wrong with them, and exit with 0 when they can be installed, 1 when not. It needs no root and does not look at this machine's disks, so answer files can be checked in CI. `--bios` checks them for a computer that starts with BIOS instead of UEFI.
 - `--advanced`: start with every choice instead of the simple installation, and offer those most installations do not need too. **Advanced** in the installer does the same.
 - `--distro <file>`: the distribution definition to use (see below).
 - `--target <dir>`: where the new system is mounted while installing (default `/mnt`).
@@ -255,19 +327,20 @@ The [`zoios-installer(8)`](/zds/zoidberg/man?page=zoios-installer.8) man page de
 
 What it does (with the default target, `/mnt`):
 
-1. Partitions a whole disk, or (UEFI, GPT) installs beside the systems already on one: into its largest free space, sharing its EFI system partition (with a 1 GiB XBOOTLDR `/boot` when the ESP is small, as Windows makes them), never formatting or moving their partitions (nor resizing them, unless you have [one shrunk](#making-room-beside-other-systems)), and listing their boot loaders in the new boot menu. A whole disk gets a GPT (an EFI system partition, or a BIOS boot partition for GRUB on BIOS, then `/`, and `/home` if separate), optionally as LUKS2 volumes or (with `--advanced`) as LVM logical volumes in the volume group `zoios`, also inside LUKS, across several disks as mdadm RAID1, RAID0 or RAID10 or as btrfs RAID1, optionally with `/home` on a disk of its own, and creates ext4, btrfs (with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`, zstd compression unless turned off, and the [snapshot](#snapshots) policy you choose written to the new system's `/etc/zoi/config.yaml`), XFS or F2FS filesystems. Or you partition by hand: **Partition manually (cfdisk)** says exactly which partitions to make for your machine and choices (ESP or BIOS boot, root, optional home and swap, an XBOOTLDR `/boot` beside a small ESP, and what to leave alone beside another system), runs cfdisk, reads the table again, guesses each partition's use from its type, checks the layout, and lists in the review which partitions are formatted and which are kept (plain filesystems, with optional LUKS on `/`). Or, since Zoi 1.39.0, it installs again over a system of the same distribution and keeps `/home`: the partitions stay, only the system's own btrfs subvolumes are replaced (or `/` is formatted beside a separate `/home` partition), an encrypted disk is opened with its passphrase, and users with a home there get its UID and GID back. Or it uses filesystems you partitioned and mounted at `/mnt` yourself.
+1. Partitions a whole disk, or (UEFI, GPT) installs beside the systems already on one: into its largest free space, sharing its EFI system partition (with a 1 GiB XBOOTLDR `/boot` when the ESP is small, as Windows makes them, or holds another system's kernels), never formatting or moving their partitions (nor resizing them, unless you have [one shrunk](#making-room-beside-other-systems)), and listing their boot loaders in the new boot menu. A whole disk gets a GPT (an EFI system partition, or a BIOS boot partition for GRUB on BIOS, then `/`, and `/home` if separate), optionally as LUKS2 volumes or (with `--advanced`) as LVM logical volumes in the volume group `zoios`, also inside LUKS, across several disks as mdadm RAID1, RAID0 or RAID10 or as btrfs RAID1, optionally with `/home` on a disk of its own, and creates ext4, btrfs (with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`, zstd compression unless turned off, and the [snapshot](#snapshots) policy you choose written to the new system's `/etc/zoi/config.yaml`), XFS or F2FS filesystems. Or you partition by hand: **Partition manually (cfdisk)** says exactly which partitions to make for your machine and choices (ESP or BIOS boot, root, optional home and swap, an XBOOTLDR `/boot` beside a small ESP, and what to leave alone beside another system), runs cfdisk, reads the table again, guesses each partition's use from its type, checks the layout, and lists in the review which partitions are formatted and which are kept (plain filesystems, with optional LUKS on `/`). Or, since Zoi 1.39.0, it installs again over a system of the same distribution and keeps `/home`: the partitions stay, only the system's own btrfs subvolumes are replaced (or `/` is formatted beside a separate `/home` partition), an encrypted disk is opened with its passphrase, and users with a home there get its UID and GID back. Or it uses filesystems you partitioned and mounted at `/mnt` yourself.
 2. Writes the new system's `/etc/zoi/system.lua` from your answers (each user's groups: `wheel` for sudo, and any others you list, such as `video` or `docker`), with `kernel_params` naming the root filesystem (and the LUKS volumes to unlock), and the files packages do not provide: sudoers for `wheel`, zram swap (and `zswap.enabled=0` on the kernel command line, so pages are not compressed twice; or a swap file: `/swapfile`, or on btrfs `/swap/swapfile` in an `@swap` subvolume that snapshots leave out), network files, and the Wi-Fi networks iwd knows on the live system.
 3. Runs `zoi system distro build` into `/mnt`.
-4. With Secure Boot chosen, makes the new system's keys with sbctl (`sbctl create-keys`) and, when the firmware is in setup mode, enrolls them (`sbctl enroll-keys`, with Microsoft's certificates unless turned off).
+4. With Secure Boot chosen, makes the new system's keys with sbctl (`sbctl create-keys`). When the firmware is in setup mode, they are enrolled once the signed bootloader is installed (`sbctl enroll-keys`, with Microsoft's certificates unless turned off). If the firmware refuses them, the installation goes on without Secure Boot and says how to enroll them later.
 5. Generates the initramfs and installs the bootloader from inside the new system (with systemd-boot, optionally booting [unified kernel images](/docs/zds/zoi/guides/system-lua) that Zoi rebuilds on every update): systemd-boot (UEFI; the ESP is `/boot`), GRUB (BIOS, or UEFI with the ESP at `/boot/efi`) or Limine (BIOS or UEFI; `/boot` is a FAT partition: the ESP, or on BIOS a FAT boot partition beside the BIOS boot partition Limine's `bios-install` uses). With Secure Boot everything is signed before it is installed: systemd-boot boots signed unified kernel images, GRUB is built standalone with a menu chainloading them, and Limine's configuration is hashed and enrolled (see [Secure Boot](#secure-boot)). Unless you choose one, the bootloader is the profile's: Parlex Linux's desktop profiles (`plasma`, `gnome`) use Limine since Zoi 1.40.0 (GRUB before), with an encrypted disk too; the other profiles get systemd-boot on UEFI and, on BIOS, GRUB, or Limine when the disk is encrypted, as GRUB cannot read `/boot` inside it.
 6. Seals the LUKS volumes to the TPM2, when chosen: last, because PCR 7 measures the Secure Boot keys. When keys were just enrolled, PCR 7 only measures them from the next boot, so the seal is made at the first boot with Secure Boot on, by `zoios-tpm2-enroll.service` with a one-time key kept on the encrypted root and removed afterwards; until then the passphrase unlocks the disk.
 7. Runs the configuration's `custom_commands`, if any, inside the new system (`--advanced` offers them in the menu). Its `pre_commands` run in the live system before anything is changed.
+8. On btrfs, takes a [snapshot](#snapshots) of the finished system (since Zoi 1.40.0).
 
-The **Secure Boot** step shows the firmware's state. In setup mode (its keys cleared in the firmware settings) it offers to make this machine's keys and enroll them, with Microsoft's (so graphics card option ROMs and Windows keep starting) or without; the system is then verified from the first boot (turn Secure Boot on in the firmware if it does not turn on by itself). With Secure Boot already on with the manufacturer's keys, the installer cannot sign for them: it can still make keys and sign the system, but the system only starts once Secure Boot is turned off, or the firmware is put in setup mode and `sbctl enroll-keys --microsoft` is run in the installed system. **AppArmor** is enforced by default on distributions that package it (the `apparmor` feature), with kernel lockdown when Secure Boot is on.
+The **Secure Boot** step shows the firmware's state. In setup mode (its keys cleared in the firmware settings) it offers to make this machine's keys and enroll them, with Microsoft's (so graphics card option ROMs and Windows keep starting) or without (`sbctl` refuses that, and the system starts with Secure Boot off, when it cannot tell whether an option ROM needs Microsoft's); the system is then verified from the first boot (turn Secure Boot on in the firmware if it does not turn on by itself). With Secure Boot already on with the manufacturer's keys, the installer cannot sign for them: it can still make keys and sign the system, but the system only starts once Secure Boot is turned off, or the firmware is put in setup mode and `sbctl enroll-keys --microsoft` is run in the installed system. **AppArmor** is enforced by default on distributions that package it (the `apparmor` feature), with kernel lockdown when Secure Boot is on.
 
-An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. When the distribution definition declares `tpm2` or `fido2` features, the disk can also be unlocked by the machine's TPM2 (sealed to PCR 7) or a FIDO2 key, enrolled with `systemd-cryptenroll`; the passphrase stays as a fallback. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only, and optionally encrypted with a password: Argon2id and AES-256-GCM, as archinstall offers), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, copied into the new system.
+An encrypted disk needs systemd-boot or Limine, which read `/boot` from an unencrypted FAT partition. When the distribution definition declares `tpm2` or `fido2` features, the disk can also be unlocked by the machine's TPM2 (sealed to PCR 7) or a FIDO2 key, enrolled with `systemd-cryptenroll`; the passphrase stays as a fallback. **Save configuration** writes `zoios-install.json` and `zoios-credentials.json` (password hashes, and the encryption passphrase, readable by root only, and optionally encrypted with a password: Argon2id and AES-256-GCM, as archinstall offers), which `--config` and `--creds` take back, also from URLs. The log is `/var/log/zoios-installer/install.log`, readable by root only and copied into the new system. It has the configuration's own commands by number only, as they may hold a password.
 
-Since Zoi 1.40.0, both installers check the machine when they start: at least 2 GiB of memory, a disk of 9 GiB or more, a network connection (or an [offline package set](#offline-installation)) and, on a laptop, AC power. They say what is missing and never stop for it. When an installation fails, they offer to save a report to a USB drive as `zoios-installer-<seconds>.log`: the installation's log, the kernel's warnings and the list of disks, without passwords.
+Since Zoi 1.40.0, both installers check the machine when they start: at least 2 GiB of memory, a disk of 9 GiB or more, a network connection (or an [offline package set](#offline-installation)) and, on a laptop, AC power. They say what is missing and never stop for it. When an installation fails, they offer to save a report to a USB drive as `zoios-installer-<seconds>.log`: the installation's log, the kernel's warnings and the list of disks. It holds none of the passwords given to the installer, but it can hold what the configuration's own commands print.
 
 With a **recovery key** (since Zoi 1.40.0, off unless you choose it, or
 `"recovery_key": true` in a saved configuration), the last step of the
@@ -294,21 +367,24 @@ Also since Zoi 1.40.0:
 - The kernel can be the hardened one (`"kernel": "linux-hardened"`): Linux with the linux-hardened patches, a little slower. NVIDIA's driver and the ZFS modules then come from it too.
 - With NetworkManager, the networks joined in the live system (Wi-Fi and its passwords) are known to the new one, as with iwd.
 - `--advanced` offers VLANs, bonds and bridges, written as in `dracut.cmdline(7)`: `"links": ["bond=bond0:enp1s0,enp2s0:mode=802.3ad", "vlan=vlan10:bond0", "bridge=br0:vlan10"]`. They become systemd-networkd files or NetworkManager profiles. The interfaces they are made of get no address of their own; a fixed address can name a link as its interface.
-- `--advanced` also offers a `proxy` (`"http://proxy.example.org:3128"`). The installation uses it, and the new system has it in `/etc/environment` (logins) and `/etc/systemd/system.conf.d/50-proxy.conf` (services). It cannot hold a password, as every user can read those files.
-- The first user can be left to whoever starts the computer first (`"first_boot_user": true`), for a computer that is sold or given away, or a disk that is copied. Plasma and GNOME ask for it in their own setup; other profiles ask on the first console, before the login prompt. That user may use sudo. The machine ID is made at the first start too, so copies differ. The passphrase of an encrypted disk stays the one you chose: pass it on, and have it changed with `sudo cryptsetup luksChangeKey`.
+- `--advanced` also offers a `proxy` (`"http://proxy.example.org:3128"`). The installation uses it, also for SSH keys, certificates and the time zone lookup, and the new system has it in `/etc/environment` (logins) and `/etc/systemd/system.conf.d/50-proxy.conf` (services). It cannot hold a password, as every user can read those files.
+- The first user can be left to whoever starts the computer first (`"first_boot_user": true`), for a computer that is sold or given away, or a disk that is copied. Plasma and GNOME ask for it in their own setup; other profiles ask on the first console, before the login prompt, and ask again when the computer was turned off before a password was set. That user may use sudo. The machine ID is made at the first start too, so copies differ. The passphrase of an encrypted disk stays the one you chose: pass it on, and have it changed with `sudo cryptsetup luksChangeKey`.
 - `--advanced` offers to join an Active Directory domain: `"domain": {"name": "ad.example.org", "user": "Administrator", "computer_ou": "OU=Laptops,DC=ad,DC=example,DC=org"}` (`computer_ou` is optional), with the account's password as `domain_password` in the credentials. The domain's users log in as `name@ad.example.org`. When joining fails, the installation goes on and tells you how to join later. FreeIPA domains cannot be joined.
-- RAID4, RAID5 and RAID6 across three or more disks (`"raid": "raid5"`), and with `--advanced` thin LVM volumes (`"lvm": true, "lvm_thin": true`). `/` and `/home` are never larger than their thin pool together, so filling them cannot stop it.
+- RAID4, RAID5 and RAID6 across three or more disks (`"raid": "raid5"`), and with `--advanced` thin LVM volumes (`"lvm": true, "lvm_thin": true`). `/` and `/home` are never larger than their thin pool together, so filling them cannot stop it. GRUB cannot read thin volumes, so they need systemd-boot or Limine.
+- With RAID on UEFI, every disk gets an EFI system partition, and Zoi keeps the others the same as the first ([`esp_copies`](/docs/zds/zoi/guides/system-lua), since Zoi 1.40.0; not with RAID0). When the first disk fails, the computer starts from another. `/boot` is not mounted then: put that disk's EFI system partition in its place in `/etc/fstab` and in `system.lua`'s `filesystems`, and take it out of `esp_copies`, before you update the system. btrfs does not mount a mirror that lacks a disk by itself: do it from a live system, with the mount option `degraded`, and replace the disk there. On BIOS, GRUB and Limine are installed to every disk.
 - `/` can be on ZFS (`"filesystem": "zfs"`) with a distribution that has the `zfs` feature, as Parlex Linux does. The installer makes a pool named `zoios` with the datasets `root`, `home`, `log` (`/var/log`) and `cache` (`/var/cache`), compressed with zstd unless turned off, and mounts them from `/etc/fstab`. Several disks become a mirror (`"raid": "zfs-mirror"`), and encryption is LUKS2 below the pool. The pool is checked every month. Live images do not come with ZFS: the installer first downloads it into the live system, with the modules for the kernel that runs, and stops before changing a disk when the registry no longer has them. For an [offline installation](#offline-installation), add `@extra/zfs` and `@core/linux:zfs` to the package set. ZFS needs systemd-boot or Limine, has no swap file (so no hibernation), and does not go on LVM. Zoi's [snapshots](#snapshots) need btrfs, which stays the default.
-- `/` can be on Stratis (`"filesystem": "stratis"`) with a distribution that has the `stratis` feature, as Parlex Linux does. The installer makes a pool named `zoios` on the partition (or on the LUKS2 volume or the mdadm array in it) with the XFS filesystems `root` and `home`, which take room from the pool as they fill. The initramfs starts the pool that `stratis.rootfs.pool_uuid=` on the kernel command line names, and `stratisd.service` is enabled. As with ZFS, live images do not come with it and the installer downloads it first (for an offline installation, add `@extra/stratisd` and `@extra/stratis-cli` to the package set), and it needs systemd-boot or Limine, has no swap file, and does not go on LVM.
+- `/` can be on Stratis (`"filesystem": "stratis"`) with a distribution that has the `stratis` feature, as Parlex Linux does. The installer makes a pool named `zoios` (`zoios-2` when another disk has one of that name) on the partition (or on the LUKS2 volume or the mdadm array in it) with the XFS filesystems `root` and `home`, which take room from the pool as they fill. The initramfs starts the pool that `stratis.rootfs.pool_uuid=` on the kernel command line names, and `stratisd.service` is enabled. As with ZFS, live images do not come with it and the installer downloads it first (for an offline installation, add `@extra/stratisd` and `@extra/stratis-cli` to the package set), and it needs systemd-boot or Limine, has no swap file, and does not go on LVM.
 - A drive that encrypts itself (TCG OPAL) can do so too, or alone, with `--advanced`: `"opal": "with-software"` or `"only"` beside `"encrypt": true`. The drive locks the system's partitions when it loses power, and LUKS2 keeps the key. The passphrase also becomes the drive's administrator password, which stays the same when you change the passphrase later: `cryptsetup luksErase` asks for it before the partition can be erased. When it is lost, `cryptsetup luksErase --hw-opal-factory-reset /dev/nvme0n1` erases the whole drive with the PSID printed on its label. Drives in mdadm RAID cannot be used this way.
 - A second passphrase can open the encrypted disk (`backup_passphrase` in the credentials, or `--advanced`).
-- A company can keep the recovery keys of its computers: with `"recovery_key_certificate"` (a PEM certificate's path or URL, or `--advanced`), a recovery key is made and left in the new system as `/root/recovery-key.cms`, encrypted for the certificate's owner, with the host name, serial number and volumes it belongs to. It is only shown when `recovery_key` is set too. `custom_commands` run after it is written, so they can send it somewhere. The owner reads it with `openssl cms -decrypt -inform PEM -in recovery-key.cms -inkey private.pem`.
+- A company can keep the recovery keys of its computers: with `"recovery_key_certificate"` (a PEM certificate's path or URL, or `--advanced`), a recovery key is made and left in the new system as `/root/recovery-key.cms`, encrypted for the certificate's owner, with the host name, serial number and volumes it belongs to. It is only shown when `recovery_key` is set too. `custom_commands` run after it is written, so they can send it somewhere. The new system keeps the configuration, commands included, in `/etc/zoios-installer/zoios-install.json`, which only root can read. The owner reads it with `openssl cms -decrypt -inform PEM -in recovery-key.cms -inkey private.pem`.
 - Disks on the network, with `--advanced`: iSCSI and NVMe over TCP, as `"network_disks": ["iscsi://user@10.0.0.5/iqn.2026-01.org.example:disk", "nvme://10.0.0.5/nqn.2026-01.org.example:disk"]`, with the password as `network_disk_password` in the credentials, and `iscsi_initiator` for the name iSCSI servers know the computer by (a new one unless given). They are attached before the disks are listed, and by the new system at every start, in its initramfs when it is on one of them. The computer's firmware then has to start from the disk too, unless `/boot` is on a local one.
 - `error_commands` run in the live system when the installation fails, with `$ZOIOS_ERROR` and `$ZOIOS_LOG`. `log_server` (`logs.lan:514`) also sends the log to another machine as it is written, as unencrypted syslog over TCP. `--advanced` offers both.
 - Root can have SSH keys, with or without a password (`"root_ssh_keys": ["ssh-ed25519 AAAA... root@desk"]`). They only open something when the new system runs the SSH server, which refuses root's password.
 - `/var` and `/srv` can be partitions of their own when you partition by hand. `/var` is always formatted, as it records which packages are installed, and cannot be separate from a btrfs `/`, whose snapshots would leave that record out.
 - The size of zram, and how it compresses (`zstd`, `lz4` or `lzo-rle`): `"zram": {"size_gib": 4, "algorithm": "lz4"}`. Without it, zram takes in half the RAM, at most 8 GiB, with zstd.
 - `"firewall": "ufw"` installs ufw instead of firewalld, with a distribution that has the features `firewalld` and `ufw`, as Parlex Linux does. It refuses every incoming connection, but SSH when the SSH server is enabled. On the desktops firewalld stays installed, turned off.
+- Saved configurations name disks by their link in `/dev/disk/by-id` (since Zoi 1.40.0), which holds the model and serial number: `/dev/sda` can be another disk at the next start. On a computer without that disk nothing is erased, so put its own disk in to use the file there. Any link in `/dev/disk` works, as does a device such as `/dev/nvme0n1`.
+- When an installation stops, `zoios-installer` can go back to the menu with your answers (since Zoi 1.40.0), so you can change one and try again without a restart. In the graphical installer, **Close the disks and go back** leads to the review. The installer first closes what it opened: mounts, encrypted volumes, LVM, RAID arrays and pools. Partitions it added beside other systems are deleted again, but a disk that was erased stays erased. Filesystems you mounted yourself stay mounted.
 - **Save configuration** can write to a USB drive, which it mounts and unmounts itself. It suggests encrypting the credentials there. A drive labelled `ZOIOS-CFG` is found when the installer starts (see [Automatic answers](#automatic-answers)).
 - A distribution can set what passwords should be (`passwords`). The installers still only warn.
 
@@ -319,7 +395,11 @@ Started without `--config`, both installers look for answers (since Zoi 1.40.0):
 1. In the live system's boot options: `zoios.config=<file|url>` and `zoios.creds=<file|url>`. Use `https`, as a configuration can hold commands run as root.
 2. On a volume labelled `ZOIOS-CFG`, such as a USB stick, holding `zoios-install.json` and, if you like, `zoios-credentials.json`. It is only read.
 
-They fill in the menu, and you still confirm the installation. To install without anyone at the machine, also add `zoios.silent` to the boot options: `zoios-installer` then behaves as with `--silent`. A stick alone never starts an installation, so plugging one in cannot erase a disk.
+They fill in the menu, and you still confirm the installation. To install without anyone at the machine, also add `zoios.silent` to the boot options: `zoios-installer` then behaves as with `--silent`. A stick alone never starts an installation, so plugging one in cannot erase a disk. Nobody is asked for the password of an encrypted credentials file with `zoios.silent`, so use one that is not encrypted.
+
+With `"after": "reboot"` or `"after": "poweroff"` in the configuration, the computer restarts or turns off once a silent installation is done. Without it, the new system stays mounted. It cannot be combined with `"recovery_key": true`, as nobody would see the key; `recovery_key_certificate` works.
+
+A setting that does not exist, such as `"encrypted"` for `"encrypt"`, is an error, so a typo never installs something else than you meant. The time zone, locale and keyboard layout are also checked before a disk is changed. A service listed in `services` that cannot be enabled does not stop the installation: it is a warning at the end and in the log. When no package has it, the review and `--check` warn before, if the registries' file lists are available. Services of the distribution itself have to work. A user who may use sudo needs a password in the credentials.
 
 ### Making room beside other systems
 
@@ -333,12 +413,17 @@ Since Zoi 1.40.0. When a disk has too little free space, the installers can shri
 - The installer asks the filesystem's own tool how small it can get, and leaves 10% and 2 GiB more than that. The files stay, as do the partition's start, type, name and PARTUUID.
 - Nothing is changed when Windows is hibernated, which its Fast Startup does at each shutdown, or has errors, or when a Linux on the disk is hibernated, in a swap partition or a swap file. Turn Fast Startup off with `powercfg /h off` as administrator, then shut Windows down.
 - The filesystem is shrunk before its partition. Have a backup, and keep a laptop plugged in: turning the computer off in the middle can damage the files. Windows checks its disk at the next start.
+- When an installation stops after shrinking, start it again with the same settings: a partition that has the new size already is not shrunk again.
 
 Shrinking or not, the installers refuse to go beside:
 
 - a Linux hibernated in a swap partition, which would find the shared EFI system partition changed when it wakes up;
 - another system of the same distribution on that disk, as both would use the same boot files. Replace it, keeping `/home`, or use another disk;
 - with systemd-boot and a small EFI system partition, a system that has an XBOOTLDR `/boot`, the only one systemd-boot looks at. Choose GRUB or Limine.
+
+When you partition by hand and keep an EFI system partition, the installers check the same: they do not replace the Limine, the kernels or the boot files of another Linux on the disk. They also warn about a `/home`, `/var` or `/srv` partition beside an encrypted `/`, as only `/` is encrypted then. A swap partition that is formatted beside an encrypted `/` is encrypted too, since Zoi 1.40.0: `/etc/crypttab` gives it a new random key at each start, so nothing on it can be read after a shutdown. One that is used as it is stays unencrypted, with a warning. Hibernation is not affected, as it uses a swap file.
+
+With a swap file, `/` has to have room for it and 8 GiB more, wherever `/` is.
 
 The partition table as it was before any change is written to the installer's log, `/var/log/zoios-installer/install.log`, in the form `sfdisk` reads.
 
@@ -351,9 +436,9 @@ firmware/            files as in /usr/lib/firmware
 modules/<release>/   modules (.ko, .ko.xz, .ko.zst) for the kernel `uname -r` names
 ```
 
-On a volume labelled `ZOIOS-DRV`, `zoios-installer` finds the folder by itself and asks before loading it. Otherwise name it under **Firmware**, in the configuration (`"drivers": "LABEL=ZOIOS-DRV/laptop"`, or a path) or in the boot options (`zoios.drivers=`). The drivers are loaded before the disks are listed, and copied into the new system, to the `updates` folders the kernel looks in first. Zoi does not rebuild the modules when the kernel is updated, and with Secure Boot on the kernel only loads modules signed with a key it trusts. Drivers run as part of the kernel: only load those you trust.
+On a volume labelled `ZOIOS-DRV`, both installers find the folder by themselves and ask before loading it. Otherwise name it under **Firmware**, in the configuration (`"drivers": "LABEL=ZOIOS-DRV/laptop"`, or a path) or in the boot options (`zoios.drivers=`). The drivers are loaded before the disks are listed, and copied into the new system, to the `updates` folders the kernel looks in first. Zoi does not rebuild the modules when the kernel is updated, and with Secure Boot on the kernel only loads modules signed with a key it trusts. Drivers run as part of the kernel: only load those you trust.
 
-To install with a newer installer than the live system's, make an [offline package set](#offline-installation) with it (`zoi download --deps --for parlex --db <set> zoi zoios-installer zoios-installer-gui`) and start either installer with `--updates LABEL=PARLEX-PKGS/parlex-set`, or the live system with `zoios.updates=`. Zoi verifies the packages as it does for any installation, and the installer starts again as the new one.
+To install with a newer installer than the live system's, make an [offline package set](#offline-installation) with it (`zoi download --deps --for parlex --db <set> zoi zoios-installer zoios-installer-gui`) and start either installer with `--updates LABEL=PARLEX-PKGS/parlex-set`, or the live system with `zoios.updates=`. Zoi verifies the packages as it does for any installation, and the installer starts again as the new one. When that does not work, the graphical installer goes on as it is and says so in its window.
 
 ### Offline installation
 
@@ -409,7 +494,7 @@ parlex-set/
   archives/          the package archives (.zpa) and their .sig files
 ```
 
-**What is trusted.** Nothing on the stick is trusted as such. `--archives` verifies each registry's snapshot (or its Git clone's signed head) against the keys this machine trusts it by (for Zoidberg, the ones built into Zoi), checks that the index was built from that snapshot, and copies both into a working database; only keys whose fingerprints the registry is trusted by are imported from `keys/`. Each archive is then verified by its signature as an online install verifies it. The index's archive details (sizes, checksums, detected dependencies) come from the set, as they come from the registry's servers online. A registry the installing machine has not configured is trusted with the keys the set recorded for it, with a warning.
+**What is trusted.** Nothing on the stick is trusted as such. `--archives` verifies each registry's snapshot (or its Git clone's signed head) against the keys this machine trusts it by (for Zoidberg, the ones built into Zoi), checks that the set's index was built from that snapshot, and unpacks the snapshot (or checks out the signed commit) into a working database, where the index is made again from it; only keys whose fingerprints the registry is trusted by are imported from `keys/`. Each archive is then verified by its signature as an online install verifies it. The index's archive details (files, sizes, checksums, detected dependencies) come from the set, as they come from the registry's servers online. A registry with authorities is refused when the set has it as a plain directory. A registry the installing machine has not configured is trusted with the keys the set recorded for it, with a warning.
 
 **Limits.** A set is for the platform it was made on (`linux-amd64`). Packages without a pre-built archive cannot be installed offline, and `zoi download` says so. A folder of archives without a database works too, with the installing machine's own synced registries.
 
@@ -417,9 +502,17 @@ parlex-set/
 
 Parlex Linux's desktop live images also have `zoios-installer-gui`, **Install Parlex Linux** in the application menu. It asks what `zoios-installer` asks and installs the same way, with the same library, laid out like Anaconda and Calamares: a sidebar of stages (Welcome, Configure, Review, Install, Finish) with the live system's keyboard layout, network and power, and a summary of every choice as tiles, grouped as Localization, Software, System and User settings. Tiles still needed are marked **Required**, and **Review** stays disabled until none is; each tile opens a page whose changes are kept with **Done** and dropped with **Cancel**. The Welcome page chooses the theme: **Dark** (the default), **Light** (since Zoi 1.40.0) or **Night**, which is pure black, for OLED screens.
 
-The review lists everything the installation does, with a **Change** link per section, the machine's checks, and for a disk that is erased a box where its name must be typed. **Install** then counts down 5 seconds (**Cancel** stops it), the installation shows its stages, overall progress and log, and afterwards it offers to reboot, power off, open a shell in the new system, or stay in the live system. Partitioning by hand opens `cfdisk` in a terminal window and reads the partition table again. **Save configuration** writes the same `zoios-install.json` and `zoios-credentials.json` as the text installer.
+The review lists everything the installation does, with a **Change** link per section, the machine's checks, and for a disk that is erased a box where its name must be typed. **Install** then counts down 5 seconds (**Cancel**, or any key but Enter and Tab, stops it), the installation shows its stages, overall progress and log, and afterwards it offers to reboot, power off, open a shell in the new system, or stay in the live system. Partitioning by hand opens `cfdisk` in a terminal window and reads the partition table again. **Save configuration** writes the same `zoios-install.json` and `zoios-credentials.json` as the text installer.
 
-Since Zoi 1.40.0, **User creation** takes each user's SSH keys (`gh:NAME`, `gl:NAME`, a URL, a file or a key), a **Before installing** page follows Welcome when the machine lacks something, and **Save the log** appears when the installation stops.
+Since Zoi 1.40.0, **User accounts** (**User creation** before) takes each user's SSH keys (`gh:NAME`, `gl:NAME`, a URL, a file or a key), a **Before installing** page follows Welcome when the machine lacks something, and **Save the log** appears when the installation stops.
+
+Also since Zoi 1.40.0:
+
+- The window cannot be closed while the installation runs or the disks of a stopped one are being closed, nor before a recovery key it shows is marked as kept. Before the installation, closing it asks first.
+- Everything can be reached with the keyboard: Tab, Enter or Space, the arrow keys in the lists of languages and regions, and Escape to close a dialog. An eye beside each password shows what was typed.
+- The keyboard layout chosen is also set in the live desktop (KDE Plasma, GNOME and X11). A dry run leaves the layout alone.
+- **Look for disks again** lists disks plugged in later. Drivers on a `ZOIOS-DRV` volume are offered on the Welcome page and beside the disks.
+- When a saved configuration cannot be read, the window says why and offers to try again or to start without the answers.
 
 It runs as root: the desktop entry starts it with `zoios-installer-gui-launch`, which uses `sudo` when that needs no password and otherwise `pkexec` (asking through the desktop's password prompt). It takes the text installer's options except `--silent` and `--list-disks`:
 
@@ -579,6 +672,15 @@ finds; Discover looks for them itself); `sudo systemctl disable --now zoi-update
 or `["zoi-update-notice.timer"] = { enable = false }` in `services({...})`,
 turns it off.
 
+The Software Center (`zoi-software-center`) has a timer of its own for each
+user since Zoi 1.40.0, `zoi-software-center-notify.timer`. It syncs the user's
+registries once a day and sends a desktop notification when there are updates
+the user was not told of yet, security fixes first. It is off on Parlex Linux,
+as Discover and GNOME Software notify there. **Tell me about updates** in the
+Software Center's settings, or `systemctl --user enable --now
+zoi-software-center-notify.timer`, turns it on. It does nothing while
+`zoi-update-notice.timer` is enabled, and the settings do not show it then.
+
 ### Offline updates
 
 A desktop can install updates at the next boot instead of on the running
@@ -589,27 +691,36 @@ through `zoid`'s PackageKit interface:
    runs `zoi update --all --download-only`, which downloads and verifies every
    update's archives into the cache and changes nothing, and records what it
    prepared (`/var/lib/zoi/offline-update.json`, and PackageKit's
-   `/var/lib/PackageKit/prepared-update`).
+   `/var/lib/PackageKit/prepared-update`). The registries are copied to
+   `/var/lib/zoi/offline-registries` first, and the updates resolved with the
+   copy.
 2. **Trigger.** "Restart & Update" calls `org.freedesktop.PackageKit.Offline`'s
    `Trigger("reboot")` (or `"power-off"`), which creates the `/system-update`
    link and reboots.
 3. **Install.** systemd boots into `system-update.target`
    ([systemd.offline-updates(7)](https://www.freedesktop.org/software/systemd/man/systemd.offline-updates.html)),
    where `zoi-offline-update.service` runs `zoid offline-update`: it removes the
-   trigger first (a failed update is not retried at every boot), runs `zoi
---offline update` over the cached archives, with Plymouth's update screen
-   showing the progress, records the result for the desktop to show, and
-   reboots or powers off.
+   trigger first (a failed update is not retried at every boot), checks that
+   every archive is still in the cache and the one it was, runs `zoi
+--offline update` over them with the copied registries, with Plymouth's
+   update screen showing the progress, records the result for the desktop to
+   show, and reboots or powers off.
 
-Updating packages live (or installing any) drops a prepared update, as it was
-worked out against what was installed then. zoid answers PackageKit's
-offline-update calls (get prepared, trigger, cancel, status) as on other
-distributions, so the software centres and any PackageKit client can drive
-it; Zoidberg doesn't package `pkcon` itself.
+A `zoi sync` after the update was prepared does not change it: it installs the
+versions that were downloaded, and newer ones are offered again afterwards. When
+an archive is gone (`zoi cache clear`) or is another build by then, nothing is
+installed: the computer starts as usual, the desktop shows why, and `journalctl
+-u zoi-offline-update` has the details. Updating packages live through `zoid`
+(or installing any) drops a prepared update, as it was worked out against what
+was installed then.
+
+zoid answers PackageKit's offline-update calls (get prepared, trigger, cancel,
+status) as on other distributions, so the software centres and any PackageKit
+client can drive it; Zoidberg doesn't package `pkcon` itself.
 
 ## Snapshots
 
-When `/` is a btrfs subvolume and a snapshots subvolume is mounted at `/.snapshots` (as `zoios-installer` lays out btrfs: `@` at `/`, `@home`, `@log`, `@cache`, and `@snapshots` at `/.snapshots`), ZoiOS snapshots `/` before it changes the system, like snapper does with zypper:
+When `/` is a btrfs subvolume and a snapshots subvolume is mounted at `/.snapshots` (as [`zoios-installer` lays out btrfs](#btrfs-subvolumes)), ZoiOS snapshots `/` before it changes the system, like snapper does with zypper:
 
 - before `zoi system apply` and `zoi system rollback` (the snapshot is recorded in the generation);
 - before system-scope `zoi install`, `zoi update` and `zoi uninstall`, one per command, as the `snapshots` setting of `/etc/zoi/config.yaml` asks.
@@ -621,13 +732,69 @@ When `/` is a btrfs subvolume and a snapshots subvolume is mounted at `/.snapsho
 | `apply-only`         | apply and rollbacks                                |
 | `off`                | nothing (`zoi system snapshot create` still works) |
 
-A snapshot is a read-only `/.snapshots/<n>/snapshot` with its record in `/.snapshots/<n>/info.json`: what it was taken before, the generation and transactions that followed, and the newest installed kernel. Only `/` is in it: `/home`, `/var/log`, `/var/cache` are their own subvolumes, and `/boot` is the EFI partition (with GRUB, `/boot` is in `/` and the EFI partition is at `/boot/efi`). The module trees of the previous kernels Zoi keeps are in `/usr/lib/modules`, so a snapshot can boot them too. The package database, generations and `/etc` are in `/`, so they roll back with it. As many snapshots are kept as generations ([`system_generations_limit`](/docs/zds/zoi/config)); the oldest unpinned ones are deleted, never the one the system runs from.
+A snapshot is a read-only `/.snapshots/<n>/snapshot` with its record in `/.snapshots/<n>/info.json`: what it was taken before, the generation and transactions that followed, and the newest installed kernel. Only `/` is in it: `/home`, `/var/log`, `/var/cache` and [others](#btrfs-subvolumes) are their own subvolumes, and `/boot` is the EFI partition (with GRUB, `/boot` is in `/` and the EFI partition is at `/boot/efi`). The module trees of the previous kernels Zoi keeps are in `/usr/lib/modules`, so a snapshot can boot them too. The package database, generations and `/etc` are in `/`, so they roll back with it. An update needs more space while a snapshot is kept, as the files it replaces stay in it; Zoi checks this before it starts.
+
+**How many are kept.** The oldest are deleted when a new one is taken, each sort by its own limit:
+
+| Snapshots                                                                                                 | How many are kept                                      | For free space |
+| --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | -------------- |
+| from before other changes                                                                                 | [`system_generations_limit`](/docs/zds/zoi/config) (4) | go first       |
+| `important`: from before a change of a kernel, firmware, dracut, a bootloader, systemd, glibc or D-Bus \* | [`snapshots_keep_important`](/docs/zds/zoi/config) (4) | go next        |
+| `manual`: made with `zoi system snapshot create`, and the installer's                                     | all (since Zoi 1.40.0)                                 | go last        |
+| `pinned`, and the one the system runs from                                                                | all                                                    | stay           |
+
+\* Since Zoi 1.40.0. Snapshots taken before that count as other ones.
+
+While less of the disk is free than [`snapshots_min_free`](/docs/zds/zoi/config) says (10 %), more are deleted, down to the last two. A deleted snapshot's number is not used again.
+
+**After the installation.** Since Zoi 1.40.0, `zoios-installer` ends with a snapshot of the new system, "after installation", unless the snapshots are turned `off`. It is a manual one: delete it when you do not need it, or pin it to keep it for good. `zoi system snapshot diff <n> /etc` then shows what changed in `/etc` since. Its boot entry appears after the first start, and goes like every snapshot's once its kernel is no longer [kept](/docs/zds/zoi/config); the files in it can still be compared and restored.
+
+**What a rollback takes back.** Everything in `/` that is not a [subvolume of its own](#btrfs-subvolumes): besides the system also `/var/lib`, with the databases and Docker's containers there, and on systems installed before Zoi 1.40.0 also `/root`, `/srv`, Podman's containers and libvirt's disk images. What they stored since the snapshot is then only in the snapshot of the replaced root. [Give such data its own subvolume](#btrfs-subvolumes), or keep it in `/home`. Subvolumes inside `/`, as systemd makes for `/var/lib/machines`, are in no snapshot: a rollback moves them to the restored root as they are. Until the reboot they are mounted where they were in the running system, so what uses them goes on.
+
+SELinux labels are part of a snapshot, and Zoi never changes them. The installer mounts `/.snapshots` with `nosuid,nodev` (since Zoi 1.40.0), so that an old set-user-ID program in one, such as a `sudo` with a hole that is fixed since, gives nobody root's rights.
 
 Nothing is snapshotted on another filesystem, without `/.snapshots`, or while Zoi works on another root (`--root`, `zoi system distro build`).
 
 **Booting a snapshot.** Each kept snapshot gets a boot entry, listed after the kernels so a kernel stays the default: `zoios-snapshot-<n>.conf` for systemd-boot, a "snapshots" submenu in GRUB, a directory named after the system ("Parlex Linux snapshots") in Limine. It boots the kernel the snapshot was taken with (while that kernel is still installed) with `rootflags=subvol=@snapshots/<n>/snapshot ro`, so a system broken by an update can be started as it was. The snapshot is read-only: to keep it, roll back to it.
 
-**Rolling back.** `zoi system snapshot rollback <n>` (or `zoi system rollback <id> --snapshot`) snapshots the current `/`, mounts the top-level subvolume, renames `@` to `@.zoi-old-<m>` and puts a writable snapshot of `<n>` in its place as `@`; when the filesystem boots its default subvolume rather than `subvol=@`, the new `@` becomes the default. It takes effect at the next boot; the old root is deleted later, once the system runs from the new one. Choose the snapshot's kernel at the next boot if a newer one is the default and the snapshot's modules are for the older one.
+**Rolling back.** `zoi system snapshot rollback <n>` (or `zoi system rollback <id> --snapshot`) works from the running system and from a booted snapshot. It snapshots the root a normal boot would start (`@`), makes a writable snapshot of `<n>`, and exchanges the two in one step, so there is always a root to boot. When a step fails, nothing has changed. The replaced root is called `@.zoi-old-<m>`, and is deleted after the reboot. When the filesystem boots its default subvolume rather than `subvol=@`, the new `@` becomes the default. To undo a rollback, roll back to snapshot `<m>`, also before the reboot.
+
+**When the restored system does not start**, choose snapshot `<m>` in the boot menu and run `zoi system snapshot rollback` there: that brings the replaced root back. Its entry is written and checked before the two roots are exchanged, and its kernels are kept in `/boot`. The kernels in the menu are those whose modules are in the restored root, the newest being the default. If the menu cannot be written, or would not have that entry, nothing is changed (with `--force` a missing entry is only reported). A replaced root that has no kernel to start with gets no entry. At the first boot, zoid writes the restored system's boot files again. If the power goes during a rollback, the system starts with the old root or the restored one, and zoid writes the boot files of the one that started; `sudo zoi doctor` reports when that was not done.
+
+Where the boot menu can only start unified kernel images (systemd-boot and GRUB under [Secure Boot](#secure-boot)), snapshot `<m>` gets one of its own, `EFI/Linux/zoi-snapshot-<m>.efi`, signed like the others. It needs room for one more image on the EFI system partition. Only the last rollback's is kept.
+
+### btrfs subvolumes
+
+On btrfs, `zoios-installer` makes these, all at the top of the filesystem. Those marked with \* are made since Zoi 1.40.0; older systems keep the layout they have.
+
+| Subvolume        | Mounted at                | A rollback | Replacing the system, keeping `/home` |
+| ---------------- | ------------------------- | ---------- | ------------------------------------- |
+| `@`              | `/`                       | reverts it | makes a new one                       |
+| `@home`          | `/home`                   | leaves it  | keeps it                              |
+| `@log`           | `/var/log`                | leaves it  | makes a new one                       |
+| `@cache`         | `/var/cache`              | leaves it  | makes a new one                       |
+| `@snapshots`     | `/.snapshots`             | leaves it  | makes a new one                       |
+| `@swap`          | `/swap`, for a swap file  | leaves it  | makes a new one                       |
+| `@srv` \*        | `/srv`                    | leaves it  | keeps it                              |
+| `@roothome` \*   | `/root`                   | leaves it  | makes a new one                       |
+| `@machines` \*   | `/var/lib/machines`       | leaves it  | keeps it                              |
+| `@containers` \* | `/var/lib/containers`     | leaves it  | keeps it                              |
+| `@libvirt` \*    | `/var/lib/libvirt/images` | leaves it  | keeps it                              |
+
+`/srv` or `/home` on a partition of its own gets no subvolume. To leave another directory out of snapshots, such as a database's or `/var/lib/docker` (with `/var/lib/containerd`), stop what uses it, then as root, with `/dev/mapper/root` and the names replaced by yours:
+
+```bash
+mount -o subvolid=5 /dev/mapper/root /mnt
+btrfs subvolume create /mnt/@postgres
+cp -a --reflink=always /var/lib/postgres/. /mnt/@postgres/
+chown --reference=/var/lib/postgres /mnt/@postgres
+chmod --reference=/var/lib/postgres /mnt/@postgres
+umount /mnt
+mv /var/lib/postgres /var/lib/postgres.old
+mkdir /var/lib/postgres
+```
+
+Then mount it with `subvol=@postgres` in `/etc/fstab`, or in the `filesystems` of `system.lua` when that declares them, and delete `/var/lib/postgres.old` once it works. A rollback to a snapshot from before that brings the old directory back; the subvolume stays, unmounted. With SELinux, run `restorecon -R` on the directory after mounting it.
 
 ## Bootloaders and Kernels
 
@@ -635,17 +802,53 @@ A machine only boots if something tells the bootloader about the new kernel.
 ZoiOS runs that pipeline automatically, after any transaction that touched kernel
 paths or what goes into an initramfs (dracut and its configuration, firmware,
 `/etc/vconsole.conf`, `/etc/locale.conf`, Plymouth's themes and its chosen
-theme in `plymouthd.defaults` or `/etc/plymouth/plymouthd.conf`):
+theme in `plymouthd.defaults` or `/etc/plymouth/plymouthd.conf`), or the source
+of a DKMS module:
 
+- Rebuild the kernel module dependency index with `depmod`.
+- Build the [DKMS modules](#modules-built-with-dkms) that are missing or out of
+  date.
 - Copy a kernel image shipped in its module tree (`/usr/lib/modules/<version>/vmlinuz`)
   to `/boot/vmlinuz-<package>`.
-- Rebuild the kernel module dependency index with `depmod`.
 - Regenerate the initramfs with whichever generator is installed: `dracut`,
-  `mkinitcpio` or `booster`.
+  `mkinitcpio` or `booster`, unless it is up to date.
 - Write one boot entry per kernel, so several are selectable at the next boot
   (or one signed unified kernel image per kernel, under Secure Boot).
 - Sign the boot chain for UEFI Secure Boot, when there is a key or the firmware
   enforces it (see [Secure Boot](#secure-boot)).
+- Read the boot menu back and check that it starts what it lists.
+
+Since Zoi 1.40.0 each file is written beside the old one and replaces it once it
+is complete, and nothing is deleted before the new boot menu is there. When a
+step fails, what was there stays and the command reports an error: a kernel
+whose initramfs could not be built is left out of the menu, and if the signing
+key is missing or `/etc/zoi/system.lua` cannot be read, the boot files are not
+touched at all.
+
+**What is not built again.** Since Zoi 1.40.0 the running system keeps an
+initramfs when nothing it is made from has changed: every file in `/etc` and
+`/usr` (except documentation, headers and the modules of other kernels), the
+files the configuration of the initramfs tool names, the kernel command line, the
+mounted disks, the swap and the PCI devices. When some of it cannot be told, as
+with configuration that runs a command, the initramfs is always built. A unified
+kernel image is kept when its kernel, initramfs, command line, key, os-release,
+stub and `ukify` have not changed, and is always built when there is a
+`ukify.conf`. The records are in `/var/lib/zoi/initramfs` and `/var/lib/zoi/uki`.
+`zoi system boot regenerate` and `zoi system secure-boot sign` build everything.
+
+**The check of the menu.** Since Zoi 1.40.0 the pipeline ends by reading the menu
+as the bootloader will. At least one kernel must be listed, and the files of each
+entry must be on the partition the bootloader reads and not be empty. GRUB's
+`grub.cfg` must have every entry. For a signed Limine the hash of every file must
+be the one in `limine.conf`, and that file the one enrolled into Limine. A kernel
+that would not start makes the command fail like any other
+[failed boot step](#updates); a snapshot that would not, or a missing signature
+while Secure Boot is not enforced, is a warning. `sudo zoi doctor` does the same
+check. When a kernel would not start, the
+[copies of the ESP](/docs/zds/zoi/guides/system-lua) are left as they are.
+
+On another distribution than ZoiOS, only `depmod` runs, for the module trees the
+transaction changed: that system's own tools make its boot files.
 
 This pipeline is the one place the initramfs is built. System-scope
 [transaction hooks](/docs/zds/zoi/guides/transaction-hooks) get
@@ -653,7 +856,8 @@ This pipeline is the one place the initramfs is built. System-scope
 rather than building every initramfs a second time.
 
 The bootloader is taken from `bootloader.type` in `system.lua`, or detected from
-the filesystem when unset:
+the filesystem when unset (GRUB when there is a `grub.cfg` and systemd-boot
+itself is not on the ESP, as both use `/boot/loader/entries`):
 
 | Type           | Notes                                                                                                                                                                                                                                                                                                                                                          |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -679,7 +883,9 @@ unified kernel image) is named with a boot counter, `zoios-<version>+3.conf`
 `bootloader({...})`, 0 turning it off). systemd-boot counts down each boot that
 does not reach `boot-complete.target`; when `systemd-bless-boot` marks a good
 boot the counter goes (`zoios-<version>.conf`), and an entry that used up its
-tries is sorted last, so the `zoios-*` default boots the previous kernel. Zoi
+tries is sorted last, so the `zoios-[0-9]*` default boots the previous kernel,
+or the newest one when none has tries left; a snapshot is never started by
+itself (until Zoi 1.40.0 the newest could be, once no kernel had tries left). Zoi
 keeps an entry's name, counter included, while its content is unchanged. With
 GRUB, as Fedora does it, the boot state is a GRUB environment file
 (`boot_success`, `boot_indeterminate`, `menu_auto_hide`): its own `grubenv` where
@@ -716,7 +922,8 @@ an option you set there replaces the theme's. A theme is a directory
 `/usr/share/limine/themes/<name>/` with a `theme.conf` holding [Limine's global
 options](https://codeberg.org/Limine/Limine/src/branch/trunk/CONFIG.md), whose
 `wallpaper` and `term_font` name files in that directory; Zoi copies them beside
-`limine.conf` (into `theme/`), with their hash when the boot chain is signed. The
+`limine.conf` (into `theme/`, with a hash of their content in the name, so the old menu keeps its
+own until the new one is written), with their hash when the boot chain is signed. The
 theme is `theme` in `bootloader({...})`, else the first one installed. Other
 systems found by the installer are after `# --- Other systems (yours to change)
 ---`, at the end, and are not written again.
@@ -746,19 +953,62 @@ sudo "${ZOI_GRUB_EDITENV:-grub-editenv}" "$ZOI_GRUBENV" set next_entry=zoios-6.1
   the old kernel, its image and initramfs are copied to
   `/boot/zoi-retained/<version>/`, beside the other kernels where the bootloader
   reads them (the ESP or XBOOTLDR partition when `/boot` is one), and its module
-  tree is kept in `/var/lib/zoi/kernels` and put back at
-  `/usr/lib/modules/<version>` (marked `.zoi-retained`) once the upgrade is
-  done, so the kernel finds its modules from the first moment it boots. Each
-  one gets its own boot entry. Selecting an earlier kernel at the next boot is
+  tree is copied to `/var/lib/zoi/kernels`. The modules stay in
+  `/usr/lib/modules/<version>` during the upgrade, and the copy completes them
+  (marked `.zoi-retained`) once it is done, so the kernel finds its modules
+  whenever it boots. Each one gets its own boot entry. If the boot menu could
+  not be written afterwards (an error in `system.lua`, a missing signing key),
+  the kernel is not updated. Selecting an earlier kernel at the next boot is
   all that is needed to recover.
 
-How many are kept is controlled by the [`kernel_retention`](/docs/zds/zoi/config) setting, and defaults to three. A pruned kernel's files, restored module tree and boot entry go with it.
+How many are kept is controlled by the [`kernel_retention`](/docs/zds/zoi/config) setting, and defaults to three. A pruned kernel's files, restored module tree and boot entry go with it. The running kernel is never pruned, even when that keeps one more.
+
+Since Zoi 1.40.0 the boot menu starts these copies from before the upgrade removes anything, so a power loss in the middle of it leaves a kernel that starts. The upgrade first checks that `/boot` and the EFI system partition have room for the copies and the new kernel, and stops before changing anything when they do not. [`zoi system kernel prune`](#zoi-system-kernel) makes room.
 
 </Callout>
 
 All of this happens inside the system being changed: building into another root
 (`zoi system distro build`, or `--root`) finds, writes and runs the bootloader
 of that root, never the host's.
+
+### Modules built with DKMS
+
+Since Zoi 1.40.0. A package can install the source of a kernel module in
+`/usr/src/<name>-<version>/` with a `dkms.conf`, as `nouveau-dkms` does. The kernel
+pipeline then has `dkms` build it for every installed kernel, before the initramfs
+is made. It needs `dkms` and the headers of each kernel (`@core/linux:headers` for
+`@core/linux`); a kernel without them is skipped with a warning.
+
+- A module is built when it is missing, and again when its source, the kernel, its
+  headers, the signing key or `/etc/dkms` changed. Only the newest installed
+  version of a module is used. One without `AUTOINSTALL="yes"` in its `dkms.conf`
+  is not built, and none is with the file `/etc/dkms/no-autoinstall`.
+- The modules are installed in `/usr/lib/modules/<version>/updates/dkms`, which
+  is searched before the kernel's own modules. Those stay in place.
+- When a build or its installation fails, Zoi warns, names the log
+  (`/var/lib/dkms/<name>/<version>/build/make.log`) and goes on: the kernel keeps
+  the version built before, else its own module. It is tried again at the next
+  kernel pipeline or with `sudo zoi system boot regenerate`.
+- Removing the package removes the modules it built from every kernel, also
+  those kept from earlier updates. An update leaves the kept kernels as they
+  are.
+- When the [boot chain is signed](#secure-boot), the modules are signed with the same
+  key, or with `mok_signing_key` and `mok_certificate` when `/etc/dkms/framework.conf`
+  sets them.
+
+**With Secure Boot.** A kernel that is locked down (`lockdown=integrity`, which is on
+whenever Secure Boot is, or `module.sig_enforce=1`) only loads modules signed with
+a key it trusts, and Linux does not trust the keys in the firmware's `db` for that.
+There Zoi leaves the module out, with a warning, and the kernel uses its own. It
+is used when:
+
+- the kernel is built to accept those keys (`CONFIG_MODULE_SIG_PLATFORM_KEYRING=y`);
+- `/etc/dkms/framework.conf` names a key which you have made the kernel trust; or
+- lockdown is turned off with `security({ lockdown = "off" })`, which also lets
+  root load any other module.
+
+On another distribution than ZoiOS, Zoi does not build modules: its own `dkms` hooks
+do.
 
 ### Secure Boot
 
@@ -779,19 +1029,30 @@ step the firmware starts:
   with its menu inside the signed image, because GRUB verifies no configuration
   it reads from disk. The menu chainloads the signed unified kernel images on
   the ESP, so the firmware verifies them, and the image has no `linux` command.
-  It is built again whenever the kernels change.
+  It is built again whenever the kernels, the key or GRUB itself change. Only this
+  system's GRUB (`EFI/<ID>/`, or the default loader when it is Zoi's) is replaced,
+  not that of another system on the same ESP.
 - **Limine** boots the kernel and initramfs itself, so every path in
   `limine.conf` carries its BLAKE2B hash, the file's own hash is enrolled into
   Limine's `BOOTX64.EFI` (`limine enroll-config`), and that is signed, each time
-  the file changes.
+  the file changes. Since Zoi 1.40.0, before an initramfs is built again, the
+  kernel is copied to `/boot/zoi-retained/<version>/` and the menu starts the copy
+  until the new menu is enrolled, so a failure in between leaves one that
+  starts. `/boot` needs room for the copies; without it nothing is changed and the
+  command fails.
 - **fwupd**'s EFI application is signed into `fwupd<arch>.efi.signed`.
+
+After making new keys, `zoi system secure-boot sign` signs with them everything
+Zoi signed before. Files signed by their vendor stay as they are.
 
 Whether to sign follows the firmware: with a key present everything is signed,
 and when the firmware enforces Secure Boot signing is required, so a missing key
 or a failed signature fails the command instead of leaving a system that does
 not start. Kernel lockdown (`lockdown=integrity`) is on whenever Secure Boot is
-([`security({...})`](/docs/zds/zoi/guides/system-lua)). Snapshot boot entries
-start a separate kernel and initramfs, so they do not boot under Secure Boot.
+([`security({...})`](/docs/zds/zoi/guides/system-lua)). With systemd-boot and
+GRUB, snapshot boot entries start a separate kernel and initramfs, so they do not
+boot under Secure Boot, except the one that undoes the last
+[rollback](#snapshots), which is a signed image.
 `zoi system secure-boot status` shows what is signed.
 
 ## Users and Groups
@@ -829,11 +1090,12 @@ The behaviour worth knowing:
 - **Existing UIDs are preserved.** Changing a UID underneath a populated home directory would orphan every file in it.
 - **Home directories come from `/etc/skel`** and are created mode `0700`.
 - **An account with no `password_hash` is locked**, not passwordless. It cannot be logged into with a password, but root `su` and SSH key login still work, which is what you want when the key material arrives later.
-- **`ZOISEC:` values are decrypted automatically**, so an encrypted secret can be used directly as `password_hash`.
+- **`password_hash` is the first password.** It is set again only when its value in `system.lua` changes, so a password changed with `passwd` stays (since Zoi 1.40.0).
+- **`ZOISEC:` values are decrypted automatically**, so an encrypted hash can be used directly as `password_hash`. `zoi system distro build` uses the key of the machine it runs on; import that key in the built system (`sudo zoi system secret import-key`) so it can apply the file itself.
 - **Missing group references warn rather than fail**, so one typo does not abort an apply.
 - **A new user gets a private group** named after it (as `useradd -U` does), with the GID equal to its UID when that is free, unless a group with its name exists.
 - **A declared `gid` is used for a new group**; it is an error if another group has it. An existing group keeps its GID (a different declared one is a warning).
-- **Users and groups Zoi created and that leave `system.lua` are removed**: their entries in the account databases and their group memberships go, but a user's home directory is kept. Accounts Zoi did not create are never removed.
+- **Users and groups Zoi created and that leave `system.lua` are removed**: their entries in the account databases and their group memberships go, but a user's home directory is kept. A group taken out of a user's `groups` is left, and a removed `ssh_keys` entry no longer logs in, whoever created the account. Accounts Zoi did not create are never removed.
 
 Accounts the base packages ship (`root`, `nobody`, and so on) are left alone.
 `system.lua` is the source of truth for whether a group _exists_, not for every

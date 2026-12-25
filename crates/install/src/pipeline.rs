@@ -16,9 +16,15 @@
 //! what was installed.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use anyhow::anyhow;
+pub use zoi_core::process::{
+    install_started, note_install_started, request_stop, reset_stop,
+    stop_requested
+};
+use zoi_core::progress::Code;
 
 /// Where a package is prepared (downloaded and verified, or built).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +50,10 @@ pub enum Gate {
     /// `verify` step passed: the system is not changed before everything
     /// was verified (system scope). Installs then follow the dependency
     /// order without barriers.
-    VerifyFirst
+    VerifyFirst,
+    /// Nothing is installed at all: the `install` step only takes what was
+    /// prepared, for a later pipeline. Being asked to stop ends Zoi at once.
+    PrepareOnly
 }
 
 impl Gate {
@@ -95,6 +104,7 @@ pub fn failures_to_error(failures: Vec<Failure>) -> anyhow::Error {
         Some(id) => format!("{id}: {:#}", failure.error),
         None => format!("{:#}", failure.error)
     };
+    let code = Code::of(&first.error);
     let rest: Vec<String> = failures.map(|f| describe(&f)).collect();
     if rest.is_empty() {
         return match first.id {
@@ -102,7 +112,11 @@ pub fn failures_to_error(failures: Vec<Failure>) -> anyhow::Error {
             None => first.error
         };
     }
-    anyhow!("{}\n  {}", describe(&first), rest.join("\n  "))
+    let error = anyhow!("{}\n  {}", describe(&first), rest.join("\n  "));
+    match code {
+        Some(code) => code.mark(error),
+        None => error
+    }
 }
 
 /// How many threads the pipeline runs.
@@ -323,6 +337,19 @@ fn start<P>(state: &mut State<P>, index: usize, work: Work<P>) -> Work<P> {
     work
 }
 
+/// Runs `step`, turning a panic in it into an error: the other threads wait
+/// for the step to end, and would wait forever.
+fn caught<T>(step: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    catch_unwind(AssertUnwindSafe(step)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<&str>()
+            .map(ToString::to_string)
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown reason".to_string());
+        Err(anyhow!("Zoi crashed while working on it: {reason}"))
+    })
+}
+
 /// Runs the pipeline over `tasks` and returns how many packages it
 /// installed, or every failure.
 ///
@@ -374,7 +401,7 @@ where
     let state = Mutex::new(State {
         status: tasks.iter().map(|_| Status::Pending).collect(),
         active: 0,
-        gate_open: gate == Gate::Overlap,
+        gate_open: gate != Gate::VerifyFirst,
         failures: Vec::new()
     });
     let changed = Condvar::new();
@@ -389,6 +416,16 @@ where
                 let mut guard =
                     state.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
+                    if stop_requested()
+                        && guard.failures.is_empty()
+                        && !Plan::all_installed(&guard)
+                    {
+                        guard.failures.push(Failure {
+                            id: None,
+                            error: Code::Cancelled.mark(anyhow!("interrupted"))
+                        });
+                        changed.notify_all();
+                    }
                     match plan.next_work(&mut guard, worker) {
                         Work::Wait => {
                             guard = changed
@@ -402,7 +439,7 @@ where
             let (index, outcome) = match work {
                 Work::Exit | Work::Wait => break,
                 Work::Prepare(index) => {
-                    let outcome = prepare(plan.id(index));
+                    let outcome = caught(|| prepare(plan.id(index)));
                     let mut guard =
                         state.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.active -= 1;
@@ -420,11 +457,15 @@ where
                     continue;
                 }
                 Work::Install(index, prepared) => {
-                    (index, install(plan.id(index), prepared))
+                    if gate != Gate::PrepareOnly {
+                        note_install_started();
+                    }
+                    (index, caught(|| install(plan.id(index), prepared)))
                 }
                 Work::PrepareAndInstall(index) => {
+                    note_install_started();
                     let id = plan.id(index);
-                    (index, prepare(id).and_then(|p| install(id, p)))
+                    (index, caught(|| prepare(id).and_then(|p| install(id, p))))
                 }
             };
             let mut guard =
@@ -506,7 +547,7 @@ fn open_gate_when_prepared<P, Verify>(
             _ => return
         }
     }
-    match verify(&prepared) {
+    match caught(|| verify(&prepared)) {
         Ok(()) => state.gate_open = true,
         Err(error) => state.failures.push(Failure { id: None, error })
     }
@@ -533,6 +574,32 @@ mod tests {
         downloads: 2,
         jobs: 2
     };
+
+    /// A package whose install panics fails like any other; the others do
+    /// not wait for it forever.
+    #[test]
+    fn a_panic_is_a_failure() {
+        let tasks = [
+            task("a", &[], Lane::Download),
+            task("b", &["a"], Lane::Download)
+        ];
+        let failures = run(
+            &tasks,
+            Gate::Overlap,
+            WORKERS,
+            |id| Ok(id.to_string()),
+            |_| Ok(()),
+            |id, _| {
+                assert_ne!(id, "a", "broken package");
+                Ok(())
+            }
+        )
+        .expect_err("a panicked");
+        assert_eq!(failures.len(), 1);
+        let failure = failures.first().expect("one failure");
+        assert_eq!(failure.id.as_deref(), Some("a"));
+        assert!(failure.error.to_string().contains("broken package"));
+    }
 
     /// Runs `tasks` with a prepare step that sleeps `delay(id)` and logs
     /// `prepared <id>` / `installed <id>`; `fail_on` fails that step.

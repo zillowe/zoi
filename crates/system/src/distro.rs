@@ -65,6 +65,9 @@ pub fn install_system_lua(
         return Ok(());
     };
     let path = target.join("etc/zoi/system.lua");
+    if !dry_run {
+        crate::apply::make_private(&path)?;
+    }
     if fs::read_to_string(&path).is_ok_and(|existing| existing == *source) {
         return Ok(());
     }
@@ -72,11 +75,8 @@ pub fn install_system_lua(
         println!("  {} Would write {}", "[DRY-RUN]".dimmed(), path.display());
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, source)?;
-    Ok(())
+    // For root only: it holds password hashes.
+    zoi_core::atomic::write(&path, source, 0o600)
 }
 
 /// Resolves the temporary marker once the packages are installed.

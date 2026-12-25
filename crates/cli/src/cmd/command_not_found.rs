@@ -270,6 +270,17 @@ fn confirm(question: &str) -> bool {
     answer.trim().to_ascii_lowercase().starts_with('y')
 }
 
+/// The command just installed. The shell's handler marks its own call to Zoi
+/// with a variable; a shell started by the command (`tmux`) must not see it,
+/// or its handler would stay off.
+fn installed_command(command: &str, args: &[String]) -> Command {
+    let mut installed = Command::new(command);
+    installed
+        .args(args)
+        .env_remove("ZOI_COMMAND_NOT_FOUND_RUNNING");
+    installed
+}
+
 /// Installs `spec` with this Zoi (which asks for root itself when the
 /// package installs system-wide), then runs `command` with `args` (unless
 /// `no_run`). Returns the exit status to leave with.
@@ -292,7 +303,7 @@ fn install_and_run(
         eprintln!("Run '{command}' again.");
         return 0;
     }
-    match Command::new(command).args(args).status() {
+    match installed_command(command, args).status() {
         Ok(status) => super::shell::exit_code_of(status),
         Err(_) => NOT_FOUND
     }
@@ -388,5 +399,19 @@ fn handle(shell: &str, command: &str, args: &[String], no_run: bool) -> i32 {
             report(message, &lines);
             NOT_FOUND
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::installed_command;
+
+    /// The handler works in a shell started by the installed command.
+    #[test]
+    fn the_handler_mark_is_not_passed_on() {
+        let command = installed_command("tmux", &[]);
+        assert!(command.get_envs().any(|(key, value)| {
+            key == "ZOI_COMMAND_NOT_FOUND_RUNNING" && value.is_none()
+        }));
     }
 }

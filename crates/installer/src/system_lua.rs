@@ -195,7 +195,7 @@ pub fn packages(
     // The SSH server a profile or the user enables.
     if services(config, distro, layout, extras)
         .iter()
-        .any(|unit| unit == "sshd.service")
+        .any(|unit| matches!(unit.as_str(), "sshd.service" | "sshd"))
     {
         add_all(&mut list, distro.feature("ssh"));
     }
@@ -272,6 +272,26 @@ pub fn services(
         add_all(&mut list, [config.firewall.unit().to_string()]);
     }
     list
+}
+
+/// The services of the new system that only the user asked for: the profile
+/// and the other choices do not bring them.
+#[must_use]
+pub fn added_services(
+    config: &InstallConfig,
+    distro: &Distro,
+    layout: &Layout,
+    extras: &Extras
+) -> Vec<String> {
+    let without = InstallConfig {
+        services: Vec::new(),
+        ..config.clone()
+    };
+    let own = services(&without, distro, layout, extras);
+    services(config, distro, layout, extras)
+        .into_iter()
+        .filter(|unit| !own.contains(unit))
+        .collect()
 }
 
 /// The supplementary groups of `user`: `wheel` when it may use sudo, then
@@ -365,6 +385,15 @@ pub fn render(
         }
         if let Some(xbootldr) = &layout.xbootldr {
             let _ = writeln!(lua, "\txbootldr_dir = {},", lua_string(xbootldr));
+        }
+        if !layout.esp_copies.is_empty() {
+            let copies: Vec<String> = layout
+                .esp_copies
+                .iter()
+                .map(|copy| lua_string(&copy.reference))
+                .collect();
+            let _ =
+                writeln!(lua, "\tesp_copies = {{ {} }},", copies.join(", "));
         }
         if let Some(timeout) = boot.timeout {
             let _ = writeln!(lua, "\ttimeout = {timeout},");
@@ -537,6 +566,10 @@ mod tests {
         let mut layout = layout();
         layout.esp = Some("/efi".to_string());
         layout.xbootldr = Some("/boot".to_string());
+        layout.esp_copies = vec![crate::disk::EspCopy {
+            device: "/dev/vdb1".to_string(),
+            reference: "UUID=ABCD-1234".to_string()
+        }];
         let lua = render(
             &config,
             &Credentials::default(),
@@ -551,6 +584,7 @@ mod tests {
         let boot = read.bootloader.expect("bootloader");
         assert_eq!(boot.efi_dir.as_deref(), Some("/efi"));
         assert_eq!(boot.xbootldr_dir.as_deref(), Some("/boot"));
+        assert_eq!(boot.esp_copies, ["UUID=ABCD-1234"]);
     }
 
     /// The `dns` Zoi reads from the `system.lua` of `config`.
@@ -652,6 +686,39 @@ mod tests {
                 "{}",
                 profile.name
             );
+        }
+    }
+
+    #[test]
+    fn only_services_nothing_else_brings_are_the_user_s() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "server");
+        let added = |config: &InstallConfig| {
+            added_services(config, &distro, &layout(), &Extras::default())
+        };
+        assert_eq!(added(&config), Vec::<String>::new());
+        config.services =
+            vec!["sshd.service".to_string(), "mine.service".to_string()];
+        assert_eq!(added(&config), ["mine.service"], "a server has sshd");
+        config.choose_profile(&distro, "minimal");
+        assert_eq!(added(&config), ["sshd.service", "mine.service"]);
+    }
+
+    /// A unit's name may leave out `.service`.
+    #[test]
+    fn an_ssh_server_brings_its_package_however_it_is_named() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "minimal");
+        let has_it = |config: &InstallConfig| {
+            packages(config, &distro, &layout(), &Extras::default())
+                .contains(&"@core/openssh".to_string())
+        };
+        assert!(!has_it(&config));
+        for unit in ["sshd", "sshd.service"] {
+            config.services = vec![unit.to_string()];
+            assert!(has_it(&config), "{unit}");
         }
     }
 

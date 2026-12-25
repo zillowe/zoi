@@ -2,11 +2,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use zoi::pkg::lint::{CHECKS, Level, elf_findings, lint};
+#[cfg(target_os = "linux")]
+use zoi::pkg::lint::elf_findings;
+use zoi::pkg::lint::{
+    CHECKS, Level, elf_findings_with, lint, lint_recipe, prerelease_spelling
+};
 use zoi::pkg::types::{
     MappedFile, PoolFileEntry, PooledZpaManifest, Scope, ScopeMapping,
-    SubPackageMapping
+    StripMode, SubPackageMapping
 };
+
+mod common;
 
 /// A file mapped to `dest` with `hash` and `mode`.
 fn file(dest: &str, hash: &str, mode: u32) -> MappedFile {
@@ -16,7 +22,8 @@ fn file(dest: &str, hash: &str, mode: u32) -> MappedFile {
         mode,
         mtime: None,
         owner: None,
-        group: None
+        group: None,
+        capabilities: None
     }
 }
 
@@ -74,6 +81,71 @@ fn found(
         .iter()
         .map(|f| (f.check, f.sub_package.clone(), f.path.clone()))
         .collect()
+}
+
+#[test]
+fn a_version_before_a_release_is_older_when_written_as_suggested() {
+    use std::cmp::Ordering;
+
+    use zoi_core::version::vercmp;
+
+    for (version, release, better) in [
+        ("1.0.0-rc1", "1.0.0", "1.0.0~rc1"),
+        ("1.0.0-RC.1", "1.0.0", "1.0.0~RC.1"),
+        ("0.9rc5", "0.9", "0.9~rc5"),
+        ("2.0_beta2", "2.0", "2.0~beta2"),
+        ("6.04.pre3.r3.g05ac953c", "6.04", "6.04~pre3.r3.g05ac953c")
+    ] {
+        assert_eq!(vercmp(version, release), Ordering::Greater, "{version}");
+        assert_eq!(prerelease_spelling(version).as_deref(), Some(better));
+        assert_eq!(vercmp(better, release), Ordering::Less, "{better}");
+    }
+    for fine in [
+        "1.0.0",
+        "1.0.0~rc1",
+        "1.0~beta-rc1",
+        "9.9p2",
+        "1.1.1w",
+        "2.57r",
+        "1.2-rcs3",
+        "rc-1",
+        "2026-12-07",
+        "1.0+git20260101",
+        ""
+    ] {
+        assert_eq!(prerelease_spelling(fine), None, "{fine}");
+    }
+}
+
+#[test]
+fn a_recipe_is_warned_about_its_versions() {
+    let _ctx = common::TestContextGuard::acquire();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let recipe = dir.path().join("tool.pkg.lua");
+    std::fs::write(
+        &recipe,
+        r#"
+metadata({
+  name = "tool", repo = "community",
+  versions = { stable = "1.0.0", beta = "1.1.0-beta2" },
+  description = "test", license = "MIT",
+  maintainer = { name = "x", email = "x@example.org" },
+  types = { "pre-compiled" }
+})
+"#
+    )
+    .expect("recipe");
+    let findings =
+        lint_recipe(&recipe, &HashSet::<String>::new()).expect("lint");
+    let [finding] = findings.as_slice() else {
+        panic!("one finding: {findings:?}");
+    };
+    assert_eq!(finding.check, "version-prerelease");
+    assert_eq!(finding.level, Level::Warning);
+    assert!(finding.message.contains("1.1.0~beta2"), "{finding}");
+
+    let waived = HashSet::from(["version-prerelease".to_string()]);
+    assert_eq!(lint_recipe(&recipe, &waived).expect("lint"), Vec::new());
 }
 
 #[test]
@@ -201,4 +273,58 @@ fn findings_of_a_duplicated_mapping_are_reported_once() {
         writable.first().map(|f| f.sub_package.as_str()),
         Some("main")
     );
+}
+
+/// An x86-64 ELF file of type `e_type` with an empty section called `name`.
+fn elf_with_section(e_type: u16, name: &str) -> Vec<u8> {
+    /// A section header for `size` bytes at `offset`.
+    fn section(name: u32, kind: u32, offset: u64, size: u64) -> Vec<u8> {
+        let mut header = Vec::new();
+        header.extend_from_slice(&name.to_le_bytes());
+        header.extend_from_slice(&kind.to_le_bytes());
+        header.extend_from_slice(&[0; 16]); // flags, address
+        header.extend_from_slice(&offset.to_le_bytes());
+        header.extend_from_slice(&size.to_le_bytes());
+        header.extend_from_slice(&[0; 24]); // link, info, align, entry size
+        header
+    }
+
+    let names = format!("\0{name}\0.shstrtab\0").into_bytes();
+    let names_size = names.len() as u64;
+    let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+    elf.resize(16, 0);
+    elf.extend_from_slice(&e_type.to_le_bytes());
+    elf.extend_from_slice(&62u16.to_le_bytes()); // x86-64
+    elf.extend_from_slice(&1u32.to_le_bytes());
+    elf.extend_from_slice(&[0; 16]); // entry, program headers
+    elf.extend_from_slice(&(64 + names_size).to_le_bytes());
+    elf.extend_from_slice(&[0; 4]); // flags
+    for field in [64u16, 56, 0, 64, 3, 2] {
+        elf.extend_from_slice(&field.to_le_bytes());
+    }
+    elf.extend_from_slice(&names);
+    elf.extend(section(0, 0, 0, 0));
+    elf.extend(section(1, 1, 64, 0));
+    let shstrtab = u32::try_from(name.len() + 2).expect("short name");
+    elf.extend(section(shstrtab, 3, 64, names_size));
+    elf
+}
+
+/// Symbol tables the build keeps on purpose are not reported.
+#[test]
+fn kept_symbol_tables_are_not_findings() {
+    const OBJECT: u16 = 1;
+    const LIBRARY: u16 = 3;
+    let unstripped = |e_type, section: &str, strip| {
+        elf_findings_with(&elf_with_section(e_type, section), false, strip)
+            .iter()
+            .any(|(check, _)| *check == "elf-unstripped")
+    };
+    assert!(unstripped(LIBRARY, ".symtab", StripMode::Full));
+    assert!(!unstripped(LIBRARY, ".symtab", StripMode::Debug));
+    // An object file (or kernel module) is useless without its symbols.
+    assert!(!unstripped(OBJECT, ".symtab", StripMode::Full));
+    for e_type in [OBJECT, LIBRARY] {
+        assert!(unstripped(e_type, ".debug_info", StripMode::Debug));
+    }
 }

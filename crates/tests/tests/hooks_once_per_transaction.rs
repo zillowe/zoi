@@ -48,10 +48,22 @@ fn targets(operation: &str, files: &[&str], packages: &[&str]) -> HookTargets {
 
 /// A hook command recording its standard input, path count and operations
 /// in `$HOOK_OUT`, and one line per run in `$HOOK_RUNS`.
-const RECORDING_HOOK: &str = "cat >> \"$HOOK_OUT\"; echo \
-                              \"count=$ZOI_HOOK_PATH_COUNT \
-                              ops=$ZOI_HOOK_OPERATIONS when=$ZOI_HOOK_WHEN\" \
-                              >> \"$HOOK_OUT\"; echo run >> \"$HOOK_RUNS\"";
+const RECORDING_HOOK: &str = if cfg!(windows) {
+    "$input | Add-Content $env:HOOK_OUT; Add-Content $env:HOOK_OUT \
+     \"count=$env:ZOI_HOOK_PATH_COUNT ops=$env:ZOI_HOOK_OPERATIONS \
+     when=$env:ZOI_HOOK_WHEN\"; Add-Content $env:HOOK_RUNS run"
+} else {
+    "cat >> \"$HOOK_OUT\"; echo \"count=$ZOI_HOOK_PATH_COUNT \
+     ops=$ZOI_HOOK_OPERATIONS when=$ZOI_HOOK_WHEN\" >> \"$HOOK_OUT\"; echo run \
+     >> \"$HOOK_RUNS\""
+};
+
+/// What the hook wrote to `path`, with the line breaks of Unix.
+fn written(path: &Path) -> String {
+    fs::read_to_string(path)
+        .expect("hook output")
+        .replace("\r\n", "\n")
+}
 
 /// Points `$HOOK_OUT` and `$HOOK_RUNS` into `dir` and returns their paths.
 fn record_into(
@@ -211,7 +223,7 @@ fn a_hook_triggered_by_many_packages_runs_once_with_all_their_paths() {
 
     assert_eq!(runs(&runs_file), 1, "one run for the whole transaction");
     assert_eq!(
-        fs::read_to_string(&out).expect("hook output"),
+        written(&out),
         "/usr/share/zoi-hook-test/one/index.theme\n/usr/share/zoi-hook-test/\
          three/index.theme\n/usr/share/zoi-hook-test/two/index.theme\ncount=3 \
          ops=install upgrade when=PostTransaction\n"
@@ -273,8 +285,12 @@ fn a_hook_that_does_not_read_a_large_input_does_not_hang() {
     let files: Vec<String> = (0..20_000)
         .map(|i| format!("${{usrroot}}/usr/share/zoi-hook-test/t/{i:08}.png"))
         .collect();
-    let hook =
-        icon_hook("echo run >> \"$HOOK_RUNS\"", HookWhen::PostTransaction, &[]);
+    let exec = if cfg!(windows) {
+        "Add-Content $env:HOOK_RUNS run"
+    } else {
+        "echo run >> \"$HOOK_RUNS\""
+    };
+    let hook = icon_hook(exec, HookWhen::PostTransaction, &[]);
     run_matching_hooks(
         std::slice::from_ref(&hook),
         HookWhen::PostTransaction,
@@ -459,7 +475,7 @@ fn a_batch_runs_the_hooks_of_several_transactions_once() {
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(runs(&runs_file), 1, "once for both transactions");
     assert_eq!(
-        fs::read_to_string(&out).expect("hook output"),
+        written(&out),
         concat!(
             "/usr/share/zoi-hook-test/one.png\n",
             "/usr/share/zoi-hook-test/two.png\n",

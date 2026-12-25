@@ -1,0 +1,277 @@
+//! The log file of a package transaction.
+//!
+//! One JSON line per [`Event`], added at the end and synced: recording an
+//! operation costs the same however many came before it. Reading the log
+//! plays the events back into a [`Transaction`]. A last line cut short by a
+//! crash is ignored when reading and removed by the next write; what it was
+//! about to record had not been confirmed to anyone.
+
+use std::fs;
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+
+use crate::types::{PendingOperation, Transaction, TransactionOperation};
+
+/// The extension of a transaction log file (`<transaction id>.jsonl`).
+pub const EXTENSION: &str = "jsonl";
+
+/// One line of a transaction log.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Event {
+    /// The transaction began. Always the first line.
+    Begin {
+        /// The transaction's id.
+        id: String,
+        /// When it began.
+        start_time: String,
+        /// The directory it began in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>
+    },
+    /// The package operations in progress changed to these.
+    Pending(Vec<PendingOperation>),
+    /// A package operation finished.
+    Operation {
+        /// What was done.
+        operation: TransactionOperation,
+        /// The operations still in progress.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending: Vec<PendingOperation>
+    },
+    /// Whether all packages are in place (see [`Transaction::in_place`]).
+    InPlace(bool),
+    /// Steps after the packages failed.
+    FailedSteps(Vec<String>)
+}
+
+impl Event {
+    /// Applies this event to `transaction`.
+    pub fn apply(self, transaction: &mut Transaction) {
+        match self {
+            Self::Begin {
+                id,
+                start_time,
+                directory
+            } => {
+                transaction.id = id;
+                transaction.start_time = start_time;
+                transaction.directory = directory;
+            }
+            Self::Pending(pending) => transaction.pending = pending,
+            Self::Operation { operation, pending } => {
+                transaction.operations.push(operation);
+                transaction.pending = pending;
+            }
+            Self::InPlace(in_place) => transaction.in_place = in_place,
+            Self::FailedSteps(steps) => {
+                for step in steps {
+                    if !transaction.failed_steps.contains(&step) {
+                        transaction.failed_steps.push(step);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `event` as a line of the log.
+fn line(event: &Event) -> Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// Adds `event` to the log of `transaction` at `path` and syncs it. The
+/// first event creates the file.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be written; it is left as it was.
+pub fn append(
+    path: &Path,
+    transaction: &Transaction,
+    event: &Event
+) -> Result<()> {
+    let begin = || {
+        line(&Event::Begin {
+            id: transaction.id.clone(),
+            start_time: transaction.start_time.clone(),
+            directory: transaction.directory.clone()
+        })
+    };
+    let mut data = line(event)?;
+    let opened = fs::OpenOptions::new().read(true).write(true).open(path);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut content = begin()?;
+            content.append(&mut data);
+            return crate::atomic::replace(path, content, 0o644);
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to open {}", path.display()));
+        }
+    };
+    let end = complete_length(&mut file)?;
+    if end == 0 {
+        let mut content = begin()?;
+        content.append(&mut data);
+        data = content;
+    }
+    file.set_len(end)?;
+    file.seek(SeekFrom::Start(end))?;
+    if let Err(e) = file.write_all(&data).and_then(|()| file.sync_data()) {
+        // A full disk: do not leave half a line for the next event to follow.
+        let _ = file.set_len(end);
+        return Err(e)
+            .with_context(|| format!("Failed to write {}", path.display()));
+    }
+    Ok(())
+}
+
+/// The length of the complete lines in `file`: all of it, unless a crash
+/// cut its last line short.
+fn complete_length(file: &mut fs::File) -> Result<u64> {
+    let length = file.metadata()?.len();
+    if length == 0 {
+        return Ok(0);
+    }
+    let mut last = [0_u8; 1];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    if last == *b"\n" {
+        return Ok(length);
+    }
+    let mut content = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_end(&mut content)?;
+    Ok(content
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline as u64 + 1))
+}
+
+/// Reads the transaction logged at `path`.
+///
+/// # Errors
+///
+/// Returns an error if the log cannot be read, or a line other than the
+/// last is damaged.
+pub fn read(path: &Path) -> Result<Transaction> {
+    let content = fs::read(path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    parse(&content)
+        .with_context(|| format!("Failed to read {}", path.display()))
+}
+
+/// Plays back the events in `content`.
+fn parse(content: &[u8]) -> Result<Transaction> {
+    let mut transaction = Transaction {
+        id: String::new(),
+        start_time: String::new(),
+        directory: None,
+        operations: Vec::new(),
+        pending: Vec::new(),
+        in_place: false,
+        failed_steps: Vec::new()
+    };
+    let mut lines = content
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .peekable();
+    while let Some(line) = lines.next() {
+        match serde_json::from_slice::<Event>(line) {
+            Ok(event) => event.apply(&mut transaction),
+            Err(_) if lines.peek().is_none() => {}
+            Err(e) => return Err(e.into())
+        }
+    }
+    if transaction.id.is_empty() {
+        return Err(anyhow!("it does not say which transaction it is of"));
+    }
+    Ok(transaction)
+}
+
+/// Writing, reading and repairing a log.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A transaction with nothing recorded yet.
+    fn transaction() -> Transaction {
+        Transaction {
+            id: "id".to_string(),
+            start_time: "now".to_string(),
+            directory: None,
+            operations: Vec::new(),
+            pending: Vec::new(),
+            in_place: false,
+            failed_steps: Vec::new()
+        }
+    }
+
+    /// The event that `label` is being installed.
+    fn installing(label: &str) -> Event {
+        Event::Pending(vec![PendingOperation {
+            action: "install".to_string(),
+            label: label.to_string(),
+            store_dir: String::new(),
+            sub_package: None,
+            previous: None,
+            removed: None
+        }])
+    }
+
+    /// What the log at `path` says is being installed.
+    fn pending(path: &Path) -> Vec<String> {
+        read(path)
+            .expect("read")
+            .pending
+            .into_iter()
+            .map(|p| p.label)
+            .collect()
+    }
+
+    #[test]
+    fn events_are_added_without_rewriting_the_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log.jsonl");
+        append(&path, &transaction(), &installing("a")).expect("append");
+        let before = fs::read(&path).expect("read");
+        append(&path, &transaction(), &installing("b")).expect("append");
+        let after = fs::read(&path).expect("read");
+        assert!(after.starts_with(&before));
+        assert_eq!(pending(&path), ["b"]);
+        assert_eq!(read(&path).expect("read").id, "id");
+    }
+
+    #[test]
+    fn a_torn_last_line_is_ignored_and_then_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log.jsonl");
+        append(&path, &transaction(), &installing("a")).expect("append");
+        let mut content = fs::read(&path).expect("read");
+        content.extend_from_slice(b"{\"pending\":[{\"act");
+        fs::write(&path, &content).expect("tear");
+        assert_eq!(pending(&path), ["a"]);
+        append(&path, &transaction(), &installing("b")).expect("append");
+        assert_eq!(pending(&path), ["b"]);
+    }
+
+    #[test]
+    fn damage_before_the_last_line_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log.jsonl");
+        append(&path, &transaction(), &installing("a")).expect("append");
+        let mut content = fs::read(&path).expect("read");
+        content.extend_from_slice(b"garbage\n");
+        fs::write(&path, &content).expect("damage");
+        append(&path, &transaction(), &installing("b")).expect("append");
+        assert!(read(&path).is_err());
+    }
+}

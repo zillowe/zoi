@@ -163,6 +163,15 @@ pub fn debug_file_rel(build_id: &str) -> PathBuf {
         .join(format!("{file}.debug"))
 }
 
+/// How the recorded path of the debug file for `build_id` ends, on every
+/// platform: `/.build-id/xx/yyyy.debug`.
+#[must_use]
+pub fn debug_file_suffix(build_id: &str) -> String {
+    let rel = debug_file_rel(build_id);
+    let rel = zoi_core::utils::with_forward_slashes(&rel.to_string_lossy());
+    format!("/{rel}")
+}
+
 /// The cache fetched debug files go to (`~/.cache/zoi/debuginfo`), laid out
 /// as a gdb `debug-file-directory`.
 ///
@@ -224,10 +233,10 @@ pub fn find_owners(build_id: &str) -> Result<Vec<DebugOwner>> {
         .map(|r| r.handle.clone())
         .collect();
     registries.dedup();
-    let suffix = format!("/{}", debug_file_rel(build_id).to_string_lossy());
+    let file = debug_file_suffix(build_id);
     let mut owners =
         zoi_sync::index::search_file_lists(&registries, false, |registry| {
-            zoi_db::find_files_ending_with(registry, &suffix)
+            zoi_db::find_build_id_files(registry, &file)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|file| DebugOwner {
@@ -362,7 +371,7 @@ pub fn extract_debug_file(
     build_id: &str,
     dest: &Path
 ) -> Result<()> {
-    let suffix = format!("/{}", debug_file_rel(build_id).to_string_lossy());
+    let suffix = debug_file_suffix(build_id);
     let manifest = zoi_package::delta::read_manifest(archive)?;
     let digest = manifest
         .mappings
@@ -413,7 +422,7 @@ pub fn extract_debug_file(
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644))?;
         }
-        tmp.persist(dest).map_err(|e| e.error)?;
+        zoi_core::atomic::persist(tmp.into_temp_path(), dest)?;
         return Ok(());
     }
     bail!(

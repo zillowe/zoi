@@ -1,6 +1,28 @@
 use mlua::{self, Lua, LuaSerdeExt, Table, Value};
 use serde::Deserialize;
 use zoi_core::utils;
+
+/// Marks a Lua state whose script may not use the network
+/// ([`crate::functions::LuaEnvMode::Index`]).
+pub(crate) struct NoNetwork;
+
+/// Refuses network access in a Lua state marked with [`NoNetwork`].
+///
+/// # Errors
+///
+/// Returns an error if the script may not use the network.
+pub(super) fn check_network(lua: &Lua) -> Result<(), mlua::Error> {
+    if lua.app_data_ref::<NoNetwork>().is_none() {
+        return Ok(());
+    }
+    Err(mlua::Error::RuntimeError(
+        "a recipe cannot use the network while its registry is indexed. Write \
+         the value into the recipe, or fetch it in a lifecycle function such \
+         as prepare()."
+            .to_string()
+    ))
+}
+
 /// Exposes HTTP and Git-forge utilities to the Lua environment.
 ///
 /// These functions enable dynamic package definitions by allowing them to:
@@ -19,8 +41,9 @@ use zoi_core::utils;
 pub fn add_fetch_util(lua: &Lua) -> Result<(), mlua::Error> {
     let fetch_table = lua.create_table()?;
 
-    let fetch_fn =
-        lua.create_function(|_, url: String| -> Result<String, mlua::Error> {
+    let fetch_fn = lua.create_function(
+        |lua, url: String| -> Result<String, mlua::Error> {
+            check_network(lua)?;
             let client = utils::get_http_client()
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
             let response = client
@@ -40,7 +63,8 @@ pub fn add_fetch_util(lua: &Lua) -> Result<(), mlua::Error> {
                 .text()
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
             Ok(text)
-        })?;
+        }
+    )?;
     fetch_table.set("url", fetch_fn)?;
 
     let utils_table: Table = lua.globals().get("UTILS")?;
@@ -177,6 +201,7 @@ pub fn add_git_fetch_util(lua: &Lua) -> Result<(), mlua::Error> {
                         _ => unreachable!()
                     };
 
+                    check_network(lua)?;
                     let json = fetch_json(&url)?;
 
                     let result = match (provider, what) {

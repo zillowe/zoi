@@ -201,6 +201,7 @@ pub fn parse_lua_package_for_platform(
         return Ok(package);
     }
     let (package, trace) = evaluate_lua_package(
+        functions::LuaEnvMode::Metadata,
         file_path,
         &lua_code,
         platform,
@@ -219,10 +220,31 @@ pub fn parse_lua_package_for_platform(
     Ok(package)
 }
 
-/// Evaluates the recipe at `file_path` for `platform` (never reusing a kept
-/// evaluation) and returns the package with what the evaluation read from
-/// the host ([`EvalTrace::host_keys`] tells whether the result holds on
-/// other hosts). The evaluation is kept for later runs when it can be.
+/// Parses the recipe at `file_path` as [`parse_lua_package`] does, but without
+/// network access: for reading through recipes nobody asked for, as when a
+/// registry is indexed. One that fetches something fails.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or evaluated.
+pub fn parse_lua_package_for_index(file_path: &str) -> Result<types::Package> {
+    let platform = utils::get_platform()?;
+    let lua_code = fs::read_to_string(file_path)?;
+    // An evaluation that used the network is never kept.
+    if let Some(package) =
+        crate::eval_cache::lookup(file_path, &platform, None, None, &lua_code)
+    {
+        return Ok(package);
+    }
+    parse_lua_package_traced(file_path, &platform, None, None, true)
+        .map(|(package, _)| package)
+}
+
+/// Evaluates the recipe at `file_path` for `platform` without network access
+/// (never reusing a kept evaluation) and returns the package with what the
+/// evaluation read from the host ([`EvalTrace::host_keys`] tells whether the
+/// result holds on other hosts). The evaluation is kept for later runs when it
+/// can be.
 ///
 /// # Errors
 ///
@@ -236,6 +258,7 @@ pub fn parse_lua_package_traced(
 ) -> Result<(types::Package, EvalTrace)> {
     let lua_code = fs::read_to_string(file_path)?;
     let (package, trace) = evaluate_lua_package(
+        functions::LuaEnvMode::Index,
         file_path,
         &lua_code,
         platform,
@@ -266,6 +289,7 @@ fn parse_lua_package_from_file_for_platform(
 ) -> Result<types::Package> {
     let lua_code = fs::read_to_string(file_path)?;
     evaluate_lua_package(
+        functions::LuaEnvMode::Metadata,
         file_path,
         &lua_code,
         platform,
@@ -280,6 +304,7 @@ fn parse_lua_package_from_file_for_platform(
 /// platform: sets up the metadata environment, executes the script and
 /// extracts the package it describes, with what it read from the host.
 fn evaluate_lua_package(
+    mode: functions::LuaEnvMode,
     file_path: &str,
     lua_code: &str,
     platform: &str,
@@ -288,6 +313,8 @@ fn evaluate_lua_package(
     quiet: bool
 ) -> Result<(types::Package, EvalTrace)> {
     let lua = Lua::new();
+    crate::limits::limit_evaluation(&lua)
+        .map_err(|e| anyhow!("Failed to set up Lua: {e}"))?;
 
     // Parsing only reads metadata. Package scripts are evaluated without any
     // API that runs commands or writes to the host; lifecycle functions are
@@ -295,7 +322,7 @@ fn evaluate_lua_package(
     // environment.
     functions::setup_lua_environment_with_mode(
         &lua,
-        functions::LuaEnvMode::Metadata,
+        mode,
         platform,
         version_override,
         Some(file_path),
@@ -315,6 +342,8 @@ fn evaluate_lua_package(
     let chunk_name = file_path.to_string();
     lua.load(lua_code)
         .set_name(format!("@{chunk_name}"))
+        // Never compiled code, which Luau runs unchecked.
+        .set_mode(mlua::chunk::ChunkMode::Text)
         .exec()
         .map_err(|e| {
             use colored::Colorize;

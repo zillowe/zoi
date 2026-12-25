@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use napled::ThemeMode;
 use serde_json::Value;
+use zoi_core::progress::{self, Cancel, Event, Phase};
 use zoi_core::types::Scope;
 
 use crate::catalogue::{Catalogue, Filter};
@@ -25,11 +26,14 @@ use crate::model::{
 use crate::pictures::Pictures;
 use crate::questions::Question;
 use crate::settings::{Appearance, Settings};
-use crate::theme;
-use crate::zoi::{self, Knowledge, Source};
+use crate::zoi::{self, Knowledge, Said, Source, Stopper};
+use crate::{theme, timer};
 
 /// How much of a long list is shown at first, and added at a time.
 pub const PAGE: usize = 60;
+
+/// How often it looks whether packages were changed elsewhere.
+const WATCH: Duration = Duration::from_secs(5);
 
 /// How it is started.
 #[derive(Debug, Clone)]
@@ -150,6 +154,18 @@ pub enum Dialog {
     }
 }
 
+/// Whether the window is to close although something is being done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Closing {
+    /// It is not.
+    #[default]
+    No,
+    /// It asks, over everything else, what to do.
+    Asking,
+    /// It closes once everything is done.
+    WhenDone
+}
+
 /// Something that went wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -161,6 +177,21 @@ pub struct Failure {
     pub log: Vec<String>
 }
 
+/// How far something being done is, as Zoi tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Progress {
+    /// What Zoi is doing.
+    pub phase: Option<Phase>,
+    /// How much of it is done, from 0 to 100, once that is known.
+    pub percent: Option<u8>,
+    /// Whether it can still be cancelled, with nothing changed.
+    pub can_cancel: bool,
+    /// Whether it was cancelled, and Zoi is about to stop.
+    pub cancelled: bool,
+    /// Whether the command that told this has ended.
+    pub ended: bool
+}
+
 /// Something being done.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
@@ -169,7 +200,56 @@ pub struct Job {
     /// In words ("Installing btop").
     pub title: String,
     /// What Zoi printed.
-    pub log: Vec<String>
+    pub log: Vec<String>,
+    /// How far it is.
+    pub progress: Progress
+}
+
+impl Job {
+    /// Whether it changes something, not only shows it.
+    #[must_use]
+    pub fn changes(&self) -> bool {
+        !self.action.only_reads()
+    }
+
+    /// Takes in what Zoi says about it.
+    pub fn hear(&mut self, said: Said) {
+        match said {
+            Said::Line(line) => self.log.push(line),
+            Said::Progress(line) => self.note(&line)
+        }
+    }
+
+    /// Takes in how far it is.
+    fn note(&mut self, line: &progress::Line) {
+        let progress = &mut self.progress;
+        match &line.event {
+            // The next of its commands: the sync before an update has ended.
+            Event::Start { .. } if progress.ended => {
+                *progress = Progress {
+                    cancelled: progress.cancelled,
+                    ..Progress::default()
+                };
+            }
+            Event::Phase { phase, cancel } => {
+                progress.phase = Some(*phase);
+                progress.can_cancel =
+                    *cancel == Cancel::Now && zoi::can_cancel(&self.action);
+            }
+            Event::End { .. } => {
+                progress.ended = true;
+                progress.can_cancel = false;
+                return;
+            }
+            _ => {}
+        }
+        progress.percent = line.percent.or(progress.percent);
+    }
+
+    /// Whether it updates everything there is in a scope.
+    fn updates_all(&self) -> bool {
+        matches!(self.action, Action::Update { source: None, .. })
+    }
 }
 
 /// A line being typed in a dialog.
@@ -194,6 +274,12 @@ pub struct SoftwareCenter {
     pub sources: Vec<Source>,
     /// What is outdated.
     pub updates: Load<Vec<Update>>,
+    /// What could not be checked for updates, each with the reason.
+    pub unchecked: Vec<String>,
+    /// Whether it is being looked for updates: what is shown can be old.
+    pub checking: bool,
+    /// How often everything was read, to tell the last time apart.
+    round: usize,
     /// What was changed.
     pub history: Load<Vec<Change>>,
     /// The pictures.
@@ -212,10 +298,25 @@ pub struct SoftwareCenter {
     pub query: String,
     /// What is over the window.
     pub dialog: Option<Dialog>,
+    /// What is shown once that is closed, in order.
+    later: VecDeque<Dialog>,
+    /// Whether the window is to close.
+    pub closing: Closing,
+    /// When packages had last been changed as everything was read.
+    seen: Vec<Option<SystemTime>>,
     /// What is being done, the first at this moment.
     pub jobs: VecDeque<Job>,
     /// Whether the first job has been started.
     working: bool,
+    /// Cancels it.
+    stopper: Arc<Stopper>,
+    /// Whether a notification tells the user of updates once a day; `None`
+    /// where they cannot choose, or until it is known.
+    pub notifies: Option<bool>,
+    /// Whether that is being changed.
+    switching: bool,
+    /// How often that was looked up or changed: only the last counts.
+    looked: usize,
     /// A package to show as soon as it is known.
     pub wanted: Option<String>,
     /// What the configuration files say.
@@ -275,6 +376,9 @@ impl SoftwareCenter {
             catalogue: Load::Loading,
             sources: Vec::new(),
             updates: Load::Loading,
+            unchecked: Vec::new(),
+            checking: false,
+            round: 0,
             history: Load::Loading,
             pictures,
             view: View::Discover,
@@ -284,8 +388,15 @@ impl SoftwareCenter {
             search,
             query: String::new(),
             dialog: None,
+            later: VecDeque::new(),
+            closing: Closing::No,
+            seen: Vec::new(),
             jobs: VecDeque::new(),
             working: false,
+            stopper: Arc::default(),
+            notifies: None,
+            switching: false,
+            looked: 0,
             wanted: None,
             personal: Personal::default(),
             machine: None,
@@ -299,16 +410,139 @@ impl SoftwareCenter {
         };
         this.apply_appearance(window, cx);
         window.focus(&this.focus, cx);
+        // The window asks before it closes.
+        let center = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            center
+                .update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
         if live {
             this.reload(cx);
+            Self::watch(cx);
         }
         this
     }
 
+    // MARK: closing
+
+    /// Whether something is being changed, or waits for it.
+    fn is_changing(&self) -> bool {
+        self.jobs.iter().any(Job::changes)
+    }
+
+    /// Whether the window may close now, asked when the user closes it.
+    /// When not, it asks what to do.
+    pub fn may_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) -> bool {
+        if !self.is_changing() {
+            return true;
+        }
+        self.closing = Closing::Asking;
+        // Keys must not reach a line of the dialog under the question.
+        window.focus(&self.focus, cx);
+        cx.notify();
+        false
+    }
+
+    /// Keeps the window open after all.
+    pub fn stay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.closing = Closing::No;
+        if let Some(entry) = self.entries.first() {
+            entry.state.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Closes the window once everything is done.
+    pub fn leave_when_done(&mut self, cx: &mut Context<Self>) {
+        self.closing = Closing::WhenDone;
+        self.leave_if_done(cx);
+        cx.notify();
+    }
+
+    /// Ends the program if it was asked to and everything is done, unless
+    /// there is something to read about it.
+    fn leave_if_done(&mut self, cx: &mut Context<Self>) {
+        if self.closing != Closing::WhenDone || !self.jobs.is_empty() {
+            return;
+        }
+        if self.dialog.is_none() && self.later.is_empty() {
+            cx.quit();
+        } else {
+            self.closing = Closing::No;
+        }
+    }
+
     // MARK: reading
+
+    /// Reads everything again whenever packages were changed elsewhere, such
+    /// as by `zoi` in a terminal.
+    fn watch(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WATCH).await;
+                let now = cx
+                    .background_spawn(async move { zoi::last_changes() })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    // After a job of its own it reads everything anyway.
+                    if this.jobs.is_empty() && this.seen != now {
+                        this.reload(cx);
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Fetches the application catalogues the system does not have, and
+    /// reads what is on offer again when there are new ones.
+    fn fetch_catalogues(&self, cx: &mut Context<Self>) {
+        let cache = self.options.cache.clone();
+        let round = self.round;
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move {
+                    if !zoi::fetch_catalogues(&cache) {
+                        return None;
+                    }
+                    let knowledge = zoi::read(&cache).ok()?;
+                    let history = zoi::history(&knowledge.software);
+                    Some((knowledge, history))
+                })
+                .await;
+            let Some((knowledge, history)) = read else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.round != round {
+                    // What was read again meanwhile is newer, but may not
+                    // have the new catalogues.
+                    this.reload(cx);
+                    return;
+                }
+                this.learn(knowledge);
+                this.history = Load::Ready(history);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
     /// Reads everything again, keeping what is shown until it is here.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.seen = zoi::last_changes();
+        self.round += 1;
+        self.checking = true;
+        let round = self.round;
+        self.pictures.update(cx, |pictures, _| pictures.retry());
         let cache = self.options.cache.clone();
         cx.spawn(async move |this, cx| {
             let (read, personal) = cx
@@ -317,6 +551,10 @@ impl SoftwareCenter {
                 })
                 .await;
             let software = this.update(cx, |this, cx| {
+                if this.round != round {
+                    // Another reload began later and knows better.
+                    return None;
+                }
                 this.personal = personal;
                 match read {
                     Ok(knowledge) => this.learn(knowledge),
@@ -326,13 +564,13 @@ impl SoftwareCenter {
                         }
                     }
                 }
+                // Not before: the packages can be shown without them.
+                this.fetch_catalogues(cx);
                 cx.notify();
-                this.catalogue
-                    .ready()
-                    .map(|c| c.all().to_vec())
-                    .unwrap_or_default()
+                let known = this.catalogue.ready();
+                Some(known.map(|c| c.all().to_vec()).unwrap_or_default())
             });
-            let Ok(software) = software else {
+            let Ok(Some(software)) = software else {
                 return;
             };
             let software = Arc::new(software);
@@ -340,16 +578,32 @@ impl SoftwareCenter {
             let history = cx
                 .background_spawn(async move { zoi::history(&named) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.history = Load::Ready(history);
-                cx.notify();
+            let latest = this.update(cx, |this, cx| {
+                let latest = this.round == round;
+                if latest {
+                    this.history = Load::Ready(history);
+                    cx.notify();
+                }
+                latest
             });
+            // Zoi takes a while to work the updates out. What was read again
+            // meanwhile is newer.
+            if !latest.unwrap_or_default() {
+                return;
+            }
             let updates = cx
                 .background_spawn(async move { zoi::updates(&software) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.round != round {
+                    return;
+                }
+                this.checking = false;
                 this.updates = match updates {
-                    Ok(updates) => Load::Ready(updates),
+                    Ok(found) => {
+                        this.unchecked = found.unchecked;
+                        Load::Ready(found.updates)
+                    }
                     Err(e) => Load::Failed(format!("{e:#}"))
                 };
                 cx.notify();
@@ -378,16 +632,28 @@ impl SoftwareCenter {
         self.catalogue.ready()?.get(source)
     }
 
-    /// The update there is for `source`.
+    /// Whether `part` is `source`, or a sub-package of it that is not listed
+    /// by itself.
+    fn belongs_to(&self, part: &str, source: &str) -> bool {
+        part == source
+            || (zoi::whole_package(part) == source
+                && self.software(part).is_none())
+    }
+
+    /// The update there is for `source`. Updating one sub-package updates the
+    /// others of its package too.
     pub fn update_of(&self, source: &str) -> Option<&Update> {
-        self.updates.ready()?.iter().find(|u| u.source == source)
+        let all = self.updates.ready()?;
+        all.iter()
+            .find(|u| u.source == source)
+            .or_else(|| all.iter().find(|u| self.belongs_to(&u.source, source)))
     }
 
     /// The application featured today.
     pub fn featured(&self) -> Option<&Software> {
         self.catalogue
             .ready()?
-            .featured(self.options.day, &self.options.config.featured)
+            .featured_today(self.options.day, &self.options.config.featured)
     }
 
     // MARK: going places
@@ -432,6 +698,9 @@ impl SoftwareCenter {
         self.filter = Filter::default();
         self.shown = PAGE;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        if self.view == View::Settings {
+            self.look_at_timer(cx);
+        }
         cx.notify();
     }
 
@@ -473,6 +742,11 @@ impl SoftwareCenter {
     ) {
         let keys = &event.keystroke;
         match keys.key.as_str() {
+            "escape" if self.closing == Closing::Asking => {
+                self.stay(window, cx);
+            }
+            // Nothing under the question is reached.
+            _ if self.closing == Closing::Asking => return,
             "escape" if self.dialog.is_some() => self.close_dialog(cx),
             "escape" => self.go_back(window, cx),
             "left" if keys.modifiers.alt => self.go_back(window, cx),
@@ -623,9 +897,9 @@ impl SoftwareCenter {
         }
     }
 
-    /// Closes what is over the window.
+    /// Closes what is over the window, and shows what waited for that.
     pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
-        self.dialog = None;
+        self.dialog = self.later.pop_front();
         self.entries.clear();
         self.entry_error = None;
         cx.notify();
@@ -688,7 +962,7 @@ impl SoftwareCenter {
             | Action::Update {
                 source: Some(source),
                 ..
-            } => source == wanted,
+            } => self.belongs_to(source, wanted),
             _ => false
         })
     }
@@ -728,7 +1002,13 @@ impl SoftwareCenter {
 
     /// Does `action`, after what is already being done.
     pub fn start(&mut self, action: Action, cx: &mut Context<Self>) {
-        self.close_dialog(cx);
+        // The question it answers is closed, not a result to be read.
+        if !matches!(
+            self.dialog,
+            Some(Dialog::Failure(_) | Dialog::Output { .. })
+        ) {
+            self.close_dialog(cx);
+        }
         if self.jobs.iter().any(|job| job.action == action) {
             return;
         }
@@ -736,7 +1016,8 @@ impl SoftwareCenter {
         self.jobs.push_back(Job {
             action,
             title,
-            log: Vec::new()
+            log: Vec::new(),
+            progress: Progress::default()
         });
         self.work(cx);
         cx.notify();
@@ -752,16 +1033,17 @@ impl SoftwareCenter {
         };
         self.working = true;
         let action = job.action.clone();
-        let printed = Arc::new(Mutex::new(Vec::<String>::new()));
-        let lines = Arc::clone(&printed);
+        let stopper = Arc::new(Stopper::default());
+        self.stopper = Arc::clone(&stopper);
+        let said = Arc::new(Mutex::new(Vec::<Said>::new()));
+        let heard = Arc::clone(&said);
         let task = cx.background_spawn(async move {
-            zoi::run(&action, &|line| {
-                lines
+            zoi::run(&action, &stopper, &|said| {
+                heard
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(line);
+                    .push(said);
             })
-            .map_err(|e| format!("{e:#}"))
         });
         let result = Arc::new(Mutex::new(None));
         let finished = Arc::clone(&result);
@@ -781,20 +1063,25 @@ impl SoftwareCenter {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 let new = std::mem::take(
-                    &mut *printed
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                    &mut *said.lock().unwrap_or_else(PoisonError::into_inner)
                 );
                 let done = outcome.is_some();
                 let alive = this.update(cx, |this, cx| {
                     if !new.is_empty() {
                         if let Some(job) = this.jobs.front_mut() {
-                            job.log.extend(new);
+                            for said in new {
+                                job.hear(said);
+                            }
                         }
                         cx.notify();
                     }
-                    if let Some(outcome) = outcome {
-                        this.finish(outcome, cx);
+                    match outcome {
+                        Some(Err(e)) if e.is::<zoi::Cancelled>() => {
+                            this.stopped(cx);
+                        }
+                        Some(outcome) => this
+                            .finish(outcome.map_err(|e| format!("{e:#}")), cx),
+                        None => {}
                     }
                 });
                 if done || alive.is_err() {
@@ -803,6 +1090,33 @@ impl SoftwareCenter {
             }
         })
         .detach();
+    }
+
+    /// Cancels what is being done, if nothing has been changed yet.
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.jobs.front_mut() else {
+            return;
+        };
+        if !job.progress.can_cancel || job.progress.cancelled {
+            return;
+        }
+        job.progress.cancelled = true;
+        let everything = job.updates_all();
+        self.stopper.stop();
+        if everything {
+            // One button updates the system and the user's packages.
+            let mut first = true;
+            self.jobs
+                .retain(|job| std::mem::take(&mut first) || !job.updates_all());
+        }
+        cx.notify();
+    }
+
+    /// The first job was cancelled before it changed anything.
+    pub fn stopped(&mut self, cx: &mut Context<Self>) {
+        self.working = false;
+        let changed = self.jobs.pop_front().is_some_and(|job| job.changes());
+        self.go_on(changed, cx);
     }
 
     /// The first job ended, with what it printed or with an error.
@@ -814,13 +1128,7 @@ impl SoftwareCenter {
         self.working = false;
         let mut changed = true;
         if let Some(job) = self.jobs.pop_front() {
-            changed = !matches!(
-                &job.action,
-                Action::Run(Task {
-                    purpose: Purpose::Show | Purpose::Unlock,
-                    ..
-                })
-            );
+            changed = job.changes();
             match outcome {
                 Ok(printed) => self.done(job, printed),
                 Err(error) => {
@@ -832,15 +1140,32 @@ impl SoftwareCenter {
                 }
             }
         }
+        self.go_on(changed, cx);
+    }
+
+    /// Starts the next job, or reads everything again after the last one if
+    /// it `changed` anything.
+    fn go_on(&mut self, changed: bool, cx: &mut Context<Self>) {
         self.work(cx);
         if self.options.live && changed && self.jobs.is_empty() {
             self.reload(cx);
         }
+        self.leave_if_done(cx);
         cx.notify();
     }
 
-    /// Shows `dialog`, which has no lines to fill in.
+    /// Shows `dialog`, once the one that is open is closed: something may be
+    /// being typed in it.
     fn over(&mut self, dialog: Dialog) {
+        if self.dialog.is_some() {
+            self.later.push_back(dialog);
+        } else {
+            self.show(dialog);
+        }
+    }
+
+    /// Shows `dialog`, which has no lines to fill in.
+    fn show(&mut self, dialog: Dialog) {
         self.entries.clear();
         self.entry_error = None;
         self.dialog = Some(dialog);
@@ -997,7 +1322,7 @@ impl SoftwareCenter {
     ) {
         match self.set(target, path, value) {
             Ok(()) => self.close_dialog(cx),
-            Err(error) => self.over(Dialog::Failure(Failure {
+            Err(error) => self.show(Dialog::Failure(Failure {
                 title: "The setting was not changed".to_string(),
                 error,
                 log: Vec::new()
@@ -1092,6 +1417,62 @@ impl SoftwareCenter {
     }
 
     // MARK: settings
+
+    /// Looks up whether a notification tells the user of updates.
+    fn look_at_timer(&mut self, cx: &mut Context<Self>) {
+        // Changing it ends with that anyway.
+        if !self.options.live || self.switching {
+            return;
+        }
+        self.looked += 1;
+        let looked = self.looked;
+        cx.spawn(async move |this, cx| {
+            let state =
+                cx.background_spawn(async move { timer::state() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.looked == looked {
+                    this.notifies = state;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Has a notification tell the user of updates once a day, or not.
+    pub fn set_notifies(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.switching || self.notifies == Some(on) {
+            return;
+        }
+        if !self.options.live {
+            self.notifies = Some(on);
+            cx.notify();
+            return;
+        }
+        self.switching = true;
+        self.looked += 1;
+        cx.spawn(async move |this, cx| {
+            let (result, state) = cx
+                .background_spawn(
+                    async move { (timer::turn(on), timer::state()) }
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.switching = false;
+                // What it is now, also when that did not work.
+                this.notifies = state;
+                if let Err(e) = result {
+                    this.over(Dialog::Failure(Failure {
+                        title: "The notifications were not changed".to_string(),
+                        error: format!("{e:#}"),
+                        log: Vec::new()
+                    }));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
     /// Turns the theme on that the settings or the desktop ask for.
     pub fn apply_appearance(

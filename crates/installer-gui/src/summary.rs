@@ -88,7 +88,7 @@ impl Page {
             Self::Firewall => "Firewall",
             Self::Network => "Network & hostname",
             Self::Root => "Root account",
-            Self::Users => "User creation",
+            Self::Users => "User accounts",
             Self::Commands => "Custom commands"
         }
     }

@@ -10,11 +10,12 @@ use gpui_kit::{
 use napled::prelude::ButtonVariant;
 use zoios_installer::secureboot::Plan;
 
-use crate::app::Installer;
+use crate::app::{Installer, Screen};
 use crate::pages::grid;
 use crate::theme;
 use crate::widgets::{
-    any, button, check_row, column, hint, icon, icon_well, panel, radio_card
+    any, button, check_row, column, findings_box, hint, icon, icon_well, panel,
+    radio_card
 };
 
 /// What to do once the system is installed.
@@ -147,6 +148,18 @@ impl Installer {
         if let Some(key) = key.filter(|_| waiting) {
             content = content.child(Self::recovery_key(&key, cx));
         } else if !dry_run {
+            if let Some(progress) =
+                self.progress.as_ref().filter(|p| !p.warnings.is_empty())
+            {
+                content = content.child(div().mt(px(16.)).w(px(610.)).child(
+                    findings_box(
+                        "finish-warnings",
+                        "Warnings",
+                        &progress.warnings,
+                        false
+                    )
+                ));
+            }
             content = content.child(div().mt(px(24.)).w(px(610.)).child(grid(
                 2,
                 10.,
@@ -183,6 +196,7 @@ impl Installer {
             )));
         }
         let (label, name) = match (dry_run, after) {
+            _ if self.leaving => ("Unmounting…", IconName::LoaderCircle),
             (true, _) => ("Quit", IconName::X),
             (false, After::Reboot) => ("Reboot now", IconName::RotateCcw),
             (false, After::PowerOff) => ("Power off now", IconName::Power),
@@ -196,7 +210,7 @@ impl Installer {
             vec![any(button("finish", label)
                 .variant(ButtonVariant::Default)
                 .icon(name)
-                .disabled(self.terminal_open || waiting)
+                .disabled(self.terminal_open || self.leaving || waiting)
                 .on_click(cx.listener(|this, _, _, cx| this.finish(cx))))]
         );
         (content.into_any_element(), footer)
@@ -272,6 +286,17 @@ impl Installer {
             .into_any_element()
     }
 
+    /// Whether the recovery key is shown and not yet kept.
+    #[must_use]
+    pub fn key_waits(&self) -> bool {
+        self.screen == Screen::Finish
+            && !self.key_kept
+            && self
+                .progress
+                .as_ref()
+                .is_some_and(|p| p.recovery_key().is_some())
+    }
+
     /// Does what was chosen after installing.
     pub fn finish(&mut self, cx: &mut Context<Self>) {
         if self.options.dry_run {
@@ -316,9 +341,27 @@ impl Installer {
                 } else {
                     "poweroff"
                 };
-                if let Err(e) = crate::system::unmount_and(&target, action) {
-                    self.message("Not yet", &e, cx);
+                if self.leaving {
+                    return;
                 }
+                self.leaving = true;
+                cx.notify();
+                // Unmounting writes what is left to the disk: that takes a
+                // while on a slow one.
+                let task = cx.background_executor().spawn(async move {
+                    crate::system::unmount_and(&target, action)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.leaving = false;
+                        if let Err(e) = result {
+                            this.message("Not yet", &e, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
         }
     }

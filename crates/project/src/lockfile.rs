@@ -5,23 +5,22 @@ use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
 use serde::Serialize;
-use sha2::{Digest, Sha512};
 use zoi_core::types;
 
 use crate::config::ProjectConfig;
 
-/// Returns the lockfile path in the current project directory.
+/// Returns the path of the current project's lockfile for this platform.
 ///
 /// # Errors
 ///
 /// Returns an error if the current working directory cannot be determined.
 fn get_lockfile_path() -> Result<PathBuf> {
-    Ok(std::env::current_dir()?.join("zoi.lock"))
+    zoi_core::recorder::project_lockfile_path(&std::env::current_dir()?)
 }
 
 /// Computes the prefixed SHA-512 hash of byte content.
-fn hash_bytes(content: &[u8]) -> String {
-    format!("sha512-{}", hex::encode(Sha512::digest(content)))
+pub(crate) fn hash_bytes(content: &[u8]) -> String {
+    zoi_core::project_trust::content_hash(content)
 }
 
 /// Serializes a value and computes its prefixed SHA-512 hash.
@@ -156,66 +155,33 @@ fn read_lockfile_from(
     })
 }
 
-/// Reports whether a lockfile supports the current platform.
-fn is_lockfile_compatible(lockfile: &types::ZoiLockV2) -> bool {
-    let current_platform = zoi_core::utils::get_platform().unwrap_or_default();
-    if let Some(platform) = &lockfile.platform
-        && !platform.is_empty()
-        && platform != &current_platform
-        && !zoi_core::utils::is_platform_compatible(
-            &current_platform,
-            std::slice::from_ref(platform)
-        )
-    {
-        return false;
-    }
-    if lockfile.installed_packages.is_empty() {
-        return true;
-    }
-    lockfile.installed_packages.values().all(|package| {
-        package.platform.is_empty()
-            || package.platform == current_platform
-            || zoi_core::utils::is_platform_compatible(
-                &current_platform,
-                std::slice::from_ref(&package.platform)
-            )
-    })
-}
-
-/// Reads and parses the project's `zoi.lock` file, falling back to
-/// platform-specific lockfiles when necessary.
+/// Reads and parses the project's lockfile for this platform: `zoi.lock`, or
+/// `zoi.<platform>.lock` when `zoi.lock` was written on another platform.
+/// The lockfile is empty when there is none yet.
 ///
 /// # Errors
 ///
-/// Returns an error if the lockfile is incompatible, missing, or malformed.
+/// Returns an error if the lockfile is malformed, or in frozen mode if the
+/// project was never locked for this platform.
 pub fn read_zoi_lock() -> Result<types::ZoiLockV2> {
     let path = get_lockfile_path()?;
-
     if let Some(lockfile) = read_lockfile_from(&path)? {
-        if is_lockfile_compatible(&lockfile) {
-            return Ok(lockfile);
-        }
-
-        let platform = zoi_core::utils::get_platform().unwrap_or_default();
-        let platform_path = path.with_file_name(format!("zoi.{platform}.lock"));
-        if let Some(platform_lock) = read_lockfile_from(&platform_path)? {
-            return Ok(platform_lock);
-        }
-
+        return Ok(lockfile);
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if zoi_core::frozen::is_frozen() && name != "zoi.lock" {
         return Err(anyhow!(
-            "zoi.lock targets an incompatible platform and no \
-             zoi.{platform}.lock was found"
+            "zoi.lock was written on another platform and there is no {name} \
+             for this one. Run 'zoi install' without --frozen to create it."
         ));
     }
-
     Ok(types::ZoiLockV2 {
         version: "2".to_string(),
         ..Default::default()
     })
 }
 
-/// Writes the project's lockfile to disk, updating hashes for the package store
-/// and registries.
+/// Writes the project's lockfile for this platform (see [`read_zoi_lock`]).
 ///
 /// # Errors
 ///
@@ -224,32 +190,8 @@ pub fn write_zoi_lock(lockfile: &mut types::ZoiLockV2) -> Result<()> {
     if zoi_core::frozen::is_frozen() {
         return Ok(());
     }
-    let path = get_lockfile_path()?;
-
-    if let Ok(store_dir) =
-        zoi_core::utils::get_store_base_dir(types::Scope::Project)
-    {
-        lockfile.packages_hash = Some(format!(
-            "sha512-{}",
-            zoi_core::hash::calculate_dir_hash(&store_dir).unwrap_or_default()
-        ));
-    }
-
-    let db_dir = std::env::current_dir()?
-        .join(".zoi")
-        .join("pkgs")
-        .join("db");
-
-    if db_dir.exists() {
-        lockfile.registries_hash = Some(format!(
-            "sha512-{}",
-            zoi_core::hash::calculate_dir_hash(&db_dir).unwrap_or_default()
-        ));
-    }
-
     let content = serde_json::to_string_pretty(lockfile)?;
-    fs::write(path, content)?;
-    Ok(())
+    zoi_core::atomic::write(&get_lockfile_path()?, content, 0o644)
 }
 
 /// Represents a package in a frozen lockfile state.

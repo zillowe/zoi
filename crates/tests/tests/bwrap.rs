@@ -24,26 +24,30 @@ fn test_bwrap_build_checks_command_existence() {
 
     // If bwrap doesn't exist, it should return an error
     if !utils::command_exists("bwrap") {
-        let result = bwrap::run(
-            &pkg_lua_path,
-            None,
-            &["linux-amd64".to_string()],
-            None,
-            zoi_core::types::SignMode::Embed,
-            None,
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[]
-        );
-        assert!(result.is_err());
-        assert!(
-            result
-                .expect_err("unwrap_err failed")
-                .to_string()
-                .contains("Bubblewrap ('bwrap') is not installed")
-        );
+        let result = bwrap::run(&bwrap::SandboxedBuild {
+            package_file: &pkg_lua_path,
+            build_type: None,
+            platforms: &["linux-amd64".to_string()],
+            sign_key: None,
+            sign_mode: zoi_core::types::SignMode::Embed,
+            output_dir: None,
+            version_override: None,
+            sub_packages: None,
+            fakeroot: false,
+            install_deps: false,
+            test: false,
+            no_zsa: false,
+            keep_zsa: false,
+            several: false,
+            offline: false,
+            secrets: &[]
+        });
+        let expected = if cfg!(target_os = "linux") {
+            "Bubblewrap ('bwrap') is not installed"
+        } else {
+            "Bubblewrap ('bwrap') is only supported on Linux"
+        };
+        let error = result.expect_err("there is no bwrap").to_string();
+        assert!(error.contains(expected), "{error}");
     }
 }

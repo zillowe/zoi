@@ -1,5 +1,21 @@
 use crate::config::FilesystemConfig;
 
+/// `field` as `/etc/fstab` has it: a space, tab, line break or backslash
+/// would end the field or the line, so each is written as its octal code.
+fn escape(field: &str) -> String {
+    let mut escaped = String::with_capacity(field.len());
+    for c in field.chars() {
+        match c {
+            ' ' => escaped.push_str("\\040"),
+            '\t' => escaped.push_str("\\011"),
+            '\n' => escaped.push_str("\\012"),
+            '\\' => escaped.push_str("\\134"),
+            _ => escaped.push(c)
+        }
+    }
+    escaped
+}
+
 /// Generate fstab.
 pub fn generate_fstab(filesystems: &[FilesystemConfig]) -> String {
     let mut fstab = String::from(
@@ -24,10 +40,10 @@ pub fn generate_fstab(filesystems: &[FilesystemConfig]) -> String {
         fstab.push_str(
             format!(
                 "{:<30} {:<15} {:<10} {:<20} {:<5} {:<5}\n",
-                fs.device,
-                fs.mount,
-                fs.fs_type,
-                options,
+                escape(&fs.device),
+                escape(&fs.mount),
+                escape(&fs.fs_type),
+                escape(options),
                 "0",
                 if fs.mount == "/" { "1" } else { "2" }
             )
@@ -35,4 +51,32 @@ pub fn generate_fstab(filesystems: &[FilesystemConfig]) -> String {
         );
     }
     fstab
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_with_spaces_stay_one_field() {
+        let fstab = generate_fstab(&[FilesystemConfig {
+            device: "LABEL=My Data".to_string(),
+            mount: "/mnt/my\tdata\n".to_string(),
+            fs_type: "ext4".to_string(),
+            options: Some("x-a=\\b".to_string())
+        }]);
+        let line = fstab.lines().last().expect("a line");
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(
+            fields,
+            [
+                "LABEL=My\\040Data",
+                "/mnt/my\\011data\\012",
+                "ext4",
+                "x-a=\\134b",
+                "0",
+                "2"
+            ]
+        );
+    }
 }

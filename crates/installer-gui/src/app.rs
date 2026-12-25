@@ -5,12 +5,13 @@
 //! everything on screen. A detail page edits a copy of the configuration
 //! (its [`Draft`]); Done keeps the copy, Cancel drops it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::searchable_list::SearchableVec;
@@ -18,19 +19,20 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, TestSupportExt as _,
-    Window, div, img, px
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, TestSupportExt as _, Window, div, img, px
 };
 use napled::prelude::ButtonVariant;
-use zoios_installer::config::{Credentials, InstallConfig};
+use zoios_installer::config::{Credentials, DiskConfig, InstallConfig};
 use zoios_installer::distro::Distro;
 
-use crate::facts::{Facts, LiveStatus};
+use crate::facts::{DiskInfo, Facts, LiveStatus};
 use crate::pages::destination::DiskUi;
 use crate::pages::finish::After;
 use crate::pages::progress::Progress;
 use crate::pages::review::ReviewState;
+use crate::pages::simple::KeptStep;
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{self, any, button, column, icon, row};
@@ -146,7 +148,9 @@ pub enum Dialog {
         /// The password was wrong.
         wrong: bool,
         /// Tries so far.
-        tries: u8
+        tries: u8,
+        /// The password typed is being tried.
+        opening: bool
     },
     /// A screenshot of a profile, large.
     Screenshot {
@@ -162,6 +166,8 @@ pub enum Dialog {
 pub struct Form {
     /// Text inputs, by key.
     pub inputs: HashMap<String, Entity<InputState>>,
+    /// The inputs of secrets, which are hidden until shown.
+    pub masked: HashSet<String>,
     /// Selects, by key, with the value of each option.
     pub selects: HashMap<String, (Entity<Choice>, Vec<String>)>,
     /// Their subscriptions, dropped with the page.
@@ -201,7 +207,13 @@ pub struct Draft {
     /// The user in the editor is logged in at every start (users page).
     pub autologin: bool,
     /// The network is being asked for the time zone (time page).
-    pub finding_zone: bool
+    pub finding_zone: bool,
+    /// Offline package sets are being looked for (package source page).
+    pub looking: bool,
+    /// The system to replace is being looked at (destination page).
+    pub checking: bool,
+    /// The disk and passphrase it was found replaceable with.
+    pub checked: Option<(String, Option<String>)>
 }
 
 /// The installer.
@@ -234,6 +246,8 @@ pub struct Installer {
     pub after: After,
     /// The user has the recovery key (the finish page).
     pub key_kept: bool,
+    /// An installation stopped before, and may have changed the disks.
+    pub stopped_before: bool,
     /// The network and power.
     pub status: LiveStatus,
     /// There is a package set to install from without a network (looked for
@@ -272,7 +286,117 @@ pub struct Installer {
     /// The simple installation suggested a desktop.
     pub desktop_suggested: bool,
     /// The user name the simple installation made of the full name.
-    pub suggested_name: String
+    pub suggested_name: String,
+    /// What was typed on steps of the simple installation left before they
+    /// were complete, to show it again.
+    pub kept_steps: HashMap<Page, KeptStep>,
+    /// The keyboard focus of the dialog.
+    pub dialog_focus: FocusHandle,
+    /// The dialog has had the focus given to it.
+    dialog_shown: bool,
+    /// What had the focus before the dialog.
+    focus_before: Option<FocusHandle>,
+    /// The countdown running; dropping it stops it.
+    pub countdown: Option<Task<()>>,
+    /// The machine being looked at for the review; dropping it stops it.
+    pub reviewing: Option<Task<()>>,
+    /// The new system is being unmounted, to restart.
+    pub leaving: bool,
+    /// A package set is being looked for, to go on from the welcome screen.
+    pub leaving_welcome: bool,
+    /// Offline package sets are being looked for, for the package source page:
+    /// also after it was left.
+    pub looking_for_sets: bool,
+    /// The number of the last read of a disk's partition table: what an
+    /// earlier one finds is out of date.
+    pub disk_read: u64,
+    /// Drivers are being loaded.
+    pub loading_drivers: bool,
+    /// The keymap the live system is to have next.
+    pub keymap_wanted: Option<String>,
+    /// The live system is being switched to a keymap.
+    pub keymap_loading: bool,
+    /// The disks or what is chosen of them changed: the selects offering
+    /// them are made again.
+    pub selects_pending: bool,
+    /// The disks are being listed again.
+    pub scanning: bool,
+    /// Which listing of the disks is the newest; older ones are dropped.
+    scan: u64,
+    /// The scrolling of the list of languages.
+    pub language_scroll: ScrollHandle,
+    /// The scrolling of the list of regions.
+    pub region_scroll: ScrollHandle
+}
+
+/// Whether `config` has something only the advanced choices show.
+fn needs_advanced(config: &InstallConfig) -> bool {
+    let layout = config.disk.as_ref().and_then(DiskConfig::layout);
+    !config.network_disks.is_empty()
+        || layout.is_some_and(|d| d.lvm || d.opal.is_some())
+}
+
+/// What a screen reader calls the field `key`, which shows no name itself.
+fn field_name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "search" => "Search languages",
+        "keymap" => "Keyboard layout",
+        "try" => "Try your keyboard",
+        "timezone" => "Time zone",
+        "packages" => "Additional packages",
+        "registries" => "Additional registries",
+        "drivers" => "Extra drivers",
+        "folder" => "Package folder",
+        "filesystem" => "Filesystem",
+        "compression" => "Compression",
+        "snapshots" => "Snapshots of /",
+        "root-size" => "Size of / in GiB",
+        "pass1" => "Passphrase",
+        "pass2" => "Repeat the passphrase",
+        "unlock" => "How the disk is unlocked",
+        "opal" => "The drive's own encryption",
+        "backup1" => "Backup passphrase",
+        "backup2" => "Repeat the backup passphrase",
+        "key-certificate" => "Certificate for the recovery key",
+        "network-disks" => "Network disks",
+        "network-disk-password" => "Password of the network disks",
+        "home-disk" => "The disk for /home",
+        "raid-level" => "RAID level",
+        "shrink" => "Partition to shrink",
+        "shrink-size" => "Its new size in GiB",
+        "part-fs" => "Filesystem of the partition",
+        "swap-size" => "Size of the swap file in GiB",
+        "zram-size" => "Size of zram in GiB",
+        "zram-algorithm" => "Compression of zram",
+        "hostname" => "Computer name",
+        "interface" => "Network interface",
+        "address" => "Address",
+        "gateway" => "Gateway",
+        "dns" => "DNS servers of the interface",
+        "own-dns" => "DNS servers",
+        "links" => "Network links",
+        "proxy" => "Proxy",
+        "domain" => "Domain",
+        "domain-user" => "User joining the domain",
+        "domain-password" => "Password of the user joining the domain",
+        "domain-ou" => "Organizational unit",
+        "root1" => "Root password",
+        "root2" => "Repeat the root password",
+        "user-name" => "User name",
+        "user-full-name" => "Full name",
+        "user-pass1" | "save-password" => "Password",
+        "user-pass2" | "save-password2" => "Repeat the password",
+        "user-groups" => "Other groups",
+        "user-ssh" => "SSH keys",
+        "pre-command" => "Command to run before the installation",
+        "command" => "Command to run in the new system",
+        "error-command" => "Command to run when the installation stops",
+        "log-server" => "Machine the log is sent to",
+        "confirm-disk" => "The disk's name",
+        "creds-password" => "Password of the credentials file",
+        "save-dir" => "Directory",
+        _ => return None
+    })
 }
 
 impl Installer {
@@ -301,7 +425,8 @@ impl Installer {
             };
         // A configuration may have what the simple installation lacks.
         let simple = !options.advanced && !keymap_chosen;
-        let advanced = options.advanced;
+        // What it has is shown, else Done would drop it unseen.
+        let advanced = options.advanced || needs_advanced(&config);
         let timezone_chosen =
             keymap_chosen || options.distro.defaults.timezone != "UTC";
         crate::pages::screenshots::keep_existing(&mut options.distro);
@@ -320,6 +445,7 @@ impl Installer {
             progress: None,
             after: After::Reboot,
             key_kept: false,
+            stopped_before: false,
             status,
             package_set: false,
             search: None,
@@ -336,8 +462,37 @@ impl Installer {
             advanced,
             changing: false,
             desktop_suggested: false,
-            suggested_name: String::new()
+            suggested_name: String::new(),
+            kept_steps: HashMap::new(),
+            dialog_focus: cx.focus_handle(),
+            dialog_shown: false,
+            focus_before: None,
+            countdown: None,
+            reviewing: None,
+            leaving: false,
+            leaving_welcome: false,
+            looking_for_sets: false,
+            disk_read: 0,
+            loading_drivers: false,
+            keymap_wanted: None,
+            keymap_loading: false,
+            selects_pending: false,
+            scanning: false,
+            scan: 0,
+            language_scroll: ScrollHandle::new(),
+            region_scroll: ScrollHandle::new()
         };
+        let this = cx.entity();
+        let subscription =
+            cx.observe_in(&this, window, |this, _, window, cx| {
+                this.move_focus(window, cx);
+            });
+        installer.subscriptions.push(subscription);
+        // The window asks before it closes.
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, Self::may_close).unwrap_or(true)
+        });
         installer.guess_timezone();
         if installer.screen == Screen::Welcome {
             installer.open_welcome(window, cx);
@@ -370,6 +525,260 @@ impl Installer {
         &self.options.distro
     }
 
+    /// Whether the window may close now, asked when the user closes it.
+    /// When not, it says why, or asks first.
+    pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        // Nothing is lost by leaving a dry run, or an installer that has
+        // nothing left to do.
+        let dry_run = self.options.dry_run;
+        if self.installing() && !dry_run {
+            self.message(
+                "The installation is running",
+                "Closing the installer now would leave a system that does not \
+                 start. Wait until it is done.",
+                cx
+            );
+            return false;
+        }
+        if self.closing() && !dry_run {
+            self.message(
+                "The disks are being closed",
+                "Wait until it is done.",
+                cx
+            );
+            return false;
+        }
+        if self.key_waits() && !dry_run {
+            self.message(
+                "Keep the recovery key first",
+                "It is not shown again. Write it down or scan it, then check \
+                 \"I have kept the recovery key\".",
+                cx
+            );
+            return false;
+        }
+        match self.dialog {
+            // Files are being written, for a moment.
+            Some(
+                Dialog::Save { saving: true, .. }
+                | Dialog::SaveLog { saving: true, .. }
+            ) => return false,
+            Some(Dialog::CredentialsPassword { .. }) => return true,
+            Some(Dialog::Countdown { .. }) => self.cancel_countdown(cx),
+            _ => {}
+        }
+        if self.leaving {
+            return false;
+        }
+        if matches!(
+            self.screen,
+            Screen::NotRoot | Screen::Install | Screen::Finish
+        ) {
+            return true;
+        }
+        self.ask_quit(cx);
+        false
+    }
+
+    /// Gives a dialog that opened the keyboard's focus, and gives it back
+    /// when the dialog closed.
+    fn move_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_none() {
+            if std::mem::take(&mut self.dialog_shown) {
+                let before = self
+                    .focus_before
+                    .take()
+                    .unwrap_or_else(|| self.focus.clone());
+                window.focus(&before, cx);
+            }
+            return;
+        }
+        if !self.dialog_shown {
+            self.dialog_shown = true;
+            self.focus_before = window.focused(cx);
+            // Its only field, to type right away.
+            let field = self.dialog_form.inputs.get("creds-password").cloned();
+            if let Some(field) = field {
+                field.update(cx, |field, cx| field.focus(window, cx));
+            } else {
+                window.focus(&self.dialog_focus, cx);
+            }
+        } else if self.dialog_focus.is_rendered(window)
+            && !self.dialog_focus.contains_focused(window, cx)
+        {
+            // What had it in the dialog is gone.
+            window.focus(&self.dialog_focus, cx);
+        }
+    }
+
+    /// The keys of the dialogs. Escape closes what can be closed, Enter
+    /// closes a message, the arrows turn a screenshot, and any key stops the
+    /// countdown but Enter, which may still be held from starting it.
+    pub fn on_dialog_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>
+    ) {
+        let key = event.keystroke.key.as_str();
+        match &self.dialog {
+            Some(Dialog::Screenshot { .. }) => match key {
+                "escape" => self.close_dialog(cx),
+                "left" => self.turn_screenshot(false, cx),
+                "right" => self.turn_screenshot(true, cx),
+                _ => return
+            },
+            Some(Dialog::Countdown { .. })
+                if !event.is_held && !matches!(key, "enter" | "tab") =>
+            {
+                self.cancel_countdown(cx);
+            }
+            Some(Dialog::Message { .. })
+                if key == "escape" || (key == "enter" && !event.is_held) =>
+            {
+                self.close_dialog(cx);
+            }
+            Some(
+                Dialog::ConfirmQuit
+                | Dialog::Save { saving: false, .. }
+                | Dialog::SaveLog { saving: false, .. }
+            ) if key == "escape" => self.close_dialog(cx),
+            _ => return
+        }
+        cx.stop_propagation();
+    }
+
+    /// Shows the disks `disks`, just listed.
+    pub fn set_disks(&mut self, disks: Vec<DiskInfo>) {
+        // A listing begun before is older.
+        self.scan += 1;
+        self.scanning = false;
+        // The configuration may name one by a link that is there only now.
+        zoios_installer::diskname::find(&mut self.config);
+        if self.facts.disks != disks {
+            self.facts.disks = disks;
+            self.selects_pending = true;
+        }
+    }
+
+    /// Lists the disks and network interfaces again, in the background:
+    /// they are plugged in and out while the installer is open.
+    pub fn rescan(&mut self, cx: &mut Context<Self>) {
+        self.scan += 1;
+        self.scanning = true;
+        cx.notify();
+        let scan = self.scan;
+        let look = self.facts.rescan.clone();
+        let work = cx.background_executor().spawn(async move { look() });
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.scan != scan {
+                    return;
+                }
+                this.scanning = false;
+                cx.notify();
+                let Some((disks, interfaces)) = found else {
+                    return;
+                };
+                if this.facts.interfaces != interfaces {
+                    this.facts.interfaces = interfaces;
+                    this.selects_pending = true;
+                }
+                let changed = this.facts.disks != disks;
+                this.set_disks(disks);
+                // The disk just plugged in may be the only one.
+                if changed
+                    && this.simple
+                    && this.screen == Screen::Detail(Page::Destination)
+                {
+                    this.suggest_disk(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the live system is switched to the keyboard layout chosen.
+    #[must_use]
+    pub fn switches_keymap(&self) -> bool {
+        self.options.live && !self.options.dry_run
+    }
+
+    /// Switches the live system to `keymap` soon.
+    pub fn want_keymap(&mut self, keymap: &str) {
+        if self.switches_keymap() {
+            self.keymap_wanted = Some(keymap.to_string());
+        }
+    }
+
+    /// Switches the live system to the keymap wanted, in the background and
+    /// one after the other, so the last one chosen stays.
+    fn load_wanted_keymap(&mut self, cx: &mut Context<Self>) {
+        if self.keymap_loading {
+            return;
+        }
+        let Some(keymap) = self.keymap_wanted.take() else {
+            return;
+        };
+        self.keymap_loading = true;
+        let load = self.facts.load_keymap.clone();
+        let work = cx.background_executor().spawn(async move { load(&keymap) });
+        cx.spawn(async move |this, cx| {
+            work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.keymap_loading = false;
+                this.load_wanted_keymap(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Adds `text` to the warning shown on the first screens.
+    pub fn warn(&mut self, text: &str, cx: &mut Context<Self>) {
+        let options = Arc::make_mut(&mut self.options);
+        options.warning = Some(match options.warning.take() {
+            Some(warning) => format!("{warning} {text}"),
+            None => text.to_string()
+        });
+        cx.notify();
+    }
+
+    /// Attaches the network disks of the configuration it was started
+    /// with, in the background: they are not in the list of disks before.
+    pub fn attach_configured(&mut self, cx: &mut Context<Self>) {
+        let disks = self.config.network_disks.clone();
+        if disks.is_empty() || self.options.dry_run {
+            return;
+        }
+        let password = self
+            .credentials
+            .network_disk_password
+            .clone()
+            .filter(|_| disks.iter().any(|d| d.user.is_some()));
+        let initiator = self.config.iscsi_initiator.clone();
+        let attach = self.facts.attach.clone();
+        let work = cx.background_executor().spawn(async move {
+            attach(&disks, initiator.as_deref(), password.as_deref())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(disks) => {
+                    this.set_disks(disks);
+                    cx.notify();
+                }
+                Err(e) => {
+                    let why = e.trim_end_matches('.');
+                    this.warn(
+                        &format!("The network disks were not attached: {why}."),
+                        cx
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     /// What is missing before installing.
     #[must_use]
     pub fn problems(&self) -> Vec<String> {
@@ -389,7 +798,8 @@ impl Installer {
         self.dialog = Some(Dialog::CredentialsPassword {
             source,
             wrong: false,
-            tries: 0
+            tries: 0,
+            opening: false
         });
         cx.notify();
     }
@@ -431,6 +841,9 @@ impl Installer {
         );
         form.subscriptions.push(subscription);
         form.inputs.insert(key.to_string(), state);
+        if masked {
+            form.masked.insert(key.to_string());
+        }
     }
 
     /// Adds a text input to the page.
@@ -567,6 +980,20 @@ impl Installer {
         values.get(index.row).cloned()
     }
 
+    /// What the field `key` is called ([`field_name`]).
+    fn name_of_field(key: &str) -> SharedString {
+        if let Some(name) = field_name(key) {
+            return name.into();
+        }
+        let number = key
+            .strip_prefix("use-")
+            .and_then(|n| n.parse::<usize>().ok());
+        match number {
+            Some(number) => format!("Use of partition {}", number + 1).into(),
+            None => key.to_string().into()
+        }
+    }
+
     /// The input `key`, drawn as the design's fields.
     pub fn text_field(&self, key: &str) -> AnyElement {
         let Some(state) = self
@@ -577,9 +1004,15 @@ impl Installer {
         else {
             return div().into_any_element();
         };
-        let input = Input::new(state)
+        let name = Self::name_of_field(key);
+        let mut input = Input::new(state)
             .id(SharedString::from(key.to_string()))
-            .aria_label(SharedString::from(key.to_string()));
+            .aria_label(name);
+        if self.form.masked.contains(key)
+            || self.dialog_form.masked.contains(key)
+        {
+            input = input.mask_toggle();
+        }
         // `Input::h` sizes multi-line inputs only; the style's height is
         // the single-line one.
         Styled::h(input, px(36.))
@@ -598,7 +1031,7 @@ impl Installer {
         };
         Select::new(state)
             .id(SharedString::from(key.to_string()))
-            .accessibility_label(SharedString::from(key.to_string()))
+            .accessibility_label(Self::name_of_field(key))
             .search_placeholder("Type to filter")
             .h(px(36.))
             .bg(theme::sidebar())
@@ -642,7 +1075,7 @@ impl Installer {
         match key {
             "confirm-disk" => self.confirm_review(window, cx),
             "creds-password" => self.submit_credentials_password(window, cx),
-            "command" | "error-command" => {
+            "pre-command" | "command" | "error-command" => {
                 self.add_command(key, window, cx);
             }
             "user-ssh" => self.add_ssh_keys(window, cx),
@@ -662,9 +1095,7 @@ impl Installer {
             Screen::Welcome if key == "keymap" => {
                 self.keymap_chosen = true;
                 self.config.keymap = value.to_string();
-                if self.options.live {
-                    crate::system::load_keymap(value);
-                }
+                self.want_keymap(value);
             }
             Screen::Welcome if key == "timezone" => {
                 self.timezone_chosen = true;
@@ -713,6 +1144,7 @@ impl Installer {
         self.draft = None;
         self.notice = None;
         self.review = None;
+        self.reviewing = None;
         self.screen = Screen::Hub;
         cx.notify();
     }
@@ -741,10 +1173,20 @@ impl Installer {
             language,
             admin: true,
             autologin: false,
-            finding_zone: false
+            finding_zone: false,
+            looking: false,
+            checking: false,
+            checked: None
         });
+        self.reviewing = None;
         self.screen = Screen::Detail(page);
         self.setup_page(page, window, cx);
+        if self.simple {
+            self.restore_step(page, window, cx);
+        }
+        if matches!(page, Page::Destination | Page::Network) {
+            self.rescan(cx);
+        }
         cx.notify();
     }
 
@@ -753,6 +1195,9 @@ impl Installer {
         let Screen::Detail(page) = self.screen else {
             return;
         };
+        if page == Page::Destination && self.check_replaced(window, cx) {
+            return;
+        }
         match self.commit_page(page, window, cx) {
             Ok(Some(next)) => {
                 self.open_page(next, window, cx);
@@ -778,6 +1223,7 @@ impl Installer {
             self.config = draft.config;
             self.credentials = draft.credentials;
         }
+        self.kept_steps.remove(&page);
         match page {
             Page::Bootloader => self.bootloader_chosen = true,
             Page::Keyboard => self.keymap_chosen = true,
@@ -1060,8 +1506,9 @@ impl Installer {
             .text_size(px(12.5))
             .text_color(theme::muted_foreground())
             .child(
-                div()
-                    .id("crumb-summary")
+                widgets::reachable_text(div().id("crumb-summary"))
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("Installation summary")
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1077,6 +1524,7 @@ impl Installer {
                     .on_click(
                         cx.listener(|this, _, _, cx| this.page_cancel(cx))
                     )
+                    .test_support()
             )
             .child(icon(IconName::ChevronRight, 13., theme::muted_foreground()))
             .child(title.to_string())
@@ -1242,7 +1690,12 @@ impl Installer {
                 div()
                     .text_size(px(13.))
                     .text_color(theme::muted_foreground())
-                    .child("Nothing has been changed on this machine.")
+                    .child(if self.stopped_before {
+                        "What the stopped installation changed on the disks \
+                         stays changed."
+                    } else {
+                        "Nothing has been changed on this machine."
+                    })
                     .into_any_element(),
                 vec![
                     any(button("dialog-stay", "Stay").on_click(
@@ -1275,43 +1728,50 @@ impl Installer {
             Dialog::Screenshot { profile, index } => {
                 self.render_screenshot_dialog(&profile, index, cx)
             }
-            Dialog::CredentialsPassword { source, wrong, .. } => self
-                .dialog_card(
-                    "Credentials file password",
-                    column()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(theme::muted_foreground())
-                                .child(format!(
-                                    "{}{source} is encrypted. Type the \
-                                     password it was saved with.",
-                                    if wrong {
-                                        "Wrong password. "
-                                    } else {
-                                        ""
-                                    }
-                                ))
-                        )
-                        .child(self.text_field("creds-password"))
-                        .into_any_element(),
-                    vec![
-                        any(button("dialog-skip", "Start without it")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_dialog(cx);
-                            }))),
-                        any(button("dialog-open", "Open")
-                            .variant(ButtonVariant::Default)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_credentials_password(window, cx);
-                            }))),
-                    ]
-                )
+            Dialog::CredentialsPassword {
+                source,
+                wrong,
+                opening,
+                ..
+            } => self.dialog_card(
+                "Credentials file password",
+                column()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::muted_foreground())
+                            .child(format!(
+                                "{}{source} is encrypted. Type the password \
+                                 it was saved with.",
+                                if wrong { "Wrong password. " } else { "" }
+                            ))
+                    )
+                    .child(self.text_field("creds-password"))
+                    .into_any_element(),
+                vec![
+                    any(button("dialog-skip", "Start without it").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.close_dialog(cx);
+                            this.attach_configured(cx);
+                        })
+                    )),
+                    any(button(
+                        "dialog-open",
+                        if opening { "Opening…" } else { "Open" }
+                    )
+                    .variant(ButtonVariant::Default)
+                    .disabled(opening)
+                    .on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.submit_credentials_password(window, cx);
+                        }
+                    ))),
+                ]
+            )
         };
         Some(
             div()
-                .id("dialog-overlay")
                 .absolute()
                 .top_0()
                 .left_0()
@@ -1327,6 +1787,9 @@ impl Installer {
                 .justify_center()
                 .occlude()
                 .child(card)
+                // Tab stays in the dialog: what is behind it is not to be
+                // changed meanwhile.
+                .focus_trap("dialog-overlay", &self.dialog_focus)
                 .into_any_element()
         )
     }
@@ -1366,41 +1829,76 @@ impl Installer {
             .into_any_element()
     }
 
-    /// Opens a sealed credentials file with the password typed.
+    /// Opens a sealed credentials file with the password typed, in the
+    /// background: making the key of it is slow on purpose.
     fn submit_credentials_password(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>
     ) {
-        let Some(Dialog::CredentialsPassword { source, tries, .. }) =
-            self.dialog.clone()
+        let password = self.value("creds-password", cx);
+        let Some(Dialog::CredentialsPassword {
+            source, opening, ..
+        }) = &mut self.dialog
         else {
             return;
         };
-        let password = self.value("creds-password", cx);
-        let mut given = Some(password);
-        let opened = zoios_installer::config::read_credentials(
-            &source,
-            None,
-            &mut |_| Ok(given.take())
-        );
+        if std::mem::replace(opening, true) {
+            return;
+        }
+        let source = source.clone();
+        cx.notify();
+        let work = cx.background_executor().spawn(async move {
+            let mut given = Some(password);
+            zoios_installer::config::read_credentials(
+                &source,
+                None,
+                &mut |_| Ok(given.take())
+            )
+            .map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.take_credentials(opened, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Takes in the credentials opened, or asks again, unless the user went
+    /// on without them.
+    fn take_credentials(
+        &mut self,
+        opened: Result<Credentials, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let Some(Dialog::CredentialsPassword {
+            wrong,
+            tries,
+            opening,
+            ..
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        *opening = false;
         match opened {
             Ok(credentials) => {
                 self.credentials = credentials;
                 self.close_dialog(cx);
+                self.attach_configured(cx);
             }
-            Err(_) if tries < 2 => {
-                self.dialog = Some(Dialog::CredentialsPassword {
-                    source,
-                    wrong: true,
-                    tries: tries + 1
-                });
+            Err(_) if *tries < 2 => {
+                *wrong = true;
+                *tries += 1;
                 self.set_dialog_value("creds-password", "", window, cx);
                 cx.notify();
             }
             Err(e) => {
-                self.dialog = None;
-                self.message("Credentials not opened", &format!("{e:#}"), cx);
+                self.message("Credentials not opened", &e, cx);
+                self.attach_configured(cx);
             }
         }
     }
@@ -1437,6 +1935,10 @@ impl Render for Installer {
         {
             self.reread_manual(window, cx);
         }
+        if std::mem::take(&mut self.selects_pending) {
+            self.refresh_selects(window, cx);
+        }
+        self.load_wanted_keymap(cx);
         let (content, footer) = self.render_screen(window, cx);
         let dialog = self.render_dialog(cx);
         div()

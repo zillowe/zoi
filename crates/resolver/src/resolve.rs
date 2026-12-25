@@ -4,9 +4,9 @@
 //! various source types (registries, local files, URLs, Git repositories)
 //! and version specifications.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{IsTerminal as _, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -19,6 +19,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
+use zoi_core::progress::Code;
 use zoi_core::types::SourceType;
 use zoi_core::utils::FileStamp;
 use zoi_core::{cache, config, types};
@@ -40,15 +41,69 @@ pub struct ResolvedSource {
     pub sharable_manifest: Option<types::SharableInstallManifest>,
     /// The Git SHA if the source is from a Git repository.
     pub git_sha: Option<String>,
-    /// The ID (`@repo/name[:sub]`) of the package that replaces the one asked
-    /// for, when that one was moved (see [`crate::moved`]).
-    pub moved_to: Option<String>
+    /// The ID (`@repo/name[:sub]`) of the package the name asked for stands
+    /// for, when that is not its own: the one that replaces a moved package
+    /// (see [`crate::moved`]), that provides a virtual name, or that was
+    /// taken among several of the same name.
+    pub moved_to: Option<String>,
+    /// The choice made, when several packages matched the name.
+    pub choice: Option<ProviderChoice>
+}
+
+/// The package taken among several that match one name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderChoice {
+    /// The name asked for.
+    pub wanted: String,
+    /// The ID (`@repo/name`) of the package taken.
+    pub chosen: String,
+    /// The IDs of the others, best first.
+    pub others: Vec<String>,
+    /// Whether the user picked it when asked.
+    pub picked: bool
+}
+
+impl ProviderChoice {
+    /// Says which package was taken and what the others are, in one line,
+    /// once per run. Says nothing when the user picked it.
+    pub fn announce(&self) {
+        /// The lines already printed.
+        static ANNOUNCED: LazyLock<Mutex<HashSet<String>>> =
+            LazyLock::new(|| Mutex::new(HashSet::new()));
+        if self.picked || self.others.is_empty() {
+            return;
+        }
+        let line = format!(
+            "Using {} for '{}' (alternatives: {}).",
+            self.chosen,
+            self.wanted,
+            self.others.join(", ")
+        );
+        if ANNOUNCED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(line.clone())
+        {
+            eprintln!("{} {line}", "::".bold().blue());
+        }
+    }
+}
+
+/// Who asks for a package, which decides what several matches mean.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Asked<'a> {
+    /// Another package depends on it. Several packages of that name are then
+    /// a choice like several providers, not something to ask the user to be
+    /// exact about.
+    pub dependency: bool,
+    /// The packages that are part of the same transaction.
+    pub with: &'a [PackageRequest]
 }
 
 impl ResolvedSource {
-    /// The source `request` stands for when its package was moved: the new
-    /// ID, its sub-package included, with the same version requirement.
-    /// `None` when it was not moved.
+    /// The source `request` stands for when its name is not the package's own
+    /// (see [`Self::moved_to`]): the ID, its sub-package included, with the
+    /// same version requirement. `None` when it is.
     #[must_use]
     pub fn moved_source(&self, request: &PackageRequest) -> Option<String> {
         let id = self.moved_to.as_ref()?;
@@ -67,7 +122,7 @@ impl ResolvedSource {
 }
 
 /// Represents a request for a package, parsed from a source string.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PackageRequest {
     /// The registry handle (e.g. 'zoidberg').
     pub handle: Option<String>,
@@ -210,6 +265,76 @@ type CachedSource = (ResolvedSource, FileStamp);
 static RESOLVED_SOURCES: LazyLock<Mutex<HashMap<SourceKey, CachedSource>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The recipes [`download_from_url`] fetched, with the
+/// [`zoi_core::utils::run_cache_generation`] then: only those are current.
+static DOWNLOADED_RECIPES: LazyLock<Mutex<HashSet<(PathBuf, u64)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The recipes picked in [`find_package_in_db`] among several with the same
+/// name, by the registry's directory, the repository asked for and the
+/// name, so that one run asks once.
+static PICKED_RECIPES: LazyLock<
+    Mutex<HashMap<(PathBuf, Option<String>, String), PathBuf>>
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Whether `source` is the URL of a recipe.
+fn is_url(source: &str) -> bool {
+    source.starts_with("http://") || source.starts_with("https://")
+}
+
+/// Splits the URL of a recipe into what to download (with its
+/// `#sha256-<hash>` or `#sha512-<hash>`, if it has one), the sub-package and
+/// the version. The last two follow the file name (`x.pkg.lua:sub@1.0`) or
+/// the hash; anywhere else, `:` and `@` belong to the URL. `None` when
+/// `source` is no URL.
+fn split_url_source(
+    source: &str
+) -> Option<(String, Option<String>, Option<String>)> {
+    if !is_url(source) {
+        return None;
+    }
+    let (address, hash) = match source.rsplit_once('#') {
+        Some((address, hash))
+            if hash.starts_with("sha256-") || hash.starts_with("sha512-") =>
+        {
+            (address, Some(hash))
+        }
+        _ => (source, None)
+    };
+    let (mut url, mut sub_package, mut version) =
+        match split_explicit_file_source(address) {
+            Some((url, sub_package, version)) => {
+                (url.to_string(), sub_package, version)
+            }
+            None => (address.to_string(), None, None)
+        };
+    if let Some(hash) = hash {
+        let (hash, wanted) = match hash.split_once('@') {
+            Some((hash, wanted)) => (hash, Some(wanted.to_string())),
+            None => (hash, None)
+        };
+        let (hash, sub) = match hash.split_once(':') {
+            Some((hash, sub)) => (hash, Some(sub.to_string())),
+            None => (hash, None)
+        };
+        url.push('#');
+        url.push_str(hash);
+        sub_package = sub.or(sub_package);
+        version = wanted.or(version);
+    }
+    Some((url, sub_package, version))
+}
+
+/// The name the file at `path` stands for: its file name without
+/// `.pkg.lua`, `.manifest.yaml` or another extension.
+fn name_from_file(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    stem.strip_suffix(".manifest")
+        .or_else(|| stem.strip_suffix(".pkg"))
+        .unwrap_or(&stem)
+        .to_string()
+}
+
 /// Splits a source string that explicitly points to a file into its components.
 fn split_explicit_file_source(
     source_str: &str
@@ -291,14 +416,6 @@ fn split_explicit_file_source(
     }
 }
 
-/// Returns the original source or the path part if available.
-fn download_source_for_explicit_path<'a>(
-    source: &'a str,
-    path_part: Option<&'a str>
-) -> &'a str {
-    path_part.unwrap_or(source)
-}
-
 /// Returns the HEAD SHA of a local Git repository.
 fn get_git_head_sha(repo_path: &Path) -> Option<String> {
     let repo = git2::Repository::open(repo_path).ok()?;
@@ -307,21 +424,22 @@ fn get_git_head_sha(repo_path: &Path) -> Option<String> {
     Some(target.to_string())
 }
 
-/// Returns the root directory of the package database.
+/// Returns the root directory of the package database: the one of the project
+/// in the current directory when the user synced it or approved the project
+/// ([`zoi_core::project_trust::usable_project_db`]), else the global one.
 ///
 /// # Errors
 ///
-/// Returns an error if the current directory cannot be retrieved.
+/// Returns an error if the current directory cannot be retrieved or the
+/// configuration cannot be read.
 pub fn get_db_root() -> Result<PathBuf> {
     if let Some(path) = zoi_core::utils::db_dir_override() {
         return Ok(path);
     }
 
-    let local_db = std::env::current_dir()?
-        .join(".zoi")
-        .join("pkgs")
-        .join("db");
-    if local_db.exists() {
+    if let Some(local_db) =
+        zoi_core::project_trust::usable_project_db(&std::env::current_dir()?)?
+    {
         return Ok(local_db);
     }
 
@@ -348,10 +466,27 @@ pub fn global_db_root() -> Result<PathBuf> {
 /// invoking user's. Returns the `db_root` path when it is found nowhere, so
 /// the caller reports it as not synced.
 ///
+/// A registry that is not synced is where this run put the recipes it
+/// fetched from it by PURL, if it did ([`zoi_purl::fetched_registry`]).
+///
 /// # Errors
 ///
 /// Returns an error if a database directory cannot be determined.
 fn synced_registry_path(db_root: &Path, handle: &str) -> Result<PathBuf> {
+    let path = database_path_of(db_root, handle)?;
+    if zoi_purl::is_synced(&path) {
+        return Ok(path);
+    }
+    Ok(zoi_purl::fetched_registry(handle).unwrap_or(path))
+}
+
+/// The directory of the registry `handle` in the first database that has
+/// it; the one in `db_root` when none does.
+///
+/// # Errors
+///
+/// Returns an error if a database directory cannot be determined.
+fn database_path_of(db_root: &Path, handle: &str) -> Result<PathBuf> {
     let path = db_root.join(handle);
     if path.exists() {
         return Ok(path);
@@ -465,24 +600,29 @@ pub fn archive_sub_package(path: &Path) -> Option<String> {
 ///
 /// Returns an error if the source string format is invalid.
 pub fn parse_source_string(source_str: &str) -> Result<PackageRequest> {
+    if let Some((url, sub_package, version_spec)) = split_url_source(source_str)
+    {
+        let address = url.split(['?', '#']).next().unwrap_or_default();
+        let path = Path::new(address);
+        return Ok(PackageRequest {
+            handle: None,
+            repo: None,
+            name: name_from_file(path),
+            sub_package: sub_package.or_else(|| archive_sub_package(path)),
+            version_spec
+        });
+    }
+
     if let Some((path_part, sub_package_from_path, version_spec)) =
         split_explicit_file_source(source_str)
     {
         let path = std::path::Path::new(path_part);
-        let file_stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let name = if let Some(stripped) = file_stem.strip_suffix(".manifest") {
-            stripped.to_string()
-        } else if let Some(stripped) = file_stem.strip_suffix(".pkg") {
-            stripped.to_string()
-        } else {
-            file_stem.to_string()
-        };
         let sub_package =
             sub_package_from_path.or_else(|| archive_sub_package(path));
         return Ok(PackageRequest {
             handle: None,
             repo: None,
-            name,
+            name: name_from_file(path),
             sub_package,
             version_spec
         });
@@ -579,11 +719,12 @@ fn indexed_provider_candidates(
         return None;
     }
     // Names are plain (letters, digits, `.`, `_`, `+`, `-`), so JSON holds
-    // them unescaped.
-    let quoted = serde_json::to_string(name).ok()?;
+    // them unescaped. A provided name may have capitals (`libGL.so`).
+    let quoted = serde_json::to_string(&name.to_ascii_lowercase()).ok()?;
     let mut stmt = conn
         .prepare(
-            "SELECT path FROM index_cache WHERE instr(package_json, ?1) > 0"
+            "SELECT path FROM index_cache WHERE instr(lower(package_json), \
+             ?1) > 0"
         )
         .ok()?;
     let mut paths: Vec<PathBuf> = stmt
@@ -596,10 +737,127 @@ fn indexed_provider_candidates(
     Some(paths)
 }
 
-/// Searches for a package in the synced package database.
+/// Where a package stands among those that match one name: the lowest is
+/// taken. An installed one, one of the same transaction, one with that very
+/// name, then the registry's order of its repositories, then the name.
+type ProviderRank = (bool, bool, bool, usize, String, String);
+
+/// The order of the packages of one registry that match the name asked for.
+struct ProviderOrder<'a> {
+    /// The name asked for.
+    wanted: &'a str,
+    /// The registry's handle.
+    handle: Option<&'a str>,
+    /// The other packages of the transaction.
+    with: &'a [PackageRequest],
+    /// The registry's repositories, in its own order.
+    repos: Vec<String>,
+    /// The repository and name of each package installed from this registry.
+    installed: HashSet<(String, String)>
+}
+
+impl<'a> ProviderOrder<'a> {
+    /// The order for `wanted` in the registry at `registry_path`. The
+    /// repositories are in the order of its `repo.yaml`, else of `searched`.
+    fn new(
+        wanted: &'a str,
+        handle: Option<&'a str>,
+        with: &'a [PackageRequest],
+        registry_path: &Path,
+        searched: &[String]
+    ) -> Self {
+        let installed = crate::local::get_installed_packages()
+            .unwrap_or_default()
+            .into_iter()
+            // Another registry may have a package of the same name.
+            .filter(|p| {
+                handle.is_none_or(|handle| {
+                    p.registry_handle.eq_ignore_ascii_case(handle)
+                })
+            })
+            .map(|p| (p.repo.to_lowercase(), p.name.to_lowercase()))
+            .collect();
+        Self {
+            wanted,
+            handle,
+            with,
+            repos: repo_order(registry_path)
+                .unwrap_or_else(|| searched.to_vec()),
+            installed
+        }
+    }
+
+    /// The rank of the package `name` in the repository `repo`.
+    fn rank(&self, repo: &str, name: &str) -> ProviderRank {
+        let repo = repo.to_lowercase();
+        let name = name.to_lowercase();
+        let in_transaction = self.with.iter().any(|other| {
+            other.name == name
+                && other.repo.as_ref().is_none_or(|r| *r == repo)
+                && (other.handle.is_none()
+                    || other.handle.as_deref() == self.handle)
+        });
+        (
+            !self.installed.contains(&(repo.clone(), name.clone())),
+            !in_transaction,
+            name != self.wanted,
+            repo_place(&self.repos, &repo),
+            name,
+            repo
+        )
+    }
+}
+
+/// The names of the repositories of the registry at `registry_path`, in the
+/// order its `repo.yaml` lists them; `None` when it cannot be read.
+#[must_use]
+pub fn repo_order(registry_path: &Path) -> Option<Vec<String>> {
+    let config = config::read_repo_config(registry_path).ok()?;
+    Some(config.repos.into_iter().map(|r| r.name).collect())
+}
+
+/// The place of `repo` in `repos` (see [`repo_order`]): that of the
+/// repository it is nested in, and after all of them when it is in none.
+#[must_use]
+pub fn repo_place(repos: &[String], repo: &str) -> usize {
+    let major = repo.split('/').next().unwrap_or_default();
+    repos
+        .iter()
+        .position(|r| r.eq_ignore_ascii_case(major))
+        .unwrap_or(usize::MAX)
+}
+
+/// The packages `sources` name, for [`Asked::with`]: those of registries,
+/// not recipe files, archives or URLs.
+#[must_use]
+pub fn requested_packages(sources: &[String]) -> Vec<PackageRequest> {
+    sources
+        .iter()
+        .filter(|source| {
+            split_url_source(source).is_none()
+                && split_explicit_file_source(source).is_none()
+        })
+        .filter_map(|source| parse_source_string(source).ok())
+        .collect()
+}
+
+/// Searches for a package in the synced package database: one with the name
+/// asked for, else one that provides it.
+///
+/// When several match, the user picks one. With `quiet` or `yes`, or without
+/// a terminal, the first in [`ProviderOrder`] is taken, but a name the user
+/// typed that is a package in several repositories is an error, which names
+/// them.
+///
+/// # Errors
+///
+/// Returns an error if the registry is not synced, the package is not in it,
+/// its recipe cannot be read or no package was picked.
 fn find_package_in_db(
     request: &PackageRequest,
-    quiet: bool
+    asked: Asked<'_>,
+    quiet: bool,
+    yes: bool
 ) -> Result<ResolvedSource> {
     /// Internal structure to hold metadata of a found package during
     /// resolution.
@@ -732,7 +990,9 @@ fn find_package_in_db(
 
             let (registry_path, effective_handle) = if default_path.exists()
                 && (default_path.join("repo.yaml").exists()
-                    || default_path.join("packages.json").exists())
+                    || default_path.join("packages.json").exists()
+                    || zoi_purl::fetched_registry(&default_handle).as_ref()
+                        == Some(&default_path))
             {
                 (default_path, default_handle)
             } else {
@@ -815,6 +1075,31 @@ fn find_package_in_db(
     };
 
     let mut found_packages = Vec::new();
+    // Why the first recipe with this name that cannot be used cannot.
+    let mut broken = None;
+    let mut look_at = |path: PathBuf, repo_name: &str| {
+        if !path.exists() {
+            return;
+        }
+        match process_found_package(
+            path.clone(),
+            repo_name,
+            is_default_registry,
+            &registry_db_path,
+            quiet
+        ) {
+            Ok(found) => found_packages.push(found),
+            Err(e) => {
+                broken.get_or_insert_with(|| {
+                    e.context(format!(
+                        "The recipe of '{}' cannot be used: {}",
+                        request.name,
+                        path.display()
+                    ))
+                });
+            }
+        }
+    };
 
     if request.name.contains('/') {
         let pkg_name = Path::new(&request.name)
@@ -827,18 +1112,7 @@ fn find_package_in_db(
                 .join(repo_name)
                 .join(&request.name)
                 .join(format!("{pkg_name}.pkg.lua"));
-
-            if path.exists()
-                && let Ok(found) = process_found_package(
-                    path,
-                    repo_name,
-                    is_default_registry,
-                    &registry_db_path,
-                    quiet
-                )
-            {
-                found_packages.push(found);
-            }
+            look_at(path, repo_name);
         }
     } else {
         for repo_name in &repos_to_search {
@@ -846,22 +1120,24 @@ fn find_package_in_db(
                 registry_db_path.join(repo_name).join(&request.name);
             let pkg_file_path =
                 pkg_dir_path.join(format!("{}.pkg.lua", request.name));
-
-            if pkg_file_path.exists()
-                && let Ok(found) = process_found_package(
-                    pkg_file_path,
-                    repo_name,
-                    is_default_registry,
-                    &registry_db_path,
-                    quiet
-                )
-            {
-                found_packages.push(found);
-            }
+            look_at(pkg_file_path, repo_name);
         }
     }
+    // Not another package that provides the name, and not "not found".
+    if found_packages.is_empty()
+        && let Some(e) = broken
+    {
+        return Err(e);
+    }
 
-    if found_packages.is_empty() {
+    let by_name = !found_packages.is_empty();
+    // A dependency on a plain name is met by a provider too, which goes
+    // first when it is installed or being installed. With a version, it means
+    // the versions of the package itself.
+    let providers_too = asked.dependency
+        && request.repo.is_none()
+        && request.version_spec.is_none();
+    if !by_name || providers_too {
         // The recipes that may provide the name: those the last sync's index
         // mentions it in, else (no usable index) every recipe.
         let indexed =
@@ -892,9 +1168,20 @@ fn find_package_in_db(
                     .collect()
             };
             for recipe in recipes {
-                if let Ok(pkg) = parse_recipe(&recipe, None, None, true)
+                let parsed = if indexed.is_some() {
+                    parse_recipe(&recipe, None, None, true)
+                } else {
+                    // Nobody asked for most of these.
+                    zoi_lua::parser::parse_lua_package_for_index(
+                        &recipe.to_string_lossy()
+                    )
+                };
+                if let Ok(pkg) = parsed
                     && default_install_provides(&pkg).is_some_and(|provides| {
-                        provides.contains(&request.name)
+                        // The requested name is in lowercase.
+                        provides.iter().any(|provided| {
+                            provided.eq_ignore_ascii_case(&request.name)
+                        })
                     })
                 {
                     let major_repo = repo_name
@@ -1005,18 +1292,29 @@ fn find_package_in_db(
         }
     }
 
+    // A repository and one nested in it can both be searched.
+    let mut seen = HashSet::new();
+    found_packages.retain(|p| seen.insert(p.path.clone()));
+    let plain_id = |p: &FoundPackage| {
+        format!("@{}/{}", p.repo_name, name_from_file(&p.path))
+    };
+    let id_of = |p: &FoundPackage| match &request.sub_package {
+        Some(sub) => format!("{}:{sub}", plain_id(p)),
+        None => plain_id(p)
+    };
+
     if found_packages.is_empty() {
         if let Some(repo) = &request.repo {
-            Err(anyhow!(
+            Err(Code::NotFound.mark(anyhow!(
                 "Package '{}' not found in repository '@{}'.",
                 request.name,
                 repo
-            ))
+            )))
         } else {
-            Err(anyhow!(
+            Err(Code::NotFound.mark(anyhow!(
                 "Package '{}' not found in any active repositories.",
                 request.name
-            ))
+            )))
         }
     } else if found_packages.len() == 1 {
         let chosen = found_packages.first().ok_or_else(|| {
@@ -1031,9 +1329,73 @@ fn find_package_in_db(
             registry_handle: registry_handle.clone(),
             sharable_manifest: None,
             git_sha: None,
-            moved_to
+            moved_to: moved_to.or_else(|| (!by_name).then(|| id_of(chosen))),
+            choice: None
         })
     } else {
+        let order = ProviderOrder::new(
+            &request.name,
+            registry_handle.as_deref(),
+            asked.with,
+            &registry_db_path,
+            &repos_to_search
+        );
+        found_packages.sort_by_cached_key(|p| {
+            order.rank(&p.repo_name, &name_from_file(&p.path))
+        });
+        let resolved = |chosen: &FoundPackage, picked: bool| ResolvedSource {
+            path: chosen.path.clone(),
+            source_type: chosen.source_type.clone(),
+            repo_name: Some(chosen.repo_name.clone()),
+            repo_type: Some(chosen.repo_type.clone()),
+            registry_handle: registry_handle.clone(),
+            sharable_manifest: None,
+            git_sha: None,
+            moved_to: Some(id_of(chosen)),
+            choice: Some(ProviderChoice {
+                wanted: request.name.clone(),
+                chosen: plain_id(chosen),
+                others: found_packages
+                    .iter()
+                    .filter(|p| p.path != chosen.path)
+                    .map(plain_id)
+                    .collect(),
+                picked
+            })
+        };
+        let question = (
+            registry_db_path.clone(),
+            request.repo.clone(),
+            request.name.clone()
+        );
+        let picked = PICKED_RECIPES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&question)
+            .cloned();
+        if let Some(chosen) = found_packages
+            .iter()
+            .find(|p| Some(&p.path) == picked.as_ref())
+        {
+            return Ok(resolved(chosen, true));
+        }
+        if quiet || yes || !std::io::stdin().is_terminal() {
+            if by_name && !asked.dependency {
+                let ids: Vec<String> =
+                    found_packages.iter().map(plain_id).collect();
+                return Err(anyhow!(
+                    "Several packages are named '{}': {}. Name the one you \
+                     want.",
+                    request.name,
+                    ids.join(", ")
+                ));
+            }
+            let first = found_packages.first().ok_or_else(|| {
+                anyhow!("Found packages list is unexpectedly empty")
+            })?;
+            return Ok(resolved(first, false));
+        }
+
         println!(
             "Found multiple packages named or providing '{}'. Please choose \
              one:",
@@ -1042,12 +1404,18 @@ fn find_package_in_db(
 
         let mut table = Table::new();
         table.load_style(UTF8_FULL);
-        table.set_header(vec!["#", "Repo", "License", "Size", "Description"]);
+        table.set_header(vec![
+            "#",
+            "Package",
+            "License",
+            "Size",
+            "Description",
+        ]);
 
         for (i, p) in found_packages.iter().enumerate() {
             table.add_row(vec![
                 (i + 1).to_string(),
-                p.repo_name.clone(),
+                plain_id(p),
                 p.license.clone(),
                 p.size.map_or_else(
                     || "unknown".to_string(),
@@ -1058,10 +1426,7 @@ fn find_package_in_db(
         }
         println!("{table}");
 
-        let items: Vec<String> = found_packages
-            .iter()
-            .map(|p| format!("@{}", p.repo_name.bold()))
-            .collect();
+        let items: Vec<String> = found_packages.iter().map(plain_id).collect();
 
         let selection = Select::with_theme(&ColorfulTheme::default())
             .with_prompt("Select a provider")
@@ -1072,37 +1437,49 @@ fn find_package_in_db(
         let chosen = found_packages
             .get(selection)
             .ok_or_else(|| anyhow!("Invalid selection"))?;
-        println!(
-            "Selected package '{}' from repo '{}'",
-            request.name, chosen.repo_name
-        );
+        println!("Selected package '{}'", plain_id(chosen));
+        PICKED_RECIPES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(question, chosen.path.clone());
 
-        Ok(ResolvedSource {
-            path: chosen.path.clone(),
-            source_type: chosen.source_type.clone(),
-            repo_name: Some(chosen.repo_name.clone()),
-            repo_type: Some(chosen.repo_type.clone()),
-            registry_handle: registry_handle.clone(),
-            sharable_manifest: None,
-            git_sha: None,
-            moved_to: None
-        })
+        Ok(resolved(chosen, true))
     }
 }
 
-/// Downloads a package definition from a URL and caches it locally.
+/// The recipe at `path`, downloaded from a URL.
+fn downloaded_recipe(path: PathBuf) -> ResolvedSource {
+    ResolvedSource {
+        path,
+        source_type: SourceType::Url,
+        repo_name: None,
+        repo_type: None,
+        registry_handle: Some("local".to_string()),
+        sharable_manifest: None,
+        git_sha: None,
+        moved_to: None,
+        choice: None
+    }
+}
+
+/// Downloads a package definition from a URL into the cache, and checks it
+/// against the hash the URL ends in (`#sha256-<hash>`), if any.
+///
+/// The cached file is used instead when it has that hash, or was downloaded
+/// earlier in this run. Offline, an older one is used with a warning.
+///
+/// # Errors
+///
+/// Returns an error if the download fails, the hash does not match, or Zoi
+/// is offline and the recipe is not in the cache.
 fn download_from_url(url: &str) -> Result<ResolvedSource> {
-    let (base_url, expected_hash) = if let Some((base, hash_part)) =
-        url.split_once('#')
-    {
-        if hash_part.starts_with("sha256-") || hash_part.starts_with("sha512-")
+    let (base_url, expected_hash) = match url.split_once('#') {
+        Some((base, hash))
+            if hash.starts_with("sha256-") || hash.starts_with("sha512-") =>
         {
-            (base, Some(hash_part))
-        } else {
-            (url, None)
+            (base, Some(hash))
         }
-    } else {
-        (url, None)
+        _ => (url, None)
     };
 
     let cache_dir = cache::get_pkgdef_cache_root()?;
@@ -1113,38 +1490,34 @@ fn download_from_url(url: &str) -> Result<ResolvedSource> {
         zoi_core::hash::DEFAULT_ALGORITHM
     );
     let cache_path = cache_dir.join(format!("{url_hash}.pkg.lua"));
+    let this_run =
+        (cache_path.clone(), zoi_core::utils::run_cache_generation());
 
     if cache_path.exists() {
         if let Some(hash) = expected_hash {
-            let mut file = fs::File::open(&cache_path)?;
-            let mut content = Vec::new();
-            file.read_to_end(&mut content)?;
-            if verify_content_hash(&content, hash)? {
-                return Ok(ResolvedSource {
-                    path: cache_path,
-                    source_type: SourceType::Url,
-                    repo_name: None,
-                    repo_type: None,
-                    registry_handle: Some("local".to_string()),
-                    sharable_manifest: None,
-                    git_sha: None,
-                    moved_to: None
-                });
+            if verify_content_hash(&fs::read(&cache_path)?, hash)? {
+                return Ok(downloaded_recipe(cache_path));
             }
-            println!("Cached definition hash mismatch, re-downloading...");
-            fs::remove_file(&cache_path)?;
-        } else {
-            return Ok(ResolvedSource {
-                path: cache_path,
-                source_type: SourceType::Url,
-                repo_name: None,
-                repo_type: None,
-                registry_handle: Some("local".to_string()),
-                sharable_manifest: None,
-                git_sha: None,
-                moved_to: None
-            });
+        } else if DOWNLOADED_RECIPES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&this_run)
+        {
+            return Ok(downloaded_recipe(cache_path));
+        } else if zoi_core::offline::is_offline() {
+            eprintln!(
+                "{}: Zoi is in offline mode. Using the copy of {base_url} \
+                 downloaded earlier, which may be out of date.",
+                "Warning".yellow()
+            );
+            return Ok(downloaded_recipe(cache_path));
         }
+    }
+    if zoi_core::offline::is_offline() {
+        return Err(anyhow!(
+            "Cannot download package definition from URL '{url}': Zoi is in \
+             offline mode."
+        ));
     }
 
     println!("Downloading package definition from URL...");
@@ -1214,18 +1587,13 @@ fn download_from_url(url: &str) -> Result<ResolvedSource> {
         println!("{} Integrity verified.", "::".green());
     }
 
-    fs::write(&cache_path, &downloaded_bytes)?;
+    zoi_core::atomic::replace(&cache_path, &downloaded_bytes, 0o644)?;
+    DOWNLOADED_RECIPES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(this_run);
 
-    Ok(ResolvedSource {
-        path: cache_path,
-        source_type: SourceType::Url,
-        repo_name: None,
-        repo_type: None,
-        registry_handle: Some("local".to_string()),
-        sharable_manifest: None,
-        git_sha: None,
-        moved_to: None
-    })
+    Ok(downloaded_recipe(cache_path))
 }
 
 /// Verifies the hash of the given content against a hash specification.
@@ -1307,6 +1675,13 @@ pub fn resolve_version_from_url(url: &str, channel: &str) -> Result<String> {
     let resp = loop {
         attempt += 1;
         match client.get(url).send() {
+            // An error page is not a version.
+            Ok(r) if !r.status().is_success() => {
+                return Err(anyhow!(
+                    "Failed to fetch a version from {url} (HTTP {})",
+                    r.status()
+                ));
+            }
             Ok(r) => match r.text() {
                 Ok(t) => break t,
                 Err(e) => {
@@ -1416,6 +1791,13 @@ pub fn get_default_version(
             let resp = loop {
                 attempt += 1;
                 match client.get(ver).send() {
+                    // An error page is not a version.
+                    Ok(r) if !r.status().is_success() => {
+                        return Err(anyhow!(
+                            "Failed to fetch a version from {ver} (HTTP {})",
+                            r.status()
+                        ));
+                    }
                     Ok(r) => match r.text() {
                         Ok(t) => break t,
                         Err(e) => {
@@ -1640,8 +2022,7 @@ pub fn resolve_requested_version_spec(
 fn source_cache_key(source: &str) -> String {
     let registry_lookup = !(source.ends_with(".manifest.json")
         || source.ends_with(".manifest.yaml")
-        || source.starts_with("http://")
-        || source.starts_with("https://")
+        || is_url(source)
         || source.starts_with("#git@")
         || split_explicit_file_source(source).is_some());
     if registry_lookup
@@ -1679,6 +2060,28 @@ pub fn resolve_source(
     quiet: bool,
     yes: bool
 ) -> Result<ResolvedSource> {
+    let resolved =
+        resolve_source_for(source, Asked::default(), scope, quiet, yes)?;
+    if let Some(choice) = &resolved.choice {
+        choice.announce();
+    }
+    Ok(resolved)
+}
+
+/// [`resolve_source`] for a source that is a dependency or part of a
+/// transaction (see [`Asked`]). A choice among several packages is not
+/// announced: the caller may still make another one.
+///
+/// # Errors
+///
+/// Returns an error if resolution fails or if an untrusted source is rejected.
+pub fn resolve_source_for(
+    source: &str,
+    asked: Asked<'_>,
+    scope: Option<types::Scope>,
+    quiet: bool,
+    yes: bool
+) -> Result<ResolvedSource> {
     let (config, config_token) =
         config::read_config_versioned().unwrap_or_default();
     let max_depth = config.max_resolution_depth.unwrap_or(7);
@@ -1686,7 +2089,12 @@ pub fn resolve_source(
     // sources many times. The key holds everything the lookup reads (the
     // configuration's state through its token); a result is reused only
     // while its recipe is unchanged.
+    // What a plain name stands for differs between a dependency and a typed
+    // name.
+    let reusable = !asked.dependency
+        || parse_source_string(source).is_ok_and(|r| r.repo.is_some());
     let key = config_token
+        .filter(|_| reusable)
         .zip(get_db_root().ok())
         .map(|(token, db_root)| {
             (
@@ -1710,14 +2118,16 @@ pub fn resolve_source(
         hit
     } else {
         let loaded_at = std::time::SystemTime::now();
-        let resolved =
-            resolve_source_recursive(source, 0, max_depth, scope, quiet)?;
+        let resolved = resolve_source_recursive(
+            source, asked, 0, max_depth, scope, quiet, yes
+        )?;
         if let Some(key) = key
             && matches!(
                 resolved.source_type,
                 SourceType::OfficialRepo | SourceType::UntrustedRepo(_)
             )
             && resolved.sharable_manifest.is_none()
+            && resolved.choice.is_none()
             && let Some(stamp) = FileStamp::of(&resolved.path)
             && stamp.settled_before(loaded_at)
         {
@@ -1916,27 +2326,41 @@ fn resolve_package_and_version_uncached(
     }
     pkg.version = Some(version_string.clone());
 
-    let mut revision_mismatch =
-        pin.revision.clone().filter(|r| *r != pkg.revision);
-    let epoch_mismatch = pin.epoch.filter(|e| *e != pkg.epoch);
     // An earlier build the registry has moved on from can still be
     // installed from its archive when that is in the cache (as `zoi
     // downgrade` offers it).
-    if let Some(revision) = revision_mismatch.clone()
-        && epoch_mismatch.is_none()
-        && cached_build_exists(
-            &pkg.name,
-            &zoi_core::version::file_version(
-                pkg.epoch,
-                &version_string,
-                &revision
+    if let Some(revision) = &pin.revision {
+        let is_cached = |epoch: u32| {
+            cached_build_exists(
+                &pkg.name,
+                &zoi_core::version::file_version(
+                    epoch,
+                    &version_string,
+                    revision
+                )
             )
-        )
-    {
-        pkg.revision = revision;
-        revision_mismatch = None;
+        };
+        let epoch = pin.epoch.unwrap_or(pkg.epoch);
+        if (epoch != pkg.epoch || *revision != pkg.revision) && is_cached(epoch)
+        {
+            pkg.epoch = epoch;
+            pkg.revision.clone_from(revision);
+        } else if pin.epoch.is_none()
+            && pkg.epoch != 0
+            && pkg_with_repo.version.as_ref() != Some(&version_string)
+            && !is_cached(pkg.epoch)
+            && is_cached(0)
+        {
+            // From before the package had an epoch, which full versions
+            // leave out.
+            pkg.epoch = 0;
+            pkg.revision.clone_from(revision);
+        }
     }
-    if revision_mismatch.is_some() || epoch_mismatch.is_some() {
+    let other_revision =
+        pin.revision.as_ref().is_some_and(|r| *r != pkg.revision);
+    let other_epoch = pin.epoch.is_some_and(|e| e != pkg.epoch);
+    if other_revision || other_epoch {
         return Err(anyhow!(
             "'{source_str}' asks for build {} of '{}', but the registry has \
              {}.",
@@ -1970,10 +2394,12 @@ fn resolve_package_and_version_uncached(
 /// Recursively resolves a source identifier.
 fn resolve_source_recursive(
     source: &str,
+    asked: Asked<'_>,
     depth: u8,
     max_depth: u8,
     scope: Option<types::Scope>,
-    quiet: bool
+    quiet: bool,
+    yes: bool
 ) -> Result<ResolvedSource> {
     if max_depth > 0 && depth > max_depth {
         let msg = format!(
@@ -2013,15 +2439,18 @@ fn resolve_source_recursive(
         );
         let mut resolved_source = resolve_source_recursive(
             &new_source,
+            asked,
             depth + 1,
             max_depth,
             scope,
-            quiet
+            quiet,
+            yes
         )?;
         resolved_source.sharable_manifest = Some(sharable_manifest);
         return Ok(resolved_source);
     }
 
+    let url = split_url_source(source).map(|(url, _, _)| url);
     let path_part = split_explicit_file_source(source).map(|(path, _, _)| path);
 
     let request = parse_source_string(source)?;
@@ -2108,10 +2537,11 @@ fn resolve_source_recursive(
             base_url,
             branch_sep,
             branch,
-            pkg_lua_path_in_repo
-                .to_str()
-                .ok_or_else(|| anyhow!("Package path contains invalid UTF-8"))?
-                .replace('\\', "/")
+            zoi_core::utils::with_forward_slashes(
+                pkg_lua_path_in_repo.to_str().ok_or_else(|| anyhow!(
+                    "Package path contains invalid UTF-8"
+                ))?
+            )
         );
 
         let pkg_lua_content = download_content_from_url(&pkg_lua_url)?;
@@ -2137,7 +2567,8 @@ fn resolve_source_recursive(
             registry_handle: None,
             sharable_manifest: None,
             git_sha: None,
-            moved_to: None
+            moved_to: None,
+            choice: None
         });
     }
 
@@ -2198,16 +2629,11 @@ fn resolve_source_recursive(
             registry_handle: Some("local".to_string()),
             sharable_manifest: None,
             git_sha,
-            moved_to: None
+            moved_to: None,
+            choice: None
         }
-    } else if source.starts_with("http://") || source.starts_with("https://") {
-        if zoi_core::offline::is_offline() {
-            return Err(anyhow!(
-                "Cannot download package definition from URL '{source}': Zoi \
-                 is in offline mode."
-            ));
-        }
-        download_from_url(download_source_for_explicit_path(source, path_part))?
+    } else if let Some(url) = url {
+        download_from_url(&url)?
     } else if let Some(path_part) = path_part {
         let path = zoi_core::utils::expand_tilde(path_part);
         if !path.exists() {
@@ -2224,7 +2650,8 @@ fn resolve_source_recursive(
             registry_handle: Some("local".to_string()),
             sharable_manifest: None,
             git_sha: None,
-            moved_to: None
+            moved_to: None,
+            choice: None
         }
     } else if zoi_core::utils::is_mini_mode() {
         let set_reg = zoi_core::builtin::registry::get_set()?;
@@ -2269,7 +2696,7 @@ fn resolve_source_recursive(
         };
         resolved
     } else {
-        find_package_in_db(&request, quiet)?
+        find_package_in_db(&request, asked, quiet, yes)?
     };
 
     let pkg_for_alt_check =
@@ -2278,77 +2705,31 @@ fn resolve_source_recursive(
     if let Some(alt_source) = pkg_for_alt_check.alt {
         println!("Found 'alt' source. Resolving from: {}", alt_source.cyan());
 
-        let alt_resolved_source = if alt_source.starts_with("http://")
-            || alt_source.starts_with("https://")
-        {
-            println!("Downloading 'alt' source from: {}", alt_source.cyan());
-            let client = zoi_core::utils::get_http_client()?;
-            let mut attempt = 0u32;
-            let response = loop {
-                attempt += 1;
-                match client.get(&alt_source).send() {
-                    Ok(resp) => break resp,
-                    Err(e) => {
-                        if attempt < 3 {
-                            eprintln!(
-                                "{}: download failed ({}). Retrying...",
-                                "Network".yellow(),
-                                e
-                            );
-                            zoi_core::utils::retry_backoff_sleep(attempt);
-                            continue;
-                        }
-                        return Err(anyhow!(
-                            "Failed to download file after {attempt} \
-                             attempts: {e}"
-                        ));
-                    }
-                }
-            };
-            if !response.status().is_success() {
-                return Err(anyhow!(
-                    "Failed to download alt source (HTTP {}): {}",
-                    response.status(),
-                    alt_source
-                ));
-            }
-
-            let content = response.text()?;
-
-            let cache_dir = cache::get_pkgdef_cache_root()?;
-            fs::create_dir_all(&cache_dir)?;
-
-            let hash = zoi_core::hash::calculate_string_hash(
-                &alt_source,
-                zoi_core::hash::DEFAULT_ALGORITHM
-            );
-            let cache_path = cache_dir.join(format!("{hash}.pkg.lua"));
-
-            fs::write(&cache_path, content.as_bytes())?;
-
-            resolve_source_recursive(
-                cache_path.to_str().ok_or_else(|| {
+        // A URL is downloaded, and checked against its hash, here; the recipe
+        // it leads to may have an `alt` of its own.
+        let next = if is_url(&alt_source) {
+            let downloaded = download_from_url(&alt_source)?.path;
+            downloaded
+                .to_str()
+                .ok_or_else(|| {
                     anyhow!(
                         "Cache path contains invalid UTF-8 characters: {}",
-                        cache_path.display()
+                        downloaded.display()
                     )
-                })?,
-                depth + 1,
-                max_depth,
-                scope,
-                quiet
-            )?
+                })?
+                .to_string()
         } else {
-            resolve_source_recursive(
-                &alt_source,
-                depth + 1,
-                max_depth,
-                scope,
-                quiet
-            )?
+            alt_source
         };
-
-        return Ok(alt_resolved_source);
+        return resolve_source_recursive(
+            &next,
+            asked,
+            depth + 1,
+            max_depth,
+            scope,
+            quiet,
+            yes
+        );
     }
 
     Ok(resolved_source)
@@ -2356,7 +2737,7 @@ fn resolve_source_recursive(
 
 #[cfg(test)]
 mod tests {
-    use super::{download_source_for_explicit_path, split_version_pin};
+    use super::{parse_source_string, split_url_source, split_version_pin};
 
     /// A package whose current version is `version`.
     fn pkg(version: &str) -> zoi_core::types::Package {
@@ -2372,7 +2753,7 @@ mod tests {
     fn sub_package_archives_name_their_sub_package() {
         use std::path::Path;
 
-        use super::{archive_sub_package, parse_source_string};
+        use super::archive_sub_package;
         assert_eq!(
             archive_sub_package(Path::new(
                 "./zt-split-2.0.0-1-linux-amd64.cli.zpa"
@@ -2431,22 +2812,56 @@ mod tests {
         assert_eq!(pin.revision.as_deref(), Some("1"));
     }
 
+    /// A URL is downloaded with its hash and without the sub-package and
+    /// version that follow it, and `https:` is not taken for a name.
     #[test]
-    fn test_download_source_for_explicit_http_channel_uses_base_url() {
-        let source = "http://127.0.0.1:8000/test.pkg.lua@stable";
-        let path_part = Some("http://127.0.0.1:8000/test.pkg.lua");
-        assert_eq!(
-            download_source_for_explicit_path(source, path_part),
-            "http://127.0.0.1:8000/test.pkg.lua"
-        );
-    }
-
-    #[test]
-    fn test_download_source_for_plain_http_source_uses_original() {
-        let source = "http://127.0.0.1:8000/test.pkg.lua";
-        assert_eq!(
-            download_source_for_explicit_path(source, None),
-            "http://127.0.0.1:8000/test.pkg.lua"
-        );
+    fn urls_are_split_after_the_file_name_or_the_hash() {
+        for (source, url, sub, version) in [
+            ("https://h/x.pkg.lua", "https://h/x.pkg.lua", None, None),
+            (
+                "http://127.0.0.1:80/x.pkg.lua@stable",
+                "http://127.0.0.1:80/x.pkg.lua",
+                None,
+                Some("stable")
+            ),
+            (
+                "https://h/x.pkg.lua:cli@1.0",
+                "https://h/x.pkg.lua",
+                Some("cli"),
+                Some("1.0")
+            ),
+            (
+                "https://h/x.pkg.lua#sha256-ab",
+                "https://h/x.pkg.lua#sha256-ab",
+                None,
+                None
+            ),
+            (
+                "https://h/x.pkg.lua#sha256-ab:cli@1.0",
+                "https://h/x.pkg.lua#sha256-ab",
+                Some("cli"),
+                Some("1.0")
+            ),
+            (
+                "https://h/x.pkg.lua:cli@1.0#sha512-ab",
+                "https://h/x.pkg.lua#sha512-ab",
+                Some("cli"),
+                Some("1.0")
+            ),
+            (
+                "https://me@h:8080/x.pkg.lua?raw=1",
+                "https://me@h:8080/x.pkg.lua?raw=1",
+                None,
+                None
+            )
+        ] {
+            let (found, _, _) = split_url_source(source).expect("a URL");
+            assert_eq!(found, url, "{source}");
+            let request = parse_source_string(source).expect("parses");
+            assert_eq!(request.name, "x", "{source}");
+            assert_eq!(request.sub_package.as_deref(), sub, "{source}");
+            assert_eq!(request.version_spec.as_deref(), version, "{source}");
+        }
+        assert!(split_url_source("@core/x").is_none());
     }
 }

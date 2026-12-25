@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zoi_core::utils;
@@ -55,6 +55,11 @@ impl Generation {
     }
 }
 
+/// Reads the record at `path`.
+fn read_record(path: &Path) -> Result<Generation> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
 /// The configuration a generation applied, saved in its directory.
 const GENERATION_CONFIG: &str = "system.json";
 
@@ -78,7 +83,9 @@ impl GenerationManager {
     }
 
     /// Opens the generation store under an explicit root, creating it if
-    /// absent.
+    /// absent. As root, the saved configurations that every user can read, as
+    /// Zoi before 1.40.0 left them, are made private: they have password
+    /// hashes.
     ///
     /// # Errors
     ///
@@ -88,10 +95,38 @@ impl GenerationManager {
         if !root.exists() {
             fs::create_dir_all(&root)?;
         }
-        Ok(Self { root })
+        let manager = Self { root };
+        // For anybody else there is nothing to do about it.
+        let _ = manager.make_private();
+        Ok(manager)
     }
 
-    /// Reads every recorded generation, oldest first.
+    /// Takes the saved configurations of all generations away from everybody
+    /// but root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the permissions of one cannot be changed; the
+    /// others are done all the same.
+    fn make_private(&self) -> Result<()> {
+        let mut result = Ok(());
+        for entry in fs::read_dir(&self.root)? {
+            let dir = entry?.path();
+            for file in [GENERATION_CONFIG, GENERATION_SOURCE] {
+                let path = dir.join(file);
+                if let Err(e) = crate::apply::make_private(&path) {
+                    result = Err(anyhow!(
+                        "every user can read the password hashes in {}: {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        result
+    }
+
+    /// Reads every recorded generation, oldest first. One whose record is
+    /// damaged is skipped with a warning.
     ///
     /// # Errors
     ///
@@ -103,10 +138,16 @@ impl GenerationManager {
             if path.is_dir() {
                 let meta_path = path.join("generation.json");
                 if meta_path.exists() {
-                    let content = fs::read_to_string(meta_path)?;
-                    let generation: Generation =
-                        serde_json::from_str(&content)?;
-                    generations.push(generation);
+                    // One damaged record must not hide the others: going
+                    // back to one of them may be what is wanted.
+                    match read_record(&meta_path) {
+                        Ok(generation) => generations.push(generation),
+                        Err(e) => eprintln!(
+                            "Warning: skipping the generation in {}, which \
+                             cannot be read: {e:#}",
+                            path.display()
+                        )
+                    }
                 }
             }
         }
@@ -114,14 +155,24 @@ impl GenerationManager {
         Ok(generations)
     }
 
-    /// Returns the id the next created generation will take.
+    /// Returns the id the next created generation will take: one more than
+    /// any there is, readable or not.
     ///
     /// # Errors
     ///
     /// Returns an error if the id counter cannot be read or advanced.
     pub fn next_id(&self) -> Result<u32> {
-        let gens = self.list_generations()?;
-        Ok(gens.last().map_or(1, |g| g.id + 1))
+        let mut highest = 0;
+        for entry in fs::read_dir(&self.root)? {
+            if let Some(id) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            {
+                highest = highest.max(id);
+            }
+        }
+        Ok(highest + 1)
     }
 
     /// Records a generation with no associated transaction.
@@ -163,17 +214,31 @@ impl GenerationManager {
         transaction_ids: Vec<String>,
         config: Option<&crate::config::SystemConfig>
     ) -> Result<u32> {
+        if let Err(e) = self.make_private() {
+            eprintln!("Warning: {e:#}");
+        }
         let id = self.next_id()?;
         let gen_path = self.root.join(id.to_string());
         fs::create_dir_all(&gen_path)?;
 
+        // Both may hold password hashes.
         if let Some(config) = config {
-            fs::write(
-                gen_path.join(GENERATION_CONFIG),
-                serde_json::to_string_pretty(config)?
+            // `--allow-lockout` is for one apply, not for a rollback to it.
+            let config = &crate::config::SystemConfig {
+                allow_lockout: false,
+                ..config.clone()
+            };
+            zoi_core::atomic::write(
+                &gen_path.join(GENERATION_CONFIG),
+                serde_json::to_string_pretty(config)?,
+                0o600
             )?;
             if let Some(source) = &config.source {
-                fs::write(gen_path.join(GENERATION_SOURCE), source)?;
+                zoi_core::atomic::write(
+                    &gen_path.join(GENERATION_SOURCE),
+                    source,
+                    0o600
+                )?;
             }
         }
 
@@ -199,8 +264,11 @@ impl GenerationManager {
             .root
             .join(generation.id.to_string())
             .join("generation.json");
-        fs::write(meta_path, serde_json::to_string_pretty(generation)?)?;
-        Ok(())
+        zoi_core::atomic::write(
+            &meta_path,
+            serde_json::to_string_pretty(generation)?,
+            0o644
+        )
     }
 
     /// Reads one generation's record.
@@ -214,7 +282,28 @@ impl GenerationManager {
         if !meta_path.exists() {
             return Err(anyhow!("Generation {id} does not exist"));
         }
-        Ok(serde_json::from_str(&fs::read_to_string(meta_path)?)?)
+        read_record(&meta_path)
+    }
+
+    /// The generations from `first` to `last`, oldest first, for a rollback,
+    /// which has to know every one of them. ([`Self::list_generations`] is for
+    /// showing them.)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if one is not there any more or its record cannot be
+    /// read: what it changed is not known then.
+    pub fn read_range(&self, first: u32, last: u32) -> Result<Vec<Generation>> {
+        (first..=last)
+            .map(|id| {
+                self.read_generation(id).with_context(|| {
+                    format!(
+                        "What generation {id} changed is not known, as its \
+                         record cannot be read"
+                    )
+                })
+            })
+            .collect()
     }
 
     /// The configuration generation `id` applied, when it was saved (it is
@@ -225,8 +314,31 @@ impl GenerationManager {
         &self,
         id: u32
     ) -> Option<crate::config::SystemConfig> {
-        let path = self.root.join(id.to_string()).join(GENERATION_CONFIG);
-        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+        self.read_config(id).ok()
+    }
+
+    /// [`Self::generation_config`], saying why there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the generation does not exist, was recorded
+    /// without its configuration, or its configuration cannot be read (only
+    /// root can).
+    pub fn read_config(&self, id: u32) -> Result<crate::config::SystemConfig> {
+        let dir = self.root.join(id.to_string());
+        let path = dir.join(GENERATION_CONFIG);
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| anyhow!("{} is damaged: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(if dir.is_dir() {
+                    anyhow!("Generation {id} has no saved configuration")
+                } else {
+                    anyhow!("Generation {id} does not exist")
+                })
+            }
+            Err(e) => Err(anyhow!("{} cannot be read: {e}", path.display()))
+        }
     }
 
     /// Records that snapshot `number` was taken just before generation `id`
@@ -249,17 +361,38 @@ impl GenerationManager {
     /// Returns an error if the generations cannot be read, or the next
     /// generation has no snapshot (or there is none).
     pub fn snapshot_of(&self, id: u32) -> Result<u32> {
+        self.snapshot_after(id).map(|(number, _)| number)
+    }
+
+    /// [`Self::snapshot_of`], and the generation the snapshot was taken
+    /// before, which its record must name too: that is how a snapshot is
+    /// known to be the one that was meant.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record of the generation, or of the one after
+    /// it, cannot be read, or the next generation has no snapshot (or there is
+    /// none). The snapshot of a later one holds something else.
+    pub fn snapshot_after(&self, id: u32) -> Result<(u32, u32)> {
         self.read_generation(id)?;
-        self.list_generations()?
-            .into_iter()
-            .find(|g| g.id > id)
-            .and_then(|next| next.snapshot)
-            .ok_or_else(|| {
-                anyhow!(
-                    "No snapshot holds generation {id}: none was taken before \
-                     the generation after it. See 'zoi system snapshot list'."
-                )
-            })
+        let none = || {
+            anyhow!(
+                "No snapshot holds generation {id}: none was taken before the \
+                 generation after it. See 'zoi system snapshot list'."
+            )
+        };
+        let next = id + 1;
+        if next == self.next_id()? {
+            return Err(none());
+        }
+        let generation = self.read_generation(next).with_context(|| {
+            format!(
+                "Which snapshot holds generation {id} is not known, as the \
+                 record of generation {next} cannot be read. See 'zoi system \
+                 snapshot list'"
+            )
+        })?;
+        Ok((generation.snapshot.ok_or_else(none)?, next))
     }
 
     /// Marks generation `id` as rolled back: its transactions are undone.
@@ -479,7 +612,8 @@ impl GenerationManager {
         }
     }
 
-    /// Deletes all but the `limit` most recent unpinned generations.
+    /// Deletes all but the `limit` most recent unpinned generations. Pinned
+    /// ones do not count.
     ///
     /// # Errors
     ///
@@ -491,6 +625,7 @@ impl GenerationManager {
         }
 
         let mut gens = self.list_generations()?;
+        gens.retain(|g| !g.pinned);
         if gens.len() <= limit as usize {
             return Ok(());
         }
@@ -508,8 +643,8 @@ impl GenerationManager {
                 break;
             }
 
-            // Never prune the active generation or pinned generations
-            if generation.id == current_id || generation.pinned {
+            // Never prune the active generation
+            if generation.id == current_id {
                 continue;
             }
 

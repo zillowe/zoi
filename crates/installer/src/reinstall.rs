@@ -2,11 +2,12 @@
 //!
 //! The disk keeps its partitions: a [`ManualLayout`] with `keep_home` is made
 //! from them ([`layout`]). On btrfs only the subvolumes the installer makes
-//! for the system are replaced, so `@home` and subvolumes of the user's own
-//! stay; a separate `/home` partition is mounted as it is, and `/` beside it
-//! formatted. LUKS volumes are opened, not made again. Before anything is
-//! changed, the old system is looked at ([`check`]): what is not this
-//! distribution, or has no `/home` that can be kept, is refused.
+//! for the system are replaced, so `@home`, `@srv`, those of containers and
+//! virtual machines, and subvolumes of the user's own stay; a separate `/home`
+//! partition is mounted as it is, and `/` beside it formatted. LUKS volumes are
+//! opened, not made again. Before anything is changed, the old system is looked
+//! at ([`check`]): what is not this distribution, or has no `/home` that can be
+//! kept, is refused.
 
 use std::path::{Path, PathBuf};
 
@@ -584,7 +585,13 @@ mod tests {
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
-        for never in ["mkfs", "delete -R /mnt/@home", "create /mnt/@home"] {
+        for never in [
+            "mkfs",
+            "delete -R /mnt/@home",
+            "create /mnt/@home",
+            "delete -R /mnt/@srv",
+            "delete -R /mnt/@containers"
+        ] {
             assert!(!log.contains(never), "{never}\n{log}");
         }
         assert!(result.filesystems.iter().any(|f| f.mount == "/home"));

@@ -7,16 +7,21 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use ignore::gitignore::GitignoreBuilder;
 use mlua::{Lua, LuaSerdeExt, Table, Value};
+use serde::{Deserialize, Serialize};
 use tar::Builder as TarBuilder;
-use tempfile::Builder;
 use walkdir::WalkDir;
+use zstd::stream::read::Decoder as ZstdDecoder;
 use zstd::stream::write::Encoder as ZstdEncoder;
+
+use super::archive::PartialArchive;
+use super::scratch::ScratchDir;
 
 /// Suffixes of the sidecar files Zoi writes next to its archives.
 const SIDECAR_SUFFIXES: &[&str] =
@@ -57,7 +62,214 @@ pub fn package_dir(package_file: &Path) -> PathBuf {
     fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
 }
 
-/// Bundles a package and its dependencies into a `.zsa` archive.
+/// The file in a signed source bundle that lists everything else in it
+/// ([`BundleEntry`], in order). Its signature is beside it, with `.sig`
+/// added to the name.
+pub const CONTENTS_FILE: &str = ".zoi-bundle-contents.json";
+
+/// One entry of a source bundle, as [`CONTENTS_FILE`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleEntry {
+    /// Its path in the bundle.
+    pub path: String,
+    /// What it is: the digest of a file (`sha512-<hex>`), `link:<target>`
+    /// or `dir`.
+    pub content: String
+}
+
+impl BundleEntry {
+    /// The entry of a symlink at `path` to `target`.
+    fn link(path: &Path, target: &Path) -> Self {
+        Self {
+            path: listed_path(path),
+            content: format!("link:{}", listed_path(target))
+        }
+    }
+
+    /// The entry of a directory at `path`.
+    fn dir(path: &Path) -> Self {
+        Self {
+            path: listed_path(path),
+            content: "dir".to_string()
+        }
+    }
+}
+
+/// What a source bundle holds (see [`read_contents`]).
+#[derive(Debug, Default)]
+pub struct BundleContents {
+    /// Every entry but the list and its signature, in order.
+    pub entries: Vec<BundleEntry>,
+    /// The list ([`CONTENTS_FILE`]), if there is one.
+    pub list: Option<Vec<u8>>,
+    /// The list's signature, if there is one.
+    pub signature: Option<Vec<u8>>
+}
+
+/// Reads what the source bundle at `bundle` really holds, to compare with
+/// its signed list.
+///
+/// # Errors
+///
+/// Returns an error if the bundle cannot be read, has two lists, or has an
+/// entry that a bundle never has (a hard link, a device).
+pub fn read_contents(bundle: &Path) -> Result<BundleContents> {
+    let signature_name = format!("{CONTENTS_FILE}.sig");
+    let mut contents = BundleContents::default();
+    let mut archive = tar::Archive::new(ZstdDecoder::new(File::open(bundle)?)?);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let name = listed_path(&path);
+        let kind = entry.header().entry_type();
+        let control = if name == CONTENTS_FILE {
+            Some(&mut contents.list)
+        } else if name == signature_name {
+            Some(&mut contents.signature)
+        } else {
+            None
+        };
+        if let Some(control) = control {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            if !kind.is_file() || control.replace(data).is_some() {
+                return Err(anyhow!(
+                    "'{name}' must be in a bundle once, as a regular file"
+                ));
+            }
+            continue;
+        }
+        let found = if kind.is_file() || kind.is_gnu_sparse() {
+            let algo = zoi_core::hash::DEFAULT_ALGORITHM;
+            let (_, hex) =
+                zoi_core::hash::calculate_reader_hash(&mut entry, algo)?;
+            BundleEntry {
+                path: name,
+                content: zoi_core::hash::format_digest(algo, &hex)
+            }
+        } else if kind.is_symlink() {
+            let target = entry
+                .link_name()?
+                .ok_or_else(|| anyhow!("The link '{name}' has no target"))?;
+            BundleEntry::link(&path, &target)
+        } else if kind.is_dir() {
+            BundleEntry::dir(&path)
+        } else {
+            return Err(anyhow!(
+                "'{name}' is neither a file, a symlink nor a directory"
+            ));
+        };
+        contents.entries.push(found);
+    }
+    Ok(contents)
+}
+
+/// `path` as [`BundleEntry`] records it: `/` between its parts and no `.`
+/// among them, as a tar archive stores it. A part that is not UTF-8 is
+/// written in hexadecimal, so two different names stay different.
+fn listed_path(path: &Path) -> String {
+    let mut listed = String::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::RootDir => {
+                listed.push('/');
+                continue;
+            }
+            _ => {}
+        }
+        if !listed.is_empty() && !listed.ends_with('/') {
+            listed.push('/');
+        }
+        let part = component.as_os_str();
+        if let Some(part) = part.to_str() {
+            listed.push_str(part);
+        } else {
+            listed.push_str("\\x");
+            listed.push_str(&hex::encode(part.as_encoded_bytes()));
+        }
+    }
+    listed
+}
+
+/// Writes the entries of a bundle, and lists them when it will be signed.
+struct BundleWriter {
+    /// The archive.
+    builder: TarBuilder<ZstdEncoder<'static, File>>,
+    /// The entries so far. `None` when they are not signed: listing them
+    /// reads every file a second time.
+    entries: Option<Vec<BundleEntry>>
+}
+
+impl BundleWriter {
+    /// Adds the file `source` as `path`.
+    fn file(&mut self, source: &Path, path: &Path) -> Result<()> {
+        if let Some(entries) = &mut self.entries {
+            entries.push(BundleEntry {
+                path: listed_path(path),
+                content: zoi_core::hash::file_digest(source)?
+            });
+        }
+        self.builder.append_path_with_name(source, path)?;
+        Ok(())
+    }
+
+    /// Adds a symlink at `path` to `target`, with the metadata `meta`.
+    fn link(
+        &mut self,
+        meta: &fs::Metadata,
+        path: &Path,
+        target: &Path
+    ) -> Result<()> {
+        if let Some(entries) = &mut self.entries {
+            entries.push(BundleEntry::link(path, target));
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(meta);
+        self.builder.append_link(&mut header, path, target)?;
+        Ok(())
+    }
+
+    /// Adds the empty directory `source` as `path`.
+    fn dir(&mut self, source: &Path, path: &Path) -> Result<()> {
+        if let Some(entries) = &mut self.entries {
+            entries.push(BundleEntry::dir(path));
+        }
+        self.builder.append_dir(path, source)?;
+        Ok(())
+    }
+
+    /// Adds a file named `name` holding `data`.
+    fn data(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        if let Some(entries) = &mut self.entries {
+            entries.push(BundleEntry {
+                path: name.to_string(),
+                content: zoi_core::hash::bytes_digest(data)
+            });
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        self.builder.append_data(&mut header, name, data)?;
+        Ok(())
+    }
+}
+
+/// A detached signature over `data` with `keys` (see
+/// [`zoi_core::pgp::sign_detached`]).
+fn sign_bytes(data: &[u8], keys: &str) -> Result<Vec<u8>> {
+    let dir = tempfile::Builder::new()
+        .prefix("zoi-embed-sig-")
+        .tempdir()?;
+    let data_path = dir.path().join("data");
+    let signature_path = dir.path().join("data.sig");
+    fs::write(&data_path, data)?;
+    zoi_core::pgp::sign_detached(&data_path, &signature_path, keys)?;
+    Ok(fs::read(&signature_path)?)
+}
+
+/// Bundles a package and its dependencies into a `.zsa` archive, for this
+/// machine's platform.
 ///
 /// Returns the path of the created archive.
 ///
@@ -106,6 +318,34 @@ pub fn run_excluding(
     build_type: Option<&str>,
     exclude: &[PathBuf]
 ) -> Result<PathBuf> {
+    run_for_platform(
+        package_file,
+        output_dir,
+        sign,
+        sign_mode,
+        version_override,
+        build_type,
+        exclude,
+        &zoi_core::utils::get_platform()?
+    )
+}
+
+/// Like [`run_excluding`], with the sources a build for `platform` needs:
+/// the recipe may name others for each platform.
+///
+/// # Errors
+///
+/// See [`run`].
+pub fn run_for_platform(
+    package_file: &Path,
+    output_dir: Option<&Path>,
+    sign: Option<String>,
+    sign_mode: zoi_core::types::SignMode,
+    version_override: Option<&str>,
+    build_type: Option<&str>,
+    exclude: &[PathBuf],
+    platform: &str
+) -> Result<PathBuf> {
     let pkg_dir_buf = package_dir(package_file);
     let pkg_dir = pkg_dir_buf.as_path();
 
@@ -146,7 +386,6 @@ pub fn run_excluding(
     );
 
     let lua = Lua::new();
-    let platform = zoi_core::utils::get_platform()?;
 
     // The type and version are resolved as the build resolves them, so
     // `prepare()` fetches what the build then packages, and sees
@@ -158,7 +397,7 @@ pub fn run_excluding(
                 package_file.display()
             )
         })?,
-        &platform,
+        platform,
         version_override,
         None,
         true
@@ -192,7 +431,7 @@ pub fn run_excluding(
     // Phase 1: Metadata & Local Asset Discovery
     zoi_lua::functions::setup_lua_environment(
         &lua,
-        &platform,
+        platform,
         version_for_lua,
         package_file.to_str(),
         None,
@@ -348,7 +587,9 @@ pub fn run_excluding(
 
     // Phase 2: Fetching Upstream Sources (Running prepare)
     println!("{} Fetching upstream sources...", "::".bold().blue());
-    let fetch_dir = Builder::new().prefix("zoi-bundle-fetch-").tempdir()?;
+    let started = std::time::SystemTime::now();
+    let fetch_dir =
+        ScratchDir::create_named(&format!("zoi-bundle-fetch-{}", meta.name))?;
 
     // Setup a real environment for prepare()
     let lua_fetch = Lua::new();
@@ -402,7 +643,7 @@ pub fn run_excluding(
     // sub-package and without a staging directory.
     zoi_lua::functions::setup_lua_environment(
         &lua_fetch,
-        &platform,
+        platform,
         version_for_lua,
         package_file.to_str(),
         None,
@@ -425,7 +666,7 @@ pub fn run_excluding(
         &lua_fetch,
         package_file,
         &meta,
-        &platform,
+        platform,
         fetch_dir.path(),
         false
     )?;
@@ -450,12 +691,12 @@ pub fn run_excluding(
     let source_opts = super::sources::SourceOptions {
         pkg_lua_dir: pkg_dir,
         build_dir: fetch_dir.path(),
-        platform: &platform,
+        platform,
         build_type: Some(bundle_type),
         quiet: false
     };
     let declared_sources =
-        super::sources::applicable(&meta, &platform, Some(bundle_type));
+        super::sources::applicable(&meta, platform, Some(bundle_type));
     let placed_sources =
         super::sources::fetch_and_place(&declared_sources, &source_opts)?;
     super::sources::expose(&lua_fetch, &placed_sources)?;
@@ -512,9 +753,14 @@ pub fn run_excluding(
         output_dir.map_or_else(|| pkg_dir.to_path_buf(), Path::to_path_buf);
     let output_path = output_base.join(output_filename);
 
-    let file = File::create(&output_path)?;
-    let encoder = ZstdEncoder::new(file, 0)?.auto_finish();
-    let mut tar_builder = TarBuilder::new(encoder);
+    let embed_key = sign
+        .as_deref()
+        .filter(|_| sign_mode == zoi_core::types::SignMode::Embed);
+    let partial = PartialArchive::create(&output_path)?;
+    let mut writer = BundleWriter {
+        builder: partial.builder()?,
+        entries: embed_key.map(|_| Vec::new())
+    };
 
     // Include local files
     let mut sorted_files: Vec<_> = files_to_include.into_iter().collect();
@@ -562,17 +808,10 @@ pub fn run_excluding(
                             entry_rel,
                             fs::read_link(entry.path())?
                         );
-                        let mut header = tar::Header::new_gnu();
-                        header.set_metadata(&meta);
-                        tar_builder.append_link(
-                            &mut header,
-                            entry_rel,
-                            target
-                        )?;
+                        writer.link(&meta, entry_rel, &target)?;
                         println!("  Included local: {}", entry_rel.display());
                     } else if meta.is_file() {
-                        tar_builder
-                            .append_path_with_name(entry.path(), entry_rel)?;
+                        writer.file(entry.path(), entry_rel)?;
                         println!("  Included local: {}", entry_rel.display());
                     }
                 }
@@ -584,17 +823,10 @@ pub fn run_excluding(
                         rel_path,
                         fs::read_link(&abs_path)?
                     );
-                    let mut header = tar::Header::new_gnu();
-                    header.set_metadata(&meta);
-                    tar_builder.append_link(
-                        &mut header,
-                        &rel_path_str,
-                        target
-                    )?;
+                    writer.link(&meta, rel_path, &target)?;
                     println!("  Included local: {rel_path_str}");
                 } else {
-                    tar_builder
-                        .append_path_with_name(&abs_path, &rel_path_str)?;
+                    writer.file(&abs_path, rel_path)?;
                     println!("  Included local: {rel_path_str}");
                 }
             }
@@ -610,7 +842,7 @@ pub fn run_excluding(
         }
         let rel =
             format!("{}/{name}.lua", zoi_lua::api::lifecycle::LUA_UTILS_DIR);
-        tar_builder.append_path_with_name(path, &rel)?;
+        writer.file(path, Path::new(&rel))?;
         println!("  Included shared: {rel}");
     }
 
@@ -647,7 +879,7 @@ pub fn run_excluding(
             // Unpacking makes the directories of the files; an empty one
             // (which a makefile may write into) needs its own entry.
             if fs::read_dir(entry.path())?.next().is_none() {
-                tar_builder.append_dir(rel_path, entry.path())?;
+                writer.dir(entry.path(), rel_path)?;
             }
             continue;
         }
@@ -658,14 +890,12 @@ pub fn run_excluding(
                 rel_path,
                 fs::read_link(entry.path())?
             );
-            let mut header = tar::Header::new_gnu();
-            header.set_metadata(&meta);
-            tar_builder.append_link(&mut header, rel_path, target)?;
+            writer.link(&meta, rel_path, &target)?;
             fetched += 1;
             continue;
         }
 
-        tar_builder.append_path_with_name(entry.path(), rel_path)?;
+        writer.file(entry.path(), rel_path)?;
         fetched += 1;
     }
     println!("  Included {fetched} fetched files");
@@ -674,49 +904,40 @@ pub fn run_excluding(
     // to read them from.
     if let Some(flags) = super::flags::registry_flags(package_file)? {
         let yaml = serde_yaml::to_string(&flags)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_path(super::flags::BUNDLE_FLAGS_FILE)?;
-        header.set_size(yaml.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        tar_builder.append(&header, yaml.as_bytes())?;
+        writer.data(super::flags::BUNDLE_FLAGS_FILE, yaml.as_bytes())?;
         println!("  Included the registry's build flags");
     }
+
+    // The build cannot tell it from the unpacked files.
+    let source_date = super::source_date::of_build(fetch_dir.path(), started)?;
+    writer.data(
+        super::source_date::BUNDLE_FILE,
+        source_date.to_string().as_bytes()
+    )?;
 
     // Mark as a full bundle so build knows to skip prepare. The marker
     // names the bundle's own definition: a bundle can also carry the
     // recipes of local dependencies next to it (`zoi:./helper.pkg.lua`).
     let main_definition = pkg_filename.to_string_lossy().into_owned();
-    let mut header = tar::Header::new_gnu();
-    header.set_path(BUNDLE_MARKER)?;
-    header.set_size(main_definition.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    tar_builder.append(&header, main_definition.as_bytes())?;
+    writer.data(BUNDLE_MARKER, main_definition.as_bytes())?;
 
     // Embedded signatures are added to the archive itself so they travel
-    // with the bundle. The anchor is the `.pkg.lua` definition, which
-    // identifies the bundle contents.
-    if let Some(key_id) = &sign
-        && sign_mode == zoi_core::types::SignMode::Embed
-    {
-        let pkg_filename_str = pkg_filename.to_string_lossy();
-        let sig_name = format!("{pkg_filename_str}.sig");
-        let temp_sig = tempfile::Builder::new()
-            .prefix("zoi-embed-sig-")
-            .tempfile()?;
-        zoi_core::pgp::sign_detached(package_file, temp_sig.path(), key_id)?;
-        let mut header = tar::Header::new_gnu();
-        let metadata = std::fs::metadata(temp_sig.path())?;
-        header.set_metadata(&metadata);
-        header.set_path(&sig_name)?;
-        header.set_cksum();
-        let mut sig_file = File::open(temp_sig.path())?;
-        tar_builder.append_data(&mut header, &sig_name, &mut sig_file)?;
-        println!("  Embedded signature for {sig_name}");
+    // with the bundle. The one over the definition names it (see
+    // [`select_bundle_pkg_lua`]) and is what older versions of Zoi check;
+    // the one over the list covers everything in the bundle.
+    if let Some(keys) = embed_key {
+        let sig_name = format!("{main_definition}.sig");
+        writer.data(&sig_name, &sign_bytes(&fs::read(package_file)?, keys)?)?;
+        let list =
+            serde_json::to_vec(&writer.entries.take().unwrap_or_default())?;
+        writer.data(CONTENTS_FILE, &list)?;
+        writer
+            .data(&format!("{CONTENTS_FILE}.sig"), &sign_bytes(&list, keys)?)?;
+        println!("  Embedded signature for the bundle's contents");
     }
 
-    tar_builder.finish()?;
+    super::archive::finish(writer.builder)?;
+    partial.commit()?;
     println!(
         "{} Successfully created bundle: {}",
         "::".bold().green(),
@@ -733,9 +954,6 @@ pub fn run_excluding(
         );
         let signature_path =
             PathBuf::from(format!("{}.sig", output_path.display()));
-        if signature_path.exists() {
-            fs::remove_file(&signature_path)?;
-        }
         zoi_core::pgp::sign_detached(&output_path, &signature_path, &key_id)?;
         println!(
             "{} Successfully created signature: {}",

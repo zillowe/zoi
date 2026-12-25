@@ -54,8 +54,9 @@ pub enum Request {
     DeleteSnapshot(u32),
     /// Pin or unpin a snapshot so it survives pruning.
     PinSnapshot(u32, bool),
-    /// Make a snapshot the root at the next boot.
-    RollbackSnapshot(u32),
+    /// Make a snapshot the root at the next boot; with `true` also when no
+    /// kernel in `/boot` has its modules in it.
+    RollbackSnapshot(u32, bool),
     /// Report the daemon's current generation.
     GetStatus,
     /// Ask the daemon to exit.

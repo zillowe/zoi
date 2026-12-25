@@ -300,8 +300,8 @@ fn sync() {
 fn archive_row(name: &str, sub: Option<&str>) -> (Option<String>, String) {
     let hash = db::get_package_hash_from_db("idx", name, sub, "main")
         .expect("hash query");
-    let sizes =
-        db::get_package_sizes_from_db("idx", name, sub).expect("size query");
+    let sizes = db::get_package_sizes_from_db("idx", name, sub, "main")
+        .expect("size query");
     (hash, format!("{sizes:?}"))
 }
 
