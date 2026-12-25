@@ -5,10 +5,17 @@
 //! process is isolated from the host system and has restricted access
 //! to the filesystem and network.
 
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use zoi_lua::api::lifecycle::{LUA_UTILS_DIR, required_lua_util_names};
+
+#[cfg(any(target_os = "linux", test))]
+use super::isolated::CONTAINER_OUTPUT_DIR;
+#[cfg(target_os = "linux")]
+use super::isolated::IsolatedOutput;
 
 /// Where a sandboxed build sees the recipe's directory, unless it belongs
 /// to a registry ([`REGISTRY_DIR`]).
@@ -81,275 +88,12 @@ pub(crate) fn work_layout(
     }
 }
 
-/// Runs the package build process inside a Bubblewrap sandbox.
-///
-/// The sandbox runs `zoi package build --method native` on the package;
-/// `inner_args` (such as `--no-zsa` or `--keep-zsa`) are passed on to it.
-/// Given a `.pkg.lua`, that inner build bundles the `.zsa` itself, so
-/// `prepare()` runs inside the sandbox, never on the host.
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - Not running on Linux.
-/// - Bubblewrap is not installed.
-/// - The build process fails inside the sandbox.
-pub fn run(
-    package_file: &Path,
-    build_type: Option<&str>,
-    platforms: &[String],
-    sign_key: Option<String>,
-    sign_mode: zoi_core::types::SignMode,
-    output_dir: Option<&Path>,
-    version_override: Option<&str>,
-    sub_packages: Option<Vec<String>>,
-    fakeroot: bool,
-    install_deps: bool,
-    test: bool,
-    inner_args: &[String]
-) -> Result<()> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (
-            package_file,
-            build_type,
-            platforms,
-            sign_key,
-            sign_mode,
-            output_dir,
-            version_override,
-            sub_packages,
-            fakeroot,
-            install_deps,
-            test,
-            inner_args
-        );
-        return Err(anyhow!(
-            "Bubblewrap ('bwrap') is only supported on Linux."
-        ));
-    }
+/// Where an offline build finds the source bundle it builds from.
+#[cfg(any(target_os = "linux", test))]
+const BUNDLE_DIR: &str = "/bundle";
 
-    #[cfg(target_os = "linux")]
-    {
-        use std::process::Command;
-
-        use colored::Colorize;
-        use zoi_core::utils;
-
-        println!(
-            "{} Building package using Bubblewrap sandbox...",
-            "::".bold().blue()
-        );
-
-        if !utils::command_exists("bwrap") {
-            return Err(anyhow!(
-                "Bubblewrap ('bwrap') is not installed or not in PATH. Please \
-                 install it to use this method."
-            ));
-        }
-
-        let abs_package_file = package_file.canonicalize()?;
-        let package_dir = abs_package_file.parent().ok_or_else(|| {
-            anyhow!("Could not get parent directory of package file")
-        })?;
-
-        let abs_output_dir = if let Some(dir) = output_dir {
-            if !dir.exists() {
-                std::fs::create_dir_all(dir)?;
-            }
-            dir.canonicalize()?
-        } else {
-            package_dir.to_path_buf()
-        };
-
-        let layout = work_layout(&abs_package_file, package_dir);
-        let container_workdir = layout.workdir.display().to_string();
-        let container_output_dir = "/output";
-
-        let zoi_exe = std::env::current_exe()?;
-        let zoi_exe_dir = zoi_exe
-            .parent()
-            .ok_or_else(|| anyhow!("Could not get zoi executable directory"))?;
-
-        let home_dir = zoi_core::utils::get_user_home()
-            .ok_or_else(|| anyhow!("Could not get home directory"))?;
-        let zoi_data_dir = zoi_core::utils::get_user_data_dir()?;
-
-        let package_filename = abs_package_file
-            .file_name()
-            .ok_or_else(|| anyhow!("Invalid package file name"))?
-            .to_string_lossy()
-            .into_owned();
-        // Signing never happens inside the sandbox: the build runs untrusted
-        // package code, so the key and GPG_PASSWORD stay on the host and the
-        // produced archives are signed after the sandbox exits.
-        let archives_before = super::docker::snapshot_archives(&abs_output_dir);
-        // An absolute path: a sysroot sandbox starts in `/`, not in the
-        // package directory, so a bare file name would not be found there.
-        let mut build_args = build_command_args(
-            format!("{container_workdir}/{package_filename}"),
-            build_type,
-            platforms,
-            container_output_dir,
-            version_override,
-            sub_packages,
-            fakeroot,
-            install_deps,
-            test
-        );
-        build_args.extend(inner_args.iter().cloned());
-
-        // Base bwrap arguments
-        let sysroot = zoi_core::sysroot::get_sysroot();
-
-        let status = if let Some(root) = &sysroot {
-            let mut extra_binds = layout.rw.clone();
-            extra_binds.push((
-                abs_output_dir.clone(),
-                PathBuf::from(container_output_dir)
-            ));
-            run_in_sysroot(
-                root,
-                &home_dir,
-                &build_args,
-                &extra_binds,
-                &layout.ro,
-                &zoi_exe,
-                fakeroot
-            )?
-        } else {
-            // Base bwrap arguments for non-sysroot build
-            let mut bwrap_args = vec![
-                "--unshare-all".to_string(),
-                "--share-net".to_string(),
-                "--new-session".to_string(),
-                "--die-with-parent".to_string(),
-                "--hostname".to_string(),
-                "zoi-build".to_string(),
-                "--dev".to_string(),
-                "/dev".to_string(),
-                "--proc".to_string(),
-                "/proc".to_string(),
-                "--tmpfs".to_string(),
-                "/tmp".to_string(),
-                "--tmpfs".to_string(),
-                "/run".to_string(),
-                "--tmpfs".to_string(),
-                "/var".to_string(),
-                "--ro-bind".to_string(),
-                "/usr".to_string(),
-                "/usr".to_string(),
-                "--symlink".to_string(),
-                "/usr/bin".to_string(),
-                "/bin".to_string(),
-                "--symlink".to_string(),
-                "/usr/lib".to_string(),
-                "/lib".to_string(),
-                "--symlink".to_string(),
-                "/usr/lib64".to_string(),
-                "/lib64".to_string(),
-                "--symlink".to_string(),
-                "/usr/sbin".to_string(),
-                "/sbin".to_string(),
-                "--ro-bind".to_string(),
-                "/etc".to_string(),
-                "/etc".to_string(),
-                "--bind".to_string(),
-                abs_output_dir.display().to_string(),
-                container_output_dir.to_string(),
-                "--ro-bind".to_string(),
-                zoi_exe_dir.display().to_string(),
-                "/zoi_bin".to_string(),
-                "--chdir".to_string(),
-                container_workdir.clone(),
-                "--setenv".to_string(),
-                "PATH".to_string(),
-                "/zoi_bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
-                "--setenv".to_string(),
-                "ZOI_SKIP_LOCK".to_string(),
-                "1".to_string(),
-            ];
-
-            for (host, guest) in &layout.rw {
-                bwrap_args.push("--bind".to_string());
-                bwrap_args.push(host.display().to_string());
-                bwrap_args.push(guest.display().to_string());
-            }
-            for (host, guest) in &layout.ro {
-                bwrap_args.push("--ro-bind".to_string());
-                bwrap_args.push(host.display().to_string());
-                bwrap_args.push(guest.display().to_string());
-            }
-
-            // Zoi's data directories are exposed read-only: the inner
-            // `zoi package build --method native` only reads registry
-            // metadata and keys from them, and package build scripts must not
-            // be able to tamper with the store, databases, trust stores or
-            // keyrings on the host.
-            if zoi_data_dir.exists() {
-                bwrap_args.push("--ro-bind".to_string());
-                bwrap_args.push(zoi_data_dir.display().to_string());
-                bwrap_args.push(zoi_data_dir.display().to_string());
-            }
-
-            let system_zoi = Path::new("/var/lib/zoi");
-            if system_zoi.exists() {
-                bwrap_args.push("--ro-bind".to_string());
-                bwrap_args.push(system_zoi.display().to_string());
-                bwrap_args.push(system_zoi.display().to_string());
-            }
-
-            if fakeroot {
-                bwrap_args.push("--uid".to_string());
-                bwrap_args.push("0".to_string());
-                bwrap_args.push("--gid".to_string());
-                bwrap_args.push("0".to_string());
-            } else {
-                let uid = nix::unistd::getuid().as_raw();
-                let gid = nix::unistd::getgid().as_raw();
-                bwrap_args.push("--uid".to_string());
-                bwrap_args.push(uid.to_string());
-                bwrap_args.push("--gid".to_string());
-                bwrap_args.push(gid.to_string());
-            }
-
-            bwrap_args.push("--setenv".to_string());
-            bwrap_args.push("HOME".to_string());
-            bwrap_args.push(home_dir.display().to_string());
-
-            bwrap_args.push("/zoi_bin/zoi".to_string());
-            bwrap_args.extend(build_args);
-
-            Command::new("bwrap")
-                .args(&bwrap_args)
-                .env_remove("GPG_PASSWORD")
-                .status()?
-        };
-
-        if !status.success() {
-            return Err(anyhow!(
-                "Bubblewrap build failed with exit code {:?}",
-                status.code()
-            ));
-        }
-
-        println!("{}", "Bubblewrap build successful!".green());
-
-        if let Some(key_id) = sign_key {
-            super::docker::sign_new_archives(
-                &abs_output_dir,
-                &archives_before,
-                &key_id,
-                sign_mode
-            )?;
-        }
-
-        Ok(())
-    }
-}
-
-/// Options for [`run_pure`].
-pub struct PureBuild<'a> {
+/// Options of a build in a sandbox ([`run`] and [`run_pure`]).
+pub struct SandboxedBuild<'a> {
     /// The `.pkg.lua` (or `.zsa`) file to build.
     pub package_file: &'a Path,
     /// The build type (e.g. `source`).
@@ -357,7 +101,7 @@ pub struct PureBuild<'a> {
     /// The platforms to build for.
     pub platforms: &'a [String],
     /// The key to sign the produced archives with, on the host.
-    pub sign_key: Option<String>,
+    pub sign_key: Option<&'a str>,
     /// How to attach the signatures.
     pub sign_mode: zoi_core::types::SignMode,
     /// Where to write the archives (defaults to the package's directory).
@@ -368,12 +112,18 @@ pub struct PureBuild<'a> {
     pub sub_packages: Option<Vec<String>>,
     /// Force root ownership in the built archives.
     pub fakeroot: bool,
-    /// Run the package's tests before building.
+    /// Install the build dependencies inside the sandbox. Not for an offline
+    /// build, which has them installed before.
+    pub install_deps: bool,
+    /// Run the package's tests on what it staged.
     pub test: bool,
     /// Build directly from the `.pkg.lua`, without a `.zsa` bundle.
     pub no_zsa: bool,
     /// Keep the `.zsa` bundle in the output directory.
     pub keep_zsa: bool,
+    /// Fetch the sources and run `prepare()` first, then build from the
+    /// bundle of them in a second sandbox that has no network.
+    pub offline: bool,
     /// Secrets the build may read: their names in [`SECRETS_DIR`] and their
     /// files on the host.
     pub secrets: &'a [(String, PathBuf)]
@@ -382,6 +132,43 @@ pub struct PureBuild<'a> {
 /// Where a `--pure` build finds the secrets it was given: in the sandbox's
 /// own `/run`, so they are never part of the sysroot or an archive.
 pub const SECRETS_DIR: &str = "/run/zoi-secrets";
+
+/// Runs the package build process inside a Bubblewrap sandbox.
+///
+/// The sandbox runs `zoi package build --method native` on the package.
+/// Given a `.pkg.lua`, that inner build bundles the `.zsa` itself, so
+/// `prepare()` runs inside the sandbox, never on the host.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - Not running on Linux.
+/// - Bubblewrap is not installed.
+/// - The build process fails inside the sandbox.
+pub fn run(opts: &SandboxedBuild<'_>) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = opts;
+        Err(anyhow!("Bubblewrap ('bwrap') is only supported on Linux."))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use colored::Colorize;
+
+        println!(
+            "{} Building package using Bubblewrap sandbox...",
+            "::".bold().blue()
+        );
+        if !zoi_core::utils::command_exists("bwrap") {
+            return Err(anyhow!(
+                "Bubblewrap ('bwrap') is not installed or not in PATH. Please \
+                 install it to use this method."
+            ));
+        }
+        build(opts, zoi_core::sysroot::get_sysroot())
+    }
+}
 
 /// Runs a whole `--pure` build inside the sysroot: bundling the source
 /// archive (which runs `prepare()`, so fetching, patching and vendoring) as
@@ -397,13 +184,11 @@ pub const SECRETS_DIR: &str = "/run/zoi-secrets";
 /// - Not running on Linux, or no sysroot is set.
 /// - The build fails inside the sandbox.
 /// - Signing the produced archives fails.
-pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
+pub fn run_pure(opts: &SandboxedBuild<'_>) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = opts;
-        return Err(anyhow!(
-            "Bubblewrap ('bwrap') is only supported on Linux."
-        ));
+        Err(anyhow!("Bubblewrap ('bwrap') is only supported on Linux."))
     }
 
     #[cfg(target_os = "linux")]
@@ -413,205 +198,523 @@ pub fn run_pure(opts: PureBuild<'_>) -> Result<()> {
         let root = zoi_core::sysroot::get_sysroot().ok_or_else(|| {
             anyhow!("A --pure build needs its sysroot to be set up first.")
         })?;
-
         println!(
             "{} Bundling and building inside the pure sysroot...",
             "::".bold().blue()
         );
-
-        let abs_package_file = opts.package_file.canonicalize()?;
-        let package_dir = abs_package_file.parent().ok_or_else(|| {
-            anyhow!("Could not get parent directory of package file")
-        })?;
-        let abs_output_dir = if let Some(dir) = opts.output_dir {
-            if !dir.exists() {
-                std::fs::create_dir_all(dir)?;
-            }
-            dir.canonicalize()?
-        } else {
-            package_dir.to_path_buf()
-        };
-
-        let layout = work_layout(&abs_package_file, package_dir);
-        let container_workdir = layout.workdir.display().to_string();
-        let container_output_dir = "/output";
-
-        let zoi_exe = std::env::current_exe()?;
-        let home_dir = zoi_core::utils::get_user_home()
-            .ok_or_else(|| anyhow!("Could not get home directory"))?;
-
-        let package_filename = abs_package_file
-            .file_name()
-            .ok_or_else(|| anyhow!("Invalid package file name"))?
-            .to_string_lossy()
-            .into_owned();
-
-        let archives_before = super::docker::snapshot_archives(&abs_output_dir);
-        // The inner build is the plain two-stage `zoi package build`: given
-        // the `.pkg.lua`, it bundles the `.zsa` itself, inside the sandbox.
-        // The dependencies are already in the sysroot.
-        let mut build_args = build_command_args(
-            format!("{container_workdir}/{package_filename}"),
-            opts.build_type,
-            opts.platforms,
-            container_output_dir,
-            opts.version_override,
-            opts.sub_packages,
-            opts.fakeroot,
-            false,
-            opts.test
-        );
-        if opts.no_zsa {
-            build_args.push("--no-zsa".to_string());
-        }
-        if opts.keep_zsa {
-            build_args.push("--keep-zsa".to_string());
-        }
-
-        let mut extra_binds = layout.rw.clone();
-        extra_binds.push((
-            abs_output_dir.clone(),
-            PathBuf::from(container_output_dir)
-        ));
-        let mut ro_binds = layout.ro.clone();
-        ro_binds.extend(opts.secrets.iter().map(|(name, file)| {
-            (file.clone(), Path::new(SECRETS_DIR).join(name))
-        }));
-        let status = run_in_sysroot(
-            &root,
-            &home_dir,
-            &build_args,
-            &extra_binds,
-            &ro_binds,
-            &zoi_exe,
-            opts.fakeroot
-        )?;
-
-        if !status.success() {
-            return Err(anyhow!(
-                "Bubblewrap build failed with exit code {:?}",
-                status.code()
-            ));
-        }
-
-        println!("{}", "Bubblewrap build successful!".green());
-
-        if let Some(key_id) = opts.sign_key {
-            super::docker::sign_new_archives(
-                &abs_output_dir,
-                &archives_before,
-                &key_id,
-                opts.sign_mode
-            )?;
-        }
-
-        Ok(())
+        build(opts, Some(root))
     }
 }
 
-/// Runs `zoi` with `args` inside the sysroot `root`, with the package and
-/// output directories bound in by `extra_binds` (writable) and `extra_ro_binds`
-/// (read-only: the registry's shared modules).
-///
-/// The Zoi binary `zoi_exe` is bound read-only as `/zoi_bin/zoi`, alone: its
-/// directory (`/usr/bin` on most hosts) would put every host tool in front of
-/// the sysroot's on `PATH`, and a writable bind would let the build change
-/// them.
+/// Builds as `opts` says, in the sysroot `root` or else with the host's
+/// programs, and signs and delivers the archives.
 #[cfg(target_os = "linux")]
-fn run_in_sysroot(
-    root: &Path,
-    home_dir: &Path,
-    args: &[String],
-    extra_binds: &[(PathBuf, PathBuf)],
-    extra_ro_binds: &[(PathBuf, PathBuf)],
-    zoi_exe: &Path,
-    fakeroot: bool
-) -> Result<std::process::ExitStatus> {
+fn build(opts: &SandboxedBuild<'_>, root: Option<PathBuf>) -> Result<()> {
     use colored::Colorize;
 
-    println!(
-        "{} Isolated build using sysroot: {}",
-        "::".bold().yellow(),
-        root.display()
-    );
+    let package_file = opts.package_file.canonicalize()?;
+    let package_dir = package_file.parent().ok_or_else(|| {
+        anyhow!("Could not get parent directory of package file")
+    })?;
+    let output_dir = if let Some(dir) = opts.output_dir {
+        std::fs::create_dir_all(dir)?;
+        dir.canonicalize()?
+    } else {
+        package_dir.to_path_buf()
+    };
+    let current = zoi_core::utils::get_platform()?;
 
-    let mut envs = std::collections::HashMap::new();
-    envs.insert(
-        "PATH".to_string(),
-        "/zoi_bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
-    );
-    envs.insert("ZOI_SKIP_LOCK".to_string(), "1".to_string());
-    envs.insert("HOME".to_string(), home_dir.display().to_string());
-
-    let mut ro_binds =
-        vec![(zoi_exe.to_path_buf(), PathBuf::from("/zoi_bin/zoi"))];
-    ro_binds.extend_from_slice(extra_ro_binds);
-    let mut cmd = zoi_sandbox::wrap_build_command_in_root(
-        root,
-        Path::new("/zoi_bin/zoi"),
-        args,
-        &envs,
-        extra_binds,
-        &ro_binds,
-        fakeroot
+    // Signing never happens inside the sandbox: the build runs untrusted
+    // package code, so the keys and passphrases stay on the host and the
+    // produced archives are signed after the sandbox exits.
+    let output = IsolatedOutput::prepare(
+        &package_file,
+        opts.platforms,
+        &current,
+        opts.version_override,
+        &output_dir
     )?;
-    Ok(cmd.env_remove("GPG_PASSWORD").status()?)
+    let sandbox = Sandbox {
+        root,
+        home: zoi_core::utils::get_user_home()
+            .ok_or_else(|| anyhow!("Could not get home directory"))?,
+        zoi_exe: std::env::current_exe()?,
+        fakeroot: opts.fakeroot,
+        sign_key: opts.sign_key
+    };
+    let layout = work_layout(&package_file, package_dir);
+    let file_name = package_file
+        .file_name()
+        .ok_or_else(|| anyhow!("Invalid package file name"))?;
+    // An absolute path: a sysroot sandbox starts in `/`, not in the package
+    // directory, so a bare file name would not be found there.
+    let recipe = layout.workdir.join(file_name).display().to_string();
+    let mut ro = layout.ro.clone();
+    ro.extend(secret_binds(opts.secrets));
+
+    let is_bundle = package_file.extension().is_some_and(|ext| ext == "zsa");
+    if opts.offline && !is_bundle {
+        let platforms = super::build::platforms_to_build(
+            &package_file,
+            opts.platforms,
+            &current,
+            opts.version_override
+        )?;
+        for platform in &platforms {
+            let fetch = Stage {
+                args: bundle_command_args(&recipe, platform, opts),
+                workdir: layout.workdir.clone(),
+                rw: layout.rw.clone(),
+                ro: ro.clone(),
+                network: true
+            };
+            build_offline(
+                &sandbox,
+                opts,
+                platform,
+                platforms.len() > 1,
+                fetch,
+                &output
+            )?;
+        }
+    } else {
+        // The inner build is the plain two-stage `zoi package build`: given
+        // the `.pkg.lua`, it bundles the `.zsa` itself, inside the sandbox.
+        let mut args = build_command_args(recipe, opts, opts.platforms);
+        if opts.no_zsa {
+            args.push("--no-zsa".to_string());
+        }
+        if opts.keep_zsa {
+            args.push("--keep-zsa".to_string());
+        }
+        let mut rw = layout.rw.clone();
+        rw.push(output_bind(&output));
+        sandbox.run(&Stage {
+            args,
+            workdir: layout.workdir.clone(),
+            rw,
+            ro,
+            network: !opts.offline
+        })?;
+    }
+
+    println!("{}", "Bubblewrap build successful!".green());
+    output.deliver(opts.sign_key, opts.sign_mode)
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[allow(clippy::too_many_arguments)]
-/// Builds the argument vector passed directly to `zoi` inside Bubblewrap.
+/// Builds the package for `platform` without a network: `fetch` bundles the
+/// sources, with one, and a second sandbox builds from that bundle.
+///
+/// With `--keep-zsa` the bundle goes to `output` too, with the platform in
+/// its name when there are `several`.
+#[cfg(target_os = "linux")]
+fn build_offline(
+    sandbox: &Sandbox<'_>,
+    opts: &SandboxedBuild<'_>,
+    platform: &str,
+    several: bool,
+    mut fetch: Stage,
+    output: &IsolatedOutput
+) -> Result<()> {
+    use colored::Colorize;
+
+    let bundles = super::scratch::ScratchDir::create_on_disk("zoi-bundle-")?;
+    println!(
+        "{} Fetching the sources for {platform}...",
+        "::".bold().blue()
+    );
+    fetch
+        .rw
+        .push((bundles.path().to_path_buf(), PathBuf::from(BUNDLE_DIR)));
+    sandbox.run(&fetch)?;
+    let name = only_bundle(bundles.path())?;
+
+    println!(
+        "{} Building for {platform} without a network...",
+        "::".bold().blue()
+    );
+    // The recipe's directory is not there: what the build needs of it is in
+    // the bundle.
+    let mut ro =
+        vec![(bundles.path().to_path_buf(), PathBuf::from(BUNDLE_DIR))];
+    ro.extend(secret_binds(opts.secrets));
+    sandbox
+        .run(&Stage {
+            args: build_command_args(
+                format!("{BUNDLE_DIR}/{name}"),
+                opts,
+                &[platform.to_string()]
+            ),
+            workdir: PathBuf::from(BUNDLE_DIR),
+            rw: vec![output_bind(output)],
+            ro,
+            network: false
+        })
+        .map_err(|e| {
+            anyhow!(
+                "{e}\nbuild(), package() and test() had no network \
+                 (--offline-build). If one of them downloads something, do \
+                 that in prepare() or with `sources`, or set `build_network = \
+                 true` in the recipe."
+            )
+        })?;
+
+    if opts.keep_zsa {
+        let kept = match name.strip_suffix(".zsa") {
+            Some(stem) if several => format!("{stem}-{platform}.zsa"),
+            _ => name.clone()
+        };
+        std::fs::copy(bundles.path().join(&name), output.path().join(kept))?;
+    }
+    Ok(())
+}
+
+/// The name of the source bundle in `dir`, where `zoi package bundle` wrote
+/// it.
+///
+/// # Errors
+///
+/// Returns an error if there is none, or anything else: the package's code
+/// ran in that sandbox.
+#[cfg(target_os = "linux")]
+fn only_bundle(dir: &Path) -> Result<String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_bundle =
+            Path::new(&name).extension().is_some_and(|e| e == "zsa");
+        if !entry.file_type()?.is_file() || !is_bundle {
+            return Err(anyhow!(
+                "'{name}' was written beside the source bundle. Nothing was \
+                 kept."
+            ));
+        }
+        names.push(name);
+    }
+    match names.as_slice() {
+        [name] => Ok(name.clone()),
+        [] => Err(anyhow!(
+            "The package has no source bundle (`zsa = false`), so its sources \
+             cannot be fetched before an --offline-build. Build it without, \
+             or set `build_network = true` in the recipe."
+        )),
+        _ => Err(anyhow!("More than one source bundle was written"))
+    }
+}
+
+/// How `output` is bound into a sandbox.
+#[cfg(target_os = "linux")]
+fn output_bind(output: &IsolatedOutput) -> (PathBuf, PathBuf) {
+    (
+        output.path().to_path_buf(),
+        PathBuf::from(CONTAINER_OUTPUT_DIR)
+    )
+}
+
+/// How `secrets` are bound into a sandbox, read-only.
+#[cfg(target_os = "linux")]
+fn secret_binds(
+    secrets: &[(String, PathBuf)]
+) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
+    secrets
+        .iter()
+        .map(|(name, file)| (file.clone(), Path::new(SECRETS_DIR).join(name)))
+}
+
+/// What a Zoi inside a sandbox does, and what it sees for it.
+#[cfg(target_os = "linux")]
+struct Stage {
+    /// Its arguments.
+    args: Vec<String>,
+    /// The directory it starts in (with the host's programs; in a sysroot it
+    /// is `/`).
+    workdir: PathBuf,
+    /// Bound writable: paths on the host and in the sandbox.
+    rw: Vec<(PathBuf, PathBuf)>,
+    /// Bound read-only, likewise.
+    ro: Vec<(PathBuf, PathBuf)>,
+    /// Whether it has the host's network, or only a loopback device.
+    network: bool
+}
+
+/// The sandbox of a build, the same for each of its stages.
+#[cfg(target_os = "linux")]
+struct Sandbox<'a> {
+    /// The sysroot it runs in. `None` for the host's programs.
+    root: Option<PathBuf>,
+    /// The user's home directory.
+    home: PathBuf,
+    /// The Zoi that runs inside.
+    zoi_exe: PathBuf,
+    /// Whether it looks like root inside.
+    fakeroot: bool,
+    /// The keys the archives are signed with afterwards (`--sign`), which
+    /// may name variables the build must not see.
+    sign_key: Option<&'a str>
+}
+
+#[cfg(target_os = "linux")]
+impl Sandbox<'_> {
+    /// Runs one stage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sandbox cannot be started, or what it ran
+    /// failed.
+    fn run(&self, stage: &Stage) -> Result<()> {
+        let status = match &self.root {
+            Some(root) => self.command_in_sysroot(root, stage)?,
+            None => self.command_on_host(stage)?
+        }
+        .status()?;
+        if status.success() {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "Bubblewrap build failed with exit code {:?}",
+            status.code()
+        ))
+    }
+
+    /// The command that runs `stage` inside the sysroot `root`.
+    ///
+    /// The Zoi binary is bound read-only as `/zoi_bin/zoi`, alone: its
+    /// directory (`/usr/bin` on most hosts) would put every host tool in
+    /// front of the sysroot's on `PATH`, and a writable bind would let the
+    /// build change them.
+    fn command_in_sysroot(
+        &self,
+        root: &Path,
+        stage: &Stage
+    ) -> Result<std::process::Command> {
+        use colored::Colorize;
+
+        println!(
+            "{} Isolated build using sysroot: {}",
+            "::".bold().yellow(),
+            root.display()
+        );
+
+        let mut envs = std::collections::HashMap::new();
+        envs.insert(
+            "PATH".to_string(),
+            "/zoi_bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
+        );
+        envs.insert("ZOI_SKIP_LOCK".to_string(), "1".to_string());
+        envs.insert("HOME".to_string(), self.home.display().to_string());
+        // Nothing else of the environment gets in, but this repeats a build.
+        if let Some(date) = super::source_date::from_environment()? {
+            envs.insert(
+                super::source_date::VARIABLE.to_string(),
+                date.to_string()
+            );
+        }
+
+        let mut ro =
+            vec![(self.zoi_exe.clone(), PathBuf::from("/zoi_bin/zoi"))];
+        ro.extend_from_slice(&stage.ro);
+        zoi_sandbox::wrap_build_command_in_root(
+            root,
+            Path::new("/zoi_bin/zoi"),
+            &stage.args,
+            &envs,
+            &stage.rw,
+            &ro,
+            self.fakeroot,
+            stage.network
+        )
+    }
+
+    /// The command that runs `stage` with the host's programs, read-only.
+    fn command_on_host(&self, stage: &Stage) -> Result<std::process::Command> {
+        let zoi_exe_dir = self
+            .zoi_exe
+            .parent()
+            .ok_or_else(|| anyhow!("Could not get zoi executable directory"))?;
+        let workdir = stage.workdir.display().to_string();
+        let mut args: Vec<String> = Vec::new();
+        let mut add = |values: &[&str]| {
+            args.extend(values.iter().map(|value| (*value).to_string()));
+        };
+
+        add(&["--unshare-all"]);
+        if stage.network {
+            add(&["--share-net"]);
+        }
+        add(&["--new-session", "--die-with-parent"]);
+        add(&["--hostname", "zoi-build"]);
+        add(&["--dev", "/dev", "--proc", "/proc"]);
+        add(&["--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", "/var"]);
+        add(&["--ro-bind", "/usr", "/usr"]);
+        add(&["--symlink", "/usr/bin", "/bin"]);
+        add(&["--symlink", "/usr/lib", "/lib"]);
+        add(&["--symlink", "/usr/lib64", "/lib64"]);
+        add(&["--symlink", "/usr/sbin", "/sbin"]);
+        add(&["--ro-bind", "/etc", "/etc"]);
+        add(&["--ro-bind", &zoi_exe_dir.display().to_string(), "/zoi_bin"]);
+        add(&["--chdir", &workdir]);
+        add(&["--setenv", "PATH", "/zoi_bin:/usr/bin:/bin:/usr/sbin:/sbin"]);
+        add(&["--setenv", "ZOI_SKIP_LOCK", "1"]);
+
+        for (option, binds) in [("--bind", &stage.rw), ("--ro-bind", &stage.ro)]
+        {
+            for (host, guest) in binds {
+                add(&[
+                    option,
+                    &host.display().to_string(),
+                    &guest.display().to_string()
+                ]);
+            }
+        }
+
+        // Zoi's data directories are exposed read-only: the inner
+        // `zoi package build --method native` only reads registry metadata
+        // and keys from them, and package build scripts must not be able to
+        // tamper with the store, databases, trust stores or keyrings on the
+        // host.
+        for data in [
+            zoi_core::utils::get_user_data_dir()?,
+            PathBuf::from("/var/lib/zoi")
+        ] {
+            if data.exists() {
+                let data = data.display().to_string();
+                add(&["--ro-bind", &data, &data]);
+            }
+        }
+
+        let (uid, gid) = if self.fakeroot {
+            (0, 0)
+        } else {
+            (
+                nix::unistd::getuid().as_raw(),
+                nix::unistd::getgid().as_raw()
+            )
+        };
+        add(&["--uid", &uid.to_string(), "--gid", &gid.to_string()]);
+        add(&["--setenv", "HOME", &self.home.display().to_string()]);
+        add(&["/zoi_bin/zoi"]);
+        args.extend_from_slice(&stage.args);
+
+        // The build sees the host's variables (`CFLAGS`, a proxy), but none
+        // that hold a secret. They must not even be in bwrap's own
+        // environment, which the build can read in `/proc/1/environ`.
+        let mut command = zoi_sandbox::bwrap_command();
+        command
+            .envs(build_environment(std::env::vars_os(), self.sign_key))
+            .args(args);
+        Ok(command)
+    }
+}
+
+/// The variables of `environment` a `--method bwrap` build may see: all but
+/// those named like a secret, and those `sign_key` (`--sign`) reads a key or
+/// passphrase from, whatever their names.
+#[cfg(target_os = "linux")]
+fn build_environment(
+    environment: impl Iterator<Item = (OsString, OsString)>,
+    sign_key: Option<&str>
+) -> Vec<(OsString, OsString)> {
+    let mut signing = Vec::new();
+    for entry in sign_key.unwrap_or_default().split(',').map(str::trim) {
+        let (key, password) = match entry.rsplit_once('#') {
+            Some((key, password)) => (key, Some(password)),
+            None => (entry, None)
+        };
+        signing.extend(password);
+        signing.extend(key.strip_prefix("env:"));
+    }
+    environment
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            !signing.contains(&name.as_ref())
+                && !zoi_sandbox::is_sensitive_env_var(&name)
+                && !zoi_core::utils::is_secret_env_name(&name)
+        })
+        .collect()
+}
+
+/// The arguments of the Zoi that builds `package_file` for `platforms`
+/// inside the sandbox.
 ///
 /// Signing options are intentionally not forwarded: archives are signed on the
 /// host after the sandbox exits.
+#[cfg(any(target_os = "linux", test))]
 fn build_command_args(
-    package_filename: String,
-    build_type: Option<&str>,
-    platforms: &[String],
-    output_dir: &str,
-    version_override: Option<&str>,
-    sub_packages: Option<Vec<String>>,
-    fakeroot: bool,
-    install_deps: bool,
-    test: bool
+    package_file: String,
+    opts: &SandboxedBuild<'_>,
+    platforms: &[String]
 ) -> Vec<String> {
     let mut args = vec![
         "package".to_string(),
         "build".to_string(),
-        package_filename,
+        package_file,
         "--output-dir".to_string(),
-        output_dir.to_string(),
+        CONTAINER_OUTPUT_DIR.to_string(),
         "--method".to_string(),
         "native".to_string(),
     ];
 
-    if let Some(build_type) = build_type {
+    if let Some(build_type) = opts.build_type {
         args.extend(["--type".to_string(), build_type.to_string()]);
     }
     for platform in platforms {
         args.extend(["--platform".to_string(), platform.clone()]);
     }
-    if let Some(version_override) = version_override {
+    if let Some(version_override) = opts.version_override {
         args.extend([
             "--version-override".to_string(),
             version_override.to_string()
         ]);
     }
-    if let Some(sub_packages) = sub_packages {
-        for sub_package in sub_packages {
-            args.extend(["--sub".to_string(), sub_package]);
-        }
+    for sub_package in opts.sub_packages.iter().flatten() {
+        args.extend(["--sub".to_string(), sub_package.clone()]);
     }
-    if fakeroot {
+    if opts.fakeroot {
         args.push("--fakeroot".to_string());
     }
-    if install_deps {
+    if opts.install_deps && !opts.offline {
         args.push("--install-deps".to_string());
     }
-    if test {
+    if opts.test {
         args.push("--test".to_string());
     }
+    if opts.offline {
+        // Downloads of Zoi's own functions then fail with a clear message.
+        args.push("--offline".to_string());
+    }
 
+    args
+}
+
+/// The arguments of the Zoi that fetches the sources of `package_file` for
+/// `platform`, before an offline build.
+#[cfg(any(target_os = "linux", test))]
+fn bundle_command_args(
+    package_file: &str,
+    platform: &str,
+    opts: &SandboxedBuild<'_>
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "package",
+        "bundle",
+        package_file,
+        "--output-dir",
+        BUNDLE_DIR,
+        "--platform",
+        platform
+    ]
+    .map(str::to_string)
+    .to_vec();
+    if let Some(build_type) = opts.build_type {
+        args.extend(["--build-type".to_string(), build_type.to_string()]);
+    }
+    if let Some(version_override) = opts.version_override {
+        args.extend([
+            "--version-override".to_string(),
+            version_override.to_string()
+        ]);
+    }
     args
 }
 
@@ -620,7 +723,10 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{WorkLayout, build_command_args, work_layout};
+    use super::{
+        SandboxedBuild, WorkLayout, build_command_args, bundle_command_args,
+        work_layout
+    };
 
     /// A registry with `lua-utils/sh.lua` and the recipe
     /// `core/demo/demo.pkg.lua` holding `code`; returns the recipe's path.
@@ -701,27 +807,159 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_build_gets_no_secrets_in_its_environment() {
+        let environment = [
+            "CFLAGS",
+            "http_proxy",
+            "PATH",
+            "ZOI_SIGNING_PASSWORD",
+            "GPG_PRIVATE_KEY",
+            "CI_JOB_TOKEN",
+            "CI_REPOSITORY_URL",
+            "SSH_AUTH_SOCK",
+            "MY_CERT",
+            "UNLOCK"
+        ]
+        .into_iter()
+        .map(|name| (name.into(), "value".into()));
+        let kept: Vec<String> = super::build_environment(
+            environment,
+            Some("old.asc, env:MY_CERT#UNLOCK")
+        )
+        .into_iter()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(kept, ["CFLAGS", "http_proxy", "PATH"]);
+    }
+
+    /// A build of `demo.pkg.lua` with `platforms` and the defaults.
+    fn options(platforms: &[String]) -> SandboxedBuild<'_> {
+        SandboxedBuild {
+            package_file: Path::new("demo.pkg.lua"),
+            build_type: None,
+            platforms,
+            sign_key: Some("key.asc"),
+            sign_mode: zoi_core::types::SignMode::Embed,
+            output_dir: None,
+            version_override: None,
+            sub_packages: None,
+            fakeroot: false,
+            install_deps: false,
+            test: false,
+            no_zsa: false,
+            keep_zsa: false,
+            offline: false,
+            secrets: &[]
+        }
+    }
+
     #[test]
     fn build_arguments_keep_shell_syntax_as_data() {
+        let platforms = ["linux-amd64; id".to_string()];
+        let opts = SandboxedBuild {
+            build_type: Some("source; id"),
+            version_override: Some("1.0.0; id"),
+            sub_packages: Some(vec!["sub; id".to_string()]),
+            fakeroot: true,
+            install_deps: true,
+            test: true,
+            ..options(&platforms)
+        };
         let args = build_command_args(
             "package; touch /tmp/pwned.pkg.lua".to_string(),
-            Some("source; id"),
-            &["linux-amd64; id".to_string()],
-            "/output",
-            Some("1.0.0; id"),
-            Some(vec!["sub; id".to_string()]),
-            true,
-            true,
-            true
+            &opts,
+            &platforms
         );
 
-        assert!(
-            args.contains(&"package; touch /tmp/pwned.pkg.lua".to_string())
-        );
-        assert!(args.contains(&"source; id".to_string()));
-        assert!(args.contains(&"linux-amd64; id".to_string()));
-        assert!(args.contains(&"1.0.0; id".to_string()));
-        assert!(args.contains(&"sub; id".to_string()));
+        for expected in [
+            "package; touch /tmp/pwned.pkg.lua",
+            "source; id",
+            "linux-amd64; id",
+            "1.0.0; id",
+            "sub; id",
+            "--install-deps"
+        ] {
+            assert!(args.iter().any(|a| a == expected), "{expected}");
+        }
         assert!(!args.iter().any(|a| a == "--sign" || a == "--sign-mode"));
+    }
+
+    #[test]
+    fn an_offline_build_is_told_so_and_installs_nothing() {
+        let platforms = ["linux-amd64".to_string()];
+        let opts = SandboxedBuild {
+            build_type: Some("source"),
+            version_override: Some("2.0.0"),
+            install_deps: true,
+            offline: true,
+            ..options(&platforms)
+        };
+        let args = build_command_args(
+            "/bundle/demo.zsa".to_string(),
+            &opts,
+            &platforms
+        );
+        assert!(args.iter().any(|a| a == "--offline"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--install-deps"), "{args:?}");
+
+        // Fetched as it is built.
+        assert_eq!(
+            bundle_command_args("/work/demo.pkg.lua", "linux-amd64", &opts),
+            [
+                "package",
+                "bundle",
+                "/work/demo.pkg.lua",
+                "--output-dir",
+                "/bundle",
+                "--platform",
+                "linux-amd64",
+                "--build-type",
+                "source",
+                "--version-override",
+                "2.0.0"
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_stage_that_fetches_has_a_network() {
+        let sandbox = super::Sandbox {
+            root: None,
+            home: PathBuf::from("/home/demo"),
+            zoi_exe: PathBuf::from("/usr/bin/zoi"),
+            fakeroot: false,
+            sign_key: None
+        };
+        for network in [true, false] {
+            let command = sandbox
+                .command_on_host(&super::Stage {
+                    args: vec!["package".to_string()],
+                    workdir: PathBuf::from("/work"),
+                    rw: Vec::new(),
+                    ro: Vec::new(),
+                    network
+                })
+                .expect("command");
+            let has = |flag: &str| command.get_args().any(|arg| arg == flag);
+            assert!(has("--unshare-all"));
+            assert_eq!(has("--share-net"), network);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_fetching_stage_may_only_leave_a_bundle() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert!(super::only_bundle(dir.path()).is_err());
+        fs::write(dir.path().join("demo-1.0.0-1.zsa"), "").expect("bundle");
+        assert_eq!(
+            super::only_bundle(dir.path()).expect("the bundle"),
+            "demo-1.0.0-1.zsa"
+        );
+        fs::write(dir.path().join("notes.txt"), "").expect("planted file");
+        assert!(super::only_bundle(dir.path()).is_err());
     }
 }

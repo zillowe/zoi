@@ -37,6 +37,16 @@ pub struct PackageCommand {
     command: Commands
 }
 
+impl PackageCommand {
+    /// Whether the whole command changes the store and runs under its lock.
+    /// `build` and `test` take the lock only while they install
+    /// dependencies: a long build must not block every installation.
+    #[must_use]
+    pub fn needs_lock(&self) -> bool {
+        matches!(self.command, Commands::Install(_))
+    }
+}
+
 /// Available package sub-commands.
 #[derive(Subcommand, Debug)]
 enum Commands {

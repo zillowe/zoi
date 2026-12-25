@@ -619,7 +619,8 @@ fn validate_path_consistency(
         && let Ok(rel_path) = abs_path.strip_prefix(&root)
     {
         let rel_dir = rel_path.parent().unwrap_or(Path::new(""));
-        let rel_dir_str = rel_dir.to_string_lossy().replace('\\', "/");
+        let rel_dir_str =
+            zoi_core::utils::with_forward_slashes(&rel_dir.to_string_lossy());
 
         let mut parts: Vec<&str> = rel_dir_str.split('/').collect();
         if !parts.is_empty() {

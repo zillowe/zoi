@@ -76,12 +76,13 @@ pub fn scan(staging: &Path, elf: bool) -> Result<Scan> {
     let mut found = Scan::default();
     for entry in WalkDir::new(staging).min_depth(1) {
         let entry = entry?;
-        let rel = entry
-            .path()
-            .strip_prefix(staging)
-            .unwrap_or(entry.path())
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = zoi_core::utils::with_forward_slashes(
+            &entry
+                .path()
+                .strip_prefix(staging)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+        );
         if !entry.file_type().is_dir() {
             found
                 .shipped

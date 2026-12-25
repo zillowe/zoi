@@ -87,8 +87,20 @@ fn pure_args(package_file: PathBuf) -> BuildCommand {
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
         keep_zsa: false,
+        offline_build: false,
         secret: Vec::new()
     }
+}
+
+/// Gives the host (the test's own home) a synced registry, which a pure
+/// build copies into its sysroot.
+fn sync_host_registry() {
+    let registry = zoi::pkg::resolve::get_host_db_root()
+        .expect("host database")
+        .join("testreg");
+    fs::create_dir_all(&registry).expect("registry");
+    fs::write(registry.join("repo.yaml"), "name: testreg\n")
+        .expect("repo.yaml");
 }
 
 /// Asserts the pure build left no global state behind.
@@ -141,6 +153,7 @@ fn non_zoi_dependencies_accepts_pure_zoi_set() {
 fn pure_build_rejects_host_manager_dependencies() {
     let _ctx = common::TestContextGuard::acquire();
     sysroot::clear_sysroot();
+    sync_host_registry();
     let tmp = tempdir().expect("failed to create temp dir");
     let pkg = write_package(
         tmp.path(),
@@ -161,6 +174,7 @@ fn pure_build_rejects_host_manager_dependencies() {
 fn pure_build_rejects_host_manager_test_only_dependencies() {
     let _ctx = common::TestContextGuard::acquire();
     sysroot::clear_sysroot();
+    sync_host_registry();
     let tmp = tempdir().expect("failed to create temp dir");
     // No build dependencies at all, only test dependencies.
     let pkg = write_raw_package(
@@ -188,6 +202,7 @@ dependencies({
 fn pure_build_resolves_dependencies_for_the_zoios_target() {
     let _ctx = common::TestContextGuard::acquire();
     sysroot::clear_sysroot();
+    sync_host_registry();
     let tmp = tempdir().expect("failed to create temp dir");
     // Zoi dependencies on ZoiOS, host-manager dependencies elsewhere. The
     // pure sysroot is ZoiOS, so the check must accept this package on any
@@ -295,6 +310,24 @@ fn pure_build_still_rejects_docker_method() {
     assert!(err.to_string().contains("--method docker"));
 }
 
+/// `--offline-build` is an error where Zoi has no sandbox to take the
+/// network from, instead of doing nothing.
+#[test]
+fn an_offline_build_needs_a_sandbox() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("HOME", tmp.path());
+    let pkg = write_package(tmp.path(), &[]);
+    for method in ["native", "docker"] {
+        let mut args = pure_args(pkg.clone());
+        args.pure = false;
+        args.method = method.to_string();
+        args.offline_build = true;
+        let err = run(args).expect_err("there is no sandbox");
+        assert!(err.to_string().contains("--pure"), "{method}: {err}");
+    }
+}
+
 #[test]
 fn run_pure_requires_a_prepared_sysroot() {
     let mut ctx = common::TestContextGuard::acquire();
@@ -304,7 +337,7 @@ fn run_pure_requires_a_prepared_sysroot() {
 
     let pkg = write_package(tmp.path(), &[]);
     let err = zoi::pkg::package::bwrap::run_pure(
-        zoi::pkg::package::bwrap::PureBuild {
+        &zoi::pkg::package::bwrap::SandboxedBuild {
             package_file: &pkg,
             build_type: Some("source"),
             platforms: &["current".to_string()],
@@ -314,9 +347,11 @@ fn run_pure_requires_a_prepared_sysroot() {
             version_override: None,
             sub_packages: None,
             fakeroot: false,
+            install_deps: false,
             test: false,
             no_zsa: false,
             keep_zsa: true,
+            offline: false,
             secrets: &[]
         }
     )

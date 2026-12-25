@@ -12,7 +12,7 @@ use colored::Colorize;
 
 use crate::pkg::lint::{
     CHECKS, DeclaredDep, Finding, Level, Provider, dependency_findings,
-    lint_archive, lint_recipe_sources
+    lint_archive, lint_recipe
 };
 use crate::pkg::types;
 
@@ -27,7 +27,7 @@ pub struct LintCommand {
     pub archives: Vec<PathBuf>,
 
     /// The package's recipe, whose `lint_ignore` waives checks and whose
-    /// `sources` are checked too
+    /// versions and `sources` are checked too
     #[arg(long)]
     pub recipe: Option<PathBuf>,
 
@@ -337,25 +337,42 @@ fn print_findings(name: &str, findings: &[Finding]) {
     }
 }
 
-/// Runs the `package lint` command: checks each archive, prints what it
-/// found, and exits with status 1 when there are errors (with `--strict`,
-/// also warnings).
+/// Runs the `package lint` command: checks each archive (see [`check`]), and
+/// exits with status 1 when one fails.
 ///
 /// # Errors
 ///
 /// Returns an error if an archive or the recipe cannot be read.
 pub fn run(cmd: &LintCommand) -> Result<()> {
+    if !check(cmd)? {
+        std::process::exit(EXIT_FINDINGS);
+    }
+    Ok(())
+}
+
+/// Checks each archive and prints what it found. Returns whether they pass:
+/// whether there are no errors (with `--strict`, no warnings either).
+///
+/// # Errors
+///
+/// Returns an error if an archive or the recipe cannot be read.
+pub fn check(cmd: &LintCommand) -> Result<bool> {
     if cmd.list {
         list_checks();
-        return Ok(());
+        return Ok(true);
     }
     let recipe = recipe_package(cmd)?;
     let ignore = waived(cmd, recipe.as_ref());
+    let strip = recipe
+        .as_ref()
+        .and_then(|pkg| pkg.debug.as_ref())
+        .map(|debug| debug.strip)
+        .unwrap_or_default();
     let built = built_capabilities(&cmd.archives);
     let mut failing = false;
     let mut report = serde_json::Map::new();
     if let Some(recipe) = &cmd.recipe {
-        let findings = lint_recipe_sources(recipe, &ignore)?;
+        let findings = lint_recipe(recipe, &ignore)?;
         failing |= findings.iter().any(|finding| {
             finding.level == Level::Error
                 || (cmd.strict && finding.level == Level::Warning)
@@ -368,7 +385,7 @@ pub fn run(cmd: &LintCommand) -> Result<()> {
         }
     }
     for archive in &cmd.archives {
-        let mut findings = lint_archive(archive, &ignore)?;
+        let mut findings = lint_archive(archive, &ignore, strip)?;
         findings.extend(dependency_report(
             archive,
             &built,
@@ -390,8 +407,5 @@ pub fn run(cmd: &LintCommand) -> Result<()> {
     if cmd.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
-    if failing {
-        std::process::exit(EXIT_FINDINGS);
-    }
-    Ok(())
+    Ok(!failing)
 }

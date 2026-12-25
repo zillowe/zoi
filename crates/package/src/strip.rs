@@ -216,6 +216,10 @@ pub fn strip_staging(
         .collect::<Result<Vec<_>>>()?;
 
     let mut candidates = Vec::new();
+    // `strip` rewrites a file in place, so the names of a hard-linked file
+    // (as `make install` makes them) are one job: two at once would damage
+    // it.
+    let mut seen_files = HashSet::new();
     for entry in WalkDir::new(staging_dir).min_depth(1) {
         let entry = entry?;
         if !entry.file_type().is_file() {
@@ -228,6 +232,11 @@ pub fn strip_staging(
         match inspect_file(entry.path()) {
             // Already-stripped files are left alone.
             Ok(Some(info)) if info.has_strippable_data() => {
+                if file_id(entry.path())
+                    .is_some_and(|id| !seen_files.insert(id))
+                {
+                    continue;
+                }
                 candidates.push((entry.into_path(), rel, info));
             }
             Ok(_) => {}
@@ -258,8 +267,8 @@ pub fn strip_staging(
     }
 
     // Debug targets are assigned up front so that two files with the same
-    // build-id (hard links, identical copies) never write the same debug
-    // file concurrently.
+    // build-id (identical copies) never write the same debug file
+    // concurrently.
     let mut seen_targets = HashSet::new();
     let jobs: Vec<_> = candidates
         .into_iter()
@@ -318,6 +327,24 @@ pub fn strip_staging(
     Ok(report)
 }
 
+/// The device and inode of `path`, which the names of a hard-linked file
+/// share. `None` when they cannot be told (and on Windows, where nothing is
+/// stripped).
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Strips one file, first extracting its debug information to
 /// `debug_target` when given. Returns whether a debug file was written.
 ///
@@ -352,7 +379,7 @@ fn strip_one(
                 .arg("--only-keep-debug")
                 .arg(path)
                 .arg(target))?;
-            set_mode(target, 0o644)?;
+            zoi_core::utils::set_mode(target, 0o644)?;
             wrote_debug = true;
         }
 
@@ -383,8 +410,9 @@ fn strip_one(
     result
 }
 
-/// Runs `f` with `path` writable by its owner.
-fn with_writable<T>(
+/// Runs `f` with `path` writable by its owner. The caller restores the
+/// `original` permissions.
+pub(crate) fn with_writable<T>(
     path: &Path,
     original: &fs::Permissions,
     f: impl FnOnce() -> Result<T>
@@ -401,18 +429,6 @@ fn with_writable<T>(
     #[cfg(not(unix))]
     let _ = (path, original);
     f()
-}
-
-/// Sets the Unix permission bits of `path`; a no-op elsewhere.
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
-    Ok(())
 }
 
 /// Runs `command`, turning a non-zero exit into an error carrying its
@@ -457,7 +473,7 @@ fn is_excluded(rel: &Path, excludes: &[Pattern]) -> bool {
         return false;
     }
     let (root, inner) = split_root(rel);
-    let inner = inner.to_string_lossy().replace('\\', "/");
+    let inner = zoi_core::utils::with_forward_slashes(&inner.to_string_lossy());
     let placeholder = format!("${{{root}}}/{inner}");
     let options = MatchOptions {
         case_sensitive: true,

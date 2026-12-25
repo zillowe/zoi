@@ -16,6 +16,7 @@ fn build_package(
     content: &str
 ) -> std::path::PathBuf {
     let platform = zoi::utils::get_platform().expect("unwrap failed");
+    let write = common::shell_write(&format!("'{content}'"), "data.txt");
     let pkg_lua_content = format!(
         r#"
 metadata({{
@@ -28,7 +29,7 @@ metadata({{
 }})
 
 function prepare()
-    cmd("printf '{content}' > data.txt")
+    cmd([[{write}]])
 end
 
 function package()
@@ -199,4 +200,30 @@ fn test_zpa_delta_chain_roundtrip() {
     .expect("unwrap failed");
     let content = fs::read_to_string(expanded).expect("unwrap failed");
     assert_eq!(content, "shared-content-step-3");
+}
+
+/// The rebuilt archive holds the objects of the new version only: those of
+/// the old one would pile up in the cache with every delta.
+#[test]
+fn a_rebuilt_archive_drops_the_old_objects() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("temp dir");
+    let root = tmp.path().to_path_buf();
+    ctx.set_env_var("HOME", root.clone());
+    common::TestContextGuard::set_sysroot(root.clone());
+
+    let old = build_package(&root, "delta-pool", "1.0.0", "content-one");
+    let new = build_package(&root, "delta-pool", "1.1.0", "content-two");
+    let delta = root.join("delta-pool.zdelta");
+    zoi::pkg::delta::create_zpa_delta(&old, &new, &delta, None)
+        .expect("create the delta");
+    let rebuilt = root.join("rebuilt.zpa");
+    zoi::pkg::delta::apply_zpa_delta(&old, &delta, &rebuilt)
+        .expect("apply the delta");
+
+    let (manifest, pool) = zoi::pkg::delta::read_manifest_and_pool(&rebuilt)
+        .expect("read the rebuilt archive");
+    let listed: Vec<&String> = manifest.pool.keys().collect();
+    let held: Vec<&String> = pool.keys().collect();
+    assert_eq!(listed, held);
 }

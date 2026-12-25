@@ -33,7 +33,12 @@ pub struct BundleCommand {
 
     /// The build type to bundle (e.g. 'source', 'pre-compiled')
     #[arg(long, short = 't')]
-    pub build_type: Option<String>
+    pub build_type: Option<String>,
+
+    /// The platform to fetch the sources for (e.g. 'linux-arm64'), instead of
+    /// this machine's
+    #[arg(long, short)]
+    pub platform: Option<String>
 }
 
 /// Runs the `package bundle` command.
@@ -47,13 +52,19 @@ pub fn run(args: BundleCommand) -> Result<()> {
     if let Some(keys) = &args.sign {
         zoi_core::pgp::check_signing_keys(keys)?;
     }
-    crate::pkg::package::bundle::run(
+    let platform = match args.platform {
+        Some(platform) if platform != "current" => platform,
+        _ => crate::pkg::utils::get_platform()?
+    };
+    crate::pkg::package::bundle::run_for_platform(
         &args.package_file,
         args.output_dir.as_deref(),
         args.sign,
         args.sign_mode.into(),
         args.version_override.as_deref(),
-        args.build_type.as_deref()
+        args.build_type.as_deref(),
+        &[],
+        &platform
     )?;
     Ok(())
 }

@@ -6,13 +6,15 @@
 //! their install location.
 
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::fs;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use elb::{DynamicTag, Elf, ElfPatcher};
+use goblin::elf::header::{EM_386, EM_X86_64};
+use goblin::elf::program_header::PT_LOAD;
 use walkdir::WalkDir;
 
 /// Automatically identifies ELF binaries and shared libraries in the staging
@@ -110,67 +112,18 @@ fn is_elf(path: &Path) -> Result<bool> {
 
 /// Relocates a single ELF file by rewriting its RUNPATH.
 fn relocate_file(path: &Path, staging_dir: &Path) -> Result<bool> {
-    // Kept to undo a patch that produces an invalid file (see below).
-    let original = fs::read(path)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| anyhow!("Failed to open ELF for writing: {e}"))?;
-
-    let page_size = 4096;
-    let elf = Elf::read(&mut file, page_size)
-        .map_err(|e| anyhow!("Failed to read ELF: {e}"))?;
-    let mut patcher = ElfPatcher::new(elf, file);
-
-    // Without DT_NEEDED entries the file loads no libraries, so a RUNPATH
-    // has nothing to do. That covers the dynamic loader itself and static
-    // PIE executables, whose layout must not be touched.
-    let Some(table) = patcher
-        .read_dynamic_table()
-        .map_err(|e| anyhow!("Failed to read dynamic table: {e}"))?
-    else {
-        return Ok(false);
-    };
-    if !table.iter().any(|(tag, _)| *tag == DynamicTag::Needed) {
-        return Ok(false);
-    }
-
-    // Keep any RUNPATH/RPATH the package's build set, after ours: replacing
-    // it broke programs that rely on a specific library directory.
-    let existing = existing_runpath(&mut patcher, &table);
-
-    let mut rpaths = calculate_rpaths(path, staging_dir);
-    for entry in existing.split(':').filter(|e| !e.is_empty()) {
-        if !rpaths.iter().any(|r| r == entry) {
-            rpaths.push(entry.to_string());
+    rewrite_runpath(path, |existing| {
+        // Keep any RUNPATH/RPATH the package's build set, after ours:
+        // replacing it broke programs that rely on a specific library
+        // directory.
+        let mut rpaths = calculate_rpaths(path, staging_dir);
+        for entry in existing.split(':').filter(|e| !e.is_empty()) {
+            if !rpaths.iter().any(|r| r == entry) {
+                rpaths.push(entry.to_string());
+            }
         }
-    }
-    let rpath_string = rpaths.join(":");
-    let c_rpath = CString::new(rpath_string)
-        .map_err(|e| anyhow!("Invalid RPATH string: {e}"))?;
-
-    // MODERN: We set RUNPATH (DT_RUNPATH) which is preferred over RPATH.
-    patcher
-        .set_dynamic_tag(DynamicTag::Runpath, c_rpath.as_c_str())
-        .map_err(|e| anyhow!("Failed to set RUNPATH: {e}"))?;
-
-    patcher
-        .finish()
-        .map_err(|e| anyhow!("Failed to write relocated ELF: {e}"))?;
-
-    // The patcher can lay out a new segment whose file offset and address
-    // disagree modulo its alignment. Every Linux loader rejects such a file
-    // ("ELF load command address/offset not page-aligned"), so a binary
-    // relocated that way could not run at all. Keep the original instead.
-    if !load_segments_aligned(&fs::read(path)?) {
-        fs::write(path, &original)?;
-        return Err(anyhow!(
-            "relocation produced a misaligned load segment; left unchanged"
-        ));
-    }
-
-    Ok(true)
+        rpaths
+    })
 }
 
 /// Puts `runpath` first in the RUNPATH of the installed ELF file at `path`,
@@ -187,15 +140,44 @@ fn relocate_file(path: &Path, staging_dir: &Path) -> Result<bool> {
 /// Returns an error if the file cannot be read or patched, or patching it
 /// would make it unloadable (the original is then kept).
 pub fn set_runpath(path: &Path, runpath: &str) -> Result<bool> {
+    rewrite_runpath(path, |existing| {
+        let mut entries = vec![runpath.to_string()];
+        for entry in existing.split(':') {
+            if !entry.is_empty() && !entries.iter().any(|e| e == entry) {
+                entries.push(entry.to_string());
+            }
+        }
+        entries
+    })
+}
+
+/// Sets the RUNPATH of the ELF file at `path` to what `entries` makes of its
+/// current one (empty when it has none).
+///
+/// The file is patched in memory and only written once the result is known
+/// to load: the patcher clears parts of its input before it can fail, so a
+/// file patched in place was left damaged. Returns `Ok(false)` for a file
+/// that loads no libraries.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, patched or written. It is
+/// unchanged then.
+fn rewrite_runpath(
+    path: &Path,
+    entries: impl FnOnce(&str) -> Vec<String>
+) -> Result<bool> {
     let original = fs::read(path)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| anyhow!("Failed to open ELF for writing: {e}"))?;
-    let elf = Elf::read(&mut file, 4096)
+    let page_size = load_page_size(&original);
+    let mut image = Cursor::new(original.clone());
+    let elf = Elf::read(&mut image, page_size)
         .map_err(|e| anyhow!("Failed to read ELF: {e}"))?;
-    let mut patcher = ElfPatcher::new(elf, file);
+    let mut patcher = ElfPatcher::new(elf, image);
+    patcher.set_page_size(page_size);
+
+    // Without DT_NEEDED entries the file loads no libraries, so a RUNPATH
+    // has nothing to do. That covers the dynamic loader itself and static
+    // PIE executables, whose layout must not be touched.
     let Some(table) = patcher
         .read_dynamic_table()
         .map_err(|e| anyhow!("Failed to read dynamic table: {e}"))?
@@ -205,28 +187,75 @@ pub fn set_runpath(path: &Path, runpath: &str) -> Result<bool> {
     if !table.iter().any(|(tag, _)| *tag == DynamicTag::Needed) {
         return Ok(false);
     }
-    let mut entries = vec![runpath.to_string()];
-    for entry in existing_runpath(&mut patcher, &table).split(':') {
-        if !entry.is_empty() && !entries.iter().any(|e| e == entry) {
-            entries.push(entry.to_string());
-        }
+
+    let existing = existing_runpath(&mut patcher, &table);
+    let runpath = entries(&existing).join(":");
+    // Already set: another name (hard link) of a file done before.
+    if runpath == existing && table.get(DynamicTag::Runpath).is_some() {
+        return Ok(true);
     }
-    let c_runpath = CString::new(entries.join(":"))
-        .map_err(|e| anyhow!("Invalid RUNPATH: {e}"))?;
+    let runpath =
+        CString::new(runpath).map_err(|e| anyhow!("Invalid RUNPATH: {e}"))?;
+
+    // MODERN: We set RUNPATH (DT_RUNPATH) which is preferred over RPATH.
     patcher
-        .set_dynamic_tag(DynamicTag::Runpath, c_runpath.as_c_str())
+        .set_dynamic_tag(DynamicTag::Runpath, runpath.as_c_str())
         .map_err(|e| anyhow!("Failed to set RUNPATH: {e}"))?;
-    patcher
+    let relocated = patcher
         .finish()
-        .map_err(|e| anyhow!("Failed to write ELF: {e}"))?;
-    if !load_segments_aligned(&fs::read(path)?) {
-        fs::write(path, &original)?;
+        .map_err(|e| anyhow!("Failed to write relocated ELF: {e}"))?
+        .into_inner();
+
+    // The patcher can lay out a new segment whose file offset and address
+    // disagree modulo its alignment. Every Linux loader rejects such a file
+    // ("ELF load command address/offset not page-aligned"), so a binary
+    // relocated that way could not run at all. Keep the original instead.
+    if !load_segments_aligned(&relocated) {
         return Err(anyhow!(
-            "setting RUNPATH produced a misaligned load segment; left \
-             unchanged"
+            "relocation produced a misaligned load segment; left unchanged"
         ));
     }
+
+    // Libraries are often staged read-only (0555, 0444).
+    let permissions = fs::metadata(path)?.permissions();
+    let written = super::strip::with_writable(path, &permissions, || {
+        if let Err(e) = fs::write(path, &relocated) {
+            let _ = fs::write(path, &original);
+            return Err(anyhow!("Failed to write relocated ELF: {e}"));
+        }
+        Ok(())
+    });
+    fs::set_permissions(path, permissions)?;
+    written?;
     Ok(true)
+}
+
+/// The page size to lay out a new segment of the ELF image `data` with.
+///
+/// x86 always has 4 KiB pages. Other machines run kernels with larger ones
+/// (16 KiB on a Raspberry Pi 5, 64 KiB on some arm64 servers), which refuse
+/// a segment aligned to less, so there the largest alignment the file's own
+/// segments have is kept.
+fn load_page_size(data: &[u8]) -> u64 {
+    /// The page size of x86, and the smallest used.
+    const SMALLEST: u64 = 0x1000;
+    /// The largest page size Linux uses.
+    const LARGEST: u64 = 0x10000;
+    let Ok(elf) = goblin::elf::Elf::parse(data) else {
+        return SMALLEST;
+    };
+    if matches!(elf.header.e_machine, EM_X86_64 | EM_386) {
+        return SMALLEST;
+    }
+    elf.program_headers
+        .iter()
+        .filter(|segment| {
+            segment.p_type == PT_LOAD && segment.p_align.is_power_of_two()
+        })
+        .map(|segment| segment.p_align)
+        .max()
+        .unwrap_or(SMALLEST)
+        .clamp(SMALLEST, LARGEST)
 }
 
 /// The symbol versions the ELF files staged under `staging_dir` need from
@@ -395,8 +424,6 @@ pub fn platform_architecture(platform: &str) -> Option<&'static str> {
 /// dynamic loader require. A file whose headers cannot be read counts as
 /// invalid.
 fn load_segments_aligned(data: &[u8]) -> bool {
-    /// Program header type of a loadable segment.
-    const PT_LOAD: u32 = 1;
     let read = |at: usize, len: usize| -> Option<u64> {
         let bytes = data.get(at..at.checked_add(len)?)?;
         let big_endian = data.get(5) == Some(&2);
@@ -446,7 +473,7 @@ fn load_segments_aligned(data: &[u8]) -> bool {
 
 /// Returns the file's current RUNPATH (or legacy RPATH), or an empty string.
 fn existing_runpath(
-    patcher: &mut ElfPatcher<fs::File>,
+    patcher: &mut ElfPatcher<Cursor<Vec<u8>>>,
     table: &elb::DynamicTable
 ) -> String {
     let Some(offset) = table
@@ -586,6 +613,55 @@ mod tests {
         // The layout the patcher produced for Zoidberg's `xz`.
         assert!(!load_segments_aligned(&elf_with_load(0x1b1c0, 0x21000)));
         assert!(!load_segments_aligned(b"\x7fELF"));
+    }
+
+    #[test]
+    fn new_segments_are_aligned_for_large_pages() {
+        /// An image for `machine` whose segment is aligned to `align`.
+        fn image(machine: u16, align: u64) -> Vec<u8> {
+            let mut data = elf_with_load(0, 0);
+            data.splice(18..20, machine.to_le_bytes());
+            data.splice(112..120, align.to_le_bytes());
+            data
+        }
+        let arm64 = 183;
+        assert_eq!(load_page_size(&image(arm64, 0x10000)), 0x10000);
+        assert_eq!(load_page_size(&image(arm64, 0x4000)), 0x4000);
+        assert_eq!(load_page_size(&image(arm64, 0x1000)), 0x1000);
+        assert_eq!(load_page_size(&image(EM_X86_64, 0x20_0000)), 0x1000);
+        assert_eq!(load_page_size(b"not ELF"), 0x1000);
+    }
+
+    /// Read-only files are relocated too, and keep their mode; one that
+    /// cannot be relocated stays as it was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relocating_a_file_is_all_or_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = std::env::current_exe().expect("test binary");
+        let whole = fs::read(exe).expect("read test binary");
+        for part in [1, 2, 4] {
+            let path = dir.path().join(format!("tool-{part}"));
+            let data = whole.get(..whole.len() / part).unwrap_or_default();
+            fs::write(&path, data).expect("write");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o555))
+                .expect("chmod");
+            let result = set_runpath(&path, "$ORIGIN/private");
+            let after = fs::read(&path).expect("read");
+            match result {
+                Ok(true) => assert_ne!(after, data),
+                Ok(false) => assert_eq!(after, data),
+                Err(e) => {
+                    assert_eq!(after, data, "{e}");
+                    assert!(!e.to_string().contains("denied"), "{e}");
+                }
+            }
+            let mode =
+                fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o555);
+        }
     }
 
     #[test]

@@ -13,13 +13,14 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use mlua::{Lua, LuaSerdeExt, Table};
-use tar::{Archive, Builder as TarBuilder};
-use tempfile::Builder;
+use tar::Archive;
 use walkdir::WalkDir;
+use zoi_core::capabilities::FileCapabilities;
 use zoi_core::types::{
     self, DEBUG_SUB_PACKAGE, PoolFileEntry, PooledZpaManifest, Scope,
     ScopeMapping, StripMode, SubPackageMapping
@@ -28,7 +29,11 @@ use zoi_core::utils;
 use zoi_lua;
 use zoi_resolver::resolve;
 use zstd::stream::read::Decoder as ZstdDecoder;
-use zstd::stream::write::Encoder as ZstdEncoder;
+
+use super::archive::PartialArchive;
+use super::pool::PoolOptions;
+use super::scratch::ScratchDir;
+use super::source_date;
 
 /// Top-level key of a pooled `manifest.json` that records the digest of the
 /// `.pkg.lua` bundled next to it, as `sha512-<hex>`.
@@ -50,10 +55,31 @@ pub const LEGACY_PKG_LUA_HASH_KEY: &str = "pkg_lua_sha256";
 /// was built as. Read back by `zoi_lua::parser` for archives.
 pub const PACKAGE_VERSION_KEY: &str = zoi_lua::parser::PACKAGE_VERSION_KEY;
 
+/// The key under which the pooled `manifest.json` names the package, the
+/// sub-package and the build it is for ([`package_identity`]), so that a
+/// signature also covers which package an archive is.
+pub const PACKAGE_IDENTITY_KEY: &str = "package_identity";
+
+/// What [`PACKAGE_IDENTITY_KEY`] records for sub-package `sub` (empty for a
+/// whole package) of `pkg`, built at `version`.
+fn package_identity(
+    pkg: &types::Package,
+    sub: &str,
+    version: &str
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": pkg.name,
+        "sub_package": sub,
+        "version": version,
+        "revision": pkg.revision
+    })
+}
+
 /// Serializes a pooled manifest for an archive whose bundled package
 /// definition is `package_file`, recording the definition's digest under
-/// [`PKG_LUA_HASH_KEY`] and an overridden version under
-/// [`PACKAGE_VERSION_KEY`].
+/// [`PKG_LUA_HASH_KEY`], an overridden version under
+/// [`PACKAGE_VERSION_KEY`], `identity` under [`PACKAGE_IDENTITY_KEY`] and the
+/// date of the sources under [`source_date::MANIFEST_KEY`].
 ///
 /// # Errors
 ///
@@ -62,7 +88,9 @@ pub const PACKAGE_VERSION_KEY: &str = zoi_lua::parser::PACKAGE_VERSION_KEY;
 fn pooled_manifest_json(
     manifest: &PooledZpaManifest,
     package_file: &Path,
-    version_override: Option<&str>
+    version_override: Option<&str>,
+    identity: serde_json::Value,
+    source_date: u64
 ) -> Result<String> {
     let mut value = serde_json::to_value(manifest)?;
     let digest = zoi_core::hash::file_digest(package_file)?;
@@ -73,6 +101,8 @@ fn pooled_manifest_json(
         PKG_LUA_HASH_KEY.to_string(),
         serde_json::Value::String(digest)
     );
+    object.insert(PACKAGE_IDENTITY_KEY.to_string(), identity);
+    object.insert(source_date::MANIFEST_KEY.to_string(), source_date.into());
     if let Some(version) = version_override {
         object.insert(
             PACKAGE_VERSION_KEY.to_string(),
@@ -295,6 +325,54 @@ pub fn resolve_staging_dest(dest: &str) -> Result<String> {
     Ok(resolved)
 }
 
+/// Copies the directory `source` into the staging area as `dest`, symlinks
+/// as they are.
+///
+/// # Errors
+///
+/// Returns an error if anything in it cannot be read or copied: skipping a
+/// file (a full disk, a missing permission) would package an incomplete
+/// tree as if it were whole.
+fn copy_staged_tree(source: &Path, dest: &Path) -> Result<()> {
+    for entry in WalkDir::new(source) {
+        let entry = entry.map_err(|e| anyhow!("zcp: {e}"))?;
+        let target = dest.join(entry.path().strip_prefix(source)?);
+        let failed = |e: std::io::Error| {
+            anyhow!(
+                "zcp: could not copy '{}' to '{}': {e}",
+                entry.path().display(),
+                target.display()
+            )
+        };
+        let kind = entry.path().symlink_metadata().map_err(failed)?.file_type();
+        if kind.is_dir() {
+            fs::create_dir_all(&target).map_err(failed)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(failed)?;
+        }
+        if kind.is_symlink() {
+            let link_target = fs::read_link(entry.path()).map_err(failed)?;
+            utils::symlink_file(&link_target, &target).map_err(failed)?;
+        } else if kind.is_file() {
+            // A read-only file staged there before cannot be written over,
+            // and a link would lead the copy elsewhere.
+            if target.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                fs::remove_file(&target).map_err(failed)?;
+            }
+            fs::copy(entry.path(), &target).map_err(failed)?;
+        } else {
+            eprintln!(
+                "{} zcp: leaving out '{}', which is a socket, pipe or device",
+                "Warning:".yellow(),
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Processes build operations defined in the Lua environment and stages them
 /// into the target directory.
 ///
@@ -303,10 +381,11 @@ pub fn resolve_staging_dest(dest: &str) -> Result<String> {
 /// are read from `build_dir_path`, or from `pkg_lua_dir_str` for
 /// `${pkgluadir}` paths.
 ///
-/// `zchown` does not change the staged file (an unprivileged builder could
-/// not): the owner and group are returned, keyed by staging path, to be
-/// recorded in the archive (see [`super::pool::pool_files_with_owners`])
-/// and applied when the package is installed.
+/// `zchown` and `zsetcap` do not change the staged file (an unprivileged
+/// builder could not): the owner, group and capabilities are returned, keyed
+/// by staging path, to be recorded in the archive (see
+/// [`super::pool::pool_files_with`]) and applied when the package is
+/// installed.
 ///
 /// # Errors
 ///
@@ -320,8 +399,8 @@ pub fn process_build_operations(
     build_dir_path: &Path,
     target_staging_dir: &Path,
     quiet: bool
-) -> Result<super::pool::StagedOwnership> {
-    let mut ownership = super::pool::StagedOwnership::new();
+) -> Result<super::pool::StagedAttributes> {
+    let mut attributes = super::pool::StagedAttributes::default();
     if let Ok(build_ops) = lua.globals().get::<Table>("__ZoiBuildOperations") {
         for op in build_ops.sequence_values::<Table>() {
             let op = op.map_err(|e| anyhow!(e.to_string()))?;
@@ -390,40 +469,7 @@ pub fn process_build_operations(
                     };
 
                     if source_metadata.is_dir() {
-                        for entry in WalkDir::new(&source_path)
-                            .into_iter()
-                            .filter_map(Result::ok)
-                        {
-                            let rel_entry =
-                                entry.path().strip_prefix(&source_path)?;
-                            let target_path = dest_path.join(rel_entry);
-
-                            let Ok(metadata) = entry.path().symlink_metadata()
-                            else {
-                                continue; // Skip entries we can't read
-                            };
-
-                            if metadata.is_dir() {
-                                fs::create_dir_all(&target_path)?;
-                            } else if metadata.is_symlink() {
-                                if let Some(p) = target_path.parent() {
-                                    fs::create_dir_all(p)?;
-                                }
-                                if let Ok(link_target) =
-                                    fs::read_link(entry.path())
-                                {
-                                    utils::symlink_file(
-                                        &link_target,
-                                        &target_path
-                                    )?;
-                                }
-                            } else {
-                                if let Some(p) = target_path.parent() {
-                                    fs::create_dir_all(p)?;
-                                }
-                                let _ = fs::copy(entry.path(), &target_path);
-                            }
-                        }
+                        copy_staged_tree(&source_path, &dest_path)?;
                     } else if source_metadata.is_symlink() {
                         if let Some(parent) = dest_path.parent() {
                             fs::create_dir_all(parent)?;
@@ -539,9 +585,55 @@ pub fn process_build_operations(
                              '{dest_rel}'"
                         );
                     }
-                    ownership.insert(
-                        super::pool::ownership_key(Path::new(&dest_rel)),
+                    attributes.owners.insert(
+                        super::pool::staged_key(Path::new(&dest_rel)),
                         (owner, group)
+                    );
+                }
+                "zsetcap" => {
+                    let path: String =
+                        op.get("path").map_err(|e| anyhow!(e.to_string()))?;
+                    let capabilities: String = op
+                        .get("capabilities")
+                        .map_err(|e| anyhow!(e.to_string()))?;
+
+                    let dest_rel = resolve_dest(path)?;
+
+                    if !utils::is_safe_path(
+                        target_staging_dir,
+                        Path::new(&dest_rel)
+                    ) {
+                        return Err(anyhow!(
+                            "Path traversal detected in zsetcap path: \
+                             {dest_rel}"
+                        ));
+                    }
+
+                    // The kernel only keeps capabilities on regular files.
+                    if !target_staging_dir
+                        .join(&dest_rel)
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.is_file())
+                    {
+                        return Err(anyhow!(
+                            "zsetcap: '{dest_rel}' is not a staged file; call \
+                             zsetcap after the zcp that creates it, with the \
+                             path of the program itself, not of a link to it"
+                        ));
+                    }
+                    let capabilities = capabilities
+                        .parse::<FileCapabilities>()
+                        .map_err(|e| anyhow!("zsetcap '{dest_rel}': {e}"))?
+                        .to_string();
+                    if !quiet {
+                        println!(
+                            "Recorded capabilities {capabilities} for \
+                             '{dest_rel}'"
+                        );
+                    }
+                    attributes.capabilities.insert(
+                        super::pool::staged_key(Path::new(&dest_rel)),
+                        capabilities
                     );
                 }
                 "zmkdir" => {
@@ -570,7 +662,7 @@ pub fn process_build_operations(
             }
         }
     }
-    Ok(ownership)
+    Ok(attributes)
 }
 
 /// Runs the recipe's `test()` for `sub_package` in `lua`, whose environment
@@ -649,7 +741,7 @@ fn build_for_platform(
     package_file: &Path,
     build_type: Option<&str>,
     platform: &str,
-    sign_key: Option<&String>,
+    sign_key: Option<&str>,
     sign_mode: types::SignMode,
     output_dir: Option<&Path>,
     version_override: Option<&str>,
@@ -736,9 +828,11 @@ fn build_for_platform(
         &pkg_for_meta.revision
     );
 
-    let build_dir = Builder::new()
-        .prefix(&format!("zoi-build-{}-{platform}", pkg_for_meta.name))
-        .tempdir()?;
+    let started = SystemTime::now();
+    let build_dir = ScratchDir::create_named(&format!(
+        "zoi-build-{}-{platform}",
+        pkg_for_meta.name
+    ))?;
     if !quiet {
         println!("Using build directory: {}", build_dir.path().display());
     }
@@ -816,8 +910,7 @@ fn build_for_platform(
     }
     // Split-off debug information, one staging directory per scope, shared
     // by all sub-packages: a split package gets a single `:debug`.
-    let mut debug_stagings: BTreeMap<Scope, tempfile::TempDir> =
-        BTreeMap::new();
+    let mut debug_stagings: BTreeMap<Scope, ScratchDir> = BTreeMap::new();
 
     let subs_to_build = if let Some(subs) = sub_packages {
         // `:debug` is generated from the other sub-packages, never built by
@@ -854,6 +947,8 @@ fn build_for_platform(
     let dep_filters = super::autodeps::filters(&pkg_for_meta)?;
     let mut dep_scans: BTreeMap<String, super::autodeps::Scan> =
         BTreeMap::new();
+
+    let source_date;
 
     // prepare() and build() run once for the whole package, in the shared
     // build directory, without a sub-package (`args.sub` and `SUBPKG` are
@@ -909,6 +1004,13 @@ fn build_for_platform(
                 .map_err(|e| anyhow!(e.to_string()))?;
         }
 
+        source_date = if skip_prepare {
+            source_date::of_bundle(pkg_lua_dir, started)?
+        } else {
+            source_date::of_build(build_dir.path(), started)?
+        };
+        source_date::export(&lua_shared, source_date)?;
+
         let is_build_quiet = pkg_for_meta.is_stage_quiet("build", quiet);
         zoi_lua::api::system::set_session_quiet(&lua_shared, is_build_quiet);
 
@@ -941,8 +1043,13 @@ fn build_for_platform(
 
         let mut sub_mapping = SubPackageMapping::default();
 
+        // Most packages stage the same files for every scope: those staged
+        // for an earlier one, by their digest.
+        let sub_scopes = scopes_for(sub_pkg_name);
+        let mut staged: Vec<(String, ScopeMapping)> = Vec::new();
+
         let mut tested = false;
-        for scope in &scopes_for(sub_pkg_name) {
+        for scope in &sub_scopes {
             if !quiet {
                 println!(
                     "  {} Staging for scope: {scope:?}",
@@ -951,7 +1058,10 @@ fn build_for_platform(
             }
 
             let lua = Lua::new();
-            let v_staging = Builder::new().prefix("zoi-vstage-").tempdir()?;
+            let v_staging = ScratchDir::create_named(&format!(
+                "zoi-vstage-{}",
+                pkg_for_meta.name
+            ))?;
 
             zoi_lua::functions::setup_lua_environment(
                 &lua,
@@ -982,6 +1092,7 @@ fn build_for_platform(
                 build_dir.path(),
                 debug_sub
             )?;
+            source_date::export(&lua, source_date)?;
             super::sources::expose(&lua, &placed_sources)?;
 
             lua.load(&lua_code)
@@ -1010,7 +1121,7 @@ fn build_for_platform(
                     .map_err(|e| anyhow!(e.to_string()))?;
             }
 
-            let ownership = process_build_operations(
+            let attributes = process_build_operations(
                 &lua,
                 sub_package,
                 pkg_lua_dir_str,
@@ -1035,6 +1146,33 @@ fn build_for_platform(
                 )?;
             }
 
+            // Stripping, relocating and scanning the same files again gives
+            // the same result. (A `:debug` sub-package needs each scope's
+            // debug information.) After the test, which may leave files.
+            let pool_options = PoolOptions {
+                fakeroot,
+                attributes: &attributes,
+                latest_mtime: Some(source_date)
+            };
+            let digest = if sub_scopes.len() > 1 && !debug_sub {
+                let digest = super::pool::staged_digest(
+                    v_staging.path(),
+                    &pool_options
+                )?;
+                if let Some((_, mapping)) =
+                    staged.iter().find(|(other, _)| *other == digest)
+                {
+                    if !quiet {
+                        println!("  Same files as for an earlier scope");
+                    }
+                    sub_mapping.scopes.insert(*scope, mapping.clone());
+                    continue;
+                }
+                Some(digest)
+            } else {
+                None
+            };
+
             // Strip before relocation, and both before pooling, so the
             // archive records the final bytes. Relocating can move the
             // program headers into a new segment that holds no section;
@@ -1047,12 +1185,9 @@ fn build_for_platform(
                         std::collections::btree_map::Entry::Occupied(e) => {
                             e.into_mut()
                         }
-                        std::collections::btree_map::Entry::Vacant(e) => e
-                            .insert(
-                                Builder::new()
-                                    .prefix("zoi-debugstage-")
-                                    .tempdir()?
-                            )
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(ScratchDir::create("zoi-debugstage-")?)
+                        }
                     };
                     Some(dir.path().to_path_buf())
                 } else {
@@ -1110,14 +1245,16 @@ fn build_for_platform(
             }
 
             let mut scope_mapping = ScopeMapping::default();
-            super::pool::pool_files_with_owners(
+            super::pool::pool_files_with(
                 v_staging.path(),
                 &pool_dir,
                 &mut pool,
                 &mut scope_mapping,
-                fakeroot,
-                &ownership
+                &pool_options
             )?;
+            if let Some(digest) = digest {
+                staged.push((digest, scope_mapping.clone()));
+            }
 
             sub_mapping.scopes.insert(*scope, scope_mapping);
         }
@@ -1168,15 +1305,17 @@ fn build_for_platform(
             );
             write_sub_archive(
                 sub_package,
+                package_identity(&pkg_for_meta, sub_package, &version),
                 sub_mapping,
                 &pool,
                 &pool_dir,
                 package_file,
                 &output_base.join(output_filename),
                 fakeroot,
-                sign_key.map(std::string::String::as_str),
+                sign_key,
                 sign_mode,
                 version_override,
+                source_date,
                 quiet
             )?;
         }
@@ -1190,7 +1329,9 @@ fn build_for_platform(
         let manifest_json = pooled_manifest_json(
             &pooled_manifest,
             package_file,
-            version_override
+            version_override,
+            package_identity(&pkg_for_meta, "", &version),
+            source_date
         )?;
         fs::write(staging_dir.join("manifest.json"), manifest_json)?;
 
@@ -1212,8 +1353,9 @@ fn build_for_platform(
             &staging_dir,
             &pooled_manifest,
             fakeroot,
-            sign_key.map(std::string::String::as_str),
+            sign_key,
             sign_mode,
+            source_date,
             quiet
         )?;
     }
@@ -1227,12 +1369,16 @@ fn build_for_platform(
         let mut debug_mapping = SubPackageMapping::default();
         for (scope, dir) in &debug_stagings {
             let mut scope_mapping = ScopeMapping::default();
-            super::pool::pool_files(
+            super::pool::pool_files_with(
                 dir.path(),
                 &debug_pool_dir,
                 &mut debug_pool,
                 &mut scope_mapping,
-                fakeroot
+                &PoolOptions {
+                    fakeroot,
+                    attributes: &super::pool::StagedAttributes::default(),
+                    latest_mtime: Some(source_date)
+                }
             )?;
             debug_mapping.scopes.insert(*scope, scope_mapping);
         }
@@ -1253,15 +1399,17 @@ fn build_for_platform(
             );
             write_sub_archive(
                 DEBUG_SUB_PACKAGE,
+                package_identity(&pkg_for_meta, DEBUG_SUB_PACKAGE, &version),
                 &debug_mapping,
                 &debug_pool,
                 &debug_pool_dir,
                 package_file,
                 &output_base.join(output_filename),
                 fakeroot,
-                sign_key.map(std::string::String::as_str),
+                sign_key,
                 sign_mode,
                 version_override,
+                source_date,
                 quiet
             )?;
         }
@@ -1308,6 +1456,7 @@ fn warn_foreign_architecture(staging: &Path, platform: &str) -> Result<bool> {
 /// fails.
 fn write_sub_archive(
     sub_package: &str,
+    identity: serde_json::Value,
     sub_mapping: &SubPackageMapping,
     pool: &BTreeMap<String, PoolFileEntry>,
     pool_dir: &Path,
@@ -1317,6 +1466,7 @@ fn write_sub_archive(
     sign_key: Option<&str>,
     sign_mode: types::SignMode,
     version_override: Option<&str>,
+    source_date: u64,
     quiet: bool
 ) -> Result<()> {
     let sub_id = if sub_package.is_empty() {
@@ -1335,9 +1485,7 @@ fn write_sub_archive(
         }
     }
 
-    let sub_staging = Builder::new()
-        .prefix(&format!("zoi-stage-{sub_id}-"))
-        .tempdir()?;
+    let sub_staging = ScratchDir::create(&format!("zoi-stage-{sub_id}-"))?;
     let sub_pool_dir = sub_staging.path().join("pool");
     fs::create_dir_all(&sub_pool_dir)?;
 
@@ -1363,8 +1511,13 @@ fn write_sub_archive(
         mappings: sub_mappings
     };
 
-    let manifest_json =
-        pooled_manifest_json(&sub_manifest, package_file, version_override)?;
+    let manifest_json = pooled_manifest_json(
+        &sub_manifest,
+        package_file,
+        version_override,
+        identity,
+        source_date
+    )?;
     fs::write(sub_staging.path().join("manifest.json"), manifest_json)?;
 
     fs::copy(
@@ -1383,6 +1536,7 @@ fn write_sub_archive(
         fakeroot,
         sign_key,
         sign_mode,
+        source_date,
         quiet
     )
 }
@@ -1402,6 +1556,7 @@ fn package_single_zpa(
     fakeroot: bool,
     sign_key: Option<&str>,
     sign_mode: types::SignMode,
+    source_date: u64,
     quiet: bool
 ) -> Result<()> {
     if let Some(key_id) = sign_key
@@ -1421,53 +1576,22 @@ fn package_single_zpa(
     }
 
     {
-        let file = File::create(output_path)?;
-        let encoder = ZstdEncoder::new(file, 0)?.auto_finish();
-        let mut tar_builder = TarBuilder::new(encoder);
+        let partial = PartialArchive::create(output_path)?;
+        let mut tar_builder = partial.builder()?;
 
-        if fakeroot {
-            if !quiet {
-                println!(
-                    "{} Applying fakeroot (UID/GID 0) to archive...",
-                    "::".bold().blue()
-                );
-            }
-            for entry in WalkDir::new(staging_dir).min_depth(1) {
-                let entry = entry?;
-                let path = entry.path();
-                let rel_path = path.strip_prefix(staging_dir)?;
-
-                let mut header = tar::Header::new_gnu();
-                let metadata = fs::symlink_metadata(path)?;
-
-                header.set_metadata(&metadata);
-                header.set_uid(0);
-                header.set_gid(0);
-                header.set_username("root")?;
-                header.set_groupname("root")?;
-
-                if metadata.is_dir() {
-                    tar_builder.append_data(
-                        &mut header,
-                        rel_path,
-                        std::io::empty()
-                    )?;
-                } else if metadata.is_symlink() {
-                    let target = fs::read_link(path)?;
-                    tar_builder.append_link(&mut header, rel_path, target)?;
-                } else {
-                    let mut file = File::open(path)?;
-                    tar_builder.append_data(
-                        &mut header,
-                        rel_path,
-                        &mut file
-                    )?;
-                }
-            }
-        } else {
-            tar_builder.append_dir_all(".", staging_dir)?;
+        if fakeroot && !quiet {
+            println!(
+                "{} Applying fakeroot (UID/GID 0) to archive...",
+                "::".bold().blue()
+            );
         }
-        tar_builder.finish()?;
+        super::archive::append_tree(
+            &mut tar_builder,
+            staging_dir,
+            source_date
+        )?;
+        super::archive::finish(tar_builder)?;
+        partial.commit()?;
     }
 
     // Legacy metadata files for compatibility
@@ -1585,9 +1709,6 @@ fn package_single_zpa(
                 }
                 let signature_path =
                     PathBuf::from(format!("{}.sig", output_path.display()));
-                if signature_path.exists() {
-                    fs::remove_file(&signature_path)?;
-                }
                 zoi_core::pgp::sign_detached(
                     output_path,
                     &signature_path,
@@ -1690,6 +1811,35 @@ fn all_platforms_of(
     Ok(expanded)
 }
 
+/// The concrete platforms a build of `package_file` for `platforms` (as in
+/// [`run`]) builds, each once; `current` is what `current` stands for.
+///
+/// # Errors
+///
+/// Returns an error if `all` is requested for a package that cannot be
+/// parsed or declares no platforms.
+pub fn platforms_to_build(
+    package_file: &Path,
+    platforms: &[String],
+    current: &str,
+    version_override: Option<&str>
+) -> Result<Vec<String>> {
+    let mut concrete: Vec<String> = Vec::new();
+    for platform in platforms {
+        let expanded = match platform.as_str() {
+            "current" => vec![current.to_string()],
+            "all" => all_platforms_of(package_file, version_override)?,
+            _ => vec![platform.clone()]
+        };
+        for p in expanded {
+            if !concrete.contains(&p) {
+                concrete.push(p);
+            }
+        }
+    }
+    Ok(concrete)
+}
+
 /// Executes the build process for one or more platforms.
 ///
 /// `platforms` may contain `current` (this machine's platform) and `all`
@@ -1707,7 +1857,7 @@ pub fn run(
     package_file: &Path,
     build_type: Option<&str>,
     platforms: &[String],
-    sign_key: Option<String>,
+    sign_key: Option<&str>,
     sign_mode: types::SignMode,
     output_dir: Option<&Path>,
     version_override: Option<&str>,
@@ -1736,7 +1886,13 @@ pub fn run(
             default_output_dir = package_file.parent().map(Path::to_path_buf);
         }
 
-        let temp_dir = Builder::new().prefix("zoi-zsa-extract-").tempdir()?;
+        let temp_dir = ScratchDir::create_named(&format!(
+            "zoi-zsa-{}",
+            package_file
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ))?;
         let file = File::open(package_file)?;
         let decoder = ZstdDecoder::new(file)?;
         let mut archive = Archive::new(decoder);
@@ -1800,7 +1956,7 @@ pub fn run(
     }
 
     if method == "bwrap" {
-        return super::bwrap::run(
+        return super::bwrap::run(&super::bwrap::SandboxedBuild {
             package_file,
             build_type,
             platforms,
@@ -1812,27 +1968,23 @@ pub fn run(
             fakeroot,
             install_deps,
             test,
-            &[]
-        );
+            no_zsa: false,
+            keep_zsa: false,
+            offline: false,
+            secrets: &[]
+        });
     }
 
     if !quiet {
         println!("Building package from: {}", package_file.display());
     }
 
-    let mut platforms_to_build: Vec<String> = Vec::new();
-    for platform in platforms {
-        let expanded = match platform.as_str() {
-            "current" => vec![utils::get_platform()?],
-            "all" => all_platforms_of(package_file, version_override)?,
-            _ => vec![platform.clone()]
-        };
-        for p in expanded {
-            if !platforms_to_build.contains(&p) {
-                platforms_to_build.push(p);
-            }
-        }
-    }
+    let platforms_to_build = platforms_to_build(
+        package_file,
+        platforms,
+        &utils::get_platform()?,
+        version_override
+    )?;
 
     let mut any_failed = false;
 
@@ -1848,7 +2000,7 @@ pub fn run(
             package_file,
             build_type,
             platform,
-            sign_key.as_ref(),
+            sign_key,
             sign_mode,
             output_dir,
             version_override,

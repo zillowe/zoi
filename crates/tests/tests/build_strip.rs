@@ -643,3 +643,39 @@ fn source_builds_pick_the_archive_of_the_requested_sub_package() {
         dir.join("striptest-1.0.0-1-linux-amd64.headers.zpa")
     );
 }
+
+/// `make install` leaves programs under several hard-linked names. `strip`
+/// rewrites the shared file, so it must run once.
+#[cfg(unix)]
+#[test]
+fn hard_linked_names_are_stripped_once() {
+    let Some(exe) = strippable_test_binary() else {
+        return;
+    };
+    let tmp = tempdir().expect("tempdir");
+    let staging = tmp.path().join("staging");
+    let debug = tmp.path().join("debug");
+    let bin = staging.join("usrroot/usr/bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let tool = bin.join("tool");
+    fs::copy(&exe, &tool).expect("copy");
+    for i in 0..20 {
+        fs::hard_link(&tool, bin.join(format!("tool-{i}"))).expect("link");
+    }
+
+    let config = DebugConfig {
+        strip: StripMode::Full,
+        sub_package: true,
+        ..DebugConfig::default()
+    };
+    let report = strip::strip_staging(&staging, &config, Some(&debug), true)
+        .expect("strip");
+    assert_eq!(report.stripped, 1);
+    assert_eq!(report.debug_files, 1);
+    for name in ["tool", "tool-0", "tool-19"] {
+        let info = strip::inspect_file(&bin.join(name))
+            .expect("read")
+            .expect("ELF");
+        assert!(!info.has_symtab && !info.has_debug_info, "{name}");
+    }
+}

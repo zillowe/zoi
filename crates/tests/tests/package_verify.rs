@@ -16,6 +16,7 @@ fn build_package(
     content: &str
 ) -> std::path::PathBuf {
     let platform = zoi::utils::get_platform().expect("unwrap failed");
+    let write = common::shell_write(&format!("'{content}'"), "test.txt");
     let pkg_lua_content = format!(
         r#"
 metadata({{
@@ -28,7 +29,7 @@ metadata({{
 }})
 
 function prepare()
-    cmd("printf '{content}' > test.txt")
+    cmd([[{write}]])
 end
 
 function package()
@@ -170,6 +171,19 @@ fn test_verify_installed_detects_modification() {
             .iter()
             .any(|s| s.status == verify::VerifyStatus::Modified)
     );
+    // The command counts it with and without --json, for its exit code.
+    for json in [false, true] {
+        let command = zoi::cmd::package::verify::VerifyCommand {
+            target: zoi::cmd::package::verify::VerifyTarget::Installed,
+            packages: vec!["verify-test".to_string()],
+            archive: None,
+            scope: None,
+            json
+        };
+        let bad =
+            zoi::cmd::package::verify::run_installed(&command).expect("verify");
+        assert_eq!(bad, 1);
+    }
 
     // Delete it entirely.
     fs::remove_file(&target).expect("unwrap failed");

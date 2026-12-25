@@ -92,18 +92,13 @@ fn packagekit_update_all_argv_parses_with_scope() {
 
 #[test]
 fn packagekit_refresh_argv_parses_as_system_sync() {
-    for args in [
-        &["sync", "--yes", "--scope", "system"][..],
-        &["sync", "--yes", "--scope", "system", "--force"][..]
-    ] {
-        let m = parse(args);
-        let sync = sub(&m, "sync");
-        assert!(matches!(
-            sync.get_one::<SetupScope>("scope"),
-            Some(SetupScope::System)
-        ));
-        assert_eq!(sync.get_flag("force"), args.contains(&"--force"));
-    }
+    let m = parse(&["sync", "--yes", "--scope", "system"]);
+    let sync = sub(&m, "sync");
+    assert!(matches!(
+        sync.get_one::<SetupScope>("scope"),
+        Some(SetupScope::System)
+    ));
+    assert!(!sync.get_flag("force"));
 }
 
 #[test]

@@ -90,6 +90,7 @@ pub fn run(args: InstallCommand) -> Result<()> {
         true,
         None
     )
+    .map(|_| ())
 }
 
 #[cfg(test)]

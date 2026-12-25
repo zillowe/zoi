@@ -303,6 +303,51 @@ fn obtain(
     }
 }
 
+/// Held while a source is downloaded into the cache, so that two builds do
+/// not write the same partial file. The system releases it when a build is
+/// killed.
+struct DownloadLock {
+    /// The lock file.
+    path: PathBuf,
+    /// The open lock file, locked.
+    file: fs::File
+}
+
+impl DownloadLock {
+    /// Locks the download of the cache entry `cached`, waiting for another
+    /// build that holds it. `None` when the file system has no locks: the
+    /// digest is checked either way.
+    fn acquire(cached: &Path, name: &str, quiet: bool) -> Option<Self> {
+        let path = cached.with_extension("lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .ok()?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                if !quiet {
+                    println!(
+                        "  {name}: waiting for another build to download it"
+                    );
+                }
+                file.lock().ok()?;
+            }
+            Err(fs::TryLockError::Error(_)) => return None
+        }
+        Some(Self { path, file })
+    }
+
+    /// Removes the lock file, once the source is in the cache: a build that
+    /// still waits for this one, or makes a new lock file, finds it there.
+    fn remove(self) {
+        fs::remove_file(&self.path).ok();
+        drop(self.file);
+    }
+}
+
 /// Fetches a `url` source into the source cache, unless it is there.
 fn download(
     source: &Source,
@@ -317,20 +362,21 @@ fn download(
         ));
     };
     let cached = store.file(*algo, hex);
-    if cached.is_file() {
-        if verify_digests(&cached, digests, "the cached copy").is_ok() {
-            if !opts.quiet {
-                println!(
-                    "  {name}: {} ({}-{})",
-                    "cached".green(),
-                    algo.name(),
-                    hex.get(..12).unwrap_or_default()
-                );
-            }
-            return Ok(cached);
+    let use_cached = || {
+        let good = cached.is_file()
+            && verify_digests(&cached, digests, "the cached copy").is_ok();
+        if good && !opts.quiet {
+            println!(
+                "  {name}: {} ({}-{})",
+                "cached".green(),
+                algo.name(),
+                hex.get(..12).unwrap_or_default()
+            );
         }
-        // A damaged cache entry is fetched again.
-        fs::remove_file(&cached).ok();
+        good
+    };
+    if use_cached() {
+        return Ok(cached);
     }
     if zoi_core::offline::is_offline() {
         return Err(anyhow!(
@@ -339,6 +385,15 @@ fn download(
             source.url.join(", ")
         ));
     }
+
+    // Another build may be downloading the same source, into the same
+    // partial file. Whoever comes second finds it in the cache.
+    let lock = DownloadLock::acquire(&cached, name, opts.quiet);
+    if lock.is_some() && use_cached() {
+        return Ok(cached);
+    }
+    // A damaged cache entry is fetched again.
+    fs::remove_file(&cached).ok();
 
     let partial = store.dir.join(format!("{}-{hex}.part", algo.name()));
     let mut failures = Vec::new();
@@ -359,6 +414,9 @@ fn download(
                     continue;
                 }
                 fs::rename(&partial, &cached)?;
+                if let Some(lock) = lock {
+                    lock.remove();
+                }
                 if !opts.quiet {
                     println!(
                         "  {name}: {} ({}-{})",

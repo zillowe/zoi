@@ -195,10 +195,9 @@ pub fn check_duplicate_packages() -> Result<Vec<(String, Vec<String>)>> {
             {
                 let pkg_path = pkg_entry.path();
                 if let Ok(rel_path) = pkg_path.strip_prefix(entry.path()) {
-                    let pkg_id = rel_path
-                        .to_string_lossy()
-                        .to_string()
-                        .replace('\\', "/");
+                    let pkg_id = zoi_core::utils::with_forward_slashes(
+                        &rel_path.to_string_lossy()
+                    );
                     package_map
                         .entry(pkg_id)
                         .or_default()
@@ -376,12 +375,8 @@ pub fn check_ghost_dependents() -> Result<Vec<(PathBuf, String)>> {
                         for dep_entry in fs::read_dir(dependents_dir)? {
                             let dep_path = dep_entry?.path();
                             if dep_path.is_file()
-                                && let Some(file_name) = dep_path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                && let Ok(decoded) = hex::decode(file_name)
-                                && let Ok(parent_id) =
-                                    String::from_utf8(decoded)
+                                && let Some(parent_id) =
+                                    local::read_dependent(&dep_path)
                                 && !all_installed
                                     .iter()
                                     .any(|m| dependent_id_names(&parent_id, m))
