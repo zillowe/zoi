@@ -11,6 +11,7 @@ use zoi_system::kernel::KernelStatus;
 use zoi_system::secure_boot::SecureBootState;
 
 use crate::app::{Load, Options, SoftwareCenter};
+use crate::asks::Asked;
 use crate::catalogue::Catalogue;
 use crate::config::Config;
 use crate::inside::{Copy, Inside, Linked, Older};
@@ -18,6 +19,7 @@ use crate::machine::Personal;
 use crate::model::{
     Category, Change, Installed, Kind, Launch, Picture, Shot, Software, Update
 };
+use crate::plan::{Choice, Offer, Part, Planned};
 use crate::upkeep::{
     Earlier, Kept, Left, Live, Service, Snapshots, Space, Startup, Unused,
     Upkeep
@@ -174,6 +176,63 @@ pub fn software(pictures: Option<&Path>) -> Vec<Software> {
 #[must_use]
 pub fn catalogue() -> Catalogue {
     Catalogue::new(software(None))
+}
+
+/// What installing something comes to: with others, a choice, optional
+/// packages and, if `risky`, a known security problem.
+#[must_use]
+pub fn planned(risky: bool) -> Planned {
+    let part = |name: &str, version: &str| Part {
+        name: name.to_string(),
+        version: version.to_string()
+    };
+    let offer = |name: &str, about: &str, picked| Offer {
+        entry: format!("zoi:@main/{name}: {about}"),
+        name: name.to_string(),
+        about: Some(about.to_string()),
+        picked
+    };
+    Planned {
+        others: vec![
+            part("gsl", "2.8"),
+            part("libcdr", "0.1.8"),
+            part("libwpg", "0.3.4"),
+            part("poppler", "25.11.0"),
+            part("potrace", "1.16"),
+        ],
+        download: 121_000_000,
+        disk: 402_000_000,
+        choices: vec![Choice {
+            question: "Which Python should extensions use?".to_string(),
+            many: false,
+            options: vec![
+                offer("python", "The newest one", true),
+                offer("python-lts", "Changes less often", false),
+            ]
+        }],
+        extras: vec![
+            offer("scour", "Smaller SVG files", false),
+            offer("texlive", "Formulas in LaTeX", false),
+        ],
+        asked: risky.then(|| Asked {
+            about: "Zoi knows of something.".to_string(),
+            lines: vec![
+                "poppler 25.11.0 has a known security problem: A crafted PDF \
+                 file can run code (ZSA-2026-7, high). Fixed in 25.12.0."
+                    .to_string(),
+            ],
+            risky: true,
+            advisories: vec!["ZSA-2026-7".to_string()]
+        }),
+        ..Planned::default()
+    }
+}
+
+/// Has `center` show `plan` in the dialog that is open.
+pub fn plan(center: &mut SoftwareCenter, plan: Planned) {
+    if let Some(review) = &mut center.review {
+        review.plan = Load::Ready(Some(plan));
+    }
 }
 
 /// What is outdated.

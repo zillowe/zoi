@@ -32,6 +32,7 @@ use zoi_software_center::model::{
     Action, Category, Change, Choices, Kind, Update
 };
 use zoi_software_center::pages::{maintenance, sources};
+use zoi_software_center::plan::Planned;
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::{self, Knowledge};
 use zoi_software_center::{ASSETS, testing, theme};
@@ -482,6 +483,47 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         c.go(View::Details(inkscape()), cx);
         c.press_get(&inkscape(), window, cx);
     });
+    shots.shot("11b-install-planned", wide, move |c, window, cx| {
+        c.go(View::Details(inkscape()), cx);
+        c.press_get(&inkscape(), window, cx);
+        testing::plan(c, testing::planned(false));
+    });
+    shots.shot("11c-install-risky", wide, move |c, window, cx| {
+        c.go(View::Details(inkscape()), cx);
+        c.press_get(&inkscape(), window, cx);
+        let plan = testing::planned(true);
+        testing::plan(
+            c,
+            Planned {
+                choices: Vec::new(),
+                extras: Vec::new(),
+                short: Some((402_000_000, 90_000_000)),
+                ..plan
+            }
+        );
+        if let Some(review) = &mut c.review {
+            review.listed = true;
+        }
+    });
+    shots.shot("11e-install-refused", wide, move |c, window, cx| {
+        c.go(View::Details(inkscape()), cx);
+        c.press_get(&inkscape(), window, cx);
+        testing::plan(c, testing::planned(false));
+        c.change_plan(|plan| plan.toggle_extra(1), cx);
+        if let Some(review) = &mut c.review {
+            review.take(Err(anyhow::anyhow!(
+                "These packages are built for ZoiOS and cannot be installed \
+                 on Fedora Linux 45: @main/texlive (needed by @main/inkscape)"
+            )));
+        }
+    });
+    shots.shot("11d-install-planning", wide, move |c, window, cx| {
+        c.go(View::Details(inkscape()), cx);
+        c.press_get(&inkscape(), window, cx);
+        if let Some(review) = &mut c.review {
+            review.plan = Load::Loading;
+        }
+    });
     shots.shot("12-installing", wide, move |c, _, cx| {
         c.go(View::Details(inkscape()), cx);
         for action in [
@@ -509,24 +551,40 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             });
         }
     });
-    shots.shot("13-remove", wide, |c, window, cx| {
-        c.open_dialog(
-            Dialog::Confirm {
-                title: "Remove Dolphin?".to_string(),
-                text: "It is removed for everyone on this PC. Packages \
-                       nothing else needs go with it."
-                    .to_string(),
-                yes: "Remove".to_string(),
-                action: Action::Remove {
-                    source: "#zoidberg@main/dolphin".to_string(),
-                    scope: Scope::System,
-                    declare: false
+    for (name, kept) in [("13-remove", false), ("13b-remove-needed", true)] {
+        shots.shot(name, wide, move |c, window, cx| {
+            c.open_dialog(
+                Dialog::Confirm {
+                    title: "Remove Dolphin?".to_string(),
+                    text: "It is removed for everyone on this PC. Packages \
+                           nothing else needs go with it."
+                        .to_string(),
+                    yes: "Remove".to_string(),
+                    action: Action::Remove {
+                        source: "#zoidberg@main/dolphin".to_string(),
+                        scope: Scope::System,
+                        declare: false
+                    }
+                },
+                window,
+                cx
+            );
+            let planned = testing::planned(false);
+            testing::plan(
+                c,
+                Planned {
+                    others: planned.others,
+                    disk: 48_000_000,
+                    kept_by: if kept {
+                        vec!["konsole".to_string(), "krusader".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Planned::default()
                 }
-            },
-            window,
-            cx
-        );
-    });
+            );
+        });
+    }
     shots.shot("14-failure", wide, |c, window, cx| {
         c.open_dialog(
             Dialog::Failure(Failure {

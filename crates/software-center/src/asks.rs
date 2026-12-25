@@ -180,7 +180,7 @@ fn told(name: &str, problem: &KnownProblem) -> String {
 }
 
 /// The plan in the lines Zoi printed, among anything else it said.
-fn read_plan(printed: &[String]) -> Option<Value> {
+pub(crate) fn read_plan(printed: &[String]) -> Option<Value> {
     let start = printed.iter().position(|line| line.starts_with('{'))?;
     let text = printed.get(start..)?.join("\n");
     serde_json::Deserializer::from_str(&text)

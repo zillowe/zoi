@@ -71,8 +71,14 @@ While Zoi works, the window shows how far it is. An installation, removal or
 update can be cancelled until it starts to change packages. It cannot when it
 also changes *home.lua* or *system.lua*, nor for the whole system on macOS.
 
-Before it installs or updates something, the window looks at Zoi's own plan
-of it. When Zoi knows of a security problem in a package, or a recipe has
+Before it installs or removes something, the window shows Zoi's own plan of
+it: how much is downloaded and taken or freed on disk, which other packages
+come or go with it, and what other package managers have to bring. Where a
+package leaves a choice, it is made there (*--choose*), and optional packages
+can be added (*--with*). What other packages need is not removed; the window
+names them.
+
+It looks at the plan of an update too. When Zoi knows of a security problem in a package, or a recipe has
 something to say, it shows that and goes on only when told to; Zoi is told
 which security problems were read about (*--accept-advisory*). An extension
 of Zoi is added once its changes were shown.

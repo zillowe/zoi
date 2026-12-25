@@ -2,6 +2,7 @@
 //! went wrong, and large screenshots.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -9,9 +10,7 @@ use gpui_kit::{
     ObjectFit, ParentElement, Role, SharedString, StatefulInteractiveElement,
     Styled, TestSupportExt as _, Toggled, Window, div, img, px, relative
 };
-use napled::prelude::{RadioGroup, RadioItem};
 use serde_json::Value;
-use zoi_core::types::Scope;
 
 use crate::app::{Closing, Dialog, SoftwareCenter};
 use crate::asks::Asked;
@@ -20,7 +19,7 @@ use crate::form::{Field, Takes, Target};
 use crate::model::{Action, Software};
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, icon, icon_button, link, radio, row, size,
+    Look, button, column, heading, icon, icon_button, radio, row,
     terminal_note, text
 };
 
@@ -30,7 +29,7 @@ const LOG_LINES: usize = 200;
 /// A dialog's box, `width` wide.
 ///
 /// Nothing in it shrinks but what scrolls: its text would be cut off.
-fn sheet(width: f32) -> Div {
+pub(super) fn sheet(width: f32) -> Div {
     column()
         .flex_shrink_0()
         .w(px(width))
@@ -44,12 +43,12 @@ fn sheet(width: f32) -> Div {
 }
 
 /// The buttons at the bottom of a dialog.
-fn buttons() -> Div {
+pub(super) fn buttons() -> Div {
     row().justify_end().gap(px(10.))
 }
 
 /// An icon and a line.
-fn line(name: IconName, good: bool, content: String) -> Div {
+pub(super) fn line(name: IconName, good: bool, content: String) -> Div {
     let color = if good {
         theme::success()
     } else {
@@ -64,164 +63,6 @@ fn line(name: IconName, good: bool, content: String) -> Div {
 }
 
 impl SoftwareCenter {
-    /// Where to install to: one of `offered`, of which `chosen` is.
-    fn scope_choices(
-        &self,
-        offered: Vec<Scope>,
-        chosen: Scope,
-        cx: &mut Context<Self>
-    ) -> RadioGroup {
-        let choice = |scope: &Scope| {
-            if *scope == Scope::System {
-                RadioItem::new("For everyone on this PC")
-                    .icon(IconName::Users)
-                    .description(if self.options.snapshots {
-                        "Part of the system, and in its snapshots. Asks for \
-                         your password."
-                    } else {
-                        "Part of the system. Asks for your password."
-                    })
-            } else {
-                RadioItem::new("Only for me")
-                    .icon(IconName::User)
-                    .description(
-                        "Goes in your home folder. No password needed."
-                    )
-            }
-        };
-        offered
-            .iter()
-            .map(choice)
-            .fold(RadioGroup::new("scope"), RadioGroup::item)
-            .aria_label("Where to install it")
-            .cards()
-            .selected(offered.iter().position(|scope| *scope == chosen))
-            .on_change(cx.listener(move |this, at: &usize, _, cx| {
-                if let Some(Dialog::Install { scope, .. }) = &mut this.dialog
-                    && let Some(picked) = offered.get(*at)
-                {
-                    *scope = *picked;
-                }
-                cx.notify();
-            }))
-            .mb(px(12.))
-    }
-
-    /// Installing `software` in `scope`.
-    fn render_install(
-        &self,
-        software: &Software,
-        scope: Scope,
-        cx: &mut Context<Self>
-    ) -> AnyElement {
-        let action = Action::Install {
-            source: software.source.clone(),
-            scope,
-            declare: self.declares(&software.source, scope, false)
-        };
-        let command = action.command_line();
-        let copied = command.clone();
-        let offered = software.offered_scopes();
-        let space = match (software.download_size, software.installed_size) {
-            (Some(down), Some(disk)) => Some(format!(
-                "{} to download, {} on disk, and what it needs",
-                size(down),
-                size(disk)
-            )),
-            (Some(down), None) => {
-                Some(format!("{} to download, and what it needs", size(down)))
-            }
-            _ => None
-        };
-        sheet(510.)
-            .id("install-sheet")
-            .role(Role::Dialog)
-            .aria_label(SharedString::from(format!(
-                "Install {}",
-                software.title
-            )))
-            .child(
-                row()
-                    .gap(px(14.))
-                    .mb(px(18.))
-                    .child(self.icon_of(software, 46., cx))
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                heading(
-                                    format!("Install {}", software.title),
-                                    19.
-                                )
-                                .truncate()
-                            )
-                            .child(text(
-                                format!(
-                                    "{} from {}",
-                                    software.version,
-                                    self.source_name(&software.registry)
-                                ),
-                                14.,
-                                theme::muted_foreground()
-                            ))
-                    )
-            )
-            .when(!offered.is_empty(), |sheet| {
-                sheet.child(self.scope_choices(offered, scope, cx))
-            })
-            .children(space.map(|s| line(IconName::Download, false, s)))
-            .child(line(
-                IconName::ShieldCheck,
-                true,
-                "Its signature is checked before anything is unpacked"
-                    .to_string()
-            ))
-            .child(
-                row()
-                    .mt(px(11.))
-                    .mb(px(19.))
-                    .px(px(13.))
-                    .py(px(10.))
-                    .gap(px(9.))
-                    .rounded(theme::radius())
-                    .bg(theme::code())
-                    .child(
-                        text("$", 13.5, theme::muted_foreground())
-                            .font_family(theme::mono())
-                    )
-                    .child(
-                        text(command, 13.5, theme::foreground())
-                            .font_family(theme::mono())
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                    )
-                    .child(link("copy", "Copy").on_click(cx.listener(
-                        move |_, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                copied.clone()
-                            ));
-                        }
-                    )))
-            )
-            .child(
-                buttons()
-                    .child(button("cancel", "Cancel", Look::Plain).on_click(
-                        cx.listener(|this, _, _, cx| this.close_dialog(cx))
-                    ))
-                    .child(
-                        button("confirm", "Install", Look::Primary).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.start(action.clone(), cx);
-                            })
-                        )
-                    )
-            )
-            .test_support()
-            .into_any_element()
-    }
-
     /// A question before `action`.
     fn render_confirm(
         title: String,
@@ -230,11 +71,6 @@ impl SoftwareCenter {
         action: Action,
         cx: &mut Context<Self>
     ) -> AnyElement {
-        let look = if matches!(action, Action::Remove { .. }) {
-            Look::Danger
-        } else {
-            Look::Primary
-        };
         sheet(450.)
             .id("question")
             .role(Role::AlertDialog)
@@ -250,11 +86,11 @@ impl SoftwareCenter {
                     .child(button("cancel", "Cancel", Look::Plain).on_click(
                         cx.listener(|this, _, _, cx| this.close_dialog(cx))
                     ))
-                    .child(button("confirm", yes, look).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                    .child(button("confirm", yes, Look::Primary).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.start(action.clone(), cx);
-                        }
-                    )))
+                        })
+                    ))
             )
             .test_support()
             .into_any_element()
@@ -749,10 +585,12 @@ impl SoftwareCenter {
             .items_center()
             .justify_center()
             .child(sheet)
+            .focus_trap("leave-over", &self.over)
             .into_any_element()
     }
 
     /// What is over the window, if anything; a press beside it closes it.
+    /// Tab stays in it.
     pub fn render_dialog(
         &mut self,
         _: &mut Window,
@@ -766,7 +604,14 @@ impl SoftwareCenter {
         let content = match dialog {
             Dialog::Install { source, scope } => {
                 let software = self.software(&source)?.clone();
-                self.render_install(&software, scope, cx)
+                let review = self.review.clone()?;
+                self.render_install(&software, scope, &review, cx)
+            }
+            Dialog::Confirm {
+                title, text, yes, ..
+            } if self.review.is_some() => {
+                let review = self.review.clone()?;
+                Self::render_remove(title, text, yes, &review, cx)
             }
             Dialog::Confirm {
                 title,
@@ -837,31 +682,36 @@ impl SoftwareCenter {
                 self.render_shot(&software, index, cx)?
             }
         };
+        let backdrop = div()
+            .id("backdrop")
+            .size_full()
+            .occlude()
+            .bg(theme::backdrop())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))
+            .child(
+                div()
+                    .id("dialog")
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .when(large, gpui_kit::Styled::size_full)
+                    .when(!large, |d| {
+                        d.w_full().on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                    })
+                    .child(content)
+            );
+        // Around the backdrop: Enter presses what has the focus.
         Some(
             div()
-                .id("backdrop")
                 .absolute()
                 .inset_0()
-                .occlude()
-                .bg(theme::backdrop())
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)))
-                .child(
-                    div()
-                        .id("dialog")
-                        .flex()
-                        .justify_center()
-                        .items_start()
-                        .when(large, gpui_kit::Styled::size_full)
-                        .when(!large, |d| {
-                            d.w_full().on_click(|_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                        })
-                        .child(content)
-                )
+                .child(backdrop)
+                .focus_trap("over", &self.over)
                 .into_any_element()
         )
     }

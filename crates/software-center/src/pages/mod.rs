@@ -8,6 +8,7 @@ pub mod discover;
 pub mod history;
 pub mod home;
 pub mod maintenance;
+pub mod review;
 pub mod settings;
 pub mod setup;
 pub mod sources;
@@ -788,6 +789,7 @@ impl Render for SoftwareCenter {
         cx: &mut Context<Self>
     ) -> impl IntoElement {
         let page = self.render_view(window, cx);
+        self.keep_focus(window, cx);
         let dialog = self.render_dialog(window, cx);
         div()
             .id("software-center")

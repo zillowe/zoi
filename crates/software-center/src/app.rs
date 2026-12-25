@@ -29,6 +29,7 @@ use crate::model::{
 };
 use crate::pages::{maintenance, sources};
 use crate::pictures::Pictures;
+use crate::plan::Planned;
 use crate::questions::Question;
 use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
@@ -264,6 +265,47 @@ impl Job {
     }
 }
 
+/// What is about to be done, and what Zoi says it comes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reviewed {
+    /// What is about to be done.
+    pub action: Action,
+    /// Zoi's plan of it; `None` where Zoi has nothing to tell.
+    pub plan: Load<Option<Planned>>,
+    /// Whether the plan is made again, for what was just picked in it.
+    pub again: bool,
+    /// The plan before that.
+    before: Option<Planned>,
+    /// Why what was picked last cannot be had.
+    pub refused: Option<String>,
+    /// Whether the packages that come or go too are listed.
+    pub listed: bool
+}
+
+impl Reviewed {
+    /// Whether it is not known yet what is agreed to.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.again || self.plan == Load::Loading
+    }
+
+    /// Takes in the plan that was made. What was picked is taken back where
+    /// Zoi cannot do it: the rest can still be done.
+    pub fn take(&mut self, plan: Result<Option<Planned>>) {
+        self.again = false;
+        let before = self.before.take();
+        self.refused = None;
+        self.plan = match (plan, before) {
+            (Ok(plan), _) => Load::Ready(plan),
+            (Err(e), Some(before)) => {
+                self.refused = Some(format!("{e:#}"));
+                Load::Ready(Some(before))
+            }
+            (Err(e), None) => Load::Failed(format!("{e:#}"))
+        };
+    }
+}
+
 /// A line being typed in a dialog.
 pub struct Entry {
     /// What it is.
@@ -310,6 +352,10 @@ pub struct SoftwareCenter {
     pub query: String,
     /// What is over the window.
     pub dialog: Option<Dialog>,
+    /// What the dialog is about to do, where Zoi's plan of it is shown.
+    pub review: Option<Reviewed>,
+    /// How often a plan was asked for: only the last counts.
+    planned: usize,
     /// What is shown once that is closed, in order.
     later: VecDeque<Dialog>,
     /// Whether the window is to close.
@@ -357,6 +403,12 @@ pub struct SoftwareCenter {
     pub scroll: ScrollHandle,
     /// The keyboard's place when nothing else has it.
     pub focus: FocusHandle,
+    /// Its place in what is over the window.
+    pub over: FocusHandle,
+    /// Where it was before something was over the window.
+    before: Option<FocusHandle>,
+    /// Whether it was put where it belongs since that changed.
+    placed: bool,
     /// What the window listens to.
     _subscriptions: Vec<Subscription>
 }
@@ -410,6 +462,8 @@ impl SoftwareCenter {
             search,
             query: String::new(),
             dialog: None,
+            review: None,
+            planned: 0,
             later: VecDeque::new(),
             closing: Closing::No,
             seen: Vec::new(),
@@ -433,6 +487,9 @@ impl SoftwareCenter {
             entry_error: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
+            over: cx.focus_handle(),
+            before: None,
+            placed: true,
             _subscriptions: subscriptions
         };
         this.apply_appearance(window, cx);
@@ -468,9 +525,12 @@ impl SoftwareCenter {
         if !self.is_changing() {
             return true;
         }
+        if self.closing != Closing::Asking {
+            self.remember_focus(window, cx);
+        }
         self.closing = Closing::Asking;
         // Keys must not reach a line of the dialog under the question.
-        window.focus(&self.focus, cx);
+        window.focus(&self.over, cx);
         cx.notify();
         false
     }
@@ -478,6 +538,7 @@ impl SoftwareCenter {
     /// Keeps the window open after all.
     pub fn stay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.closing = Closing::No;
+        self.placed = false;
         if let Some(entry) = self.entries.first() {
             entry.state.update(cx, |state, cx| state.focus(window, cx));
         }
@@ -487,6 +548,7 @@ impl SoftwareCenter {
     /// Closes the window once everything is done.
     pub fn leave_when_done(&mut self, cx: &mut Context<Self>) {
         self.closing = Closing::WhenDone;
+        self.placed = false;
         self.leave_if_done(cx);
         cx.notify();
     }
@@ -871,6 +933,136 @@ impl SoftwareCenter {
 
     // MARK: dialogs
 
+    /// Notes where the focus is, before something is over the window.
+    fn remember_focus(&mut self, window: &Window, cx: &Context<Self>) {
+        // One dialog can follow another before a frame is drawn.
+        if self.dialog.is_none() && !self.over.contains_focused(window, cx) {
+            self.before = window.focused(cx);
+        }
+    }
+
+    /// Puts the focus in what is over the window when that is new, and back
+    /// to where it was once nothing is.
+    pub fn keep_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.placed, true) {
+            return;
+        }
+        if self.closing == Closing::Asking || self.dialog.is_some() {
+            if self.closing == Closing::Asking || self.entries.is_empty() {
+                if self.before.is_none() {
+                    self.before = window.focused(cx);
+                }
+                window.focus(&self.over, cx);
+            }
+            return;
+        }
+        let before = self.before.take();
+        // Something else may have it by now, such as the search field.
+        if self.over.contains_focused(window, cx) {
+            let before = before
+                .filter(|before| self.focus.contains(before, window))
+                .unwrap_or_else(|| self.focus.clone());
+            window.focus(&before, cx);
+        }
+    }
+
+    /// Has Zoi plan what the dialog that is open would do, in the
+    /// background. What was picked in the plan that is shown stays picked.
+    pub fn look_at(&mut self, cx: &mut Context<Self>) {
+        // A plan still being made is no longer wanted.
+        self.planned += 1;
+        let action = match &self.dialog {
+            Some(Dialog::Install { source, scope }) => Action::Install {
+                source: source.clone(),
+                scope: *scope,
+                declare: self.declares(source, *scope, false)
+            },
+            Some(Dialog::Confirm {
+                action: action @ Action::Remove { .. },
+                ..
+            }) => action.clone(),
+            _ => {
+                self.review = None;
+                return;
+            }
+        };
+        let live = self.options.live;
+        let shown = self.review.take().filter(|r| r.action == action);
+        let choices = shown
+            .as_ref()
+            .and_then(|review| review.plan.ready()?.as_ref())
+            .map(Planned::picked)
+            .unwrap_or_default();
+        self.review = Some(match shown {
+            Some(review) if review.plan.ready().is_some() => Reviewed {
+                again: live,
+                ..review
+            },
+            _ => Reviewed {
+                action: action.clone(),
+                plan: if live {
+                    Load::Loading
+                } else {
+                    Load::Ready(None)
+                },
+                again: false,
+                before: None,
+                refused: None,
+                listed: false
+            }
+        });
+        if !live {
+            return;
+        }
+        let planned = self.planned;
+        cx.spawn(async move |this, cx| {
+            let plan = cx
+                .background_spawn(async move { zoi::plan(&action, &choices) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.planned == planned
+                    && let Some(review) = &mut this.review
+                {
+                    review.take(plan);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Picks something in the plan that is shown, and has it made again.
+    pub fn change_plan(
+        &mut self,
+        change: impl FnOnce(&mut Planned),
+        cx: &mut Context<Self>
+    ) {
+        if let Some(Reviewed {
+            plan: Load::Ready(Some(plan)),
+            before,
+            ..
+        }) = &mut self.review
+        {
+            // The last one that Zoi made.
+            before.get_or_insert_with(|| plan.clone());
+            change(plan);
+            self.look_at(cx);
+        }
+        cx.notify();
+    }
+
+    /// Does what was reviewed, as it was picked.
+    pub fn start_reviewed(&mut self, cx: &mut Context<Self>) {
+        let Some(review) = self.review.clone().filter(|r| !r.is_open()) else {
+            return;
+        };
+        let choices = match &review.plan {
+            Load::Ready(Some(plan)) => plan.decided(),
+            _ => Choices::default()
+        };
+        self.start_with(review.action, choices, cx);
+    }
+
     /// Shows `dialog`.
     pub fn open_dialog(
         &mut self,
@@ -878,14 +1070,14 @@ impl SoftwareCenter {
         window: &mut Window,
         cx: &mut Context<Self>
     ) {
+        self.remember_focus(window, cx);
+        self.placed = false;
         self.entry_error = None;
         self.entries = Self::entries_of(&dialog, window, cx);
         self.dialog = Some(dialog);
-        match self.entries.first() {
-            Some(entry) => {
-                entry.state.update(cx, |state, cx| state.focus(window, cx));
-            }
-            None => window.focus(&self.focus, cx)
+        self.look_at(cx);
+        if let Some(entry) = self.entries.first() {
+            entry.state.update(cx, |state, cx| state.focus(window, cx));
         }
         cx.notify();
     }
@@ -1007,7 +1199,11 @@ impl SoftwareCenter {
 
     /// Closes what is over the window, and shows what waited for that.
     pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            self.placed = false;
+        }
         self.dialog = self.later.pop_front();
+        self.review = None;
         self.entries.clear();
         self.entry_error = None;
         cx.notify();
@@ -1448,6 +1644,8 @@ impl SoftwareCenter {
     fn show(&mut self, dialog: Dialog) {
         self.entries.clear();
         self.entry_error = None;
+        self.review = None;
+        self.placed = false;
         self.dialog = Some(dialog);
     }
 

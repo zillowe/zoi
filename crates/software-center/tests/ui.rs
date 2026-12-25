@@ -5,8 +5,8 @@ use anyhow::anyhow;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Context, ElementId, Entity, SharedString, TestAppContext,
-    Window, WindowHandle, px, size
+    AppContext as _, Context, ElementId, Entity, ScrollDelta, SharedString,
+    TestAppContext, Window, WindowHandle, point, px, size
 };
 use napled::ThemeMode;
 use zoi_core::pin::{LockKind, PinnedPackage};
@@ -20,6 +20,7 @@ use zoi_software_center::model::{
     Action, Category, Choices, Kind, Purpose, Task, Update
 };
 use zoi_software_center::pages::{maintenance, sources};
+use zoi_software_center::plan::Planned;
 use zoi_software_center::questions::Question;
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::Said;
@@ -1522,4 +1523,163 @@ fn a_search_leads_to_the_terminal(cx: &mut TestAppContext) {
     assert_eq!(opened.view(cx), View::Terminal);
     opened.click(cx, "back");
     assert_eq!(opened.view(cx), View::Search);
+}
+
+#[gpui_kit::test]
+fn what_an_install_comes_to_is_picked_and_agreed_to(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, window, cx| {
+        c.go(View::Details(source("main/okular")), cx);
+        c.press_get(&source("main/okular"), window, cx);
+        testing::plan(c, testing::planned(true));
+    });
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("others-list").is_none());
+    });
+    opened.click(cx, "others");
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("others-list").is_some());
+    });
+    opened.click(cx, "others");
+    // The warning is above them.
+    opened.window(cx, |window, cx| {
+        let down = ScrollDelta::Pixels(point(px(0.), px(-900.)));
+        window.scroll("others", down, cx);
+    });
+    opened.click(cx, tab("option-0", "1"));
+    opened.click(cx, "extra-0");
+    opened.update(cx, |c, _, _| {
+        if let Some(review) = &mut c.review {
+            let plan = review.plan.ready().cloned().flatten();
+            review.take(Ok(plan));
+        }
+    });
+    opened.click(cx, "extra-1");
+    // Zoi cannot do that: only this is taken back.
+    opened.update(cx, |c, _, _| {
+        if let Some(review) = &mut c.review {
+            review.take(Err(anyhow!("texlive is not for this system")));
+        }
+    });
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("refused").is_some());
+    });
+    // Nothing is agreed to before it is known.
+    opened.update(cx, |c, _, _| {
+        if let Some(review) = &mut c.review {
+            review.again = true;
+        }
+    });
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.update(cx, |c, _, _| {
+        if let Some(review) = &mut c.review {
+            review.again = false;
+        }
+    });
+    opened.click(cx, "confirm");
+    assert_eq!(
+        choices(&opened, cx),
+        Some(Choices {
+            warned: true,
+            accepted: vec!["ZSA-2026-7".to_string()],
+            choose: vec![
+                "zoi:@main/python-lts: Changes less often".to_string()
+            ],
+            with: vec!["zoi:@main/scour: Smaller SVG files".to_string()],
+            ..Choices::default()
+        })
+    );
+    assert!(opened.read(cx, |c| c.review.is_none()));
+}
+
+#[gpui_kit::test]
+fn another_scope_is_planned_anew(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, window, cx| {
+        c.press_get(&source("main/okular"), window, cx);
+        testing::plan(c, testing::planned(true));
+    });
+    opened.click(cx, tab("scope", "1"));
+    let review = opened.read(cx, |c| c.review.clone()).expect("a review");
+    assert_eq!(review.action.scope(), Scope::System);
+    assert_eq!(
+        review.plan,
+        Load::Ready(None),
+        "the plan of the other scope"
+    );
+}
+
+#[gpui_kit::test]
+fn what_others_need_is_not_removed(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.go(View::Details(source("main/kate")), cx);
+    });
+    opened.click(cx, "remove");
+    opened.update(cx, |c, _, _| {
+        testing::plan(
+            c,
+            Planned {
+                kept_by: vec!["kdevelop".to_string()],
+                ..Planned::default()
+            }
+        );
+    });
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    opened.update(cx, |c, _, _| testing::plan(c, Planned::default()));
+    opened.click(cx, "confirm");
+    assert_eq!(opened.actions(cx).len(), 1);
+}
+
+#[gpui_kit::test]
+fn tab_stays_in_what_is_over_the_window(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let inside = |opened: &Opened, cx: &mut TestAppContext| {
+        opened.update(cx, |c, window, cx| c.over.contains_focused(window, cx))
+    };
+    opened.update(cx, |c, _, cx| {
+        c.go(View::Details(source("main/okular")), cx);
+    });
+    opened.press(cx, "tab");
+    opened.press(cx, "tab");
+    let before = opened
+        .update(cx, |_, window, cx| window.focused(cx))
+        .expect("focus");
+    opened.update(cx, |c, window, cx| {
+        c.press_get(&source("main/okular"), window, cx);
+    });
+    for keys in ["tab", "shift-tab"] {
+        for _ in 0..12 {
+            opened.press(cx, keys);
+            assert!(inside(&opened, cx), "{keys} left the dialog");
+        }
+    }
+    // So does the question before the window closes, over the dialog.
+    opened.update(cx, |c, window, cx| {
+        c.start(Action::Refresh { scope: Scope::User }, cx);
+        c.press_get(&source("main/okular"), window, cx);
+        c.start(
+            Action::Update {
+                source: None,
+                scope: Scope::User
+            },
+            cx
+        );
+        c.press_get(&source("main/okular"), window, cx);
+        assert!(!c.may_close(window, cx));
+    });
+    for _ in 0..5 {
+        opened.press(cx, "tab");
+        assert!(inside(&opened, cx), "Tab left the question");
+    }
+    opened.press(cx, "escape");
+    opened.press(cx, "tab");
+    assert!(inside(&opened, cx), "Tab left the dialog");
+    opened.press(cx, "escape");
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+    opened.update(cx, |_, _, _| ());
+    let after = opened.update(cx, |_, window, cx| window.focused(cx));
+    assert_eq!(after, Some(before), "the focus goes back");
 }

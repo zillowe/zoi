@@ -30,6 +30,7 @@ use crate::model::{
     Action, Category, Change, Choices, Installed, Kind, Launch, Picture,
     Purpose, Shot, Software, Task, Update
 };
+use crate::plan::{self, Planned};
 
 /// The most changes shown in the history.
 const MAX_CHANGES: usize = 200;
@@ -1401,6 +1402,22 @@ fn ask_first(
     }
 }
 
+/// What `action` with `choices` comes to, by Zoi's plan of it, made as the
+/// user. `None` for one that has none, or when there is nothing to do.
+///
+/// # Errors
+///
+/// Returns why Zoi has no plan: the action would fail for that too.
+pub fn plan(action: &Action, choices: &Choices) -> Result<Option<Planned>> {
+    let Some(arguments) = plan::arguments(action, choices) else {
+        return Ok(None);
+    };
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let printed: Vec<String> =
+        ask(&arguments)?.lines().map(str::to_string).collect();
+    Ok(Planned::read(action, &printed))
+}
+
 /// Carries out `action` with `choices`, giving what Zoi says to `say`, until
 /// `stopper` cancels it. Returns the lines the last command printed, without
 /// what it printed as warnings; none when it told its progress instead.
@@ -1828,7 +1845,8 @@ mod tests {
             offline: true,
             replace: vec!["/usr/bin/kate".into()],
             warned: false,
-            accepted: vec!["ZSA-1".into()]
+            accepted: vec!["ZSA-1".into()],
+            ..Choices::default()
         };
         let zoi = Path::new("zoi");
         let user = commands(

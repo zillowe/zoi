@@ -335,7 +335,11 @@ pub struct Choices {
     /// Whether they read what Zoi warns of, and want to go on.
     pub warned: bool,
     /// The IDs of the known security problems they read of.
-    pub accepted: Vec<String>
+    pub accepted: Vec<String>,
+    /// The dependencies picked where a package leaves a choice.
+    pub choose: Vec<String>,
+    /// The optional dependencies wanted.
+    pub with: Vec<String>
 }
 
 impl Choices {
@@ -351,6 +355,12 @@ impl Choices {
         }
         for id in &self.accepted {
             args.extend(["--accept-advisory".to_string(), id.clone()]);
+        }
+        for entry in &self.choose {
+            args.extend(["--choose".to_string(), entry.clone()]);
+        }
+        for entry in &self.with {
+            args.extend(["--with".to_string(), entry.clone()]);
         }
         args
     }
@@ -519,9 +529,16 @@ impl Action {
     /// package's `#` would begin a comment there.
     #[must_use]
     pub fn command_line(&self) -> String {
+        self.command_line_with(&Choices::default())
+    }
+
+    /// [`Self::command_line`] with `choices`.
+    #[must_use]
+    pub fn command_line_with(&self, choices: &Choices) -> String {
         let words: Vec<String> = self
             .arguments(false)
             .iter()
+            .chain(&choices.arguments())
             .map(|word| shell_quote(word))
             .collect();
         let command = format!("zoi {}", words.join(" "));
