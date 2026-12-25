@@ -329,9 +329,7 @@ fn os_id(root: &Path) -> Option<String> {
             }
         })
         .ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("ID="))
-        .map(|id| id.trim_matches(['"', '\'']).to_string())
+    zoi_core::utils::parse_os_release(&text).remove("ID")
 }
 
 /// Whether the filesystem mounted at `top` holds a system of the

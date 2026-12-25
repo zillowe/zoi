@@ -2350,15 +2350,8 @@ pub fn grub_image_entries(
 /// The name of the system under `root` (`NAME` in its `os-release`), for
 /// menu titles.
 fn os_name(root: &Path) -> String {
-    ["etc/os-release", "usr/lib/os-release"]
-        .iter()
-        .find_map(|path| fs::read_to_string(root.join(path)).ok())
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                line.strip_prefix("NAME=")
-                    .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
-            })
-        })
+    zoi_core::utils::os_release_in(root)
+        .and_then(|mut fields| fields.remove("NAME"))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "ZoiOS".to_string())
 }

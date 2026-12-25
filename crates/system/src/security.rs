@@ -23,6 +23,7 @@
 //! lockdown without Secure Boot protects nothing an attacker with the disk
 //! cannot undo. Lockdown disables hibernation.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,10 +52,16 @@ const AUTORELABEL: &str = ".autorelabel";
 /// Whether the system under `root` is Parlex Linux (`ID` or `ID_LIKE` in its
 /// `os-release` name `parlex`).
 fn is_parlex(root: &Path) -> bool {
-    ["etc/os-release", "usr/lib/os-release"]
-        .iter()
-        .find_map(|path| fs::read_to_string(root.join(path)).ok())
-        .is_some_and(|text| os_release_is_parlex(&text))
+    zoi_core::utils::os_release_in(root)
+        .is_some_and(|fields| os_release_is_parlex(&fields))
+}
+
+/// Whether the fields of an `os-release` describe Parlex Linux or a
+/// derivative.
+fn os_release_is_parlex(fields: &HashMap<String, String>) -> bool {
+    let field = |key| fields.get(key).map_or("", String::as_str);
+    field("ID") == "parlex"
+        || field("ID_LIKE").split_whitespace().any(|id| id == "parlex")
 }
 
 /// Whether `apparmor.service` is installed under `root`.
@@ -67,21 +74,6 @@ pub fn has_apparmor(root: &Path) -> bool {
     ]
     .iter()
     .any(|dir| root.join(dir).join(APPARMOR_SERVICE).is_file())
-}
-
-/// Whether an `os-release` text describes Parlex Linux or a derivative.
-fn os_release_is_parlex(text: &str) -> bool {
-    text.lines().any(|line| {
-        let Some((key, value)) = line.split_once('=') else {
-            return false;
-        };
-        let value = value.trim().trim_matches(['"', '\'']);
-        match key.trim() {
-            "ID" => value == "parlex",
-            "ID_LIKE" => value.split_whitespace().any(|id| id == "parlex"),
-            _ => false
-        }
-    })
 }
 
 /// What confines programs in the system under `root` configured with
@@ -457,9 +449,12 @@ secure_boot({ enabled = true, keys = "/etc/keys", microsoft = false })
 
     #[test]
     fn selinux_is_the_default_on_parlex_only() {
-        assert!(os_release_is_parlex("NAME=\"Parlex Linux\"\nID=parlex\n"));
-        assert!(os_release_is_parlex("ID=\"parlex-gaming\"\nID_LIKE=parlex"));
-        assert!(!os_release_is_parlex("ID=arch\nID_LIKE=\"archlinux\"\n"));
+        let is_parlex = |text| {
+            os_release_is_parlex(&zoi_core::utils::parse_os_release(text))
+        };
+        assert!(is_parlex("NAME=\"Parlex Linux\"\nID=parlex\n"));
+        assert!(is_parlex("ID=\"parlex-gaming\"\nID_LIKE=parlex"));
+        assert!(!is_parlex("ID=arch\nID_LIKE=\"archlinux\"\n"));
         let root = tempfile::tempdir().expect("tempdir");
         assert_eq!(access_control(root.path(), None), None);
         let units = root.path().join("usr/lib/systemd/system");

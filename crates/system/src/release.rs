@@ -38,40 +38,20 @@ pub struct OsVersion {
     pub notes_url: Option<String>
 }
 
-/// A field's value in os-release text, unquoted.
-fn field(text: &str, key: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let (k, v) = line.trim().split_once('=')?;
-        if k != key {
-            return None;
-        }
-        let v = v.trim();
-        let v = v
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(v);
-        Some(v.replace("\\\"", "\"").replace("\\\\", "\\"))
-    })
-}
-
 impl OsVersion {
     /// Reads it from os-release text.
     #[must_use]
     pub fn parse(text: &str) -> Self {
-        let id = field(text, "VERSION_ID").unwrap_or_default();
-        let label = field(text, "VERSION")
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| id.clone());
+        let mut fields = zoi_core::utils::parse_os_release(text);
+        let mut field =
+            |key: &str| fields.remove(key).filter(|v| !v.is_empty());
+        let id = field("VERSION_ID").unwrap_or_default();
+        let label = field("VERSION").unwrap_or_else(|| id.clone());
         Self {
-            name: field(text, "NAME")
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "The system".to_string()),
+            name: field("NAME").unwrap_or_else(|| "The system".to_string()),
             id,
             label,
-            notes_url: field(text, NOTES_FIELD)
-                .or_else(|| field(text, "HOME_URL"))
-                .filter(|u| !u.is_empty())
+            notes_url: field(NOTES_FIELD).or_else(|| field("HOME_URL"))
         }
     }
 

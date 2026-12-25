@@ -186,16 +186,10 @@ fn release() -> String {
 
 /// `VERSION`, else `IMAGE_VERSION`, of an os-release file's text.
 fn os_release_version(text: &str) -> String {
-    let field = |key: &str| {
-        text.lines().find_map(|line| {
-            line.strip_prefix(key)
-                .and_then(|rest| rest.strip_prefix('='))
-                .map(|v| v.trim_matches('"').to_string())
-                .filter(|v| !v.is_empty())
-        })
-    };
-    field("VERSION")
-        .or_else(|| field("IMAGE_VERSION"))
+    let mut fields = zoi_core::utils::parse_os_release(text);
+    ["VERSION", "IMAGE_VERSION"]
+        .iter()
+        .find_map(|key| fields.remove(*key).filter(|v| !v.is_empty()))
         .unwrap_or_default()
 }
 
