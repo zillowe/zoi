@@ -47,7 +47,7 @@ stages:
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: "clang"
   RUSTFLAGS: "-Dwarnings -C link-arg=-fuse-ld=mold"
 
-# libgit2 stays vendored: libgit2-sys needs libgit2 >= 1.9.7 and Debian
+# libgit2 stays vendored: libgit2-sys needs libgit2 2.0.x and Debian
 # ships 1.9.0.
 .system_libs: &system_libs
   - apt-get install -y libsqlite3-dev

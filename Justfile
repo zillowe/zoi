@@ -52,7 +52,16 @@ INSTALLER_DEBUG_SRC_BIN := "target/debug/" + INSTALLER_NAME + EXE_EXT
 GUI_DEBUG_SRC_BIN := "target/debug/" + GUI_NAME + EXE_EXT
 CENTER_DEBUG_SRC_BIN := "target/debug/" + CENTER_NAME + EXE_EXT
 
-export RUSTFLAGS := "-Dwarnings"
+# Linux links with mold when it is installed, as CI does.
+MOLD_FLAGS := if OS_NAME == "linux" { shell("command -v mold >/dev/null 2>&1 && printf ' -C link-arg=-fuse-ld=mold' || true") } else { "" }
+
+# Put before cargo in the development recipes: on Linux, use the installed
+# OpenSSL and SQLite instead of compiling them. Set OPENSSL_NO_VENDOR=0 or
+# LIBSQLITE3_SYS_USE_PKG_CONFIG=0 to compile one anyway. `build` never uses
+# this, so release binaries keep their own copies.
+SYSTEM_LIBS := if OS_NAME == "linux" { shell('pkg-config --exists openssl 2>/dev/null && printf "OPENSSL_NO_VENDOR=%s " "${OPENSSL_NO_VENDOR:-1}"; pkg-config --exists sqlite3 2>/dev/null && printf "LIBSQLITE3_SYS_USE_PKG_CONFIG=%s " "${LIBSQLITE3_SYS_USE_PKG_CONFIG:-1}"; true') } else { "" }
+
+export RUSTFLAGS := "-Dwarnings" + MOLD_FLAGS
 export RUST_BACKTRACE := "1"
 
 [private]
@@ -76,7 +85,7 @@ dev:
     @if ! command -v clang >/dev/null 2>&1; then echo "Error: 'clang' is not installed. It is required for bindgen."; exit 1; fi
     @echo "Building Zoi targets: {{ WITH_BIN }} in debug mode (commit: {{ COMMIT_HASH }})..."; \
     set -a; source .env 2>/dev/null; export ZOI_COMMIT_HASH={{ COMMIT_HASH }}; \
-    cargo build {{ CARGO_PKGS }}
+    {{ SYSTEM_LIBS }}cargo build {{ CARGO_PKGS }}
     @mkdir -p "{{ DEV_BINDIR }}"
     @if [[ ",{{ WITH_BIN }}," == *",zoi,"* || ",{{ WITH_BIN }}," == *",all,"* ]]; then \
         cp -f "{{ DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ NAME }}{{ EXE_EXT }}"; \
@@ -275,57 +284,57 @@ fmt-check:
 
 # Check Rust code for error
 check:
-    @cargo check --workspace --all-targets --tests
+    @{{ SYSTEM_LIBS }}cargo check --workspace --all-targets --tests
 
 # Run lints on Rust code
 lint:
-    @cargo clippy --workspace --all-targets --all-features
+    @{{ SYSTEM_LIBS }}cargo clippy --workspace --all-targets --all-features
 
 # Run lints on Rust code and apply fixes where possible
 lint-fix:
-    @cargo clippy --workspace --all-targets --all-features --fix --allow-dirty --allow-staged
+    @{{ SYSTEM_LIBS }}cargo clippy --workspace --all-targets --all-features --fix --allow-dirty --allow-staged
 
 # Run Zoi test suite
 test:
-    @cargo test --workspace --all-targets --all-features
+    @{{ SYSTEM_LIBS }}cargo test --workspace --all-targets --all-features
 
 # Build the graphical installer (debug) into DEBUGDIR/bin
 gui:
-    @cargo build -p {{ GUI_NAME }}
+    @{{ SYSTEM_LIBS }}cargo build -p {{ GUI_NAME }}
     @mkdir -p "{{ DEV_BINDIR }}"
     @cp -f "{{ GUI_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ GUI_NAME }}"
     @echo "ZoiOS graphical installer (debug) copied to {{ DEV_BINDIR }}/{{ GUI_NAME }}"
 
 # Run the graphical installer (debug); without args, a dry run that changes nothing
 gui-run *args:
-    @cargo run -p {{ GUI_NAME }} -- {{ if args == "" { "--dry-run" } else { args } }}
+    @{{ SYSTEM_LIBS }}cargo run -p {{ GUI_NAME }} -- {{ if args == "" { "--dry-run" } else { args } }}
 
 # Run lints on the graphical installer
 gui-lint:
-    @cargo clippy -p {{ GUI_NAME }} --all-targets --all-features
+    @{{ SYSTEM_LIBS }}cargo clippy -p {{ GUI_NAME }} --all-targets --all-features
 
 # Run the graphical installer's tests (headless windows; they also save screenshots)
 gui-test:
-    @cargo test -p {{ GUI_NAME }} --all-targets --all-features
+    @{{ SYSTEM_LIBS }}cargo test -p {{ GUI_NAME }} --all-targets --all-features
 
 # Build the Software Center (debug) into DEBUGDIR/bin
 center:
-    @cargo build -p {{ CENTER_NAME }}
+    @{{ SYSTEM_LIBS }}cargo build -p {{ CENTER_NAME }}
     @mkdir -p "{{ DEV_BINDIR }}"
     @cp -f "{{ CENTER_DEBUG_SRC_BIN }}" "{{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"
     @echo "Software Center (debug) copied to {{ DEV_BINDIR }}/{{ CENTER_NAME }}{{ EXE_EXT }}"
 
 # Run the Software Center (debug): it changes this computer when told to
 center-run *args:
-    @cargo run -p {{ CENTER_NAME }} -- {{ args }}
+    @{{ SYSTEM_LIBS }}cargo run -p {{ CENTER_NAME }} -- {{ args }}
 
 # Run lints on the Software Center
 center-lint:
-    @cargo clippy -p {{ CENTER_NAME }} --all-targets --all-features
+    @{{ SYSTEM_LIBS }}cargo clippy -p {{ CENTER_NAME }} --all-targets --all-features
 
 # Run the Software Center's tests (headless windows; they also save screenshots)
 center-test:
-    @cargo test -p {{ CENTER_NAME }} --all-targets --all-features
+    @{{ SYSTEM_LIBS }}cargo test -p {{ CENTER_NAME }} --all-targets --all-features
 
 # Bump Zoi version
 bump *args:

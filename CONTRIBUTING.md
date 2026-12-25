@@ -104,7 +104,7 @@ export RUSTC_WRAPPER=kache
 
 `kache stats --last-build` and `kache explain` show what was reused and why something was rebuilt. It does not speed up recompiling the crate you just edited; that is always a cache miss.
 
-**mold** (linker, Linux only). Install `mold` from your distribution and set it as the linker for your target, for example in `~/.cargo/config.toml`:
+**mold** (linker, Linux only). Install `mold` from your distribution; the `just` recipes use it when it is there. To use it with plain `cargo` too, set it for your target, for example in `~/.cargo/config.toml`:
 
 ```toml
 [target.x86_64-unknown-linux-gnu]
@@ -112,9 +112,9 @@ linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 ```
 
-The Justfile exports `RUSTFLAGS`, which overrides `rustflags` from Cargo config. Under `just`, use a wrapper script set as `linker` instead, or run `cargo` directly.
+The Justfile exports `RUSTFLAGS`, which overrides `rustflags` from Cargo config. Because the flags differ, switching between `just` and plain `cargo` builds everything twice.
 
-**System libraries.** By default OpenSSL, libgit2 and SQLite are compiled from source (vendored/bundled), so release binaries don't depend on the libraries installed on a user's machine. OpenSSL alone takes a large share of a clean build. For development, link the installed libraries instead:
+**System libraries.** By default OpenSSL, libgit2 and SQLite are compiled from source (vendored/bundled), so release binaries don't depend on the libraries installed on a user's machine. OpenSSL alone takes a large share of a clean build. On Linux, the development recipes (`dev`, `check`, `lint`, `test`, `gui*`, `center*`) use the installed OpenSSL and SQLite when `pkg-config` finds them; set `OPENSSL_NO_VENDOR=0` or `LIBSQLITE3_SYS_USE_PKG_CONFIG=0` to compile one anyway. `just build` always follows your environment. For plain `cargo`, or to use the installed libgit2 as well, set:
 
 ```sh
 # Debian/Ubuntu: apt install libssl-dev libgit2-dev libsqlite3-dev pkg-config
@@ -123,7 +123,7 @@ export LIBGIT2_NO_VENDOR=1
 export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
 ```
 
-libgit2 must be 1.9.7 or a newer 1.9.x release to match the `git2` crate. Debian 13 ships 1.9.0, so leave `LIBGIT2_NO_VENDOR` unset there. Don't set these for release builds.
+libgit2 must be a 2.0.x release to match the `git2` crate. Debian 13 ships 1.9.0, so leave `LIBGIT2_NO_VENDOR` unset there. Don't set these for release builds.
 
 CI links its test, lint and Linux release builds with mold too, and its lint and test jobs use the system OpenSSL and SQLite (libgit2 stays vendored, since Debian's is too old). Release builds still compile the libraries in. Windows and macOS builds keep their default linkers, since mold only produces Linux binaries.
 
