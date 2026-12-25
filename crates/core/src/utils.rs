@@ -14,6 +14,8 @@ use crossterm::tty::IsTty;
 use nix;
 use sha2::{Digest, Sha512};
 
+use crate::progress::Code;
+
 /// How long connecting to a server (DNS, TCP and TLS) may take. A dead host or
 /// mirror fails this fast instead of holding a download slot for a whole
 /// stall timeout.
@@ -53,9 +55,9 @@ fn shared_http_client(
     build: fn() -> reqwest::blocking::ClientBuilder
 ) -> Result<&'static reqwest::blocking::Client> {
     if crate::offline::is_offline() {
-        return Err(anyhow!(
+        return Err(Code::Offline.mark(anyhow!(
             "Cannot create HTTP client: Zoi is in offline mode."
-        ));
+        )));
     }
     if let Some(client) = cell.get() {
         return Ok(client);
@@ -121,9 +123,9 @@ pub fn build_blocking_http_client(
     timeout_secs: u64
 ) -> Result<reqwest::blocking::Client> {
     if crate::offline::is_offline() {
-        return Err(anyhow!(
+        return Err(Code::Offline.mark(anyhow!(
             "Cannot create HTTP client: Zoi is in offline mode."
-        ));
+        )));
     }
     let client = reqwest::blocking::Client::builder()
         .user_agent("zoi")
@@ -165,6 +167,63 @@ pub fn link_latest(package_dir: &Path, version: &str) -> std::io::Result<()> {
     }
 }
 
+/// Removes the symbolic link (or junction) `link`, never what it points to.
+///
+/// # Errors
+///
+/// Returns an error if the link cannot be removed.
+pub fn remove_link(link: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt as _;
+        // Windows removes a link to a directory as a directory.
+        if fs::symlink_metadata(link)?.file_type().is_symlink_dir() {
+            return fs::remove_dir(link);
+        }
+        // Where links are not allowed, a shim can be the running Zoi under
+        // another name, which can be moved but not removed.
+        if is_zoi_shim(link) {
+            return fs::remove_file(link).or_else(|error| {
+                let aside = tempfile::Builder::new()
+                    .prefix("zoi-removed-")
+                    .tempdir()?
+                    .keep()
+                    .join("shim");
+                fs::rename(link, aside).map_err(|_| error)
+            });
+        }
+    }
+    fs::remove_file(link)
+}
+
+/// Sets the modification time of the file at `path`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened or its time not be set.
+pub fn set_modified(
+    path: &Path,
+    time: std::time::SystemTime
+) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    // Its owner may set the time of a file they may not write to.
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        /// The right to change times (`FILE_WRITE_ATTRIBUTES`), which a
+        /// file opened for reading lacks and a read-only file still gives.
+        const WRITE_ATTRIBUTES: u32 = 0x100;
+        std::os::windows::fs::OpenOptionsExt::access_mode(
+            &mut options,
+            WRITE_ATTRIBUTES
+        );
+    }
+    options
+        .open(path)?
+        .set_times(fs::FileTimes::new().set_modified(time))
+}
+
 /// Creates a symbolic link for a directory, handling platform-specific
 /// requirements.
 ///
@@ -176,7 +235,7 @@ pub fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
         if link.is_dir() && !link.is_symlink() {
             fs::remove_dir_all(link)?;
         } else {
-            fs::remove_file(link)?;
+            remove_link(link)?;
         }
     }
     #[cfg(unix)]
@@ -185,10 +244,10 @@ pub fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if std::os::windows::fs::symlink_dir(target, link).is_err() {
-            if junction::create(target, link).is_err() {
-                copy_dir_all(target, link)?;
-            }
+        if std::os::windows::fs::symlink_dir(target, link).is_err()
+            && junction::create(target, link).is_err()
+        {
+            copy_dir_all(target, link)?;
         }
     }
     Ok(())
@@ -567,8 +626,9 @@ fn home_state_dir() -> Result<PathBuf> {
 /// back into a user's home either.
 ///
 /// Zoi's own test suite (`ZOI_TEST`), which CI runs as root, keeps each
-/// test's state under its own `HOME` instead.
-fn root_uses_system_dirs() -> bool {
+/// test's state, and the archives it downloads or caches, under its own
+/// `HOME` instead.
+pub(crate) fn root_uses_system_dirs() -> bool {
     is_effective_root() && std::env::var_os("ZOI_TEST").is_none()
 }
 
@@ -585,7 +645,8 @@ pub fn get_system_state_dir() -> PathBuf {
 ///
 /// The copy is made in a staging directory next to `target` and renamed into
 /// place, so `target` never holds a partial copy and of two processes doing
-/// this at once only one wins. The store lock (`pkgs/lock`) is not copied.
+/// this at once only one wins. The store lock (`pkgs/lock`) is not copied, nor
+/// what the previous owner trusts ([`crate::project_trust`]).
 ///
 /// Returns whether a copy was made.
 ///
@@ -611,6 +672,13 @@ pub fn migrate_state_dir(
         let lock = staging.join("pkgs").join("lock");
         if lock.exists() {
             fs::remove_file(lock)?;
+        }
+        // Root does not trust a project because the user does.
+        for record in crate::project_trust::RECORDS {
+            let record = staging.join(record);
+            if record.exists() || record.is_symlink() {
+                fs::remove_file(record)?;
+            }
         }
         fs::rename(&staging, target)
     });
@@ -638,7 +706,14 @@ fn xdg_or_platform_dir(
             return Ok(path);
         }
     }
-    if cfg!(unix) && !cfg!(target_os = "macos") {
+    // Windows has its own directories for these whatever the environment
+    // says: Zoi's test suite, which gives each test a home, goes by that.
+    let by_home = if cfg!(windows) {
+        std::env::var_os("ZOI_TEST").is_some()
+    } else {
+        cfg!(unix) && !cfg!(target_os = "macos")
+    };
+    if by_home {
         return get_user_home()
             .map(unix_fallback)
             .ok_or_else(|| anyhow!("Could not find home directory."));
@@ -679,9 +754,10 @@ pub fn get_user_bin_dir() -> Result<PathBuf> {
 /// instead. Windows keeps a dedicated directory below `ProgramData`.
 #[must_use]
 pub fn get_system_bin_dir() -> PathBuf {
-    let path = if cfg!(target_os = "windows") {
-        PathBuf::from("C:\\ProgramData\\zoi\\pkgs\\bin")
-    } else if cfg!(target_os = "macos") {
+    if cfg!(target_os = "windows") {
+        return get_system_data_dir().join("pkgs").join("bin");
+    }
+    let path = if cfg!(target_os = "macos") {
         PathBuf::from("/usr/local/bin")
     } else {
         PathBuf::from("/usr/bin")
@@ -712,9 +788,11 @@ pub fn get_target_user_home() -> Option<PathBuf> {
 /// Returns an error if the user data directory cannot be determined.
 pub fn get_user_completions_dir(shell: &str) -> Result<PathBuf> {
     let data_home = || -> Result<PathBuf> {
+        // On macOS too: bash-completion and fish look there, not in
+        // `~/Library`.
         let root = xdg_or_platform_dir(
             "XDG_DATA_HOME",
-            dirs::data_local_dir,
+            || get_user_home().map(|home| home.join(".local/share")),
             |home| home.join(".local/share")
         )?;
         Ok(crate::sysroot::apply_sysroot(root))
@@ -758,9 +836,7 @@ pub fn get_legacy_user_completions_dir(shell: &str) -> Result<PathBuf> {
 #[must_use]
 pub fn get_system_completions_dir(shell: &str) -> PathBuf {
     if cfg!(target_os = "windows") {
-        return crate::sysroot::apply_sysroot(PathBuf::from(format!(
-            "C:\\ProgramData\\zoi\\pkgs\\shell\\{shell}"
-        )));
+        return get_system_data_dir().join("pkgs").join("shell").join(shell);
     }
     let path = match shell {
         "bash" => PathBuf::from("/usr/share/bash-completion/completions"),
@@ -867,6 +943,21 @@ pub fn remove_empty_package_dirs(path: &Path) {
     }
 }
 
+/// `path` with `/` between its parts, the form archives and records store
+/// paths in.
+///
+/// Only Windows separates the parts with `\`. Elsewhere it is an ordinary
+/// character of a file name, as in systemd's
+/// `system-systemd\x2dcryptsetup.slice`, and must stay.
+#[must_use]
+pub fn with_forward_slashes(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
+}
+
 /// The form a path a package installs is recorded in (`installed_files`, the
 /// file index): `${usrroot}/...` for a path in the (sys)root in system
 /// scope, `${usrhome}/...` for one in the user's home, otherwise the
@@ -876,7 +967,7 @@ pub fn tracked_path(path: &Path, scope: crate::types::Scope) -> String {
     let rel = |base: &Path| {
         path.strip_prefix(base)
             .ok()
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .map(|r| with_forward_slashes(&r.to_string_lossy()))
     };
     if scope == crate::types::Scope::System
         && let Some(r) = rel(&crate::sysroot::apply_sysroot(PathBuf::from("/")))
@@ -905,8 +996,22 @@ pub fn shim_target() -> std::io::Result<PathBuf> {
     std::env::current_exe()
 }
 
+/// Zoi's directory for the whole machine on Windows. In Zoi's test suite
+/// (`ZOI_TEST`), whose tests run at the same time, it is in the test's home.
+pub(crate) fn program_data_dir() -> PathBuf {
+    if std::env::var_os("ZOI_TEST").is_some()
+        && let Some(home) = get_user_home()
+    {
+        return home.join("ProgramData").join("zoi");
+    }
+    PathBuf::from("C:\\ProgramData\\zoi")
+}
+
 /// Returns the platform-native directory for system-wide Zoi data.
 pub fn get_system_data_dir() -> PathBuf {
+    if cfg!(target_os = "windows") && crate::sysroot::get_sysroot().is_some() {
+        return crate::sysroot::apply_sysroot("C:\\ProgramData\\zoi");
+    }
     crate::sysroot::apply_sysroot(get_host_system_data_dir())
 }
 
@@ -915,7 +1020,7 @@ pub fn get_system_data_dir() -> PathBuf {
 #[must_use]
 pub fn get_host_system_data_dir() -> PathBuf {
     if cfg!(target_os = "windows") {
-        PathBuf::from("C:\\ProgramData\\zoi")
+        program_data_dir()
     } else if cfg!(target_os = "macos") {
         PathBuf::from("/Library/Application Support/zoi")
     } else {
@@ -925,9 +1030,10 @@ pub fn get_host_system_data_dir() -> PathBuf {
 
 /// Returns the platform-native directory for system-wide Zoi configuration.
 pub fn get_system_config_dir() -> PathBuf {
-    let path = if cfg!(target_os = "windows") {
-        PathBuf::from("C:\\ProgramData\\zoi")
-    } else if cfg!(target_os = "macos") {
+    if cfg!(target_os = "windows") {
+        return get_system_data_dir();
+    }
+    let path = if cfg!(target_os = "macos") {
         PathBuf::from("/Library/Application Support/zoi")
     } else {
         PathBuf::from("/etc/zoi")
@@ -937,9 +1043,10 @@ pub fn get_system_config_dir() -> PathBuf {
 
 /// Returns the platform-native directory for system-wide Zoi cache files.
 pub fn get_system_cache_dir() -> PathBuf {
-    let path = if cfg!(target_os = "windows") {
-        PathBuf::from("C:\\ProgramData\\zoi\\cache")
-    } else if cfg!(target_os = "macos") {
+    if cfg!(target_os = "windows") {
+        return get_system_data_dir().join("cache");
+    }
+    let path = if cfg!(target_os = "macos") {
         PathBuf::from("/Library/Caches/zoi")
     } else {
         PathBuf::from("/var/cache/zoi")
@@ -977,10 +1084,13 @@ pub fn is_secret_env_name(name: &str) -> bool {
 /// distro build`): the registries a system install uses belong to the
 /// system, not to whoever ran `sudo`. User scope otherwise. `zoi sync` writes
 /// and package resolution reads the same place, so a sync is always what the
-/// next install sees.
+/// next install sees. Zoi's own test suite (`ZOI_TEST`) keeps to its own
+/// `HOME` as root too.
 #[must_use]
 pub fn default_db_scope() -> crate::types::Scope {
-    if is_admin() || crate::sysroot::get_sysroot().is_some() {
+    if (is_admin() && std::env::var_os("ZOI_TEST").is_none())
+        || crate::sysroot::get_sysroot().is_some()
+    {
         crate::types::Scope::System
     } else {
         crate::types::Scope::User
@@ -1183,16 +1293,11 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
             let dest_file = dst.join(entry.file_name());
             fs::copy(entry.path(), &dest_file)?;
             // The modification time too, so make does not take a copied
-            // source tree's generated files for stale. fs::copy gives the copy
-            // the source's permissions: it is opened read-only, which is
-            // enough for its owner to set times, even when it is read-only.
+            // source tree's generated files for stale.
             if let Ok(meta) = entry.metadata()
                 && let Ok(mtime) = meta.modified()
             {
-                let times = fs::FileTimes::new().set_modified(mtime);
-                if let Ok(f) = fs::File::open(&dest_file) {
-                    let _ = f.set_times(times);
-                }
+                let _ = set_modified(&dest_file, mtime);
             }
         }
     }
@@ -1753,7 +1858,13 @@ pub fn get_all_available_package_managers() -> Vec<String> {
     ];
 
     for manager in &all_possible_managers {
-        if command_exists(manager) {
+        // Portage is the only one whose command has another name.
+        let command = if *manager == "portage" {
+            "emerge"
+        } else {
+            manager
+        };
+        if command_exists(command) {
             managers.push(manager.to_string());
         }
     }
@@ -1914,17 +2025,33 @@ pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
+    }
+}
+
+/// Sets the permission bits of `path` on Unix. Other systems have none, and
+/// nothing changes there.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be changed.
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
     }
 }
 
@@ -1940,15 +2067,50 @@ pub fn shim_would_replace_a_file(link_path: &Path) -> bool {
 }
 
 /// Whether `path` is a shim: a symbolic link to a Zoi executable (`zoi`,
-/// `zoi-mini`, ...), as [`symlink_file`] creates for a package's `bins`.
+/// `zoi-mini`, ...), as [`symlink_file`] creates for a package's `bins`. On
+/// Windows, where that needs a privilege, also a copy of this executable.
 #[must_use]
 pub fn is_zoi_shim(path: &Path) -> bool {
+    if cfg!(windows) && is_this_program(path).unwrap_or(false) {
+        return true;
+    }
     fs::read_link(path).is_ok_and(|target| {
         target
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("zoi"))
     })
+}
+
+/// Whether the file at `path` has the content of the running program.
+///
+/// # Errors
+///
+/// Returns an error if one of them cannot be read.
+fn is_this_program(path: &Path) -> std::io::Result<bool> {
+    let program = std::env::current_exe()?;
+    if fs::metadata(path)?.len() != fs::metadata(&program)?.len() {
+        return Ok(false);
+    }
+    Ok(fs::read(path)? == fs::read(program)?)
+}
+
+/// Quotes `value` as one word for `PowerShell`, which expands nothing in it.
+///
+/// It also takes the typographic single quotes for the end of the word; each
+/// kind stands for itself when it is doubled.
+#[must_use]
+pub fn powershell_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for c in value.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// Creates a symbolic link for a file, handling platform-specific requirements.
@@ -1958,7 +2120,7 @@ pub fn is_zoi_shim(path: &Path) -> bool {
 /// Returns an error if the symlink operation fails.
 pub fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
     if link.exists() || link.is_symlink() {
-        fs::remove_file(link)?;
+        remove_link(link)?;
     }
     #[cfg(unix)]
     {
@@ -1966,10 +2128,10 @@ pub fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if std::os::windows::fs::symlink_file(target, link).is_err() {
-            if fs::hard_link(target, link).is_err() {
-                fs::copy(target, link)?;
-            }
+        if std::os::windows::fs::symlink_file(target, link).is_err()
+            && fs::hard_link(target, link).is_err()
+        {
+            fs::copy(target, link)?;
         }
         Ok(())
     }
@@ -2065,6 +2227,36 @@ pub fn available_space(path: &Path) -> std::io::Result<u64> {
     {
         let _ = path;
         Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Tells running programs that the environment variables in the registry
+/// changed, so that what they start from now on (a new terminal from the
+/// Explorer) gets them. It is only a notice: failures are ignored.
+#[cfg(windows)]
+pub fn broadcast_environment_change() {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE
+    };
+
+    /// How long each window may take to answer, in milliseconds.
+    const TIMEOUT_MS: u32 = 1000;
+
+    let area: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
+    // SAFETY: `area` ends with a zero and lives until the call returns,
+    // which is after every window answered or was given up on. The answer is
+    // not asked for, so its pointer may be null.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            area.as_ptr() as LPARAM,
+            SMTO_ABORTIFHUNG,
+            TIMEOUT_MS,
+            std::ptr::null_mut()
+        );
     }
 }
 
@@ -2184,7 +2376,8 @@ pub fn validate_registry_handle(handle: &str) -> Result<()> {
     Ok(())
 }
 
-/// Executes a shell command and returns an error if it fails.
+/// Executes a shell command, one of another package manager, and returns an
+/// error if it fails. It goes on when the terminal is closed.
 ///
 /// # Errors
 ///
@@ -2197,7 +2390,10 @@ pub fn run_shell_command(command_str: &str) -> anyhow::Result<()> {
             .arg(command_str)
             .status()?
     } else {
-        Command::new("bash").arg("-c").arg(command_str).status()?
+        crate::process::outlive_hangup(
+            Command::new("bash").arg("-c").arg(command_str)
+        )
+        .status()?
     };
     if !status.success() {
         return Err(anyhow!("Command failed: {command_str}"));
@@ -2250,10 +2446,20 @@ pub fn ask_for_confirmation(prompt: &str, yes: bool) -> bool {
     print!("{prompt} [y/N]: ");
     let _ = stdout().flush();
     let mut input = String::new();
-    if stdin().read_line(&mut input).is_err() {
+    // Ctrl+C is a no.
+    if !crate::process::wait_for_answer()
+        || stdin().read_line(&mut input).is_err()
+    {
         return false;
     }
-    input.trim().eq_ignore_ascii_case("y")
+    is_yes(&input)
+}
+
+/// Whether what the user typed at a `[y/N]` question means yes.
+#[must_use]
+pub fn is_yes(input: &str) -> bool {
+    let input = input.trim();
+    input.eq_ignore_ascii_case("y") || input.eq_ignore_ascii_case("yes")
 }
 
 /// Recursively sets a directory and its contents to be read-only.
@@ -2295,7 +2501,9 @@ pub fn set_path_writable(path: &Path) -> anyhow::Result<()> {
                 let mode = perms.mode();
                 perms.set_mode(mode | 0o200);
             }
+            // World-writable on Unix, which this is not.
             #[cfg(not(unix))]
+            #[allow(clippy::permissions_set_readonly_false)]
             {
                 perms.set_readonly(false);
             }
@@ -2775,6 +2983,18 @@ fn trusted_shell_name(shell_path: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PowerShell` ends a quoted word at each of its single quotes.
+    #[test]
+    fn powershell_words_end_at_no_quote_in_them() {
+        for quote in ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'] {
+            assert_eq!(
+                powershell_quote(&format!("a{quote}$b")),
+                format!("'a{quote}{quote}$b'")
+            );
+        }
+        assert_eq!(powershell_quote("\u{201c}"), "'\u{201c}'");
+    }
 
     #[test]
     fn os_release_values_are_unquoted_as_the_shell_does() {

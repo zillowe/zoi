@@ -64,6 +64,35 @@ pub fn label_tree(path: &Path) {
     }
 }
 
+/// Gives a package's tree at `tree`, about to become `dest` in Zoi's store,
+/// the labels the policy has for it there.
+///
+/// A policy that does not know the store takes what is in it for some
+/// service's data (`var_lib_t`), which no service may run. Its files then
+/// get the labels they would have in `/usr`.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn label_store(tree: &Path, dest: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        if !library::available() {
+            return;
+        }
+        for entry in walkdir::WalkDir::new(tree)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            let Ok(relative) = entry.path().strip_prefix(tree) else {
+                continue;
+            };
+            library::label(
+                entry.path(),
+                &dest.join(relative),
+                Some(&Path::new("/usr").join(relative))
+            );
+        }
+    }
+}
+
 /// Gives the file at `path` the label the policy has for `dest`, where it is
 /// about to be. Does nothing on a system without `SELinux`, or without the
 /// right to change labels; a file the policy has no label for, or on a
@@ -71,7 +100,7 @@ pub fn label_tree(path: &Path) {
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn label_as(path: &Path, dest: &Path) {
     #[cfg(target_os = "linux")]
-    library::label(path, dest);
+    library::label(path, dest, None);
 }
 
 /// Looking labels up with `libselinux.so.1`.
@@ -81,7 +110,7 @@ mod library {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::SystemTime;
 
     use nix::libc;
@@ -259,10 +288,11 @@ mod library {
         Some(Path::new("/").join(below))
     }
 
-    /// See [`super::label_as`].
-    pub(super) fn label(path: &Path, dest: &Path) {
+    /// The labels of the system in use, opened or read again when needed;
+    /// `None` without any, or without the right to set them.
+    fn labels() -> Option<MutexGuard<'static, Option<Labels>>> {
         if !nix::unistd::geteuid().is_root() {
-            return;
+            return None;
         }
         let root = crate::sysroot::apply_sysroot("/");
         let mut current = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -271,12 +301,58 @@ mod library {
             *current = None;
             *current = Some(Labels::open(root));
         }
-        let Some(labels) = current.as_ref().filter(|l| !l.handle.is_null())
-        else {
+        current
+            .as_ref()
+            .is_some_and(|l| !l.handle.is_null())
+            .then_some(current)
+    }
+
+    /// Whether files can be given labels here.
+    pub(super) fn available() -> bool {
+        labels().is_some()
+    }
+
+    /// The label `labels` has for the file `inside` the system, of `mode`.
+    fn lookup(labels: &Labels, inside: &Path, mode: c_int) -> Option<CString> {
+        let library = library()?;
+        let inside = CString::new(inside.as_os_str().as_bytes()).ok()?;
+        let mut context: *mut c_char = std::ptr::null_mut();
+        // SAFETY: the handle is open and used under the lock, the path is a
+        // C string, and `context` is only read when the call succeeds; it is
+        // then a C string to free with freecon.
+        unsafe {
+            let found = (library.lookup)(
+                labels.handle,
+                &raw mut context,
+                inside.as_ptr(),
+                mode
+            );
+            if found != 0 || context.is_null() {
+                return None;
+            }
+            let label = CStr::from_ptr(context).to_owned();
+            (library.free)(context);
+            Some(label)
+        }
+    }
+
+    /// Whether `label` is what any directory under `/var/lib` has.
+    fn is_unknown_data(label: &CStr) -> bool {
+        label.to_bytes().split(|b| *b == b':').nth(2) == Some(b"var_lib_t")
+    }
+
+    /// See [`super::label_as`]. `program` is the path, inside the system,
+    /// whose label is taken when the policy knows `dest` only as data.
+    pub(super) fn label(path: &Path, dest: &Path, program: Option<&Path>) {
+        let Some(current) = labels() else {
             return;
         };
-        let (Some(library), Ok(meta)) =
-            (library(), std::fs::symlink_metadata(path))
+        let Some(labels) = current.as_ref() else {
+            return;
+        };
+        let Some(mode) = std::fs::symlink_metadata(path)
+            .ok()
+            .and_then(|meta| c_int::try_from(meta.mode()).ok())
         else {
             return;
         };
@@ -284,40 +360,29 @@ mod library {
         let Some(inside) = inside(&labels.root, dest) else {
             return;
         };
-        let (Ok(inside), Ok(path), Ok(mode)) = (
-            CString::new(inside.as_os_str().as_bytes()),
-            CString::new(path.as_os_str().as_bytes()),
-            c_int::try_from(meta.mode())
-        ) else {
-            return;
-        };
-        let mut context: *mut c_char = std::ptr::null_mut();
-        // SAFETY: the handle is open and used under the lock, the path is a
-        // C string, and `context` is only read when the call succeeds.
-        let found = unsafe {
-            (library.lookup)(
-                labels.handle,
-                &raw mut context,
-                inside.as_ptr(),
-                mode
-            )
-        };
-        if found != 0 || context.is_null() {
-            return;
+        let mut label = lookup(labels, &inside, mode);
+        if let Some(program) = program
+            && label.as_deref().is_none_or(is_unknown_data)
+        {
+            label = lookup(labels, program, mode).or(label);
         }
-        // SAFETY: on success `context` is a C string to free with freecon;
-        // the attribute's value is it with its closing NUL. That setting it
-        // can fail is accepted: see `label_as`.
+        let (Some(label), Ok(path)) =
+            (label, CString::new(path.as_os_str().as_bytes()))
+        else {
+            return;
+        };
+        let value = label.to_bytes_with_nul();
+        // SAFETY: the path and the name are C strings, and the value is
+        // `value.len()` bytes long. That this can fail is accepted: see
+        // `label_as`.
         unsafe {
-            let length = CStr::from_ptr(context).to_bytes_with_nul().len();
             libc::lsetxattr(
                 path.as_ptr(),
                 c"security.selinux".as_ptr(),
-                context.cast::<c_void>(),
-                length,
+                value.as_ptr().cast::<c_void>(),
+                value.len(),
                 0
             );
-            (library.free)(context);
         }
     }
 }
@@ -412,5 +477,49 @@ mod tests {
         label_as(&temp, &root.path().join("usr/bin/tool"));
         crate::sysroot::clear_sysroot();
         assert_eq!(shown(&temp), "system_u:object_r:bin_t:s0");
+    }
+
+    /// Only does something as root on a system with `SELinux`, as above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn programs_in_the_store_are_labelled_as_in_usr() {
+        if !running() || !nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("etc/selinux/targeted/contexts/files");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            root.path().join(CONFIG),
+            "SELINUX=enforcing\nSELINUXTYPE=targeted\n"
+        )
+        .expect("config");
+        std::fs::write(
+            dir.join("file_contexts"),
+            "/usr/.*\tsystem_u:object_r:usr_t:s0\n/usr/bin/.*\tsystem_u:\
+             object_r:bin_t:s0\n/var/lib/.*\tsystem_u:object_r:var_lib_t:s0\n/\
+             var/lib/store/known/.*\tsystem_u:object_r:lib_t:s0\n"
+        )
+        .expect("contexts");
+        let tree = root.path().join("var/lib/store/.tmp");
+        std::fs::create_dir_all(tree.join("bin")).expect("mkdir");
+        std::fs::write(tree.join("bin/tool"), "tool").expect("write");
+        std::fs::write(tree.join("data"), "data").expect("write");
+        let shown = |path: &str| {
+            let output = std::process::Command::new("stat")
+                .args(["-c", "%C"])
+                .arg(tree.join(path))
+                .output()
+                .expect("stat");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        crate::sysroot::set_sysroot(root.path().to_path_buf());
+        label_store(&tree, &root.path().join("var/lib/store/a/1"));
+        let unknown = (shown("bin/tool"), shown("data"));
+        label_store(&tree, &root.path().join("var/lib/store/known/1"));
+        crate::sysroot::clear_sysroot();
+        assert_eq!(unknown.0, "system_u:object_r:bin_t:s0");
+        assert_eq!(unknown.1, "system_u:object_r:usr_t:s0");
+        assert_eq!(shown("bin/tool"), "system_u:object_r:lib_t:s0");
     }
 }

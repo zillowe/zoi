@@ -36,7 +36,7 @@ pub fn get_archive_cache_root() -> Result<PathBuf> {
 
 /// The archive cache on the host, used while a sysroot is active.
 fn host_archive_cache_root() -> Result<PathBuf> {
-    if crate::utils::is_effective_root() {
+    if crate::utils::root_uses_system_dirs() {
         return Ok(system_archive_cache_root());
     }
     Ok(crate::utils::get_host_user_cache_dir()?.join("archives"))
@@ -50,7 +50,7 @@ pub fn system_archive_cache_root() -> PathBuf {
     let base = if cfg!(target_os = "macos") {
         PathBuf::from("/Library/Caches/zoi")
     } else if cfg!(target_os = "windows") {
-        PathBuf::from("C:\\ProgramData\\zoi\\cache")
+        crate::utils::program_data_dir().join("cache")
     } else {
         PathBuf::from("/var/cache/zoi")
     };
@@ -62,7 +62,7 @@ pub fn system_archive_cache_root() -> PathBuf {
 fn managed_archive_caches() -> Result<Vec<PathBuf>> {
     let mut dirs = vec![get_archive_cache_root()?];
     let system = system_archive_cache_root();
-    if crate::utils::is_effective_root() && !dirs.contains(&system) {
+    if crate::utils::root_uses_system_dirs() && !dirs.contains(&system) {
         dirs.push(system);
     }
     Ok(dirs)

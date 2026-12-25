@@ -11,10 +11,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
+
+use crate::progress;
 
 /// The number of times to retry a download before giving up.
 static DOWNLOAD_RETRY_ATTEMPTS: AtomicU32 = AtomicU32::new(3);
@@ -203,9 +206,40 @@ enum AttemptError {
     /// before its connection was lost, which does not use up a retry (a
     /// stall always does).
     Retry(anyhow::Error, bool),
-    /// Another attempt would fail the same way (an HTTP error status, the
-    /// destination not writable).
+    /// The server cannot answer right now: worth another attempt, after the
+    /// time it asked for, if it did.
+    Busy(anyhow::Error, Option<Duration>),
+    /// Another attempt would fail the same way (a status such as "not
+    /// found", the destination not writable).
     Fatal(anyhow::Error)
+}
+
+/// The longest a server may ask to wait before the next attempt. One that
+/// asks for more is given up on, so callers move on to a mirror.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// The failure that an HTTP error `response` for `url` means: temporary
+/// for a server that is overloaded, restarting or limiting requests.
+fn status_error(
+    response: &reqwest::blocking::Response,
+    url: &str
+) -> AttemptError {
+    let status = response.status();
+    let error = anyhow!("Failed to download (HTTP {status}): {url}");
+    if !matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
+        return AttemptError::Fatal(error);
+    }
+    // Seconds; the other form, a date, is left to the usual pause.
+    let wait = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+        .map(Duration::from_secs);
+    if wait.is_some_and(|wait| wait > MAX_RETRY_AFTER) {
+        return AttemptError::Fatal(error);
+    }
+    AttemptError::Busy(error, wait)
 }
 
 /// The file next to `dest_path` recording the `ETag` (or `Last-Modified`) of
@@ -319,9 +353,7 @@ fn download_attempt(
             }
         }
     } else {
-        return Err(AttemptError::Fatal(anyhow!(
-            "Failed to download (HTTP {status}): {url}"
-        )));
+        return Err(status_error(&response, url));
     }
 
     let body_length = response.content_length();
@@ -330,6 +362,10 @@ fn download_attempt(
     pb.set_length(total_size);
     pb.set_position(partial_size);
     pb.set_message(format!("Downloading {}", download_label(url)));
+    let tell = |done: u64| {
+        progress::bytes(done, Some(total_size), expected_size.is_some());
+    };
+    tell(partial_size);
 
     let mut dest_file = if is_resumed {
         fs::OpenOptions::new()
@@ -375,6 +411,7 @@ fn download_attempt(
             .map_err(fatal)?;
         received += bytes_read as u64;
         pb.inc(bytes_read as u64);
+        tell(partial_size + received);
     }
 
     // The body ended before the length the server announced: the connection
@@ -401,7 +438,8 @@ fn download_attempt(
 /// connection fails an attempt, and the next attempt resumes from the bytes
 /// already in `dest_path`. A connection lost after receiving data does not
 /// use up the retry setting (up to a limit), so a flaky link still finishes;
-/// a stall does, so callers move on to a mirror. At most [`download_jobs`]
+/// a stall does, so callers move on to a mirror. So does a server that
+/// answers that it is overloaded or restarting. At most [`download_jobs`]
 /// downloads run at once from one host.
 ///
 /// # Errors
@@ -455,6 +493,14 @@ pub fn download_file_with_progress(
         match download_attempt(client, url, dest_path, pb, expected_size) {
             Ok(()) => break,
             Err(AttemptError::Fatal(e)) => return Err(e),
+            Err(AttemptError::Busy(e, wait)) => {
+                if attempt >= max_attempts {
+                    return Err(e);
+                }
+                pb.set_message(format!("Download failed ({e}). Retrying..."));
+                std::thread::sleep(wait.unwrap_or_default());
+                crate::utils::retry_backoff_sleep(attempt);
+            }
             Err(AttemptError::Retry(e, progressed)) => {
                 // An attempt that got data is not held against the retry
                 // setting: the link works, just not for long at a time.

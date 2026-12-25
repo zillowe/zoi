@@ -190,13 +190,53 @@ fn validate_absolute(field: &str, value: &str) -> Result<()> {
 
 /// Rejects a group name that is not safe to use as a filename.
 fn validate_name(name: &str) -> Result<()> {
-    if name.is_empty() {
-        bail!("An alternative name must not be empty");
+    crate::utils::validate_path_component(name)
+        .with_context(|| format!("Invalid alternative name '{name}'"))
+}
+
+/// The entry with paths as the installed system sees them: recipes write
+/// them as `${usrroot}/usr/bin/gawk`, like every other path.
+fn without_placeholder(entry: &AlternativeEntry) -> AlternativeEntry {
+    let plain = |path: &str| {
+        path.strip_prefix("${usrroot}").unwrap_or(path).to_string()
+    };
+    AlternativeEntry {
+        path: plain(&entry.path),
+        link: plain(&entry.link),
+        ..entry.clone()
     }
-    if name.contains('/') || name.contains('\0') {
-        bail!("Invalid alternative name '{name}': must not contain '/'");
+}
+
+/// Checks that a link can be created at `link`: that nothing is there, or
+/// a link. A file or directory belongs to somebody.
+fn check_replaceable(link: &Path) -> Result<()> {
+    if fs::symlink_metadata(link).is_ok_and(|meta| !meta.is_symlink()) {
+        bail!(
+            "{} is a file or directory, not a link, and is left alone. Remove \
+             it to use the alternative",
+            link.display()
+        );
     }
     Ok(())
+}
+
+/// Removes a group's canonical link, unless something else has taken its
+/// place.
+fn remove_canonical(root: &Path, group: &AlternativeGroup) -> Result<()> {
+    let link = in_root(root, &group.link);
+    let own = etc_path(&group.name)?;
+    if fs::read_link(&link).is_ok_and(|target| target == Path::new(&own)) {
+        let _ = fs::remove_file(&link);
+    }
+    Ok(())
+}
+
+/// The error for everything that went wrong, if anything did.
+fn all_done(errors: &[String]) -> Result<()> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    bail!("{}", errors.join("; "))
 }
 
 /// Reads every alternative group.
@@ -305,15 +345,16 @@ fn next_sequence(group: &AlternativeGroup) -> u64 {
 /// Registers the alternatives declared by a package.
 ///
 /// Idempotent per `(name, path)`: re-registering an existing entry refreshes
-/// its priority and moves it to the end of the tie-break order rather than
-/// creating a duplicate. That matters because a kernel-style upgrade re-runs
-/// the registration path.
+/// its priority rather than creating a duplicate, and keeps its place in the
+/// tie-break order. That matters because every upgrade re-runs the
+/// registration path, and must not change which of two equals is selected.
 ///
 /// # Errors
 ///
 /// Returns an error if an entry has a non-absolute or traversing path, an
-/// unusable group name, or if the state directory or a symlink cannot be
-/// written.
+/// unusable group name, or a link that is its own path, if a file that is
+/// not a link is in the way, or if the state directory or a symlink cannot
+/// be written.
 pub fn register(
     entries: &[AlternativeEntry],
     package: &str
@@ -336,14 +377,23 @@ pub fn register_in(
     }
 
     let mut changed = Vec::new();
+    let entries: Vec<AlternativeEntry> =
+        entries.iter().map(without_placeholder).collect();
 
     // Grouped by name so each group's state is read and written once, rather
     // than once per entry.
     let mut grouped: BTreeMap<&str, Vec<&AlternativeEntry>> = BTreeMap::new();
-    for entry in entries {
+    for entry in &entries {
         validate_name(&entry.name)?;
         validate_absolute("alternatives.path", &entry.path)?;
         validate_absolute("alternatives.link", &entry.link)?;
+        if Path::new(&entry.path) == Path::new(&entry.link) {
+            bail!(
+                "alternatives.link must not be the implementation itself, got \
+                 '{}' for both",
+                entry.link
+            );
+        }
         grouped.entry(&entry.name).or_default().push(entry);
     }
 
@@ -384,9 +434,6 @@ pub fn register_in(
                 Some(existing) => {
                     existing.priority = entry.priority;
                     existing.package = package.to_string();
-                    // Re-registration counts as a fresh registration, so a
-                    // reinstalled package takes the tie-break.
-                    existing.sequence = sequence;
                 }
                 None => group.alternatives.push(Alternative {
                     path: entry.path.clone(),
@@ -396,6 +443,10 @@ pub fn register_in(
                 })
             }
         }
+
+        // Before anything is written, so nothing is half registered.
+        check_replaceable(&in_root(root, &group.link))?;
+        check_replaceable(&in_root(root, &etc_path(name)?))?;
 
         let after = group.current().map(|a| a.path.clone());
         write_group(root, &group)?;
@@ -428,48 +479,27 @@ pub fn deregister(package: &str) -> Result<Vec<String>> {
 ///
 /// As [`deregister`], with paths resolved under `root`.
 pub fn deregister_in(root: &Path, package: &str) -> Result<Vec<String>> {
-    let groups = list_in(root)?;
     let mut changed = Vec::new();
+    let mut errors = Vec::new();
 
-    for mut group in groups {
+    for group in list_in(root)? {
         if !group.alternatives.iter().any(|a| a.package == package) {
             continue;
         }
-
-        let before = group.current().map(|a| a.path.clone());
-        group.alternatives.retain(|a| a.package != package);
-
-        // A manual override pointing at the removed package is dropped, or the
-        // group would keep selecting something that no longer exists.
-        if group.link_set.as_ref().is_some_and(|chosen| {
-            group.alternatives.iter().all(|a| &a.path != chosen)
-        }) {
-            group.link_set = None;
-        }
-
-        let after = group.current().map(|a| a.path.clone());
-
-        if group.alternatives.is_empty() {
-            // The last implementation is gone, so the whole group goes with it.
-            // Leaving behind an empty group would keep a dangling
-            // `/etc/alternatives/<name>` that nothing resolves.
-            remove_group(root, &group)?;
-        } else {
-            write_group(root, &group)?;
-            apply_links(root, &group)?;
-        }
-
-        if before != after {
-            changed.push(group.name);
+        match deregister_group(root, &group.name, package, &[]) {
+            Ok(true) => changed.push(group.name),
+            Ok(false) => {}
+            Err(e) => errors.push(format!("{}: {e:#}", group.name))
         }
     }
 
+    all_done(&errors)?;
     Ok(changed)
 }
 
 /// Deletes a group and the symlinks it owns.
 fn remove_group(root: &Path, group: &AlternativeGroup) -> Result<()> {
-    let _ = fs::remove_file(in_root(root, &group.link));
+    remove_canonical(root, group)?;
     let _ = fs::remove_file(in_root(root, &etc_path(&group.name)?));
     let _ = fs::remove_dir_all(root.join(STATE_DIR).join(&group.name));
     Ok(())
@@ -615,18 +645,18 @@ fn apply_links(root: &Path, group: &AlternativeGroup) -> Result<()> {
     let etc_link = etc_dir.join(&group.name);
 
     if let Some(selected) = group.current() {
-        symlink_to(root, &selected.path, &etc_link)?;
+        symlink_to(&selected.path, &etc_link)?;
 
         // The canonical link points at the intermediate, never directly at
         // the implementation.
         let canonical = in_root(root, &group.link);
-        symlink_to(root, &etc_path(&group.name)?, &canonical)?;
+        symlink_to(&etc_path(&group.name)?, &canonical)?;
     } else {
         // Nothing registered. Leaving the links behind would produce a
         // dangling `/usr/bin/awk`, which breaks every caller in a way that is
         // much harder to diagnose than a missing command.
         let _ = fs::remove_file(&etc_link);
-        let _ = fs::remove_file(in_root(root, &group.link));
+        remove_canonical(root, group)?;
     }
 
     Ok(())
@@ -636,13 +666,13 @@ fn apply_links(root: &Path, group: &AlternativeGroup) -> Result<()> {
 /// target.
 ///
 /// Replacing an identical symlink would change its mtime for no reason, and
-/// some integrity tooling treats that as tampering.
-fn symlink_to(root: &Path, target: &str, link: &Path) -> Result<()> {
+/// some integrity tooling treats that as tampering. Only a symlink is
+/// replaced, never a file or directory.
+fn symlink_to(target: &str, link: &Path) -> Result<()> {
     // `target` is absolute from the system's point of view, and that is what
     // the link holds even inside a sysroot. Prefixing the root would point
     // the link at the host's copy of the image (`/mnt/target/usr/bin/gawk`),
     // which breaks as soon as that system boots or is chrooted into.
-    let _ = root;
     let effective = target.to_string();
 
     if let Ok(existing) = fs::read_link(link)
@@ -658,20 +688,11 @@ fn symlink_to(root: &Path, target: &str, link: &Path) -> Result<()> {
     }
 
     // `symlink` fails when the path already exists, so the old link is cleared
-    // first. Removing by name rather than following it means a symlink to a
-    // directory is replaced rather than having its target emptied.
-    match fs::symlink_metadata(link) {
-        Ok(meta) if meta.is_dir() => {
-            fs::remove_dir_all(link).with_context(|| {
-                format!("Failed to replace directory {}", link.display())
-            })?;
-        }
-        Ok(_) => {
-            fs::remove_file(link).with_context(|| {
-                format!("Failed to remove {}", link.display())
-            })?;
-        }
-        Err(_) => {}
+    // first, by name: what it leads to is not touched.
+    check_replaceable(link)?;
+    if link.is_symlink() {
+        fs::remove_file(link)
+            .with_context(|| format!("Failed to remove {}", link.display()))?;
     }
 
     // Windows has no `symlink`: `symlink_dir` and `symlink_file` are separate
@@ -709,8 +730,10 @@ pub fn status() -> Result<Vec<AlternativeStatus>> {
 ///
 /// # Errors
 ///
-/// Returns an error if a touched package's group state cannot be read or
-/// written, or if a symlink cannot be created. A failure here leaves the
+/// Returns an error if a touched package declares an alternative that is not
+/// valid, if its group state cannot be read or written, or if a symlink
+/// cannot be created. The other packages are handled first, so one mistake
+/// affects one package. A failure here leaves the
 /// previous state intact rather than a partial one, because group state is
 /// written to a temporary file and renamed.
 pub fn reconcile(touched: &[String]) -> Result<Vec<String>> {
@@ -734,33 +757,33 @@ pub fn reconcile_in(root: &Path, touched: &[String]) -> Result<Vec<String>> {
     names.dedup();
 
     let mut changed = Vec::new();
+    let mut errors = Vec::new();
 
     for name in &names {
-        match find_installed(root, name) {
-            Some(entries) => {
-                // Also drop this package's registrations for groups it no
-                // longer declares. Without this, removing an
-                // alternative from a `.pkg.lua` and
-                // reinstalling would leave the old one active.
-                let stale = stale_groups(root, name, &entries)?;
-                for group in stale {
-                    if deregister_group(root, &group, name)? {
-                        changed.push(group);
-                    }
-                }
-
-                if entries.is_empty() {
-                    continue;
-                }
-
-                changed.extend(register_in(root, &entries, name)?);
+        let Some(entries) = find_installed(root, name) else {
+            match deregister_in(root, name) {
+                Ok(groups) => changed.extend(groups),
+                Err(e) => errors.push(format!("{name}: {e:#}"))
             }
-            None => {
-                changed.extend(deregister_in(root, name)?);
+            continue;
+        };
+        // Also drop this package's registrations it no longer declares.
+        // Without this, removing an alternative from a `.pkg.lua` and
+        // reinstalling would leave the old one active.
+        for group in stale_groups(root, name, &entries)? {
+            match deregister_group(root, &group, name, &entries) {
+                Ok(true) => changed.push(group),
+                Ok(false) => {}
+                Err(e) => errors.push(format!("{name}: {e:#}"))
             }
+        }
+        match register_in(root, &entries, name) {
+            Ok(groups) => changed.extend(groups),
+            Err(e) => errors.push(format!("{name}: {e:#}"))
         }
     }
 
+    all_done(&errors)?;
     changed.sort();
     changed.dedup();
     Ok(changed)
@@ -774,15 +797,9 @@ pub fn reconcile_in(root: &Path, touched: &[String]) -> Result<Vec<String>> {
 ///
 /// `utils::get_store_base_dir` already applies the global sysroot, so it cannot
 /// be combined with an explicit `root` without applying the prefix twice. The
-/// paths are therefore built directly from `root`, and the platform's system
-/// data directory tail is reused so the layout stays in step with the rest of
-/// Zoi.
+/// paths are therefore built directly from `root`.
 fn store_dirs(root: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-
-    // System scope. The tail is taken from the platform-specific system data
-    // directory so this does not drift from `utils::get_system_data_dir`.
-    dirs.push(join_under(root, Path::new("/var/lib/zoi/pkgs/store")));
+    let mut dirs = vec![system_store_in(root)];
 
     if root == Path::new("/") {
         // On the live system the user store is wherever XDG points, which only
@@ -802,12 +819,18 @@ fn store_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Joins an absolute path under `root`, avoiding a duplicated prefix.
-fn join_under(root: &Path, absolute: &Path) -> PathBuf {
+/// The store of the packages installed system-wide under `root`, wherever
+/// the platform keeps it.
+#[must_use]
+pub fn system_store_in(root: &Path) -> PathBuf {
+    let store = crate::utils::get_host_system_data_dir().join("pkgs/store");
     if root == Path::new("/") {
-        return absolute.to_path_buf();
+        return store;
     }
-    root.join(absolute.strip_prefix("/").unwrap_or(absolute))
+    let inside = store
+        .components()
+        .filter(|part| matches!(part, std::path::Component::Normal(_)));
+    root.join(inside.collect::<PathBuf>())
 }
 
 /// Finds the alternatives the active version of package `name` declares.
@@ -846,7 +869,12 @@ fn find_installed(root: &Path, name: &str) -> Option<Vec<AlternativeEntry>> {
                     continue;
                 }
                 let alternatives = found.get_or_insert_with(Vec::new);
-                for alternative in manifest.alternatives.unwrap_or_default() {
+                for alternative in manifest
+                    .alternatives
+                    .unwrap_or_default()
+                    .iter()
+                    .map(without_placeholder)
+                {
                     if !alternatives.contains(&alternative) {
                         alternatives.push(alternative);
                     }
@@ -976,17 +1004,30 @@ fn stale_groups(
     Ok(stale)
 }
 
-/// Deregisters one package from one group.
+/// Deregisters one package from one group, except for what is in
+/// `declared`.
 ///
 /// Returns whether the selected implementation changed.
-fn deregister_group(root: &Path, name: &str, package: &str) -> Result<bool> {
+fn deregister_group(
+    root: &Path,
+    name: &str,
+    package: &str,
+    declared: &[AlternativeEntry]
+) -> Result<bool> {
     let Some(mut group) = get_in(root, name)? else {
         return Ok(false);
     };
 
     let before = group.current().map(|a| a.path.clone());
-    group.alternatives.retain(|a| a.package != package);
+    group.alternatives.retain(|a| {
+        a.package != package
+            || declared
+                .iter()
+                .any(|entry| entry.name == name && entry.path == a.path)
+    });
 
+    // A manual override pointing at what is removed is dropped, or the group
+    // would keep selecting something that no longer exists.
     if group.link_set.as_ref().is_some_and(|chosen| {
         group.alternatives.iter().all(|a| &a.path != chosen)
     }) {
@@ -996,6 +1037,9 @@ fn deregister_group(root: &Path, name: &str, package: &str) -> Result<bool> {
     let after = group.current().map(|a| a.path.clone());
 
     if group.alternatives.is_empty() {
+        // The last implementation is gone, so the whole group goes with it.
+        // Leaving behind an empty group would keep a dangling
+        // `/etc/alternatives/<name>` that nothing resolves.
         remove_group(root, &group)?;
     } else {
         write_group(root, &group)?;
@@ -1065,6 +1109,7 @@ mod tests {
     /// Stores a manifest for `name` (sub-package `sub`) declaring
     /// `alternatives` at `<store>/<dir>/<version>/`, with `latest` pointing
     /// at `version`.
+    #[cfg(unix)]
     fn store_manifest(
         root: &Path,
         dir: &str,
@@ -1073,7 +1118,7 @@ mod tests {
         sub: Option<&str>,
         alternatives: &[AlternativeEntry]
     ) {
-        let pkg_dir = root.join("var/lib/zoi/pkgs/store").join(dir);
+        let pkg_dir = system_store_in(root).join(dir);
         let version_dir = pkg_dir.join(version);
         fs::create_dir_all(&version_dir).expect("mkdir");
         let file = sub.map_or_else(
@@ -1095,7 +1140,6 @@ mod tests {
         fs::write(version_dir.join(file), manifest.to_string()).expect("write");
         let latest = pkg_dir.join("latest");
         let _ = fs::remove_file(&latest);
-        #[cfg(unix)]
         std::os::unix::fs::symlink(version, latest).expect("latest");
     }
 
@@ -1433,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn re_registration_refreshes_the_tie_break_position() {
+    fn re_registration_keeps_the_tie_break_position() {
         let root = temp_root();
         let r = root.path().to_path_buf();
         make_binary(&r, "/usr/bin/gawk");
@@ -1450,11 +1494,11 @@ mod tests {
         let current = current_path_in(&r, "awk");
         assert_eq!(current, "/usr/bin/nawk");
 
-        // Reinstalling gawk is a deliberate act, so it should take priority
-        // back.
-        register_in(&r, &gawk, "gawk").expect("reinstall");
+        // An update of gawk registers it again, which must not change the
+        // command everyone uses.
+        register_in(&r, &gawk, "gawk").expect("update");
         let current = current_path_in(&r, "awk");
-        assert_eq!(current, "/usr/bin/gawk");
+        assert_eq!(current, "/usr/bin/nawk");
     }
 
     #[test]
@@ -1532,6 +1576,14 @@ mod tests {
     fn group_names_cannot_escape_the_state_directory() {
         let root = temp_root();
         let r = root.path().to_path_buf();
+
+        make_binary(&r, "/etc/passwd");
+        for name in ["", ".", ".."] {
+            let dots = [entry(name, "/usr/bin/x", "/usr/bin/y", 1)];
+            assert!(register_in(&r, &dots, "evil").is_err(), "'{name}'");
+        }
+        assert!(in_root(&r, "/etc/passwd").is_file());
+        assert!(!in_root(&r, "/usr/bin/y").is_symlink());
 
         // A name with a slash would place state outside `/var/lib/zoi`.
         assert!(
@@ -1617,27 +1669,34 @@ mod tests {
     }
 
     #[test]
-    fn registering_a_directory_in_the_way_is_handled() {
+    fn what_is_in_the_way_is_left_alone() {
         let root = temp_root();
-        let r = root.path().to_path_buf();
-        make_binary(&r, "/usr/bin/gawk");
+        let r = root.path();
+        make_binary(r, "/usr/bin/gawk");
+        let gawk = [entry("awk", "/usr/bin/gawk", "/usr/bin/awk", 100)];
 
-        // Something else left a real directory where the canonical link goes.
-        fs::create_dir_all(in_root(&r, "/usr/bin/awk")).expect("mkdir");
+        let kept = in_root(r, "/usr/bin/awk/file");
+        fs::create_dir_all(in_root(r, "/usr/bin/awk")).expect("mkdir");
+        fs::write(&kept, "mine").expect("write");
+        let err = register_in(r, &gawk, "gawk").expect_err("a directory");
+        assert!(err.to_string().contains("not a link"), "{err}");
+        assert!(kept.is_file());
+        assert!(get_in(r, "awk").expect("get").is_none(), "not registered");
 
-        register_in(
-            &r,
-            &[entry("awk", "/usr/bin/gawk", "/usr/bin/awk", 100)],
-            "gawk"
-        )
-        .expect("register");
+        fs::remove_dir_all(in_root(r, "/usr/bin/awk")).expect("remove");
+        make_binary(r, "/usr/bin/awk");
+        assert!(register_in(r, &gawk, "gawk").is_err(), "a file");
+        assert!(in_root(r, "/usr/bin/awk").is_file());
+    }
 
-        assert!(
-            in_root(&r, "/usr/bin/awk")
-                .symlink_metadata()
-                .expect("stat fixture path")
-                .is_symlink()
-        );
+    #[test]
+    fn a_link_to_itself_is_rejected() {
+        let root = temp_root();
+        let r = root.path();
+        make_binary(r, "/usr/bin/awk");
+        let same = [entry("awk", "/usr/bin/awk", "${usrroot}/usr/bin/awk", 1)];
+        assert!(register_in(r, &same, "awk").is_err());
+        assert!(!in_root(r, "/usr/bin/awk").is_symlink());
     }
 
     #[test]

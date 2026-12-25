@@ -9,9 +9,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserializer;
+use serde::de::{DeserializeOwned, Visitor};
 use serde_yaml::{Mapping, Value};
 
-use crate::types::Config;
+use crate::types::{Config, Policy, SignatureEnforcementPolicy};
 
 /// What a setting takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +89,14 @@ pub struct Setting {
     pub lock: Option<&'static str>
 }
 
+/// The settings of snapshots, which are of the whole system: only its
+/// configuration has them.
+const SNAPSHOT_KEYS: &[&str] = &[
+    "snapshots",
+    "snapshots_keep_important",
+    "snapshots_min_free"
+];
+
 impl Setting {
     /// The setting `key`.
     #[must_use]
@@ -97,7 +107,7 @@ impl Setting {
     /// Whether only the system's configuration has it.
     #[must_use]
     pub fn is_system_only(&self) -> bool {
-        self.group == Group::Policy || self.key == "snapshots"
+        self.group == Group::Policy || SNAPSHOT_KEYS.contains(&self.key)
     }
 
     /// Whether `config`'s policy stops users from changing it.
@@ -197,7 +207,7 @@ pub const SETTINGS: &[Setting] = &[
     setting(Group::Downloads, "max_delta_steps", "Small updates in a row", Kind::Number(20), Some("max_delta_steps_unoverridable"),
         "How many small updates are applied one after the other before the whole package is fetched instead."),
     setting(Group::Downloads, "cache_mirrors", "Mirrors", Kind::List, Some("cache_mirrors_unoverridable"),
-        "Addresses packages are fetched from first."),
+        "Addresses packages are fetched from when their own server fails."),
     setting(Group::Downloads, "offline_mode", "Work offline", Kind::Switch, Some("offline_mode_unoverridable"),
         "Never connect: only what is already here can be installed."),
     setting(Group::Downloads, "pkg_dirs", "Folders with packages", Kind::List, Some("pkg_dirs_unoverridable"),
@@ -220,6 +230,10 @@ pub const SETTINGS: &[Setting] = &[
 
     setting(Group::System, "snapshots", "Snapshots", Kind::Choice(SNAPSHOTS), None,
         "When a snapshot of the system is taken by itself, on btrfs."),
+    setting(Group::System, "snapshots_keep_important", "Snapshots kept from before important updates", Kind::Number(1000), None,
+        "Those from before a new kernel, systemd or bootloader are counted by themselves. 4 when not set; 0 keeps them all."),
+    setting(Group::System, "snapshots_min_free", "Space snapshots leave free", Kind::Number(90), None,
+        "Old snapshots are deleted while less than this percentage of the disk is free. 10 when not set; 0 turns it off."),
     setting(Group::System, "system_generations_limit", "Generations and snapshots kept", Kind::Number(1000), Some("system_generations_limit_unoverridable"),
         "How many earlier states of the system can be gone back to."),
     setting(Group::System, "kernel_retention", "Earlier kernels kept", Kind::Number(20), Some("kernel_retention_unoverridable"),
@@ -308,7 +322,7 @@ pub fn path(system: bool) -> Result<PathBuf> {
 }
 
 /// What the file at `path` says; nothing when there is none.
-fn read(path: &Path) -> Result<Mapping> {
+pub(crate) fn read(path: &Path) -> Result<Mapping> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -356,22 +370,211 @@ pub fn change(
     for (setting, value) in changes {
         put(&mut map, setting.key, value.clone());
     }
+    write(path, map)
+}
+
+/// Writes `map` to the configuration file at `path`, whole or not at all. A
+/// link (to a file in someone's dotfiles) stays one.
+///
+/// # Errors
+///
+/// Returns an error if `map` is not a valid configuration or the file
+/// cannot be written.
+pub(crate) fn write(path: &Path, map: Mapping) -> Result<()> {
     let value = Value::Mapping(map);
     serde_yaml::from_value::<Config>(value.clone())
         .context("the configuration would not be valid")?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let partial = path.with_extension("yaml.new");
-    fs::write(&partial, serde_yaml::to_string(&value)?)
-        .and_then(|()| match fs::metadata(path) {
-            Ok(meta) => fs::set_permissions(&partial, meta.permissions()),
-            Err(_) => Ok(())
-        })
-        .and_then(|()| fs::rename(&partial, path))
-        .with_context(|| format!("writing {}", path.display()))?;
+    crate::atomic::write(path, serde_yaml::to_string(&value)?, 0o644)?;
     crate::utils::invalidate_run_caches();
     Ok(())
+}
+
+/// Something wrong in a configuration file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// The file.
+    pub path: PathBuf,
+    /// The setting, unless it is about the whole file.
+    pub key: Option<String>,
+    /// What is wrong.
+    pub message: String
+}
+
+/// Which of the configuration files one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    /// The system's.
+    System,
+    /// The user's.
+    User,
+    /// The current directory's project's.
+    Project
+}
+
+/// Looks for mistakes in the system's, the user's and the project's
+/// configuration files: files and values that are not valid, settings that
+/// do not exist, and settings that have no effect where they are.
+///
+/// # Errors
+///
+/// Returns an error if the user has no home directory or the current
+/// directory cannot be determined.
+pub fn check() -> Result<Vec<Problem>> {
+    // When the configuration cannot be read, the reason is in the list.
+    let policy = crate::config::read_config()
+        .ok()
+        .and_then(|config| serde_yaml::to_value(&config.policy).ok())
+        .unwrap_or_default();
+    let mut problems = Vec::new();
+    for (layer, path) in [
+        (Layer::System, path(true)?),
+        (Layer::User, path(false)?),
+        (Layer::Project, crate::config::get_project_config_path()?)
+    ] {
+        check_file(layer, &path, &policy, &mut problems);
+    }
+    Ok(problems)
+}
+
+/// Looks for mistakes in the file at `path`; `policy` is the one in force.
+fn check_file(
+    layer: Layer,
+    path: &Path,
+    policy: &Value,
+    problems: &mut Vec<Problem>
+) {
+    let mut add = |key: Option<&str>, message: String| {
+        problems.push(Problem {
+            path: path.to_path_buf(),
+            key: key.map(ToString::to_string),
+            message
+        });
+    };
+    let map = match read(path) {
+        Ok(map) => map,
+        Err(e) => return add(None, format!("{e:#}"))
+    };
+    let known = field_names::<Config>();
+    for (key, value) in &map {
+        let Some(name) = key.as_str() else {
+            add(
+                None,
+                format!("'{}' is not the name of a setting", show(key))
+            );
+            continue;
+        };
+        if !known.contains(&name) {
+            add(Some(name), "there is no such setting".to_string());
+            continue;
+        }
+        if value.is_null() {
+            continue;
+        }
+        let mut alone = Mapping::new();
+        alone.insert(key.clone(), value.clone());
+        if let Err(e) = serde_yaml::from_value::<Config>(Value::Mapping(alone))
+        {
+            add(Some(name), format!("not valid: {e}"));
+        }
+        if name == "policy" {
+            for inner in unknown_policies(value) {
+                add(Some(&inner), "there is no such setting".to_string());
+            }
+        }
+        if layer == Layer::Project
+            && crate::config::PROJECT_IGNORED_KEYS.contains(&name)
+        {
+            add(
+                Some(name),
+                "ignored: a project cannot choose registries, package \
+                 sources, keys or policy"
+                    .to_string()
+            );
+        } else if layer != Layer::System
+            && (name == "remote_policy" || SNAPSHOT_KEYS.contains(&name))
+        {
+            add(
+                Some(name),
+                "ignored: only the system's configuration can set it"
+                    .to_string()
+            );
+        } else if layer != Layer::System && is_locked_by(policy, name) {
+            add(
+                Some(name),
+                "has no effect: the system's policy locks it".to_string()
+            );
+        }
+    }
+}
+
+/// Whether `policy` stops users from changing the setting `name`.
+fn is_locked_by(policy: &Value, name: &str) -> bool {
+    let lock = Setting::find(name)
+        .and_then(|setting| setting.lock)
+        .map_or_else(|| format!("{name}_unoverridable"), ToString::to_string);
+    policy.get(&lock).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// The settings in the `policy` table that do not exist.
+fn unknown_policies(policy: &Value) -> Vec<String> {
+    let unknown = |table: &Value, known: &[&str], prefix: &str| {
+        table
+            .as_mapping()
+            .into_iter()
+            .flat_map(Mapping::keys)
+            .filter_map(Value::as_str)
+            .filter(|name| !known.contains(name))
+            .map(|name| format!("{prefix}.{name}"))
+            .collect::<Vec<_>>()
+    };
+    let mut found = unknown(policy, field_names::<Policy>(), "policy");
+    if let Some(signatures) = policy.get("signature_enforcement") {
+        found.extend(unknown(
+            signatures,
+            field_names::<SignatureEnforcementPolicy>(),
+            "policy.signature_enforcement"
+        ));
+    }
+    found
+}
+
+/// The names of the fields `T` is read from.
+fn field_names<T: DeserializeOwned>() -> &'static [&'static str] {
+    let mut names: &'static [&'static str] = &[];
+    // Always an error: there is no data, only the question.
+    let _ = T::deserialize(FieldNames(&mut names));
+    names
+}
+
+/// A source of data that only notes which fields a struct asks for, so the
+/// list of known settings cannot fall behind the settings there are.
+struct FieldNames<'a>(&'a mut &'static [&'static str]);
+
+impl<'de> Deserializer<'de> for FieldNames<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(
+        self,
+        _visitor: V
+    ) -> std::result::Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("no data"))
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        fields: &'static [&'static str],
+        _visitor: V
+    ) -> std::result::Result<V::Value, Self::Error> {
+        *self.0 = fields;
+        Err(serde::de::Error::custom("no data"))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map enum identifier ignored_any
+    }
 }
 
 /// A value on one line.
@@ -454,6 +657,78 @@ mod tests {
         );
         assert_eq!(own_value(&path, jobs).expect("read"), Some(8.into()));
         assert_eq!(own_value(&path, denied).expect("read"), None);
+    }
+
+    /// A link to a file kept elsewhere is not replaced by a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_stays_linked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("dotfiles.yaml");
+        let path = dir.path().join("config.yaml");
+        fs::write(&real, "jobs: 4\n").expect("write");
+        std::os::unix::fs::symlink(&real, &path).expect("link");
+        change(&path, &[(setting("jobs"), Some(8.into()))]).expect("change");
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(&real).expect("read"), "jobs: 8\n");
+    }
+
+    #[test]
+    fn a_check_finds_what_is_wrong_and_what_is_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.yaml");
+        fs::write(
+            &path,
+            concat!(
+                "jobs: four\n",
+                "josb: 4\n",
+                "download_jobs: 2\n",
+                "snapshots: auto\n",
+                "snapshots_keep_important: 2\n",
+                "max_delta_steps: 2\n",
+                "policy:\n",
+                "  denied_license: [X]\n",
+                "  signature_enforcement: {enable: true, keys: []}\n"
+            )
+        )
+        .expect("write");
+        let policy: Value =
+            serde_yaml::from_str("jobs_unoverridable: true").expect("policy");
+        let found = |layer| {
+            let mut problems = Vec::new();
+            check_file(layer, &path, &policy, &mut problems);
+            problems
+                .into_iter()
+                .filter_map(|problem| problem.key)
+                .collect::<Vec<_>>()
+        };
+        let wrong = [
+            "jobs",
+            "josb",
+            "policy.denied_license",
+            "policy.signature_enforcement.keys"
+        ];
+        assert_eq!(found(Layer::System), wrong);
+        // `jobs` is both wrong and locked, which also locks `download_jobs`.
+        assert_eq!(
+            found(Layer::User),
+            [
+                "jobs",
+                "jobs",
+                "josb",
+                "download_jobs",
+                "snapshots",
+                "snapshots_keep_important",
+                "policy.denied_license",
+                "policy.signature_enforcement.keys"
+            ]
+        );
+        assert!(found(Layer::Project).contains(&"policy".to_string()));
+
+        fs::write(&path, "jobs: [\n").expect("write");
+        let mut problems = Vec::new();
+        check_file(Layer::User, &path, &policy, &mut problems);
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]

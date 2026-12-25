@@ -1830,6 +1830,7 @@ checksum = "7d88c1848e5c9f6573b751bc794a8b73a433b3771b962a66916a00fd882d88e6"
 dependencies = [
  "console",
  "shell-words",
+ "zeroize",
 ]
 
 [[package]]
@@ -7818,6 +7819,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11193,11 +11203,13 @@ dependencies = [
  "nix",
  "serde",
  "serde_json",
+ "tempfile",
  "zbus 6.8.0",
  "zoi-core",
  "zoi-db",
  "zoi-resolver",
  "zoi-rs",
+ "zoi-sync",
  "zoi-system",
  "zoi-transaction",
 ]
@@ -11241,6 +11253,7 @@ dependencies = [
  "serde_json",
  "yaml_serde",
  "zoi-core",
+ "zoi-resolver",
  "zoi-sandbox",
 ]
 
@@ -11288,6 +11301,7 @@ version = "1.40.0"
 dependencies = [
  "anyhow",
  "ar",
+ "base64 0.23.1",
  "bzip2",
  "colored",
  "flate2",
@@ -11366,21 +11380,17 @@ dependencies = [
  "colored",
  "comfy-table",
  "dialoguer",
- "flate2",
- "liblzma",
  "mlua",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "tar",
+ "tempfile",
  "yaml_serde",
- "zip",
  "zoi-core",
  "zoi-hooks",
  "zoi-lua",
  "zoi-project",
  "zoi-resolver",
- "zstd",
 ]
 
 [[package]]
@@ -11398,8 +11408,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "yaml_serde",
+ "tempfile",
  "zoi-core",
+ "zoi-lua",
  "zoi-resolver",
 ]
 
@@ -11459,6 +11470,8 @@ name = "zoi-sandbox"
 version = "1.40.0"
 dependencies = [
  "anyhow",
+ "nix",
+ "seccompiler",
  "zoi-core",
 ]
 
@@ -11474,6 +11487,7 @@ dependencies = [
  "image",
  "jiff 1.1.1",
  "napled",
+ "nix",
  "reqwest 0.13.5",
  "roxmltree",
  "serde",
@@ -11511,6 +11525,7 @@ dependencies = [
  "zoi-install",
  "zoi-lua",
  "zoi-project",
+ "zoi-resolver",
  "zstd",
  "zync-rs",
 ]

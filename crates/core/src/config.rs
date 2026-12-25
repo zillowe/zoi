@@ -1,12 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
-use serde_yaml::Value;
+use serde_yaml::{Mapping, Value};
 
 use crate::sysroot::apply_sysroot;
 use crate::types::{Config, Registry, RepoConfig};
@@ -192,7 +193,11 @@ fn get_user_config_path() -> Result<PathBuf> {
 }
 
 /// Returns the path to the project-local configuration file.
-fn get_project_config_path() -> Result<PathBuf> {
+///
+/// # Errors
+///
+/// Returns an error if the current directory cannot be determined.
+pub fn get_project_config_path() -> Result<PathBuf> {
     let current_dir = std::env::current_dir()?;
     Ok(apply_sysroot(current_dir.join(".zoi"))
         .join("pkgs")
@@ -204,9 +209,10 @@ fn get_git_root() -> Result<PathBuf> {
     Ok(get_user_data_dir()?.join("pkgs").join("git"))
 }
 
-/// Returns the path to the remote policy cache file.
+/// Where the last verified remote policy is kept. With Zoi's data, not its
+/// cache: clearing the cache must not lift the policy.
 fn get_remote_policy_cache_path() -> PathBuf {
-    crate::utils::get_system_cache_dir().join("policy.cache.yaml")
+    crate::utils::get_system_data_dir().join("policy.cache.yaml")
 }
 
 /// Reads a YAML value from the specified path.
@@ -225,13 +231,209 @@ fn read_yaml_value(path: &Path) -> Result<Value> {
     })
 }
 
+/// `value` without the keys that have no value (`jobs:`), at any depth: such
+/// a key counts as not set.
+fn without_nulls(value: Value) -> Value {
+    match value {
+        Value::Mapping(map) => Value::Mapping(
+            map.into_iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(key, value)| (key, without_nulls(value)))
+                .collect()
+        ),
+        other => other
+    }
+}
+
+/// Reads the configuration file at `path` as written, without the keys that
+/// have no value. A missing or empty file is an empty table.
+fn read_config_value(path: &Path) -> Result<Value> {
+    let value = read_yaml_value(path)
+        .with_context(|| format!("{} is not valid", path.display()))?;
+    match without_nulls(value) {
+        Value::Null => Ok(Value::Mapping(Mapping::new())),
+        value => Ok(value)
+    }
+}
+
+/// The configuration `value`, read from the file at `path`, stands for.
+fn parse_config(path: &Path, value: &Value) -> Result<Config> {
+    serde_yaml::from_value(value.clone()).with_context(|| {
+        format!("{} is not valid (see 'zoi config check')", path.display())
+    })
+}
+
 /// Reads a Zoi configuration from the specified path.
 fn read_config_from_path(path: &Path) -> Result<Config> {
-    if !path.exists() {
-        return Ok(Config::default());
+    parse_config(path, &read_config_value(path)?)
+}
+
+/// The settings a project's `config.yaml` may not have: where packages come
+/// from, and which are trusted. The file comes with the project's checkout,
+/// so whoever wrote the project would decide it for the user.
+///
+/// `git_repos` is not one of them: those of a project the user approved are
+/// added to the configured ones.
+pub const PROJECT_IGNORED_KEYS: [&str; 7] = [
+    "registry",
+    "default_registry",
+    "added_registries",
+    "pkg_dirs",
+    "cache_mirrors",
+    "policy",
+    "remote_policy"
+];
+
+/// Whether [`warn_once`] stays silent.
+static WARNINGS_SILENCED: AtomicBool = AtomicBool::new(false);
+
+/// Prints no warnings about the configuration in this process: for commands
+/// the shell runs at every prompt or key press.
+pub fn silence_warnings() {
+    WARNINGS_SILENCED.store(true, Ordering::Relaxed);
+}
+
+/// Prints a warning about the configuration, once per process: the files
+/// are read many times during a run.
+pub(crate) fn warn_once(message: &str) {
+    /// What was printed.
+    static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if WARNINGS_SILENCED.load(Ordering::Relaxed) {
+        return;
     }
-    let content = fs::read_to_string(path)?;
-    serde_yaml::from_str(&content).map_err(Into::into)
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.insert(message.to_string()) {
+        eprintln!("{} {message}", "Warning:".yellow());
+    }
+}
+
+/// Whether the project in the current directory may add the Git repositories
+/// its configuration at `path` lists: the user approved it with this file.
+/// Says so when it may not.
+fn project_git_repos_allowed(path: &Path) -> bool {
+    if crate::project_trust::projects_ignored() {
+        return false;
+    }
+    let root = Path::new(".");
+    let approved = fs::read(path).is_ok_and(|content| {
+        crate::project_trust::is_config_approved(root, &content)
+            .unwrap_or(false)
+    });
+    if !approved {
+        let advice = if root.join("zoi.lua").is_file() {
+            "the project is not approved with this file. Run 'zoi env allow' \
+             if you trust it."
+        } else {
+            "only a project with a zoi.lua can be approved to add them."
+        };
+        warn_once(&format!(
+            "ignoring 'git_repos' in {}: {advice}",
+            path.display()
+        ));
+    }
+    approved
+}
+
+/// The name a Git repository is cloned under: the last part of its `url`.
+#[must_use]
+pub fn git_repo_name(url: &str) -> &str {
+    url.trim_end_matches('/')
+        .split('/')
+        .next_back()
+        .unwrap_or_default()
+        .trim_end_matches(".git")
+}
+
+/// Reads the project's configuration at `path`: as written and parsed, both
+/// without [`PROJECT_IGNORED_KEYS`]. One that is not valid is ignored as a
+/// whole, so a checkout cannot stop Zoi from working.
+fn read_project_config(path: &Path) -> (Value, Config) {
+    let read = || -> Result<(Value, Config)> {
+        let mut value = read_config_value(path)?;
+        if let Value::Mapping(map) = &mut value {
+            for key in PROJECT_IGNORED_KEYS {
+                if map.remove(Value::from(key)).is_some() {
+                    warn_once(&format!(
+                        "ignoring '{key}' in {}: a project cannot choose \
+                         registries, package sources, keys or policy. Set it \
+                         in your own configuration if you trust it.",
+                        path.display()
+                    ));
+                }
+            }
+            if map.contains_key("git_repos") && !project_git_repos_allowed(path)
+            {
+                map.remove("git_repos");
+            }
+        }
+        let config = parse_config(path, &value)?;
+        Ok((value, config))
+    };
+    read().unwrap_or_else(|e| {
+        warn_once(&format!("ignoring the project's configuration: {e:#}"));
+        (Value::Mapping(Mapping::new()), Config::default())
+    })
+}
+
+/// The registries of the project a command was started for (see
+/// [`set_project_registries`]).
+static PROJECT_REGISTRIES: Mutex<Vec<Registry>> = Mutex::new(Vec::new());
+
+/// Makes `registries`, which a project's `zoi.lua` declares, available as
+/// `#handle@repo/name` for the rest of this process.
+///
+/// Only for a project the user approved. They are added after the configured
+/// registries: one whose handle is already in use is left out, and none can
+/// become the default registry.
+pub fn set_project_registries(registries: Vec<Registry>) {
+    *PROJECT_REGISTRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = registries;
+    crate::utils::invalidate_run_caches();
+}
+
+/// Adds the project's registries ([`set_project_registries`]) to `config`,
+/// whose own registries are complete.
+fn add_project_registries(config: &mut Config) {
+    let registries = PROJECT_REGISTRIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for registry in registries {
+        let same_url = config
+            .default_registry
+            .iter()
+            .chain(&config.added_registries)
+            .any(|r| {
+                r.handle == registry.handle
+                    && same_git_url(&r.url, &registry.url)
+            });
+        if same_url {
+            continue;
+        }
+        if config.policy.added_registries_unoverridable {
+            warn_once(&format!(
+                "not using the project's registry '{}': the system's policy \
+                 does not allow adding registries.",
+                registry.handle
+            ));
+        } else if config
+            .default_registry
+            .iter()
+            .chain(&config.added_registries)
+            .any(|r| r.handle == registry.handle)
+        {
+            warn_once(&format!(
+                "not using the project's registry '{}' ({}): another registry \
+                 already has that name.",
+                registry.handle, registry.url
+            ));
+        } else {
+            config.added_registries.push(registry);
+        }
+    }
 }
 
 /// Loads and merges configuration from system, user, and project-local paths.
@@ -244,11 +446,14 @@ fn read_config_from_path(path: &Path) -> Result<Config> {
 ///
 /// Policy Enforcement: If a field is marked as `unoverridable` in the
 /// system-level policy, Zoi will ignore any overrides found in user or project
-/// configs.
+/// configs. A project's configuration never has a say in
+/// [`PROJECT_IGNORED_KEYS`].
 ///
 /// # Errors
 ///
-/// Returns an error if any of the configuration files cannot be read or parsed.
+/// Returns an error if the system's or the user's configuration, or the
+/// cached remote policy, cannot be read or parsed: going on without them
+/// would drop the policy they set.
 ///
 /// The merged configuration is reused for the rest of the run while none of
 /// the files it came from changed (see [`read_config_versioned`]).
@@ -388,23 +593,28 @@ fn inputs_token(
 /// the run cache.
 fn read_config_uncached() -> Result<Config> {
     let system_path = get_system_config_path();
-    let system_val = read_yaml_value(&system_path)?;
-    let user_val = read_yaml_value(&get_user_config_path()?)?;
-    let project_val = read_yaml_value(&get_project_config_path()?)?;
+    let system_val = read_config_value(&system_path)?;
+    let user_path = get_user_config_path()?;
+    let user_val = read_config_value(&user_path)?;
+    let (project_val, project_cfg) =
+        read_project_config(&get_project_config_path()?);
 
-    let mut system_cfg: Config =
-        serde_yaml::from_value(system_val.clone()).unwrap_or_default();
-    let user_cfg: Config =
-        serde_yaml::from_value(user_val.clone()).unwrap_or_default();
-    let project_cfg: Config =
-        serde_yaml::from_value(project_val.clone()).unwrap_or_default();
+    let mut system_cfg = parse_config(&system_path, &system_val)?;
+    let user_cfg = parse_config(&user_path, &user_val)?;
 
     let cache_path = get_remote_policy_cache_path();
-    if cache_path.exists()
-        && let Ok(cache_content) = fs::read_to_string(&cache_path)
-        && let Ok(remote_policy) =
-            serde_yaml::from_str::<crate::types::Policy>(&cache_content)
-    {
+    // Without the setting nothing would update it any more: whoever removes
+    // that also lifts the policy.
+    if system_cfg.remote_policy.is_some() && cache_path.exists() {
+        let remote_policy: crate::types::Policy =
+            serde_yaml::from_value(read_config_value(&cache_path)?)
+                .with_context(|| {
+                    format!(
+                        "the remote policy in {} is not valid; delete it and \
+                         run 'zoi sync' as root to fetch it again",
+                        cache_path.display()
+                    )
+                })?;
         merge_policies(&mut system_cfg.policy, &remote_policy);
     }
 
@@ -427,9 +637,6 @@ fn read_config_uncached() -> Result<Config> {
         merged_cfg
             .added_registries
             .extend(user_cfg.added_registries);
-        merged_cfg
-            .added_registries
-            .extend(project_cfg.added_registries);
     }
     let mut seen_registries = HashSet::new();
     merged_cfg
@@ -439,7 +646,18 @@ fn read_config_uncached() -> Result<Config> {
     merged_cfg.git_repos = system_cfg.git_repos;
     if !system_policy.git_repos_unoverridable {
         merged_cfg.git_repos.extend(user_cfg.git_repos);
-        merged_cfg.git_repos.extend(project_cfg.git_repos);
+        // A project's only join them: none takes a configured one's name.
+        let taken: HashSet<String> = merged_cfg
+            .git_repos
+            .iter()
+            .map(|url| git_repo_name(url).to_string())
+            .collect();
+        merged_cfg.git_repos.extend(
+            project_cfg
+                .git_repos
+                .into_iter()
+                .filter(|url| !taken.contains(git_repo_name(url)))
+        );
     }
     merged_cfg.git_repos.sort();
     merged_cfg.git_repos.dedup();
@@ -452,10 +670,7 @@ fn read_config_uncached() -> Result<Config> {
         .native_package_manager
         .or(user_cfg.native_package_manager)
         .or(system_cfg.native_package_manager);
-    merged_cfg.registry = project_cfg
-        .registry
-        .or(user_cfg.registry)
-        .or(system_cfg.registry);
+    merged_cfg.registry = user_cfg.registry.or(system_cfg.registry);
 
     merged_cfg.remote_policy = system_cfg.remote_policy;
 
@@ -499,11 +714,7 @@ fn read_config_uncached() -> Result<Config> {
         merged_cfg.rollback_enabled = system_cfg.rollback_enabled;
     }
 
-    if project_val.get("default_registry").is_some()
-        && !system_policy.default_registry_unoverridable
-    {
-        merged_cfg.default_registry = project_cfg.default_registry;
-    } else if user_val.get("default_registry").is_some()
+    if user_val.get("default_registry").is_some()
         && !system_policy.default_registry_unoverridable
     {
         merged_cfg.default_registry = user_cfg.default_registry;
@@ -589,15 +800,7 @@ fn read_config_uncached() -> Result<Config> {
             system_cfg.clean_requirements_on_remove;
     }
 
-    if project_val
-        .get("policy")
-        .and_then(|p| p.get("advisory_enforcement_unoverridable"))
-        .is_some()
-        && !system_policy.advisory_enforcement_unoverridable
-    {
-        merged_cfg.policy.advisory_enforcement_unoverridable =
-            project_cfg.policy.advisory_enforcement_unoverridable;
-    } else if user_val
+    if user_val
         .get("policy")
         .and_then(|p| p.get("advisory_enforcement_unoverridable"))
         .is_some()
@@ -617,66 +820,48 @@ fn read_config_uncached() -> Result<Config> {
     merged_cfg.pkg_dirs = system_cfg.pkg_dirs;
     if !system_policy.pkg_dirs_unoverridable {
         merged_cfg.pkg_dirs.extend(user_cfg.pkg_dirs);
-        merged_cfg.pkg_dirs.extend(project_cfg.pkg_dirs);
     }
-    merged_cfg.pkg_dirs.sort();
-    merged_cfg.pkg_dirs.dedup();
+    // In the order they are listed: the first one that has a file is used.
+    let mut seen = HashSet::new();
+    merged_cfg.pkg_dirs.retain(|dir| seen.insert(dir.clone()));
 
     merged_cfg.cache_mirrors = system_cfg.cache_mirrors;
     if !system_policy.cache_mirrors_unoverridable {
         merged_cfg.cache_mirrors.extend(user_cfg.cache_mirrors);
-        merged_cfg.cache_mirrors.extend(project_cfg.cache_mirrors);
     }
-    merged_cfg.cache_mirrors.sort();
-    merged_cfg.cache_mirrors.dedup();
+    let mut seen = HashSet::new();
+    merged_cfg
+        .cache_mirrors
+        .retain(|mirror| seen.insert(mirror.clone()));
 
     if !system_policy.allow_deny_lists_unoverridable {
-        if project_cfg.policy.allowed_licenses.is_some() {
-            merged_cfg.policy.allowed_licenses =
-                project_cfg.policy.allowed_licenses;
-        } else if user_cfg.policy.allowed_licenses.is_some() {
+        if user_cfg.policy.allowed_licenses.is_some() {
             merged_cfg.policy.allowed_licenses =
                 user_cfg.policy.allowed_licenses;
         }
-        if project_cfg.policy.denied_licenses.is_some() {
-            merged_cfg.policy.denied_licenses =
-                project_cfg.policy.denied_licenses;
-        } else if user_cfg.policy.denied_licenses.is_some() {
+        if user_cfg.policy.denied_licenses.is_some() {
             merged_cfg.policy.denied_licenses = user_cfg.policy.denied_licenses;
         }
-        if project_cfg.policy.allowed_packages.is_some() {
-            merged_cfg.policy.allowed_packages =
-                project_cfg.policy.allowed_packages;
-        } else if user_cfg.policy.allowed_packages.is_some() {
+        if user_cfg.policy.allowed_packages.is_some() {
             merged_cfg.policy.allowed_packages =
                 user_cfg.policy.allowed_packages;
         }
-        if project_cfg.policy.denied_packages.is_some() {
-            merged_cfg.policy.denied_packages =
-                project_cfg.policy.denied_packages;
-        } else if user_cfg.policy.denied_packages.is_some() {
+        if user_cfg.policy.denied_packages.is_some() {
             merged_cfg.policy.denied_packages = user_cfg.policy.denied_packages;
         }
-        if project_cfg.policy.allowed_repos.is_some() {
-            merged_cfg.policy.allowed_repos = project_cfg.policy.allowed_repos;
-        } else if user_cfg.policy.allowed_repos.is_some() {
+        if user_cfg.policy.allowed_repos.is_some() {
             merged_cfg.policy.allowed_repos = user_cfg.policy.allowed_repos;
         }
-        if project_cfg.policy.denied_repos.is_some() {
-            merged_cfg.policy.denied_repos = project_cfg.policy.denied_repos;
-        } else if user_cfg.policy.denied_repos.is_some() {
+        if user_cfg.policy.denied_repos.is_some() {
             merged_cfg.policy.denied_repos = user_cfg.policy.denied_repos;
         }
     }
 
-    if !system_policy.signature_enforcement_unoverridable {
-        if project_cfg.policy.signature_enforcement.is_some() {
-            merged_cfg.policy.signature_enforcement =
-                project_cfg.policy.signature_enforcement;
-        } else if user_cfg.policy.signature_enforcement.is_some() {
-            merged_cfg.policy.signature_enforcement =
-                user_cfg.policy.signature_enforcement;
-        }
+    if !system_policy.signature_enforcement_unoverridable
+        && user_cfg.policy.signature_enforcement.is_some()
+    {
+        merged_cfg.policy.signature_enforcement =
+            user_cfg.policy.signature_enforcement;
     }
 
     if let Some(url) = merged_cfg.registry.take()
@@ -735,8 +920,16 @@ fn read_config_uncached() -> Result<Config> {
     } else if let Some(ref mut reg) = merged_cfg.default_registry {
         apply_builtin_authorities(reg);
     }
+    add_project_registries(&mut merged_cfg);
     for reg in &mut merged_cfg.added_registries {
         apply_builtin_authorities(reg);
+    }
+    for reg in merged_cfg
+        .default_registry
+        .iter_mut()
+        .chain(&mut merged_cfg.added_registries)
+    {
+        apply_pinned_keys(reg);
     }
 
     if merged_cfg.package_managers.is_none()
@@ -803,6 +996,13 @@ fn read_config_uncached() -> Result<Config> {
     if system_val.get("snapshots").is_some() {
         merged_cfg.snapshots = system_cfg.snapshots;
     }
+    if system_val.get("snapshots_keep_important").is_some() {
+        merged_cfg.snapshots_keep_important =
+            system_cfg.snapshots_keep_important;
+    }
+    if system_val.get("snapshots_min_free").is_some() {
+        merged_cfg.snapshots_min_free = system_cfg.snapshots_min_free;
+    }
 
     if project_val.get("max_delta_steps").is_some()
         && !system_policy.max_delta_steps_unoverridable
@@ -819,21 +1019,55 @@ fn read_config_uncached() -> Result<Config> {
     Ok(merged_cfg)
 }
 
-/// Writes the user-specific configuration to disk.
+/// Writes what `config` changes about the user's configuration file.
+///
+/// Settings that are as the file has them are not written: one the user
+/// never set would otherwise appear with its default value and override the
+/// system's. Settings this Zoi does not know stay. To write a value that is
+/// the default, use [`crate::config_settings::change`].
 ///
 /// # Errors
 ///
-/// Returns an error if the configuration directory cannot be created or the
-/// file cannot be written.
+/// Returns an error if the file there is not valid, the configuration
+/// directory cannot be created or the file cannot be written.
 pub fn write_user_config(config: &Config) -> Result<()> {
-    let config_path = get_user_config_path()?;
-    let parent_dir = config_path
-        .parent()
-        .ok_or_else(|| anyhow!("Invalid config path"))?;
-    fs::create_dir_all(parent_dir)?;
-    let content = serde_yaml::to_string(config)?;
-    fs::write(config_path, content)?;
-    crate::utils::invalidate_run_caches();
+    /// `config`'s settings, by key.
+    fn settings(config: &Config) -> Result<Mapping> {
+        match without_nulls(serde_yaml::to_value(config)?) {
+            Value::Mapping(map) => Ok(map),
+            _ => Err(anyhow!("the configuration is not a list of settings"))
+        }
+    }
+    let path = get_user_config_path()?;
+    let before = settings(&read_config_from_path(&path)?)?;
+    let after = settings(config)?;
+    let mut map = crate::config_settings::read(&path)?;
+    let mut changed = false;
+    let nothing = Value::Null;
+    let removed = before
+        .keys()
+        .filter(|key| !after.contains_key(*key))
+        .map(|key| (key, &nothing));
+    for (key, value) in after.iter().chain(removed) {
+        if before.get(key) == Some(value) {
+            continue;
+        }
+        changed = true;
+        let empty = match value {
+            Value::Null => true,
+            Value::Sequence(items) => items.is_empty(),
+            Value::Mapping(items) => items.is_empty(),
+            _ => false
+        };
+        if empty {
+            map.remove(key);
+        } else {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    if changed {
+        crate::config_settings::write(&path, map)?;
+    }
     Ok(())
 }
 
@@ -1154,6 +1388,7 @@ pub fn list_git_repos() -> Result<Vec<String>> {
 ///
 /// Returns an error if the repository is not found or cannot be removed.
 pub fn remove_git_repo(repo_name: &str) -> Result<()> {
+    crate::utils::validate_path_component(repo_name)?;
     let git_root = get_git_root()?;
     let target = git_root.join(repo_name);
     if !target.exists() {
@@ -1372,6 +1607,66 @@ pub fn add_resolved_registry(registry: Registry) -> Result<()> {
     write_user_config(&config)
 }
 
+/// What is appended to a registry's handle for the file with its pinned
+/// keys ([`write_pinned_keys`]).
+const PINNED_KEYS_SUFFIX: &str = ".keys.yaml";
+
+/// The signing keys a sync pinned for a registry the user's configuration
+/// does not have.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PinnedKeys {
+    /// The registry they are for.
+    url: String,
+    /// Their fingerprints.
+    signing_keys: Vec<String>
+}
+
+/// Remembers `registry`'s signing keys next to its copy in `db_root`, for a
+/// registry the user's configuration does not have (the system's has it):
+/// [`read_config`] gives them back to it. Does nothing when it has none.
+///
+/// # Errors
+///
+/// Returns an error if its handle is not a safe file name or the file cannot
+/// be written.
+pub fn write_pinned_keys(db_root: &Path, registry: &Registry) -> Result<()> {
+    let Some(signing_keys) = registry.signing_keys.clone() else {
+        return Ok(());
+    };
+    crate::utils::validate_registry_handle(&registry.handle)?;
+    let pinned = PinnedKeys {
+        url: registry.url.clone(),
+        signing_keys
+    };
+    // Whole or not at all: a damaged file would pin nothing.
+    crate::atomic::write(
+        &db_root.join(format!("{}{PINNED_KEYS_SUFFIX}", registry.handle)),
+        serde_yaml::to_string(&pinned)?,
+        0o644
+    )
+}
+
+/// Gives `registry` the keys an earlier sync pinned for it
+/// ([`write_pinned_keys`]) when the configuration names no keys for it. They
+/// are looked for where a global sync writes, never in a project's database.
+fn apply_pinned_keys(registry: &mut Registry) {
+    if registry.authorities.is_some()
+        || registry.signing_keys.is_some()
+        || crate::utils::validate_registry_handle(&registry.handle).is_err()
+    {
+        return;
+    }
+    let system = crate::utils::get_db_base_dir(crate::types::Scope::System);
+    let roots = [get_db_root().ok(), system.ok()];
+    registry.signing_keys = roots.iter().flatten().find_map(|root| {
+        let path =
+            root.join(format!("{}{PINNED_KEYS_SUFFIX}", registry.handle));
+        let pinned: PinnedKeys =
+            serde_yaml::from_str(&fs::read_to_string(path).ok()?).ok()?;
+        same_git_url(&pinned.url, &registry.url).then_some(pinned.signing_keys)
+    });
+}
+
 /// Validates a registry and appends it to `config`, rejecting duplicates.
 ///
 /// A registry is a duplicate if either its URL or its handle is already
@@ -1391,6 +1686,21 @@ fn push_added_registry(
     // anything that could escape it. An empty handle is filled in on sync.
     if !registry.handle.is_empty() {
         crate::utils::validate_registry_handle(&registry.handle)?;
+    }
+
+    // Two registries with one handle would be synced into one directory.
+    if !registry.handle.is_empty()
+        && let Some(default) = read_config()
+            .ok()
+            .and_then(|merged| merged.default_registry)
+        && default.handle.eq_ignore_ascii_case(&registry.handle)
+        && !same_git_url(&default.url, &registry.url)
+    {
+        return Err(anyhow!(
+            "The default registry ({}) is already called '{}'.",
+            default.url,
+            default.handle
+        ));
     }
 
     if config
@@ -1437,7 +1747,13 @@ pub fn remove_added_registry(handle_or_url: &str) -> Result<()> {
             if crate::utils::validate_registry_handle(&removed_registry.handle)
                 .is_ok()
             {
-                for suffix in [".db", ".db-wal", ".db-shm", ".db-journal"] {
+                for suffix in [
+                    ".db",
+                    ".db-wal",
+                    ".db-shm",
+                    ".db-journal",
+                    PINNED_KEYS_SUFFIX
+                ] {
                     let _ =
                         fs::remove_file(db_root.join(format!(
                             "{}{suffix}",
@@ -1487,6 +1803,20 @@ pub fn read_user_config() -> Result<Config> {
     read_config_from_path(&get_user_config_path()?)
 }
 
+/// The registries the system or the user configured, without those a project
+/// adds ([`set_project_registries`]).
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be read or parsed.
+pub fn configured_registries() -> Result<Vec<Registry>> {
+    let mut registries =
+        read_config_from_path(&get_system_config_path())?.added_registries;
+    registries.extend(read_user_config()?.added_registries);
+    registries.extend(read_config()?.default_registry);
+    Ok(registries)
+}
+
 /// Updates the global package versions in the user-specific configuration.
 ///
 /// # Errors
@@ -1511,10 +1841,18 @@ pub fn update_global_versions<S: ::std::hash::BuildHasher>(
 ///
 /// Returns an error if:
 /// - The configuration cannot be read.
-/// - The system is in offline mode and a sync is required.
-/// - The remote policy or its signature cannot be downloaded.
-/// - The signature verification fails.
+/// - The remote policy or its signature cannot be downloaded and no copy of it
+///   was verified before. With such a copy, which stays in force, that is only
+///   a warning.
+/// - The signature verification fails, or the policy is not valid.
 pub fn sync_remote_policy() -> Result<()> {
+    /// Fetches `url`.
+    fn fetch(url: &str) -> Result<Vec<u8>> {
+        let client = crate::utils::get_http_client()?;
+        let response = client.get(url).send()?.error_for_status()?;
+        Ok(response.bytes()?.to_vec())
+    }
+
     let config = read_config()?;
     let Some(remote_cfg) = &config.remote_policy else {
         return Ok(());
@@ -1522,14 +1860,27 @@ pub fn sync_remote_policy() -> Result<()> {
 
     println!("{} Syncing remote security policy...", "::".bold().blue());
 
-    if crate::offline::is_offline() {
-        return Err(anyhow!("Cannot sync remote policy in offline mode."));
-    }
-
-    let client = crate::utils::get_http_client()?;
-
-    let policy_content = client.get(&remote_cfg.url).send()?.text()?;
-    let sig_content = client.get(&remote_cfg.signature_url).send()?.bytes()?;
+    let cache_path = get_remote_policy_cache_path();
+    let fetched = if crate::offline::is_offline() {
+        Err(anyhow!("Zoi is in offline mode"))
+    } else {
+        fetch(&remote_cfg.url)
+            .and_then(|policy| Ok((policy, fetch(&remote_cfg.signature_url)?)))
+    };
+    let (policy_content, sig_content) = match fetched {
+        Ok(fetched) => fetched,
+        Err(e) if cache_path.exists() => {
+            eprintln!(
+                "{} could not fetch the remote policy, so the one fetched \
+                 before stays in force: {e:#}",
+                "Warning:".yellow()
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(e.context("could not fetch the remote policy"));
+        }
+    };
 
     let trusted_certs =
         crate::pgp::get_certs_by_name_or_fingerprint(&remote_cfg.trusted_keys)?;
@@ -1545,13 +1896,33 @@ pub fn sync_remote_policy() -> Result<()> {
         &temp_policy_path,
         &temp_sig_path,
         trusted_certs
-    )?;
+    )
+    .context("the remote policy's signature could not be verified")?;
+    // Zoi refuses to run with a policy it cannot read, so such a one must
+    // not replace the one in force.
+    parse_policy(&policy_content).context("the remote policy is not valid")?;
 
-    let cache_path = get_remote_policy_cache_path();
-    if let Some(parent) = cache_path.parent() {
-        fs::create_dir_all(parent)?;
+    if fs::read(&cache_path).is_ok_and(|old| old == policy_content) {
+        println!("{}", "Remote policy is up to date.".green());
+        return Ok(());
     }
-    fs::write(cache_path, policy_content)?;
+    if let Err(e) = crate::atomic::write(&cache_path, &policy_content, 0o644) {
+        // Everyone can sync, but the policy is the whole system's.
+        let not_allowed = e.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+        });
+        if not_allowed {
+            eprintln!(
+                "{} the remote policy has changed, but only root can store \
+                 it: run 'sudo zoi sync'.",
+                "Warning:".yellow()
+            );
+            return Ok(());
+        }
+        return Err(e);
+    }
     crate::utils::invalidate_run_caches();
 
     println!(
@@ -1559,6 +1930,14 @@ pub fn sync_remote_policy() -> Result<()> {
         "Remote policy verified and cached successfully.".green()
     );
     Ok(())
+}
+
+/// Reads a remote policy file's content.
+fn parse_policy(content: &[u8]) -> Result<crate::types::Policy> {
+    match without_nulls(serde_yaml::from_slice(content)?) {
+        Value::Null => Ok(crate::types::Policy::default()),
+        value => Ok(serde_yaml::from_value(value)?)
+    }
 }
 
 /// Merges a remote security policy into the local machine policy.

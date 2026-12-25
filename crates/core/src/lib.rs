@@ -21,6 +21,8 @@ pub mod autodeps;
 pub mod builtin;
 /// Cache management for archives and package definitions.
 pub mod cache;
+/// File capabilities, as recipes name them and the kernel keeps them.
+pub mod capabilities;
 /// Configuration management and policy enforcement.
 pub mod config;
 pub mod config_settings;
@@ -40,12 +42,19 @@ pub mod hash;
 pub mod lock;
 /// Offline mode support and utilities.
 pub mod offline;
+/// Files an install may overwrite although they are not its own.
+pub mod overwrite;
 /// PGP signature verification.
 pub mod pgp;
 /// Package pinning management.
 pub mod pin;
 /// Package directory management.
 pub mod pkgdir;
+/// Programs that must finish, and being asked to stop.
+pub mod process;
+pub mod progress;
+/// Projects the user approved, and project databases the user synced.
+pub mod project_trust;
 /// Transaction recording and playback.
 pub mod recorder;
 /// `SELinux` labels for installed files.
@@ -57,6 +66,8 @@ pub mod service;
 pub mod source;
 /// Sysroot and installation path management.
 pub mod sysroot;
+/// The log file of a package transaction.
+pub mod transaction_log;
 /// Core types used across the codebase.
 pub mod types;
 /// Package upgrade logic.
