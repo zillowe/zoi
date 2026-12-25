@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext,
-    Window, px, size
+    AnyWindowHandle, AppContext as _, Context, ElementId, Entity,
+    HeadlessAppContext, SharedString, Window, px, size
 };
 use zoi_core::progress::{Code, Phase};
 use zoi_core::types::Scope;
@@ -110,6 +110,24 @@ impl Shots {
         ) + Clone
         + 'static
     ) {
+        self.shot_after(name, width, drive, &[], false);
+    }
+
+    /// [`Self::shot`] of the page after pressing `presses` (a list, and which
+    /// of its items) on it, one after the other, and at its `end` if so.
+    fn shot_after(
+        &mut self,
+        name: &str,
+        width: f32,
+        drive: impl Fn(
+            &mut SoftwareCenter,
+            &mut Window,
+            &mut Context<SoftwareCenter>
+        ) + Clone
+        + 'static,
+        presses: &[(&'static str, &'static str)],
+        end: bool
+    ) {
         for (theme, appearance) in [
             ("dark", Appearance::Dark),
             ("light", Appearance::Light),
@@ -165,8 +183,26 @@ impl Shots {
                     view.update(cx, |center, cx| drive(center, window, cx));
                 })
                 .expect("the window updates");
+            for (list, item) in presses {
+                self.cx
+                    .update_window(handle, |_, window, cx| {
+                        // What is pressed must be in sight.
+                        view.read(cx).scroll.scroll_to_bottom();
+                        window.render_frame(cx);
+                        window.render_frame(cx);
+                        let list = ElementId::from(*list);
+                        window.click((list, SharedString::from(*item)), cx);
+                    })
+                    .expect("the window is pressed");
+                self.cx.run_until_parked();
+            }
             // Pictures are read after the frame that first shows them.
             for _ in 0..5 {
+                if end {
+                    view.update(&mut self.cx, |center, _| {
+                        center.scroll.scroll_to_bottom();
+                    });
+                }
                 self.cx
                     .update_window(handle, |_, window, cx| {
                         window.render_frame(cx);
@@ -198,6 +234,8 @@ fn context() -> HeadlessAppContext {
     );
     cx.update(|cx| {
         theme::install(napled::ThemeMode::Dark, cx);
+        // What opens is there at once.
+        cx.set_reduce_motion(true);
     });
     cx
 }
@@ -390,6 +428,21 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     });
     shots.shot("02c-details-tool", wide, |c, _, cx| {
         c.go(View::Details("#zoidberg@main/btop".to_string()), cx);
+    });
+    let btop = |c: &mut SoftwareCenter,
+                _: &mut Window,
+                cx: &mut Context<SoftwareCenter>| {
+        c.go(View::Details("#zoidberg@main/btop".to_string()), cx);
+    };
+    let parts = "more-user-main/btop";
+    let first = [(parts, "1"), (parts, "0")];
+    shots.shot_after("02d-details-versions", wide, btop, &first, true);
+    let files = [(parts, "4"), (parts, "3"), (parts, "2")];
+    shots.shot_after("02e-details-files", wide, btop, &files, true);
+    shots.shot("02f-details-twice", wide, |c, _, cx| {
+        testing::install_twice(c);
+        c.go(View::Details("#zoidberg@main/btop".to_string()), cx);
+        c.scroll.scroll_to_bottom();
     });
     shots.shot("03-apps", wide, |c, window, cx| {
         c.go_top(View::Browse(Kind::App), window, cx);

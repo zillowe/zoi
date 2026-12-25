@@ -105,6 +105,8 @@ impl Opened {
 fn open(cx: &mut TestAppContext) -> Opened {
     cx.update(|cx| {
         theme::install(ThemeMode::Dark, cx);
+        // What opens is there at once.
+        cx.set_reduce_motion(true);
     });
     let mut built = None;
     let window = cx.open_window(size(px(1180.), px(1400.)), |window, cx| {
@@ -876,25 +878,146 @@ fn changes_that_failed_are_applied_as_they_are_now(cx: &mut TestAppContext) {
     );
 }
 
-#[gpui_kit::test]
-fn a_held_version_can_only_be_let_go(cx: &mut TestAppContext) {
+/// Opens the page of btop, which the user has installed, with `parts` of it
+/// open.
+fn btop(cx: &mut TestAppContext, parts: &[&'static str]) -> Opened {
     let opened = open(cx);
     opened.update(cx, |c, _, cx| {
         c.go(View::Details(source("main/btop")), cx);
     });
-    let has = |cx: &mut TestAppContext, id: &'static str| {
-        opened.window(cx, |window, _| window.try_find(id).is_some())
-    };
-    assert!(has(cx, "hold") && !has(cx, "release"));
+    for part in parts {
+        opened.click(cx, tab("more-user-main/btop", part));
+    }
+    opened
+}
+
+/// The arguments of the command being done.
+fn arguments(opened: &Opened, cx: &mut TestAppContext) -> Vec<String> {
+    task(opened, cx).map(|task| task.args).unwrap_or_default()
+}
+
+#[gpui_kit::test]
+fn a_version_is_held_and_let_go(cx: &mut TestAppContext) {
+    let opened = btop(cx, &[]);
+    opened.click(cx, "hold-user");
+    assert_eq!(
+        arguments(&opened, cx),
+        ["pin", &source("main/btop"), "1.4.5-1"]
+    );
     opened.update(cx, |c, _, cx| {
+        c.finish(Ok(Vec::new()), cx);
         c.reads.held.mine.push(PinnedPackage {
             source: "btop".to_string(),
             version: "1.4.5".to_string(),
             kind: LockKind::Keep
         });
-        cx.notify();
     });
-    assert!(!has(cx, "hold") && has(cx, "release"));
+    opened.click(cx, "hold-user");
+    assert_eq!(arguments(&opened, cx), ["unpin", &source("main/btop")]);
+}
+
+#[gpui_kit::test]
+fn an_older_version_is_gone_back_to(cx: &mut TestAppContext) {
+    let opened = btop(cx, &["0"]);
+    opened.click(cx, "back-to-user-1");
+    let dialog = opened.read(cx, |c| c.dialog.clone());
+    assert!(
+        matches!(&dialog, Some(Dialog::Confirm { text, .. })
+            if text.contains("ZSA-2026-3")),
+        "its problems are told: {dialog:?}"
+    );
+    opened.click(cx, "cancel");
+    opened.click(cx, "back-to-user-0");
+    opened.click(cx, "confirm");
+    assert_eq!(
+        arguments(&opened, cx),
+        ["downgrade", &source("main/btop"), "1.4.4-2"]
+    );
+    assert!(opened.read(cx, |c| c.is_busy(&source("main/btop"))));
+}
+
+#[gpui_kit::test]
+fn a_package_s_parts_lead_on(cx: &mut TestAppContext) {
+    let opened = btop(cx, &["1"]);
+    opened.click(cx, "mark-user");
+    assert_eq!(
+        arguments(&opened, cx),
+        ["mark", "--as-dependency", &source("main/btop")]
+    );
+    opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+
+    opened.click(cx, "needed-by-user-0");
+    assert_eq!(opened.view(cx), View::Details(source("main/kate")));
+    opened.click(cx, "back");
+    opened.click(cx, tab("more-user-main/btop", "3"));
+    opened.click(cx, "to-services-user");
+    assert_eq!(
+        opened.view(cx),
+        View::Maintenance(maintenance::Tab::Services)
+    );
+}
+
+#[gpui_kit::test]
+fn files_are_checked_and_mended(cx: &mut TestAppContext) {
+    let opened = btop(cx, &["2"]);
+    opened.click(cx, "all-files-user");
+    assert!(matches!(
+        opened.read(cx, |c| c.dialog.clone()),
+        Some(Dialog::Output { log, .. }) if log.len() == 60
+    ));
+    opened.click(cx, "close");
+    opened.click(cx, "check-files-user");
+    let check = task(&opened, cx).expect("a check");
+    assert_eq!(check.purpose, Purpose::Check);
+    assert!(check.args.contains(&"@main/btop".to_string()));
+    let report = r#"[{"scope":"user","files":[
+        {"path":"${usrroot}/usr/bin/btop","status":"missing"}]}]"#;
+    opened.update(cx, |c, _, cx| {
+        c.finish(Ok(vec![report.to_string()]), cx);
+    });
+    let dialog = opened.read(cx, |c| c.dialog.clone());
+    assert!(
+        matches!(&dialog, Some(Dialog::Output { log, .. })
+            if log.iter().any(|l| l == "Missing: /usr/bin/btop")),
+        "{dialog:?}"
+    );
+    opened.click(cx, "close");
+    opened.click(cx, "again-user");
+    opened.click(cx, "confirm");
+    let again = format!("{}@1.4.5-1", source("main/btop"));
+    assert_eq!(
+        arguments(&opened, cx),
+        ["install", "--scope", "user", "--force", &again]
+    );
+}
+
+#[gpui_kit::test]
+fn two_copies_are_looked_after_apart(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        testing::install_twice(c);
+        c.go(View::Details(source("main/btop")), cx);
+    });
+    // The versions and why it is here.
+    for part in ["1", "0"] {
+        opened.click(cx, tab("more-system-main/btop", part));
+    }
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("remove").is_none());
+        // Zoi would have to be told which one is meant.
+        assert!(window.try_find("back-to-system-0").is_none());
+        assert!(window.try_find("mark-system").is_none());
+    });
+    opened.click(cx, "remove-system");
+    opened.click(cx, "confirm");
+    assert_eq!(
+        opened.actions(cx),
+        vec![Action::Remove {
+            source: source("main/btop"),
+            scope: Scope::System,
+            declare: false
+        }]
+    );
 }
 
 #[gpui_kit::test]

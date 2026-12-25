@@ -22,6 +22,14 @@ Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.
 
+The page of an installed package holds its version, so that updates leave it
+alone, and goes back to an older one that is still on the computer, telling
+which of them have known security problems. It also shows what the package
+needs and what needs it, its files and whether they are as they were
+installed, its services and its commands. A package installed both for the user
+and for everyone has all of that twice; Zoi goes back to an older version only
+where a package is installed once.
+
 Maintenance has a tab for each thing to look after: Health checks Zoi and what
 is installed, Space deletes what is not needed, and Services shows what runs in
 the background and which of several commands is used. Snapshots is there where

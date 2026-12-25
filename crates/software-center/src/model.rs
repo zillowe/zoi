@@ -358,6 +358,8 @@ pub enum Purpose {
     Change,
     /// It is shown.
     Show,
+    /// It tells whether files are as they were installed.
+    Check,
     /// It is what `system.lua` declares.
     Unlock,
     /// Nothing, but the changes to this are done then.
@@ -398,6 +400,26 @@ impl Task {
     }
 }
 
+impl Task {
+    /// The package it puts another build of in place, if that is what it
+    /// does: it changes nothing but packages, as an update does.
+    #[must_use]
+    pub fn replaces(&self) -> Option<&str> {
+        let command = self.args.first()?;
+        if !matches!(command.as_str(), "downgrade" | "rollback" | "install") {
+            return None;
+        }
+        let source = self.args.iter().find(|arg| arg.starts_with('#'))?;
+        // `#registry@repo/name@version`
+        let name = source.rfind('/')?;
+        let end = source
+            .get(name..)?
+            .find('@')
+            .map_or(source.len(), |at| name + at);
+        source.get(..end)
+    }
+}
+
 impl Action {
     /// Whether it changes nothing: what Zoi prints is what it is for.
     #[must_use]
@@ -405,7 +427,7 @@ impl Action {
         matches!(
             self,
             Self::Run(Task {
-                purpose: Purpose::Show | Purpose::Unlock,
+                purpose: Purpose::Show | Purpose::Check | Purpose::Unlock,
                 ..
             })
         )
@@ -549,6 +571,17 @@ pub fn scope_name(scope: Scope) -> &'static str {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_build_of_a_package_is_told_apart() {
+        let task =
+            |args: &[&str]| Task::new("", args, Scope::User, Purpose::Change);
+        let gcc = "#zoidberg@core/gcc:libs";
+        let again = format!("{gcc}@15.2-1");
+        assert_eq!(task(&["install", "--force", &again]).replaces(), Some(gcc));
+        assert_eq!(task(&["downgrade", gcc, "1.0-1"]).replaces(), Some(gcc));
+        assert_eq!(task(&["pin", gcc]).replaces(), None);
+    }
 
     #[test]
     fn a_copied_command_is_the_same_command_in_a_shell() {

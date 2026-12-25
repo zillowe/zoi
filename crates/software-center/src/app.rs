@@ -22,6 +22,7 @@ use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
 use crate::failure::{Around, Failure, Step, Tried};
 use crate::form::{self, Drafts, Field, Takes, Target};
+use crate::inside::{self, Inside};
 use crate::machine::{self, Personal};
 use crate::model::{
     Action, Category, Change, Choices, Kind, Purpose, Software, Task, Update
@@ -333,6 +334,10 @@ pub struct SoftwareCenter {
     pub personal: Personal,
     /// What else the pages show.
     pub reads: Reads,
+    /// What the installed package whose page was opened last is made of.
+    pub inside: Option<(String, Load<Inside>)>,
+    /// How often that was read: only the last counts.
+    opened: usize,
     /// What `system.lua` declares, once the administrator let it be read.
     pub machine: Option<Value>,
     /// Changes to the files not carried out yet.
@@ -412,6 +417,8 @@ impl SoftwareCenter {
             wanted: None,
             personal: Personal::default(),
             reads: Reads::default(),
+            inside: None,
+            opened: 0,
             machine: None,
             drafts: Drafts::default(),
             for_everyone: false,
@@ -578,6 +585,7 @@ impl SoftwareCenter {
                         }
                     }
                 }
+                this.look_inside(cx);
                 // Not before: the packages can be shown without them.
                 this.fetch_catalogues(cx);
                 cx.notify();
@@ -723,7 +731,43 @@ impl SoftwareCenter {
         if self.view == View::Settings {
             self.look_at_timer(cx);
         }
+        self.look_inside(cx);
         cx.notify();
+    }
+
+    /// Reads what the package is made of whose page is open, keeping what is
+    /// shown of it until that is here.
+    fn look_inside(&mut self, cx: &mut Context<Self>) {
+        let View::Details(source) = &self.view else {
+            return;
+        };
+        let Some(software) =
+            self.software(source).filter(|_| self.options.live)
+        else {
+            return;
+        };
+        let source = source.clone();
+        let installed = software.installed.clone();
+        if self.inside.as_ref().is_none_or(|(of, _)| *of != source) {
+            self.inside = Some((source.clone(), Load::Loading));
+        }
+        self.opened += 1;
+        let opened = self.opened;
+        cx.spawn(async move |this, cx| {
+            let of = source.clone();
+            let read = cx
+                .background_spawn(
+                    async move { inside::read(&source, &installed) }
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.opened == opened {
+                    this.inside = Some((of, Load::Ready(read)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Empties the search field.
@@ -985,6 +1029,9 @@ impl SoftwareCenter {
                 source: Some(source),
                 ..
             } => self.belongs_to(source, wanted),
+            Action::Run(task) => task
+                .replaces()
+                .is_some_and(|source| self.belongs_to(source, wanted)),
             _ => false
         })
     }
@@ -1369,6 +1416,10 @@ impl SoftwareCenter {
                 Purpose::Show => self.over(Dialog::Output {
                     title: task.title,
                     log: if printed.is_empty() { job.log } else { printed }
+                }),
+                Purpose::Check => self.over(Dialog::Output {
+                    title: task.title,
+                    log: inside::checked(&printed)
                 }),
                 Purpose::Unlock => {
                     let text = printed.join("\n");

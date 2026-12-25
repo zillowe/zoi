@@ -1,5 +1,7 @@
 //! The page of one piece of software.
 
+mod installed;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::text::markdown;
 use gpui_kit::prelude::*;
@@ -9,7 +11,6 @@ use gpui_kit::{
     Window, div, img, px
 };
 use napled::Size;
-use zoi_core::pin::PinnedPackage;
 use zoi_core::types::Scope;
 use zoi_core::utils::shell_quote;
 
@@ -53,6 +54,16 @@ fn recipe_url(registry: &str, software: &Software) -> Option<String> {
     }
 }
 
+/// Showing what the package `source` needs, and what that needs.
+fn tree(title: &str, source: &str) -> Task {
+    Task::new(
+        format!("What {title} needs"),
+        &["tree", source],
+        Scope::User,
+        Purpose::Show
+    )
+}
+
 impl SoftwareCenter {
     /// The buttons beside the name.
     fn render_actions(
@@ -89,12 +100,11 @@ impl SoftwareCenter {
                 .into_any_element();
         };
         let scope = copy.scope;
-        let title = software.title.clone();
         let everyone = scope == Scope::System;
         let update =
             self.update_of(&source).map(|u| (u.source.clone(), u.scope));
         let outdated = update.is_some();
-        let removed = source.clone();
+        let removed = software.clone();
         column()
             .items_end()
             .gap(px(7.))
@@ -125,37 +135,23 @@ impl SoftwareCenter {
                             })
                         ))
                     })
-                    .child(button("remove", "Remove", Look::Danger).on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            let who = if everyone {
-                                "It is removed for everyone on this PC. "
-                            } else {
-                                ""
-                            };
-                            this.open_dialog(
-                                Dialog::Confirm {
-                                    title: format!("Remove {title}?"),
-                                    text: format!(
-                                        "{who}Packages nothing else needs go \
-                                         with it. Your own files stay, and \
-                                         History can bring it back."
-                                    ),
-                                    yes: "Remove".to_string(),
-                                    action: Action::Remove {
-                                        source: removed.clone(),
-                                        scope,
-                                        declare: this
-                                            .declares(&removed, scope, true)
-                                    }
-                                },
-                                window,
-                                cx
-                            );
-                        })
-                    ))
+                    // With two copies each has a button of its own.
+                    .when(software.installed.len() == 1, |r| {
+                        r.child(
+                            button("remove", "Remove", Look::Danger).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.ask_to_remove(
+                                        &removed, scope, window, cx
+                                    );
+                                })
+                            )
+                        )
+                    })
             )
             .child(text(
-                if everyone {
+                if software.installed.len() > 1 {
+                    "Installed for you and for everyone"
+                } else if everyone {
                     "Installed for everyone"
                 } else {
                     "Installed for you"
@@ -164,6 +160,42 @@ impl SoftwareCenter {
                 theme::muted_foreground()
             ))
             .into_any_element()
+    }
+
+    /// Asks whether the copy of `software` in `scope` is to go.
+    fn ask_to_remove(
+        &mut self,
+        software: &Software,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let who = if scope == Scope::System {
+            "It is removed for everyone on this PC. "
+        } else if software.installed.len() > 1 {
+            "The one for everyone on this PC stays. "
+        } else {
+            ""
+        };
+        let source = software.source.clone();
+        let declare = self.declares(&source, scope, true);
+        self.open_dialog(
+            Dialog::Confirm {
+                title: format!("Remove {}?", software.title),
+                text: format!(
+                    "{who}Packages nothing else needs go with it. Your own \
+                     files stay, and History can bring it back."
+                ),
+                yes: "Remove".to_string(),
+                action: Action::Remove {
+                    source,
+                    scope,
+                    declare
+                }
+            },
+            window,
+            cx
+        );
     }
 
     /// The name, the icon and the buttons.
@@ -370,9 +402,6 @@ impl SoftwareCenter {
         if let Some(bytes) = software.installed_size {
             facts.push(Self::fact("Size on disk", plain(size(bytes))));
         }
-        if let Some((pin, _)) = self.held(software) {
-            facts.push(Self::fact("Updates", plain(pin.describe())));
-        }
         facts.push(Self::fact("License", plain(license(&software.license))));
         facts.push(Self::fact("Package", plain(software.short_source())));
         if let Some(url) = software.website.clone() {
@@ -398,7 +427,7 @@ impl SoftwareCenter {
             .flex_shrink_0()
             .children(facts)
             .children(self.try_note(software))
-            .child(self.render_more(software, cx))
+            .children(Self::needs_link(software, cx))
             .into_any_element()
     }
 
@@ -425,123 +454,28 @@ impl SoftwareCenter {
         )
     }
 
-    /// What holds the version of `software`, and who lets it go.
-    fn held(&self, software: &Software) -> Option<(&PinnedPackage, Scope)> {
-        software
-            .installed
-            .iter()
-            .find_map(|copy| self.reads.held.of(&software.name, copy.scope))
-    }
-
-    /// What else Zoi can say about `software`, and do with it.
-    fn render_more(
-        &self,
+    /// A link to what it would bring with it; what is installed has a part
+    /// about that.
+    fn needs_link(
         software: &Software,
         cx: &mut Context<Self>
-    ) -> AnyElement {
-        let source = software.source.as_str();
-        let title = &software.title;
-        let show = |id: &'static str, label: &'static str, args: &[&str]| {
-            (
-                id,
-                label,
-                None,
-                Task::new(
-                    format!("{title}: {}", label.to_lowercase()),
-                    args,
-                    Scope::User,
-                    Purpose::Show
-                )
-            )
-        };
-        let mut more = vec![show("tree", "What it needs", &["tree", source])];
-        if let Some(copy) = software.installed.first() {
-            let change = |id: &'static str,
-                          label: &'static str,
-                          about: &str,
-                          args: &[&str],
-                          scope: Scope| {
-                (
-                    id,
-                    label,
-                    Some(about.to_string()),
-                    Task::new(
-                        format!("{title}: {}", label.to_lowercase()),
-                        args,
-                        scope,
-                        Purpose::Change
-                    )
-                )
-            };
-            more.extend([
-                show("files", "Its files", &["files", source]),
-                show("why", "Why it is installed", &["why", source]),
-                match self.held(software) {
-                    None => change(
-                        "hold",
-                        "Hold this version",
-                        "Updates leave it as it is until you let it go again.",
-                        &["pin", source],
-                        copy.scope
-                    ),
-                    Some((pin, scope)) => change(
-                        "release",
-                        "Let it update again",
-                        &format!("It is {} now.", pin.describe()),
-                        &["unpin", source],
-                        scope
-                    )
-                },
-                change(
-                    "previous",
-                    "Go back a version",
-                    "The version installed before this one comes back, if Zoi \
-                     still has it.",
-                    &["rollback", source],
-                    copy.scope
-                )
-            ]);
-            if !copy.direct {
-                more.push(change(
-                    "keep",
-                    "Keep it",
-                    "It came with something else. Kept, it stays when that is \
-                     removed.",
-                    &["mark", "--as-explicit", source],
-                    copy.scope
-                ));
-            }
+    ) -> Option<AnyElement> {
+        if software.is_installed() {
+            return None;
         }
-        let links: Vec<_> = more
-            .into_iter()
-            .map(|(id, label, about, task)| {
-                let name = title.clone();
-                link(id, label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let action = Action::Run(task.clone());
-                        match &about {
-                            None => this.start(action, cx),
-                            Some(about) => this.open_dialog(
-                                Dialog::Confirm {
-                                    title: format!("{name}: {label}?"),
-                                    text: about.clone(),
-                                    yes: label.to_string(),
-                                    action
-                                },
-                                window,
-                                cx
-                            )
-                        }
-                    }))
-                    .test_support()
-            })
-            .collect();
-        column()
-            .items_start()
-            .gap(px(7.))
-            .mt(px(16.))
-            .children(links)
-            .into_any_element()
+        let task = tree(&software.title, &software.source);
+        Some(
+            row()
+                .mt(px(16.))
+                .child(
+                    link("tree", "What it needs")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start(Action::Run(task.clone()), cx);
+                        }))
+                        .test_support()
+                )
+                .into_any_element()
+        )
     }
 
     /// The page of the software `source`.
@@ -624,6 +558,7 @@ impl SoftwareCenter {
                     ))
                     .child(facts)
             )
+            .children(self.render_installed(&software, cx))
             .into_any_element()
     }
 }

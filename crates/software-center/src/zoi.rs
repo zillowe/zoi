@@ -27,8 +27,8 @@ use crate::appstream::{self, Component};
 use crate::asks;
 use crate::launch::is_ready;
 use crate::model::{
-    Action, Category, Change, Choices, Installed, Kind, Launch, Picture, Shot,
-    Software, Task, Update
+    Action, Category, Change, Choices, Installed, Kind, Launch, Picture,
+    Purpose, Shot, Software, Task, Update
 };
 
 /// The most changes shown in the history.
@@ -36,6 +36,10 @@ const MAX_CHANGES: usize = 200;
 
 /// What `zoi audit` exits with when it found something: that is an answer.
 const FOUND: i32 = 3;
+
+/// What `zoi package verify` fails with when files are not as they were
+/// installed: that is an answer too.
+const UNLIKE: &str = "failed verification";
 
 /// A registry software comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1057,6 +1061,8 @@ enum Way {
     Printing,
     /// It prints for people, and ends with [`FOUND`] when it found something.
     Finding,
+    /// It prints for people, and fails when files are not as they were.
+    Checking,
     /// It tells its progress, and cannot be cancelled.
     Telling,
     /// It tells its progress, and a signal cancels it.
@@ -1068,7 +1074,7 @@ enum Way {
 impl Way {
     /// Whether it tells its progress.
     fn tells(self) -> bool {
-        !matches!(self, Self::Printing | Self::Finding)
+        !matches!(self, Self::Printing | Self::Finding | Self::Checking)
     }
 }
 
@@ -1079,6 +1085,15 @@ fn way(action: &Action, platform: Platform) -> Way {
         if args.first().is_some_and(|arg| arg == "audit"))
     {
         return Way::Finding;
+    }
+    if matches!(
+        action,
+        Action::Run(Task {
+            purpose: Purpose::Check,
+            ..
+        })
+    ) {
+        return Way::Checking;
     }
     // Windows has no such option, and the administrator's question on macOS
     // passes nothing on while the command runs.
@@ -1095,6 +1110,13 @@ fn way(action: &Action, platform: Platform) -> Way {
         | Action::Remove { declare: false, .. }
         | Action::Update { .. }
         | Action::Refresh { .. } => {
+            if system {
+                Way::Line
+            } else {
+                Way::Signal
+            }
+        }
+        Action::Run(task) if task.replaces().is_some() => {
             if system {
                 Way::Line
             } else {
@@ -1522,7 +1544,7 @@ fn run_command(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     stopper.set(match way {
-        Way::Printing | Way::Finding | Way::Telling => None,
+        Way::Printing | Way::Finding | Way::Checking | Way::Telling => None,
         Way::Signal => by_signal(&child),
         Way::Line => stdin.take().map(Means::Line)
     });
@@ -1552,8 +1574,12 @@ fn run_command(
     // Once it was waited for, its number can be another program's.
     stopper.set(None);
     let status = child.wait()?;
-    if status.success() || (way == Way::Finding && status.code() == Some(FOUND))
-    {
+    let answered = match way {
+        Way::Finding => status.code() == Some(FOUND),
+        Way::Checking => errors.contains(UNLIKE),
+        _ => false
+    };
+    if status.success() || answered {
         return Ok(printed);
     }
     let code = match end {

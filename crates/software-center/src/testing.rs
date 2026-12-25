@@ -9,6 +9,7 @@ use zoi_core::types::Scope;
 use crate::app::{Load, Options, SoftwareCenter};
 use crate::catalogue::Catalogue;
 use crate::config::Config;
+use crate::inside::{Copy, Inside, Linked, Older};
 use crate::machine::Personal;
 use crate::model::{
     Category, Change, Installed, Kind, Launch, Picture, Shot, Software, Update
@@ -246,6 +247,46 @@ pub fn history() -> Vec<Change> {
     ]
 }
 
+/// What the made-up btop, installed in `scopes`, is made of.
+#[must_use]
+pub fn inside(scopes: &[Scope]) -> Inside {
+    let linked = |source: &str| Linked {
+        name: source.rsplit('/').next().unwrap_or_default().to_string(),
+        source: Some(format!("#{REGISTRY}@{source}"))
+    };
+    let copy = |scope: &Scope| Copy {
+        scope: *scope,
+        parts: vec![format!("#{REGISTRY}@main/btop")],
+        build: "1.4.5-1".to_string(),
+        older: vec![
+            Older {
+                build: "1.4.4-2".to_string(),
+                stored: true,
+                problems: Vec::new()
+            },
+            Older {
+                build: "1.3.2-1".to_string(),
+                stored: false,
+                problems: vec![
+                    "btop 1.3.2 has a known security problem: A long name can \
+                     end it (ZSA-2026-3, low). Fixed in 1.4.0."
+                        .to_string(),
+                ]
+            },
+        ],
+        needs: vec![linked("core/glibc"), linked("core/openssl")],
+        needed_by: vec![linked("main/kate")],
+        files: (0..60)
+            .map(|n| format!("/home/ada/.local/share/btop/themes/{n}.theme"))
+            .collect(),
+        commands: vec!["btop".to_string()],
+        services: vec!["btop-log.service".to_string()]
+    };
+    Inside {
+        copies: scopes.iter().map(copy).collect()
+    }
+}
+
 /// How a window for tests is started: it reads and changes nothing.
 #[must_use]
 pub fn options(config: Config) -> Options {
@@ -278,6 +319,28 @@ pub fn fill(center: &mut SoftwareCenter, pictures: Option<&Path>) {
     center.updates = Load::Ready(updates());
     center.history = Load::Ready(history());
     center.notifies = Some(true);
+    center.inside = Some((
+        format!("#{REGISTRY}@main/btop"),
+        Load::Ready(inside(&[Scope::User]))
+    ));
+}
+
+/// Installs the made-up btop for the user and for everyone.
+pub fn install_twice(center: &mut SoftwareCenter) {
+    let mut all = software(None);
+    let scopes = [Scope::User, Scope::System];
+    let source = format!("#{REGISTRY}@main/btop");
+    for software in all.iter_mut().filter(|s| s.source == source) {
+        software.installed = scopes
+            .map(|scope| Installed {
+                version: "1.4.5-1".to_string(),
+                scope,
+                direct: true
+            })
+            .to_vec();
+    }
+    center.catalogue = Load::Ready(Catalogue::new(all));
+    center.inside = Some((source, Load::Ready(inside(&scopes))));
 }
 
 /// What a made-up `system.lua` declares, as `zoi system show` prints it.

@@ -11,7 +11,9 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::Value;
 use zoi_core::progress::{Event, Phase};
 use zoi_core::types::{Advisory, Severity};
-use zoi_core::version::{FullVersion, version_in_range};
+use zoi_core::version::{
+    FullVersion, split_epoch, split_revision, version_in_range
+};
 
 use crate::model::{Action, Task};
 use crate::zoi::{Cancelled, Said};
@@ -74,6 +76,12 @@ pub fn plan_arguments(action: &Action) -> Option<Vec<String>> {
             declare: false
         },
         Action::Update { .. } => action.clone(),
+        // Installed again.
+        Action::Run(Task { args, .. })
+            if args.first().is_some_and(|arg| arg == "install") =>
+        {
+            action.clone()
+        }
         _ => return None
     };
     let mut args = planned.arguments(true);
@@ -145,13 +153,34 @@ fn packages(plan: &Value) -> Vec<Planned> {
 
 /// The registry, the repository, the name and the sub-package in `source`
 /// (`#zoidberg@core/gcc:libs`).
-fn parts(source: &str) -> Option<(&str, &str, &str, Option<&str>)> {
+#[must_use]
+pub fn parts(source: &str) -> Option<(&str, &str, &str, Option<&str>)> {
     let (registry, path) = source.strip_prefix('#')?.split_once('@')?;
     let (repo, name) = path.rsplit_once('/')?;
     let (name, sub) = name
         .split_once(':')
         .map_or((name, None), |(name, sub)| (name, Some(sub)));
     Some((registry, repo, name, sub))
+}
+
+/// The known security problems of the build `build` (`1.4.5-1`) of the package
+/// `source`, a sentence each.
+#[must_use]
+pub fn known_problems(source: &str, build: &str) -> Vec<String> {
+    let Some((registry, repo, name, sub)) = parts(source) else {
+        return Vec::new();
+    };
+    let (epoch, rest) = split_epoch(build);
+    let (version, revision) = split_revision(rest);
+    let package = Planned {
+        registry: registry.to_string(),
+        repo: repo.to_string(),
+        name: name.to_string(),
+        sub: sub.map(str::to_string),
+        version: version.to_string(),
+        revision: revision.unwrap_or("1").to_string()
+    };
+    package.problems(epoch, &package.advisories())
 }
 
 impl Planned {
@@ -191,14 +220,7 @@ impl Planned {
         let mut lines = Vec::new();
         if problems {
             let epoch = indexed.as_ref().map_or(0, |p| p.epoch);
-            let advisories = zoi_db::get_advisories_for_package_in_repo(
-                &self.registry,
-                Some(&self.repo),
-                &self.name,
-                self.sub.as_deref()
-            )
-            .unwrap_or_default();
-            lines.extend(self.problems(epoch, &advisories));
+            lines.extend(self.problems(epoch, &self.advisories()));
         }
         if notices {
             lines.extend(
@@ -210,6 +232,17 @@ impl Planned {
             );
         }
         lines
+    }
+
+    /// What its registry knows of security problems in any version of it.
+    fn advisories(&self) -> Vec<Advisory> {
+        zoi_db::get_advisories_for_package_in_repo(
+            &self.registry,
+            Some(&self.repo),
+            &self.name,
+            self.sub.as_deref()
+        )
+        .unwrap_or_default()
     }
 
     /// Those of `advisories` that are about this version.

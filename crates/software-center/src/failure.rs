@@ -25,6 +25,7 @@ impl Tried {
                 !(*declare && *scope == Scope::System)
             }
             Action::Update { .. } => true,
+            Action::Run(task) => task.replaces().is_some(),
             _ => false
         }
     }

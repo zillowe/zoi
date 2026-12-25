@@ -14,6 +14,7 @@ pub mod catalogue;
 pub mod config;
 pub mod failure;
 pub mod form;
+pub mod inside;
 pub mod launch;
 pub mod machine;
 pub mod model;
