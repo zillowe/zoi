@@ -279,7 +279,7 @@ const CHECKS: &[Check] = &[
     Check {
         doing: "Checking for ghost dependents",
         good: "No ghost dependents found.",
-        heading: "Broken dependent links (ghost parents)",
+        heading: "Broken dependent links (ghost-dependents)",
         advice: "Run 'zoi doctor --fix ghost-dependents' to prune them.",
         run: || {
             Ok(pkg::doctor::check_ghost_dependents()?
