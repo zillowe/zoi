@@ -952,7 +952,13 @@ fn an_older_version_is_gone_back_to(cx: &mut TestAppContext) {
     opened.click(cx, "confirm");
     assert_eq!(
         arguments(&opened, cx),
-        ["downgrade", &source("main/btop"), "1.4.4-2"]
+        [
+            "downgrade",
+            "--scope",
+            "user",
+            &source("main/btop"),
+            "1.4.4-2"
+        ]
     );
     assert!(opened.read(cx, |c| c.is_busy(&source("main/btop"))));
 }
@@ -963,7 +969,13 @@ fn a_package_s_parts_lead_on(cx: &mut TestAppContext) {
     opened.click(cx, "mark-user");
     assert_eq!(
         arguments(&opened, cx),
-        ["mark", "--as-dependency", &source("main/btop")]
+        [
+            "mark",
+            "--scope",
+            "user",
+            "--as-dependency",
+            &source("main/btop")
+        ]
     );
     opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
 
@@ -1019,16 +1031,37 @@ fn two_copies_are_looked_after_apart(cx: &mut TestAppContext) {
         testing::install_twice(c);
         c.go(View::Details(source("main/btop")), cx);
     });
-    // The versions and why it is here.
-    for part in ["1", "0"] {
-        opened.click(cx, tab("more-system-main/btop", part));
-    }
     opened.window(cx, |window, _| {
         assert!(window.try_find("remove").is_none());
-        // Zoi would have to be told which one is meant.
-        assert!(window.try_find("back-to-system-0").is_none());
-        assert!(window.try_find("mark-system").is_none());
     });
+    // Zoi is told which one is meant.
+    opened.click(cx, tab("more-system-main/btop", "1"));
+    opened.click(cx, "mark-system");
+    assert_eq!(
+        arguments(&opened, cx),
+        [
+            "mark",
+            "--scope",
+            "system",
+            "--as-dependency",
+            &source("main/btop")
+        ]
+    );
+    opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
+    opened.click(cx, tab("more-system-main/btop", "0"));
+    opened.click(cx, "back-to-system-0");
+    opened.click(cx, "confirm");
+    assert_eq!(
+        arguments(&opened, cx),
+        [
+            "downgrade",
+            "--scope",
+            "system",
+            &source("main/btop"),
+            "1.4.4-2"
+        ]
+    );
+    opened.update(cx, |c, _, cx| c.finish(Ok(Vec::new()), cx));
     opened.click(cx, "remove-system");
     opened.click(cx, "confirm");
     assert_eq!(

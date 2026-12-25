@@ -27,8 +27,7 @@ alone, and goes back to an older one that is still on the computer, telling
 which of them have known security problems. It also shows what the package
 needs and what needs it, its files and whether they are as they were
 installed, its services and its commands. A package installed both for the user
-and for everyone has all of that twice; Zoi goes back to an older version only
-where a package is installed once.
+and for everyone has all of that twice.
 
 Maintenance has a tab for each thing to look after. Health checks Zoi and what
 is installed, and repairs the list of installed packages. Space shows how much

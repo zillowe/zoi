@@ -81,7 +81,13 @@ fn go_back(title: &str, copy: &Copy, older: &Older) -> Dialog {
         },
         Task::new(
             format!("Going back to {title} {version}"),
-            &["downgrade", &part, &older.build],
+            &[
+                "downgrade",
+                "--scope",
+                scope_name(copy.scope),
+                &part,
+                &older.build
+            ],
             copy.scope,
             Purpose::Change
         )
@@ -95,7 +101,7 @@ fn mark(title: &str, copy: &Copy, wanted: bool) -> Task {
     } else {
         "--as-dependency"
     };
-    let mut args = vec!["mark", how];
+    let mut args = vec!["mark", "--scope", scope_name(copy.scope), how];
     args.extend(copy.parts.iter().map(String::as_str));
     let title = if wanted {
         format!("Keeping {title}")
@@ -308,8 +314,6 @@ impl SoftwareCenter {
             );
         };
         let copy = inside.copy(installed.scope)?;
-        // Some commands of Zoi do not say which of two copies they mean.
-        let alone = software.installed.len() == 1;
         let part = |title: String, content: AnyElement| {
             AccordionItem::new(title).child(content)
         };
@@ -321,11 +325,11 @@ impl SoftwareCenter {
         .multiple()
         .item(part(
             "Versions".to_string(),
-            self.versions(software, copy, alone, cx)
+            self.versions(software, copy, cx)
         ))
         .item(part(
             "Why it is here, and what it needs".to_string(),
-            self.relations(software, copy, installed.direct, alone, cx)
+            self.relations(software, copy, installed.direct, cx)
         ))
         .item(part(
             match copy.files.len() {
@@ -350,16 +354,12 @@ impl SoftwareCenter {
         &self,
         software: &Software,
         copy: &Copy,
-        alone: bool,
         cx: &mut Context<Self>
     ) -> AnyElement {
         let now = format!("{} is installed.", shown(&copy.build));
         let split = copy.parts.len() > 1;
-        if !alone || split || copy.older.is_empty() {
-            let why = if !alone {
-                "Zoi can only go back to another version where a package is \
-                 installed once: for you, or for everyone."
-            } else if split {
+        if split || copy.older.is_empty() {
+            let why = if split {
                 "It has several parts, which go back one by one, with the \
                  command below."
             } else {
@@ -468,7 +468,6 @@ impl SoftwareCenter {
         software: &Software,
         copy: &Copy,
         direct: bool,
-        alone: bool,
         cx: &mut Context<Self>
     ) -> AnyElement {
         let needed = !copy.needed_by.is_empty();
@@ -494,8 +493,7 @@ impl SoftwareCenter {
                 Action::Run(mark(&software.title, copy, false))
             )),
             (true, false) => None
-        }
-        .filter(|_| alone);
+        };
         let source = software.source.clone();
         let title = software.title.clone();
         column()
@@ -659,7 +657,11 @@ impl SoftwareCenter {
                 id("downgrade", copy.scope),
                 "Go back to a version that is not kept on this PC, if its \
                  source still has it:",
-                format!("zoi downgrade {} VERSION", shell_quote(part))
+                format!(
+                    "zoi downgrade --scope {} {} VERSION",
+                    scope_name(copy.scope),
+                    shell_quote(part)
+                )
             ))
             .into_any_element()
     }
