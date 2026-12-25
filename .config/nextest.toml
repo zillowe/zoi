@@ -1,0 +1,8 @@
+# Used by CI's Windows tests (cargo nextest run).
+
+[profile.default]
+# A test that hangs is ended after four minutes and fails.
+slow-timeout = { period = "60s", terminate-after = 4 }
+fail-fast = false
+status-level = "fail"
+final-status-level = "fail"

@@ -8,6 +8,25 @@ variables:
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
   SENTRY_ENVIRONMENT: "ci"
+  FF_USE_FASTZIP: "true"
+  CACHE_COMPRESSION_LEVEL: "fast"
+
+# One pipeline per push: a branch with an open merge request gets the merge
+# request's.
+workflow:
+  # A newer push stops the checks of the one before it.
+  auto_cancel:
+    on_new_commit: interruptible
+  rules:
+    - if: $CI_COMMIT_TAG
+    # Such as the layers of a stack of merge requests that do not build
+    # without the ones after them.
+    - if: $CI_MERGE_REQUEST_LABELS =~ /(^|,)CI\/Skip(,|$)/
+      when: never
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+      when: never
+    - if: $CI_COMMIT_BRANCH
 
 stages:
   - test
@@ -25,6 +44,7 @@ stages:
 
 .mold_vars: &mold_vars
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: "clang"
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: "clang"
   RUSTFLAGS: "-Dwarnings -C link-arg=-fuse-ld=mold"
 
 # libgit2 stays vendored: libgit2-sys needs libgit2 >= 1.9.7 and Debian
@@ -38,13 +58,21 @@ stages:
   OPENSSL_NO_VENDOR: "1"
   LIBSQLITE3_SYS_USE_PKG_CONFIG: "1"
 
-# A per-branch target/ cache keeps stale artifacts as dependencies change.
-# Past 6 GiB it is dropped, and the next run starts again from a clean build.
+# Only the dependencies' builds are worth keeping: Zoi's own crates and tests
+# are built again on every push, and they are most of target/. Without them it
+# stays small enough to be kept at all. Dependencies that have changed since
+# leave their old builds behind, so past 6 GiB it starts again.
 .trim_target: &trim_target
   - |
-    if [ -d target ] && [ "$(du -sm target | cut -f1)" -gt 6144 ]; then
-      echo "target/ is over 6 GiB; dropping it from the cache"
-      rm -rf target
+    for dir in target/debug target/*/debug; do
+      [ -d "$dir/build" ] || continue
+      rm -rf "$dir"/build/zoi* "$dir"/build/zoios* "$dir/examples" "$dir/incremental"
+      find "$dir" -maxdepth 1 -type f ! -name '.cargo-lock' -delete
+    done
+    if [ -d target ]; then
+      size=$(du -sm target | cut -f1)
+      echo "target/ without Zoi's own crates: $size MiB"
+      [ "$size" -le 6144 ] || rm -rf target
     fi
 
 .rust_setup:
@@ -74,15 +102,17 @@ stages:
       when: always
   before_script:
     - *base_apt
-    - apt-get install -y bubblewrap
+    # The image's own toolchain, instead of downloading "stable" again.
+    - export RUSTUP_TOOLCHAIN="$RUST_VERSION"
 
 format:
   stage: test
+  interruptible: true
   extends:
     - .rust_setup
+  cache: []
   before_script:
-    - *base_apt
-    - rustup toolchain install nightly --component rustfmt
+    - rustup toolchain install nightly --profile minimal --component rustfmt
   script:
     - cargo +nightly fmt --all -- --check
     # rustfmt wraps some long strings in the middle of a "\n", which changes
@@ -100,18 +130,27 @@ format:
         - "Cargo.toml"
         - "Cargo.lock"
         - "crates/**/*"
+        - ".gitlab-ci.yml"
     - if: $CI_COMMIT_BRANCH
       changes: *code_changes
 
-lint:
+# Lint and tests run for every platform Zoi is released for. The daemon and
+# the installers exist only on Linux.
+.not_linux_vars: &not_linux_vars
+  NOT_LINUX: "--workspace --exclude zoi-daemon --exclude zoios-installer --exclude zoios-installer-gui"
+
+lint:linux-amd64:
   stage: test
+  interruptible: true
+  tags:
+    - saas-linux-large-amd64
   extends:
     - .rust_setup
   cache:
     - *cargo_cache
-    - key: target-lint-$CI_COMMIT_REF_SLUG
+    - key: target-$CI_JOB_NAME_SLUG-$CI_COMMIT_REF_SLUG
       fallback_keys:
-        - target-lint-main
+        - target-$CI_JOB_NAME_SLUG-main
       paths:
         - target/
       policy: pull-push
@@ -122,6 +161,7 @@ lint:
     - *base_apt
     - *mold
     - *system_libs
+    - export RUSTUP_TOOLCHAIN="$RUST_VERSION"
     - rustup component add clippy
   script:
     - cargo clippy --workspace --all-targets --all-features
@@ -135,15 +175,149 @@ lint:
     - if: $CI_COMMIT_BRANCH
       changes: *code_changes
 
-test:
+lint:linux-arm64:
+  extends: lint:linux-amd64
+  tags:
+    - saas-linux-large-arm64
+
+# The released Windows programs are cross-compiled the same way.
+lint:windows-amd64:
+  extends: lint:linux-amd64
+  variables:
+    <<: *not_linux_vars
+    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: "x86_64-w64-mingw32-gcc"
+    RUSTFLAGS: "-Dwarnings"
+    # OpenSSL and SQLite are built in, not Debian's.
+    OPENSSL_NO_VENDOR: "0"
+    LIBSQLITE3_SYS_USE_PKG_CONFIG: "0"
+  before_script:
+    - apt-get update -yq
+    - apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 git clang libclang-dev
+    - export RUSTUP_TOOLCHAIN="$RUST_VERSION"
+    - rustup component add clippy
+    - rustup target add x86_64-pc-windows-gnu
+  script:
+    # The Software Center is not released for Windows.
+    - cargo clippy $NOT_LINUX --exclude zoi-software-center --all-targets --all-features --target x86_64-pc-windows-gnu
+
+.macos_checks:
   stage: test
+  interruptible: true
+  tags:
+    - saas-macos-medium-m1
+  image: macos-15-xcode-16
+  cache:
+    key: target-$CI_JOB_NAME_SLUG-$CI_COMMIT_REF_SLUG
+    fallback_keys:
+      - target-$CI_JOB_NAME_SLUG-main
+    paths:
+      - .cargo/registry/index/
+      - .cargo/registry/cache/
+      - .cargo/git/db/
+      - target/
+    when: always
+  variables:
+    <<: *not_linux_vars
+    CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+    RUSTFLAGS: "-Dwarnings"
+  before_script:
+    # rust-toolchain.toml picks the toolchain and its components.
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | RUSTUP_INIT_SKIP_PATH_CHECK=yes sh -s -- -y --no-modify-path --default-toolchain none
+    - source "$CARGO_HOME/env"
+    - rustup target add x86_64-apple-darwin
+  after_script:
+    - *trim_target
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+      changes: *code_changes
+    - if: $CI_COMMIT_BRANCH
+      changes: *code_changes
+
+# Both architectures in one run: they share their build scripts and macros.
+lint:macos:
+  extends: .macos_checks
+  script:
+    - cargo clippy $NOT_LINUX --all-targets --all-features --target aarch64-apple-darwin --target x86_64-apple-darwin
+
+test:macos-arm64:
+  extends: .macos_checks
+  script:
+    - cargo test $NOT_LINUX --all-targets --all-features --no-fail-fast
+
+# Runs through Rosetta.
+test:macos-amd64:
+  extends: .macos_checks
+  script:
+    - softwareupdate --install-rosetta --agree-to-license
+    - cargo test $NOT_LINUX --all-targets --all-features --no-fail-fast --target x86_64-apple-darwin
+
+# The tests for Windows are built like the released programs, on Linux: Windows'
+# own runners took an hour for it and ran out of disk space.
+tests:windows-amd64:
+  extends: lint:windows-amd64
+  variables:
+    # Debug information is most of what would have to be handed over.
+    CARGO_PROFILE_DEV_DEBUG: "0"
+    CARGO_PROFILE_TEST_DEBUG: "0"
+    NEXTEST_VERSION: &nextest_version "0.9.154"
+    NEXTEST_SHA256: "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"
+  script:
+    - curl -fsSL -o /tmp/nextest.tar.gz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+    - echo "$NEXTEST_SHA256  /tmp/nextest.tar.gz" | sha256sum -c -
+    - tar -xzf /tmp/nextest.tar.gz -C /usr/local/bin cargo-nextest
+    - ./scripts/one-test-program.sh
+    - source scripts/mingw-static.sh
+    - cargo nextest archive $NOT_LINUX --exclude zoi-software-center --tests --all-features --target x86_64-pc-windows-gnu --archive-file windows-tests.tar.zst --zstd-level 9
+    - no_mingw_dlls $(find target/x86_64-pc-windows-gnu/debug -name 'zoi*.exe')
+    - ls -l windows-tests.tar.zst
+  artifacts:
+    paths:
+      - windows-tests.tar.zst
+    expire_in: 1 day
+
+test:windows-amd64:
+  stage: test
+  interruptible: true
+  needs:
+    - tests:windows-amd64
+  cache: []
+  tags:
+    - saas-windows-medium-amd64
+  timeout: 1h
+  variables:
+    NEXTEST_VERSION: *nextest_version
+    NEXTEST_SHA256: "5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83"
+  before_script:
+    - git config --global core.longpaths true
+    - Invoke-WebRequest -UseBasicParsing "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$env:NEXTEST_VERSION/cargo-nextest-$env:NEXTEST_VERSION-x86_64-pc-windows-msvc.zip" -OutFile $env:TEMP\nextest.zip
+    - if ((Get-FileHash $env:TEMP\nextest.zip -Algorithm SHA256).Hash -ne $env:NEXTEST_SHA256) { throw "nextest is not the pinned archive" }
+    - Expand-Archive -Force $env:TEMP\nextest.zip $env:TEMP\nextest
+  script:
+    # Each test runs on its own, and one that hangs is ended
+    # (.config/nextest.toml).
+    - '& "$env:TEMP\nextest\cargo-nextest.exe" nextest run --archive-file windows-tests.tar.zst --workspace-remap . --no-fail-fast'
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+      changes: *code_changes
+    - if: $CI_COMMIT_BRANCH
+      changes: *code_changes
+
+test:linux-amd64:
+  stage: test
+  interruptible: true
+  tags:
+    - saas-linux-large-amd64
   extends:
     - .rust_setup
   cache:
     - *cargo_cache
-    - key: target-test-$CI_COMMIT_REF_SLUG
+    - key: target-$CI_JOB_NAME_SLUG-$CI_COMMIT_REF_SLUG
       fallback_keys:
-        - target-test-main
+        - target-$CI_JOB_NAME_SLUG-main
       paths:
         - target/
       policy: pull-push
@@ -152,9 +326,11 @@ test:
     <<: [*mold_vars, *system_libs_vars]
   before_script:
     - *base_apt
-    - apt-get install -y bubblewrap
+    # zoid's D-Bus interface is tested with pkcon on a bus of its own.
+    - apt-get install -y --no-install-recommends bubblewrap dbus-daemon packagekit-tools
     - *mold
     - *system_libs
+    - export RUSTUP_TOOLCHAIN="$RUST_VERSION"
   script:
     # Every test binary runs, so one push shows every failure.
     - cargo test --workspace --all-targets --all-features --no-fail-fast
@@ -168,32 +344,59 @@ test:
     - if: $CI_COMMIT_BRANCH
       changes: *code_changes
 
-deny:
+test:linux-arm64:
+  extends: test:linux-amd64
+  tags:
+    - saas-linux-large-arm64
+
+# distro-check's own tests, with Debian's sh (dash).
+scripts:
   stage: test
-  extends: .rust_setup
+  interruptible: true
+  image: debian:stable-slim
   before_script:
-    - *base_apt
-    - cd /tmp && cargo install cargo-deny --locked
+    - apt-get update -yq
+    - apt-get install -yq --no-install-recommends shellcheck gawk python3 gcc libc6-dev binutils file
   script:
-    - export PATH="$CARGO_HOME/bin:$PATH"
-    - cd $CI_PROJECT_DIR && cargo deny check
+    # Debian's shellcheck does not see that functions are called by name.
+    - shellcheck -s sh -S warning scripts/distro-check/*.sh
+    - sh scripts/distro-check/test.sh
   rules:
     - if: $CI_COMMIT_TAG
       when: never
     - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
-      changes: *code_changes
+      changes: &distro_check_changes
+        - scripts/distro-check/**/*
+        - ".gitlab-ci.yml"
     - if: $CI_COMMIT_BRANCH
-      changes: *code_changes
+      changes: *distro_check_changes
 
-audit:
+# Licenses, sources, duplicates and security advisories of the dependencies,
+# with the tools' release binaries: compiling them took longer than the checks.
+dependencies:
   stage: test
-  extends: .rust_setup
+  interruptible: true
+  image: rust:latest
+  variables:
+    DENY_VERSION: "0.22.3"
+    DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+    AUDIT_VERSION: "0.23.0"
+    AUDIT_SHA256: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
   before_script:
-    - *base_apt
-    - cd /tmp && cargo install cargo-audit --locked
+    - export RUSTUP_TOOLCHAIN="$RUST_VERSION"
+    - |
+      set -eu
+      target=x86_64-unknown-linux-musl
+      get() {
+        curl --proto '=https' --retry 5 -sSfL "https://github.com/$1" -o /tmp/tool.tgz
+        echo "$2  /tmp/tool.tgz" | sha256sum -c -
+        tar -xzf /tmp/tool.tgz -C /usr/local/bin --strip-components=1 --no-same-owner
+      }
+      get "EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/cargo-deny-$DENY_VERSION-$target.tar.gz" "$DENY_SHA256"
+      get "rustsec/rustsec/releases/download/cargo-audit%2Fv$AUDIT_VERSION/cargo-audit-$target-v$AUDIT_VERSION.tgz" "$AUDIT_SHA256"
   script:
-    - export PATH="$CARGO_HOME/bin:$PATH"
-    - cd $CI_PROJECT_DIR && cargo audit
+    - cargo deny check
+    - cargo audit
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -319,10 +522,12 @@ build:macos-arm64:
     - if: $CI_COMMIT_TAG
       variables:
         SENTRY_ENVIRONMENT: "production"
-    - if: $CI_COMMIT_BRANCH
-      changes:
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+      changes: &software_center_changes
         - crates/software-center/**/*
         - scripts/software-center.*
+    - if: $CI_COMMIT_BRANCH
+      changes: *software_center_changes
 
 # Debian 12's glibc (2.36), so the program also runs on distributions older
 # than the one rust:latest is based on.
