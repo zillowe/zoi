@@ -8,15 +8,18 @@
 //! 1. A desktop asks zoid to download the updates (`UpdatePackages` with
 //!    `ONLY_DOWNLOAD`): `zoi update --all --download-only` fetches and verifies
 //!    every archive into the cache, and the update is *prepared*: [`PREPARED`]
-//!    lists its `PackageKit` ids, [`PLAN`] what Zoi updates.
+//!    lists its `PackageKit` ids, [`PLAN`] what Zoi updates, and [`REGISTRIES`]
+//!    holds the registries it was resolved with.
 //! 2. `Offline.Trigger("reboot")` (or `"power-off"`) *triggers* it: the
 //!    [`TRIGGER`] link `/system-update` makes the next boot start
 //!    `system-update.target`, and [`ACTION`] says what to do after.
 //! 3. At that boot `zoi-offline-update.service` runs `zoid offline-update`: the
 //!    trigger is removed first (a failing update must not loop), the prepared
-//!    update is installed with `zoi --offline update`, showing progress through
+//!    update is installed with `zoi --offline update` from the registries in
+//!    [`REGISTRIES`], whatever was synced since, showing progress through
 //!    Plymouth, the outcome goes to [`RESULTS`], and the machine reboots or
-//!    powers off.
+//!    powers off. When an archive is missing or not the one it was, nothing is
+//!    installed.
 //! 4. The desktop reads [`RESULTS`] after the boot, and clears it
 //!    (`Offline.ClearResults`).
 //!
@@ -36,6 +39,13 @@ pub const PREPARED: &str = "var/lib/PackageKit/prepared-update";
 /// What Zoi updates when the prepared update is installed (see
 /// [`OfflinePlan`]).
 pub const PLAN: &str = "var/lib/zoi/offline-update.json";
+
+/// The registries as they were when the update was prepared, with their
+/// indexes: a `ZOI_DB_DIR`.
+pub const REGISTRIES: &str = "var/lib/zoi/offline-registries";
+
+/// [`REGISTRIES`] of an update that is being prepared.
+const NEW_REGISTRIES: &str = "var/lib/zoi/offline-registries.new";
 
 /// The link whose presence makes systemd boot into `system-update.target`.
 pub const TRIGGER: &str = "system-update";
@@ -97,6 +107,9 @@ pub struct OfflinePlan {
     /// Update everything (`zoi update --all`).
     #[serde(default)]
     pub all: bool,
+    /// Whether [`REGISTRIES`] belongs to it. A Zoi before 1.40 kept none.
+    #[serde(default)]
+    pub registries: bool,
     /// When it was prepared (RFC 3339).
     #[serde(default)]
     pub prepared_at: String
@@ -195,6 +208,41 @@ fn keyfile_raw_value(content: &str, group: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Removes the directory `path` if it is there.
+fn remove_dir(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)
+            .with_context(|| format!("Failed to remove {}", path.display())),
+        _ => Ok(())
+    }
+}
+
+/// Where to copy the registries for an update of the system under `root` that
+/// is being prepared: nothing is there. An update prepared before keeps its
+/// own until [`keep_registries`].
+///
+/// # Errors
+///
+/// Returns an error if what an earlier try left cannot be removed.
+pub fn new_registries(root: &Path) -> Result<PathBuf> {
+    let new = at(root, NEW_REGISTRIES);
+    remove_dir(&new)?;
+    Ok(new)
+}
+
+/// Makes the registries copied to [`new_registries`] those of the prepared
+/// update. [`write_prepared`] comes next.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be moved.
+pub fn keep_registries(root: &Path) -> Result<()> {
+    let kept = at(root, REGISTRIES);
+    remove_dir(&kept)?;
+    fs::rename(at(root, NEW_REGISTRIES), &kept)
+        .with_context(|| format!("Failed to write {}", kept.display()))
 }
 
 /// Records `plan` as the prepared offline update of the system under
@@ -330,7 +378,8 @@ pub fn cancel(root: &Path) -> Result<()> {
 pub fn clear_prepared(root: &Path) -> Result<()> {
     cancel(root)?;
     remove(&at(root, PLAN))?;
-    remove(&at(root, PREPARED))
+    remove(&at(root, PREPARED))?;
+    remove_dir(&at(root, REGISTRIES))
 }
 
 /// Writes the outcome of an offline update.
@@ -388,7 +437,7 @@ pub fn clear_results(root: &Path) -> Result<()> {
     remove(&at(root, RESULTS))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -440,6 +489,29 @@ mod tests {
         clear_prepared(root).expect("clear");
         assert!(!is_prepared(root) && !is_triggered(root));
         assert_eq!(prepared_ids(root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_prepared_update_keeps_its_registries() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let prepare = |state: &str| {
+            let new = new_registries(root).expect("a place");
+            assert!(!new.exists());
+            fs::create_dir_all(&new).expect("directory");
+            fs::write(new.join("state"), state).expect("file");
+        };
+        let kept = || fs::read_to_string(root.join(REGISTRIES).join("state"));
+        prepare("first");
+        keep_registries(root).expect("keep");
+        // One that is not finished does not touch them.
+        prepare("second");
+        assert_eq!(kept().expect("kept"), "first");
+        prepare("third");
+        keep_registries(root).expect("keep again");
+        assert_eq!(kept().expect("kept"), "third");
+        clear_prepared(root).expect("clear");
+        assert!(kept().is_err());
     }
 
     #[test]

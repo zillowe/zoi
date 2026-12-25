@@ -16,6 +16,11 @@ use crate::protocol::{self, Request, Response, SOCKET_PATH};
 /// replies with something this version cannot decode.
 pub fn send_request(request: Request) -> Result<Response> {
     let mut stream = UnixStream::connect(SOCKET_PATH).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return anyhow!(
+                "Only root can ask zoid, which this needs: run it with sudo"
+            );
+        }
         anyhow!("Failed to connect to zoid daemon at {SOCKET_PATH}: {e}")
     })?;
 

@@ -908,11 +908,28 @@ fn remove(source: &str, table: &Table, index: usize) -> Option<String> {
         let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
         return splice(source, field.start, after + spaces, "");
     }
-    let from = match index.checked_sub(1).and_then(|i| table.fields.get(i)) {
-        Some(previous) => previous.end,
-        None => field.start
+    let Some(previous) = index.checked_sub(1).and_then(|i| table.fields.get(i))
+    else {
+        return splice(source, field.start, field.end, "");
     };
-    splice(source, from, field.end, "")
+    let between = source.get(previous.end..field.start)?;
+    if between
+        .chars()
+        .all(|c| c.is_whitespace() || c == ',' || c == ';')
+    {
+        return splice(source, previous.end, field.end, "");
+    }
+    // A comment is in between, which may be about the previous field. It
+    // stays with the comma, which Lua allows after the last field.
+    let start = previous.end + between.trim_end().len();
+    let last_line = between.trim_end().rsplit('\n').next().unwrap_or_default();
+    let ends_line = line_end(source, field.end).is_some();
+    let gap = if last_line.contains("--") && !ends_line {
+        "\n"
+    } else {
+        ""
+    };
+    splice(source, start, field.end, gap)
 }
 
 /// Adds a block to the end of the file.
@@ -1403,6 +1420,31 @@ filesystems({
             .expect(source);
             let config = crate::home::parse_home_lua(&back).expect(source);
             assert!(!config.packages.contains(&"c".to_string()), "{back}");
+        }
+    }
+
+    #[test]
+    fn a_comment_before_the_removed_field_stays() {
+        for (source, expected) in [
+            (
+                "packages({\n  \"a\", -- for the printer\n  \"b\" })",
+                "packages({\n  \"a\", -- for the printer\n })"
+            ),
+            (
+                "packages({ \"a\", --[[ keep ]] \"b\"\n})",
+                "packages({ \"a\", --[[ keep ]]\n})"
+            ),
+            ("packages({ \"a\", \"b\" })", "packages({ \"a\" })")
+        ] {
+            let text = edit(
+                File::Home,
+                source,
+                &[Change::RemovePackage {
+                    package: "b".into()
+                }]
+            )
+            .expect(source);
+            assert_eq!(text, expected);
         }
     }
 

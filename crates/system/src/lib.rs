@@ -8,6 +8,10 @@
 //! `zoid` daemon are both thin layers over the functions here, which is what
 //! lets the same code serve a live root and a sysroot being assembled during
 //! `zoi system distro build`.
+//!
+//! It only manages `ZoiOS`; it builds elsewhere because the `zoi` command
+//! shares its types. The tests that lay out a system in a directory therefore
+//! only run on Unix.
 /// Declarative account reconciliation for `system.lua`.
 pub mod account;
 pub mod apply;
@@ -19,12 +23,15 @@ pub mod client;
 pub mod config;
 /// Bootstrapping a distribution onto a target root.
 pub mod distro;
+mod dkms;
 /// The DNS servers of `system({ dns = ... })`.
 pub mod dns;
 /// Early boot.
 pub mod early_boot;
 /// Changing `system.lua` and `home.lua` in place.
 pub mod edit;
+/// Copies of the EFI system partition on other disks.
+pub mod esp_copies;
 /// Generation this record belongs to.
 pub mod generation;
 /// Home directory path.
@@ -33,11 +40,13 @@ pub mod kernel;
 pub mod limine;
 #[cfg(target_os = "linux")]
 pub mod livepatch;
+pub mod menu_check;
 /// Mount point.
 pub mod mount;
 /// Offline updates (systemd's `system-update.target`): the files zoid and
 /// `zoi helper offline-update` share.
 pub mod offline;
+pub mod plan;
 /// The `zoid` daemon protocol.
 pub mod protocol;
 /// Whether changed packages need a reboot, and `/run/reboot-required`.
@@ -55,5 +64,9 @@ pub mod service;
 /// fstab from `system.lua`.
 pub mod settings;
 pub mod snapshot;
+#[cfg(target_os = "linux")]
+pub mod snapshot_files;
+mod snapshot_menu;
 /// Unified kernel images.
 pub mod uki;
+mod unchanged;

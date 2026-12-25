@@ -72,11 +72,8 @@ pub fn install_system_lua(
         println!("  {} Would write {}", "[DRY-RUN]".dimmed(), path.display());
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, source)?;
-    Ok(())
+    // For root only: it holds password hashes.
+    zoi_core::atomic::write(&path, source, 0o600)
 }
 
 /// Resolves the temporary marker once the packages are installed.
