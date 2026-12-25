@@ -549,8 +549,17 @@ fn stale_packages_are_not_used_again() {
 fn a_kept_package_must_meet_the_signature_rules() {
     let mut ctx = common::TestContextGuard::acquire();
     let _home = create_version_dir(&mut ctx);
-    let enforce = |enable: bool| {
-        let mut config = types::Config::default();
+    let rules = |enable: bool, authorities: Option<Vec<String>>| {
+        let mut config = types::Config {
+            // Not the official registry, which has keys built into a release.
+            default_registry: Some(types::Registry {
+                handle: HANDLE.to_string(),
+                url: "https://example.com/registry.git".to_string(),
+                authorities,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         config.policy.signature_enforcement =
             Some(types::SignatureEnforcementPolicy {
                 enable,
@@ -565,15 +574,17 @@ fn a_kept_package_must_meet_the_signature_rules() {
         installs
     };
 
-    enforce(false);
+    rules(false, None);
     finish_a_session();
     assert!(!installs());
-    enforce(true);
+    rules(true, None);
     assert!(installs(), "nobody checked its signature");
     finish_a_session();
     assert!(!installs());
-    enforce(false);
+    rules(false, None);
     assert!(!installs());
+    rules(false, Some(vec!["registry".to_string()]));
+    assert!(installs(), "checked against other keys");
 }
 
 /// Packages built here, ones with hooks and ones with files outside their
