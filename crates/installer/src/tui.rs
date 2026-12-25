@@ -7,6 +7,7 @@
 
 mod simple;
 
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
@@ -666,6 +667,127 @@ fn new_password(
     Ok(Some(first))
 }
 
+/// The line of `user` in the list of users.
+#[must_use]
+pub fn user_line(user: &User, has_password: bool) -> String {
+    let mut line = user.name.clone();
+    if user.sudo {
+        line.push_str(" (sudo)");
+    }
+    if !has_password {
+        line.push_str(", no password");
+    }
+    line
+}
+
+/// What can be changed of `user`, with what it is now, then removing it and
+/// going back.
+fn user_options(user: &User, has_password: bool) -> [String; 7] {
+    let or_none = |text: String| {
+        if text.is_empty() {
+            "none".to_string()
+        } else {
+            text
+        }
+    };
+    let keys: Vec<String> =
+        user.ssh_keys.iter().map(|k| review::short_key(k)).collect();
+    [
+        format!("Password: {}", if has_password { "set" } else { "none" }),
+        format!(
+            "Full name: {}",
+            or_none(user.full_name.clone().unwrap_or_default())
+        ),
+        format!(
+            "May use sudo (administrator): {}",
+            if user.sudo { "yes" } else { "no" }
+        ),
+        format!("Other groups: {}", or_none(user.groups.join(" "))),
+        format!("SSH keys: {}", or_none(keys.join(", "))),
+        "Remove this user".to_string(),
+        "Done".to_string()
+    ]
+}
+
+/// The groups in `text`, or the first word that is not a group name.
+fn parse_groups(text: &str) -> Result<Vec<String>, String> {
+    text.split_whitespace()
+        .map(|group| {
+            if crate::config::valid_username(group) {
+                Ok(group.to_string())
+            } else {
+                Err(group.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Asks for the full name of the user `name`, now `now`, until it is one;
+/// empty for none, `None` when left.
+fn ask_full_name(
+    screen: &mut Screen,
+    name: &str,
+    now: &str
+) -> Result<Option<String>> {
+    let mut text = now.to_string();
+    loop {
+        let Some(typed) = input(
+            screen,
+            &format!("Full name of {name}"),
+            "Shown on login screens; empty for none.",
+            &text,
+            false
+        )?
+        else {
+            return Ok(None);
+        };
+        let full_name = typed.trim();
+        if full_name.is_empty()
+            || zoi_system::account::valid_full_name(full_name)
+        {
+            return Ok(Some(full_name.to_string()));
+        }
+        message(
+            screen,
+            "Full name",
+            "A full name cannot contain ':' or ','."
+        )?;
+        text = typed;
+    }
+}
+
+/// Asks for the groups of the user `name` besides `wheel`, now `now`, until
+/// all are group names; `None` when left.
+fn ask_groups(
+    screen: &mut Screen,
+    name: &str,
+    now: &[String]
+) -> Result<Option<Vec<String>>> {
+    let mut text = now.join(" ");
+    loop {
+        let Some(typed) = input(
+            screen,
+            &format!("Other groups for {name}"),
+            "Space-separated, such as video audio input; empty for none. A \
+             group no package creates is created.",
+            &text,
+            false
+        )?
+        else {
+            return Ok(None);
+        };
+        match parse_groups(&typed) {
+            Ok(groups) => return Ok(Some(groups)),
+            Err(bad) => message(
+                screen,
+                "Groups",
+                &format!("'{bad}' is not a group name.")
+            )?
+        }
+        text = typed;
+    }
+}
+
 /// Every file name under `dir` (recursively) ending in one of `suffixes`,
 /// without the suffix.
 fn names_under(dir: &Path, suffixes: &[&str]) -> Vec<String> {
@@ -689,11 +811,16 @@ fn names_under(dir: &Path, suffixes: &[&str]) -> Vec<String> {
     found
 }
 
+/// The console keymaps in the folder `dir`; none when there is no such
+/// folder.
+pub(crate) fn keymaps_in(dir: &Path) -> Vec<String> {
+    names_under(dir, &[".map.gz", ".map"])
+}
+
 /// The console keymaps available.
 #[must_use]
 pub fn keymaps() -> Vec<String> {
-    let found =
-        names_under(Path::new("/usr/share/kbd/keymaps"), &[".map.gz", ".map"]);
+    let found = keymaps_in(Path::new("/usr/share/kbd/keymaps"));
     if found.is_empty() {
         ["us", "uk", "de", "fr", "es", "it", "ar", "ru"]
             .map(String::from)
@@ -703,17 +830,26 @@ pub fn keymaps() -> Vec<String> {
     }
 }
 
+/// The UTF-8 locales in `list`, glibc's `SUPPORTED`. The character set is
+/// beside the name: that of a locale which has no other, as `hi_IN`, does
+/// not say it.
+fn utf8_locales(list: &str) -> Vec<String> {
+    list.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let name = fields.next()?;
+            (fields.next() == Some("UTF-8")).then(|| name.to_string())
+        })
+        .collect()
+}
+
 /// The locales glibc supports.
 #[must_use]
 pub fn locales() -> Vec<String> {
-    let found: Vec<String> =
-        std::fs::read_to_string("/usr/share/i18n/SUPPORTED")
+    let found = utf8_locales(
+        &std::fs::read_to_string("/usr/share/i18n/SUPPORTED")
             .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_whitespace().next())
-            .filter(|l| l.ends_with(".UTF-8"))
-            .map(String::from)
-            .collect();
+    );
     if found.is_empty() {
         vec!["en_US.UTF-8".to_string()]
     } else {
@@ -724,7 +860,12 @@ pub fn locales() -> Vec<String> {
 /// The time zones.
 #[must_use]
 pub fn timezones() -> Vec<String> {
-    let root = Path::new("/usr/share/zoneinfo");
+    timezones_in(Path::new("/usr/share/zoneinfo"))
+}
+
+/// The time zones in the database at `root`, by their paths in it
+/// (`America/Argentina/Salta`), and UTC.
+fn timezones_in(root: &Path) -> Vec<String> {
     let mut zones = vec!["UTC".to_string()];
     for region in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let name = region.file_name().to_string_lossy().into_owned();
@@ -734,8 +875,20 @@ pub fn timezones() -> Vec<String> {
         {
             continue;
         }
-        for city in names_under(&region.path(), &[""]) {
-            zones.push(format!("{name}/{city}"));
+        let mut folders = vec![(region.path(), name)];
+        while let Some((folder, name)) = folders.pop() {
+            for entry in
+                std::fs::read_dir(folder).into_iter().flatten().flatten()
+            {
+                let path = entry.path();
+                let zone =
+                    format!("{name}/{}", entry.file_name().to_string_lossy());
+                if path.is_dir() {
+                    folders.push((path, zone));
+                } else {
+                    zones.push(zone);
+                }
+            }
         }
     }
     zones.sort();
@@ -955,6 +1108,33 @@ fn edit_commands(
     }
 }
 
+/// What each partition of the disk `details` describes is for, before the
+/// user is asked: as `old` had it for those still there, else guessed from
+/// their types. `/` is encrypted as `old` or the disk chosen before in
+/// `config` was: a passphrase typed already is not to be dropped unnoticed.
+fn first_uses(
+    config: &InstallConfig,
+    details: &crate::beside::DiskDetails,
+    bootloader: Bootloader,
+    old: Option<&crate::config::ManualLayout>
+) -> crate::config::ManualLayout {
+    let mut layout = crate::manual::prefill(details, bootloader);
+    layout.encrypt = config.encrypts();
+    layout.unlock = config.unlock();
+    if let Some(old) = old {
+        layout.encrypt |= old.encrypt;
+        layout.unlock = old.unlock;
+        layout.compress = old.compress;
+        for part in &old.partitions {
+            if crate::manual::find(details, &part.partition).is_some() {
+                layout.partitions.retain(|p| p.partition != part.partition);
+                layout.partitions.push(part.clone());
+            }
+        }
+    }
+    layout
+}
+
 /// How the partition assignment screen ended.
 enum Assigned {
     /// With a valid layout.
@@ -1005,6 +1185,8 @@ struct Guided<'a> {
     save_dir: PathBuf,
     /// Where the new system is assembled.
     target: PathBuf,
+    /// The `zoi` to run.
+    zoi: String,
     /// The user chose the bootloader (or the configuration loaded had
     /// one): a change of profile or disk no longer replaces it.
     bootloader_chosen: bool,
@@ -1067,7 +1249,11 @@ impl Guided<'_> {
         match select(screen, "Timezone", &help, &options, 0)? {
             None => Ok(true),
             Some(0) => Ok(false),
-            Some(_) => match crate::geo::time_zone(url, &timezones()) {
+            Some(_) => match crate::geo::time_zone_through(
+                url,
+                &timezones(),
+                self.config.proxy.as_deref()
+            ) {
                 Ok(zone) => {
                     self.config.timezone = zone;
                     Ok(true)
@@ -1829,8 +2015,14 @@ impl Guided<'_> {
                 ];
                 match select(screen, "Root account", "", &options, 0)? {
                     Some(2) => {
-                        self.config.root_ssh_keys =
-                            Self::ask_ssh_keys(screen, "root")?;
+                        if let Some(keys) = Self::ask_ssh_keys(
+                            screen,
+                            "root",
+                            &self.config.root_ssh_keys,
+                            self.config.proxy.as_deref()
+                        )? {
+                            self.config.root_ssh_keys = keys;
+                        }
                     }
                     Some(0) => {
                         if let Some(password) = new_password(
@@ -2240,8 +2432,11 @@ impl Guided<'_> {
         screen: &mut Screen
     ) -> Result<Option<Outcome>> {
         let machine = Machine::detect(self.uefi, &self.target)
-            .with_disk_details(self.config);
-        let findings = review::preflight(self.config, &machine);
+            .with_disk_details(self.config)
+            .with_unknown_services(self.config, self.distro, &self.zoi);
+        let mut findings = review::preflight(self.config, &machine);
+        findings
+            .extend(review::credential_findings(self.config, self.credentials));
         if review::has_errors(&findings) {
             let errors: Vec<&str> = findings
                 .iter()
@@ -2451,8 +2646,9 @@ impl Guided<'_> {
                 "Make the volumes thin? They take room from a shared pool as \
                  it is written, for cheap snapshots."
             )?;
-        let encrypt = self.whole_disk().is_some_and(|d| d.encrypt);
-        let unlock = self.whole_disk().map_or(Unlock::Passphrase, |d| d.unlock);
+        // As chosen before, for a layout made by hand too.
+        let encrypt = self.config.encrypts();
+        let unlock = self.config.unlock();
         let options = WholeDisk {
             device: chosen.path.clone(),
             filesystem,
@@ -2775,7 +2971,7 @@ impl Guided<'_> {
             }
             _ => None
         };
-        let encrypt = previous.as_ref().is_some_and(|m| m.encrypt);
+        let encrypt = self.config.encrypts();
         let bootloader = self
             .config
             .bootloader
@@ -2829,23 +3025,8 @@ impl Guided<'_> {
                     }
                 }
             };
-            // Earlier choices stay for the partitions still there.
-            let mut current = crate::manual::prefill(&details, bootloader);
-            if let Some(old) = &layout {
-                current.encrypt = old.encrypt;
-                current.unlock = old.unlock;
-                current.compress = old.compress;
-                for part in &old.partitions {
-                    if crate::manual::find(&details, &part.partition).is_some()
-                    {
-                        current
-                            .partitions
-                            .retain(|p| p.partition != part.partition);
-                        current.partitions.push(part.clone());
-                    }
-                }
-            }
-            current.encrypt |= encrypt;
+            let current =
+                first_uses(self.config, &details, bootloader, layout.as_ref());
             match self.assign_partitions(screen, &details, current)? {
                 Assigned::Done(done) => {
                     self.config.disk = Some(DiskConfig::Manual(done));
@@ -3200,12 +3381,26 @@ impl Guided<'_> {
                 0
             )? {
                 Some(1) => {
-                    self.credentials.backup_passphrase = new_password(
-                        screen,
-                        &self.distro.passwords,
-                        "Backup passphrase",
-                        None
-                    )?;
+                    let set = self.credentials.backup_passphrase.is_some();
+                    let options =
+                        ["Set another".to_string(), "Remove it".to_string()];
+                    let picked = if set {
+                        select(screen, "Backup passphrase", "", &options, 0)?
+                    } else {
+                        Some(0)
+                    };
+                    if picked == Some(1) {
+                        self.credentials.backup_passphrase = None;
+                    } else if picked == Some(0)
+                        && let Some(passphrase) = new_password(
+                            screen,
+                            &self.distro.passwords,
+                            "Backup passphrase",
+                            None
+                        )?
+                    {
+                        self.credentials.backup_passphrase = Some(passphrase);
+                    }
                 }
                 Some(2) => self.edit_certificate(screen)?,
                 _ => return Ok(())
@@ -3233,7 +3428,10 @@ impl Guided<'_> {
                 self.config.recovery_key_certificate = None;
                 return Ok(());
             }
-            match crate::recovery::certificate(&text) {
+            match crate::recovery::certificate_through(
+                &text,
+                self.config.proxy.as_deref()
+            ) {
                 Ok(_) => {
                     self.config.recovery_key_certificate = Some(text);
                     return Ok(());
@@ -3412,130 +3610,172 @@ impl Guided<'_> {
                 .config
                 .users
                 .iter()
-                .map(|u| {
-                    format!(
-                        "Remove {}{}",
-                        u.name,
-                        if u.sudo { " (sudo)" } else { "" }
-                    )
-                })
+                .map(|u| user_line(u, self.credentials.has_password(&u.name)))
                 .collect();
             options.push("Add a user".to_string());
             options.push("Done".to_string());
             let Some(i) = select(
                 screen,
                 "User accounts",
-                "",
+                "Choose a user to change or remove it.",
                 &options,
                 options.len().saturating_sub(2)
             )?
             else {
                 return Ok(());
             };
-            if i < self.config.users.len() {
-                let removed = self.config.users.remove(i);
-                self.credentials.users.remove(&removed.name);
-                if self.config.autologin.as_ref() == Some(&removed.name) {
-                    self.config.autologin = None;
+            match i.cmp(&self.config.users.len()) {
+                Ordering::Less => self.edit_user(screen, i)?,
+                Ordering::Equal => self.add_user(screen)?,
+                Ordering::Greater => return Ok(())
+            }
+        }
+    }
+
+    /// Changes one thing after the other of the user at `index`, or removes
+    /// it. A question that is left changes nothing.
+    fn edit_user(&mut self, screen: &mut Screen, index: usize) -> Result<()> {
+        let mut cursor = 0;
+        while let Some(mut user) = self.config.users.get(index).cloned() {
+            let name = user.name.clone();
+            let options =
+                user_options(&user, self.credentials.has_password(&name));
+            let Some(i) =
+                select(screen, &format!("User {name}"), "", &options, cursor)?
+            else {
+                break;
+            };
+            cursor = i;
+            match i {
+                0 => {
+                    if let Some(password) = new_password(
+                        screen,
+                        &self.distro.passwords,
+                        &format!("Password for {name}"),
+                        Some(&name)
+                    )? {
+                        self.credentials.users.insert(
+                            name,
+                            zoi_system::secret::hash_password(&password)?
+                        );
+                    }
                 }
-                continue;
+                1 => {
+                    let now = user.full_name.as_deref().unwrap_or_default();
+                    if let Some(full) = ask_full_name(screen, &name, now)? {
+                        user.full_name =
+                            Some(full).filter(|full| !full.is_empty());
+                    }
+                }
+                2 => user.sudo = !user.sudo,
+                3 => {
+                    if let Some(groups) =
+                        ask_groups(screen, &name, &user.groups)?
+                    {
+                        user.groups = groups;
+                    }
+                }
+                4 => {
+                    if let Some(keys) = Self::ask_ssh_keys(
+                        screen,
+                        &name,
+                        &user.ssh_keys,
+                        self.config.proxy.as_deref()
+                    )? {
+                        user.ssh_keys = keys;
+                    }
+                }
+                5 => {
+                    if confirm(screen, &format!("Remove {name}?"))? {
+                        self.remove_user(&name);
+                        break;
+                    }
+                }
+                _ => break
             }
-            if i > self.config.users.len() {
-                return Ok(());
+            if let Some(slot) = self.config.users.get_mut(index) {
+                *slot = user;
             }
-            let Some(name) = input(
+        }
+        Ok(())
+    }
+
+    /// Removes the user `name`, with its password and automatic login.
+    fn remove_user(&mut self, name: &str) {
+        self.config.users.retain(|u| u.name != name);
+        self.credentials.users.remove(name);
+        if self.config.autologin.as_deref() == Some(name) {
+            self.config.autologin = None;
+        }
+    }
+
+    /// Asks for a new user. Nothing is added when its name or password is
+    /// not given.
+    fn add_user(&mut self, screen: &mut Screen) -> Result<()> {
+        let Some(name) = input(
+            screen,
+            "User name",
+            "Lowercase letters, digits, _ and -.",
+            "",
+            false
+        )?
+        else {
+            return Ok(());
+        };
+        let name = name.trim().to_string();
+        if !crate::config::valid_username(&name)
+            || crate::config::system_account(&name)
+        {
+            return message(
                 screen,
                 "User name",
-                "Lowercase letters, digits, _ and -.",
-                "",
-                false
-            )?
-            else {
-                continue;
-            };
-            let name = name.trim().to_string();
-            if !crate::config::valid_username(&name) || name == "root" {
-                message(
-                    screen,
-                    "User name",
-                    &format!("'{name}' is not a user name to add.")
-                )?;
-                continue;
-            }
-            let full_name = input(
-                screen,
-                &format!("Full name of {name}"),
-                "Shown on login screens; empty for none.",
-                "",
-                false
-            )?
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty());
-            if full_name
-                .as_deref()
-                .is_some_and(|n| !zoi_system::account::valid_full_name(n))
-            {
-                message(
-                    screen,
-                    "Full name",
-                    "A full name cannot contain ':' or ','."
-                )?;
-                continue;
-            }
-            let Some(password) = new_password(
-                screen,
-                &self.distro.passwords,
-                &format!("Password for {name}"),
-                Some(&name)
-            )?
-            else {
-                continue;
-            };
-            let sudo = confirm(
-                screen,
-                &format!("May {name} use sudo (administrator)?")
-            )?;
-            let groups = input(
-                screen,
-                &format!("Other groups for {name}"),
-                "Space-separated, such as video audio input; empty for none. \
-                 A group no package creates is created.",
-                "",
-                false
-            )?
-            .unwrap_or_default();
-            let groups: Vec<String> =
-                groups.split_whitespace().map(String::from).collect();
-            if let Some(bad) =
-                groups.iter().find(|g| !crate::config::valid_username(g))
-            {
-                message(
-                    screen,
-                    "Groups",
-                    &format!("'{bad}' is not a group name; no groups added.")
-                )?;
-            }
-            let groups =
-                if groups.iter().all(|g| crate::config::valid_username(g)) {
-                    groups
-                } else {
-                    Vec::new()
-                };
-            let ssh_keys = Self::ask_ssh_keys(screen, &name)?;
-            self.credentials.users.insert(
-                name.clone(),
-                zoi_system::secret::hash_password(&password)?
+                &format!("'{name}' is not a user name to add.")
             );
-            self.config.users.retain(|u| u.name != name);
-            self.config.users.push(User {
-                name,
-                sudo,
-                shell: None,
-                groups,
-                full_name,
-                ssh_keys
-            });
         }
+        if self.config.users.iter().any(|u| u.name == name) {
+            return message(
+                screen,
+                "User name",
+                &format!(
+                    "There is a user {name} already: choose it in the list to \
+                     change it."
+                )
+            );
+        }
+        let full_name = ask_full_name(screen, &name, "")?
+            .filter(|full_name| !full_name.is_empty());
+        let Some(password) = new_password(
+            screen,
+            &self.distro.passwords,
+            &format!("Password for {name}"),
+            Some(&name)
+        )?
+        else {
+            return Ok(());
+        };
+        let sudo =
+            confirm(screen, &format!("May {name} use sudo (administrator)?"))?;
+        let groups = ask_groups(screen, &name, &[])?.unwrap_or_default();
+        let ssh_keys = Self::ask_ssh_keys(
+            screen,
+            &name,
+            &[],
+            self.config.proxy.as_deref()
+        )?
+        .unwrap_or_default();
+        self.credentials.users.insert(
+            name.clone(),
+            zoi_system::secret::hash_password(&password)?
+        );
+        self.config.users.push(User {
+            name,
+            sudo,
+            shell: None,
+            groups,
+            full_name,
+            ssh_keys
+        });
+        Ok(())
     }
 
     /// Asks for the size and compression of zram.
@@ -3628,27 +3868,46 @@ impl Guided<'_> {
         .map(|dir| Place::Directory(PathBuf::from(dir.trim()))))
     }
 
-    /// Asks for the SSH public keys that may log in as `name`.
-    fn ask_ssh_keys(screen: &mut Screen, name: &str) -> Result<Vec<String>> {
+    /// Asks for the SSH public keys that may log in as `name`, instead of
+    /// those there `now`, fetched through `proxy` when there is one. `None`
+    /// when it was left.
+    fn ask_ssh_keys(
+        screen: &mut Screen,
+        name: &str,
+        now: &[String],
+        proxy: Option<&str>
+    ) -> Result<Option<Vec<String>>> {
+        let mut help = "To log in over SSH without the password: gh:NAME or \
+                        gl:NAME (a GitHub or GitLab account's keys), a URL, a \
+                        file, or a public key. Empty for none. The SSH server \
+                        runs with the server profile, or with the service \
+                        sshd.service."
+            .to_string();
+        if !now.is_empty() {
+            let keys: Vec<String> =
+                now.iter().map(|k| review::short_key(k)).collect();
+            let _ = write!(
+                help,
+                " This replaces {} (Esc keeps them).",
+                keys.join(", ")
+            );
+        }
         let mut source = String::new();
         loop {
             let Some(typed) = input(
                 screen,
                 &format!("SSH keys of {name}"),
-                "To log in over SSH without the password: gh:NAME or gl:NAME \
-                 (a GitHub or GitLab account's keys), a URL, a file, or a \
-                 public key. Empty for none. The SSH server runs with the \
-                 server profile, or with the service sshd.service.",
+                &help,
                 &source,
                 false
             )?
             else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             if typed.trim().is_empty() {
-                return Ok(Vec::new());
+                return Ok(Some(Vec::new()));
             }
-            match crate::config::read_ssh_keys(&typed) {
+            match crate::config::read_ssh_keys_through(&typed, proxy) {
                 Ok(keys) => {
                     message(
                         screen,
@@ -3662,7 +3921,7 @@ impl Guided<'_> {
                                 .join("\n")
                         )
                     )?;
-                    return Ok(keys);
+                    return Ok(Some(keys));
                 }
                 Err(e) => message(screen, "SSH keys", &format!("{e:#}"))?
             }
@@ -3997,7 +4256,7 @@ impl Guided<'_> {
 }
 
 /// Runs the guided installer, filling in `config` and `credentials` for an
-/// installation into `target`.
+/// installation into `target` with the program `zoi`.
 ///
 /// # Errors
 ///
@@ -4009,7 +4268,8 @@ pub fn guided(
     uefi: bool,
     advanced: bool,
     save_dir: PathBuf,
-    target: PathBuf
+    target: PathBuf,
+    zoi: String
 ) -> Result<Outcome> {
     // Drivers loaded from a stick are not a configuration.
     let loaded = *config
@@ -4052,6 +4312,7 @@ pub fn guided(
         advanced,
         save_dir,
         target,
+        zoi,
         bootloader_chosen,
         keymap_chosen: loaded,
         timezone_chosen: loaded || distro.defaults.timezone != "UTC",
@@ -4168,7 +4429,7 @@ pub fn show_recovery_key(key: &str) -> Result<()> {
 
 /// Says that the installation stopped with `error`, and offers to save its
 /// log (at `log`) to a USB drive, but not one used for the installation
-/// into `target`.
+/// into `target`, and to try again: whether that was chosen.
 ///
 /// # Errors
 ///
@@ -4177,7 +4438,7 @@ pub fn installation_stopped(
     error: &str,
     log: &Path,
     target: &Path
-) -> Result<()> {
+) -> Result<bool> {
     let mut screen = Screen::open()?;
     loop {
         let drives = crate::report::drives(target).unwrap_or_default();
@@ -4185,6 +4446,10 @@ pub fn installation_stopped(
             .iter()
             .map(|d| format!("Save the log to {}", d.describe()))
             .collect();
+        options.push(
+            "Close the disks and go back to the menu, keeping the answers"
+                .to_string()
+        );
         options.push("Look for USB drives again".to_string());
         options.push("Leave the installer".to_string());
         let help = format!(
@@ -4203,25 +4468,26 @@ pub fn installation_stopped(
             0
         )?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(drive) = drives.get(picked) else {
-            if picked == drives.len() {
-                continue;
+            match picked - drives.len() {
+                0 => return Ok(true),
+                1 => continue,
+                _ => return Ok(false)
             }
-            return Ok(());
         };
         let report = crate::report::text(log, error, &[]);
         match crate::report::save(drive, &report) {
             Ok(name) => {
-                return message(
+                message(
                     &mut screen,
                     "The log is saved",
                     &format!(
                         "It is {name} on {}. You can unplug the drive.",
                         drive.describe()
                     )
-                );
+                )?;
             }
             Err(e) => {
                 message(
@@ -4234,12 +4500,16 @@ pub fn installation_stopped(
     }
 }
 
-/// Asks what to do after installing `distro_name`, as archinstall does.
+/// Asks what to do after installing `distro_name`, as archinstall does, and
+/// shows the `warnings` of the installation.
 ///
 /// # Errors
 ///
 /// Returns an error if the terminal cannot be used.
-pub fn after_install(distro_name: &str) -> Result<AfterInstall> {
+pub fn after_install(
+    distro_name: &str,
+    warnings: &[String]
+) -> Result<AfterInstall> {
     let mut screen = Screen::open()?;
     let choices = [
         (
@@ -4259,10 +4529,12 @@ pub fn after_install(distro_name: &str) -> Result<AfterInstall> {
         )
     ];
     let options: Vec<String> = choices.iter().map(|(_, l)| l.clone()).collect();
+    let help: Vec<String> =
+        warnings.iter().map(|w| format!("Warning: {w}")).collect();
     let picked = select(
         &mut screen,
         &format!("{distro_name} is installed"),
-        "",
+        &help.join("\n"),
         &options,
         0
     )?;
@@ -4287,6 +4559,53 @@ mod tests {
         assert_eq!(box_height("aaaaaaaaaaaaaaa", 12, 3), 4);
     }
 
+    /// The editor shows what each user has.
+    #[test]
+    fn a_users_lines_say_what_is_set() {
+        let mut user = User {
+            name: "ada".to_string(),
+            sudo: false,
+            shell: None,
+            groups: Vec::new(),
+            full_name: None,
+            ssh_keys: Vec::new()
+        };
+        assert_eq!(user_line(&user, false), "ada, no password");
+        let text = user_options(&user, false).join("\n");
+        for line in [
+            "Password: none",
+            "Full name: none",
+            "May use sudo (administrator): no",
+            "Other groups: none",
+            "SSH keys: none"
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        user.sudo = true;
+        user.groups = vec!["video".to_string(), "docker".to_string()];
+        user.full_name = Some("Ada Lovelace".to_string());
+        assert_eq!(user_line(&user, true), "ada (sudo)");
+        let text = user_options(&user, true).join("\n");
+        for line in [
+            "Password: set",
+            "Full name: Ada Lovelace",
+            "May use sudo (administrator): yes",
+            "Other groups: video docker"
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_no_group_name_is_named() {
+        assert_eq!(
+            parse_groups(" video  docker "),
+            Ok(vec!["video".to_string(), "docker".to_string()])
+        );
+        assert_eq!(parse_groups(""), Ok(Vec::new()));
+        assert_eq!(parse_groups("video Audio:"), Err("Audio:".to_string()));
+    }
+
     /// Long lines of the review go on below, indented under their start.
     #[test]
     fn the_reviews_long_lines_are_wrapped() {
@@ -4296,6 +4615,48 @@ mod tests {
             "  one two\n      three"
         );
         assert_eq!(wrap_indented("  abcdefgh", 5), "  abcdefgh");
+    }
+
+    /// Some zones are two folders deep, and only go by their whole path.
+    #[test]
+    fn every_time_zone_listed_is_there() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for zone in [
+            "America/Argentina/Buenos_Aires",
+            "America/Argentina/Salta",
+            "America/New_York",
+            "Europe/Berlin",
+            "Etc/GMT+1",
+            "posix/Europe/Berlin"
+        ] {
+            let path = root.path().join(zone);
+            let folder = path.parent().expect("a folder");
+            std::fs::create_dir_all(folder).expect("folder");
+            std::fs::write(path, "").expect("zone");
+        }
+        let zones = timezones_in(root.path());
+        assert_eq!(
+            zones,
+            [
+                "America/Argentina/Buenos_Aires",
+                "America/Argentina/Salta",
+                "America/New_York",
+                "Europe/Berlin",
+                "UTC"
+            ]
+        );
+        let table = "AR\t-3436-05827\tAmerica/Argentina/Buenos_Aires\n";
+        assert_eq!(
+            crate::guess::time_zone("es_AR.UTF-8", table, &zones).as_deref(),
+            Some("America/Argentina/Buenos_Aires")
+        );
+    }
+
+    #[test]
+    fn locales_without_utf_8_in_their_name_are_offered() {
+        let list = "en_US.UTF-8 UTF-8\nen_US ISO-8859-1\nhi_IN \
+                    UTF-8\nsr_RS@latin UTF-8\n\n";
+        assert_eq!(utf8_locales(list), ["en_US.UTF-8", "hi_IN", "sr_RS@latin"]);
     }
 
     /// A whole disk, `encrypt`ed or not.
@@ -4336,6 +4697,7 @@ mod tests {
             advanced: false,
             save_dir: PathBuf::new(),
             target: PathBuf::new(),
+            zoi: "zoi".to_string(),
             bootloader_chosen: chosen,
             keymap_chosen: false,
             timezone_chosen: false,
@@ -4346,6 +4708,41 @@ mod tests {
         guided.config.profile = profile.to_string();
         guided.refresh_bootloader();
         guided.config.bootloader.as_ref().map(|b| b.kind)
+    }
+
+    /// Going from a whole disk to partitions made by hand, and back.
+    #[test]
+    fn encryption_is_kept_when_the_disk_is_set_up_another_way() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        let details = crate::beside::DiskDetails {
+            table: crate::beside::parse_sfdisk(
+                r#"{"partitiontable": {"label": "gpt", "device": "/dev/vda",
+                "firstlba": 2048, "lastlba": 209715166, "sectorsize": 512,
+                "partitions": [
+                  {"node": "/dev/vda1", "start": 2048, "size": 2097152,
+                   "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"}]}}"#
+            )
+            .expect("table"),
+            filesystems: Vec::new(),
+            esp_free: 0,
+            esp_files: Vec::new()
+        };
+        let uses = |config: &InstallConfig, old| {
+            first_uses(config, &details, Bootloader::SystemdBoot, old)
+        };
+        assert!(!uses(&config, None).encrypt);
+        config.disk = Some(whole_disk(true));
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.unlock = Unlock::Tpm2;
+        }
+        let layout = uses(&config, None);
+        assert!(layout.encrypt);
+        assert_eq!(layout.unlock, Unlock::Tpm2);
+        assert_eq!(uses(&config, Some(&layout)), layout);
+        config.disk = Some(DiskConfig::Manual(layout));
+        assert!(config.encrypts());
+        assert_eq!(config.unlock(), Unlock::Tpm2);
     }
 
     #[test]

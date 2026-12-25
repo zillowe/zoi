@@ -34,7 +34,17 @@ pub const ESCROW_FILE: &str = "/root/recovery-key.cms";
 ///
 /// Returns an error if it cannot be read, or has expired.
 pub fn certificate(source: &str) -> Result<X509> {
-    let text = crate::config::read_text(source)?;
+    certificate_through(source, None)
+}
+
+/// [`certificate`], a URL being fetched through the HTTP proxy `proxy` when
+/// there is one.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be read, is not one, or has expired.
+pub fn certificate_through(source: &str, proxy: Option<&str>) -> Result<X509> {
+    let text = crate::config::read_text_through(source, proxy)?;
     let certificate = X509::from_pem(text.as_bytes())
         .with_context(|| format!("{source} is not a PEM certificate"))?;
     let now = openssl::asn1::Asn1Time::days_from_now(0)?;

@@ -18,7 +18,8 @@ use crate::disk::{Layout, MountedFs};
 use crate::distro::Distro;
 use crate::run::Runner;
 
-/// The pool the installer creates.
+/// The pool the installer creates; another name when a disk that stays has
+/// one of this name ([`free_name`]).
 pub const POOL: &str = "zoios";
 
 /// The filesystems the installer creates in it and where they are mounted,
@@ -75,6 +76,31 @@ fn pool_uuid(report: &str, name: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Whether anything in `value` is named `name`.
+fn is_named(value: &serde_json::Value, name: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.get("name").and_then(serde_json::Value::as_str) == Some(name)
+                || map.values().any(|v| is_named(v, name))
+        }
+        serde_json::Value::Array(list) => {
+            list.iter().any(|v| is_named(v, name))
+        }
+        _ => false
+    }
+}
+
+/// A pool name nothing in `report` (what `stratis report` prints) has,
+/// pools that are stopped included: [`POOL`], or that with a number.
+fn free_name(report: &str) -> String {
+    let report: serde_json::Value =
+        serde_json::from_str(report).unwrap_or_default();
+    std::iter::once(POOL.to_string())
+        .chain((2..100).map(|n| format!("{POOL}-{n}")))
+        .find(|name| !is_named(&report, name))
+        .unwrap_or_else(|| POOL.to_string())
+}
+
 /// Creates the pool on `device` and its filesystems, mounts them at `target`
 /// and adds them to `layout`.
 ///
@@ -98,21 +124,28 @@ pub fn create(
     runner.run("wipefs", &["-a", device])?;
     runner.run("udevadm", &["settle"])?;
     runner.run("systemctl", &["start", "stratisd.service"])?;
-    runner.run("stratis", &["pool", "create", POOL, device])?;
-    let uuid = if runner.dry_run() {
-        format!("<UUID of pool {POOL}>")
+    // Another Stratis system may be on a disk that stays.
+    let pool = if runner.dry_run() {
+        POOL.to_string()
     } else {
-        pool_uuid(&Runner::query("stratis", &["report"])?, POOL)
-            .ok_or_else(|| anyhow!("stratisd does not list the pool {POOL}"))?
+        free_name(&Runner::query("stratis", &["report"])?)
+    };
+    let pool = pool.as_str();
+    runner.run("stratis", &["pool", "create", pool, device])?;
+    let uuid = if runner.dry_run() {
+        format!("<UUID of pool {pool}>")
+    } else {
+        pool_uuid(&Runner::query("stratis", &["report"])?, pool)
+            .ok_or_else(|| anyhow!("stratisd does not list the pool {pool}"))?
     };
     let target = target.to_string_lossy();
     for (name, _) in FILESYSTEMS {
-        runner.run("stratis", &["filesystem", "create", POOL, name])?;
+        runner.run("stratis", &["filesystem", "create", pool, name])?;
     }
     // Their names in /dev/stratis come from udev.
     runner.run("udevadm", &["settle"])?;
     for (name, mount) in FILESYSTEMS {
-        let device = format!("/dev/stratis/{POOL}/{name}");
+        let device = format!("/dev/stratis/{pool}/{name}");
         let dir = format!("{}{mount}", target.trim_end_matches('/'));
         runner.run("mkdir", &["-p", &dir])?;
         runner.run("mount", &[&device, &dir])?;
@@ -123,7 +156,7 @@ pub fn create(
             options: "defaults,noatime".to_string()
         });
     }
-    layout.root_device = format!("/dev/stratis/{POOL}/root");
+    layout.root_device = format!("/dev/stratis/{pool}/root");
     layout.root_fstype = "xfs".to_string();
     layout.stratis_pool = Some(uuid);
     Ok(())
@@ -145,5 +178,14 @@ mod tests {
         );
         assert_eq!(pool_uuid(report, "other"), None);
         assert_eq!(pool_uuid("no JSON", POOL), None);
+    }
+
+    #[test]
+    fn a_second_pool_gets_another_name() {
+        assert_eq!(free_name(r#"{"pools": []}"#), "zoios");
+        assert_eq!(free_name(r#"{"pools": [{"name": "zoios"}]}"#), "zoios-2");
+        let stopped = r#"{"pools": [{"name": "zoios-2"}],
+          "stopped_pools": [{"name": "zoios", "devices": []}]}"#;
+        assert_eq!(free_name(stopped), "zoios-3");
     }
 }

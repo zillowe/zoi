@@ -359,7 +359,7 @@ features:
   networkmanager: ["@core/networkmanager"]
   grub: ["@core/grub"]
   grub-efi: ["@core/grub", "@core/efibootmgr"]
-  systemd-boot: ["@core/systemd"]
+  systemd-boot: ["@core/systemd", "@core/efibootmgr"]
   # Unified kernel images, built with ukify.
   uki: ["@core/systemd:ukify"]
   limine: ["@core/limine", "@core/efibootmgr"]

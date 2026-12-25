@@ -18,10 +18,16 @@ pub mod autologin;
 pub mod beside;
 /// The new system's bootloader, initramfs and kernel command line.
 pub mod boot;
+/// Closing what an installation that stopped left open.
+pub mod cleanup;
 /// The installation's configuration and credentials.
 pub mod config;
 /// Disks: listing, laying out, reading a mounted layout.
 pub mod disk;
+/// Checks of a disk layout: room for swap, thin LVM, encryption, the ESP.
+pub mod disk_checks;
+/// Names of disks that stay the same.
+pub mod diskname;
 /// The distribution being installed.
 pub mod distro;
 /// Joining an Active Directory domain.

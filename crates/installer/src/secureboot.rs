@@ -9,11 +9,13 @@
 //! the system from the first boot. Otherwise the keys are only made: they
 //! can be enrolled later, from setup mode.
 //!
-//! The order matters: the keys are enrolled, then everything is signed,
-//! then the bootloader is installed, and only then is LUKS sealed to the
-//! TPM2. Enrolling keys changes what PCR 7 measures from the next boot on,
-//! so a seal made now would not open then: after an enrollment the seal is
-//! made at the first boot with Secure Boot on ([`first_boot_tpm2_unit`]).
+//! The order matters: the keys are made, everything is signed with them, the
+//! bootloader is installed, and only then are the keys enrolled: firmware
+//! that refuses them, or an installation that stops earlier, leaves nothing
+//! that cannot start. LUKS is sealed to the TPM2 last. Enrolling keys changes
+//! what PCR 7 measures from the next boot on, so a seal made now would not
+//! open then: after an enrollment the seal is made at the first boot with
+//! Secure Boot on ([`first_boot_tpm2_unit`]).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -153,9 +155,8 @@ fn in_target(
     )
 }
 
-/// Makes the new system's keys and, with [`Plan::CreateAndEnroll`],
-/// enrolls them. Returns the key to sign with (paths inside the system):
-/// sbctl's.
+/// Makes the new system's keys. Returns the key to sign with (paths inside
+/// the system): sbctl's. [`enroll_keys`] enrolls them later.
 ///
 /// # Errors
 ///
@@ -164,8 +165,7 @@ pub fn set_up_keys(
     runner: &mut Runner,
     zoi: &str,
     target: &Path,
-    plan: Plan,
-    setup: Option<&SecureBootSetup>
+    plan: Plan
 ) -> Result<Option<SigningKey>> {
     if !plan.signs() {
         return Ok(None);
@@ -178,15 +178,6 @@ pub fn set_up_keys(
         in_target(runner, zoi, target, "sbctl", &["create-keys"])?;
     } else {
         runner.note("the new system already has sbctl keys: they are kept");
-    }
-    if plan == Plan::CreateAndEnroll {
-        let mut args = vec!["enroll-keys"];
-        if setup.is_none_or(|s| s.microsoft) {
-            args.push("--microsoft");
-        }
-        in_target(runner, zoi, target, "sbctl", &args)?;
-    } else {
-        runner.note("the keys are not enrolled into the firmware");
     }
     if runner.dry_run() {
         return Ok(Some(SigningKey {
@@ -205,6 +196,54 @@ pub fn set_up_keys(
         })
 }
 
+/// The firmware's variables holding the keys, which `sbctl` writes. The
+/// kernel protects those there already from being changed.
+const KEY_VARIABLES: [&str; 3] = [
+    "PK-8be4df61-93ca-11d2-aa0d-00e098032b8c",
+    "KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c",
+    "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
+];
+
+/// Enrolls the new system's keys into the firmware with
+/// [`Plan::CreateAndEnroll`], once its signed bootloader is in place. A
+/// firmware that refuses them does not stop the installation: the system
+/// starts without Secure Boot, and what to do is told.
+pub fn enroll_keys(
+    runner: &mut Runner,
+    zoi: &str,
+    target: &Path,
+    plan: Plan,
+    setup: Option<&SecureBootSetup>
+) {
+    if plan != Plan::CreateAndEnroll {
+        if plan.signs() {
+            runner.note("the keys are not enrolled into the firmware");
+        }
+        return;
+    }
+    runner.stage("Enrolling the Secure Boot keys into the firmware");
+    let mut args = vec!["enroll-keys"];
+    if setup.is_none_or(|s| s.microsoft) {
+        args.push("--microsoft");
+    }
+    for name in KEY_VARIABLES {
+        let file = Path::new("/sys/firmware/efi/efivars").join(name);
+        // sbctl says so itself when this was not enough.
+        if !runner.dry_run() && file.exists() {
+            let _ = runner.run("chattr", &["-i", &file.to_string_lossy()]);
+        }
+    }
+    if let Err(e) = in_target(runner, zoi, target, "sbctl", &args) {
+        runner.note(&format!("{e:#}"));
+        runner.note(&format!(
+            "the firmware did not take the Secure Boot keys. The new system \
+             starts with Secure Boot off; to turn it on, clear all keys in \
+             the firmware settings (setup mode) and run `sbctl {}` in it",
+            args.join(" ")
+        ));
+    }
+}
+
 /// The key file sealing the LUKS volumes to the TPM2 at the first boot
 /// uses, inside the new system (on its encrypted root, readable by root
 /// only, and removed once used).
@@ -217,7 +256,8 @@ pub const TPM2_ENROLL_UNIT: &str = "zoios-tpm2-enroll.service";
 /// UUIDs) to the TPM2's PCR 7 at the first boot with Secure Boot on (the
 /// keys enrolled during the installation are measured from then on): it
 /// unlocks each with [`TPM2_ENROLL_KEY`], enrolls the TPM2, then removes
-/// that key from the volume and the disk.
+/// that key from the volume and the disk. A volume the key no longer opens
+/// was done before the unit was interrupted.
 #[must_use]
 pub fn first_boot_tpm2_unit(uuids: &[String]) -> String {
     let mut script = String::from("set -e; ");
@@ -225,9 +265,11 @@ pub fn first_boot_tpm2_unit(uuids: &[String]) -> String {
         let device = format!("/dev/disk/by-uuid/{uuid}");
         let _ = write!(
             script,
-            "systemd-cryptenroll --unlock-key-file={TPM2_ENROLL_KEY} \
+            "test -e {device}; if cryptsetup open --test-passphrase \
+             --key-file={TPM2_ENROLL_KEY} {device}; then systemd-cryptenroll \
+             --unlock-key-file={TPM2_ENROLL_KEY} --wipe-slot=tpm2 \
              --tpm2-device=auto --tpm2-pcrs=7 {device}; cryptsetup \
-             luksRemoveKey --batch-mode {device} {TPM2_ENROLL_KEY}; "
+             luksRemoveKey --batch-mode {device} {TPM2_ENROLL_KEY}; fi; "
         );
     }
     let _ = write!(script, "rm -f {TPM2_ENROLL_KEY}");
@@ -300,7 +342,16 @@ mod tests {
 
     #[test]
     fn the_first_boot_seal_removes_its_key() {
-        let unit = first_boot_tpm2_unit(&["1111".to_string()]);
+        let unit =
+            first_boot_tpm2_unit(&["1111".to_string(), "2222".to_string()]);
+        // Interrupted after the first volume, it goes on with the second.
+        for uuid in ["1111", "2222"] {
+            let check = format!(
+                "if cryptsetup open --test-passphrase \
+                 --key-file={TPM2_ENROLL_KEY} /dev/disk/by-uuid/{uuid}; then"
+            );
+            assert!(unit.contains(&check), "{check}\n{unit}");
+        }
         assert!(unit.contains("ConditionSecurity=uefi-secureboot"), "{unit}");
         assert!(
             unit.contains(

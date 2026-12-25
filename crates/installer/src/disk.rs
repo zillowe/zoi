@@ -4,7 +4,8 @@
 //! A whole disk gets a GPT with, in order: an EFI system partition (UEFI) or
 //! a 1 MiB BIOS boot partition (GRUB on BIOS), then `/`, then `/home` when it
 //! is separate. `/` (and `/home`) can be LUKS2 volumes. btrfs gets
-//! subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`.
+//! subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and `/.snapshots`,
+//! and for the data a rollback of `/` leaves alone ([`BTRFS_SUBVOLUMES`]).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -309,11 +310,31 @@ pub(crate) fn log_table(runner: &mut Runner, device: &str) {
     }
 }
 
+/// The PARTUUIDs of the partitions on `device`; none when it has no table.
+fn partition_uuids(runner: &Runner, device: &str) -> Vec<String> {
+    if runner.dry_run() {
+        return Vec::new();
+    }
+    Runner::query("sfdisk", &["--json", device])
+        .and_then(|json| crate::beside::parse_sfdisk(&json))
+        .map(|table| {
+            table
+                .partitions
+                .into_iter()
+                .filter_map(|part| part.uuid)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The path of partition `number` on `disk`: `/dev/sda2`, but
-/// `/dev/nvme0n1p2` when the disk name ends in a digit.
+/// `/dev/nvme0n1p2` when the disk name ends in a digit, and `-part2` behind
+/// one of udev's links (in a review for another machine).
 #[must_use]
 pub fn partition_path(disk: &str, number: u32) -> String {
-    if disk.ends_with(|c: char| c.is_ascii_digit()) {
+    if disk.starts_with("/dev/disk/") {
+        format!("{disk}-part{number}")
+    } else if disk.ends_with(|c: char| c.is_ascii_digit()) {
         format!("{disk}p{number}")
     } else {
         format!("{disk}{number}")
@@ -341,6 +362,21 @@ pub struct LuksVolume {
     /// Its `/dev/mapper` name.
     pub name: String
 }
+
+/// A partition that is kept the same as the EFI system partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EspCopy {
+    /// The partition.
+    pub device: String,
+    /// How `system.lua` names it: `UUID=...`.
+    pub reference: String
+}
+
+/// How the EFI system partition is mounted when there are copies of it: the
+/// system also starts without it, after its disk failed. What needs it at
+/// boot still waits for it.
+const REPLACEABLE_ESP: &str = "umask=0077,nofail,x-systemd.device-timeout=10s,\
+                               x-systemd.before=local-fs.target";
 
 /// The installation's disks, set up and mounted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -379,12 +415,21 @@ pub struct Layout {
     pub xbootldr: Option<String>,
     /// Other systems' EFI loaders on the ESP, for the boot menu.
     pub other_systems: Vec<OtherLoader>,
+    /// The EFI system partitions (or Limine's FAT partitions) on a
+    /// mirror's other disks, which Zoi keeps the same as the first.
+    pub esp_copies: Vec<EspCopy>,
     /// More disks to install the BIOS bootloader to (a RAID set's).
     pub extra_boot_disks: Vec<String>,
+    /// The PARTUUIDs of the partitions that were on the erased disks: what
+    /// the firmware remembers of them is gone.
+    pub erased_partitions: Vec<String>,
     /// The UUIDs of the mdadm arrays to assemble at boot.
     pub md_uuids: Vec<String>,
     /// `/etc/mdadm.conf` for the new system.
     pub md_conf: Option<String>,
+    /// `/etc/crypttab` for the new system: a swap partition encrypted with a
+    /// random key.
+    pub crypttab: Option<String>,
     /// The UUID of the Stratis pool holding `/`, started at boot, when the
     /// installer created one.
     pub stratis_pool: Option<String>
@@ -426,14 +471,27 @@ pub(crate) fn uuid_of(runner: &Runner, device: &str) -> Result<String> {
     Ok(uuid)
 }
 
-/// The btrfs subvolumes created, and where they are mounted.
+/// The btrfs subvolumes created, and where they are mounted. Snapshots of
+/// `/` leave out the others. Zoi's records (`/var/lib/zoi`), `/etc` and
+/// `/opt` are not among them: they go back together with the packages.
 pub const BTRFS_SUBVOLUMES: &[(&str, &str)] = &[
     ("@", "/"),
     ("@home", "/home"),
     ("@log", "/var/log"),
     ("@cache", "/var/cache"),
-    ("@snapshots", "/.snapshots")
+    ("@snapshots", "/.snapshots"),
+    ("@srv", "/srv"),
+    // Not `@root`, which other distributions call the subvolume of `/`.
+    ("@roothome", "/root"),
+    ("@machines", "/var/lib/machines"),
+    ("@containers", "/var/lib/containers"),
+    ("@libvirt", "/var/lib/libvirt/images")
 ];
+
+/// The subvolumes with people's data beside `@home`: replacing a system
+/// keeps those there are.
+pub const BTRFS_DATA_SUBVOLUMES: &[&str] =
+    &["@srv", "@machines", "@containers", "@libvirt"];
 
 /// The btrfs subvolume holding a swap file, and where it is mounted: its
 /// own, so snapshots of `/` leave the swap file out.
@@ -450,10 +508,27 @@ pub fn btrfs_subvolumes(swap_file: bool) -> Vec<(&'static str, &'static str)> {
     list
 }
 
+/// The mode of the directory mounted at `mount`, when others may not read
+/// it: a new subvolume can be read by everyone.
+fn subvolume_mode(mount: &str) -> Option<&'static str> {
+    match mount {
+        "/root" => Some("0750"),
+        "/var/lib/machines" => Some("0700"),
+        "/var/lib/libvirt/images" => Some("0711"),
+        _ => None
+    }
+}
+
 /// The mount options of the btrfs subvolume `subvolume`, compressed with
 /// zstd when `compress`.
 #[must_use]
 pub fn btrfs_options(subvolume: &str, compress: bool) -> String {
+    // Old programs in a snapshot may have holes fixed since: none of them
+    // runs as root from there. Booting one mounts it on its own.
+    if subvolume == "@snapshots" {
+        let compress = if compress { "compress=zstd," } else { "" };
+        return format!("subvol={subvolume},{compress}noatime,nosuid,nodev");
+    }
     // A swap file is never compressed (it is NOCOW).
     if compress && subvolume != BTRFS_SWAP_SUBVOLUME.0 {
         format!("subvol={subvolume},compress=zstd,noatime")
@@ -545,6 +620,24 @@ pub fn fat_boot_mount(
     }
 }
 
+/// The least the physical volume holding `/` and `/home` of `disk` needs, in
+/// MiB. A thin pool takes only [`THIN_POOL_PERCENT`] of it, and has metadata
+/// beside it.
+pub(crate) fn lvm_min_mib(disk: &WholeDisk) -> u64 {
+    let volumes = disk
+        .root_size_gib
+        .saturating_add(MIN_HOME_GIB)
+        .saturating_mul(1024);
+    if disk.lvm_thin {
+        volumes
+            .saturating_mul(100)
+            .div_ceil(THIN_POOL_PERCENT)
+            .saturating_add(1024)
+    } else {
+        volumes
+    }
+}
+
 /// How `disk` is partitioned for `bootloader` on a UEFI (`uefi`) or BIOS
 /// machine.
 #[must_use]
@@ -568,9 +661,7 @@ pub fn partition_plan(
         let _ = writeln!(script, "type={kind}, name=\"{name}\"");
         let min_mib = match role {
             PartitionRole::Home => MIN_HOME_GIB * 1024,
-            PartitionRole::Lvm if separate_home => {
-                (disk.root_size_gib + MIN_HOME_GIB).saturating_mul(1024)
-            }
+            PartitionRole::Lvm if separate_home => lvm_min_mib(disk),
             _ => MIN_ROOT_GIB * 1024
         };
         partitions.push(PlannedPartition {
@@ -775,6 +866,9 @@ pub(crate) fn enroll(
 /// The thin pool in [`VOLUME_GROUP`] holding thin logical volumes.
 const THIN_POOL: &str = "pool";
 
+/// How much of the volume group's room the thin pool takes, in percent.
+const THIN_POOL_PERCENT: u64 = 95;
+
 /// How large the thin `/` and `/home` are, of a pool of `pool` bytes: `/`
 /// as asked and `/home` the rest, or all for `/`. Together they are never
 /// larger than the pool, which would stop the system when it fills.
@@ -803,6 +897,7 @@ fn thin_volumes(
     disk: &WholeDisk,
     separate_home: bool
 ) -> Result<()> {
+    let share = format!("{THIN_POOL_PERCENT}%FREE");
     runner.run(
         "lvcreate",
         &[
@@ -810,7 +905,7 @@ fn thin_volumes(
             "--type",
             "thin-pool",
             "-l",
-            "95%FREE",
+            &share,
             "-n",
             THIN_POOL,
             VOLUME_GROUP
@@ -906,8 +1001,10 @@ pub fn set_up_whole_disk(
     target: &Path
 ) -> Result<Layout> {
     ensure_free(runner, &disk.disks())?;
+    let mut erased_partitions = Vec::new();
     for device in disk.disks() {
         log_table(runner, device);
+        erased_partitions.extend(partition_uuids(runner, device));
     }
     let plan = partition_plan(disk, uefi, bootloader);
     // The RAID set's disks, each laid out as the first.
@@ -982,8 +1079,8 @@ pub fn set_up_whole_disk(
             esp: true
         });
     }
-    // The other disks' ESPs are made, for a copy of the first to boot
-    // from if it fails, but not mounted.
+    // The other disks' ESPs, copies of the first to boot from if it fails,
+    // are not mounted.
     let spare_fat: Vec<String> = plan
         .fat_boot
         .map(|n| {
@@ -1006,6 +1103,7 @@ pub fn set_up_whole_disk(
     )?;
     layout.fat_partition = fat_partition;
     layout.boot_disk = Some(disk.device.clone());
+    layout.erased_partitions = erased_partitions;
     layout.bios_boot_partition = plan.bios_boot;
     layout.extra_boot_disks =
         members.iter().skip(1).map(ToString::to_string).collect();
@@ -1213,6 +1311,13 @@ pub fn format_and_mount(
     }
     for spare in &prepared.spare_fat {
         runner.run("mkfs.fat", &["-F", "32", "-n", "ESP", spare])?;
+        // Without its first disk, a RAID0 has no system to start.
+        if disk.raid != Some(RaidLevel::Raid0) {
+            layout.esp_copies.push(EspCopy {
+                device: spare.clone(),
+                reference: format!("UUID={}", uuid_of(runner, spare)?)
+            });
+        }
     }
 
     let fs_name = disk.filesystem.name().to_string();
@@ -1248,7 +1353,11 @@ pub fn format_and_mount(
                 compress: disk.compress,
                 swap_file,
                 replace: false,
-                home_elsewhere: home_device.is_some()
+                elsewhere: if home_device.is_some() {
+                    vec!["/home"]
+                } else {
+                    Vec::new()
+                }
             },
             target,
             &mut layout
@@ -1311,7 +1420,11 @@ pub fn format_and_mount(
             device: format!("UUID={}", uuid_of(runner, &fat.device)?),
             mount: fat.mount.clone(),
             fstype: "vfat".to_string(),
-            options: "umask=0077".to_string()
+            options: if layout.esp_copies.is_empty() {
+                "umask=0077".to_string()
+            } else {
+                REPLACEABLE_ESP.to_string()
+            }
         });
         if fat.esp {
             layout.esp = Some(fat.mount.clone());
@@ -1334,10 +1447,11 @@ pub(crate) struct BtrfsRoot<'a> {
     /// Make `@swap` for a swap file.
     pub swap_file: bool,
     /// It holds an old system: its subvolumes are replaced, all but
-    /// `@home` and those the installer does not make.
+    /// `@home`, [`BTRFS_DATA_SUBVOLUMES`] and those the installer does not
+    /// make.
     pub replace: bool,
-    /// `/home` is another filesystem: no `@home`.
-    pub home_elsewhere: bool
+    /// Where other filesystems are mounted: no subvolumes for these.
+    pub elsewhere: Vec<&'a str>
 }
 
 /// Creates the subvolumes of the freshly made btrfs `root` (or replaces an
@@ -1359,6 +1473,7 @@ pub(crate) fn mount_btrfs_subvolumes(
         for (subvolume, mount) in btrfs_subvolumes(true) {
             let path = format!("{target_str}/{subvolume}");
             if mount != "/home"
+                && !BTRFS_DATA_SUBVOLUMES.contains(&subvolume)
                 && (runner.dry_run() || Path::new(&path).exists())
             {
                 // With the subvolumes in it: snapshots, and those services
@@ -1369,17 +1484,19 @@ pub(crate) fn mount_btrfs_subvolumes(
     } else {
         runner.run("mount", &[root.device, &target_str])?;
     }
-    if root.home_elsewhere {
-        subvolumes.retain(|(_, mount)| *mount != "/home");
-    }
+    subvolumes.retain(|(_, mount)| !root.elsewhere.contains(mount));
     for (subvolume, mount) in &subvolumes {
-        if root.replace && *mount == "/home" {
+        let path = format!("{target_str}/{subvolume}");
+        let kept = *mount == "/home"
+            || (BTRFS_DATA_SUBVOLUMES.contains(subvolume)
+                && Path::new(&path).exists());
+        if root.replace && kept {
             continue;
         }
-        runner.run(
-            "btrfs",
-            &["subvolume", "create", &format!("{target_str}/{subvolume}")]
-        )?;
+        runner.run("btrfs", &["subvolume", "create", &path])?;
+        if let Some(mode) = subvolume_mode(mount) {
+            runner.run("chmod", &[mode, &path])?;
+        }
     }
     runner.run("umount", &[&target_str])?;
     for (subvolume, mount) in &subvolumes {
@@ -1499,6 +1616,8 @@ pub fn parse_mounted(
     let target = target.to_string_lossy();
     let target = target.trim_end_matches('/');
     let mut layout = Layout::default();
+    // The FAT boot partitions: mount point, device and partition type.
+    let mut fat: Vec<(String, String, String)> = Vec::new();
     for mount in mounts {
         if VIRTUAL_FS.contains(&mount.fstype.as_str()) {
             continue;
@@ -1539,11 +1658,12 @@ pub fn parse_mounted(
                 .map(|s| s.trim_start_matches('/').to_string());
             layout.boot_disk.clone_from(&info.disk);
         }
-        if (inside == "/boot" || inside == "/boot/efi" || inside == "/efi")
-            && mount.fstype == "vfat"
-        {
-            layout.esp = Some(inside.clone());
-            layout.fat_partition = Some(source.to_string());
+        if FAT_MOUNTS.contains(&inside.as_str()) && mount.fstype == "vfat" {
+            fat.push((
+                inside.clone(),
+                source.to_string(),
+                info.part_type.unwrap_or_default()
+            ));
         }
         layout.filesystems.push(MountedFs {
             device,
@@ -1559,8 +1679,77 @@ pub fn parse_mounted(
              there, with the other filesystems under it"
         ));
     }
+    // The ESP by its partition type, else by where one usually is.
+    let esp = fat
+        .iter()
+        .find(|(_, _, kind)| parttype::is(kind, parttype::ESP))
+        .or_else(|| {
+            FAT_MOUNTS
+                .iter()
+                .find_map(|at| fat.iter().find(|(mount, _, _)| mount == at))
+        });
+    if let Some((mount, source, _)) = esp {
+        layout.esp = Some(mount.clone());
+        layout.fat_partition = Some(source.clone());
+        // A FAT /boot beside a GRUB ESP is just /boot.
+        layout.xbootldr = fat
+            .iter()
+            .find(|(at, _, kind)| {
+                mount == "/efi"
+                    && at == "/boot"
+                    && parttype::is(kind, parttype::XBOOTLDR)
+            })
+            .map(|(at, _, _)| at.clone());
+    }
     layout.filesystems.sort_by_key(|a| a.mount.len());
     Ok(layout)
+}
+
+/// Where a FAT boot partition can be mounted; an ESP whose type is not known
+/// is the first of them.
+const FAT_MOUNTS: [&str; 3] = ["/boot/efi", "/efi", "/boot"];
+
+/// Why the mounted `layout` cannot start with `bootloader` on a UEFI (`uefi`)
+/// or BIOS machine: its boot partitions are missing, or not where the
+/// bootloader finds the kernels. With `uki` systemd-boot starts unified
+/// kernel images, which are on the ESP itself.
+#[must_use]
+pub fn mounted_boot_problem(
+    layout: &Layout,
+    uefi: bool,
+    bootloader: Bootloader,
+    uki: bool
+) -> Option<String> {
+    let esp = layout.esp.as_deref();
+    if !uefi {
+        return (bootloader == Bootloader::Limine && esp != Some("/boot"))
+            .then(|| {
+                "Limine needs a FAT partition mounted at /boot of the new \
+                 system"
+                    .to_string()
+            });
+    }
+    let Some(esp) = esp else {
+        return Some(
+            "no EFI system partition is mounted at /boot, /efi or /boot/efi \
+             of the new system"
+                .to_string()
+        );
+    };
+    let on_esp = bootloader == Bootloader::SystemdBoot && uki;
+    if bootloader == Bootloader::Grub
+        || on_esp
+        || esp == "/boot"
+        || layout.xbootldr.is_some()
+    {
+        return None;
+    }
+    Some(format!(
+        "{} cannot read the kernels in /boot with the EFI system partition at \
+         {esp}: mount that at /boot, or at /efi with a FAT partition of type \
+         \"Linux extended boot\" at /boot",
+        bootloader.label()
+    ))
 }
 
 /// What the installer needs to know about a mounted device: what it is
@@ -1572,7 +1761,9 @@ pub struct DeviceInfo {
     /// It is (or is built on) an LVM logical volume.
     pub lvm: bool,
     /// The whole disk it is on (the first, if several).
-    pub disk: Option<String>
+    pub disk: Option<String>,
+    /// Its own GPT partition type, when it is a partition.
+    pub part_type: Option<String>
 }
 
 /// A device and what it is built on, in `lsblk --inverse --json` output.
@@ -1586,6 +1777,9 @@ struct StackDevice {
     /// Its UUID (the LUKS header's, on a LUKS partition).
     #[serde(default)]
     uuid: Option<String>,
+    /// Its GPT partition type.
+    #[serde(default)]
+    parttype: Option<String>,
     /// The devices it is built on.
     #[serde(default)]
     children: Vec<StackDevice>
@@ -1599,8 +1793,9 @@ struct Stack {
 }
 
 /// Reads what a device is built on from
-/// `lsblk --inverse --json -p -o PATH,TYPE,UUID <device>` output: LUKS
-/// volumes (an LV on LUKS, LUKS on a partition), LVM, and the disk.
+/// `lsblk --inverse --json -p -o PATH,TYPE,UUID,PARTTYPE <device>` output:
+/// LUKS volumes (an LV on LUKS, LUKS on a partition), LVM, the disk, and its
+/// partition type.
 ///
 /// # Errors
 ///
@@ -1634,7 +1829,13 @@ pub fn parse_device_stack(json: &str) -> Result<DeviceInfo> {
     }
     let stack: Stack =
         serde_json::from_str(json).context("parsing lsblk --inverse")?;
-    let mut info = DeviceInfo::default();
+    let mut info = DeviceInfo {
+        part_type: stack
+            .blockdevices
+            .first()
+            .and_then(|device| device.parttype.clone()),
+        ..Default::default()
+    };
     for device in &stack.blockdevices {
         walk(device, &mut info);
     }
@@ -1646,7 +1847,14 @@ pub fn parse_device_stack(json: &str) -> Result<DeviceInfo> {
 pub fn inspect_device(device: &str) -> Option<DeviceInfo> {
     let json = Runner::query(
         "lsblk",
-        &["--inverse", "--json", "-p", "-o", "PATH,TYPE,UUID", device]
+        &[
+            "--inverse",
+            "--json",
+            "-p",
+            "-o",
+            "PATH,TYPE,UUID,PARTTYPE",
+            device
+        ]
     )
     .ok()?;
     parse_device_stack(&json).ok()
@@ -1749,6 +1957,10 @@ mod tests {
         assert_eq!(partition_path("/dev/sda", 2), "/dev/sda2");
         assert_eq!(partition_path("/dev/nvme0n1", 1), "/dev/nvme0n1p1");
         assert_eq!(partition_path("/dev/mmcblk0", 3), "/dev/mmcblk0p3");
+        assert_eq!(
+            partition_path("/dev/disk/by-id/ata-Disk_S1", 2),
+            "/dev/disk/by-id/ata-Disk_S1-part2"
+        );
     }
 
     #[test]
@@ -1901,6 +2113,103 @@ mod tests {
         );
         // The ESP, then / and at least 1 GiB of /home in the volume group.
         assert_eq!(plan.required_bytes(), (1024 + 30_720 + 1024 + 2) << 20);
+        // A thin pool that takes 95% of the group still has to hold both.
+        let thin = WholeDisk {
+            lvm_thin: true,
+            root_size_gib: 97,
+            ..disk
+        };
+        let plan = partition_plan(&thin, true, Bootloader::SystemdBoot);
+        assert!(plan.required_bytes() > 100 << 30);
+        let pool = lvm_min_mib(&thin) * 95 / 100;
+        assert!(thin_sizes(pool << 20, 97, true).is_ok());
+    }
+
+    /// The layout of an ESP and an XBOOTLDR partition mounted by hand, read
+    /// in the order `mounts` lists them: mount point and partition type.
+    fn mounted(mounts: &[(&str, uuid::Uuid)]) -> Layout {
+        let mut json = r#"{"filesystems":[{"target":"/mnt",
+          "source":"/dev/vda3","fstype":"ext4","options":"rw","uuid":"a"}"#
+            .to_string();
+        for (at, _) in mounts {
+            let _ = write!(
+                json,
+                r#",{{"target":"/mnt{at}","source":"/dev{at}",
+                "fstype":"vfat","options":"rw","uuid":"b"}}"#
+            );
+        }
+        json.push_str("]}");
+        let inspect = |device: &str| {
+            let (_, kind) = mounts
+                .iter()
+                .find(|(at, _)| device == format!("/dev{at}"))?;
+            Some(DeviceInfo {
+                part_type: Some(kind.to_string()),
+                ..Default::default()
+            })
+        };
+        parse_mounted(&json, Path::new("/mnt"), &inspect).expect("layout")
+    }
+
+    #[test]
+    fn an_esp_mounted_at_efi_needs_a_boot_partition() {
+        let both = [("/boot", parttype::XBOOTLDR), ("/efi", parttype::ESP)];
+        let mut reversed = both;
+        reversed.reverse();
+        for mounts in [both, reversed] {
+            let layout = mounted(&mounts);
+            assert_eq!(layout.esp.as_deref(), Some("/efi"));
+            assert_eq!(layout.fat_partition.as_deref(), Some("/dev/efi"));
+            assert_eq!(layout.xbootldr.as_deref(), Some("/boot"));
+            for boot in [Bootloader::SystemdBoot, Bootloader::Limine] {
+                assert_eq!(
+                    mounted_boot_problem(&layout, true, boot, false),
+                    None
+                );
+            }
+        }
+        let layout = mounted(&[("/efi", parttype::ESP)]);
+        let problem = |boot, uki| {
+            mounted_boot_problem(&layout, true, boot, uki).is_some()
+        };
+        assert!(problem(Bootloader::SystemdBoot, false));
+        assert!(!problem(Bootloader::SystemdBoot, true));
+        assert!(problem(Bootloader::Limine, true));
+        assert!(!problem(Bootloader::Grub, false));
+        let none = mounted(&[]);
+        assert!(
+            mounted_boot_problem(&none, true, Bootloader::Grub, false)
+                .is_some()
+        );
+        assert_eq!(
+            mounted_boot_problem(&none, false, Bootloader::Grub, false),
+            None
+        );
+    }
+
+    #[test]
+    fn the_partition_type_is_read_from_lsblk() {
+        let json = r#"{"blockdevices":[{"path":"/dev/sda1","type":"part",
+          "uuid":"x","parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+          "children":[{"path":"/dev/sda","type":"disk","parttype":null}]}]}"#;
+        let info = parse_device_stack(json).expect("parses");
+        assert!(
+            info.part_type
+                .is_some_and(|kind| parttype::is(&kind, parttype::ESP))
+        );
+    }
+
+    #[test]
+    fn nothing_in_a_snapshot_runs_as_root() {
+        assert_eq!(
+            btrfs_options("@snapshots", true),
+            "subvol=@snapshots,compress=zstd,noatime,nosuid,nodev"
+        );
+        assert_eq!(
+            btrfs_options("@snapshots", false),
+            "subvol=@snapshots,noatime,nosuid,nodev"
+        );
+        assert!(!btrfs_options("@", true).contains("nosuid"));
     }
 
     #[test]
@@ -1918,7 +2227,8 @@ mod tests {
                     name: "root".to_string()
                 }],
                 lvm: false,
-                disk: Some("/dev/vda".to_string())
+                disk: Some("/dev/vda".to_string()),
+                part_type: None
             })
         };
         let layout =

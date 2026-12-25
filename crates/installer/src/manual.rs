@@ -8,7 +8,8 @@
 //! ([`prefill`] guesses from the GPT partition types), [`validate`] says
 //! what to fix, and [`set_up`] formats what is to be formatted and mounts
 //! everything. Manual layouts are plain filesystems, with LUKS on `/` if
-//! asked; LVM and RAID are the whole-disk mode's.
+//! asked (a swap partition formatted beside it then gets a random key at
+//! each start); LVM and RAID are the whole-disk mode's.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -41,7 +42,6 @@ pub fn type_name(kind: &str) -> &'static str {
         (ESP, "EFI System"),
         (BIOS_BOOT, "BIOS boot"),
         (XBOOTLDR, "Linux extended boot"),
-        (ROOT, ROOT_NAME),
         (HOME, "Linux home"),
         (SWAP, "Linux swap"),
         (types::LINUX_FS, "Linux filesystem"),
@@ -54,6 +54,7 @@ pub fn type_name(kind: &str) -> &'static str {
     ];
     names
         .iter()
+        .chain(&types::ROOTS)
         .find(|(guid, _)| crate::parttype::is(kind, *guid))
         .map_or("other", |(_, name)| name)
 }
@@ -134,7 +135,7 @@ pub fn instructions(situation: &Situation<'_>) -> String {
                     situation.own
                 );
                 let size = details.map_or(0, |d| d.table.bytes(esp.size));
-                let free = details.map_or(0, |d| d.esp_free);
+                let free = details.map_or(0, DiskDetails::boot_room);
                 item(
                     &mut text,
                     format!(
@@ -160,9 +161,10 @@ pub fn instructions(situation: &Situation<'_>) -> String {
                     item(
                         &mut text,
                         format!(
-                            "It is too small for kernels: [New] 1G, [Type] \
-                             \"Linux extended boot\" (a /boot {} reads beside \
-                             the ESP).",
+                            "It is too small for kernels, or holds those of \
+                             another system: [New] 1G, [Type] \"Linux \
+                             extended boot\" (a /boot {} reads beside the \
+                             ESP).",
                             situation.bootloader.label()
                         )
                     );
@@ -219,11 +221,14 @@ pub fn instructions(situation: &Situation<'_>) -> String {
                 .to_string()
         );
     }
-    let _ = writeln!(
-        text,
-        "  Optional: \"Linux home\" for /home, \"Linux swap\" (as large as \
-         the RAM) for swap.\n"
-    );
+    text.push_str(if situation.encrypt {
+        "  Optional: \"Linux swap\" for swap, encrypted with a new random key \
+         at each start. None for /home: it would not be encrypted, and has \
+         room on the encrypted /.\n\n"
+    } else {
+        "  Optional: \"Linux home\" for /home, \"Linux swap\" (as large as the \
+         RAM) for swap.\n\n"
+    });
     text.push_str(
         "LVM and RAID are not set up here: use \"Use a whole disk\" for them, \
          or set them up yourself and use \"already mounted\".\n\n"
@@ -552,6 +557,12 @@ pub fn validate(
         }
     }
 
+    if uefi {
+        found.extend(crate::disk_checks::replaced_on_kept_esp(
+            layout, details, bootloader, own
+        ));
+    }
+
     // Each partition's own checks.
     for (p, t) in &assigned {
         let (fstype, label) = filesystem_of(details, t);
@@ -576,7 +587,30 @@ pub fn validate(
                 t.node
             )));
         }
-        if p.mount.takes_filesystem()
+        // A FAT one is mounted as it is; others need the kernel's driver and
+        // their tools, which come with the filesystems known here.
+        if p.mount == ManualMount::Boot
+            && !p.format
+            && !is(t, ESP)
+            && !is(t, XBOOTLDR)
+            && p.filesystem.is_none()
+            && fstype != "vfat"
+            && known_filesystem(fstype).is_none()
+        {
+            found.push(error(format!(
+                "/boot ({}) holds {}: set it to be formatted",
+                t.node,
+                if fstype.is_empty() {
+                    "no filesystem".to_string()
+                } else {
+                    format!("{fstype}, which cannot be used for it")
+                }
+            )));
+        }
+        if (p.mount.takes_filesystem()
+            || (p.mount == ManualMount::Boot
+                && !is(t, ESP)
+                && !is(t, XBOOTLDR)))
             && !p.format
             && !sealed
             && p.filesystem.is_some_and(|f| f.name() != fstype)
@@ -620,6 +654,7 @@ pub fn validate(
                 .to_string()
         ));
     }
+    found.extend(crate::disk_checks::unencrypted_beside_root(layout, details));
     found
 }
 
@@ -635,6 +670,29 @@ pub(crate) fn device_of(details: &DiskDetails, reference: &str) -> String {
         },
         |p| p.node.clone()
     )
+}
+
+/// The PARTUUID of the swap partition `part` when it is encrypted with a
+/// new random key at each start: it is formatted, beside a `/` that gets
+/// encrypted. `None` otherwise, and for a partition without a PARTUUID, as
+/// another one could take its device's name and be overwritten.
+#[must_use]
+pub fn random_key_swap(
+    layout: &ManualLayout,
+    details: &DiskDetails,
+    part: &ManualPartition
+) -> Option<String> {
+    if part.mount != ManualMount::Swap
+        || !part.format
+        || !layout.encrypt
+        || layout.keep_home
+    {
+        return None;
+    }
+    find(details, &part.partition)?
+        .uuid
+        .as_ref()
+        .map(|uuid| uuid.to_ascii_lowercase())
 }
 
 /// Formats what `layout` says to format on the disk `details` describes,
@@ -714,6 +772,12 @@ pub fn set_up(
         let device = device_of(details, &part.partition);
         let table_part = find(details, &part.partition);
         match part.mount {
+            ManualMount::Swap
+                if random_key_swap(layout, details, part).is_some() =>
+            {
+                // Made anew at each start: only what it was goes now.
+                runner.run("wipefs", &["--all", &device])?;
+            }
             ManualMount::Swap => {
                 runner.run("mkswap", &["-L", "swap", &device])?;
             }
@@ -725,7 +789,7 @@ pub fn set_up(
                     &device
                 )?;
             }
-            _ if is_fat(part, table_part) => {
+            _ if is_fat(part, table_part, "") => {
                 let label = if table_part.is_some_and(|t| is(t, ESP)) {
                     "ESP"
                 } else {
@@ -759,7 +823,11 @@ pub fn set_up(
                 compress: layout.compress,
                 swap_file,
                 replace: layout.keep_home,
-                home_elsewhere: layout.at(ManualMount::Home).is_some()
+                elsewhere: [ManualMount::Home, ManualMount::Srv]
+                    .into_iter()
+                    .filter(|mount| layout.at(*mount).is_some())
+                    .map(ManualMount::path)
+                    .collect()
             },
             target,
             &mut result
@@ -790,6 +858,19 @@ pub fn set_up(
     });
     for part in mounts {
         let table_part = find(details, &part.partition);
+        if let Some(uuid) = random_key_swap(layout, details, part) {
+            result.crypttab = Some(format!(
+                "swap PARTUUID={uuid} /dev/urandom \
+                 swap,nofail,cipher=aes-xts-plain64,size=512\n"
+            ));
+            result.filesystems.push(MountedFs {
+                device: "/dev/mapper/swap".to_string(),
+                mount: "none".to_string(),
+                fstype: "swap".to_string(),
+                options: "defaults,nofail".to_string()
+            });
+            continue;
+        }
         // The kept /home, open if it is encrypted.
         let kept_home = previous
             .as_ref()
@@ -816,7 +897,11 @@ pub fn set_up(
         let path = part.mount.path();
         let dir = format!("{}{path}", target_str.trim_end_matches('/'));
         runner.run("mkdir", &["-p", &dir])?;
-        if is_fat(part, table_part) {
+        // What a partition used as it is holds, which /etc/fstab must say.
+        let held = table_part
+            .filter(|_| !part.format)
+            .map_or("", |t| filesystem_of(details, t).0);
+        if is_fat(part, table_part, held) {
             let fat = FatMount {
                 device: device.clone(),
                 mount: path.to_string(),
@@ -836,12 +921,16 @@ pub fn set_up(
             if fat.esp {
                 result.esp = Some(path.to_string());
                 result.fat_partition = Some(device);
-            } else {
+            } else if table_part.is_none_or(|t| is(t, XBOOTLDR)) {
                 result.xbootldr = Some(path.to_string());
             }
         } else {
             let fs = kept_home.map_or_else(
-                || part.filesystem.unwrap_or(Filesystem::Ext4),
+                || {
+                    known_filesystem(held)
+                        .or(part.filesystem)
+                        .unwrap_or(Filesystem::Ext4)
+                },
                 |(_, fs)| fs
             );
             let options = if fs == Filesystem::Btrfs && layout.compress {
@@ -877,13 +966,18 @@ pub fn set_up(
 }
 
 /// Whether `part` is a FAT partition: the ESP, an XBOOTLDR `/boot`, or a
-/// kept FAT `/boot`.
-fn is_fat(part: &ManualPartition, table: Option<&TablePartition>) -> bool {
+/// `/boot` used as it is that `held` (the filesystem on it) says is FAT.
+fn is_fat(
+    part: &ManualPartition,
+    table: Option<&TablePartition>,
+    held: &str
+) -> bool {
     matches!(
         part.mount,
         ManualMount::Boot | ManualMount::Efi | ManualMount::BootEfi
     ) && (table.is_some_and(|t| is(t, ESP) || is(t, XBOOTLDR))
-        || part.mount != ManualMount::Boot)
+        || part.mount != ManualMount::Boot
+        || held == "vfat")
 }
 
 #[cfg(test)]
@@ -895,14 +989,14 @@ mod tests {
     fn laid_out() -> DiskDetails {
         DiskDetails {
             table: parse_sfdisk(
-                r#"{"partitiontable": {"label": "gpt", "device": "/dev/vda",
+                &r#"{"partitiontable": {"label": "gpt", "device": "/dev/vda",
                 "firstlba": 2048, "lastlba": 209715166, "sectorsize": 512,
                 "partitions": [
                   {"node": "/dev/vda1", "start": 2048, "size": 2097152,
                    "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
                    "uuid": "AAAA-1"},
                   {"node": "/dev/vda2", "start": 2099200, "size": 83886080,
-                   "type": "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709",
+                   "type": "ROOT",
                    "uuid": "BBBB-2"},
                   {"node": "/dev/vda3", "start": 85985280, "size": 104857600,
                    "type": "933AC7E1-2EB4-4F13-B844-0E14E2AEF915",
@@ -911,6 +1005,7 @@ mod tests {
                    "type": "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F",
                    "uuid": "DDDD-4"}
                 ]}}"#
+                    .replace("ROOT", &crate::parttype::sfdisk(ROOT))
             )
             .expect("table"),
             filesystems: vec![(
@@ -965,6 +1060,9 @@ mod tests {
         assert!(!text.contains("EFI System"), "{text}");
         assert!(text.contains("installer encrypts it with LUKS2"), "{text}");
         assert!(text.contains("an unencrypted /boot"), "{text}");
+        // It would stay unencrypted.
+        assert!(!text.contains("\"Linux home\""), "{text}");
+        assert!(text.contains("new random key"), "{text}");
         s.uefi = true;
         s.encrypt = false;
         let text = instructions(&s);
@@ -1192,6 +1290,101 @@ mod tests {
         }
     }
 
+    /// A `/boot` used as it is with GRUB, holding `fstype`: the layout, and
+    /// the disk with it.
+    fn with_kept_boot(fstype: &str) -> (ManualLayout, DiskDetails) {
+        let mut details = laid_out();
+        // The swap partition of the layout becomes /boot.
+        if let Some(part) = details.table.partitions.get_mut(3) {
+            part.kind = crate::parttype::LINUX_FS.to_string();
+        }
+        details.filesystems.push((
+            "/dev/vda4".to_string(),
+            fstype.to_string(),
+            String::new()
+        ));
+        let mut layout = prefill(&details, Bootloader::Grub);
+        layout.partitions.push(ManualPartition {
+            partition: "/dev/vda4".to_string(),
+            mount: ManualMount::Boot,
+            filesystem: None,
+            format: false,
+            format_anyway: false
+        });
+        (layout, details)
+    }
+
+    #[test]
+    fn a_kept_boot_is_mounted_as_what_it_holds() {
+        for (fstype, wanted) in
+            [("xfs", "xfs"), ("vfat", "vfat"), ("btrfs", "btrfs")]
+        {
+            let (layout, details) = with_kept_boot(fstype);
+            let found =
+                validate(&layout, &details, true, Bootloader::Grub, "parlex");
+            assert!(!crate::review::has_errors(&found), "{found:?}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut runner = Runner::new(true, Some(dir.path()));
+            let result = set_up(
+                &mut runner,
+                &layout,
+                &details,
+                None,
+                false,
+                "parlex",
+                &dir.path().join("mnt")
+            )
+            .expect("dry run");
+            let boot = result.filesystems.iter().find(|f| f.mount == "/boot");
+            assert_eq!(boot.map(|b| b.fstype.as_str()), Some(wanted));
+            assert_eq!(result.xbootldr, None);
+        }
+    }
+
+    #[test]
+    fn a_kept_boot_has_to_hold_a_usable_filesystem() {
+        let errors = |layout: &ManualLayout, details: &DiskDetails| {
+            validate(layout, details, true, Bootloader::Grub, "parlex")
+                .into_iter()
+                .filter(|f| f.severity == Severity::Error)
+                .map(|f| f.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for fstype in ["", "ntfs"] {
+            let (layout, details) = with_kept_boot(fstype);
+            let all = errors(&layout, &details);
+            assert!(all.contains("/boot (/dev/vda4) holds"), "{all}");
+        }
+        let (mut layout, details) = with_kept_boot("xfs");
+        if let Some(boot) = layout.partitions.last_mut() {
+            boot.filesystem = Some(Filesystem::Ext4);
+        }
+        let all = errors(&layout, &details);
+        assert!(all.contains("holds xfs, not ext4"), "{all}");
+    }
+
+    #[test]
+    fn unencrypted_partitions_beside_an_encrypted_root_are_told() {
+        let details = laid_out();
+        let mut layout = prefill(&details, Bootloader::SystemdBoot);
+        let told = |layout: &ManualLayout| {
+            validate(layout, &details, true, Bootloader::SystemdBoot, "parlex")
+                .into_iter()
+                .filter(|f| f.text.contains("is not encrypted"))
+                .count()
+        };
+        assert_eq!(told(&layout), 0);
+        layout.encrypt = true;
+        assert_eq!(told(&layout), 1, "/home, not the new swap");
+        for part in &mut layout.partitions {
+            if part.mount == ManualMount::Swap {
+                part.format = false;
+            }
+        }
+        assert_eq!(told(&layout), 2, "a swap used as it is, and /home");
+    }
+
     #[test]
     fn a_dry_run_formats_only_what_it_is_told_to() {
         let details = laid_out();
@@ -1220,7 +1413,7 @@ mod tests {
             "luksFormat --type luks2 --batch-mode --key-file=- /dev/vda2",
             "mkfs.btrfs -f -L root /dev/mapper/root",
             "mkfs.fat -F 32 -n ESP /dev/vda1",
-            "mkswap -L swap /dev/vda4",
+            "wipefs --all /dev/vda4",
             "btrfs subvolume create",
             "mount -o umask=0077 /dev/vda1",
             "mount -o defaults,noatime /dev/vda3"
@@ -1229,7 +1422,67 @@ mod tests {
         }
         assert!(!log.contains("mkfs.ext4"), "/home is kept\n{log}");
         assert!(!log.contains("@home"), "/home is its own partition\n{log}");
+        assert!(!log.contains("mkswap"), "it is made at each start\n{log}");
+        let swap = result.filesystems.iter().find(|f| f.fstype == "swap");
+        assert!(
+            swap.is_some_and(|s| s.device == "/dev/mapper/swap"
+                && s.options.contains("nofail"))
+        );
+        let crypttab = result.crypttab.unwrap_or_default();
+        assert!(
+            crypttab.starts_with("swap PARTUUID=dddd-4 /dev/urandom swap,"),
+            "{crypttab}"
+        );
+    }
+
+    #[test]
+    fn swap_beside_an_unencrypted_root_is_formatted_once() {
+        let details = laid_out();
+        let layout = prefill(&details, Bootloader::SystemdBoot);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runner = Runner::new(true, Some(dir.path()));
+        let result = set_up(
+            &mut runner,
+            &layout,
+            &details,
+            None,
+            false,
+            "parlex",
+            &dir.path().join("mnt")
+        )
+        .expect("dry run");
+        let log = std::fs::read_to_string(dir.path().join("install.log"))
+            .expect("log");
+        assert!(log.contains("mkswap -L swap /dev/vda4"), "{log}");
+        assert_eq!(result.crypttab, None);
         let swap = result.filesystems.iter().find(|f| f.fstype == "swap");
         assert!(swap.is_some_and(|s| s.device == "UUID=<UUID of /dev/vda4>"));
+    }
+
+    #[test]
+    fn only_a_new_swap_with_a_name_of_its_own_gets_a_random_key() {
+        let mut details = laid_out();
+        let mut layout = prefill(&details, Bootloader::SystemdBoot);
+        let key = |layout: &ManualLayout, details: &DiskDetails| {
+            layout
+                .at(ManualMount::Swap)
+                .and_then(|p| random_key_swap(layout, details, p))
+        };
+        assert_eq!(key(&layout, &details), None);
+        layout.encrypt = true;
+        assert_eq!(key(&layout, &details).as_deref(), Some("dddd-4"));
+        layout.keep_home = true;
+        assert_eq!(key(&layout, &details), None);
+        layout.keep_home = false;
+        // Without a PARTUUID, /dev/vda4 could be another disk's tomorrow.
+        for part in &mut details.table.partitions {
+            part.uuid = None;
+        }
+        for part in &mut layout.partitions {
+            if part.mount == ManualMount::Swap {
+                part.partition = "/dev/vda4".to_string();
+            }
+        }
+        assert_eq!(key(&layout, &details), None);
     }
 }

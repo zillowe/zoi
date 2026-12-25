@@ -28,6 +28,7 @@ pub const CREDENTIALS_FILE: &str = "zoios-credentials.json";
 
 /// Everything the installer asks, but secrets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct InstallConfig {
     /// The configuration format version.
     #[serde(default = "config_version")]
@@ -153,6 +154,11 @@ pub struct InstallConfig {
     /// syslog over TCP (see [`crate::remote_log`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_server: Option<String>,
+    /// What the computer does once an installation nobody watches is done.
+    /// Unset: nothing, and the new system stays mounted. The guided
+    /// installers ask instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<After>,
     /// The user a desktop logs in when the computer starts, without asking
     /// for the password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,8 +199,31 @@ pub struct InstallConfig {
     pub firewall: Firewall
 }
 
+/// What the computer does after an installation nobody watches
+/// (kickstart's `reboot` and `poweroff`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum After {
+    /// Restarts, into the new system.
+    Reboot,
+    /// Turns off.
+    Poweroff
+}
+
+impl After {
+    /// The `systemctl` verb that does it.
+    #[must_use]
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Reboot => "reboot",
+            Self::Poweroff => "poweroff"
+        }
+    }
+}
+
 /// How Secure Boot is set up (`"secure_boot": {...}` in the configuration).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SecureBootSetup {
     /// Enroll the new keys into the firmware when it is in setup mode
     /// (`sbctl enroll-keys`); otherwise they are only created, and the
@@ -246,6 +275,7 @@ pub enum DiskConfig {
 
 /// Partitions made by hand, and what each is for.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ManualLayout {
     /// The disk they are on.
     pub device: String,
@@ -271,6 +301,7 @@ pub struct ManualLayout {
 
 /// A partition made by hand, given a use.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ManualPartition {
     /// `PARTUUID=<uuid>` (stays right when partitions are renumbered) or a
     /// device path (`/dev/sda2`).
@@ -376,6 +407,7 @@ impl DiskConfig {
 
 /// A whole disk, erased and laid out by the installer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WholeDisk {
     /// The disk (`/dev/nvme0n1`).
     pub device: String,
@@ -454,6 +486,7 @@ impl WholeDisk {
 /// A partition of another system, made smaller to make room (see
 /// [`crate::shrink`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Shrink {
     /// `PARTUUID=<uuid>` or a device path (`/dev/sda3`).
     pub partition: String,
@@ -724,11 +757,14 @@ impl ManualLayout {
 }
 
 impl WholeDisk {
-    /// Whether GRUB could not read a `/boot` inside `/`: it is encrypted, or
-    /// in a pool (ZFS, of which GRUB only knows old versions, or Stratis).
+    /// Whether GRUB could not read a `/boot` inside `/`: it is encrypted, on
+    /// a thin LVM volume, or in a pool (ZFS, of which GRUB only knows old
+    /// versions, or Stratis).
     #[must_use]
     pub fn hides_boot_from_grub(&self) -> bool {
-        self.encrypt || self.filesystem.is_pool()
+        self.encrypt
+            || self.filesystem.is_pool()
+            || crate::disk_checks::on_thin_lvm(self)
     }
 
     /// Every disk it erases: `device`, the RAID set's others and the
@@ -893,9 +929,10 @@ fn default_root_gib() -> u64 {
 pub enum Filesystem {
     /// ext4.
     Ext4,
-    /// btrfs, with subvolumes for `/`, `/home`, `/var/log`, `/var/cache` and
-    /// `/.snapshots`, compressed with zstd unless [`WholeDisk::compress`]
-    /// is off.
+    /// btrfs, with subvolumes for `/`, `/home`, `/var/log`, `/var/cache`,
+    /// `/.snapshots` and the data a rollback leaves alone
+    /// ([`crate::disk::BTRFS_SUBVOLUMES`]), compressed with zstd unless
+    /// [`WholeDisk::compress`] is off.
     Btrfs,
     /// XFS.
     Xfs,
@@ -1060,6 +1097,7 @@ impl Bootloader {
 
 /// The bootloader and how it is installed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct BootloaderConfig {
     /// Which bootloader.
     #[serde(rename = "type")]
@@ -1110,6 +1148,7 @@ impl Swap {
 #[derive(
     Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
 )]
+#[serde(deny_unknown_fields)]
 pub struct Zram {
     /// How much memory it can take in, uncompressed, in GiB. Unset: half
     /// the RAM, at most 8 GiB.
@@ -1310,6 +1349,7 @@ impl From<crate::distro::ProfileNetwork> for Network {
 
 /// A fixed network configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct StaticNetwork {
     /// The interface (`enp1s0`).
     pub interface: String,
@@ -1340,6 +1380,7 @@ pub enum Firmware {
 
 /// A user account.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct User {
     /// Login name.
     pub name: String,
@@ -1364,6 +1405,7 @@ pub struct User {
 
 /// Passwords: hashes for accounts, the passphrase for disk encryption.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Credentials {
     /// The root password's hash (yescrypt); `None` leaves root locked.
     #[serde(default)]
@@ -1383,6 +1425,29 @@ pub struct Credentials {
     /// The password of the user names in [`InstallConfig::network_disks`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_disk_password: Option<String>
+}
+
+impl Credentials {
+    /// Whether the user `name` has a password; an empty hash is none.
+    #[must_use]
+    pub fn has_password(&self, name: &str) -> bool {
+        self.users.get(name).is_some_and(|hash| !hash.is_empty())
+    }
+
+    /// The root password's hash; an empty one is none.
+    #[must_use]
+    pub fn root_hash(&self) -> Option<&str> {
+        self.root_password_hash.as_deref().filter(|h| !h.is_empty())
+    }
+
+    /// The hash of the password of the user `name`; an empty one is none.
+    #[must_use]
+    pub fn user_hash(&self, name: &str) -> Option<&str> {
+        self.users
+            .get(name)
+            .map(String::as_str)
+            .filter(|h| !h.is_empty())
+    }
 }
 
 impl InstallConfig {
@@ -1437,6 +1502,7 @@ impl InstallConfig {
             custom_commands: Vec::new(),
             error_commands: Vec::new(),
             log_server: None,
+            after: None,
             autologin: None,
             offline_packages: None,
             drivers: None,
@@ -1451,10 +1517,15 @@ impl InstallConfig {
 
     /// Chooses `profile`: with the network it wants, and without the
     /// application groups and the privacy and security options that are not
-    /// for it.
+    /// for it. Choosing the same one again keeps the network, which may have
+    /// been set up since.
     pub fn choose_profile(&mut self, distro: &Distro, profile: &str) {
+        let changed = self.profile != profile;
         self.profile = profile.to_string();
-        if let Some(network) = distro.profile(profile).and_then(|p| p.network) {
+        if changed
+            && let Some(network) =
+                distro.profile(profile).and_then(|p| p.network)
+        {
             self.network = Network::from(network);
         }
         self.app_groups.retain(|name| {
@@ -1574,6 +1645,16 @@ impl InstallConfig {
         }
     }
 
+    /// What unlocks the encrypted disk at boot, besides the passphrase.
+    #[must_use]
+    pub fn unlock(&self) -> Unlock {
+        match &self.disk {
+            Some(DiskConfig::Manual(m)) => m.unlock,
+            Some(d) => d.layout().map_or(Unlock::Passphrase, |w| w.unlock),
+            None => Unlock::Passphrase
+        }
+    }
+
     /// The size of the swap file in GiB on a machine with `memory_kib` of
     /// RAM, when there is one.
     #[must_use]
@@ -1602,15 +1683,19 @@ impl InstallConfig {
     }
 
     /// Whether somebody can administer the new system: root with a password
-    /// or by SSH key, a user with sudo, or the one made at the first start.
+    /// or by SSH key, a user with sudo and a password (which sudo asks for),
+    /// or the one made at the first start.
     #[must_use]
     pub fn has_administrator(
         &self,
         credentials: &Credentials,
         distro: &Distro
     ) -> bool {
-        credentials.root_password_hash.is_some()
-            || self.users.iter().any(|u| u.sudo)
+        credentials.root_hash().is_some()
+            || self
+                .users
+                .iter()
+                .any(|u| u.sudo && credentials.user_hash(&u.name).is_some())
             || self.first_boot_user
             || (!self.root_ssh_keys.is_empty() && self.runs_ssh(distro))
     }
@@ -1619,6 +1704,48 @@ impl InstallConfig {
     #[must_use]
     pub fn has_swap_file(&self) -> bool {
         self.swap == Swap::File || self.hibernate
+    }
+
+    /// The time zone, locale, keymap and services that cannot be the name of
+    /// one. Whether this system has the first three is checked apart
+    /// ([`crate::review::Machine::with_disk_details`]).
+    fn name_problems(&self) -> Vec<String> {
+        let plain = |text: &str, others: &str| {
+            !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || others.contains(c))
+        };
+        let mut problems = Vec::new();
+        if !plain(&self.timezone, "/_+-")
+            || self.timezone.starts_with('/')
+            || self.timezone.ends_with('/')
+        {
+            problems.push(format!(
+                "'{}' is not a time zone, as Europe/Berlin is",
+                self.timezone
+            ));
+        }
+        if !plain(&self.locale, "_.@-") {
+            problems.push(format!(
+                "'{}' is not a locale, as en_US.UTF-8 is",
+                self.locale
+            ));
+        }
+        if !plain(&self.keymap, "_.-") {
+            problems.push(format!(
+                "'{}' is not a keyboard layout, as us is",
+                self.keymap
+            ));
+        }
+        for unit in &self.services {
+            if !plain(unit, ":_.\\@-") || unit.starts_with('-') {
+                problems.push(format!(
+                    "'{unit}' is not a service, as sshd.service is"
+                ));
+            }
+        }
+        problems
     }
 
     /// What is missing or contradictory before installing; empty when it
@@ -1638,6 +1765,7 @@ impl InstallConfig {
                 self.hostname
             ));
         }
+        problems.extend(self.name_problems());
         match &self.disk {
             None => problems.push("choose how to set up the disk".to_string()),
             Some(
@@ -1699,6 +1827,9 @@ impl InstallConfig {
                             .to_string()
                     );
                 }
+                problems.extend(self.bootloader.as_ref().and_then(|b| {
+                    crate::disk_checks::thin_lvm_with_grub(disk, b.kind)
+                }));
                 if disk.filesystem.is_pool() {
                     let title = disk.filesystem.title();
                     let feature = disk.filesystem.name();
@@ -1944,7 +2075,8 @@ impl InstallConfig {
         }
         if !self.has_administrator(credentials, distro) {
             problems.push(
-                "set a root password, or add a user who may use sudo"
+                "set a root password, or add a user who has a password and \
+                 may use sudo"
                     .to_string()
             );
         }
@@ -2000,6 +2132,12 @@ impl InstallConfig {
                     "root is not a user to add; set its password instead"
                         .to_string()
                 );
+            } else if system_account(&user.name) {
+                problems.push(format!(
+                    "'{}' is an account of the system itself: choose another \
+                     user name",
+                    user.name
+                ));
             }
         }
         if let Some(name) = &self.autologin
@@ -2072,14 +2210,9 @@ impl InstallConfig {
                 .and_then(crate::netlink::proxy_problem)
         );
         if let Network::Static(net) = &self.network {
-            let address = |a: &str| {
-                !a.is_empty()
-                    && a.chars()
-                        .all(|c| c.is_ascii_hexdigit() || ".:/".contains(c))
-            };
+            let address = |a: &str| a.parse::<std::net::IpAddr>().is_ok();
             if !crate::netlink::valid_interface(&net.interface)
-                || !net.address.contains('/')
-                || !address(&net.address)
+                || !valid_network_address(&net.address)
             {
                 problems.push(
                     "a fixed address needs an interface name and an address \
@@ -2115,7 +2248,8 @@ impl InstallConfig {
     ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
         std::fs::create_dir_all(dir)?;
         let config_path = dir.join(CONFIG_FILE);
-        std::fs::write(&config_path, serde_json::to_string_pretty(self)?)?;
+        let saved = crate::diskname::stable(self);
+        std::fs::write(&config_path, serde_json::to_string_pretty(&saved)?)?;
         let creds_path = dir.join(CREDENTIALS_FILE);
         let mut text = serde_json::to_string_pretty(credentials)?;
         if let Some(password) = password {
@@ -2126,8 +2260,24 @@ impl InstallConfig {
     }
 }
 
+/// Whether `address` is an IP address with its prefix length
+/// (`192.168.1.15/24`).
+fn valid_network_address(address: &str) -> bool {
+    let Some((ip, prefix)) = address.split_once('/') else {
+        return false;
+    };
+    let longest = match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => 32,
+        Ok(std::net::IpAddr::V6(_)) => 128,
+        Err(_) => return false
+    };
+    prefix.parse::<u8>().is_ok_and(|p| p <= longest)
+}
+
 /// Writes `contents` to `path`, readable and writable by its owner only
 /// (on Unix: elsewhere the file gets the directory's default permissions).
+/// A file already there is replaced, not written into: it would keep its own
+/// permissions.
 ///
 /// # Errors
 ///
@@ -2137,15 +2287,26 @@ pub fn write_private(path: &Path, contents: &str) -> Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
 
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".new");
+    let new = path.with_file_name(name);
+    // One left by a save that was stopped.
+    let _ = std::fs::remove_file(&new);
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.write_all(contents.as_bytes())?;
-    Ok(())
+    let written = options
+        .open(&new)
+        .and_then(|mut file| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&new, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
 }
 
 /// Reads JSON from a file path or an `http(s)://` URL (fetched with curl).
@@ -2156,6 +2317,35 @@ pub fn write_private(path: &Path, contents: &str) -> Result<()> {
 pub fn read_json<T: serde::de::DeserializeOwned>(source: &str) -> Result<T> {
     let text = read_text(source)?;
     serde_json::from_str(&text).with_context(|| format!("parsing {source}"))
+}
+
+/// Reads a configuration as [`read_json`] does, refusing one made for a
+/// newer version of the format, whose settings would be lost.
+///
+/// # Errors
+///
+/// Returns an error if it cannot be read, is for a newer version, or has a
+/// setting there is not (a typo must not go unnoticed).
+pub fn read_config(source: &str) -> Result<InstallConfig> {
+    /// Only the version.
+    #[derive(Deserialize)]
+    struct Version {
+        /// It.
+        #[serde(default = "config_version")]
+        version: u32
+    }
+
+    let text = read_text(source)?;
+    let parsing = || format!("parsing {source}");
+    let found: Version = serde_json::from_str(&text).with_context(parsing)?;
+    if found.version > CONFIG_VERSION {
+        return Err(anyhow!(
+            "{source} is version {} of the configuration, and this installer \
+             reads up to version {CONFIG_VERSION}: use a newer installer",
+            found.version
+        ));
+    }
+    serde_json::from_str(&text).with_context(parsing)
 }
 
 /// The environment variable a sealed credentials file's password can be
@@ -2199,11 +2389,22 @@ pub fn read_credentials(
 }
 
 /// The text of a file path or an `http(s)://` URL (fetched with curl).
-pub(crate) fn read_text(source: &str) -> Result<String> {
+fn read_text(source: &str) -> Result<String> {
+    read_text_through(source, None)
+}
+
+/// The text of a file path or an `http(s)://` URL, fetched with curl through
+/// the HTTP proxy `proxy` when there is one.
+pub(crate) fn read_text_through(
+    source: &str,
+    proxy: Option<&str>
+) -> Result<String> {
     let text =
         if source.starts_with("http://") || source.starts_with("https://") {
             let output = std::process::Command::new("curl")
-                .args(["-fsSL", "--retry", "3", source])
+                .args(["-fsSL", "--retry", "3"])
+                .args(crate::netlink::curl_proxy_args(proxy))
+                .arg(source)
                 .output()
                 .context("running curl")?;
             if !output.status.success() {
@@ -2227,6 +2428,18 @@ pub(crate) fn read_text(source: &str) -> Result<String> {
 ///
 /// Returns an error if they cannot be read, or there is no key in them.
 pub fn read_ssh_keys(source: &str) -> Result<Vec<String>> {
+    read_ssh_keys_through(source, None)
+}
+
+/// [`read_ssh_keys`], through the HTTP proxy `proxy` when there is one.
+///
+/// # Errors
+///
+/// Returns an error if they cannot be read, or there is no key in them.
+pub fn read_ssh_keys_through(
+    source: &str,
+    proxy: Option<&str>
+) -> Result<Vec<String>> {
     let source = source.trim();
     if zoi_system::account::valid_ssh_key(source) {
         return Ok(vec![source.to_string()]);
@@ -2247,7 +2460,7 @@ pub fn read_ssh_keys(source: &str) -> Result<Vec<String>> {
     } else {
         source.to_string()
     };
-    let keys: Vec<String> = read_text(&place)?
+    let keys: Vec<String> = read_text_through(&place, proxy)?
         .lines()
         .map(str::trim)
         .filter(|line| zoi_system::account::valid_ssh_key(line))
@@ -2291,6 +2504,53 @@ pub fn valid_username(name: &str) -> bool {
         && chars.all(|c| {
             c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'
         })
+}
+
+/// Accounts the packages of a system make for themselves.
+const SYSTEM_ACCOUNTS: &[&str] = &[
+    "root",
+    "adm",
+    "avahi",
+    "bin",
+    "colord",
+    "daemon",
+    "dbus",
+    "dnsmasq",
+    "ftp",
+    "games",
+    "gdm",
+    "geoclue",
+    "greeter",
+    "halt",
+    "http",
+    "lp",
+    "mail",
+    "man",
+    "messagebus",
+    "news",
+    "nobody",
+    "nscd",
+    "ntp",
+    "operator",
+    "polkitd",
+    "rpc",
+    "rtkit",
+    "sddm",
+    "shutdown",
+    "sshd",
+    "sync",
+    "sys",
+    "tss",
+    "usbmux",
+    "uucp",
+    "uuidd"
+];
+
+/// Whether `name` is an account of the system itself. A person given that
+/// name would get its user ID and its directory, and no home of their own.
+#[must_use]
+pub fn system_account(name: &str) -> bool {
+    SYSTEM_ACCOUNTS.contains(&name) || name.starts_with("systemd-")
 }
 
 /// What the installers say about an access control.
@@ -2350,6 +2610,7 @@ mod tests {
         });
         let credentials = Credentials {
             encryption_password: Some("secret".to_string()),
+            users: BTreeMap::from([("zaid".to_string(), "$y$x".to_string())]),
             ..Default::default()
         };
         (config, credentials)
@@ -2405,8 +2666,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (config_path, creds_path) =
             config.save(&credentials, dir.path(), None).expect("save");
-        let read: InstallConfig =
+        let mut read: InstallConfig =
             read_json(&config_path.to_string_lossy()).expect("read");
+        // The machine running this may have such a disk.
+        crate::diskname::find(&mut read);
         assert_eq!(read, config);
         let read: Credentials =
             read_json(&creds_path.to_string_lossy()).expect("read creds");
@@ -2898,6 +3161,212 @@ mod tests {
         assert_eq!(problems(&config), "");
         let text = serde_json::to_string(&config.disk).expect("json");
         assert!(text.contains(r#""raid":"btrfs-raid1""#), "{text}");
+    }
+
+    #[test]
+    fn a_sudo_user_without_a_password_is_no_administrator() {
+        let distro = Distro::builtin().expect("distro");
+        let (config, mut credentials) = complete(&distro);
+        assert!(config.has_administrator(&credentials, &distro));
+        // An empty hash locks the account as none does.
+        for hash in [Some(""), None] {
+            credentials.users.clear();
+            if let Some(hash) = hash {
+                credentials
+                    .users
+                    .insert("zaid".to_string(), hash.to_string());
+            }
+            credentials.root_password_hash = hash.map(String::from);
+            let all = config.problems(&credentials, &distro, true).join("\n");
+            assert!(all.contains("set a root password"), "{hash:?}: {all}");
+        }
+        credentials.root_password_hash = Some("$y$x".to_string());
+        assert_eq!(
+            config.problems(&credentials, &distro, true),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_misspelled_setting_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        let read = |rest: &str| {
+            let text = format!(
+                r#"{{"hostname": "h", "timezone": "UTC", "locale": "C.UTF-8",
+                    "keymap": "us", "profile": "minimal", {rest}}}"#
+            );
+            std::fs::write(&path, text).expect("written");
+            read_config(&path.to_string_lossy()).map_err(|e| format!("{e:#}"))
+        };
+        assert!(read(r#""hibernate": false"#).is_ok());
+        for (text, wrong) in [
+            (r#""hibernat": true"#, "hibernat"),
+            (
+                r#""disk": {"mode": "whole_disk", "device": "/dev/vda",
+                    "filesystem": "ext4", "encrypted": true}"#,
+                "encrypted"
+            ),
+            (
+                r#""disk": {"mode": "manual", "device": "/dev/vda",
+                    "partitions": [], "keephome": true}"#,
+                "keephome"
+            ),
+            (r#""users": [{"name": "a", "sudoer": true}]"#, "sudoer")
+        ] {
+            let error = read(text).expect_err(wrong);
+            assert!(error.contains(&format!("`{wrong}`")), "{error}");
+        }
+        assert!(
+            serde_json::from_str::<Credentials>(r#"{"root_password": "x"}"#)
+                .is_err()
+        );
+        let error = read(r#""version": 2, "new": 1"#).expect_err("too new");
+        assert!(error.contains("newer installer"), "{error}");
+    }
+
+    #[test]
+    fn settings_that_cannot_be_right_are_problems() {
+        let distro = Distro::builtin().expect("distro");
+        let (config, credentials) = complete(&distro);
+        let problems = |change: &dyn Fn(&mut InstallConfig)| {
+            let mut config = config.clone();
+            change(&mut config);
+            config.problems(&credentials, &distro, true).join("\n")
+        };
+        let all = problems(&|c| c.timezone = "Europe/Ber lin".to_string());
+        assert!(all.contains("not a time zone"), "{all}");
+        let all = problems(&|c| c.timezone = "/etc/passwd".to_string());
+        assert!(all.contains("not a time zone"), "{all}");
+        let all = problems(&|c| c.locale = "de_DE.UTF-8;".to_string());
+        assert!(all.contains("not a locale"), "{all}");
+        let all = problems(&|c| c.keymap = String::new());
+        assert!(all.contains("not a keyboard layout"), "{all}");
+        let all = problems(&|c| c.services = vec!["sshd service".to_string()]);
+        assert!(all.contains("not a service"), "{all}");
+        let good = problems(&|c| {
+            c.timezone = "America/Port-au-Prince".to_string();
+            c.locale = "sr_RS@latin".to_string();
+            c.keymap = "de-latin1".to_string();
+            c.services = vec![r"getty@tty\x2d1.service".to_string()];
+        });
+        assert_eq!(good, "");
+    }
+
+    #[test]
+    fn a_fixed_address_has_to_be_one() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        let mut problems = |address: &str, gateway: &str| {
+            config.network = Network::Static(StaticNetwork {
+                interface: "enp1s0".to_string(),
+                address: address.to_string(),
+                gateway: Some(gateway.to_string()),
+                dns: vec!["9.9.9.9".to_string()]
+            });
+            config.problems(&credentials, &distro, true).join("\n")
+        };
+        assert_eq!(problems("10.0.0.2/24", "10.0.0.1"), "");
+        assert_eq!(problems("fd00::2/64", "fe80::1"), "");
+        for address in ["10.0.0.2/99", "10.0.0.256/24", "a/b", "10.0.0.2"] {
+            let all = problems(address, "10.0.0.1");
+            assert!(all.contains("prefix length"), "{address}: {all}");
+        }
+        let all = problems("10.0.0.2/24", "10.0.0.1/24");
+        assert!(all.contains("must be IP addresses"), "{all}");
+    }
+
+    #[test]
+    fn the_same_profile_again_keeps_the_network() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        config.choose_profile(&distro, "plasma");
+        assert_eq!(config.network, Network::NetworkManager);
+        let fixed = Network::Static(StaticNetwork {
+            interface: "enp1s0".to_string(),
+            address: "10.0.0.2/24".to_string(),
+            gateway: None,
+            dns: Vec::new()
+        });
+        config.network = fixed.clone();
+        config.choose_profile(&distro, "plasma");
+        assert_eq!(config.network, fixed);
+        config.choose_profile(&distro, "gnome");
+        assert_eq!(config.network, Network::NetworkManager);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_credentials_do_not_keep_an_old_file_s_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(CREDENTIALS_FILE);
+        std::fs::write(&path, "old").expect("written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("mode");
+        write_private(&path, "new").expect("saved");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "new");
+        let mode = std::fs::metadata(&path).expect("meta").permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("folder").count(),
+            1,
+            "nothing else is left"
+        );
+    }
+
+    #[test]
+    fn grub_does_not_start_from_thin_volumes() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, credentials) = complete(&distro);
+        config.profile = "minimal".to_string();
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.encrypt = false;
+            d.filesystem = Filesystem::Ext4;
+            d.lvm = true;
+        }
+        let kind = |config: &InstallConfig| {
+            config.default_bootloader(&distro, false).kind
+        };
+        assert_eq!(kind(&config), Bootloader::Grub);
+        if let Some(d) = config.disk.as_mut().and_then(DiskConfig::layout_mut) {
+            d.lvm_thin = true;
+        }
+        assert_eq!(kind(&config), Bootloader::Limine);
+        if let Some(b) = &mut config.bootloader {
+            b.kind = Bootloader::Grub;
+        }
+        let all = config.problems(&credentials, &distro, false).join("\n");
+        assert!(all.contains("thin LVM"), "{all}");
+    }
+
+    #[test]
+    fn people_do_not_get_the_accounts_of_the_system() {
+        let distro = Distro::builtin().expect("distro");
+        let (mut config, mut credentials) = complete(&distro);
+        if let Some(user) = config.users.first_mut() {
+            user.name = "mail".to_string();
+        }
+        credentials
+            .users
+            .insert("mail".to_string(), "$y$x".to_string());
+        let all = config.problems(&credentials, &distro, true).join("\n");
+        assert!(all.contains("account of the system"), "{all}");
+        assert!(system_account("systemd-network"));
+        assert!(!system_account("alex"));
+    }
+
+    #[test]
+    fn what_to_do_after_installing_is_read() {
+        let distro = Distro::builtin().expect("distro");
+        let mut config = InstallConfig::defaults(&distro);
+        let text = serde_json::to_string(&config).expect("json");
+        assert!(!text.contains("\"after\""), "{text}");
+        config.after = Some(After::Poweroff);
+        let text = serde_json::to_string(&config).expect("json");
+        assert!(text.contains(r#""after":"poweroff""#), "{text}");
+        assert_eq!(After::Reboot.verb(), "reboot");
     }
 
     #[test]

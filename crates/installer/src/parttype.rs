@@ -57,6 +57,15 @@ pub const ROOT_NAME: &str = "Linux root (x86)";
 )))]
 pub const ROOT_NAME: &str = "Linux root (x86-64)";
 
+/// The Linux root partitions of the architectures, and the names cfdisk
+/// gives them. One of another architecture is another system's.
+pub const ROOTS: [(Uuid, &str); 4] = [
+    (types::LINUX_ROOT_X64.guid, "Linux root (x86-64)"),
+    (types::LINUX_ROOT_ARM_64.guid, "Linux root (ARM-64)"),
+    (types::LINUX_ROOT_X86.guid, "Linux root (x86)"),
+    (types::LINUX_ROOT_ARM_32.guid, "Linux root (ARM)")
+];
+
 /// `/home` partition.
 pub const HOME: Uuid = types::LINUX_HOME.guid;
 
@@ -96,9 +105,25 @@ pub fn is(kind: &str, guid: Uuid) -> bool {
     Uuid::parse_str(kind.trim()).is_ok_and(|parsed| parsed == guid)
 }
 
+/// Whether `kind` is a Linux root partition, of any architecture.
+#[must_use]
+pub fn is_root(kind: &str) -> bool {
+    ROOTS.iter().any(|(guid, _)| is(kind, *guid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roots_of_every_architecture_are_known() {
+        assert!(ROOTS.contains(&(ROOT, ROOT_NAME)));
+        for (guid, name) in ROOTS {
+            assert!(is_root(&sfdisk(guid)), "{name}");
+            assert_eq!(crate::manual::type_name(&sfdisk(guid)), name);
+        }
+        assert!(!is_root(&sfdisk(HOME)));
+    }
 
     #[test]
     fn types_are_the_guids_sfdisk_and_lsblk_print() {

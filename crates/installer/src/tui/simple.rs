@@ -10,7 +10,8 @@ use super::{
 };
 use crate::beside::{DiskDetails, inspect, other_loaders};
 use crate::config::{
-    Bootloader, DiskConfig, Filesystem, User, WholeDisk, valid_username
+    Bootloader, DiskConfig, Filesystem, User, WholeDisk, system_account,
+    valid_username
 };
 use crate::{disk, guess, reinstall};
 
@@ -484,7 +485,7 @@ impl Guided<'_> {
                 continue;
             };
             let name = name.trim().to_string();
-            if !valid_username(&name) || name == "root" {
+            if !valid_username(&name) || system_account(&name) {
                 message(
                     screen,
                     "User name",
