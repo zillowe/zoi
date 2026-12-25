@@ -24,14 +24,18 @@ use zoi_core::{transaction_log, utils};
 use zoi_sync::appstream::{CatalogPaths, Outcome};
 
 use crate::appstream::{self, Component};
+use crate::asks;
 use crate::launch::is_ready;
 use crate::model::{
-    Action, Category, Change, Installed, Kind, Launch, Picture, Shot, Software,
-    Update
+    Action, Category, Change, Choices, Installed, Kind, Launch, Picture, Shot,
+    Software, Task, Update
 };
 
 /// The most changes shown in the history.
 const MAX_CHANGES: usize = 200;
+
+/// What `zoi audit` exits with when it found something: that is an answer.
+const FOUND: i32 = 3;
 
 /// A registry software comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1051,6 +1055,8 @@ const CANCELLABLE: &str = include_str!("../data/run.sh");
 enum Way {
     /// It prints for people.
     Printing,
+    /// It prints for people, and ends with [`FOUND`] when it found something.
+    Finding,
     /// It tells its progress, and cannot be cancelled.
     Telling,
     /// It tells its progress, and a signal cancels it.
@@ -1059,9 +1065,21 @@ enum Way {
     Line
 }
 
+impl Way {
+    /// Whether it tells its progress.
+    fn tells(self) -> bool {
+        !matches!(self, Self::Printing | Self::Finding)
+    }
+}
+
 /// How `action` is run on `platform`.
 fn way(action: &Action, platform: Platform) -> Way {
     let system = action.scope() == Scope::System;
+    if matches!(action, Action::Run(Task { args, .. })
+        if args.first().is_some_and(|arg| arg == "audit"))
+    {
+        return Way::Finding;
+    }
     // Windows has no such option, and the administrator's question on macOS
     // passes nothing on while the command runs.
     if action.only_reads()
@@ -1093,24 +1111,28 @@ pub fn can_cancel(action: &Action) -> bool {
     matches!(way(action, Platform::this()), Way::Signal | Way::Line)
 }
 
-/// The commands `action` takes, in order, each with its arguments. Those
-/// for the system ask for the administrator, on Linux and macOS once for
-/// all of them.
+/// The commands `action` takes when done with `choices`, in order, each with
+/// its arguments. Those for the system ask for the administrator, on Linux
+/// and macOS once for all of them.
 #[must_use]
 pub fn commands(
     action: &Action,
+    choices: &Choices,
     zoi: &Path,
     system_synced: bool,
     platform: Platform
 ) -> Vec<Vec<String>> {
     let zoi = zoi.to_string_lossy().into_owned();
     let way = way(action, platform);
-    let arguments = |action: &Action| {
+    // Zoi lists what it would do and asks, until the person has seen that.
+    let yes = choices.warned || !asks::is_listed_by_zoi(action);
+    let arguments = |action: &Action, choices: &Choices| {
         let mut args = Vec::new();
-        if way != Way::Printing {
+        if way.tells() {
             args.extend(["--progress-fd", "1"].map(String::from));
         }
-        args.extend(action.arguments(true));
+        args.extend(choices.arguments());
+        args.extend(action.arguments(yes));
         args
     };
     let mut steps = Vec::new();
@@ -1118,17 +1140,19 @@ pub fn commands(
     // Root has its own lists of software. With older ones than the user's it
     // would not find the version the window shows.
     let refresh = match action {
+        _ if choices.offline => false,
         Action::Update { source: None, .. } => true,
         Action::Update { .. } => system,
         Action::Install { .. } => system && !system_synced,
         _ => false
     };
     if refresh {
-        steps.push(arguments(&Action::Refresh {
+        let refresh = Action::Refresh {
             scope: action.scope()
-        }));
+        };
+        steps.push(arguments(&refresh, &Choices::default()));
     }
-    steps.push(arguments(action));
+    steps.push(arguments(action, choices));
     if !system {
         return steps
             .into_iter()
@@ -1303,16 +1327,64 @@ impl Stopper {
     }
 }
 
-/// Carries out `action`, giving what Zoi says to `say`, until `stopper`
-/// cancels it. Returns the lines the last command printed, without what it
-/// printed as warnings; none when it told its progress instead.
+/// What Zoi would ask about `action`, by its own plan of it. The plan is made
+/// as the user, so it needs no password.
 ///
 /// # Errors
 ///
-/// Returns [`Cancelled`] when it was cancelled, and otherwise an error saying
-/// what went wrong, in Zoi's words when it has any.
+/// Returns why Zoi has no plan: the action would fail for that too.
+fn ask_first(
+    action: &Action,
+    choices: &Choices,
+    stopper: &Stopper,
+    say: &(dyn Fn(Said) + Sync)
+) -> Result<Option<asks::Asked>> {
+    let Some(arguments) = asks::plan_arguments(action) else {
+        return Ok(None);
+    };
+    let mut argv = vec![command().to_string_lossy().into_owned()];
+    let way = if cfg!(windows) {
+        Way::Printing
+    } else {
+        argv.extend(["--progress-fd", "1"].map(String::from));
+        Way::Signal
+    };
+    argv.extend(choices.arguments());
+    argv.extend(arguments);
+    // When Zoi tells its progress, everything else is among the warnings.
+    let heard = Mutex::new(Vec::new());
+    let result = run_command(&argv, None, way, stopper, &|said| match said {
+        Said::Line(line) => heard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line),
+        Said::Progress(_) => say(said)
+    });
+    let heard = heard.into_inner().unwrap_or_else(PoisonError::into_inner);
+    match result {
+        Ok(_) if way.tells() => Ok(asks::of_plan(action, &heard)),
+        Ok(printed) => Ok(asks::of_plan(action, &printed)),
+        Err(e) => {
+            for line in heard {
+                say(Said::Line(line));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Carries out `action` with `choices`, giving what Zoi says to `say`, until
+/// `stopper` cancels it. Returns the lines the last command printed, without
+/// what it printed as warnings; none when it told its progress instead.
+///
+/// # Errors
+///
+/// Returns [`Cancelled`] when it was cancelled, [`asks::Asked`] when Zoi
+/// warns of something `choices` do not say was seen, and otherwise an error
+/// saying what went wrong, in Zoi's words when it has any.
 pub fn run(
     action: &Action,
+    choices: &Choices,
     stopper: &Stopper,
     say: &(dyn Fn(Said) + Sync)
 ) -> Result<Vec<String>> {
@@ -1346,11 +1418,27 @@ pub fn run(
     }
     let mut printed = Vec::new();
     let way = way(&action, platform);
-    for command in commands(&action, &command(), synced, platform) {
+    let watch = asks::Watch::default();
+    let mut left = commands(&action, choices, &command(), synced, platform);
+    while !left.is_empty() {
+        let argv = left.remove(0);
+        // After the sync: the plan is of what is on offer now.
+        if left.is_empty()
+            && !choices.warned
+            && let Some(asked) = ask_first(&action, choices, stopper, say)?
+        {
+            return Err(asked.into());
+        }
         if stopper.is_asked() {
             return Err(Cancelled.into());
         }
-        printed = run_command(&command, input.as_deref(), way, stopper, say)?;
+        printed = run_command(&argv, input.as_deref(), way, stopper, &|said| {
+            if !choices.warned && watch.hear(&said) {
+                stopper.stop();
+            }
+            say(said);
+        })
+        .map_err(|e| watch.asked(&e).map_or(e, Into::into))?;
     }
     drop(kept);
     Ok(printed)
@@ -1366,9 +1454,7 @@ fn read_output(
     let mut printed = Vec::new();
     let mut end = None;
     each_line(stdout, |text| {
-        let told = (way != Way::Printing)
-            .then(|| progress::Line::parse(&text))
-            .flatten();
+        let told = way.tells().then(|| progress::Line::parse(&text)).flatten();
         let Some(line) = told else {
             printed.push(text.clone());
             say(Said::Line(text));
@@ -1396,6 +1482,14 @@ fn by_signal(child: &Child) -> Option<Means> {
 #[cfg(not(unix))]
 fn by_signal(_: &Child) -> Option<Means> {
     None
+}
+
+/// `error` with the `code` Zoi gave, if any.
+fn coded(code: Option<Code>, error: anyhow::Error) -> anyhow::Error {
+    match code {
+        Some(code) => code.mark(error),
+        None => error
+    }
 }
 
 /// Runs one command that reads `input`, giving what it says to `say`.
@@ -1428,7 +1522,7 @@ fn run_command(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     stopper.set(match way {
-        Way::Printing | Way::Telling => None,
+        Way::Printing | Way::Finding | Way::Telling => None,
         Way::Signal => by_signal(&child),
         Way::Line => stdin.take().map(Means::Line)
     });
@@ -1458,10 +1552,11 @@ fn run_command(
     // Once it was waited for, its number can be another program's.
     stopper.set(None);
     let status = child.wait()?;
-    if status.success() {
+    if status.success() || (way == Way::Finding && status.code() == Some(FOUND))
+    {
         return Ok(printed);
     }
-    match end {
+    let code = match end {
         Some(Event::End {
             ok: false,
             changed: Changed::No | Changed::Undone,
@@ -1470,29 +1565,37 @@ fn run_command(
         }) => return Err(Cancelled.into()),
         Some(Event::End {
             ok: false,
-            message: Some(message),
+            code,
+            message,
             ..
-        }) if !message.trim().is_empty() => bail!("{}", message.trim()),
+        }) => {
+            let message = message.unwrap_or_default();
+            if !message.trim().is_empty() {
+                return Err(coded(code, anyhow!("{}", message.trim())));
+            }
+            code
+        }
         // Ended at once, before it changed anything.
         None if stopper.is_asked() => return Err(Cancelled.into()),
-        _ => {}
-    }
-    match (program.as_str(), status.code()) {
+        _ => None
+    };
+    let refused = |why: &'static str| Code::Permission.mark(anyhow!(why));
+    Err(match (program.as_str(), status.code()) {
         // Dismissed, or not allowed.
-        ("pkexec", Some(126)) => bail!("The password was not given."),
+        ("pkexec", Some(126)) => refused("The password was not given."),
         ("pkexec", Some(127)) => {
-            bail!("You are not allowed to change this system.")
+            refused("You are not allowed to change this system.")
         }
         ("osascript", _) if errors.contains("(-128)") => {
-            bail!("The password was not given.")
+            refused("The password was not given.")
         }
         // Another window ran it, which showed nothing.
-        ("powershell", _) => bail!(
+        ("powershell", _) => anyhow!(
             "Windows did not allow it, or Zoi could not do it. Run the same \
              command in an administrator's terminal to see why."
         ),
-        _ => bail!("{}", last_error(&errors))
-    }
+        _ => coded(code, anyhow!("{}", last_error(&errors)))
+    })
 }
 
 /// Reads `reader` line by line, where a progress bar's carriage return ends
@@ -1629,6 +1732,16 @@ mod tests {
         );
     }
 
+    /// [`commands`] with nothing chosen besides.
+    fn plainly(
+        action: &Action,
+        zoi: &Path,
+        synced: bool,
+        platform: Platform
+    ) -> Vec<Vec<String>> {
+        commands(action, &Choices::default(), zoi, synced, platform)
+    }
+
     #[test]
     fn a_user_install_runs_zoi_alone() {
         let action = Action::Install {
@@ -1639,6 +1752,7 @@ mod tests {
         assert_eq!(
             commands(
                 &action,
+                &Choices::default(),
                 Path::new("/usr/bin/zoi"),
                 false,
                 Platform::Linux
@@ -1656,8 +1770,84 @@ mod tests {
         );
         assert_eq!(
             action.command_line(),
-            "zoi install --scope user #zoidberg@main/btop"
+            "zoi install --scope user '#zoidberg@main/btop'"
         );
+    }
+
+    #[test]
+    fn what_was_chosen_is_told_to_zoi() {
+        let install = |scope| Action::Install {
+            source: "#z@main/kate".into(),
+            scope,
+            declare: false
+        };
+        let choices = Choices {
+            offline: true,
+            replace: vec!["/usr/bin/kate".into()],
+            warned: false
+        };
+        let zoi = Path::new("zoi");
+        let user = commands(
+            &install(Scope::User),
+            &choices,
+            zoi,
+            true,
+            Platform::Linux
+        );
+        assert_eq!(
+            user.concat().join(" "),
+            "zoi --progress-fd 1 --offline --overwrite /usr/bin/kate --yes \
+             install --scope user #z@main/kate"
+        );
+        // Offline there are no new lists to fetch.
+        let system = commands(
+            &install(Scope::System),
+            &choices,
+            zoi,
+            false,
+            Platform::Linux
+        );
+        assert!(system.concat().join(" ").contains(" zoi no --progress-fd "));
+    }
+
+    #[test]
+    fn an_extension_is_added_once_its_changes_were_seen() {
+        let add = Action::Run(Task::new(
+            "Adding",
+            &["extension", "add", "@main/x"],
+            Scope::User,
+            crate::model::Purpose::Change
+        ));
+        for warned in [false, true] {
+            let choices = Choices {
+                warned,
+                ..Choices::default()
+            };
+            let zoi = Path::new("zoi");
+            let commands =
+                commands(&add, &choices, zoi, true, Platform::Linux).concat();
+            assert_eq!(commands.contains(&"--yes".to_string()), warned);
+        }
+    }
+
+    #[test]
+    fn found_problems_are_an_answer() {
+        let audit = Action::Run(Task::new(
+            "Known security problems",
+            &["audit"],
+            Scope::User,
+            crate::model::Purpose::Show
+        ));
+        let way = way(&audit, Platform::Linux);
+        assert_eq!(way, Way::Finding);
+        let ends = |status: i32, way| {
+            let script = format!("echo found; exit {status}");
+            let argv = ["sh", "-c", &script].map(String::from);
+            run_command(&argv, None, way, &Stopper::default(), &|_| {})
+        };
+        assert_eq!(ends(3, way).expect("an answer"), ["found"]);
+        assert!(ends(1, way).is_err(), "it could not check everything");
+        assert!(ends(3, Way::Printing).is_err());
     }
 
     #[test]
@@ -1667,7 +1857,7 @@ mod tests {
             scope: Scope::System
         };
         let commands =
-            commands(&action, Path::new("/usr/bin/zoi"), true, Platform::Linux);
+            plainly(&action, Path::new("/usr/bin/zoi"), true, Platform::Linux);
         let [command] = commands.as_slice() else {
             panic!("one command: {commands:?}");
         };
@@ -1700,7 +1890,7 @@ mod tests {
                 scope
             };
             let commands =
-                commands(&action, Path::new("zoi"), true, Platform::Linux);
+                plainly(&action, Path::new("zoi"), true, Platform::Linux);
             assert_eq!(commands.len(), 1, "{commands:?}");
             commands.concat().join(" ")
         };
@@ -1787,7 +1977,7 @@ mod tests {
         };
         for synced in [true, false] {
             let commands =
-                commands(&action, Path::new("zoi"), synced, Platform::Linux);
+                plainly(&action, Path::new("zoi"), synced, Platform::Linux);
             let command = commands.first().expect("a command");
             assert!(!command.get(3).is_some_and(|s| s.contains("reboot")));
             assert_eq!(
@@ -1822,13 +2012,13 @@ mod tests {
             declare: false
         };
         let zoi = Path::new("zoi");
-        let windows = commands(&action, zoi, true, Platform::Windows);
+        let windows = plainly(&action, zoi, true, Platform::Windows);
         let line = windows.first().and_then(|c| c.last()).expect("a command");
         assert!(
             line.contains("\"a'' \u{2019}\u{2019}; \\\"calc\\\"\"'"),
             "{line}"
         );
-        let mac = commands(&action, zoi, false, Platform::Mac);
+        let mac = plainly(&action, zoi, false, Platform::Mac);
         let command = mac.first().expect("a command");
         assert_eq!(command.first().map(String::as_str), Some("osascript"));
         assert_eq!(command.last(), Some(&"a' \u{2019}; \"calc\"".to_string()));
@@ -1953,7 +2143,7 @@ mod tests {
             scope,
             declare
         };
-        let show = Action::Run(crate::model::Task::new(
+        let show = Action::Run(Task::new(
             "Looking",
             &["doctor"],
             Scope::User,
@@ -1991,6 +2181,7 @@ mod tests {
         )
         .expect_err("it fails");
         assert_eq!(error.to_string(), "the disk is full");
+        assert_eq!(Code::of(&error), Some(Code::NoSpace));
         let said = said.lock().expect("lock");
         assert!(said.contains(&Said::Line("other".to_string())), "{said:?}");
         assert!(

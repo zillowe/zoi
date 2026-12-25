@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use zoi_core::types::Scope;
 
 use crate::app::Options;
-use crate::model::{Action, Update, scope_name};
+use crate::model::{Action, Choices, Update, scope_name};
 use crate::zoi::{self, Stopper};
 use crate::{APP_ID, timer};
 
@@ -161,7 +161,8 @@ pub fn run(options: &Options) -> Result<()> {
     call("GetServerInformation", &[])?;
     let refresh = Action::Refresh { scope: Scope::User };
     // One registry that is gone must not hide the updates of the others.
-    let synced = zoi::run(&refresh, &Stopper::default(), &|_| {});
+    let synced =
+        zoi::run(&refresh, &Choices::default(), &Stopper::default(), &|_| {});
     let knowledge = zoi::read(&options.cache)?;
     let updates = zoi::updates(&knowledge.software)?.updates;
     let Some((title, text)) = message(&updates, &told.updates) else {

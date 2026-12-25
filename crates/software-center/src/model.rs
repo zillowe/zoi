@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use zoi_core::types::Scope;
+use zoi_core::utils::shell_quote;
 
 use crate::form::Target;
 
@@ -324,6 +325,32 @@ pub enum Action {
     Run(Task)
 }
 
+/// How an action is carried out: what the person chose besides it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Choices {
+    /// Only with what is on this computer already.
+    pub offline: bool,
+    /// Patterns of the files that may be replaced, whoever they belong to.
+    pub replace: Vec<String>,
+    /// Whether they read what Zoi warns of, and want to go on.
+    pub warned: bool
+}
+
+impl Choices {
+    /// The options that tell Zoi.
+    #[must_use]
+    pub fn arguments(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.offline {
+            args.push("--offline".to_string());
+        }
+        for pattern in &self.replace {
+            args.extend(["--overwrite".to_string(), pattern.clone()]);
+        }
+        args
+    }
+}
+
 /// What is done with what Zoi prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -461,10 +488,16 @@ impl Action {
         args
     }
 
-    /// The command that does the same in a terminal.
+    /// The command that does the same in a terminal, quoted for a shell: a
+    /// package's `#` would begin a comment there.
     #[must_use]
     pub fn command_line(&self) -> String {
-        let command = format!("zoi {}", self.arguments(false).join(" "));
+        let words: Vec<String> = self
+            .arguments(false)
+            .iter()
+            .map(|word| shell_quote(word))
+            .collect();
+        let command = format!("zoi {}", words.join(" "));
         // Zoi asks for the password itself when it installs or removes.
         match self {
             Self::Undo {
@@ -510,5 +543,48 @@ pub fn scope_name(scope: Scope) -> &'static str {
         Scope::User => "user",
         Scope::System => "system",
         Scope::Project => "project"
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_command_is_the_same_command_in_a_shell() {
+        let actions = [
+            Action::Install {
+                source: "#zoidberg@main/btop".to_string(),
+                scope: Scope::User,
+                declare: false
+            },
+            Action::Remove {
+                source: "#zoidberg@core/gcc:libs".to_string(),
+                scope: Scope::System,
+                declare: true
+            },
+            Action::Run(Task::new(
+                "Taking a snapshot",
+                &["system", "snapshot", "create", "-d", "it's $HOME; \"x\""],
+                Scope::System,
+                Purpose::Change
+            ))
+        ];
+        for action in actions {
+            // The shell itself says what it makes of it.
+            let script = format!(
+                "sudo() {{ \"$@\"; }}; zoi() {{ printf '%s\\n' \"$@\"; }}; {}",
+                action.command_line()
+            );
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .expect("a shell");
+            let words: Vec<String> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(words, action.arguments(false), "{script}");
+        }
     }
 }

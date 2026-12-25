@@ -397,6 +397,26 @@ impl SoftwareCenter {
                     error,
                     true
                 ))
+                .child(
+                    row()
+                        .gap(px(10.))
+                        .mt(px(14.))
+                        .child(
+                            button("home-open", "Open the file", Look::Primary)
+                                .on_click(|_, _, cx| {
+                                    if let Some(file) = machine::home_file() {
+                                        cx.open_with_system(&file);
+                                    }
+                                })
+                        )
+                        .child(
+                            button("home-check", "Check again", Look::Plain)
+                                .disabled(self.checking)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reload(cx);
+                                }))
+                        )
+                )
                 .into_any_element();
         }
         let now = self.now(Target::Home).unwrap_or_default();

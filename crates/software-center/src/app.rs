@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use anyhow::Result;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -16,12 +17,14 @@ use serde_json::Value;
 use zoi_core::progress::{self, Cancel, Event, Phase};
 use zoi_core::types::Scope;
 
+use crate::asks::Asked;
 use crate::catalogue::{Catalogue, Filter};
 use crate::config::Config;
+use crate::failure::{Around, Failure, Step, Tried};
 use crate::form::{self, Drafts, Field, Takes, Target};
 use crate::machine::{self, Personal};
 use crate::model::{
-    Action, Category, Change, Kind, Purpose, Software, Task, Update
+    Action, Category, Change, Choices, Kind, Purpose, Software, Task, Update
 };
 use crate::pictures::Pictures;
 use crate::questions::Question;
@@ -34,6 +37,9 @@ pub const PAGE: usize = 60;
 
 /// How often it looks whether packages were changed elsewhere.
 const WATCH: Duration = Duration::from_secs(5);
+
+/// The setting of Zoi that sends usage and crash reports.
+const REPORTS: &str = "telemetry_enabled";
 
 /// How it is started.
 #[derive(Debug, Clone)]
@@ -127,6 +133,15 @@ pub enum Dialog {
     },
     /// Something went wrong.
     Failure(Failure),
+    /// Zoi stopped to ask, before it changed anything.
+    Asked {
+        /// What was being done.
+        title: String,
+        /// What it asks.
+        asked: Asked,
+        /// What is done when the person wants to go on.
+        tried: Tried
+    },
     /// What a command printed.
     Output {
         /// What it was for.
@@ -166,17 +181,6 @@ pub enum Closing {
     WhenDone
 }
 
-/// Something that went wrong.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failure {
-    /// What was being done.
-    pub title: String,
-    /// Why it did not work.
-    pub error: String,
-    /// What Zoi printed.
-    pub log: Vec<String>
-}
-
 /// How far something being done is, as Zoi tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Progress {
@@ -197,6 +201,8 @@ pub struct Progress {
 pub struct Job {
     /// What.
     pub action: Action,
+    /// What was chosen besides.
+    pub choices: Choices,
     /// In words ("Installing btop").
     pub title: String,
     /// What Zoi printed.
@@ -1002,10 +1008,24 @@ impl SoftwareCenter {
 
     /// Does `action`, after what is already being done.
     pub fn start(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.start_with(action, Choices::default(), cx);
+    }
+
+    /// Does `action` with `choices`, after what is already being done.
+    pub fn start_with(
+        &mut self,
+        action: Action,
+        choices: Choices,
+        cx: &mut Context<Self>
+    ) {
         // The question it answers is closed, not a result to be read.
         if !matches!(
             self.dialog,
-            Some(Dialog::Failure(_) | Dialog::Output { .. })
+            Some(
+                Dialog::Failure(_)
+                    | Dialog::Asked { .. }
+                    | Dialog::Output { .. }
+            )
         ) {
             self.close_dialog(cx);
         }
@@ -1015,6 +1035,7 @@ impl SoftwareCenter {
         let title = self.describe(&action);
         self.jobs.push_back(Job {
             action,
+            choices,
             title,
             log: Vec::new(),
             progress: Progress::default()
@@ -1033,12 +1054,13 @@ impl SoftwareCenter {
         };
         self.working = true;
         let action = job.action.clone();
+        let choices = job.choices.clone();
         let stopper = Arc::new(Stopper::default());
         self.stopper = Arc::clone(&stopper);
         let said = Arc::new(Mutex::new(Vec::<Said>::new()));
         let heard = Arc::clone(&said);
         let task = cx.background_spawn(async move {
-            zoi::run(&action, &stopper, &|said| {
+            zoi::run(&action, &choices, &stopper, &|said| {
                 heard
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1079,8 +1101,7 @@ impl SoftwareCenter {
                         Some(Err(e)) if e.is::<zoi::Cancelled>() => {
                             this.stopped(cx);
                         }
-                        Some(outcome) => this
-                            .finish(outcome.map_err(|e| format!("{e:#}")), cx),
+                        Some(outcome) => this.finish(outcome, cx),
                         None => {}
                     }
                 });
@@ -1122,7 +1143,7 @@ impl SoftwareCenter {
     /// The first job ended, with what it printed or with an error.
     pub fn finish(
         &mut self,
-        outcome: Result<Vec<String>, String>,
+        outcome: Result<Vec<String>>,
         cx: &mut Context<Self>
     ) {
         self.working = false;
@@ -1132,15 +1153,165 @@ impl SoftwareCenter {
             match outcome {
                 Ok(printed) => self.done(job, printed),
                 Err(error) => {
-                    self.over(Dialog::Failure(Failure {
-                        title: format!("{} did not work", job.title),
-                        error,
-                        log: job.log
-                    }));
+                    let tried = Tried {
+                        action: job.action,
+                        choices: job.choices
+                    };
+                    self.over(match error.downcast::<Asked>() {
+                        Ok(asked) => Dialog::Asked {
+                            title: job.title,
+                            asked,
+                            tried
+                        },
+                        Err(error) => Dialog::Failure(Failure::of(
+                            format!("{} did not work", job.title),
+                            &error,
+                            job.log,
+                            tried
+                        ))
+                    });
                 }
             }
         }
         self.go_on(changed, cx);
+    }
+
+    /// Does what Zoi asked about, now that its warning was read.
+    pub fn go_on_warned(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Asked { tried, .. }) = self.dialog.clone() else {
+            return;
+        };
+        self.close_dialog(cx);
+        self.start_with(
+            tried.action,
+            Choices {
+                warned: true,
+                ..tried.choices
+            },
+            cx
+        );
+    }
+
+    /// What there is to know about `failure` for its next steps.
+    pub fn around(&self, failure: &Failure) -> Around {
+        let source = match failure.tried.as_ref().map(|t| &t.action) {
+            Some(
+                Action::Install { source, .. }
+                | Action::Remove { source, .. }
+                | Action::Update {
+                    source: Some(source),
+                    ..
+                }
+            ) => Some(source.as_str()),
+            _ => None
+        };
+        let in_the_way = self.catalogue.ready().and_then(|catalogue| {
+            failure.names().into_iter().find_map(|name| {
+                let other =
+                    catalogue.get(name).or_else(|| catalogue.named(name))?;
+                let is_it = source
+                    .is_some_and(|asked| self.belongs_to(asked, &other.source));
+                (other.is_installed() && !is_it)
+                    .then(|| (other.source.clone(), other.title.clone()))
+            })
+        });
+        let can_be_mine = matches!(
+            failure.tried.as_ref().map(|t| &t.action),
+            Some(Action::Install {
+                source,
+                scope: Scope::System,
+                ..
+            }) if self.software(source).is_some_and(|s| s.allows(Scope::User))
+        );
+        Around {
+            in_the_way,
+            can_be_mine
+        }
+    }
+
+    /// Does `step` about the failure that is shown.
+    pub fn take_step(
+        &mut self,
+        step: Step,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let Some(Dialog::Failure(Failure {
+            tried: Some(Tried { action, choices }),
+            ..
+        })) = self.dialog.clone()
+        else {
+            return;
+        };
+        self.close_dialog(cx);
+        match step {
+            Step::Again => self.again(action, choices, cx),
+            Step::Online => self.again(
+                action,
+                Choices {
+                    offline: false,
+                    ..choices
+                },
+                cx
+            ),
+            Step::Offline => self.again(
+                action,
+                Choices {
+                    offline: true,
+                    ..choices
+                },
+                cx
+            ),
+            Step::Replace(replace) => {
+                self.again(action, Choices { replace, ..choices }, cx);
+            }
+            Step::ForMe => {
+                if let Action::Install { source, .. } = action {
+                    let scope = Scope::User;
+                    let declare = self.declares(&source, scope, false);
+                    self.again(
+                        Action::Install {
+                            source,
+                            scope,
+                            declare
+                        },
+                        choices,
+                        cx
+                    );
+                }
+            }
+            Step::Refresh => self.check_again(cx),
+            Step::Show(source, _) => self.go(View::Details(source), cx),
+            Step::Updates => self.go_top(View::Updates, window, cx),
+            Step::Installed => self.go_top(View::Installed, window, cx),
+            Step::Space => self.go_top(View::Maintenance, window, cx),
+            Step::Settings => self.go_top(View::Settings, window, cx),
+            Step::Check => self.start(
+                Action::Run(Task::new(
+                    "Check Zoi",
+                    &["doctor"],
+                    Scope::User,
+                    Purpose::Show
+                )),
+                cx
+            )
+        }
+    }
+
+    /// Does `action` once more. Changes to a file can be others by now.
+    fn again(
+        &mut self,
+        action: Action,
+        choices: Choices,
+        cx: &mut Context<Self>
+    ) {
+        match action {
+            Action::Run(Task {
+                purpose: Purpose::Apply(target),
+                ..
+            }) => self.apply_drafts(target, cx),
+            action => self.start_with(action, choices, cx)
+        }
     }
 
     /// Starts the next job, or reads everything again after the last one if
@@ -1193,10 +1364,11 @@ impl SoftwareCenter {
                         self.machine = value;
                     } else {
                         self.over(Dialog::Failure(Failure {
-                            title: "system.lua could not be read".to_string(),
-                            error: "Zoi did not say what it declares."
-                                .to_string(),
-                            log: job.log
+                            log: job.log,
+                            ..Failure::new(
+                                "system.lua could not be read",
+                                "Zoi did not say what it declares."
+                            )
                         }));
                     }
                 }
@@ -1321,12 +1493,29 @@ impl SoftwareCenter {
         cx: &mut Context<Self>
     ) {
         match self.set(target, path, value) {
-            Ok(()) => self.close_dialog(cx),
-            Err(error) => self.show(Dialog::Failure(Failure {
-                title: "The setting was not changed".to_string(),
-                error,
-                log: Vec::new()
-            }))
+            Ok(()) => {
+                self.close_dialog(cx);
+                if target == Target::MyConfig
+                    && path.first().is_some_and(|key| key == REPORTS)
+                    && self.personal.config.get(REPORTS)
+                        == Some(&Value::Bool(false))
+                {
+                    // What waits to be sent is deleted with this only.
+                    self.start(
+                        Action::Run(Task::new(
+                            "Deleting reports not sent yet",
+                            &["telemetry", "disable"],
+                            Scope::User,
+                            Purpose::Change
+                        )),
+                        cx
+                    );
+                }
+            }
+            Err(error) => self.show(Dialog::Failure(Failure::new(
+                "The setting was not changed",
+                error
+            )))
         }
         cx.notify();
     }
@@ -1462,11 +1651,10 @@ impl SoftwareCenter {
                 // What it is now, also when that did not work.
                 this.notifies = state;
                 if let Err(e) = result {
-                    this.over(Dialog::Failure(Failure {
-                        title: "The notifications were not changed".to_string(),
-                        error: format!("{e:#}"),
-                        log: Vec::new()
-                    }));
+                    this.over(Dialog::Failure(Failure::new(
+                        "The notifications were not changed",
+                        format!("{e:#}")
+                    )));
                 }
                 cx.notify();
             });

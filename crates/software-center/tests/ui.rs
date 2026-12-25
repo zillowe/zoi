@@ -1,6 +1,7 @@
 //! The window driven by clicking and typing, on the made-up software of
 //! `testing`: where it goes, and what it would have Zoi do.
 
+use anyhow::anyhow;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -8,13 +9,15 @@ use gpui_kit::{
     size
 };
 use napled::ThemeMode;
-use zoi_core::progress;
+use zoi_core::pin::{LockKind, PinnedPackage};
+use zoi_core::progress::{self, Code};
 use zoi_core::types::Scope;
 use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
+use zoi_software_center::asks::Asked;
 use zoi_software_center::config::Config;
 use zoi_software_center::form::Target;
 use zoi_software_center::model::{
-    Action, Category, Kind, Purpose, Task, Update
+    Action, Category, Choices, Kind, Purpose, Task, Update
 };
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::Said;
@@ -247,7 +250,7 @@ fn a_failure_is_shown_and_the_next_job_goes_on(cx: &mut TestAppContext) {
     let opened = open(cx);
     opened.update(cx, |c, _, cx| {
         c.update_all(cx);
-        c.finish(Err("no connection".to_string()), cx);
+        c.finish(Err(anyhow!("no connection")), cx);
     });
     let dialog = opened.read(cx, |c| c.dialog.clone());
     assert!(
@@ -541,7 +544,7 @@ fn changes_that_failed_are_kept(cx: &mut TestAppContext) {
     opened.click(cx, "set-system.network-2");
     opened.click(cx, "apply-system");
     opened.update(cx, |c, _, cx| {
-        c.finish(Err("the password was wrong".to_string()), cx);
+        c.finish(Err(anyhow!("the password was wrong")), cx);
     });
     opened.click(cx, "close");
     assert_eq!(opened.read(cx, |c| c.drafts.count(Target::Machine)), 1);
@@ -649,7 +652,7 @@ fn closing_asks_while_something_changes(cx: &mut TestAppContext) {
     assert_eq!(opened.read(cx, |c| c.closing), Closing::WhenDone);
     // It stays to show what went wrong.
     opened.update(cx, |c, _, cx| {
-        c.finish(Err("no connection".to_string()), cx);
+        c.finish(Err(anyhow!("no connection")), cx);
         assert_eq!(c.closing, Closing::WhenDone);
         c.finish(Ok(Vec::new()), cx);
         c.finish(Ok(Vec::new()), cx);
@@ -673,7 +676,7 @@ fn a_finished_job_leaves_the_open_dialog_alone(cx: &mut TestAppContext) {
     opened.click(cx, "line-0");
     opened.window(cx, |window, cx| window.input("PAGER", cx));
     opened.update(cx, |c, _, cx| {
-        c.finish(Err("no connection".to_string()), cx);
+        c.finish(Err(anyhow!("no connection")), cx);
     });
     assert!(matches!(
         opened.read(cx, |c| c.dialog.clone()),
@@ -738,4 +741,182 @@ fn what_could_not_be_checked_is_said(cx: &mut TestAppContext) {
         cx.notify();
     });
     assert!(said(&opened, cx));
+}
+
+/// Installs Okular for everyone, which ends with `error`.
+fn fail_to_install(
+    opened: &Opened,
+    cx: &mut TestAppContext,
+    error: anyhow::Error
+) {
+    opened.update(cx, |c, _, cx| {
+        c.start(
+            Action::Install {
+                source: source("main/okular"),
+                scope: Scope::System,
+                declare: false
+            },
+            cx
+        );
+        c.finish(Err(error), cx);
+    });
+}
+
+/// How the first job is done.
+fn choices(opened: &Opened, cx: &mut TestAppContext) -> Option<Choices> {
+    opened.read(cx, |c| c.jobs.front().map(|job| job.choices.clone()))
+}
+
+#[gpui_kit::test]
+fn a_failed_download_is_done_without_the_network(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let error = || Code::Download.mark(anyhow!("no route to host"));
+    fail_to_install(&opened, cx, error());
+    opened.click(cx, "step-offline");
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+    assert!(choices(&opened, cx).is_some_and(|c| c.offline));
+
+    // That is not on this computer either.
+    opened.update(cx, |c, _, cx| {
+        c.finish(Err(Code::Offline.mark(anyhow!("no archive"))), cx);
+    });
+    opened.click(cx, "step-online");
+    assert_eq!(choices(&opened, cx), Some(Choices::default()));
+}
+
+#[gpui_kit::test]
+fn files_in_the_way_are_replaced(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let error = anyhow!("File conflict:\n- /usr/bin/okular (owned by foo)");
+    fail_to_install(&opened, cx, Code::FileConflict.mark(error));
+    opened.click(cx, "step-replace");
+    assert_eq!(
+        choices(&opened, cx).map(|c| c.replace),
+        Some(vec!["/usr/bin/okular".to_string()])
+    );
+}
+
+#[gpui_kit::test]
+fn without_a_password_it_is_installed_for_the_user(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let error = Code::Permission.mark(anyhow!("The password was not given."));
+    fail_to_install(&opened, cx, error);
+    opened.click(cx, "step-for-me");
+    assert_eq!(
+        opened.actions(cx),
+        vec![Action::Install {
+            source: source("main/okular"),
+            scope: Scope::User,
+            declare: false
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn what_is_in_the_way_is_shown(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let error = anyhow!("'main/okular' conflicts with 'main/kate@26.4-1'");
+    fail_to_install(&opened, cx, Code::Conflict.mark(error));
+    opened.click(cx, "step-show");
+    assert_eq!(opened.view(cx), View::Details(source("main/kate")));
+}
+
+#[gpui_kit::test]
+fn an_unknown_failure_has_zoi_checked(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    fail_to_install(&opened, cx, anyhow!("something else"));
+    opened.click(cx, "step-check");
+    let check = task(&opened, cx).expect("a check");
+    assert_eq!(check.args, ["doctor"]);
+}
+
+#[gpui_kit::test]
+fn a_warning_is_read_before_zoi_goes_on(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let asked = || Asked {
+        about: "Read this first.".to_string(),
+        lines: vec!["okular 1 has a known security problem".to_string()],
+        risky: true
+    };
+    fail_to_install(&opened, cx, asked().into());
+    opened.click(cx, "cancel");
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+
+    fail_to_install(&opened, cx, asked().into());
+    opened.click(cx, "confirm");
+    assert!(opened.read(cx, |c| c.dialog.is_none()));
+    assert_eq!(opened.actions(cx).len(), 1);
+    assert!(choices(&opened, cx).is_some_and(|c| c.warned));
+}
+
+#[gpui_kit::test]
+fn changes_that_failed_are_applied_as_they_are_now(cx: &mut TestAppContext) {
+    let opened = unlocked(cx);
+    opened.click(cx, "set-system.network-2");
+    opened.click(cx, "apply-system");
+    opened.update(cx, |c, _, cx| {
+        c.finish(Err(Code::Busy.mark(anyhow!("busy"))), cx);
+        c.set(
+            Target::Machine,
+            &path(&["system", "hostname"]),
+            Some("late".into())
+        )
+        .expect("nothing is being applied");
+    });
+    opened.click(cx, "step-again");
+    let input = task(&opened, cx).and_then(|t| t.input).expect("changes");
+    assert!(
+        input.contains("late") && input.contains("network"),
+        "{input}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_held_version_can_only_be_let_go(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.go(View::Details(source("main/btop")), cx);
+    });
+    let has = |cx: &mut TestAppContext, id: &'static str| {
+        opened.window(cx, |window, _| window.try_find(id).is_some())
+    };
+    assert!(has(cx, "hold") && !has(cx, "release"));
+    opened.update(cx, |c, _, cx| {
+        c.personal.held.mine.push(PinnedPackage {
+            source: "btop".to_string(),
+            version: "1.4.5".to_string(),
+            kind: LockKind::Keep
+        });
+        cx.notify();
+    });
+    assert!(!has(cx, "hold") && has(cx, "release"));
+}
+
+#[gpui_kit::test]
+fn turning_reports_off_deletes_those_not_sent(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let set = |cx: &mut TestAppContext, on: bool| {
+        opened.update(cx, |c, _, cx| {
+            let path = path(&["telemetry_enabled"]);
+            c.set_now(Target::MyConfig, &path, Some(on.into()), cx);
+        });
+    };
+    set(cx, true);
+    assert_eq!(opened.actions(cx), [] as [Action; 0]);
+    set(cx, false);
+    let task = task(&opened, cx).expect("Zoi deletes them");
+    assert_eq!(task.args, ["telemetry", "disable"]);
+}
+
+#[gpui_kit::test]
+fn a_mistake_in_home_lua_can_be_mended(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.update(cx, |c, _, cx| {
+        c.personal.home_error = Some("line 3: '}' expected".to_string());
+        c.go(View::Home, cx);
+    });
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("home-open").is_some());
+        assert!(window.try_find("home-check").is_some());
+    });
 }

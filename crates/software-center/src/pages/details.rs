@@ -9,6 +9,7 @@ use gpui_kit::{
     Window, div, img, px
 };
 use napled::Size;
+use zoi_core::pin::PinnedPackage;
 use zoi_core::types::Scope;
 
 use crate::app::{Dialog, SoftwareCenter, View};
@@ -366,6 +367,9 @@ impl SoftwareCenter {
         if let Some(bytes) = software.installed_size {
             facts.push(Self::fact("Size on disk", plain(size(bytes))));
         }
+        if let Some((pin, _)) = self.held(software) {
+            facts.push(Self::fact("Updates", plain(pin.describe())));
+        }
         facts.push(Self::fact("License", plain(license(&software.license))));
         facts.push(Self::fact("Package", plain(software.short_source())));
         if let Some(url) = software.website.clone() {
@@ -390,12 +394,24 @@ impl SoftwareCenter {
             .w(px(262.))
             .flex_shrink_0()
             .children(facts)
-            .child(Self::render_more(software, cx))
+            .child(self.render_more(software, cx))
             .into_any_element()
     }
 
+    /// What holds the version of `software`, and who lets it go.
+    fn held(&self, software: &Software) -> Option<(&PinnedPackage, Scope)> {
+        software
+            .installed
+            .iter()
+            .find_map(|copy| self.personal.held.of(&software.name, copy.scope))
+    }
+
     /// What else Zoi can say about `software`, and do with it.
-    fn render_more(software: &Software, cx: &mut Context<Self>) -> AnyElement {
+    fn render_more(
+        &self,
+        software: &Software,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let source = software.source.as_str();
         let title = &software.title;
         let show = |id: &'static str, label: &'static str, args: &[&str]| {
@@ -416,7 +432,8 @@ impl SoftwareCenter {
             let change = |id: &'static str,
                           label: &'static str,
                           about: &str,
-                          args: &[&str]| {
+                          args: &[&str],
+                          scope: Scope| {
                 (
                     id,
                     label,
@@ -424,7 +441,7 @@ impl SoftwareCenter {
                     Task::new(
                         format!("{title}: {}", label.to_lowercase()),
                         args,
-                        copy.scope,
+                        scope,
                         Purpose::Change
                     )
                 )
@@ -432,24 +449,29 @@ impl SoftwareCenter {
             more.extend([
                 show("files", "Its files", &["files", source]),
                 show("why", "Why it is installed", &["why", source]),
-                change(
-                    "hold",
-                    "Hold this version",
-                    "Updates leave it as it is until you let it go again.",
-                    &["pin", source]
-                ),
-                change(
-                    "release",
-                    "Let it update again",
-                    "It is no longer held at this version.",
-                    &["unpin", source]
-                ),
+                match self.held(software) {
+                    None => change(
+                        "hold",
+                        "Hold this version",
+                        "Updates leave it as it is until you let it go again.",
+                        &["pin", source],
+                        copy.scope
+                    ),
+                    Some((pin, scope)) => change(
+                        "release",
+                        "Let it update again",
+                        &format!("It is {} now.", pin.describe()),
+                        &["unpin", source],
+                        scope
+                    )
+                },
                 change(
                     "previous",
                     "Go back a version",
                     "The version installed before this one comes back, if Zoi \
                      still has it.",
-                    &["rollback", source]
+                    &["rollback", source],
+                    copy.scope
                 )
             ]);
             if !copy.direct {
@@ -458,7 +480,8 @@ impl SoftwareCenter {
                     "Keep it",
                     "It came with something else. Kept, it stays when that is \
                      removed.",
-                    &["mark", "--as-explicit", source]
+                    &["mark", "--as-explicit", source],
+                    copy.scope
                 ));
             }
         }

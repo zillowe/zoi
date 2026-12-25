@@ -1,0 +1,526 @@
+//! What went wrong, in plain words, and what can be done about it.
+
+use anyhow::Error;
+use zoi_core::progress::Code;
+use zoi_core::types::Scope;
+
+use crate::model::{Action, Choices, Purpose, Task};
+
+/// What was tried, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tried {
+    /// What.
+    pub action: Action,
+    /// How.
+    pub choices: Choices
+}
+
+impl Tried {
+    /// Whether Zoi heeds [`Choices`] in it. What it has `zoid` do for the
+    /// whole system does not get them.
+    fn heeds_choices(&self) -> bool {
+        match &self.action {
+            Action::Install { scope, declare, .. }
+            | Action::Remove { scope, declare, .. } => {
+                !(*declare && *scope == Scope::System)
+            }
+            Action::Update { .. } => true,
+            _ => false
+        }
+    }
+
+    /// Whether it looks for problems of Zoi already.
+    fn is_the_check(&self) -> bool {
+        matches!(&self.action, Action::Run(Task { args, purpose, .. })
+            if *purpose == Purpose::Show
+                && args.first().is_some_and(|arg| arg == "doctor"))
+    }
+}
+
+/// Something that went wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// What was being done.
+    pub title: String,
+    /// Why it did not work.
+    pub error: String,
+    /// What Zoi printed.
+    pub log: Vec<String>,
+    /// The kind of problem, when Zoi told it.
+    pub code: Option<Code>,
+    /// What was tried, when Zoi did it.
+    pub tried: Option<Tried>
+}
+
+/// What the window knows that a next step depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Around {
+    /// Other installed software the error names: its source and title.
+    pub in_the_way: Option<(String, String)>,
+    /// Whether what was to be installed can go to the user alone.
+    pub can_be_mine: bool
+}
+
+/// Something to do about a failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// The same once more.
+    Again,
+    /// The same, with a connection this time.
+    Online,
+    /// The same, with only what is on this computer.
+    Offline,
+    /// The same, replacing the files these patterns match.
+    Replace(Vec<String>),
+    /// The same, for the user only.
+    ForMe,
+    /// Fetching the lists of software again.
+    Refresh,
+    /// Looking at other software: its source and title.
+    Show(String, String),
+    /// Looking at what can be updated.
+    Updates,
+    /// Looking at what is installed.
+    Installed,
+    /// Making room on the disk.
+    Space,
+    /// Changing the settings.
+    Settings,
+    /// Having Zoi look for problems.
+    Check
+}
+
+impl Step {
+    /// Its button's id.
+    #[must_use]
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Again => "step-again",
+            Self::Online => "step-online",
+            Self::Offline => "step-offline",
+            Self::Replace(_) => "step-replace",
+            Self::ForMe => "step-for-me",
+            Self::Refresh => "step-refresh",
+            Self::Show(..) => "step-show",
+            Self::Updates => "step-updates",
+            Self::Installed => "step-installed",
+            Self::Space => "step-space",
+            Self::Settings => "step-settings",
+            Self::Check => "step-check"
+        }
+    }
+
+    /// Its button's text.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Again => "Try again",
+            Self::Online => "Try with a connection",
+            Self::Offline => "Use what is already here",
+            Self::Replace(_) => "Replace these files",
+            Self::ForMe => "Install for me only",
+            Self::Refresh => "Fetch the lists again",
+            Self::Show(_, title) => return format!("Show {title}"),
+            Self::Updates => "Show updates",
+            Self::Installed => "Show what is installed",
+            Self::Space => "Free some space",
+            Self::Settings => "Open the settings",
+            Self::Check => "Check Zoi"
+        }
+        .to_string()
+    }
+}
+
+impl Failure {
+    /// One that Zoi has no part in.
+    #[must_use]
+    pub fn new(title: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            error: error.into(),
+            log: Vec::new(),
+            code: None,
+            tried: None
+        }
+    }
+
+    /// One of Zoi's, which ended with `error` and printed `log`.
+    #[must_use]
+    pub fn of(
+        title: impl Into<String>,
+        error: &Error,
+        log: Vec<String>,
+        tried: Tried
+    ) -> Self {
+        Self {
+            log,
+            code: Code::of(error),
+            tried: Some(tried),
+            ..Self::new(title, format!("{error:#}"))
+        }
+    }
+
+    /// Whether it was tried with only what is on this computer.
+    fn was_offline(&self) -> bool {
+        self.tried.as_ref().is_some_and(|t| t.choices.offline)
+    }
+
+    /// The problem in plain words, before Zoi's own; `None` when only Zoi's
+    /// say what it is.
+    #[must_use]
+    pub fn about(&self) -> Option<&'static str> {
+        Some(match self.code? {
+            Code::Offline if self.was_offline() => {
+                "Not everything it takes is on this computer."
+            }
+            Code::Offline => {
+                "Zoi is set to work offline, and this needs a connection."
+            }
+            Code::Download => {
+                "It could not be downloaded. The connection may be down, or \
+                 the server is."
+            }
+            Code::NotPublished => {
+                "It is not ready to download yet. Try again in an hour or so."
+            }
+            Code::Verification => {
+                "This is not what its maker signed, so it was not installed."
+            }
+            Code::NotFound => {
+                "The sources in use do not have this, or not any more."
+            }
+            Code::NotInstalled => "It is not installed any more.",
+            Code::Dependencies => {
+                "What it needs does not go with what is installed."
+            }
+            Code::Conflict => {
+                "It cannot be installed together with something else."
+            }
+            Code::FileConflict => {
+                "These files are in the way. They belong to something else, or \
+                 you made them."
+            }
+            Code::NoSpace => "The disk is full.",
+            Code::Permission => {
+                "You may not change this, or the password was not given."
+            }
+            Code::Busy => {
+                "Zoi is already doing something else, here or in a terminal."
+            }
+            Code::Cancelled | Code::Failed => return None
+        })
+    }
+
+    /// What Zoi said about it. The files in the way are listed without its
+    /// advice for a terminal.
+    #[must_use]
+    pub fn said(&self) -> String {
+        let files = self.files();
+        if files.is_empty() {
+            self.error.clone()
+        } else {
+            files.join("\n")
+        }
+    }
+
+    /// The files in the way, when they are why it failed.
+    fn files(&self) -> Vec<&str> {
+        if self.code != Some(Code::FileConflict) {
+            return Vec::new();
+        }
+        self.error
+            .lines()
+            .filter_map(|line| {
+                let (path, _) =
+                    line.strip_prefix("- ")?.rsplit_once(" (owned by ")?;
+                Some(path)
+            })
+            .collect()
+    }
+
+    /// The names the error has in quotes, without versions.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.error
+            .split_whitespace()
+            .filter_map(|word| {
+                let word = word
+                    .trim_matches(|c: char| "(),.;:".contains(c))
+                    .strip_prefix('\'')?
+                    .strip_suffix('\'')?;
+                // The `@` in `#zoidberg@main/kate` is not a version's.
+                Some(match word.rsplit_once('@') {
+                    Some((name, _)) if !name.is_empty() && !is_handle(name) => {
+                        name
+                    }
+                    _ => word
+                })
+            })
+            .collect()
+    }
+
+    /// What can be done about it, the best first.
+    #[must_use]
+    pub fn steps(&self, around: &Around) -> Vec<Step> {
+        // Without Zoi there is nothing to try again.
+        let Some(tried) = &self.tried else {
+            return Vec::new();
+        };
+        let choices = tried.heeds_choices();
+        match self.code {
+            Some(Code::Offline) if self.was_offline() => vec![Step::Online],
+            Some(Code::Offline) => vec![Step::Settings, Step::Again],
+            Some(Code::Download) if choices && !self.was_offline() => {
+                vec![Step::Again, Step::Offline]
+            }
+            // Fetched again, the lists can be right.
+            Some(Code::Verification | Code::NotFound)
+                if !matches!(tried.action, Action::Refresh { .. }) =>
+            {
+                vec![Step::Refresh]
+            }
+            Some(Code::Permission) if around.can_be_mine => {
+                vec![Step::ForMe, Step::Again]
+            }
+            Some(
+                Code::Download
+                | Code::NotPublished
+                | Code::Verification
+                | Code::NotFound
+                | Code::Permission
+                | Code::Busy
+            ) => vec![Step::Again],
+            Some(Code::Dependencies | Code::Conflict) => {
+                vec![match around.in_the_way.clone() {
+                    Some((source, title)) => Step::Show(source, title),
+                    None => Step::Updates
+                }]
+            }
+            Some(Code::FileConflict) => {
+                let files: Vec<String> =
+                    self.files().into_iter().map(pattern).collect();
+                if choices && !files.is_empty() {
+                    vec![Step::Replace(files)]
+                } else {
+                    vec![Step::Again]
+                }
+            }
+            Some(Code::NoSpace) => vec![Step::Space, Step::Again],
+            Some(Code::NotInstalled) => vec![Step::Installed],
+            None | Some(Code::Cancelled | Code::Failed) => {
+                if tried.is_the_check() {
+                    vec![Step::Again]
+                } else {
+                    vec![Step::Check]
+                }
+            }
+        }
+    }
+}
+
+/// Whether `text` is only a registry (`#zoidberg`), not a package.
+fn is_handle(text: &str) -> bool {
+    text.starts_with('#') && !text.contains('/')
+}
+
+/// The pattern that matches the file `path` and nothing else.
+fn pattern(path: &str) -> String {
+    let mut pattern = String::with_capacity(path.len());
+    for c in path.chars() {
+        if "*?[]{}".contains(c) {
+            pattern.extend(['[', c, ']']);
+        } else {
+            pattern.push(c);
+        }
+    }
+    pattern
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::anyhow;
+
+    use super::*;
+
+    /// Installing something in `scope`.
+    fn install(scope: Scope, declare: bool) -> Action {
+        Action::Install {
+            source: "#zoidberg@main/krita".to_string(),
+            scope,
+            declare
+        }
+    }
+
+    /// `action` that failed with `code` and `error`.
+    fn failed(action: Action, code: Code, error: &str) -> Failure {
+        Failure::of(
+            "Installing Krita did not work",
+            &code.mark(anyhow!("{error}")),
+            Vec::new(),
+            Tried {
+                action,
+                choices: Choices::default()
+            }
+        )
+    }
+
+    /// The steps after installing for everyone failed with `code`.
+    fn steps(code: Code) -> Vec<Step> {
+        failed(install(Scope::System, false), code, "it did not work")
+            .steps(&Around::default())
+    }
+
+    #[test]
+    fn working_offline_leads_to_the_settings() {
+        assert_eq!(steps(Code::Offline), [Step::Settings, Step::Again]);
+        // The setting is not why, when it was asked for here.
+        let mut failure =
+            failed(install(Scope::User, false), Code::Offline, "no archive");
+        if let Some(tried) = &mut failure.tried {
+            tried.choices.offline = true;
+        }
+        assert_eq!(failure.steps(&Around::default()), [Step::Online]);
+    }
+
+    #[test]
+    fn a_download_is_tried_again_or_done_without() {
+        assert_eq!(steps(Code::Download), [Step::Again, Step::Offline]);
+        // zoid is not told to work offline.
+        let declared =
+            failed(install(Scope::System, true), Code::Download, "no route");
+        assert_eq!(declared.steps(&Around::default()), [Step::Again]);
+    }
+
+    #[test]
+    fn what_is_not_published_is_tried_again() {
+        assert_eq!(steps(Code::NotPublished), [Step::Again]);
+    }
+
+    #[test]
+    fn a_wrong_signature_has_no_way_around_it() {
+        assert_eq!(steps(Code::Verification), [Step::Refresh]);
+        let refresh = failed(
+            Action::Refresh { scope: Scope::User },
+            Code::Verification,
+            "bad signature"
+        );
+        assert_eq!(refresh.steps(&Around::default()), [Step::Again]);
+    }
+
+    #[test]
+    fn what_is_not_found_may_be_in_new_lists() {
+        assert_eq!(steps(Code::NotFound), [Step::Refresh]);
+    }
+
+    #[test]
+    fn what_is_gone_leads_to_what_is_installed() {
+        assert_eq!(steps(Code::NotInstalled), [Step::Installed]);
+    }
+
+    #[test]
+    fn what_does_not_go_together_is_shown() {
+        for code in [Code::Dependencies, Code::Conflict] {
+            assert_eq!(steps(code), [Step::Updates]);
+            let around = Around {
+                in_the_way: Some(("#z@main/kate".into(), "Kate".into())),
+                ..Around::default()
+            };
+            let failure = failed(install(Scope::User, false), code, "no");
+            let steps = failure.steps(&around);
+            assert_eq!(
+                steps,
+                [Step::Show("#z@main/kate".into(), "Kate".into())]
+            );
+            assert_eq!(
+                steps.first().map(Step::label).as_deref(),
+                Some("Show Kate")
+            );
+        }
+    }
+
+    #[test]
+    fn files_in_the_way_can_be_replaced() {
+        let error = "File conflict: these files would be overwritten, which \
+                     --yes does not agree to:\n- /usr/bin/krita (owned by \
+                     krita-old)\n- /usr/share/a [b] (owned by no \
+                     package)\nMove them away or allow it with --overwrite \
+                     <GLOB>.";
+        let failure =
+            failed(install(Scope::User, false), Code::FileConflict, error);
+        assert_eq!(failure.said(), "/usr/bin/krita\n/usr/share/a [b]");
+        assert_eq!(
+            failure.steps(&Around::default()),
+            [Step::Replace(vec![
+                "/usr/bin/krita".to_string(),
+                "/usr/share/a [[]b[]]".to_string()
+            ])]
+        );
+        // zoid is not told which files, nor does every error list them.
+        let declared =
+            failed(install(Scope::System, true), Code::FileConflict, error);
+        assert_eq!(declared.steps(&Around::default()), [Step::Again]);
+        assert_eq!(steps(Code::FileConflict), [Step::Again]);
+    }
+
+    #[test]
+    fn a_full_disk_leads_to_space() {
+        assert_eq!(steps(Code::NoSpace), [Step::Space, Step::Again]);
+    }
+
+    #[test]
+    fn without_permission_it_can_be_only_for_the_user() {
+        assert_eq!(steps(Code::Permission), [Step::Again]);
+        let around = Around {
+            can_be_mine: true,
+            ..Around::default()
+        };
+        let failure =
+            failed(install(Scope::System, false), Code::Permission, "no");
+        assert_eq!(failure.steps(&around), [Step::ForMe, Step::Again]);
+    }
+
+    #[test]
+    fn a_busy_zoi_is_asked_again() {
+        assert_eq!(steps(Code::Busy), [Step::Again]);
+    }
+
+    #[test]
+    fn anything_else_has_zoi_checked() {
+        for code in [Code::Failed, Code::Cancelled] {
+            assert_eq!(steps(code), [Step::Check]);
+        }
+        let check = Action::Run(Task::new(
+            "Check Zoi",
+            &["doctor"],
+            Scope::User,
+            Purpose::Show
+        ));
+        let failure = failed(check, Code::Failed, "no");
+        assert_eq!(failure.steps(&Around::default()), [Step::Again]);
+        assert_eq!(failure.about(), None);
+    }
+
+    #[test]
+    fn what_zoi_did_not_do_has_no_steps() {
+        let failure = Failure::new("It could not be opened", "no such file");
+        assert_eq!(failure.steps(&Around::default()), [] as [Step; 0]);
+    }
+
+    #[test]
+    fn names_are_found_in_an_error() {
+        let failure = Failure::new(
+            "x",
+            "'krita' conflicts with 'main/kate@26.4-1', which doesn't go \
+             ('#zoidberg@core/qt@6.9', '#zoidberg@core/qt')."
+        );
+        assert_eq!(
+            failure.names(),
+            [
+                "krita",
+                "main/kate",
+                "#zoidberg@core/qt",
+                "#zoidberg@core/qt"
+            ]
+        );
+    }
+}

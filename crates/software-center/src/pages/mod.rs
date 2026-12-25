@@ -595,11 +595,10 @@ impl SoftwareCenter {
     ) {
         if let Err(e) = crate::launch::launch(launch) {
             self.open_dialog(
-                crate::app::Dialog::Failure(crate::app::Failure {
-                    title: "It could not be opened".to_string(),
-                    error: format!("{e:#}"),
-                    log: Vec::new()
-                }),
+                crate::app::Dialog::Failure(crate::failure::Failure::new(
+                    "It could not be opened",
+                    format!("{e:#}")
+                )),
                 window,
                 cx
             );

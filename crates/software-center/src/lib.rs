@@ -9,8 +9,10 @@
 
 pub mod app;
 pub mod appstream;
+pub mod asks;
 pub mod catalogue;
 pub mod config;
+pub mod failure;
 pub mod form;
 pub mod launch;
 pub mod machine;

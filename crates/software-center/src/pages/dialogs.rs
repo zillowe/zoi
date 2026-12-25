@@ -12,7 +12,9 @@ use gpui_kit::{
 use serde_json::Value;
 use zoi_core::types::Scope;
 
-use crate::app::{Closing, Dialog, Failure, SoftwareCenter};
+use crate::app::{Closing, Dialog, SoftwareCenter};
+use crate::asks::Asked;
+use crate::failure::{Failure, Step};
 use crate::form::{Field, Takes, Target};
 use crate::model::{Action, Software};
 use crate::theme;
@@ -293,11 +295,105 @@ impl SoftwareCenter {
             .into_any_element()
     }
 
-    /// What went wrong.
-    fn render_failure(failure: Failure, cx: &mut Context<Self>) -> AnyElement {
+    /// What Zoi asks before it goes on with something.
+    fn render_asked(
+        title: &str,
+        asked: Asked,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
+        let title = format!("{title}: go on?");
+        let (yes, look) = if asked.risky {
+            ("Go on anyway", Look::Danger)
+        } else {
+            ("Go on", Look::Primary)
+        };
+        let lines = asked
+            .lines
+            .into_iter()
+            .map(|line| text(line, 14., theme::foreground()));
+        sheet(560.)
+            .id("asked")
+            .role(Role::AlertDialog)
+            .aria_label(SharedString::from(title.clone()))
+            .child(
+                row()
+                    .gap(px(11.))
+                    .when(asked.risky, |r| {
+                        r.child(icon(
+                            IconName::TriangleAlert,
+                            21.,
+                            theme::error_text()
+                        ))
+                    })
+                    .child(heading(title, 19.).flex_1().min_w_0())
+            )
+            .child(
+                text(asked.about, 14.5, theme::muted_foreground())
+                    .mt(px(8.))
+                    .mb(px(14.))
+            )
+            .child(
+                column()
+                    .id("asked-lines")
+                    .flex_shrink_0()
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .mb(px(20.))
+                    .rounded(theme::radius())
+                    .bg(theme::code())
+                    .children(lines)
+            )
+            .child(
+                buttons()
+                    .child(button("cancel", "Cancel", Look::Plain).on_click(
+                        cx.listener(|this, _, _, cx| this.close_dialog(cx))
+                    ))
+                    .child(button("confirm", yes, look).on_click(
+                        cx.listener(|this, _, _, cx| this.go_on_warned(cx))
+                    ))
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    /// What went wrong, and what can be done about it.
+    fn render_failure(
+        &self,
+        failure: Failure,
+        cx: &mut Context<Self>
+    ) -> AnyElement {
         let start = failure.log.len().saturating_sub(LOG_LINES);
         let log = failure.log.get(start..).unwrap_or_default().join("\n");
         let copied = format!("{}\n\n{log}", failure.error);
+        let about = failure.about();
+        let said = failure.said();
+        let steps = failure.steps(&self.around(&failure));
+        let close = if steps.is_empty() {
+            Look::Primary
+        } else {
+            Look::Plain
+        };
+        // The best one is the last button, where the others have theirs.
+        let steps: Vec<_> = steps
+            .into_iter()
+            .enumerate()
+            .rev()
+            .map(|(index, step)| {
+                let look = match step {
+                    Step::Replace(_) => Look::Danger,
+                    _ if index == 0 => Look::Primary,
+                    _ => Look::Plain
+                };
+                button(step.id(), step.label(), look).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.take_step(step.clone(), window, cx);
+                    }
+                ))
+            })
+            .collect();
         sheet(600.)
             .id("failure")
             .role(Role::AlertDialog)
@@ -312,17 +408,29 @@ impl SoftwareCenter {
                     ))
                     .child(heading(failure.title, 19.))
             )
+            .children(about.map(|about| {
+                text(about, 14.5, theme::foreground()).mt(px(10.))
+            }))
             .child(
-                text(failure.error, 14.5, theme::foreground())
-                    .mt(px(10.))
+                div()
+                    .id("failure-said")
+                    .flex_shrink_0()
+                    .max_h(px(170.))
+                    .overflow_y_scroll()
+                    .mt(px(if about.is_some() { 6. } else { 10. }))
                     .mb(px(16.))
+                    .child(if about.is_some() {
+                        text(said, 13.5, theme::muted_foreground())
+                    } else {
+                        text(said, 14.5, theme::foreground())
+                    })
             )
             .when(!log.is_empty(), |s| {
                 s.child(
                     div()
                         .id("failure-log")
                         .flex_shrink_0()
-                        .max_h(px(240.))
+                        .max_h(px(190.))
                         .overflow_y_scroll()
                         .px(px(13.))
                         .py(px(11.))
@@ -338,17 +446,17 @@ impl SoftwareCenter {
             .child(
                 buttons()
                     .child(
-                        button("copy-failure", "Copy", Look::Plain).on_click(
-                            cx.listener(move |_, _, _, cx| {
+                        button("copy-failure", "Copy details", Look::Plain)
+                            .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.write_to_clipboard(
                                     ClipboardItem::new_string(copied.clone())
                                 );
-                            })
-                        )
+                            }))
                     )
-                    .child(button("close", "Close", Look::Primary).on_click(
+                    .child(button("close", "Close", close).on_click(
                         cx.listener(|this, _, _, cx| this.close_dialog(cx))
                     ))
+                    .children(steps)
             )
             .test_support()
             .into_any_element()
@@ -696,7 +804,10 @@ impl SoftwareCenter {
                 yes,
                 action
             } => Self::render_confirm(title, text, yes, action, cx),
-            Dialog::Failure(failure) => Self::render_failure(failure, cx),
+            Dialog::Failure(failure) => self.render_failure(failure, cx),
+            Dialog::Asked { title, asked, .. } => {
+                Self::render_asked(&title, asked, cx)
+            }
             Dialog::Output { title, log } => {
                 Self::render_output(title, &log, cx)
             }

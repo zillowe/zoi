@@ -40,6 +40,15 @@ While Zoi works, the window shows how far it is. An installation, removal or
 update can be cancelled until it starts to change packages. It cannot when it
 also changes *home.lua* or *system.lua*, nor for the whole system on macOS.
 
+Before it installs or updates something, the window looks at Zoi's own plan
+of it. When Zoi knows of a security problem in a package, or a recipe has
+something to say, it shows that and goes on only when told to. An extension
+of Zoi is added once its changes were shown.
+
+When something does not work, the window says why and offers what helps: trying
+again, using what is already on the computer, replacing the files in the way,
+installing it for the user only, or having *zoi doctor* look for the cause.
+
 On Linux, *zoi-software-center-notify.timer* (*systemctl --user*) looks for
 updates once a day and tells of new ones in a notification, security fixes
 first. The distribution decides whether it is on at first; the settings turn

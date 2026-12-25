@@ -17,6 +17,8 @@ use crate::widgets::{Look, button, column, heading, list, row, text};
 enum Does {
     /// Runs a command for the user and shows what it prints.
     Show(&'static [&'static str]),
+    /// The same as the administrator: only root can read it.
+    ShowSystem(&'static [&'static str]),
     /// Runs a command after asking the question.
     Change(Scope, &'static [&'static str], &'static str),
     /// Asks for a line first.
@@ -73,21 +75,21 @@ const PARTS: &[Part] = &[
     Part { title: "Snapshots", managed: false, snapshots: true, chores: &[
         Chore { title: "Snapshots of the system", about: "One is taken before each change. History goes back to them.",
             buttons: &[
-                ("snapshots", "Show", Does::Show(&["system", "snapshot", "list"])),
+                ("snapshots", "Show", Does::ShowSystem(&["system", "snapshot", "list"])),
                 ("snapshot", "Take one", Does::Ask(Question::Snapshot)),
             ] },
     ] },
     Part { title: "This system", managed: true, snapshots: false, chores: &[
         Chore { title: "Generations", about: "The system after each time system.lua was applied.",
             buttons: &[
-                ("generations", "Show", Does::Show(&["system", "list"])),
+                ("generations", "Show", Does::ShowSystem(&["system", "list"])),
                 ("generation", "Go back", Does::Ask(Question::Generation)),
             ] },
         Chore { title: "Startup files", about: "Makes them again, when an update could not finish them.",
             buttons: &[("boot", "Make again", Does::Change(Scope::System, &["system", "boot", "regenerate"], "The files this computer starts with are made again. Do not switch it off meanwhile."))] },
         Chore { title: "Secure Boot", about: "Whether it is on, and which files are signed.",
             buttons: &[
-                ("secure-boot", "Show", Does::Show(&["system", "secure-boot", "status"])),
+                ("secure-boot", "Show", Does::ShowSystem(&["system", "secure-boot", "status"])),
                 ("secure-boot-sign", "Sign again", Does::Change(Scope::System, &["system", "secure-boot", "sign"], "The files this computer starts with are signed again with its key.")),
             ] },
     ] },
@@ -124,16 +126,14 @@ impl SoftwareCenter {
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>
     ) {
+        let show = |args: &[&str], scope| {
+            Action::Run(Task::new(chore.title, args, scope, Purpose::Show))
+        };
         match does {
-            Does::Show(args) => self.start(
-                Action::Run(Task::new(
-                    chore.title,
-                    args,
-                    Scope::User,
-                    Purpose::Show
-                )),
-                cx
-            ),
+            Does::Show(args) => self.start(show(args, Scope::User), cx),
+            Does::ShowSystem(args) => {
+                self.start(show(args, Scope::System), cx);
+            }
             Does::Change(scope, args, question) => {
                 let dialog = Dialog::Confirm {
                     title: format!("{}?", chore.title),

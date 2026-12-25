@@ -18,15 +18,19 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext,
     Window, px, size
 };
-use zoi_core::progress::Phase;
+use zoi_core::progress::{Code, Phase};
 use zoi_core::types::Scope;
 use zoi_software_center::app::{
-    Dialog, Failure, Job, Load, Progress, SoftwareCenter, View
+    Dialog, Job, Load, Progress, SoftwareCenter, View
 };
+use zoi_software_center::asks::Asked;
 use zoi_software_center::catalogue::{Catalogue, Filter};
 use zoi_software_center::config::{Config, Section};
+use zoi_software_center::failure::{Failure, Tried};
 use zoi_software_center::form::Target;
-use zoi_software_center::model::{Action, Category, Change, Kind, Update};
+use zoi_software_center::model::{
+    Action, Category, Change, Choices, Kind, Update
+};
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::{self, Knowledge};
 use zoi_software_center::{ASSETS, testing, theme};
@@ -351,6 +355,18 @@ fn run_live(dir: PathBuf, config: Config) {
     }
 }
 
+/// Installing Inkscape for everyone.
+fn installing_inkscape() -> Tried {
+    Tried {
+        action: Action::Install {
+            source: "#zoidberg@main/inkscape".to_string(),
+            scope: Scope::System,
+            declare: false
+        },
+        choices: Choices::default()
+    }
+}
+
 /// Every page.
 fn run(dir: PathBuf, pictures: Option<PathBuf>) {
     let mut shots = Shots {
@@ -422,6 +438,7 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
             c.jobs.push_back(Job {
                 title: "Installing Inkscape".to_string(),
                 action,
+                choices: Choices::default(),
                 log: vec![":: Downloading inkscape 1.4.2-1".to_string()],
                 progress: Progress {
                     phase: Some(Phase::Download),
@@ -461,8 +478,48 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
                     ":: Downloading inkscape 1.4.2-1".to_string(),
                     "Error: connection closed before message completed"
                         .to_string(),
-                ]
+                ],
+                code: Some(Code::Download),
+                tried: Some(installing_inkscape())
             }),
+            window,
+            cx
+        );
+    });
+    shots.shot("14b-files-in-the-way", wide, |c, window, cx| {
+        c.open_dialog(
+            Dialog::Failure(Failure {
+                code: Some(Code::FileConflict),
+                tried: Some(installing_inkscape()),
+                ..Failure::new(
+                    "Installing Inkscape did not work",
+                    "File conflict:\n- /usr/bin/inkscape (owned by no \
+                     package)\n- /usr/share/inkscape/ui.xml (owned by \
+                     inkscape-git)"
+                )
+            }),
+            window,
+            cx
+        );
+    });
+    shots.shot("14c-asked", wide, |c, window, cx| {
+        c.open_dialog(
+            Dialog::Asked {
+                title: "Installing Inkscape".to_string(),
+                asked: Asked {
+                    about: "Zoi knows of something you should read before it \
+                            goes on. Nothing has been changed yet."
+                        .to_string(),
+                    lines: vec![
+                        "libxml2 2.14.1 has a known security problem: A \
+                         crafted file can run code (ZSA-2026-14, high). Fixed \
+                         in 2.14.2."
+                            .to_string(),
+                    ],
+                    risky: true
+                },
+                tried: installing_inkscape()
+            },
             window,
             cx
         );

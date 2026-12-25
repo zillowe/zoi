@@ -3,11 +3,13 @@
 //! show it.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 use zoi_core::config_settings::{self as settings, Kind, SETTINGS, Setting};
-use zoi_core::types::Config;
+use zoi_core::pin::{self, PinnedPackage};
+use zoi_core::types::{Config, Scope};
 
 use crate::form::{Field, Group, Takes, Target};
 
@@ -31,13 +33,51 @@ pub struct Personal {
     /// The settings the system's file has.
     pub system_own: HashSet<String>,
     /// The settings the user may not change.
-    pub locked: HashSet<String>
+    pub locked: HashSet<String>,
+    /// The versions held.
+    pub held: Held
+}
+
+/// The packages that updates leave alone, or not every version of which is
+/// allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Held {
+    /// Those the user holds, wherever they are installed.
+    pub mine: Vec<PinnedPackage>,
+    /// Those the administrator holds, of the system's packages.
+    pub everyones: Vec<PinnedPackage>
+}
+
+impl Held {
+    /// What holds the package `name` that is installed in `scope`, and who
+    /// lets it go: the user, or the administrator.
+    #[must_use]
+    pub fn of(
+        &self,
+        name: &str,
+        scope: Scope
+    ) -> Option<(&PinnedPackage, Scope)> {
+        let everyones = self
+            .everyones
+            .iter()
+            .filter(|_| scope == Scope::System)
+            .map(|pin| (pin, Scope::System));
+        let mine = self.mine.iter().map(|pin| (pin, Scope::User));
+        everyones.chain(mine).find(|(pin, _)| pin.is_for(name))
+    }
 }
 
 /// A `home.lua` that declares nothing.
 #[must_use]
 pub fn empty_home() -> Value {
     json!({"packages": [], "dotfiles": {}, "env": {}})
+}
+
+/// Where the user's `home.lua` is, or would be.
+#[must_use]
+pub fn home_file() -> Option<PathBuf> {
+    let home = zoi_core::utils::get_user_home()?;
+    Some(home.join(".config/zoi/home.lua"))
 }
 
 /// Reads the configuration files. What only the administrator may read is
@@ -48,10 +88,13 @@ pub fn read() -> Personal {
         managed: zoi_core::utils::is_zoios()
             && std::path::Path::new("/etc/zoi/system.lua").exists(),
         home: empty_home(),
+        held: Held {
+            mine: pin::get_pinned_packages().unwrap_or_default(),
+            everyones: pin::get_system_pinned_packages().unwrap_or_default()
+        },
         ..Personal::default()
     };
-    if let Some(home) = zoi_core::utils::get_user_home() {
-        let path = home.join(".config/zoi/home.lua");
+    if let Some(path) = home_file() {
         found.has_home = path.exists();
         if found.has_home {
             match read_home(&path) {
@@ -468,6 +511,25 @@ pub fn addition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_version_is_let_go_by_who_holds_it() {
+        let pin = |name: &str| PinnedPackage {
+            source: name.to_string(),
+            version: "1.2".to_string(),
+            kind: pin::LockKind::Keep
+        };
+        let held = Held {
+            mine: vec![pin("btop"), pin("kate")],
+            everyones: vec![pin("kate"), pin("curl")]
+        };
+        let by = |name, scope| held.of(name, scope).map(|(_, by)| by);
+        assert_eq!(by("btop", Scope::User), Some(Scope::User));
+        assert_eq!(by("btop", Scope::System), Some(Scope::User));
+        assert_eq!(by("kate", Scope::System), Some(Scope::System));
+        assert_eq!(by("curl", Scope::System), Some(Scope::System));
+        assert_eq!(by("curl", Scope::User), None, "that is only the system's");
+    }
 
     #[test]
     fn a_system_lua_becomes_a_form() {

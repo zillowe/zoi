@@ -186,6 +186,19 @@ impl Question {
                     Purpose::Change
                 )
             }
+            // The recipe of one from elsewhere would run before its changes
+            // were seen.
+            Self::AddExtension
+                if answer.contains("://")
+                    || answer.starts_with(['/', '.', '~'])
+                    || std::path::Path::new(answer)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lua")) =>
+            {
+                Err("Only an extension of a registry in use can be added \
+                     here, such as @main/extension."
+                    .to_string())
+            }
             Self::AddExtension => user(
                 format!("Adding {answer}"),
                 &["extension", "add", answer],
@@ -250,6 +263,10 @@ mod tests {
         assert!(Question::Registry.task("http://example.org/a.git").is_err());
         assert!(Question::Generation.task("twelve").is_err());
         assert!(Question::Key.task("1234 5678").is_err());
+        assert!(Question::AddExtension.task("@main/x").is_ok());
+        for elsewhere in ["https://example.org/x.pkg.lua", "./x", "x.pkg.lua"] {
+            assert!(Question::AddExtension.task(elsewhere).is_err());
+        }
         let print = "AAAA BBBB CCCC DDDD EEEE FFFF 0000 1111 2222 3333";
         let task = Question::Key.task(print).expect("a fingerprint");
         assert_eq!(
