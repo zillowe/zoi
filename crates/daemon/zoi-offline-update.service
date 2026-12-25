@@ -23,6 +23,9 @@ Type=oneshot
 ExecStart=/usr/bin/zoid offline-update
 # Updates replace large files; the default 90 s would kill a slow one.
 TimeoutStartSec=infinity
+# As in zoid.service: an update that is stopped is undone, not cut off.
+KillMode=mixed
+TimeoutStopSec=5min
 
 [Install]
 WantedBy=system-update.target
