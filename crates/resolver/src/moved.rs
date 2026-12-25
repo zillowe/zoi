@@ -175,15 +175,57 @@ impl Replacement {
     }
 }
 
-/// Every recipe in the synced registry at `registry_dir` that declares
-/// `replaces` or `sub_replaces`, with its entries (see
-/// [`replaces_entries`]).
-#[must_use]
-pub fn replacing_packages(
-    registry_dir: &Path
-) -> Vec<(types::Package, PathBuf, Vec<ReplacesEntry>)> {
-    let mut found = Vec::new();
-    for entry in WalkDir::new(registry_dir)
+/// The recipes of the synced registry at `registry_dir` that declare
+/// `replaces` or `sub_replaces`, from the packages its last sync indexed
+/// (`<handle>.db` next to the registry). `None` when there is no such index,
+/// or it holds no packages.
+fn indexed_replacing_recipes(registry_dir: &Path) -> Option<Vec<PathBuf>> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let handle = registry_dir.file_name()?.to_str()?;
+    let db_path = registry_dir.with_file_name(format!("{handle}.db"));
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    )
+    .ok()?;
+    conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+    let indexed: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM index_cache)", [], |row| {
+            row.get(0)
+        })
+        .ok()?;
+    if !indexed {
+        return None;
+    }
+    // Covers `sub_replaces` too; both are left out of the JSON when unset.
+    let mut stmt = conn
+        .prepare(
+            "SELECT path FROM index_cache WHERE package_json LIKE \
+             '%replaces\":%' ORDER BY path"
+        )
+        .ok()?;
+    let paths = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    Some(
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                // The index may have been downloaded: it names files of its
+                // registry only.
+                zoi_core::utils::safe_join(registry_dir, Path::new(&path)).ok()
+            })
+            .collect()
+    )
+}
+
+/// The recipes below `registry_dir` whose text mentions `replaces` (or
+/// `sub_replaces`), found by reading each one.
+fn mentioning_recipes(registry_dir: &Path) -> Vec<PathBuf> {
+    WalkDir::new(registry_dir)
         .into_iter()
         .filter_entry(|e| e.file_name() != ".git")
         .filter_map(std::result::Result::ok)
@@ -191,25 +233,37 @@ pub fn replacing_packages(
             e.file_type().is_file()
                 && e.file_name().to_string_lossy().ends_with(".pkg.lua")
         })
-    {
-        let Some(path) = entry.path().to_str() else {
+        .map(walkdir::DirEntry::into_path)
+        .filter(|path| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|text| text.contains("replaces"))
+        })
+        .collect()
+}
+
+/// Every recipe in the synced registry at `registry_dir` that declares
+/// `replaces` or `sub_replaces`, with its entries (see
+/// [`replaces_entries`]).
+///
+/// The index of the last sync tells which recipes do; without one, every
+/// recipe is read.
+#[must_use]
+pub fn replacing_packages(
+    registry_dir: &Path
+) -> Vec<(types::Package, PathBuf, Vec<ReplacesEntry>)> {
+    let recipes = indexed_replacing_recipes(registry_dir)
+        .unwrap_or_else(|| mentioning_recipes(registry_dir));
+    let mut found = Vec::new();
+    for recipe in recipes {
+        let Some(path) = recipe.to_str() else {
             continue;
         };
-        // Recipes without `replaces` (or `sub_replaces`) are the common case;
-        // skip parsing them.
-        if !std::fs::read_to_string(path)
-            .is_ok_and(|text| text.contains("replaces"))
-        {
-            continue;
-        }
-        let Ok(pkg) =
-            zoi_lua::parser::parse_lua_package(path, None, None, true)
-        else {
+        let Ok(pkg) = zoi_lua::parser::parse_lua_package_for_index(path) else {
             continue;
         };
         let entries = replaces_entries(&pkg);
         if !entries.is_empty() {
-            found.push((pkg, entry.path().to_path_buf(), entries));
+            found.push((pkg, recipe, entries));
         }
     }
     found

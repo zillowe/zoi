@@ -215,10 +215,14 @@ fn latest_links_are_relative_and_found_under_a_relative_root() {
     // every dependency.
     let mut ctx = common::TestContextGuard::acquire();
     let tmp = tempdir().expect("unwrap failed");
-    let root = tmp.path().join("target");
+    ctx.set_current_dir(tmp.path());
+    // As the system names it: on macOS the temporary directory is behind a
+    // symlink.
+    let root = std::env::current_dir()
+        .expect("current directory")
+        .join("target");
     fs::create_dir_all(&root).expect("unwrap failed");
     isolate(&mut ctx, &root);
-    ctx.set_current_dir(tmp.path());
     common::TestContextGuard::set_sysroot(Path::new("target").to_path_buf());
 
     let manifest = sample_manifest("rel-pkg", "1.2.3");
@@ -232,11 +236,8 @@ fn latest_links_are_relative_and_found_under_a_relative_root() {
     )
     .expect("unwrap failed");
     assert!(package_dir.starts_with(&root), "{}", package_dir.display());
-    assert_eq!(
-        fs::read_link(package_dir.join("latest")).expect("latest link"),
-        // `latest` names the full-version directory, `version-revision`.
-        Path::new("1.2.3-1")
-    );
+    // `latest` names the full-version directory, `version-revision`.
+    common::assert_latest(&package_dir, "1.2.3-1");
     assert!(
         local::get_installed_packages()
             .expect("unwrap failed")
@@ -367,4 +368,133 @@ fn the_installed_index_follows_the_store() {
     let listed = local::get_installed_packages_with_type().expect("list");
     let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["beta"]);
+}
+
+/// Manifests kept in memory are read again once their file changes, and
+/// not kept longer than asked for.
+#[test]
+fn kept_manifests_follow_their_files() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+    local::write_manifest(&sample_manifest("alpha", "1.0.0")).expect("write");
+    let path = local::get_package_version_dir(
+        types::Scope::User,
+        "local",
+        "core",
+        "alpha",
+        "1.0.0-1"
+    )
+    .expect("version dir")
+    .join("manifest.json");
+    let hours_ago = |hours: u64| {
+        std::time::SystemTime::now() - std::time::Duration::from_hours(hours)
+    };
+    let old = hours_ago(2);
+    let touch = |time: std::time::SystemTime| {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(time)
+            .expect("set time");
+    };
+    let set_version = |from: &str, to: &str| {
+        let text = fs::read_to_string(&path)
+            .expect("read")
+            .replace(&format!("\"{from}\""), &format!("\"{to}\""));
+        fs::write(&path, text).expect("write");
+    };
+    let listed = || {
+        local::get_installed_packages()
+            .expect("list")
+            .into_iter()
+            .map(|m| m.version)
+            .collect::<Vec<_>>()
+    };
+    touch(old);
+
+    let kept = local::keep_manifests();
+    assert_eq!(listed(), ["1.0.0"]);
+    // Nothing tells this edit from no edit, so it shows what is kept.
+    set_version("1.0.0", "1.0.8");
+    touch(old);
+    assert_eq!(listed(), ["1.0.0"]);
+    // Another process changes the file.
+    set_version("1.0.8", "1.0.9");
+    touch(hours_ago(1));
+    assert_eq!(listed(), ["1.0.9"]);
+    // This process does.
+    local::write_manifest(&sample_manifest("alpha", "2.0.0")).expect("write");
+    assert_eq!(listed(), ["2.0.0"]);
+    drop(kept);
+
+    let nested = (local::keep_manifests(), local::keep_manifests());
+    drop(nested);
+    assert_eq!(listed(), ["2.0.0"]);
+}
+
+/// A new install reason for a sub-package that stayed at an older version
+/// does not make that version the active one.
+#[test]
+fn a_changed_reason_does_not_move_latest() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+    let sub = |sub: &str, version: &str| {
+        let mut manifest = sample_manifest("split", version);
+        manifest.sub_package = Some(sub.to_string());
+        manifest
+    };
+    let libs = sub("libs", "1.0.0");
+    local::write_manifest(&libs).expect("write");
+    local::write_manifest(&sub("cli", "1.0.0")).expect("write");
+    local::write_manifest(&sub("cli", "2.0.0")).expect("write");
+
+    let reason = types::InstallReason::Dependency {
+        parent: "app".to_string()
+    };
+    local::update_manifest_reason(&libs, reason.clone()).expect("update");
+    assert_eq!(installed_labels("split"), ["cli@2.0.0-1", "libs@1.0.0-1"]);
+    let found = local::is_package_installed(
+        "split",
+        Some("core"),
+        Some("libs"),
+        types::Scope::User
+    )
+    .expect("lookup")
+    .expect("installed");
+    assert_eq!(found.reason, reason);
+}
+
+/// An ID whose hex form is longer than a file name can be is recorded and
+/// removed like any other.
+#[test]
+fn a_long_dependent_id_is_recorded() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let id = format!("#h@core/{}/app@1.0.0", "nested/".repeat(20));
+    local::add_dependent(tmp.path(), &id).expect("add");
+    assert_eq!(dependents_of(tmp.path()), vec![id.clone()]);
+    local::remove_dependent(tmp.path(), &id).expect("remove");
+    assert_eq!(dependents_of(tmp.path()), Vec::<String>::new());
+}
+
+/// Autoremove must know every package: one it cannot read stops it.
+#[test]
+fn an_unreadable_manifest_is_reported() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    isolate(&mut ctx, tmp.path());
+    local::write_manifest(&sample_manifest("fine", "1.0.0")).expect("write");
+    local::check_manifests().expect("all can be read");
+
+    local::write_manifest(&sample_manifest("bad", "1.0.0")).expect("write");
+    let dir =
+        local::get_package_dir(types::Scope::User, "local", "core", "bad")
+            .expect("package dir");
+    fs::write(dir.join("1.0.0-1/manifest.json"), "{ \"name\": ")
+        .expect("damage");
+    assert!(local::check_manifests().is_err());
+    assert!(zoi::cmd::autoremove::run(true, false).is_err());
 }

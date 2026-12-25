@@ -53,6 +53,29 @@ fn host_provided_issues() -> Result<Vec<String>> {
     Ok(issues)
 }
 
+/// Writes this user's database of installed packages anew, from the package
+/// store (`zoi doctor --rebuild-db`).
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read or the database
+/// cannot be written.
+pub fn rebuild_db() -> Result<()> {
+    println!(
+        "{} Rebuilding the database of installed packages...",
+        "::".bold().blue()
+    );
+    let rebuilt = pkg::uninstall::database::rebuild()?;
+    if let Some(path) = rebuilt.damaged {
+        println!("The old one was damaged. It is kept as {}.", path.display());
+    }
+    println!(
+        "{}",
+        format!("{} installed package(s) recorded.", rebuilt.packages).green()
+    );
+    Ok(())
+}
+
 /// Runs the `doctor` command to diagnose system issues.
 ///
 /// # Errors
@@ -63,7 +86,12 @@ pub fn run() -> Result<()> {
     println!("{} Running Zoi doctor...", "::".bold().blue());
     println!("Checking your system for potential issues...");
 
-    let mut issues_found = 0;
+    // One of a Zoi that is running is not interrupted.
+    let mut issues_found = if zoi_core::lock::is_held() {
+        0
+    } else {
+        crate::cmd::transaction::warn_interrupted()
+    };
 
     println!("\n{} Checking for broken symlinks...", "->".bold().cyan());
     match pkg::doctor::check_broken_symlinks() {
@@ -339,6 +367,52 @@ pub fn run() -> Result<()> {
             println!(
                 "Zoi will work without these, but some features may be \
                  limited."
+            );
+        }
+    }
+
+    // zoid holds the lock while it writes them.
+    if zoi_core::utils::is_effective_root()
+        && !zoi_core::lock::is_held()
+        && zoi_system::snapshot::SnapshotManager::detect(
+            &zoi_system::snapshot::SystemRunner
+        )
+        .is_ok_and(|manager| manager.needs_resync())
+    {
+        issues_found += 1;
+        println!(
+            "\n{}: The boot files were not written again after a rollback, \
+             finished or interrupted, so the boot menu can lack kernels. zoid \
+             does that when it starts ('systemctl status zoid' tells why it \
+             did not), or run 'sudo zoi system boot regenerate'.",
+            "Warning".yellow()
+        );
+    }
+
+    let root = zoi_system::kernel::system_root();
+    // Only root can read the boot partition.
+    if (pkg::utils::is_zoios() || root != std::path::Path::new("/"))
+        && zoi_core::utils::is_effective_root()
+        && let Some(problems) = zoi_system::menu_check::check(&root)
+    {
+        println!("\n{} Checking the boot menu...", "->".bold().cyan());
+        if problems.is_empty() {
+            println!(
+                "{}",
+                "Every kernel in the boot menu has its files.".green()
+            );
+        } else {
+            issues_found += problems.len();
+            println!(
+                "{}: Found {} problems with the boot menu:",
+                "Warning".yellow(),
+                problems.len()
+            );
+            for problem in problems {
+                println!("  - {}", problem.text);
+            }
+            println!(
+                "\nRun 'sudo zoi system boot regenerate' before you restart."
             );
         }
     }

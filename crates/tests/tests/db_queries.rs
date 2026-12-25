@@ -309,3 +309,156 @@ fn delete_indexed_package_removes_its_rows_and_files_only() {
         .expect("count files");
     assert_eq!(files, 1, "the deleted package's file list goes with it");
 }
+
+/// How `SQLite` runs `sql` against `conn`, in its own words.
+fn query_plan(conn: &db::Connection, sql: &str) -> String {
+    conn.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |row| row.get(3))
+        .expect("query plan")
+}
+
+/// Replacing one package's files must not read every package's, also in a
+/// database made before there was an index for it.
+#[test]
+fn a_packages_files_are_found_by_index() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path());
+    let sql = "DELETE FROM package_files WHERE package_id = 1";
+
+    let conn = db::open_connection("local").expect("open db");
+    let plan = query_plan(&conn, sql);
+    assert!(plan.contains("idx_package_files_package"), "{plan}");
+
+    conn.execute_batch(
+        "DROP INDEX idx_package_files_package; PRAGMA user_version = 2;"
+    )
+    .expect("back to version 2");
+    drop(conn);
+    let conn = db::open_connection("local").expect("migrate");
+    let plan = query_plan(&conn, sql);
+    assert!(plan.contains("idx_package_files_package"), "{plan}");
+}
+
+/// The files recorded for package row `id`.
+fn files_of(conn: &db::Connection, id: i64) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT path FROM package_files WHERE package_id = ?1 ORDER BY \
+             path"
+        )
+        .expect("prepare");
+    stmt.query_map([id], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// A package's record is replaced as a whole or not at all.
+#[test]
+fn a_failed_record_leaves_the_previous_one() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path());
+    let conn = db::open_connection("local").expect("open db");
+    let record = |version: &str, files: &[&str]| {
+        let mut tool = pkg("tool", None);
+        tool.version = Some(version.to_string());
+        let files: Vec<String> =
+            files.iter().map(ToString::to_string).collect();
+        db::record_installed_package(
+            &conn,
+            &tool,
+            "local",
+            types::Scope::User,
+            None,
+            &types::InstallReason::Direct,
+            &files
+        )
+    };
+
+    let id = record("1.0.0", &["bin/a", "bin/b"]).expect("record");
+    assert_eq!(files_of(&conn, id), ["bin/a", "bin/b"]);
+
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_on_bad BEFORE INSERT ON package_files WHEN \
+         new.path = 'bin/bad' BEGIN SELECT RAISE(ABORT, 'full'); END;"
+    )
+    .expect("trigger");
+    assert!(record("2.0.0", &["bin/c", "bin/bad"]).is_err());
+    assert_eq!(files_of(&conn, id), ["bin/a", "bin/b"]);
+    let version = db::get_package_full_version(&conn, id).expect("version");
+    assert!(version.is_some_and(|v| v.starts_with("1.0.0")));
+
+    assert_eq!(record("3.0.0", &["bin/d"]).expect("record"), id);
+    assert_eq!(files_of(&conn, id), ["bin/d"]);
+}
+
+/// Search terms are text, whatever they mean to the query language.
+#[test]
+fn search_terms_with_punctuation_are_text() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path());
+    let conn = db::open_connection("testreg").expect("open db");
+    for (name, description) in [
+        ("foo-bar", "A tool"),
+        ("cmake", "Builds C++ projects"),
+        ("curl", "Transfers data"),
+        ("snake_case", "Renames things"),
+        ("snakescase", "Something else")
+    ] {
+        let mut found = pkg(name, None);
+        found.description = description.to_string();
+        db::update_package(&conn, &found, "testreg", None, None, None)
+            .expect("index");
+    }
+    drop(conn);
+    let search = |term: &str| -> Vec<String> {
+        let mut names: Vec<String> = db::search_packages("testreg", term)
+            .expect("a search never fails on its term")
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        names.sort();
+        names
+    };
+
+    assert_eq!(search("foo-bar"), ["foo-bar"]);
+    assert_eq!(search("c++"), ["cmake"]);
+    assert_eq!(search("snake_case"), ["snake_case"]);
+    assert_eq!(search("builds proj"), ["cmake"]);
+    assert_eq!(search("transf"), ["curl"]);
+    for term in ["\"", "%", "foo OR", "(", "*"] {
+        assert!(search(term).is_empty(), "{term}");
+    }
+}
+
+/// Two packages with one name in different repositories have their own
+/// sizes.
+#[test]
+fn package_sizes_are_those_of_the_repository() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    ctx.set_env_var("ZOI_DB_DIR", tmp.path());
+    let conn = db::open_connection("sizes").expect("open");
+    for (repo, size) in [("core", 1), ("extra", 2)] {
+        let mut package = pkg("same", None);
+        package.repo = repo.to_string();
+        let id = db::update_package(&conn, &package, "sizes", None, None, None)
+            .expect("row");
+        db::set_package_sizes(&conn, id, size, size * 10).expect("sizes");
+    }
+    drop(conn);
+    for (repo, sizes) in [
+        ("core", Some((1, 10))),
+        ("extra", Some((2, 20))),
+        ("other", None)
+    ] {
+        assert_eq!(
+            db::get_package_sizes_from_db("sizes", "same", None, repo)
+                .expect("query"),
+            sizes,
+            "{repo}"
+        );
+    }
+}

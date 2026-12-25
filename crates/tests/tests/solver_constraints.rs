@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use tempfile::{TempDir, tempdir};
 use zoi::pkg::install::pubgrub::{SolverOptions, set_solver_options};
-use zoi::pkg::install::resolver::{DependencyGraph, resolve_dependency_graph};
+use zoi::pkg::install::resolver::{
+    DependencyGraph, outdated_dependencies, resolve_dependency_graph
+};
 use zoi::pkg::pin::{self, LockKind, PinnedPackage};
 use zoi::pkg::{config, types};
 
@@ -41,7 +43,7 @@ fn registry(ctx: &mut common::TestContextGuard) -> Registry {
             authorities: None,
             signing_keys: None
         }),
-        repos: vec!["core".to_string()],
+        repos: vec!["core".to_string(), "extra".to_string()],
         ..Default::default()
     };
     config::write_user_config(&cfg).expect("config");
@@ -63,12 +65,17 @@ impl Registry {
     /// (`version = "1.0.0"` or a `versions` table), `deps` the body of its
     /// `dependencies({...})` call (none when empty).
     fn add(&self, name: &str, version: &str, deps: &str) {
-        let dir = self.core.join(name);
+        self.add_in("core", name, version, deps);
+    }
+
+    /// [`Self::add`] in the repository `repo`.
+    fn add_in(&self, repo: &str, name: &str, version: &str, deps: &str) {
+        let dir = self.core.with_file_name(repo).join(name);
         fs::create_dir_all(&dir).expect("package dir");
         let mut lua = format!(
             r#"metadata({{
   name = "{name}",
-  repo = "core",
+  repo = "{repo}",
   {version},
   description = "{name}",
   maintainer = {{ name = "t", email = "t@example.com" }},
@@ -368,4 +375,224 @@ fn pin_command_writes_each_lock_kind() {
 
     zoi::cmd::unpin::run("b", true).expect("unpin");
     assert!(pin::lock_for("b").expect("read").is_none());
+}
+
+#[test]
+fn a_dependency_listed_twice_has_to_meet_both_entries() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    reg.add("b", r#"versions = { stable = "2.0.0", old = "1.0.0" }"#, "");
+    reg.add(
+        "a",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "zoi:@core/b@<2", "zoi:@core/b@>=1" }"#
+    );
+    reg.add(
+        "c",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "zoi:@core/b@>=1", "zoi:@core/b@<2" }"#
+    );
+
+    let graph = resolve(&["a"]).expect("resolves");
+    assert_eq!(solved(&graph), ["a@1.0.0", "b@1.0.0"]);
+    let graph = resolve(&["c"]).expect("resolves");
+    assert_eq!(solved(&graph), ["b@1.0.0", "c@1.0.0"]);
+}
+
+#[test]
+fn an_alternative_with_a_missing_dependency_is_passed_over() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    reg.add(
+        "broken",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "zoi:@core/nowhere" }"#
+    );
+    reg.add("good", r#"version = "1.0.0""#, "");
+    reg.add(
+        "a",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "(zoi:@core/broken or zoi:@core/good)" }"#
+    );
+    reg.add(
+        "strict",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "zoi:@core/broken" }"#
+    );
+
+    let graph = resolve(&["a"]).expect("resolves");
+    assert_eq!(solved(&graph), ["a@1.0.0", "good@1.0.0"]);
+    // Without another choice, the error names what is missing.
+    let err = format!("{:#}", resolve(&["strict"]).expect_err("missing"));
+    assert!(err.contains("nowhere"), "{err}");
+}
+
+#[test]
+fn a_recommendation_with_a_missing_dependency_is_left_out() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    reg.add(
+        "broken",
+        r#"version = "1.0.0""#,
+        r#"runtime = { "zoi:@core/nowhere" }"#
+    );
+    reg.add(
+        "a",
+        r#"version = "1.0.0""#,
+        r#"runtime = { recommends = { "zoi:@core/broken" } }"#
+    );
+
+    let graph = resolve(&["a"]).expect("resolves");
+    assert_eq!(solved(&graph), ["a@1.0.0"]);
+}
+
+#[test]
+fn packages_of_the_same_name_in_two_repositories_are_both_kept() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    reg.add("tool", r#"version = "1.0.0""#, "");
+    reg.add_in("extra", "tool", r#"version = "1.0.0""#, "");
+
+    let graph = resolve(&["@core/tool", "@extra/tool"]).expect("resolves");
+    let mut repos: Vec<&str> =
+        graph.nodes.values().map(|n| n.pkg.repo.as_str()).collect();
+    repos.sort_unstable();
+    assert_eq!(repos, ["core", "extra"]);
+}
+
+/// The installed package `name` at `version`.
+fn installed(name: &str, version: &str) -> types::InstallManifest {
+    types::InstallManifest {
+        name: name.to_string(),
+        version: version.to_string(),
+        epoch: 0,
+        revision: "1".to_string(),
+        sub_package: None,
+        repo: "core".to_string(),
+        repo_type: "official".to_string(),
+        registry_handle: "testreg".to_string(),
+        package_type: types::PackageType::Package,
+        description: String::new(),
+        reason: types::InstallReason::Direct,
+        scope: types::Scope::User,
+        bins: None,
+        alternatives: None,
+        conflicts: None,
+        replaces: None,
+        provides: None,
+        detected_deps: None,
+        backup: None,
+        installed_dependencies: vec![],
+        dependencies_v2: None,
+        chosen_options: vec![],
+        chosen_optionals: vec![],
+        install_method: Some("test".to_string()),
+        platform: String::new(),
+        service: None,
+        installed_files: vec![],
+        file_digests: None,
+        signature_verified: false,
+        installed_size: None,
+        sandbox: None,
+        completions: None
+    }
+}
+
+#[test]
+fn an_installed_dependency_that_is_too_old_is_noticed() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    two_versions(&reg);
+    let graph = resolve(&["a"]).expect("resolves");
+    let b = graph
+        .nodes
+        .iter()
+        .find(|(_, node)| node.pkg.name == "b")
+        .map(|(id, _)| id.clone())
+        .expect("b is in the graph");
+
+    let kept = [(b.clone(), installed("b", "1.0.0"))];
+    let outdated = outdated_dependencies(&graph, &kept);
+    assert_eq!(outdated.len(), 1);
+    let message = outdated.first().expect("one").to_string();
+    assert!(message.contains("@core/a needs @core/b"), "{message}");
+    assert!(message.contains("1.0.0 is installed"), "{message}");
+
+    // Another version that fits is left alone.
+    let kept = [(b, installed("b", "2.5.0"))];
+    assert!(outdated_dependencies(&graph, &kept).is_empty());
+}
+
+#[test]
+fn a_dependency_may_name_an_epoch() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    reg.add("lib", r#"version = "2.0.0", epoch = 1"#, "");
+    let needs = |name: &str, req: &str| {
+        reg.add(
+            name,
+            r#"version = "1.0.0""#,
+            &format!(r#"runtime = {{ "zoi:@core/lib@{req}" }}"#)
+        );
+    };
+    needs("epoch", ">=1_2.0");
+    needs("plain", "<3");
+    needs("later", ">=1_2.1");
+
+    for name in ["epoch", "plain"] {
+        let graph = resolve(&[name]).expect("resolves");
+        assert!(solved(&graph).contains(&"lib@2.0.0".to_string()), "{name}");
+        // A build from before the epoch is older, whatever its version.
+        let id = graph
+            .nodes
+            .iter()
+            .find(|(_, node)| node.pkg.name == "lib")
+            .map(|(id, _)| id.clone())
+            .expect("lib is in the graph");
+        let kept = [(id, installed("lib", "9.0.0"))];
+        assert_eq!(outdated_dependencies(&graph, &kept).len(), 1, "{name}");
+    }
+    resolve(&["later"]).expect_err("there is no such version");
+    resolve(&["@core/lib@>=1_1.0"]).expect("the request may name it too");
+}
+
+/// Packages that need each other are all installed, after what they need
+/// outside the circle; a recommendation is the first to give way.
+#[test]
+fn packages_that_need_each_other_have_an_order() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let reg = registry(&mut ctx);
+    let version = r#"version = "1.0.0""#;
+    reg.add(
+        "a",
+        version,
+        r#"runtime = { "zoi:@core/b", "zoi:@core/base" }"#
+    );
+    reg.add("b", version, r#"runtime = { "zoi:@core/a" }"#);
+    reg.add("base", version, "");
+    let graph = resolve(&["a"]).expect("resolves");
+
+    let stages = graph.toposort();
+    let place = |name: &str| {
+        stages
+            .iter()
+            .position(|stage| stage.iter().any(|id| id.starts_with(name)))
+            .unwrap_or_else(|| panic!("{name} is installed: {stages:?}"))
+    };
+    assert_eq!(stages.iter().map(Vec::len).sum::<usize>(), 3);
+    assert!(place("base@") < place("a@"), "{stages:?}");
+    assert!(place("b@") < place("a@"), "{stages:?}");
+
+    let mut graph = graph;
+    let id = |name: &str| format!("{name}@1.0.0");
+    graph.recommended.insert((id("a"), id("b")));
+    let order = graph.install_order();
+    let after = |name: &str| {
+        order
+            .get(&id(name))
+            .map(|ids| ids.iter().cloned().collect::<Vec<_>>())
+            .expect("in the order")
+    };
+    assert_eq!(after("a"), [id("base")]);
+    assert_eq!(after("b"), [id("a")]);
 }

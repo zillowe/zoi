@@ -9,7 +9,7 @@ use zoi::pkg::{install, types};
 mod common;
 
 fn test_pkg_source() -> String {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo"))
         .join("tests/assets")
         .join("test.pkg.lua")
         .to_string_lossy()
@@ -17,7 +17,7 @@ fn test_pkg_source() -> String {
 }
 
 fn test_channels_source() -> String {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo"))
         .join("tests/assets")
         .join("test_channels.pkg.lua")
         .to_string_lossy()
@@ -93,11 +93,13 @@ fn resolves_dependency_graph_for_versioned_local_pkg_lua_source() {
     assert_eq!(node.version, "1.0.0");
     assert_eq!(
         node.source,
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/assets")
-            .join("test.pkg.lua")
-            .to_string_lossy()
-            .to_string()
+        PathBuf::from(
+            std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo")
+        )
+        .join("tests/assets")
+        .join("test.pkg.lua")
+        .to_string_lossy()
+        .to_string()
     );
 }
 

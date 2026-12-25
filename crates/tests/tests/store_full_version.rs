@@ -2,6 +2,7 @@
 //! and the one-time rename of directories an older Zoi named after the version
 //! alone.
 
+#[cfg(unix)]
 use std::fs;
 
 use tempfile::tempdir;
@@ -60,10 +61,7 @@ fn manifests_are_written_under_the_full_version() {
     let package_dir =
         local::get_package_dir(m.scope, "local", "core", "tool").expect("dir");
     assert!(package_dir.join("1.2.3-2").is_dir());
-    assert_eq!(
-        fs::read_link(package_dir.join("latest")).expect("latest link"),
-        std::path::Path::new("1.2.3-2")
-    );
+    common::assert_latest(&package_dir, "1.2.3-2");
 }
 
 #[test]

@@ -67,9 +67,16 @@ pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
     // A package installed from a local recipe or archive is in no registry;
     // its definition is kept in the store.
     let mut request = resolve::parse_source_string(source)?;
+    // The version or channel asked for (`rust@nightly`).
+    let mut version = None;
     let (path, repo_name, registry_handle) =
         match resolve::resolve_source(source, None, false, false) {
             Ok(resolved) => {
+                if !raw {
+                    version = resolve::resolve_requested_version_spec(
+                        source, None, true, false
+                    )?;
+                }
                 // A moved package is shown under its new ID.
                 if let Some(moved) = resolved.moved_source(&request) {
                     request = resolve::parse_source_string(&moved)?;
@@ -96,17 +103,17 @@ pub fn run(source: &str, raw: bool, purl: bool) -> Result<()> {
                 path.display()
             )
         })?,
-        None,
+        version.as_deref(),
         None,
         false
     )?;
     if let Some(repo_name) = repo_name {
         pkg.repo = repo_name;
     }
-    pkg.version = Some(
+    pkg.version = Some(version.unwrap_or_else(|| {
         resolve::get_default_version(&pkg, registry_handle.as_deref())
             .unwrap_or_else(|_| "N/A".to_string())
-    );
+    }));
 
     let installed_manifest = match find_installed_manifest(&request) {
         Ok(manifest) => manifest,
@@ -498,6 +505,9 @@ fn print_beautiful(
                 "No".yellow()
             }
         );
+        if !service.restart {
+            println!("  Restarted by an update: {}", "No".yellow());
+        }
     }
 }
 

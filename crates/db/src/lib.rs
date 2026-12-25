@@ -5,15 +5,18 @@
 //! advisories.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 /// The `SQLite` connection the functions here take, for callers that hold
 /// one (a sync's transaction, a loader writing several rows).
 pub use rusqlite::Connection;
-use rusqlite::{OpenFlags, OptionalExtension, params};
+use rusqlite::{
+    OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params
+};
 use zoi_core::types;
 use zoi_resolver::resolve::{get_db_root, get_host_db_roots, global_db_root};
 
@@ -128,6 +131,36 @@ fn open_path(db_path: &std::path::Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Copies the database at `from` to `to`, replacing what is there. The copy
+/// has the changes that are only in the journal of `from` yet, which a copy
+/// of the file alone would lose.
+///
+/// # Errors
+///
+/// Returns an error if `from` is not a database or `to` cannot be written.
+pub fn copy_database(from: &Path, to: &Path) -> Result<()> {
+    for ending in ["", "-wal", "-shm"] {
+        let mut old = to.as_os_str().to_owned();
+        old.push(ending);
+        match std::fs::remove_file(&old) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e.into());
+            }
+            _ => {}
+        }
+    }
+    let conn = Connection::open_with_flags(
+        from,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let target = to.to_str().ok_or_else(|| {
+        anyhow!("{} is not a name a database can have", to.display())
+    })?;
+    conn.execute("VACUUM INTO ?1", [target])?;
+    Ok(())
+}
+
 /// An idle read-only connection kept for reuse.
 struct PooledConnection {
     /// The connection.
@@ -172,6 +205,12 @@ fn file_id(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.dev(), metadata.ino()))
+}
+
+/// Not known on this system, so no connection is kept.
+#[cfg(not(unix))]
+fn file_id(_path: &Path) -> Option<FileId> {
+    None
 }
 
 /// Opens `path` read-only for queries, migrating it first (read-write) when
@@ -272,37 +311,32 @@ impl Drop for ReadConnection {
 /// Returns an error if the database cannot be opened.
 fn read_connection(registry_handle: &str) -> Result<ReadConnection> {
     let path = get_db_path(registry_handle)?;
-    #[cfg(unix)]
-    {
-        if let Some(file) = file_id(&path) {
-            let generation = POOL_GENERATION.load(Ordering::SeqCst);
-            let idle = {
-                let mut pool = READ_POOL
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                pool.as_mut().and_then(|map| {
-                    let idle = map.get_mut(&path)?;
-                    // Connections to a replaced file or from before a
-                    // `close_cached_connections` are closed.
-                    idle.retain(|p| {
-                        p.file == file && p.generation == generation
-                    });
-                    idle.pop()
-                })
-            };
-            let pooled = match idle {
-                Some(pooled) => pooled,
-                None => PooledConnection {
-                    conn: open_read_only(&path)?,
-                    file,
-                    generation
-                }
-            };
-            return Ok(ReadConnection {
-                pooled: Some((pooled, path)),
-                owned: None
-            });
-        }
+    if let Some(file) = file_id(&path) {
+        let generation = POOL_GENERATION.load(Ordering::SeqCst);
+        let idle = {
+            let mut pool = READ_POOL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.as_mut().and_then(|map| {
+                let idle = map.get_mut(&path)?;
+                // Connections to a replaced file or from before a
+                // `close_cached_connections` are closed.
+                idle.retain(|p| p.file == file && p.generation == generation);
+                idle.pop()
+            })
+        };
+        let pooled = match idle {
+            Some(pooled) => pooled,
+            None => PooledConnection {
+                conn: open_read_only(&path)?,
+                file,
+                generation
+            }
+        };
+        return Ok(ReadConnection {
+            pooled: Some((pooled, path)),
+            owned: None
+        });
     }
     let conn = open_path(&path)?;
     setup_schema(&conn)?;
@@ -345,7 +379,7 @@ fn setup_schema(conn: &Connection) -> Result<()> {
 
 /// The version of Zoi's schema a database was last migrated to. Bump it
 /// whenever [`migrate`] changes, so existing databases run it again.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 
 /// The schema version recorded in the database (`PRAGMA user_version`; 0
 /// for a new database or one only older Zoi versions have used).
@@ -584,6 +618,22 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_package_files_path ON \
          package_files(path)",
+        []
+    )?;
+    // Replacing or deleting a package's file list goes by its ID. SQLite
+    // does not index foreign keys itself, so without this each one (and the
+    // cascade from `packages`) reads the whole table.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_package_files_package ON \
+         package_files(package_id)",
+        []
+    )?;
+    // The debug files, by their path from the build-id directory on, for
+    // [`BUILD_ID_FILES_QUERY`]. No other file takes room in it.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_package_files_build_id ON \
+         package_files(substr(path, instr(path, '/.build-id/'))) WHERE \
+         instr(path, '/.build-id/') > 0",
         []
     )?;
 
@@ -1242,7 +1292,29 @@ pub fn get_package_version_from_db(
         .ok())
 }
 
-/// Retrieves the archive hash for a package from the database.
+/// The full version (`[epoch_]version-revision`) the registry index lists
+/// for a package, if it lists the package.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be read.
+pub fn get_indexed_full_version(
+    registry_handle: &str,
+    name: &str,
+    sub_package: Option<&str>,
+    repo: &str
+) -> Result<Option<String>> {
+    let conn = read_connection(registry_handle)?;
+    let Ok(pkg_id) =
+        get_package_id(&conn, name, sub_package, repo, registry_handle)
+    else {
+        return Ok(None);
+    };
+    get_package_full_version(&conn, pkg_id)
+}
+
+/// Retrieves the archive hash for a package from the database: that of the
+/// version the index lists (see [`get_indexed_full_version`]), no other.
 ///
 /// # Errors
 ///
@@ -1279,14 +1351,16 @@ pub fn get_package_hash_from_db(
 pub fn get_package_sizes_from_db(
     registry_handle: &str,
     name: &str,
-    sub_package: Option<&str>
+    sub_package: Option<&str>,
+    repo: &str
 ) -> Result<Option<(u64, u64)>> {
     let conn = read_connection(registry_handle)?;
     let mut stmt = conn.prepare_cached(
         "SELECT archive_size, installed_size FROM packages WHERE name = ?1 \
-         AND (sub_package IS ?2) AND archive_size IS NOT NULL LIMIT 1"
+         AND (sub_package IS ?2) AND repo = ?3 AND archive_size IS NOT NULL \
+         LIMIT 1"
     )?;
-    let mut rows = stmt.query(params![name, sub_package])?;
+    let mut rows = stmt.query(params![name, sub_package, repo])?;
     if let Some(row) = rows.next()? {
         let archive: Option<i64> = row.get(0)?;
         let installed: Option<i64> = row.get(1)?;
@@ -1490,7 +1564,18 @@ pub fn update_advisory(
 pub fn list_all_advisories(
     registry_handle: &str
 ) -> Result<Vec<(types::Advisory, String)>> {
-    let conn = read_connection(registry_handle)?;
+    list_advisories(&*read_connection(registry_handle)?)
+}
+
+/// Lists all security advisories in the registry index `conn`, with their
+/// repositories.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn list_advisories(
+    conn: &Connection
+) -> Result<Vec<(types::Advisory, String)>> {
     let mut stmt = conn.prepare(
         "SELECT id, package, sub_package, summary, severity, cvss, \
          affected_range, fixed_in, description, references_json, repo FROM \
@@ -1658,6 +1743,43 @@ pub fn clear_package_files(conn: &Connection, package_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Records an installed package with its file list, replacing what was
+/// recorded for it, and returns its row ID.
+///
+/// Everything is one transaction: an interrupted or failed write leaves the
+/// previous record as it was, never a package with part of its files, and
+/// thousands of files cost one commit.
+///
+/// # Errors
+///
+/// Returns an error if `conn` already has a transaction open or the database
+/// execution fails.
+pub fn record_installed_package(
+    conn: &Connection,
+    pkg: &types::Package,
+    registry: &str,
+    scope: types::Scope,
+    sub_package: Option<&str>,
+    reason: &types::InstallReason,
+    files: &[String]
+) -> Result<i64> {
+    // Immediate, so packages installed in parallel wait for each other here
+    // instead of failing when a reader turns into a writer.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let package_id = update_package(
+        &tx,
+        pkg,
+        registry,
+        Some(scope),
+        sub_package,
+        Some(reason)
+    )?;
+    clear_package_files(&tx, package_id)?;
+    index_package_files(&tx, package_id, files)?;
+    tx.commit()?;
+    Ok(package_id)
+}
+
 /// Whether `path` is recorded inside a package's own store directory.
 ///
 /// `${pkgstore}` expands to a different directory for every package, so the
@@ -1789,6 +1911,68 @@ pub fn clear_registry(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Whether `error` says that a database file is damaged, or is none.
+fn is_damaged(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode;
+
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+/// [`open_connection`], for a caller that writes the content anew: a damaged
+/// database is renamed to `<name>.db.old`, whose path is returned too, and a
+/// new one takes its place.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be opened for another reason, or
+/// the damaged one cannot be renamed.
+pub fn open_or_replace(
+    registry_handle: &str
+) -> Result<(Connection, Option<PathBuf>)> {
+    let checked = open_connection(registry_handle).and_then(|conn| {
+        let result: String =
+            conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        Ok((result == "ok").then_some(conn))
+    });
+    match checked {
+        Ok(Some(conn)) => return Ok((conn, None)),
+        Ok(None) => {}
+        Err(e) if is_damaged(&e) => {}
+        Err(e) => return Err(e)
+    }
+    let path = get_db_path(registry_handle)?;
+    close_cached_connections();
+    // Before the database is renamed: a new one would read them as its own.
+    for suffix in ["-wal", "-shm"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        if let Err(e) = std::fs::remove_file(&side)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+    }
+    let kept = zoi_core::atomic::set_aside(&path)?;
+    Ok((open_connection(registry_handle)?, kept))
+}
+
+/// Removes the installed packages, with their files, from the database of
+/// installed packages, except those of projects: from here it cannot be told
+/// which of them are still installed.
+///
+/// # Errors
+///
+/// Returns an error if the database execution fails.
+pub fn clear_installed(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM packages WHERE scope IS NOT 'project'", [])?;
+    Ok(())
+}
+
 /// Lists the `(name, repo)` of every package in a registry's index.
 ///
 /// # Errors
@@ -1800,6 +1984,34 @@ pub fn list_indexed_packages(
     let mut stmt = conn.prepare("SELECT DISTINCT name, repo FROM packages")?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.filter_map(std::result::Result::ok).collect())
+}
+
+/// A package's name and repository.
+pub type PackageKey = (String, String);
+
+/// The full versions of every package in a registry's index, one for each of
+/// its rows that has another.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn list_indexed_versions(
+    conn: &Connection
+) -> Result<HashMap<PackageKey, std::collections::BTreeSet<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT name, repo, IFNULL(epoch, 0) || '_' || IFNULL(version, '') || \
+         '-' || IFNULL(revision, '') FROM packages"
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(((row.get(0)?, row.get(1)?), row.get::<_, String>(2)?))
+    })?;
+    let mut versions: HashMap<PackageKey, std::collections::BTreeSet<String>> =
+        HashMap::new();
+    for row in rows {
+        let (package, version) = row?;
+        versions.entry(package).or_default().insert(version);
+    }
+    Ok(versions)
 }
 
 /// Removes a package and its sub-packages (with their file lists) from a
@@ -2028,7 +2240,7 @@ fn escape_like(text: &str) -> String {
     escaped
 }
 
-/// A package file found by [`find_files_ending_with`].
+/// A package file found by [`find_build_id_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMatch {
     /// Package name.
@@ -2047,25 +2259,30 @@ pub struct FileMatch {
     pub path: String
 }
 
-/// The packages of registry `registry_handle` whose file lists have a file
-/// whose path ends with `suffix` (such as
+/// Finds the packages with the file `?1` below a build-id directory. SQLite
+/// uses `idx_package_files_build_id` only for the expressions it was made
+/// with, so these are the same.
+pub const BUILD_ID_FILES_QUERY: &str = concat!(
+    "SELECT p.name, p.repo, p.sub_package, p.version, p.revision, p.epoch, ",
+    "pf.path FROM packages p JOIN package_files pf ON p.id = pf.package_id ",
+    "WHERE instr(pf.path, '/.build-id/') > 0 ",
+    "AND substr(pf.path, instr(pf.path, '/.build-id/')) = ?1"
+);
+
+/// The packages of registry `registry_handle` whose file lists have `file`,
+/// a path from its build-id directory on (such as
 /// `/.build-id/ab/cdef.debug`).
 ///
 /// # Errors
 ///
 /// Returns an error if the database connection or query fails.
-pub fn find_files_ending_with(
+pub fn find_build_id_files(
     registry_handle: &str,
-    suffix: &str
+    file: &str
 ) -> Result<Vec<FileMatch>> {
     let conn = read_connection(registry_handle)?;
-    let mut stmt = conn.prepare(
-        "SELECT p.name, p.repo, p.sub_package, p.version, p.revision, \
-         p.epoch, pf.path FROM packages p JOIN package_files pf ON p.id = \
-         pf.package_id WHERE pf.path LIKE ?1 ESCAPE '\\'"
-    )?;
-    let pattern = format!("%{}", escape_like(suffix));
-    let rows = stmt.query_map(params![pattern], |row| {
+    let mut stmt = conn.prepare(BUILD_ID_FILES_QUERY)?;
+    let rows = stmt.query_map(params![file], |row| {
         Ok(FileMatch {
             name: row.get(0)?,
             repo: row.get(1)?,
@@ -2375,7 +2592,27 @@ pub fn find_exact_bin_providers(
     Ok(providers)
 }
 
-/// Searches for packages matching a search term.
+/// The FTS5 query for the words of a search term: each word is quoted (so
+/// `-`, `+`, `"` and other query syntax is text) and matches as a prefix. A
+/// word without letters or digits has nothing FTS5 indexes and is left out.
+fn fts_query(words: &[&str]) -> String {
+    let query = words
+        .iter()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!("\"{}\"*", word.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if query.is_empty() {
+        // An empty string matches nothing.
+        "\"\"".to_string()
+    } else {
+        query
+    }
+}
+
+/// Searches for packages matching a search term: those with every word of
+/// it (as the start of a word) in their name, description, tags or commands,
+/// and those whose name contains the whole term.
 ///
 /// # Errors
 ///
@@ -2386,19 +2623,34 @@ pub fn search_packages(
     term: &str
 ) -> Result<Vec<types::Package>> {
     let conn = read_connection(registry_handle)?;
-    let mut stmt = conn.prepare(
+    let words: Vec<&str> = term.split_whitespace().collect();
+    let mut values =
+        vec![fts_query(&words), format!("%{}%", escape_like(term))];
+    // FTS5 only indexes letters and digits, so to it `c++` is any word
+    // starting with `c`: a word with other characters must also be there as
+    // written.
+    let mut as_written = String::new();
+    for word in words
+        .iter()
+        .filter(|word| !word.chars().all(char::is_alphanumeric))
+    {
+        values.push(format!("%{}%", escape_like(word)));
+        let _ = write!(
+            as_written,
+            " AND name || ' ' || COALESCE(description, '') || ' ' || \
+             COALESCE(tags, '') || ' ' || COALESCE(bins, '') LIKE ?{} ESCAPE \
+             '\\'",
+            values.len()
+        );
+    }
+    let mut stmt = conn.prepare(&format!(
         "SELECT name, repo, version, description, package_type, tags, \
-         license, sub_package, revision, epoch 
-         FROM packages 
-         WHERE id IN (SELECT rowid FROM packages_fts WHERE packages_fts MATCH \
-         ?1)
-         OR name LIKE ?2"
-    )?;
+         license, sub_package, revision, epoch FROM packages WHERE (id IN \
+         (SELECT rowid FROM packages_fts WHERE packages_fts MATCH \
+         ?1){as_written}) OR name LIKE ?2 ESCAPE '\\'"
+    ))?;
 
-    let search_query = format!("{term}*");
-    let like_query = format!("%{term}%");
-
-    let rows = stmt.query_map(params![search_query, like_query], |row| {
+    let rows = stmt.query_map(rusqlite::params_from_iter(&values), |row| {
         let tags_raw: String = row.get(5)?;
         let tags: Vec<String> =
             serde_json::from_str(&tags_raw).unwrap_or_default();
@@ -2451,7 +2703,7 @@ pub fn search_files(
     term: &str
 ) -> Result<Vec<(types::Package, String)>> {
     let conn = read_connection(registry_handle)?;
-    let like_query = format!("%{term}%");
+    let like_query = format!("%{}%", escape_like(term));
 
     let has_fts = conn
         .prepare("SELECT 1 FROM package_files_fts LIMIT 0")
@@ -2511,7 +2763,7 @@ pub fn search_files(
              JOIN package_files pf ON p.id = pf.package_id
              WHERE pf.id IN (SELECT rowid FROM package_files_fts WHERE \
              package_files_fts MATCH ?1)
-             OR pf.path LIKE ?2"
+             OR pf.path LIKE ?2 ESCAPE '\\'"
         )?;
         let rows = stmt
             .query_map(params![search_query, like_query], |row| {
@@ -2528,7 +2780,7 @@ pub fn search_files(
              p.tags, p.license, p.sub_package, pf.path, p.revision, p.epoch
              FROM packages p
              JOIN package_files pf ON p.id = pf.package_id
-             WHERE pf.path LIKE ?1"
+             WHERE pf.path LIKE ?1 ESCAPE '\\'"
         )?;
         let rows =
             stmt.query_map(params![like_query], |row| map_file_row!(row))?;

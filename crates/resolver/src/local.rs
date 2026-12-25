@@ -5,9 +5,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
+use sha2::{Digest as _, Sha256};
 use walkdir::WalkDir;
 use zoi_core::types::{self, InstallManifest, Scope};
 use zoi_core::{config, utils};
@@ -100,6 +102,70 @@ pub fn read_store_manifest(path: &Path) -> Result<InstallManifest> {
         .map_err(|e| {
             anyhow!("Failed to parse store manifest '{}': {e}", path.display())
         })
+}
+
+/// Parsed manifests by path, each reused only while its file is unchanged.
+type ManifestCache = utils::FileCache<Arc<InstallManifest>>;
+
+/// How many [`KeptManifests`] there are, and the manifests kept for them.
+static KEPT_MANIFESTS: Mutex<(usize, Option<Arc<ManifestCache>>)> =
+    Mutex::new((0, None));
+
+/// While one of these exists, the lists of installed packages keep the
+/// manifests they parse in memory (see [`keep_manifests`]).
+#[derive(Debug)]
+#[must_use = "manifests are only kept while this is held"]
+pub struct KeptManifests(());
+
+impl Drop for KeptManifests {
+    fn drop(&mut self) {
+        let mut kept = KEPT_MANIFESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        kept.0 = kept.0.saturating_sub(1);
+        if kept.0 == 0 {
+            kept.1 = None;
+        }
+    }
+}
+
+/// Keeps parsed manifests in memory until the result is dropped, for a
+/// command that lists the installed packages several times: with their file
+/// lists, parsing them is most of the work.
+///
+/// Every list still looks at the store and at each manifest file, and reads
+/// again those that changed, whoever changed them. Nothing is kept outside
+/// such a command, so a long-running process does not hold the file lists of
+/// the whole system.
+pub fn keep_manifests() -> KeptManifests {
+    let mut kept = KEPT_MANIFESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    kept.0 += 1;
+    if kept.1.is_none() {
+        kept.1 = Some(Arc::new(ManifestCache::new()));
+    }
+    KeptManifests(())
+}
+
+/// [`read_store_manifest`], from memory when it is kept there and the file
+/// is unchanged (see [`keep_manifests`]).
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or parsed.
+fn read_listed_manifest(path: &Path) -> Result<InstallManifest> {
+    let cache = KEPT_MANIFESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .1
+        .clone();
+    match cache {
+        Some(cache) => cache
+            .get_or_load(path, || read_store_manifest(path).map(Arc::new))
+            .map(Arc::unwrap_or_clone),
+        None => read_store_manifest(path)
+    }
 }
 
 /// Marker written in a store once its version directories carry the full
@@ -370,7 +436,7 @@ pub fn get_installed_packages() -> Result<Vec<InstallManifest>> {
                 .flat_map_iter(|dir| {
                     installed_manifest_paths(&dir).into_iter().filter_map(
                         |manifest_path| {
-                            read_store_manifest(&manifest_path).ok()
+                            read_listed_manifest(&manifest_path).ok()
                         }
                     )
                 })
@@ -382,6 +448,34 @@ pub fn get_installed_packages() -> Result<Vec<InstallManifest>> {
     let mut sorted_installed = installed;
     sorted_installed.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(sorted_installed)
+}
+
+/// Makes sure that every installed manifest can be read, for a caller that
+/// must not miss one: [`get_installed_packages`] leaves out those that
+/// cannot.
+///
+/// # Errors
+///
+/// Returns an error naming the first manifest that cannot be read.
+pub fn check_manifests() -> Result<()> {
+    for scope in [Scope::User, Scope::System, Scope::Project] {
+        let Ok(store_root) = get_store_base_dir(scope) else {
+            continue;
+        };
+        if !store_root.exists() {
+            continue;
+        }
+        for entry in fs::read_dir(store_root)? {
+            let dir = entry?.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            for path in installed_manifest_paths(&dir) {
+                read_listed_manifest(&path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Represents an installed package with basic metadata.
@@ -551,6 +645,19 @@ pub fn is_package_installed(
 pub fn get_installed_manifests_in_scope(
     scope: Scope
 ) -> Result<Vec<InstallManifest>> {
+    read_installed_manifests(scope, &|_| true)
+}
+
+/// The installed manifests in the directories of `scope`'s store whose names
+/// `wanted` accepts, read from the store.
+///
+/// # Errors
+///
+/// Returns an error if the store cannot be read.
+fn read_installed_manifests(
+    scope: Scope,
+    wanted: &dyn Fn(&str) -> bool
+) -> Result<Vec<InstallManifest>> {
     let store_root = get_store_base_dir(scope)?;
     if !store_root.exists() {
         return Ok(Vec::new());
@@ -560,7 +667,7 @@ pub fn get_installed_manifests_in_scope(
     for entry in fs::read_dir(store_root)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        if wanted(&entry.file_name().to_string_lossy()) && path.is_dir() {
             dirs.push(path);
         }
     }
@@ -575,7 +682,7 @@ pub fn get_installed_manifests_in_scope(
                     // One corrupt or half-written manifest must not make
                     // every lookup in this scope (install, uninstall, list,
                     // rollback) fail.
-                    match read_store_manifest(&manifest_path) {
+                    match read_listed_manifest(&manifest_path) {
                         Ok(manifest) => Some(manifest),
                         Err(e) => {
                             eprintln!(
@@ -621,14 +728,19 @@ pub fn find_installed_manifests_matching(
                     || manifest.store_version() == *version
             })
     };
-    // The index tells which manifests carry the name, so only those are
-    // read (from the store, the source of truth) instead of every one.
+    // Only the directories of packages with that name (`<id>-<name>`) are
+    // looked at; their manifests are read from the store, the source of
+    // truth.
+    let wanted = |dir: &str| {
+        dir.split_once('-').is_some_and(|(id, rest)| {
+            id.len() == 32 && rest.eq_ignore_ascii_case(&request.name)
+        })
+    };
     let store_root = get_store_base_dir(scope)?;
     if !store_root.exists() {
         return Ok(Vec::new());
     }
-    if let Some(indexed) =
-        crate::installed_index::lookup(&store_root, &|_| true)
+    if let Some(indexed) = crate::installed_index::lookup(&store_root, &wanted)
     {
         let mut found = Vec::new();
         for candidate in indexed {
@@ -648,7 +760,7 @@ pub fn find_installed_manifests_matching(
         return Ok(found);
     }
 
-    let manifests = get_installed_manifests_in_scope(scope)?;
+    let manifests = read_installed_manifests(scope, &wanted)?;
     Ok(manifests
         .into_iter()
         .filter(|manifest| matches(manifest))
@@ -743,10 +855,9 @@ pub fn get_packages_from_repos(
                     )?;
 
                 if let Ok(repo_subpath) = entry.path().strip_prefix(&db_root) {
-                    let mut repo_path = repo_subpath
-                        .to_string_lossy()
-                        .to_string()
-                        .replace('\\', "/");
+                    let mut repo_path = zoi_core::utils::with_forward_slashes(
+                        &repo_subpath.to_string_lossy()
+                    );
                     let pkg_name_suffix = format!("/{}", pkg.name);
                     if repo_path.ends_with(&pkg_name_suffix) {
                         repo_path = repo_path
@@ -792,6 +903,27 @@ pub fn get_all_available_packages() -> Result<Vec<zoi_core::types::Package>> {
     }
 }
 
+/// The name of the file that records `dependent_id`: the ID in hex, or its
+/// hash when that is longer than a file name can be. The file then holds the
+/// ID (see [`read_dependent`]).
+fn dependent_file_name(dependent_id: &str) -> String {
+    let name = hex::encode(dependent_id);
+    if name.len() <= 255 {
+        return name;
+    }
+    format!("sha256-{}", hex::encode(Sha256::digest(dependent_id)))
+}
+
+/// The dependent ID the file at `path`, in a package's `dependents`
+/// directory, records. `None` when it is not such a file.
+pub fn read_dependent(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    if name.starts_with("sha256-") {
+        return fs::read_to_string(path).ok().filter(|id| !id.is_empty());
+    }
+    String::from_utf8(hex::decode(name).ok()?).ok()
+}
+
 /// Adds a dependent ID to a package's dependents list.
 ///
 /// # Errors
@@ -800,8 +932,13 @@ pub fn get_all_available_packages() -> Result<Vec<zoi_core::types::Package>> {
 pub fn add_dependent(package_dir: &Path, dependent_id: &str) -> Result<()> {
     let dependents_dir = package_dir.join("dependents");
     fs::create_dir_all(&dependents_dir)?;
-    let dependent_file = dependents_dir.join(hex::encode(dependent_id));
-    fs::write(dependent_file, "")?;
+    let name = dependent_file_name(dependent_id);
+    let content = if name.starts_with("sha256-") {
+        dependent_id
+    } else {
+        ""
+    };
+    fs::write(dependents_dir.join(name), content)?;
     Ok(())
 }
 
@@ -830,7 +967,7 @@ pub fn remove_dependent(package_dir: &Path, dependent_id: &str) -> Result<()> {
     if !dependents_dir.exists() {
         return Ok(());
     }
-    let dependent_file = dependents_dir.join(hex::encode(dependent_id));
+    let dependent_file = dependents_dir.join(dependent_file_name(dependent_id));
     if dependent_file.exists() {
         fs::remove_file(dependent_file)?;
     }
@@ -842,13 +979,7 @@ pub fn remove_dependent(package_dir: &Path, dependent_id: &str) -> Result<()> {
         if !path.is_file() {
             continue;
         }
-        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Ok(decoded) = hex::decode(file_name) else {
-            continue;
-        };
-        let Ok(recorded) = String::from_utf8(decoded) else {
+        let Some(recorded) = read_dependent(&path) else {
             continue;
         };
         if dependent_ids_match(&given, &parse_dependent_id(&recorded)) {
@@ -965,10 +1096,7 @@ pub fn get_dependents(package_dir: &Path) -> Result<Vec<String>> {
             let entry = entry?;
             let path = entry.path();
             if path.is_file()
-                && let Some(file_name) =
-                    path.file_name().and_then(|s| s.to_str())
-                && let Ok(decoded) = hex::decode(file_name)
-                && let Ok(dependent_id) = String::from_utf8(decoded)
+                && let Some(dependent_id) = read_dependent(&path)
             {
                 dependents.push(dependent_id);
             }
@@ -1033,6 +1161,16 @@ fn write_and_rename(
 ///
 /// Returns an error if the manifest cannot be serialized or written.
 pub fn write_manifest(manifest: &InstallManifest) -> Result<()> {
+    save_manifest(manifest, true)
+}
+
+/// Writes an installation manifest to the store, and with `activate` points
+/// the 'latest' symlink at its version.
+///
+/// # Errors
+///
+/// Returns an error if the manifest cannot be serialized or written.
+fn save_manifest(manifest: &InstallManifest, activate: bool) -> Result<()> {
     let version_dir = get_package_version_dir(
         manifest.scope,
         &manifest.registry_handle,
@@ -1061,7 +1199,9 @@ pub fn write_manifest(manifest: &InstallManifest) -> Result<()> {
         &manifest.repo,
         &manifest.name
     )?;
-    zoi_core::utils::link_latest(&package_dir, &manifest.store_version())?;
+    if activate {
+        zoi_core::utils::link_latest(&package_dir, &manifest.store_version())?;
+    }
 
     // The installed-packages index is updated in the same step, so the
     // next lookup need not read the directory again.
@@ -1114,7 +1254,8 @@ pub fn persist_package_source(
     Ok(())
 }
 
-/// Updates the installation reason in a package's manifest.
+/// Updates the installation reason in a package's manifest. The active
+/// version stays: another sub-package may be installed at a newer one.
 ///
 /// # Errors
 ///
@@ -1125,6 +1266,5 @@ pub fn update_manifest_reason(
 ) -> Result<()> {
     let mut updated_manifest = manifest.clone();
     updated_manifest.reason = new_reason;
-    write_manifest(&updated_manifest)?;
-    Ok(())
+    save_manifest(&updated_manifest, false)
 }
