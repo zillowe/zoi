@@ -413,6 +413,12 @@ fn the_right_disk_name_counts_down_and_cancel_changes_nothing(
     opened.window(cx, |window, _| {
         assert!(window.try_find("confirm-wrong").is_none());
     });
+    // Enter in the field does not install, only the button does.
+    opened.window(cx, |window, cx| window.press("enter", cx));
+    assert!(opened.read(cx, |i| i.dialog.is_none()));
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("confirm-wrong").is_none());
+    });
     opened.click(cx, "install");
     let counting = opened.read(cx, |i| i.dialog.clone());
     assert!(

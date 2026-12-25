@@ -63,7 +63,8 @@ Nothing is written to a disk before the review: it lists everything the
 installation does, with a *Change* link per section, the checks of the
 machine (errors stop the installation, warnings do not), and for a disk
 that is erased, a box where its name (_sda_, _nvme0n1_) must be typed.
-*Install* then starts a 5 second countdown that *Cancel*, or any key but
+Only the button starts the installation, not *Enter* in that box: *Install*
+then starts a 5 second countdown that *Cancel*, or any key but
 *Enter* and *Tab*, stops. The
 installation's stages, its overall progress and its log are shown while it
 runs; afterwards the new system can be rebooted into, the machine powered

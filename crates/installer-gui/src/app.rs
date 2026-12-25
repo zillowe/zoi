@@ -1073,7 +1073,9 @@ impl Installer {
         cx: &mut Context<Self>
     ) {
         match key {
-            "confirm-disk" => self.confirm_review(window, cx),
+            "confirm-disk" => {
+                self.check_disk_name(cx);
+            }
             "creds-password" => self.submit_credentials_password(window, cx),
             "pre-command" | "command" | "error-command" => {
                 self.add_command(key, window, cx);

@@ -511,36 +511,46 @@ impl Installer {
         (content.into_any_element(), footer)
     }
 
-    /// Install (or Enter in the disk name): checks the name typed, then
-    /// counts down.
+    /// Whether the disk's name was typed, or none is asked for; says so below
+    /// the field when it is wrong. Enter in the field does only this: just the
+    /// button installs.
+    pub fn check_disk_name(&mut self, cx: &mut Context<Self>) -> bool {
+        let typed = self.value("confirm-disk", cx);
+        let Some(state) = &mut self.review else {
+            return false;
+        };
+        let right = state
+            .review
+            .confirm_device()
+            .is_none_or(|(device, _)| review::confirms(&typed, device));
+        state.wrong = !right;
+        cx.notify();
+        right
+    }
+
+    /// The Install button: checks the name typed, then counts down.
     pub fn confirm_review(
         &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>
     ) {
-        // Enter again, or held, does not start another countdown.
+        // Enter held on the button does not start another countdown.
         if self.dialog.is_some() {
             return;
         }
-        let typed = self.value("confirm-disk", cx);
-        let distro = self.distro().name.clone();
-        let Some(state) = &mut self.review else {
-            return;
-        };
-        if !state.errors.is_empty() {
+        if self.review.as_ref().is_none_or(|s| !s.errors.is_empty())
+            || !self.check_disk_name(cx)
+        {
             return;
         }
+        let distro = self.distro().name.clone();
+        let Some(state) = &self.review else {
+            return;
+        };
         let confirm = state
             .review
             .confirm_device()
             .map(|(d, k)| (d.to_string(), k));
-        if let Some((device, _)) = &confirm
-            && !review::confirms(&typed, device)
-        {
-            state.wrong = true;
-            cx.notify();
-            return;
-        }
         let what = match &confirm {
             Some((device, Destruction::Erase)) => format!(
                 "Erasing {} and installing",
