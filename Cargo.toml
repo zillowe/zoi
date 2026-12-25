@@ -305,7 +305,7 @@ gpui-kit = { version = "1.1.0", default-features = false, features = [
 ] }
 # Zillowe's components for gpui-kit, from the website's repository
 # (packages/rust), for the graphical programs.
-napled = { version = "0.3.0", default-features = false, features = ["x11"] }
+napled = { version = "0.4.0", default-features = false, features = ["x11"] }
 # The Software Center's icon and manifest on Windows.
 winresource = { version = "0.1.34", default-features = false }
 # Only zoi-software-center uses these two: the colours of screenshots, and
