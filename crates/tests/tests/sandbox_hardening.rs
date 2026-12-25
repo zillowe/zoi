@@ -14,7 +14,7 @@ use std::path::Path;
 use tempfile::tempdir;
 use zoi_sandbox::{
     RootProfile, is_sensitive_env_var, resolve_sandbox_write_path,
-    wrap_command_in_root_with_profile
+    wrap_command, wrap_command_in_root_with_profile
 };
 
 mod common;
@@ -33,6 +33,7 @@ fn secret_looking_env_vars_are_never_forwarded() {
         "SIGNING_KEY",
         "DB_PASSWORD",
         "SSH_AUTH_SOCK",
+        "CI_REPOSITORY_URL",
         "github_token"
     ] {
         assert!(is_sensitive_env_var(name), "{name} should be blocked");
@@ -130,7 +131,10 @@ fn sysroot_builds_get_no_host_devices_and_read_only_sys() {
         )),
         "{build:?}"
     );
-    assert!(build.iter().any(|a| a == "--share-net"));
+    // As root nothing is unshared that is not named.
+    let has = |flag: &str| build.iter().any(|arg| arg == flag);
+    assert!(!has("--unshare-net"), "{build:?}");
+    assert_eq!(has("--share-net"), has("--unshare-all"), "{build:?}");
     // Builds keep the sysroot's /tmp, on disk: a tmpfs there held whole
     // build trees in memory (rust ran out of space).
     let tmpfs_tmp = |args: &[String]| {
@@ -322,6 +326,7 @@ fn build_sandbox_binds_read_only_files_read_only() {
         &HashMap::<String, String>::new(),
         &[(work.clone(), "/work".into())],
         &[(zoi.clone(), "/zoi_bin/zoi".into())],
+        false,
         false
     )
     .expect("command should be built");
@@ -337,11 +342,206 @@ fn build_sandbox_binds_read_only_files_read_only() {
         })
     };
 
+    // Asked for without a network.
+    assert!(!args.iter().any(|a| a == "--share-net"), "{args:?}");
+    assert!(
+        args.iter()
+            .any(|a| a == "--unshare-net" || a == "--unshare-all"),
+        "{args:?}"
+    );
     assert!(bound("--ro-bind", &zoi, "/zoi_bin/zoi"), "{args:?}");
     assert!(!bound("--bind", &zoi, "/zoi_bin/zoi"), "{args:?}");
     assert!(bound("--bind", &work, "/work"), "{args:?}");
     assert!(
         !args.iter().any(|a| a == "/zoi_bin"),
         "no directory is bound at /zoi_bin: {args:?}"
+    );
+}
+
+/// Bubblewrap is process 1 of the sandbox, and the program can read its
+/// environment there.
+#[test]
+fn secrets_are_not_in_the_environment_of_bubblewrap_itself() {
+    if !zoi_core::utils::command_exists("bwrap") {
+        println!("Skipping: bwrap not installed");
+        return;
+    }
+    let mut ctx = common::TestContextGuard::acquire();
+    ctx.set_env_var("ZOI_SIGNING_PASSWORD", "dummy-passphrase");
+    let tmp = tempdir().expect("tempdir");
+    let config = zoi_core::types::SandboxConfig {
+        enabled: true,
+        system: true,
+        ..Default::default()
+    };
+    let output = wrap_command(
+        Path::new("/bin/cat"),
+        &["/proc/1/environ".to_string()],
+        &config,
+        tmp.path()
+    )
+    .expect("command should be built")
+    .output()
+    .expect("bwrap should start");
+    // Fails where unprivileged namespaces are not allowed.
+    if !output.status.success() {
+        println!("Skipping: bwrap does not work here");
+        return;
+    }
+    let environ = String::from_utf8_lossy(&output.stdout);
+    assert!(!environ.contains("dummy-passphrase"), "{environ}");
+}
+
+/// A program started in the home directory (or above it) must not get to
+/// write `~/.bashrc`.
+#[test]
+fn the_working_directory_is_not_shared_when_it_holds_the_home() {
+    if !zoi_core::utils::command_exists("bwrap") {
+        println!("Skipping: bwrap not installed");
+        return;
+    }
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let base = tmp.path().canonicalize().expect("canonical temp dir");
+    let home = base.join("home");
+    let project = home.join("project");
+    fs::create_dir_all(&project).expect("project");
+    ctx.set_env_var("HOME", &home);
+    let config = zoi_core::types::SandboxConfig {
+        enabled: true,
+        cwd: true,
+        ..Default::default()
+    };
+    let mut shares = |dir: &Path| {
+        ctx.set_current_dir(dir);
+        let cmd = wrap_command(Path::new("/bin/true"), &[], &config, &base)
+            .expect("command should be built");
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        args.windows(2).any(
+            |w| matches!(w, [flag, src] if *flag == "--bind" && *src == dir)
+        )
+    };
+    assert!(shares(&project));
+    assert!(!shares(&home));
+    assert!(!shares(&base));
+    assert!(!shares(Path::new("/")));
+}
+
+/// A 32-bit program would be killed by the system call filter, so it gets
+/// none, as with `multiarch`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn only_native_programs_get_a_system_call_filter() {
+    if !zoi_core::utils::command_exists("bwrap") {
+        println!("Skipping: bwrap not installed");
+        return;
+    }
+    let tmp = tempdir().expect("tempdir");
+    let native = tmp.path().join("native");
+    let foreign = tmp.path().join("foreign");
+    fs::write(&native, b"\x7fELF\x02\x01\x01").expect("native");
+    fs::write(&foreign, b"\x7fELF\x01\x01\x01").expect("foreign");
+    let filtered = |exe: &Path, multiarch: bool| {
+        let config = zoi_core::types::SandboxConfig {
+            enabled: true,
+            multiarch,
+            ..Default::default()
+        };
+        wrap_command(exe, &[], &config, tmp.path())
+            .expect("command should be built")
+            .get_args()
+            .any(|arg| arg == "--seccomp")
+    };
+    assert!(filtered(&native, false));
+    assert!(!filtered(&native, true));
+    assert!(!filtered(&foreign, false));
+}
+
+/// Each desktop option shares its own socket and nothing else, and what the
+/// system does not have is left out.
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_options_share_one_socket_each() {
+    use std::os::unix::net::UnixListener;
+
+    use zoi_core::types::SandboxConfig;
+
+    if !zoi_core::utils::command_exists("bwrap") {
+        println!("Skipping: bwrap not installed");
+        return;
+    }
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let runtime = tmp.path().canonicalize().expect("canonical temp dir");
+    let home = runtime.join("home");
+    fs::create_dir_all(&home).expect("home");
+    ctx.set_env_var("HOME", &home);
+    ctx.set_env_var("XDG_RUNTIME_DIR", &runtime);
+    ctx.set_env_var("WAYLAND_DISPLAY", "wayland-7");
+    // No such server, and no session bus.
+    ctx.set_env_var("DISPLAY", ":4294967295");
+    ctx.set_env_var("XAUTHORITY", runtime.join("cookie"));
+    ctx.remove_env_var("DBUS_SESSION_BUS_ADDRESS");
+    fs::create_dir_all(runtime.join("pulse")).expect("pulse");
+    let _sockets = ["wayland-7", "pulse/native", "other"]
+        .map(|name| UnixListener::bind(runtime.join(name)).expect("socket"));
+    fs::write(runtime.join("cookie"), "cookie").expect("cookie");
+
+    let shared = |config: SandboxConfig| -> Vec<String> {
+        let command = wrap_command(
+            Path::new("/bin/true"),
+            &[],
+            &SandboxConfig {
+                enabled: true,
+                ..config
+            },
+            Path::new("/nonexistent")
+        )
+        .expect("command should be built");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let prefix = format!("{}/", runtime.display());
+        args.windows(3)
+            .filter_map(|w| match w {
+                [option, from, to] if option == "--ro-bind" && from == to => {
+                    from.strip_prefix(&prefix).map(str::to_string)
+                }
+                _ => None
+            })
+            .collect()
+    };
+    assert_eq!(
+        shared(SandboxConfig::default()),
+        [] as [std::string::String; 0]
+    );
+    assert_eq!(
+        shared(SandboxConfig {
+            wayland: true,
+            ..Default::default()
+        }),
+        ["wayland-7"]
+    );
+    assert_eq!(
+        shared(SandboxConfig {
+            audio: true,
+            ..Default::default()
+        }),
+        ["pulse/native"]
+    );
+    assert_eq!(
+        shared(SandboxConfig {
+            x11: true,
+            ..Default::default()
+        }),
+        ["cookie"]
+    );
+    assert_eq!(
+        shared(SandboxConfig {
+            dbus: Some(zoi_core::types::DbusAccess::default()),
+            ..Default::default()
+        }),
+        [] as [std::string::String; 0]
     );
 }

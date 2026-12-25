@@ -10,13 +10,46 @@ use std::process::Command;
 use anyhow::{Result, anyhow};
 use zoi_core::types::SandboxConfig;
 
+#[cfg(target_os = "linux")]
+mod desktop;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+mod seccomp;
+
+/// A `bwrap` command that starts without Zoi's own environment.
+///
+/// Bubblewrap stays as process 1 of the sandbox, so the program in it can
+/// read the environment `bwrap` was started with from `/proc/1/environ`:
+/// `--clearenv` only applies to the program. Only `PATH` is kept, to find
+/// `bwrap` itself. What the program may see is passed with `--setenv`, or
+/// set on this command.
+#[must_use]
+pub fn bwrap_command() -> Command {
+    let mut bwrap = Command::new("bwrap");
+    bwrap.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        bwrap.env("PATH", path);
+    }
+    bwrap
+}
+
 /// Wraps a command in a secure Linux sandbox using Bubblewrap (bwrap).
 ///
 /// Default-Deny Security Model:
 /// - The environment is completely isolated (empty root, no host files).
 /// - Only the package's own store directory is mounted read-only by default.
-/// - All other resources (Network, System Libraries, Home Data) must be
-///   explicitly requested in the `SandboxConfig` within the package definition.
+/// - All other resources (Network, System Libraries, Home Data, Desktop) must
+///   be explicitly requested in the `SandboxConfig` within the package
+///   definition.
+///
+/// On Linux the program also runs without capabilities and under a system
+/// call filter, unless `sandbox.multiarch` is set or it is a 32-bit program.
 ///
 /// This prevents malicious or buggy applications from accessing sensitive
 /// user data like SSH keys or personal documents.
@@ -27,6 +60,7 @@ use zoi_core::types::SandboxConfig;
 /// - Bubblewrap (`bwrap`) is not installed on the system.
 /// - The `SandboxConfig` contains invalid home directory expansions.
 /// - Required system resources cannot be accessed or created.
+/// - The system call filter cannot be made.
 pub fn wrap_command(
     original_exe: &Path,
     args: &[String],
@@ -46,14 +80,29 @@ pub fn wrap_command(
         ));
     }
 
-    let mut bwrap = Command::new("bwrap");
+    let mut bwrap = bwrap_command();
 
-    bwrap.arg("--unshare-all");
-    bwrap.arg("--new-session");
-
-    if config.network {
-        bwrap.arg("--share-net");
+    if config.x11 {
+        // X11 programs hand the server their pictures in shared memory, for
+        // which both have to be in the same IPC namespace.
+        bwrap.args([
+            "--unshare-user-try",
+            "--unshare-pid",
+            "--unshare-uts",
+            "--unshare-cgroup-try"
+        ]);
+        if !config.network {
+            bwrap.arg("--unshare-net");
+        }
+    } else {
+        bwrap.arg("--unshare-all");
+        if config.network {
+            bwrap.arg("--share-net");
+        }
     }
+    bwrap.arg("--new-session");
+    // Only matters when root starts the program: others have none to drop.
+    bwrap.arg("--cap-drop").arg("ALL");
 
     bwrap.arg("--tmpfs").arg("/");
 
@@ -72,7 +121,9 @@ pub fn wrap_command(
             }
         }
 
-        for dir in &["/etc/ssl", "/etc/pki", "/etc/ca-certificates"] {
+        for dir in
+            &["/etc/ssl", "/etc/pki", "/etc/ca-certificates", "/etc/fonts"]
+        {
             let path = Path::new(dir);
             if path.exists() {
                 bwrap.arg("--ro-bind").arg(dir).arg(dir);
@@ -94,8 +145,18 @@ pub fn wrap_command(
     if config.cwd
         && let Ok(cwd) = std::env::current_dir()
     {
-        bwrap.arg("--bind").arg(&cwd).arg(&cwd);
-        bwrap.arg("--chdir").arg(&cwd);
+        if exposes_home(&cwd) {
+            eprintln!(
+                "Warning: not sharing {} with the sandbox: it holds your \
+                 whole home directory. Start the program in one of its \
+                 subdirectories to work on files there.",
+                cwd.display()
+            );
+            bwrap.arg("--chdir").arg("/");
+        } else {
+            bwrap.arg("--bind").arg(&cwd).arg(&cwd);
+            bwrap.arg("--chdir").arg(&cwd);
+        }
     }
 
     for path_str in &config.read {
@@ -180,12 +241,35 @@ pub fn wrap_command(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    desktop::share(&mut bwrap, config);
+
     bwrap.arg("--die-with-parent");
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    seccomp::add_filter(&mut bwrap, original_exe, config)?;
 
     bwrap.arg("--").arg(original_exe);
     bwrap.args(args);
 
     Ok(bwrap)
+}
+
+/// Whether sharing `dir` would share the user's whole home directory: it is
+/// the home directory or above it (`/` included). A program that can write
+/// `~/.bashrc` is not confined.
+fn exposes_home(dir: &Path) -> bool {
+    let dir = canonical_or_self(dir);
+    dir.parent().is_none()
+        || zoi_core::utils::get_user_home()
+            .is_some_and(|home| canonical_or_self(&home).starts_with(&dir))
 }
 
 /// Selects how much of the host a sysroot sandbox may touch.
@@ -260,6 +344,7 @@ pub fn wrap_command_in_root_with_profile<S: std::hash::BuildHasher>(
         &[],
         fakeroot,
         profile,
+        true,
         true
     )
 }
@@ -271,7 +356,8 @@ pub fn wrap_command_in_root_with_profile<S: std::hash::BuildHasher>(
 /// `ro_binds` are read-only, for host files the build may run but must not
 /// change, such as the Zoi binary. Bind single files there, not their
 /// directories: a directory such as the host's `/usr/bin` would put every
-/// host tool in front of the sysroot's.
+/// host tool in front of the sysroot's. Without `network` the build only has
+/// a loopback device.
 ///
 /// # Errors
 ///
@@ -286,7 +372,8 @@ pub fn wrap_build_command_in_root<S: std::hash::BuildHasher>(
     env: &std::collections::HashMap<String, String, S>,
     extra_binds: &[(PathBuf, PathBuf)],
     ro_binds: &[(PathBuf, PathBuf)],
-    fakeroot: bool
+    fakeroot: bool,
+    network: bool
 ) -> Result<Command> {
     wrap_in_root(
         sysroot,
@@ -297,7 +384,8 @@ pub fn wrap_build_command_in_root<S: std::hash::BuildHasher>(
         ro_binds,
         fakeroot,
         RootProfile::Build,
-        true
+        true,
+        network
     )
 }
 
@@ -333,14 +421,15 @@ pub fn wrap_interactive_command_in_root<S: std::hash::BuildHasher>(
         &[],
         false,
         RootProfile::System,
-        false
+        false,
+        true
     )
 }
 
 /// The Bubblewrap command shared by the `wrap_*_in_root` functions;
 /// `extra_binds` are bound writable and `ro_binds` read-only, and
 /// `new_session` starts the command in a new session without a controlling
-/// terminal.
+/// terminal, and `network` shares the host's network.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn wrap_in_root<S: std::hash::BuildHasher>(
     sysroot: &Path,
@@ -351,7 +440,8 @@ fn wrap_in_root<S: std::hash::BuildHasher>(
     ro_binds: &[(PathBuf, PathBuf)],
     fakeroot: bool,
     profile: RootProfile,
-    new_session: bool
+    new_session: bool,
+    network: bool
 ) -> Result<Command> {
     if !zoi_core::utils::command_exists("bwrap") {
         return Err(anyhow!(
@@ -375,7 +465,7 @@ fn wrap_in_root<S: std::hash::BuildHasher>(
         }
     }
 
-    let mut bwrap = Command::new("bwrap");
+    let mut bwrap = bwrap_command();
 
     // Standard isolation flags. As real root, everything except a user
     // namespace: inside one, root loses its override of file permissions for
@@ -388,13 +478,18 @@ fn wrap_in_root<S: std::hash::BuildHasher>(
         bwrap.arg("--unshare-pid");
         bwrap.arg("--unshare-uts");
         bwrap.arg("--unshare-cgroup-try");
+        if !network {
+            bwrap.arg("--unshare-net");
+        }
     } else {
         bwrap.arg("--unshare-all");
+        if network {
+            bwrap.arg("--share-net");
+        }
     }
     if new_session {
         bwrap.arg("--new-session");
     }
-    bwrap.arg("--share-net");
 
     if fakeroot {
         bwrap.arg("--uid").arg("0");
@@ -511,13 +606,13 @@ fn wrap_in_root<S: std::hash::BuildHasher>(
 
 /// Gives a build sandbox the host's DNS configuration.
 ///
-/// Builds share the host's network (`--share-net`) so they can fetch sources,
-/// but a sysroot has its own `/etc/resolv.conf`: none at all, or the
-/// placeholder of its `filesystem` package, which a running system replaces.
-/// Either way it names no nameserver and every lookup fails. The host's file
-/// is bound read-only over it. bwrap can only mount onto an existing regular
-/// file, so a missing file or a symlink there is first replaced by an empty
-/// file; build sysroots are temporary.
+/// Builds share the host's network so they can fetch sources, but a sysroot has
+/// its own `/etc/resolv.conf`: none at all, or the placeholder of its
+/// `filesystem` package, which a running system replaces. Either way it names
+/// no nameserver and every lookup fails. The host's file is bound read-only
+/// over it. bwrap can only mount onto an existing regular file, so a missing
+/// file or a symlink there is first replaced by an empty file; build sysroots
+/// are temporary.
 fn bind_host_resolver(bwrap: &mut Command, sysroot: &Path) {
     let host_resolv = Path::new("/etc/resolv.conf");
     if !host_resolv.exists() {
@@ -548,14 +643,17 @@ fn bind_host_resolver(bwrap: &mut Command, sysroot: &Path) {
 /// `PASSWORD`, `PASSWD`, `PASSPHRASE`, `CREDENTIAL` or `PRIVATE`, names ending
 /// in `_KEY`, `_PASS` or `_AUTH`, cloud credential prefixes (`AWS_`, `AZURE_`,
 /// `GOOGLE_APPLICATION_CREDENTIALS`) and a few well-known agent variables
-/// (`GPG_PASSWORD`, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO`).
+/// (`GPG_PASSWORD`, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO`), and GitLab CI's
+/// `CI_REPOSITORY_URL`, which holds the job's token.
 pub fn is_sensitive_env_var(name: &str) -> bool {
     const EXACT: &[&str] = &[
         "GPG_PASSWORD",
         "SSH_AUTH_SOCK",
         "GPG_AGENT_INFO",
         "KEY",
-        "GOOGLE_APPLICATION_CREDENTIALS"
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        // GitLab CI: a clone URL with the job's token in it.
+        "CI_REPOSITORY_URL"
     ];
     const CONTAINS: &[&str] = &[
         "TOKEN",
