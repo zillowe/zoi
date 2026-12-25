@@ -19,7 +19,10 @@ use std::path::Path;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use zoi::pkg::install::pubgrub::SolverOptions;
+use zoi_core::progress::{Code, Details};
 use zoi_system::client::send_request;
+use zoi_system::config::RunOptions;
 use zoi_system::generation::GenerationManager;
 use zoi_system::protocol::{NOTHING_CHANGED, Request, Response};
 
@@ -834,6 +837,54 @@ fn settle_boot(
     );
 }
 
+/// Zoi's options as the command that sent a request has them, until this is
+/// dropped.
+struct OptionsOfRequest {
+    /// Whether the daemon was offline.
+    offline: bool,
+    /// What it let packages overwrite.
+    overwrite: Vec<String>,
+    /// The advisories it accepted.
+    advisories: Vec<String>,
+    /// How it resolved dependencies.
+    solver: SolverOptions
+}
+
+impl OptionsOfRequest {
+    /// Sets `options`. A client from before they were sent has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a pattern is not valid; nothing is set then.
+    fn take_over(options: Option<&RunOptions>) -> Result<Self> {
+        let before = Self {
+            offline: zoi_core::offline::is_offline(),
+            overwrite: zoi_core::overwrite::patterns(),
+            advisories: zoi_core::advisories::accepted(),
+            solver: zoi::pkg::install::pubgrub::solver_options()
+        };
+        if let Some(options) = options {
+            zoi_core::overwrite::set_patterns(&options.overwrite)?;
+            zoi_core::offline::set_offline(before.offline || options.offline);
+            zoi_core::advisories::set_accepted(&options.accept_advisories);
+            zoi::pkg::install::pubgrub::set_solver_options(SolverOptions {
+                no_recommends: options.no_recommends,
+                choose: options.choose.clone()
+            });
+        }
+        Ok(before)
+    }
+}
+
+impl Drop for OptionsOfRequest {
+    fn drop(&mut self) {
+        let _ = zoi_core::overwrite::set_patterns(&self.overwrite);
+        zoi_core::offline::set_offline(self.offline);
+        zoi_core::advisories::set_accepted(&self.advisories);
+        zoi::pkg::install::pubgrub::set_solver_options(self.solver.clone());
+    }
+}
+
 /// Reconciles the machine against a `system.lua` configuration.
 ///
 /// The whole operation holds the store lock. The requested packages are
@@ -848,6 +899,13 @@ fn apply_system_config(
 
     let _lock = match acquire_store_lock() {
         Ok(lock) => lock,
+        Err(e) => {
+            return Response::Error(format!("{e:#}. {NOTHING_CHANGED}"));
+        }
+    };
+
+    let _options = match OptionsOfRequest::take_over(config.run.as_ref()) {
+        Ok(options) => options,
         Err(e) => {
             return Response::Error(format!("{e:#}. {NOTHING_CHANGED}"));
         }
@@ -872,9 +930,17 @@ fn apply_system_config(
     // With the options of packages({...}) table entries, as
     // `zoi system distro build` installs them.
     if let Err(e) = zoi::cmd::system::install_system_packages(config, true) {
-        return Response::Error(format!(
+        let message = format!(
             "Failed to install system packages: {e:#}. {NOTHING_CHANGED}"
-        ));
+        );
+        return match Code::of(&e) {
+            Some(code) if config.run.is_some() => Response::Failed {
+                message,
+                code,
+                details: Details::of(&e)
+            },
+            _ => Response::Error(message)
+        };
     }
 
     // Installed packages at another version than their entry asks for

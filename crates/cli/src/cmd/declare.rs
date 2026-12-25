@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
 use colored::Colorize;
 use serde_json::Value;
+use zoi_core::progress::Code;
 use zoi_core::types::Scope;
 use zoi_system::edit::{self, Change, File, same_package};
 use zoi_system::home::{HomeConfig, apply_home_config, parse_home_lua};
@@ -74,7 +75,10 @@ pub enum DeclareSubcommands {
         file: String,
         /// Only change the file
         #[arg(long)]
-        no_apply: bool
+        no_apply: bool,
+        /// Only show what the changes would do, and change nothing
+        #[arg(long, conflicts_with = "no_apply")]
+        dry_run: bool
     }
 }
 
@@ -83,6 +87,11 @@ impl DeclareSubcommands {
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         matches!(self, Self::Show)
+    }
+
+    /// Whether it only shows what it would do.
+    fn is_dry_run(&self) -> bool {
+        matches!(self, Self::Edit { dry_run: true, .. })
     }
 
     /// The changes it asks for, and whether to carry them out.
@@ -120,7 +129,7 @@ impl DeclareSubcommands {
                 }],
                 !no_apply
             ),
-            Self::Edit { file, no_apply } => {
+            Self::Edit { file, no_apply, .. } => {
                 let mut text = String::new();
                 if file == "-" {
                     std::io::stdin().read_to_string(&mut text)?;
@@ -181,7 +190,7 @@ fn report(path: &Path, changed: bool, applied: bool, command: &str) {
 
 /// Puts `source` back at `path` and returns `error`, saying so.
 fn put_back(path: &Path, source: &str, error: &anyhow::Error) -> anyhow::Error {
-    match edit::write(path, source, 0o600) {
+    let told = match edit::write(path, source, 0o600) {
         Ok(()) => {
             anyhow!("{error:#}\n{} was put back as it was.", path.display())
         }
@@ -189,7 +198,8 @@ fn put_back(path: &Path, source: &str, error: &anyhow::Error) -> anyhow::Error {
             "{error:#}\n{} could not be put back as it was: {e:#}",
             path.display()
         )
-    }
+    };
+    Code::keep(error, told)
 }
 
 // MARK: system.lua
@@ -266,6 +276,7 @@ pub fn run_system(command: DeclareSubcommands) -> Result<()> {
     if !zoi_core::utils::is_effective_root() {
         bail!("Changing {} needs root: run this with sudo", path.display());
     }
+    let dry_run = command.is_dry_run();
     let (changes, apply) = command.changes()?;
     let mut text = edit::edit(File::System, &source, &changes)?;
     let before = parse_system_lua(&source)?;
@@ -305,6 +316,9 @@ pub fn run_system(command: DeclareSubcommands) -> Result<()> {
         }
         text = edit::edit(File::System, &text, &adopted)?;
     }
+    if dry_run {
+        return crate::cmd::system_plan::dry_run(&parse_system_lua(&text)?);
+    }
 
     let differs = text != source;
     if differs {
@@ -315,7 +329,8 @@ pub fn run_system(command: DeclareSubcommands) -> Result<()> {
         return Ok(());
     }
     println!("Applying {}...", path.display().to_string().cyan());
-    let config = parse_system_lua(&text)?;
+    let mut config = parse_system_lua(&text)?;
+    config.run = Some(crate::cmd::system::run_options());
     match zoi_system::client::send_request(Request::ApplySystemConfig(
         Box::new(config)
     )) {
@@ -323,6 +338,18 @@ pub fn run_system(command: DeclareSubcommands) -> Result<()> {
         // then stays, and applying it again finishes the work.
         Ok(Response::Error(error)) if error.ends_with(NOTHING_CHANGED) => {
             Err(put_back(&path, &source, &anyhow!("{error}")))
+        }
+        Ok(failed)
+            if matches!(
+                &failed,
+                Response::Failed { message, .. }
+                    if message.ends_with(NOTHING_CHANGED)
+            ) =>
+        {
+            let error = crate::cmd::system::handle_response(failed)
+                .err()
+                .unwrap_or_else(|| anyhow!("{NOTHING_CHANGED}"));
+            Err(put_back(&path, &source, &error))
         }
         Ok(response) => crate::cmd::system::handle_response(response),
         Err(e) if is_unreachable(&e) => Err(put_back(&path, &source, &e)),
@@ -371,6 +398,7 @@ pub fn run_home(command: DeclareSubcommands) -> Result<()> {
     if command.is_read_only() {
         return print_config(serde_json::to_value(before)?);
     }
+    let dry_run = command.is_dry_run();
     let (changes, apply) = command.changes()?;
     for package in removals(&changes) {
         if !before.packages.iter().any(|p| same_package(p, package)) {
@@ -379,6 +407,9 @@ pub fn run_home(command: DeclareSubcommands) -> Result<()> {
     }
     let text = edit::edit(File::Home, &source, &changes)?;
     let after = parse_home_lua(&text)?;
+    if dry_run {
+        return preview_home(&before, &after);
+    }
     let differs = text != source;
     if differs {
         edit::write(&path, &text, 0o600)?;
@@ -426,6 +457,46 @@ pub fn run_home(command: DeclareSubcommands) -> Result<()> {
         );
     }
     println!("{}", "User environment applied successfully.".green());
+    Ok(())
+}
+
+/// Shows what going from `before` to `after` would do, changing nothing.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn preview_home(before: &HomeConfig, after: &HomeConfig) -> Result<()> {
+    let mut lines: Vec<String> = after
+        .packages
+        .iter()
+        .filter(|new| !before.packages.iter().any(|p| same_package(p, new)))
+        .map(|new| format!("{} install {new}", "+".green()))
+        .collect();
+    lines.extend(dropped_packages(before, after)?.iter().map(|old| {
+        format!(
+            "{} remove {}",
+            "-".red(),
+            zoi_uninstall::unversioned_manifest_source(old)
+        )
+    }));
+    if before.dotfiles != after.dotfiles {
+        lines.push(format!("{} link the dotfiles again", "~".yellow()));
+    }
+    if before.env != after.env {
+        lines.push(format!("{} set the environment again", "~".yellow()));
+    }
+    for line in &lines {
+        println!("  {line}");
+    }
+    println!(
+        "{} {}",
+        "::".bold().blue(),
+        if lines.is_empty() {
+            "There is nothing to do."
+        } else {
+            "Dry run: nothing was changed."
+        }
+    );
     Ok(())
 }
 

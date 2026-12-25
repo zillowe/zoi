@@ -443,6 +443,7 @@ pub fn apply_configuration(
         }
         let mut applied = config.clone();
         applied.allow_lockout = false;
+        applied.run = None;
         if accounts_failed {
             // Not applied, so not what the next apply compares with: a new
             // password would count as set already.

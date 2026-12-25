@@ -223,9 +223,10 @@ impl GenerationManager {
 
         // Both may hold password hashes.
         if let Some(config) = config {
-            // `--allow-lockout` is for one apply, not for a rollback to it.
+            // The options are for one apply, not for a rollback to it.
             let config = &crate::config::SystemConfig {
                 allow_lockout: false,
+                run: None,
                 ..config.clone()
             };
             zoi_core::atomic::write(

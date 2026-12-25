@@ -309,7 +309,27 @@ pub struct SystemConfig {
     /// even if nobody can administer the system afterwards. It is for one
     /// apply and never recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub allow_lockout: bool
+    pub allow_lockout: bool,
+    /// Not from the file: Zoi's own options for one apply, which the daemon
+    /// installs packages with. Never recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunOptions>
+}
+
+/// The options of the command that asks the daemon to apply a configuration.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct RunOptions {
+    /// `--offline`.
+    pub offline: bool,
+    /// The patterns of `--overwrite`.
+    pub overwrite: Vec<String>,
+    /// The IDs of `--accept-advisory`.
+    pub accept_advisories: Vec<String>,
+    /// The packages of `--choose`.
+    pub choose: Vec<String>,
+    /// `--no-recommends`.
+    pub no_recommends: bool
 }
 
 /// Parses a `system.lua` file.
@@ -576,6 +596,7 @@ pub fn parse_system_lua(content: &str) -> Result<SystemConfig> {
 
     Ok(SystemConfig {
         allow_lockout: false,
+        run: None,
         system: system_data
             .lock()
             .map_err(|_| anyhow!("system.lua configuration state is poisoned"))?

@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use zoi_core::progress::{Code, Details};
 
 use crate::config::SystemConfig;
 use crate::generation::Generation;
@@ -77,7 +78,18 @@ pub enum Response {
     /// A status line for the caller to display.
     Status(String),
     /// The request failed, with the reason.
-    Error(String)
+    Error(String),
+    /// The same, with what a program needs to know of it. Only to a client
+    /// that sent [`RunOptions`](crate::config::RunOptions): an older one
+    /// cannot read it.
+    Failed {
+        /// The reason.
+        message: String,
+        /// Its code.
+        code: Code,
+        /// The files or advisories it is about.
+        details: Details
+    }
 }
 
 /// Writes a length-prefixed, JSON-encoded message.

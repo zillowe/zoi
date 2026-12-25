@@ -1046,7 +1046,8 @@ services."sshd.service".enable), _VALUE_ JSON or else text.
 (*-* reads standard input).
 
 These change only the lines concerned, and put the file back when nothing
-could be carried out. With *--no-apply* they only change the file.
+could be carried out. With *--no-apply* they only change the file. *edit
+--dry-run* only shows what the changes would do.
 
 *system* _SUBCOMMAND_ (ZoiOS only, except *secret* and *distro*)::
   Manage the underlying ZoiOS system.

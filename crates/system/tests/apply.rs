@@ -170,6 +170,10 @@ fn records_with_password_hashes_are_private() {
     let mut config = config();
     config.source = Some("system({})".to_string());
     config.allow_lockout = true;
+    config.run = Some(zoi_system::config::RunOptions {
+        offline: true,
+        ..Default::default()
+    });
     apply_configuration(r, &config, false);
     install_system_lua(r, &config, false).expect("system.lua");
     for file in [zoi_system::apply::APPLIED_STATE, "etc/zoi/system.lua"] {
@@ -178,6 +182,7 @@ fn records_with_password_hashes_are_private() {
     }
     let recorded = read_applied_state(r).config.expect("a configuration");
     assert!(!recorded.allow_lockout, "it is for one apply");
+    assert_eq!(recorded.run, None, "it is for one apply");
 }
 
 /// Zoi before 1.40.0 let every user read them, and replacing a file keeps its

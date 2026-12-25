@@ -1006,6 +1006,7 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
                 );
                 let mut config = load_system_lua(&file)?;
                 config.allow_lockout = allow_lockout;
+                config.run = Some(run_options());
                 let response =
                     send_request(Request::ApplySystemConfig(Box::new(config)))?;
                 handle_response(response)?;
@@ -1104,6 +1105,19 @@ pub fn run(args: SystemCommand, yes: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The options this command was given, for the daemon to install packages with.
+#[cfg(unix)]
+pub(crate) fn run_options() -> zoi_system::config::RunOptions {
+    let solver = crate::pkg::install::pubgrub::solver_options();
+    zoi_system::config::RunOptions {
+        offline: zoi_core::offline::is_offline(),
+        overwrite: zoi_core::overwrite::patterns(),
+        accept_advisories: zoi_core::advisories::accepted(),
+        choose: solver.choose,
+        no_recommends: solver.no_recommends
+    }
 }
 
 /// Installs `config`'s `packages({...})` in system scope, with the options
@@ -2063,6 +2077,13 @@ pub fn handle_response(response: Response) -> Result<()> {
         Response::Success(msg) => println!("{} {}", "Success:".green(), msg),
         Response::Status(msg) => println!("Daemon status: {}", msg.cyan()),
         Response::Error(err) => return Err(anyhow!("Daemon error: {err}")),
+        Response::Failed {
+            message,
+            code,
+            details
+        } => {
+            return Err(code.mark_with(anyhow!("{message}"), details));
+        }
         Response::Generations(_) | Response::Snapshots(_) => {
             return Err(anyhow!("Unexpected response from daemon"));
         }

@@ -1193,7 +1193,7 @@ Manage a declarative user environment, `~/.config/zoi/home.lua`. Works on every 
 - `unset <key>`: Remove a setting, and apply that.
 - `edit <file|->`: Make several changes at once, from a JSON list.
 
-All but `apply` came with Zoi 1.39.0. With `--no-apply`, a change is only written to the file.
+All but `apply` came with Zoi 1.39.0. With `--no-apply`, a change is only written to the file. `edit --dry-run` shows what the changes would do, and changes nothing, not even the file (since Zoi 1.40.0).
 
 ---
 
