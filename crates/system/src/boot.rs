@@ -1417,6 +1417,10 @@ fn disable_grub_linux_script_unix(grub_d_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Where GRUB's menu can be in a system. The first one that exists is the one
+/// in use: it is written, read and has `grubenv` beside it.
+const GRUB_CONFIGS: [&str; 2] = ["/boot/grub2/grub.cfg", "/boot/grub/grub.cfg"];
+
 /// GRUB 2, driven through `grub-mkconfig`.
 ///
 /// GRUB's model is inverted from the other two: rather than per-kernel files it
@@ -1540,7 +1544,7 @@ impl Grub2 {
     /// Finds an existing GRUB installation (a `grub.cfg`) of the system
     /// under `root`.
     pub fn detect_in(root: &Path) -> Option<Self> {
-        let config_path = ["/boot/grub2/grub.cfg", "/boot/grub/grub.cfg"]
+        let config_path = GRUB_CONFIGS
             .into_iter()
             .find(|p| in_root(root, p).exists())?;
         Some(Self::for_root(root, config_path))
@@ -2828,10 +2832,16 @@ pub fn grub_oneshot_env(root: &Path) -> PathBuf {
     if let Some(env) = recorded {
         return in_root(root, &env);
     }
-    ["boot/grub2", "boot/grub"]
-        .iter()
-        .map(|dir| root.join(dir))
-        .find(|dir| dir.is_dir())
+    // Next to the menu GRUB reads; an empty directory of the other name does
+    // not count.
+    let dirs = || {
+        GRUB_CONFIGS.into_iter().filter_map(|path| {
+            in_root(root, path).parent().map(Path::to_path_buf)
+        })
+    };
+    dirs()
+        .find(|dir| dir.join("grub.cfg").exists())
+        .or_else(|| dirs().find(|dir| dir.is_dir()))
         .unwrap_or_else(|| root.join("boot/grub"))
         .join("grubenv")
 }
@@ -2871,9 +2881,11 @@ fn systemd_boot_entry(id: &str, uki: bool, images: Option<&Path>) -> String {
 /// default without a word.
 fn grub_menu_id(root: &Path, id: &str) -> Result<String> {
     let id = id.strip_suffix(".conf").unwrap_or(id);
-    let menu = ["boot/grub/grub.cfg", "boot/grub2/grub.cfg"]
-        .iter()
-        .find_map(|file| fs::read(root.join(file)).ok());
+    let menu = GRUB_CONFIGS
+        .into_iter()
+        .map(|path| in_root(root, path))
+        .find(|path| path.exists())
+        .and_then(|path| fs::read(path).ok());
     if let Some(menu) = menu
         && !String::from_utf8_lossy(&menu).contains(&format!("'{id}'"))
     {
@@ -4386,6 +4398,33 @@ make_system_path_relative_to_its_root() { echo "/@$1"; }
         let entry = "\nnext_entry=zoios-snapshots>zoios-snapshot-3\n";
         assert!(block.contains(entry), "{block}");
         assert!(boot_once(root, Some(&config), "6.13.0").is_err());
+    }
+
+    #[test]
+    fn a_one_shot_grub_entry_is_looked_up_in_the_menu_in_use() {
+        let dir = temp_dir();
+        let root = dir.path();
+        let config = crate::config::BootloaderConfig {
+            boot_type: "grub2".to_string(),
+            ..Default::default()
+        };
+        for (name, menu) in [
+            ("boot/grub", "'zoios-6.11.0'"),
+            ("boot/grub2", "'zoios-6.12.1-1'")
+        ] {
+            fs::create_dir_all(root.join(name)).expect("grub dir");
+            fs::write(root.join(name).join("grub.cfg"), menu).expect("menu");
+        }
+        // The old menu in /boot/grub is not in use.
+        boot_once(root, Some(&config), "6.12.1-1").expect("listed");
+        assert!(root.join("boot/grub2/grubenv").exists());
+        assert!(!root.join("boot/grub/grubenv").exists());
+        assert!(boot_once(root, Some(&config), "6.11.0").is_err());
+
+        // Without a menu, a directory is not GRUB's in use.
+        fs::remove_file(root.join("boot/grub2/grub.cfg")).expect("remove");
+        assert_eq!(grub_oneshot_env(root), root.join("boot/grub/grubenv"));
+        boot_once(root, Some(&config), "6.11.0").expect("listed");
     }
 
     #[test]
