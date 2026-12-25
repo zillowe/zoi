@@ -271,6 +271,19 @@ fn test_autoremove_removes_dependency_in_its_own_scope() {
     let project_pkg = manifest("auto-dep", "1.0.0", types::Scope::Project);
     stage(&project_pkg, &root);
 
+    let plan = zoi::cmd::autoremove::plan(None).expect("a plan");
+    assert_eq!(
+        plan,
+        serde_json::json!({
+            "schema": "zoi.autoremove.v1",
+            "packages": [{
+                "source": "#local@core/auto-dep",
+                "version": "1.0.0-1",
+                "scope": "user"
+            }]
+        })
+    );
+
     autoremove::run(true, false).expect("unwrap failed");
 
     assert!(

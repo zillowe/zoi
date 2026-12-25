@@ -275,6 +275,19 @@ pub enum InstallScope {
     Project
 }
 
+/// Prints `value` for a program to read.
+fn print_json(value: &serde_json::Value) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+/// What `zoi doctor --fix` does something about.
+#[derive(clap::ValueEnum, Clone, Debug, Copy, PartialEq, Eq)]
+pub enum DoctorFix {
+    /// Forget packages that others are kept for but that are not installed
+    GhostDependents
+}
+
 impl From<InstallScope> for crate::pkg::types::Scope {
     fn from(scope: InstallScope) -> Self {
         match scope {
@@ -823,7 +836,11 @@ enum Commands {
 
         /// Only remove packages installed in this scope
         #[arg(long, value_enum)]
-        scope: Option<InstallScope>
+        scope: Option<InstallScope>,
+
+        /// Print what would be removed as JSON
+        #[arg(long, requires = "dry_run")]
+        json: bool
     },
 
     /// Explains why a package is installed
@@ -1142,7 +1159,13 @@ enum Commands {
         /// Rebuild the database of installed packages and their files from
         /// the package store, instead of running the checks
         #[arg(long)]
-        rebuild_db: bool
+        rebuild_db: bool,
+        /// Print what the checks find as JSON
+        #[arg(long, conflicts_with = "rebuild_db")]
+        json: bool,
+        /// Do something about a finding, instead of running the checks
+        #[arg(long, value_enum, value_name = "FIX", conflicts_with_all = ["rebuild_db", "json"])]
+        fix: Option<DoctorFix>
     },
 
     /// Audit installed or all packages for security vulnerabilities
@@ -1237,7 +1260,10 @@ pub enum CacheCommands {
         /// Remove leftover directories of interrupted installs and old
         /// versions from the package store instead of clearing the cache
         #[arg(long)]
-        store: bool
+        store: bool,
+        /// Print what would be removed from the store as JSON
+        #[arg(long, requires_all = ["dry_run", "store"])]
+        json: bool
     },
     /// List all archives currently in the cache
     #[command(alias = "ls")]
@@ -2044,7 +2070,11 @@ fn run_command_line() -> anyhow::Result<()> {
                 }
                 Ok(())
             }
-            Commands::Autoremove { dry_run, scope } => {
+            Commands::Autoremove {
+                scope, json: true, ..
+            } => cmd::autoremove::plan(scope.map(Into::into))
+                .and_then(|plan| print_json(&plan)),
+            Commands::Autoremove { dry_run, scope, .. } => {
                 cmd::autoremove::run_scoped(
                     scope.map(Into::into),
                     cli.yes,
@@ -2178,9 +2208,13 @@ fn run_command_line() -> anyhow::Result<()> {
             }
             Commands::Cache { command } => match command {
                 CacheCommands::Add { files } => cmd::cache::add(&files),
+                CacheCommands::Clear { json: true, .. } => {
+                    cmd::cache::store_plan().and_then(|plan| print_json(&plan))
+                }
                 CacheCommands::Clear {
                     dry_run,
-                    store: true
+                    store: true,
+                    ..
                 } => cmd::cache::clear_store(dry_run),
                 CacheCommands::Clear { dry_run, .. } => {
                     cmd::cache::clear(dry_run)
@@ -2283,7 +2317,16 @@ fn run_command_line() -> anyhow::Result<()> {
             Commands::Package(args) => cmd::package::run(args),
             Commands::Pgp(args) => cmd::pgp::run(args),
             Commands::Helper(args) => cmd::helper::run(args),
-            Commands::Doctor { rebuild_db: true } => cmd::doctor::rebuild_db(),
+            Commands::Doctor {
+                rebuild_db: true, ..
+            } => cmd::doctor::rebuild_db(),
+            Commands::Doctor {
+                fix: Some(DoctorFix::GhostDependents),
+                ..
+            } => cmd::doctor::prune_dependents(),
+            Commands::Doctor { json: true, .. } => {
+                print_json(&cmd::doctor::report())
+            }
             Commands::Doctor { .. } => cmd::doctor::run(),
             Commands::Audit {
                 all,
@@ -2401,7 +2444,10 @@ fn needs_store_lock(command: &Commands) -> bool {
         | Commands::Downgrade { .. }
         | Commands::Mark { .. }
         | Commands::Unpin { .. }
-        | Commands::Doctor { rebuild_db: true }
+        | Commands::Doctor {
+            rebuild_db: true, ..
+        }
+        | Commands::Doctor { fix: Some(_), .. }
         | Commands::Cache {
             command: CacheCommands::Clear { store: true, .. }
         }
@@ -2694,6 +2740,28 @@ mod tests {
         );
     }
 
+
+    /// What removes something says so as JSON only with `--dry-run`.
+    #[test]
+    fn plans_are_json_and_change_nothing() {
+        let parses = |argv: &[&str]| Cli::try_parse_from(argv).is_ok();
+        assert!(parses(&["zoi", "autoremove", "--dry-run", "--json"]));
+        assert!(!parses(&["zoi", "autoremove", "--json"]));
+        assert!(parses(&[
+            "zoi",
+            "cache",
+            "clear",
+            "--store",
+            "--dry-run",
+            "--json"
+        ]));
+        assert!(!parses(&["zoi", "cache", "clear", "--dry-run", "--json"]));
+        assert!(!parses(&["zoi", "cache", "clear", "--store", "--json"]));
+        assert!(parses(&["zoi", "doctor", "--json"]));
+        assert!(parses(&["zoi", "doctor", "--fix", "ghost-dependents"]));
+        assert!(!parses(&["zoi", "doctor", "--json", "--rebuild-db"]));
+        assert!(!parses(&["zoi", "doctor", "--fix", "everything"]));
+    }
 
     #[test]
     fn commands_for_an_installed_package_take_its_scope() {

@@ -318,10 +318,11 @@ distribution (os-release's *VERSION_ID*, last seen in
   package is read and changed (its manifest, database record and lockfile
   entry), so packages no longer in any registry can be marked too.
 
-*autoremove* [*--dry-run*] [*--scope*=_SCOPE_]::
+*autoremove* [*--dry-run* [*--json*]] [*--scope*=_SCOPE_]::
   Remove packages that were installed as dependencies and that no package
   you installed needs any more, in every scope or only in _SCOPE_
-  (*user*, *system* or *project*).
+  (*user*, *system* or *project*). *--json* prints what *--dry-run* finds as
+  JSON.
 
 *download*, *dl* _PACKAGES_... [_OPTIONS_]::
   Download package archives or source bundles without installing them.
@@ -633,7 +634,7 @@ instead of a delta patch.
 *--tag*=_TAG_:: Upgrade to a specific release tag.
 *--branch*=_BRANCH_:: Upgrade from a release branch such as Prod or Pub.
 
-*doctor* [*--rebuild-db*]::
+*doctor* [*--json* | *--rebuild-db* | *--fix*=_FIX_]::
   Check the installation for common issues and print actionable
   suggestions. On ZoiOS, as root, this includes whether the boot menu starts
   what it lists.
@@ -642,6 +643,10 @@ instead of a delta patch.
 their files anew from the package store. A damaged one is kept as
 *local.db.old*. Run it as root for the one used for system packages.
 Nothing is changed if an installed package's manifest cannot be read.
+*--json*:: Print what the checks find as JSON, with the arguments of the
+command that does something about it where there is one.
+*--fix*=_FIX_:: Instead, do something about a finding: *ghost-dependents*
+forgets packages others are kept for but that are not installed.
 
 *audit* [_OPTIONS_]::
   Audit installed packages for known security vulnerabilities.
@@ -659,7 +664,7 @@ something could not be checked.
 *add* _FILES_...:: Add .zpa archives to the cache. *clear*, *clean*
 [*--dry-run*]:: Clear the entire cache, and the packages kept from *exec* and
 *shell -p*. *clear --store*
-[*--dry-run*]:: Remove what interrupted installs and old versions left in
+[*--dry-run* [*--json*]]:: Remove what interrupted installs and old versions left in
 the package store instead; the cache, installed packages and versions kept
 for *rollback* stay. *list*, *ls*:: List cached
 archives, and the size of the packages kept from *exec* and *shell -p*. *mirror add* _URL_, *mirror remove* _URL_, *mirror list*

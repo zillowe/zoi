@@ -819,6 +819,14 @@ fn store_cleanup_takes_only_what_no_version_uses() {
     let found = leftovers::find(Scope::User).expect("find");
     assert_eq!(found, [half.clone(), orphan.clone()]);
     assert_eq!(leftovers::size(&orphan), 5);
+    let plan = zoi::cmd::cache::store_plan().expect("a plan");
+    assert_eq!(plan.get("total"), Some(&10.into()));
+    assert_eq!(
+        plan.pointer("/leftovers/1"),
+        Some(&serde_json::json!({
+            "path": orphan, "scope": "user", "bytes": 5
+        }))
+    );
     for dir in &found {
         leftovers::remove(dir).expect("remove");
     }

@@ -309,6 +309,7 @@ Removes packages that were installed as dependencies but that no package you ins
 **Options:**
 
 - `--dry-run`: Do not actually remove packages, just show what would be done.
+- `--json`: With `--dry-run`, print one JSON document instead (since Zoi 1.40.0): `schema` is `zoi.autoremove.v1`, and each of the `packages` has its `source`, `version`, `scope` and, when it is known, its size in `bytes`.
 - `--scope <user|system|project>`: Only remove packages installed in this scope (default: every scope).
 
 ---
@@ -324,7 +325,7 @@ Manage Zoi's local package archive cache.
 - `mirror add <URL>`: Add a binary/cache mirror base URL. It must be an `http://` or `https://` URL; archives are fetched from `<URL>/<archive file>`.
 - `mirror remove <URL>`: Remove a configured binary/cache mirror.
 - `mirror list` (alias: `ls`): List configured binary/cache mirrors.
-- `clear --store`: Remove leftover directories from the package store instead of clearing the cache: versions without an install manifest, and the staging directories of interrupted installs (`.tmp-install-*`). Installed packages, versions kept for `zoi rollback` and the cache are not touched. Run it as root for the system store, where only directories unchanged for a day are removed. Add `--dry-run` to only list them. Since Zoi 1.40.0.
+- `clear --store`: Remove leftover directories from the package store instead of clearing the cache: versions without an install manifest, and the staging directories of interrupted installs (`.tmp-install-*`). Installed packages, versions kept for `zoi rollback` and the cache are not touched. Run it as root for the system store, where only directories unchanged for a day are removed. Add `--dry-run` to only list them, and `--json` to that for one JSON document: `schema` is `zoi.leftovers.v1`, each of the `leftovers` has its `path`, `scope` and `bytes`, and `total` is the sum of the bytes. Since Zoi 1.40.0.
 - `clear` (alias: `clean`): Clear the entire Zoi cache, including downloaded archives and cached package definitions, and the packages kept from `zoi exec` and `zoi shell -p`. `--dry-run` only shows what would be removed.
 
 When run as root, `list` and `clear` also cover the system-wide archive cache (`/var/cache/zoi/archives`) that `zoi system distro build` and other installs into a `--root` target use, so a failed build can be retried without downloading everything again.
@@ -1370,3 +1371,5 @@ Checks for common issues and provides actionable suggestions.
 **Options:**
 
 - `--rebuild-db`: Instead of running the checks, write the database of installed packages and their files anew from the package store (since Zoi 1.40.0). Use it when Zoi reports a damaged database, or wrong owners of files. A damaged database is kept as `local.db.old`. Each user has a database of their own; root's, which Zoi asks when it installs system packages, is rebuilt with `sudo zoi doctor --rebuild-db`. Packages of other projects stay recorded as they are, unless the database was damaged. If the manifest of an installed package cannot be read, nothing is changed: reinstall that package first.
+- `--json`: Print what the checks find as one JSON document (since Zoi 1.40.0): `schema` is `zoi.doctor.v1`, and each of the `findings` has an `id` (its kind), a `level` (`error`, `warning` or `note`), a `title` and, when there is more to say, a `detail`. One that Zoi can do something about has a `fix`: its `id`, its `scope` (`user`, or `system` when it needs root), what it does (`about`) and the arguments for `zoi` that do it (`command`). Nothing is asked or changed.
+- `--fix <FIX>`: Do something about a finding instead of running the checks (since Zoi 1.40.0). `ghost-dependents` forgets packages that others are kept for but that are not installed.

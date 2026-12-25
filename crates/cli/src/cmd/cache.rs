@@ -77,6 +77,71 @@ pub fn clear(dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// The leftover directories in the package stores this user may write to, and
+/// the scope of each.
+///
+/// # Errors
+///
+/// Returns an error if an interrupted transaction still needs them, or the
+/// store cannot be determined.
+fn leftovers() -> Result<Vec<(PathBuf, crate::pkg::types::Scope)>> {
+    use crate::pkg::types::Scope;
+    use crate::pkg::uninstall::leftovers;
+    use crate::pkg::{install, transaction, utils};
+
+    if !transaction::interrupted()?.is_empty() {
+        return Err(anyhow!(
+            "A package transaction was interrupted, and undoing it may need \
+             what it left in the store. Run `zoi transaction undo` or `zoi \
+             transaction commit` first."
+        ));
+    }
+    let mut found = Vec::new();
+    for scope in [Scope::User, Scope::System, Scope::Project] {
+        if utils::system_scope_needs_escalation(scope) {
+            continue;
+        }
+        if install::journal::is_waiting(scope) {
+            return Err(anyhow!(
+                "An install into the {scope:?} store is running or was \
+                 interrupted, and what it left there is needed to finish or \
+                 undo it. The next `zoi install` undoes an interrupted one."
+            ));
+        }
+        found.extend(
+            leftovers::find(scope)?.into_iter().map(|dir| (dir, scope))
+        );
+    }
+    Ok(found)
+}
+
+/// What [`clear_store`] would remove, as `--dry-run --json` prints it.
+///
+/// # Errors
+///
+/// Returns an error if an interrupted transaction still needs it, or the
+/// store cannot be determined.
+pub fn store_plan() -> Result<serde_json::Value> {
+    let mut total = 0;
+    let leftovers: Vec<serde_json::Value> = leftovers()?
+        .into_iter()
+        .map(|(dir, scope)| {
+            let bytes = crate::pkg::uninstall::leftovers::size(&dir);
+            total += bytes;
+            serde_json::json!({
+                "path": dir,
+                "scope": format!("{scope:?}").to_lowercase(),
+                "bytes": bytes
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "schema": "zoi.leftovers.v1",
+        "leftovers": leftovers,
+        "total": total
+    }))
+}
+
 /// Removes leftover directories from the package store: versions without an
 /// install manifest and the staging directories of interrupted installs (see
 /// `zoi_uninstall::leftovers`). Installed packages, the versions kept for
@@ -89,49 +154,29 @@ pub fn clear(dry_run: bool) -> Result<()> {
 /// Returns an error if an interrupted transaction still needs them, the
 /// store cannot be determined, or a directory cannot be removed.
 pub fn clear_store(dry_run: bool) -> Result<()> {
-    use crate::pkg::types::Scope;
     use crate::pkg::uninstall::leftovers;
-    use crate::pkg::{install, transaction, utils};
+    use crate::pkg::utils;
 
-    if !transaction::interrupted()?.is_empty() {
-        return Err(anyhow!(
-            "A package transaction was interrupted, and undoing it may need \
-             what it left in the store. Run `zoi transaction undo` or `zoi \
-             transaction commit` first."
-        ));
-    }
     let mut count = 0_usize;
     let mut bytes = 0;
     let mut failed = 0_usize;
-    for scope in [Scope::User, Scope::System, Scope::Project] {
-        if utils::system_scope_needs_escalation(scope) {
+    for (dir, _) in leftovers()? {
+        let size = leftovers::size(&dir);
+        if dry_run {
+            println!("Would remove {}", dir.display());
+        } else if let Err(e) = leftovers::remove(&dir) {
+            eprintln!(
+                "{}: Could not remove {}: {e}",
+                "Error".red().bold(),
+                dir.display()
+            );
+            failed += 1;
             continue;
+        } else {
+            println!("Removed {}", dir.display());
         }
-        if install::journal::is_waiting(scope) {
-            return Err(anyhow!(
-                "An install into the {scope:?} store is running or was \
-                 interrupted, and what it left there is needed to finish or \
-                 undo it. The next `zoi install` undoes an interrupted one."
-            ));
-        }
-        for dir in leftovers::find(scope)? {
-            let size = leftovers::size(&dir);
-            if dry_run {
-                println!("Would remove {}", dir.display());
-            } else if let Err(e) = leftovers::remove(&dir) {
-                eprintln!(
-                    "{}: Could not remove {}: {e}",
-                    "Error".red().bold(),
-                    dir.display()
-                );
-                failed += 1;
-                continue;
-            } else {
-                println!("Removed {}", dir.display());
-            }
-            count += 1;
-            bytes += size;
-        }
+        count += 1;
+        bytes += size;
     }
     if failed > 0 {
         return Err(anyhow!(
