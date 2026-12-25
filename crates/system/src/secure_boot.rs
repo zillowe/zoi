@@ -494,8 +494,9 @@ pub fn sign_file(
         let _ = fs::remove_file(&partial);
         bail!("{program} could not sign {}", input.display());
     }
-    fs::rename(&partial, output)
-        .with_context(|| format!("installing {}", output.display()))
+    crate::kernel::place_file(&partial, output).inspect_err(|_| {
+        let _ = fs::remove_file(&partial);
+    })
 }
 
 /// The certificate table (its offset and size) of a PE image, from its
@@ -580,7 +581,7 @@ pub fn file_signature(path: &Path) -> Signature {
 }
 
 /// Whether the file at `path` contains `needle`.
-fn file_contains(path: &Path, needle: &[u8]) -> bool {
+pub(crate) fn file_contains(path: &Path, needle: &[u8]) -> bool {
     fs::read(path).is_ok_and(|bytes| {
         !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle)
     })
@@ -628,7 +629,10 @@ pub struct SignTarget {
     /// Where the signed file goes.
     pub output: PathBuf,
     /// What it is, for people.
-    pub what: String
+    pub what: String,
+    /// The packaged file `source` is a copy of, when it is one: it is signed
+    /// again from it when Zoi signed `source` with an older key.
+    pub pristine: Option<PathBuf>
 }
 
 impl SignTarget {
@@ -637,8 +641,15 @@ impl SignTarget {
         Self {
             output: path.clone(),
             source: path,
-            what: what.to_string()
+            what: what.to_string(),
+            pristine: None
         }
+    }
+
+    /// The same target, as a copy of the packaged file `pristine`.
+    fn copied_from(mut self, pristine: PathBuf) -> Self {
+        self.pristine = Some(pristine);
+        self
     }
 
     /// `path` signed into `<path>.signed`, which its tools prefer.
@@ -648,7 +659,8 @@ impl SignTarget {
         Self {
             source: path,
             output: output.into(),
-            what: what.to_string()
+            what: what.to_string(),
+            pristine: None
         }
     }
 }
@@ -708,19 +720,33 @@ pub fn signing_plan(
                 if let Some(esp) = esp {
                     let installed = esp.join("EFI/systemd").join(&name);
                     if installed.is_file() {
-                        plan.push(SignTarget::in_place(
-                            installed,
-                            "systemd-boot on the ESP"
-                        ));
+                        plan.push(
+                            SignTarget::in_place(
+                                installed,
+                                "systemd-boot on the ESP"
+                            )
+                            .copied_from(in_root(SYSTEMD_BOOT_DIR).join(&name))
+                        );
                     }
                 }
             }
             if let Some(esp) = esp {
                 for path in fallback_loaders(esp, b"systemd-boot") {
-                    plan.push(SignTarget::in_place(
-                        path,
-                        "systemd-boot (default loader path)"
-                    ));
+                    // BOOTX64.EFI is systemd-bootx64.efi.
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    plan.push(
+                        SignTarget::in_place(
+                            path,
+                            "systemd-boot (default loader path)"
+                        )
+                        .copied_from(
+                            in_root(SYSTEMD_BOOT_DIR)
+                                .join(format!("systemd-{name}"))
+                        )
+                    );
                 }
             }
         }
@@ -744,6 +770,68 @@ pub struct SignReport {
     pub kept: Vec<String>,
     /// Files that could not be signed, with the reason.
     pub errors: Vec<String>
+}
+
+/// Where Zoi records what it signed, inside the system: a line per file,
+/// its BLAKE2B hash and that of the certificate. The hash rather than the
+/// path, as `bootctl` copies signed files to the ESP.
+const SIGNED_RECORD: &str = "/var/lib/zoi/secure-boot/signed";
+
+/// The files [`SIGNED_RECORD`] remembers: a few per update.
+const SIGNED_RECORD_LINES: usize = 200;
+
+/// Whose signature a signed file carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signer {
+    /// Zoi's, with the certificate used now.
+    Current,
+    /// Zoi's, with another certificate: the owner made new keys.
+    Older,
+    /// Not known to be Zoi's: its vendor's, say.
+    Unknown
+}
+
+/// The hash of the certificate of `key` in the system under `root`.
+fn certificate_hash(root: &Path, key: &SigningKey) -> Result<String> {
+    blake2b_hex(&root.join(key.cert.strip_prefix("/").unwrap_or(&key.cert)))
+}
+
+/// Who signed `file`, with `key` the one used now.
+fn signer_of(root: &Path, key: &SigningKey, file: &Path) -> Signer {
+    let record = root.join(SIGNED_RECORD.trim_start_matches('/'));
+    let (Ok(record), Ok(hash), Ok(certificate)) = (
+        fs::read_to_string(record),
+        blake2b_hex(file),
+        certificate_hash(root, key)
+    ) else {
+        return Signer::Unknown;
+    };
+    record
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(signed, _)| *signed == hash)
+        .map_or(Signer::Unknown, |(_, with)| {
+            if with == certificate {
+                Signer::Current
+            } else {
+                Signer::Older
+            }
+        })
+}
+
+/// Records that Zoi signed `file` with `key`.
+fn record_signed(root: &Path, key: &SigningKey, file: &Path) -> Result<()> {
+    let path = root.join(SIGNED_RECORD.trim_start_matches('/'));
+    let line =
+        format!("{} {}", blake2b_hex(file)?, certificate_hash(root, key)?);
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<&str> =
+        existing.lines().filter(|l| *l != line).collect();
+    lines.push(&line);
+    let start = lines.len().saturating_sub(SIGNED_RECORD_LINES);
+    let kept: Vec<&str> = lines.into_iter().skip(start).collect();
+    zoi_core::atomic::write(&path, kept.join("\n") + "\n", 0o644)
 }
 
 /// Whether `output` is a signed copy of `source` made after it was put in
@@ -778,7 +866,7 @@ fn placed(path: &Path) -> Option<SystemTime> {
 
 /// Signs `targets` in the system under `root` with `key`. A source already
 /// signed (in place, or by its vendor) and an up-to-date signed copy are
-/// left as they are.
+/// left as they are, unless Zoi signed them with another key.
 #[must_use]
 pub fn sign_targets(
     root: &Path,
@@ -788,14 +876,26 @@ pub fn sign_targets(
     let mut report = SignReport::default();
     for target in targets {
         let shown = guest_path(root, &target.output).display().to_string();
-        match file_signature(&target.source) {
+        let older = || signer_of(root, key, &target.output) == Signer::Older;
+        let mut source = &target.source;
+        match file_signature(source) {
             Signature::Signed => {
-                report.kept.push(format!(
-                    "{} ({}): already signed",
-                    guest_path(root, &target.source).display(),
-                    target.what
-                ));
-                continue;
+                // The packaged file it was copied from has no signature yet.
+                let pristine = target.pristine.as_ref().filter(|pristine| {
+                    target.source == target.output
+                        && file_signature(pristine) == Signature::Unsigned
+                        && older()
+                });
+                if let Some(pristine) = pristine {
+                    source = pristine;
+                } else {
+                    report.kept.push(format!(
+                        "{} ({}): already signed",
+                        guest_path(root, &target.source).display(),
+                        target.what
+                    ));
+                    continue;
+                }
             }
             Signature::Missing | Signature::NotPe => {
                 report.errors.push(format!(
@@ -809,13 +909,16 @@ pub fn sign_targets(
         }
         if target.source != target.output
             && up_to_date(&target.source, &target.output)
+            && !older()
         {
             report
                 .kept
                 .push(format!("{shown} ({}): up to date", target.what));
             continue;
         }
-        match sign_file(root, key, &target.source, &target.output) {
+        let signed = sign_file(root, key, source, &target.output)
+            .and_then(|()| record_signed(root, key, &target.output));
+        match signed {
             Ok(()) => report.signed.push(shown),
             Err(e) => report
                 .errors
@@ -858,80 +961,208 @@ pub fn limine_binaries(esp: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The BLAKE2B-512 hash of `data`, as [`blake2b_hex`].
+fn blake2b_hex_of(data: &[u8]) -> String {
+    use blake2::Digest as _;
+
+    hex::encode(blake2::Blake2b512::digest(data))
+}
+
 /// Makes Limine refuse any `limine.conf` but `config` (a host path under
 /// `root`), and signs it: each of its executables on the ESP at `esp` is
 /// copied again from the limine package, given the configuration's hash
 /// (`limine enroll-config`) and signed with `key`. One already holding
-/// that hash and a signature, of the same Limine, is left alone. Returns what
-/// was signed.
+/// that hash and a signature with that key, of the same Limine, is left
+/// alone. Returns what was signed.
 ///
 /// # Errors
 ///
 /// Returns an error if a step fails: the executable is then the one
-/// before (still enrolled with the older configuration).
+/// before.
 pub fn enroll_limine(
     root: &Path,
     key: &SigningKey,
     config: &Path,
     esp: &Path
 ) -> Result<Vec<String>> {
-    let binaries = limine_binaries(esp);
-    if binaries.is_empty() {
+    if limine_binaries(esp).is_empty() {
         // Limine booting from BIOS: no firmware verifies it.
         return Ok(Vec::new());
     }
-    let hash = blake2b_hex(config)?;
-    let share = root.join(LIMINE_SHARE_DIR.trim_start_matches('/'));
+    let text = fs::read_to_string(config)
+        .with_context(|| format!("reading {}", config.display()))?;
+    let staged = StagedLimine::prepare(root, key, &text, esp)?;
+    let signed = staged
+        .files
+        .iter()
+        .map(|file| guest_path(root, &file.binary).display().to_string())
+        .collect();
+    staged.commit(config, &text)?;
+    Ok(signed)
+}
+
+/// Limine's executables for a new `limine.conf`, enrolled and signed beside
+/// those in use: both sides are ready before either is replaced, as Limine
+/// stops at a configuration that is not the enrolled one. They are deleted
+/// when they are not used.
+#[derive(Debug)]
+pub(crate) struct StagedLimine {
+    /// The root of the system.
+    root: PathBuf,
+    /// The key they are signed with.
+    key: SigningKey,
+    /// The executables to replace.
+    files: Vec<StagedFile>
+}
+
+/// An executable of [`StagedLimine`].
+#[derive(Debug)]
+struct StagedFile {
+    /// The one in use.
+    binary: PathBuf,
+    /// The enrolled and signed one beside it.
+    ready: PathBuf,
+    /// The packaged file it is made from.
+    pristine: PathBuf
+}
+
+impl StagedLimine {
+    /// Makes the executables for the configuration `text` of the Limine on
+    /// the ESP at `esp`, signed with `key`. Those that are for it already
+    /// are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if one cannot be made; nothing has changed then.
+    pub(crate) fn prepare(
+        root: &Path,
+        key: &SigningKey,
+        text: &str,
+        esp: &Path
+    ) -> Result<Self> {
+        let mut staged = Self {
+            root: root.to_path_buf(),
+            key: key.clone(),
+            files: Vec::new()
+        };
+        let hash = blake2b_hex_of(text.as_bytes());
+        let share = root.join(LIMINE_SHARE_DIR.trim_start_matches('/'));
+        for binary in limine_binaries(esp) {
+            let name = binary
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_uppercase())
+                .unwrap_or_default();
+            let pristine = share.join(&name);
+            if file_signature(&binary) == Signature::Signed
+                && file_contains(&binary, hash.as_bytes())
+                && signer_of(root, key, &binary) != Signer::Older
+                && (!pristine.is_file()
+                    || crate::limine::is_current(root, &pristine))
+            {
+                continue;
+            }
+            if !pristine.is_file() {
+                bail!(
+                    "{} is missing: reinstall the limine package",
+                    guest_path(root, &pristine).display()
+                );
+            }
+            let beside = |suffix: &str| {
+                let mut path = binary.as_os_str().to_owned();
+                path.push(suffix);
+                PathBuf::from(path)
+            };
+            let enrolled = beside(".zoi-enrolled");
+            let ready = beside(".zoi-signed");
+            let made = enroll_config(root, &pristine, &enrolled, &hash)
+                .and_then(|()| sign_file(root, key, &enrolled, &ready));
+            let _ = fs::remove_file(&enrolled);
+            made.with_context(|| {
+                format!("enrolling limine.conf into {}", binary.display())
+            })?;
+            staged.files.push(StagedFile {
+                binary,
+                ready,
+                pristine
+            });
+        }
+        Ok(staged)
+    }
+
+    /// Writes the configuration `text` to `config` and puts the executables
+    /// for it in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a file cannot be replaced. The configuration is
+    /// the one before when no executable for the new one is in place.
+    pub(crate) fn commit(self, config: &Path, text: &str) -> Result<()> {
+        let before = fs::read(config).ok();
+        let changed = before.as_deref() != Some(text.as_bytes());
+        if changed {
+            zoi_core::atomic::write(config, text, 0o644)?;
+        }
+        let mut placed = false;
+        for file in &self.files {
+            if let Err(e) = crate::kernel::place_file(&file.ready, &file.binary)
+            {
+                if changed && !placed {
+                    let restored = match &before {
+                        Some(old) => {
+                            zoi_core::atomic::write(config, old, 0o644)
+                        }
+                        None => fs::remove_file(config).map_err(Into::into)
+                    };
+                    restored.with_context(|| {
+                        format!(
+                            "{e:#}, and {} could not be put back: Limine will \
+                             refuse it. Free space there and run 'sudo zoi \
+                             system boot regenerate' before the next boot",
+                            config.display()
+                        )
+                    })?;
+                }
+                return Err(e);
+            }
+            placed = true;
+            crate::limine::record_current(&self.root, &file.pristine)?;
+            record_signed(&self.root, &self.key, &file.binary)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedLimine {
+    fn drop(&mut self) {
+        // Those put in place are no longer there.
+        for file in &self.files {
+            let _ = fs::remove_file(&file.ready);
+        }
+    }
+}
+
+/// Copies Limine's packaged executable `pristine` to `output` (host paths
+/// under `root`) and gives it the `hash` of the configuration it accepts.
+fn enroll_config(
+    root: &Path,
+    pristine: &Path,
+    output: &Path,
+    hash: &str
+) -> Result<()> {
     let limine = program_path(root, "limine").ok_or_else(|| {
         anyhow!("the limine program is not installed in {}", root.display())
     })?;
-    let mut signed = Vec::new();
-    for binary in binaries {
-        let name = binary
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_uppercase())
-            .unwrap_or_default();
-        let pristine = share.join(&name);
-        if file_signature(&binary) == Signature::Signed
-            && file_contains(&binary, hash.as_bytes())
-            && (!pristine.is_file()
-                || crate::limine::is_current(root, &pristine))
-        {
-            continue;
-        }
-        if !pristine.is_file() {
-            bail!(
-                "{} is missing: reinstall the limine package",
-                guest_path(root, &pristine).display()
-            );
-        }
-        let mut staged = binary.as_os_str().to_owned();
-        staged.push(".zoi-enrolled");
-        let staged = PathBuf::from(staged);
-        fs::copy(&pristine, &staged)
-            .with_context(|| format!("copying {}", pristine.display()))?;
-        let mut command = Command::new(&limine);
-        command
-            .arg("enroll-config")
-            .arg(guest_path(root, &staged))
-            .arg(&hash);
-        let enrolled = crate::kernel::run_in_root(root, &mut command)
-            .and_then(|ok| {
-                if ok {
-                    Ok(())
-                } else {
-                    Err(anyhow!("limine enroll-config failed"))
-                }
-            })
-            .and_then(|()| sign_file(root, key, &staged, &binary));
-        let _ = fs::remove_file(&staged);
-        enrolled.with_context(|| {
-            format!("enrolling {} into {}", config.display(), binary.display())
-        })?;
-        crate::limine::record_current(root, &pristine)?;
-        signed.push(guest_path(root, &binary).display().to_string());
+    fs::copy(pristine, output)
+        .with_context(|| format!("copying {}", pristine.display()))?;
+    let mut command = Command::new(limine);
+    command
+        .arg("enroll-config")
+        .arg(guest_path(root, output))
+        .arg(hash);
+    if !crate::kernel::run_in_root(root, &mut command)? {
+        bail!("limine enroll-config failed");
     }
-    Ok(signed)
+    Ok(())
 }
 
 /// The modules in GRUB's signed image: finding the ESP and chainloading
@@ -942,8 +1173,23 @@ pub const GRUB_MODULES: &str = "part_gpt part_msdos fat search search_fs_file \
                                 font gfxterm efifwsetup";
 
 /// Where the configuration built into GRUB's image is kept, inside the
-/// system, to tell whether the image is current.
+/// system.
 pub const GRUB_EMBEDDED_CONFIG: &str = "/var/lib/zoi/secure-boot/grub.cfg";
+
+/// What GRUB's signed images were built from and where they are, inside the
+/// system, to tell whether they are current ([`grub_record`]).
+const GRUB_RECORD: &str = "/var/lib/zoi/secure-boot/grub-images";
+
+/// Before the path of an image in [`GRUB_RECORD`].
+const GRUB_RECORD_IMAGE: &str = "image ";
+
+/// The GRUB modules the image is built from, inside the system.
+const GRUB_PLATFORM_DIR: &str = "/usr/lib/grub/x86_64-efi";
+
+/// The first line of the configuration in GRUB's signed image, by which one
+/// Zoi built is recognized.
+const GRUB_CONFIG_TITLE: &str =
+    "# Built into GRUB's signed EFI image by Zoi; changes are lost.";
 
 /// A menu entry of GRUB's signed image: its title, and the unified kernel
 /// image it chainloads (its path on the ESP, e.g.
@@ -965,9 +1211,9 @@ pub fn grub_config(entries: &[GrubImageEntry], timeout: u32) -> String {
     use std::fmt::Write as _;
 
     let mut config = format!(
-        "# Built into GRUB's signed EFI image by Zoi; changes are lost.\nset \
-         timeout={timeout}\nset default=0\n# No password is set: the editor \
-         and the shell are locked.\nset superusers=\"zoi\"\n"
+        "{GRUB_CONFIG_TITLE}\nset timeout={timeout}\nset default=0\n# No \
+         password is set: the editor and the shell are locked.\nset \
+         superusers=\"zoi\"\n"
     );
     for entry in entries {
         let quote = |text: &str| text.replace('\'', "");
@@ -1003,50 +1249,133 @@ pub fn grub_mkstandalone_args(config: &Path, output: &Path) -> Vec<String> {
     ]
 }
 
-/// GRUB's EFI images on the ESP mounted at `esp` (a host path):
-/// `EFI/<id>/grub<arch>.efi`, and a default-path loader that is GRUB's.
+/// GRUB's EFI images of the system under `root` on the ESP mounted at `esp`
+/// (a host path): those [`build_grub`] built, else `EFI/<ID>/grub<arch>.efi`
+/// (`ID` from its os-release) and a default-path loader with Zoi's menu.
+/// Another system's GRUB on the same ESP is not among them.
 #[must_use]
-pub fn grub_images(esp: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = fs::read_dir(esp.join("EFI"))
+pub fn grub_images(root: &Path, esp: &Path) -> Vec<PathBuf> {
+    let recorded: Vec<PathBuf> =
+        fs::read_to_string(root.join(GRUB_RECORD.trim_start_matches('/')))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix(GRUB_RECORD_IMAGE))
+            .map(|image| root.join(image.trim_start_matches('/')))
+            .filter(|image| image.starts_with(esp) && image.is_file())
+            .collect();
+    if !recorded.is_empty() {
+        return recorded;
+    }
+    let id = zoi_core::utils::os_release_in(root)
+        .and_then(|mut fields| fields.remove("ID"))
+        .filter(|id| !id.is_empty() && !id.contains(['/', '\\']));
+    let mut images = id
+        .map(|id| efi_files(&esp.join("EFI").join(id), "grub"))
+        .unwrap_or_default();
+    images.extend(fallback_loaders(esp, GRUB_CONFIG_TITLE.as_bytes()));
+    if images.is_empty() && !has_grub_directory(esp) {
+        // Installed for removable media, before it was signed. With another
+        // system's GRUB on the ESP it could be that one's.
+        images = fallback_loaders(esp, b"GRUB");
+    }
+    images
+}
+
+/// Tells the system under `to` which GRUB images the one under `from` built
+/// on the EFI partition they share, but not from what: the next
+/// [`build_grub`] in `to` builds them again.
+///
+/// # Errors
+///
+/// Returns an error if the record in `to` cannot be written.
+pub(crate) fn share_grub_images(from: &Path, to: &Path) -> Result<()> {
+    let record = |root: &Path| root.join(GRUB_RECORD.trim_start_matches('/'));
+    let images: String = fs::read_to_string(record(from))
+        .unwrap_or_default()
+        .split_inclusive('\n')
+        .filter(|line| line.starts_with(GRUB_RECORD_IMAGE))
+        .collect();
+    let target = record(to);
+    if images.is_empty() && !target.exists() {
+        return Ok(());
+    }
+    zoi_core::atomic::write(&target, images, 0o644)
+}
+
+/// Whether a directory of the ESP but the default loader's has a GRUB.
+fn has_grub_directory(esp: &Path) -> bool {
+    fs::read_dir(esp.join("EFI"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| !entry.file_name().eq_ignore_ascii_case("BOOT"))
+        .any(|entry| !efi_files(&entry.path(), "grub").is_empty())
+}
+
+/// What the images `outputs` are built from: the menu `config`, the
+/// certificate of `key` and GRUB's own modules, and where they are.
+fn grub_record(
+    root: &Path,
+    key: &SigningKey,
+    outputs: &[PathBuf],
+    config: &str
+) -> Result<String> {
+    use blake2::Digest as _;
+
+    let dir = root.join(GRUB_PLATFORM_DIR.trim_start_matches('/'));
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_dir()
-                && !path
-                    .file_name()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("BOOT"))
+            path.extension().is_some_and(|e| e == "mod" || e == "img")
         })
         .collect();
-    dirs.sort();
-    let mut images: Vec<PathBuf> =
-        dirs.iter().flat_map(|dir| efi_files(dir, "grub")).collect();
-    images.extend(fallback_loaders(esp, b"GRUB"));
-    images
+    files.sort();
+    let mut modules = blake2::Blake2b512::new();
+    for file in &files {
+        modules.update(blake2b_hex(file)?.as_bytes());
+    }
+    let mut record = format!(
+        "menu {}\ncertificate {}\nmodules {}\n",
+        blake2b_hex_of(config.as_bytes()),
+        certificate_hash(root, key)?,
+        hex::encode(modules.finalize())
+    );
+    for output in outputs {
+        record.push_str(GRUB_RECORD_IMAGE);
+        record.push_str(&guest_path(root, output).display().to_string());
+        record.push('\n');
+    }
+    Ok(record)
 }
 
 /// Builds GRUB's signed image with `config` ([`grub_config`]) into each of
 /// `outputs` (host paths under `root`) and signs it with `key`. Images
-/// already built from the same configuration and signed are left alone.
+/// already built from the same configuration, GRUB and key are left alone.
 /// Returns what was built.
 ///
 /// # Errors
 ///
 /// Returns an error if `grub-mkstandalone` or signing fails; the image
-/// before stays.
+/// before stays, and is built again the next time.
 pub fn build_grub(
     root: &Path,
     key: &SigningKey,
     outputs: &[PathBuf],
     config: &str
 ) -> Result<Vec<String>> {
-    let kept = root.join(GRUB_EMBEDDED_CONFIG.trim_start_matches('/'));
-    let current = fs::read_to_string(&kept).is_ok_and(|c| c == config)
+    if outputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let record_path = root.join(GRUB_RECORD.trim_start_matches('/'));
+    let record = grub_record(root, key, outputs, config)?;
+    let current = fs::read_to_string(&record_path).is_ok_and(|r| r == record)
         && outputs
             .iter()
             .all(|o| file_signature(o) == Signature::Signed);
-    if current || outputs.is_empty() {
+    if current {
         return Ok(Vec::new());
     }
     let program = program_path(root, "grub-mkstandalone").ok_or_else(|| {
@@ -1055,11 +1384,8 @@ pub fn build_grub(
             root.display()
         )
     })?;
-    if let Some(parent) = kept.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&kept, config)
-        .with_context(|| format!("writing {}", kept.display()))?;
+    let kept = root.join(GRUB_EMBEDDED_CONFIG.trim_start_matches('/'));
+    zoi_core::atomic::write(&kept, config, 0o644)?;
     let mut built = Vec::new();
     for output in outputs {
         if let Some(parent) = output.parent() {
@@ -1084,12 +1410,12 @@ pub fn build_grub(
             .and_then(|()| sign_file(root, key, &staged, output));
         let _ = fs::remove_file(&staged);
         if let Err(e) = result {
-            // Built again next time.
-            let _ = fs::remove_file(&kept);
             return Err(e.context(format!("building {}", output.display())));
         }
         built.push(guest_path(root, output).display().to_string());
     }
+    // Only now: a build that was interrupted is not current.
+    zoi_core::atomic::write(&record_path, record, 0o644)?;
     Ok(built)
 }
 
@@ -1109,15 +1435,20 @@ pub fn esp_dir(root: &Path, efi_dir: Option<&str>) -> Option<PathBuf> {
 }
 
 /// Whether a transaction that changed `modified_files` replaced a boot
-/// binary that is signed: systemd-boot, fwupd's EFI application or
-/// Limine's executables.
+/// binary that is signed: systemd-boot, fwupd's EFI application, Limine's
+/// executables or what GRUB's image is built from.
 #[must_use]
 pub fn transaction_touched_boot_binaries(modified_files: &[String]) -> bool {
     modified_files.iter().any(|file| {
         let file = file.replace("${usrroot}", "");
-        [SYSTEMD_BOOT_DIR, FWUPD_EFI_DIR, LIMINE_SHARE_DIR]
-            .iter()
-            .any(|dir| file.contains(&format!("{dir}/")))
+        [
+            SYSTEMD_BOOT_DIR,
+            FWUPD_EFI_DIR,
+            LIMINE_SHARE_DIR,
+            GRUB_PLATFORM_DIR
+        ]
+        .iter()
+        .any(|dir| file.contains(&format!("{dir}/")))
     })
 }
 
@@ -1159,7 +1490,7 @@ pub fn boot_files(
                 }
             }
             Loader::Grub => {
-                for image in grub_images(esp) {
+                for image in grub_images(root, esp) {
                     files.push(status(&image, "GRUB"));
                 }
             }
@@ -1175,7 +1506,7 @@ pub fn boot_files(
     files
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1421,7 +1752,9 @@ mod tests {
         put("usr/lib/systemd/boot/efi/linuxx64.efi.stub", b"MZ");
         put("boot/EFI/systemd/systemd-bootx64.efi", sd);
         put("boot/EFI/BOOT/BOOTX64.EFI", sd);
+        put("etc/os-release", b"ID=parlex\n");
         put("boot/EFI/parlex/grubx64.efi", b"MZ GNU GRUB");
+        put("boot/EFI/ubuntu/grubx64.efi", b"MZ GNU GRUB");
         put("boot/EFI/Microsoft/Boot/bootmgfw.efi", b"MZ");
         put("boot/EFI/limine/BOOTX64.EFI", b"MZ Limine");
         put("usr/lib/fwupd/efi/fwupdx64.efi", b"MZ");
@@ -1466,7 +1799,8 @@ mod tests {
             outputs(Loader::Grub),
             ["usr/lib/fwupd/efi/fwupdx64.efi.signed <-"]
         );
-        assert_eq!(grub_images(&esp), [esp.join("EFI/parlex/grubx64.efi")]);
+        let own = [esp.join("EFI/parlex/grubx64.efi")];
+        assert_eq!(grub_images(root.path(), &esp), own);
         assert_eq!(
             outputs(Loader::Limine),
             ["usr/lib/fwupd/efi/fwupdx64.efi.signed <-"]
@@ -1497,6 +1831,101 @@ mod tests {
         assert_eq!(report.signed, Vec::<String>::new());
         assert_eq!(report.kept.len(), 1, "{report:?}");
         assert_eq!(report.errors.len(), 1, "{report:?}");
+    }
+
+    #[test]
+    fn grubs_images_are_those_built_before() {
+        let root = boot_root();
+        let esp = root.path().join("boot");
+        let removable = esp.join("EFI/BOOT/BOOTX64.EFI");
+        let record = root.path().join(GRUB_RECORD.trim_start_matches('/'));
+        zoi_core::atomic::write(
+            &record,
+            "menu x\nimage /boot/EFI/BOOT/BOOTX64.EFI\n",
+            0o644
+        )
+        .expect("record");
+        assert_eq!(
+            grub_images(root.path(), &esp),
+            std::slice::from_ref(&removable)
+        );
+
+        // Without a record or a directory of its own, a default loader that
+        // may be Ubuntu's is left alone, one with Zoi's menu is not.
+        fs::remove_file(&record).expect("remove");
+        fs::remove_dir_all(esp.join("EFI/parlex")).expect("remove");
+        fs::write(&removable, b"MZ GNU GRUB").expect("write");
+        assert_eq!(grub_images(root.path(), &esp), Vec::<PathBuf>::new());
+        fs::write(&removable, grub_config(&[], 3)).expect("write");
+        assert_eq!(grub_images(root.path(), &esp), [removable]);
+    }
+
+    /// A key in `root` whose certificate is `text`.
+    fn key_in(root: &Path, text: &str) -> SigningKey {
+        let dir = root.join("keys");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("db.pem"), text).expect("write");
+        SigningKey {
+            key: "/keys/db.key".into(),
+            cert: "/keys/db.pem".into()
+        }
+    }
+
+    #[test]
+    fn files_signed_with_an_older_key_are_told() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let file = root.path().join("loader.efi");
+        fs::write(&file, pe((1024, 16))).expect("write");
+        let key = key_in(root.path(), "first");
+        // Its vendor's, for all that is known.
+        assert_eq!(signer_of(root.path(), &key, &file), Signer::Unknown);
+        record_signed(root.path(), &key, &file).expect("record");
+        assert_eq!(signer_of(root.path(), &key, &file), Signer::Current);
+        // A copy is known, too.
+        let copy = root.path().join("copy.efi");
+        fs::copy(&file, &copy).expect("copy");
+        assert_eq!(signer_of(root.path(), &key, &copy), Signer::Current);
+        let key = key_in(root.path(), "second");
+        assert_eq!(signer_of(root.path(), &key, &file), Signer::Older);
+
+        // It is signed again from the packaged file: not possible here, as
+        // there is no signing tool, but no longer taken as done.
+        let pristine = root.path().join("pristine.efi");
+        fs::write(&pristine, pe((0, 0))).expect("write");
+        let target = SignTarget::in_place(file, "loader").copied_from(pristine);
+        let report = sign_targets(root.path(), &key, &[target]);
+        assert!(report.kept.is_empty(), "{report:?}");
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+    }
+
+    #[test]
+    fn grubs_image_is_built_again_when_its_parts_change() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let modules =
+            root.path().join(GRUB_PLATFORM_DIR.trim_start_matches('/'));
+        fs::create_dir_all(&modules).expect("mkdir");
+        fs::write(modules.join("chain.mod"), "2.12").expect("write");
+        let image = root.path().join("grubx64.efi");
+        fs::write(&image, pe((1024, 16))).expect("write");
+        let outputs = [image];
+        let key = key_in(root.path(), "first");
+        let record =
+            grub_record(root.path(), &key, &outputs, "menu").expect("record");
+        let path = root.path().join(GRUB_RECORD.trim_start_matches('/'));
+        zoi_core::atomic::write(&path, &record, 0o644).expect("write");
+        let build = |key: &SigningKey, menu: &str| {
+            build_grub(root.path(), key, &outputs, menu)
+        };
+        assert_eq!(build(&key, "menu").expect("ok"), Vec::<String>::new());
+        // There is no grub-mkstandalone to build it with.
+        assert!(build(&key, "other").is_err());
+        fs::write(modules.join("chain.mod"), "2.12-2").expect("write");
+        assert!(build(&key, "menu").is_err());
+        fs::write(modules.join("chain.mod"), "2.12").expect("write");
+        let key = key_in(root.path(), "second");
+        assert!(build(&key, "menu").is_err());
+        // The record is that of the image there.
+        assert_eq!(fs::read_to_string(&path).expect("read"), record);
     }
 
     #[test]
@@ -1554,6 +1983,9 @@ mod tests {
             .to_string()]));
         assert!(transaction_touched_boot_binaries(&["/usr/share/limine/\
                                                      BOOTX64.EFI"
+            .to_string()]));
+        assert!(transaction_touched_boot_binaries(&["/usr/lib/grub/\
+                                                     x86_64-efi/chain.mod"
             .to_string()]));
         assert!(!transaction_touched_boot_binaries(&["/usr/lib/systemd/\
                                                       systemd"

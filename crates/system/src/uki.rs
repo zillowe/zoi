@@ -89,7 +89,9 @@ pub fn ukify_args(
 
 /// Builds the image of each of `kernels` (with `cmdline`) into `dir` (a
 /// host path under `root`), replacing older ones, signed with `signing`
-/// (paths inside the system) when given. Returns the versions built.
+/// (paths inside the system) when given. An image made from the same files
+/// with the same command line and key is kept. Returns the versions there is
+/// an image of.
 ///
 /// With `tries` (systemd-boot's boot counting) a new or changed image is
 /// named `zoios-<version>+<tries>.efi`; an image identical to the one
@@ -132,6 +134,22 @@ pub fn build_ukis(
             &guest_path(root, &partial),
             signing
         );
+        let inputs = crate::unchanged::image_inputs(
+            root,
+            &kernel.image,
+            initrd,
+            &args,
+            signing
+        );
+        if image_is_current(root, dir, &kernel.version, inputs.as_deref()) {
+            println!(
+                "{} The unified kernel image of {} is up to date",
+                "::".bold().blue(),
+                kernel.version
+            );
+            built.push(kernel.version.clone());
+            continue;
+        }
         println!(
             "{} Building the unified kernel image of {}...",
             "::".bold().blue(),
@@ -143,20 +161,48 @@ pub fn build_ukis(
             let _ = fs::remove_file(&partial);
             bail!("ukify failed for kernel {}", kernel.version);
         }
-        install_image(dir, &partial, &kernel.version, tries)?;
+        let image = install_image(dir, &partial, &kernel.version, tries)?;
+        crate::unchanged::record(
+            root,
+            crate::unchanged::IMAGES,
+            &kernel.version,
+            inputs.as_deref(),
+            &image
+        );
         built.push(kernel.version.clone());
     }
     Ok(built)
 }
 
+/// Whether `dir` has one image of `version`, and it is made from `inputs`.
+fn image_is_current(
+    root: &Path,
+    dir: &Path,
+    version: &str,
+    inputs: Option<&str>
+) -> bool {
+    let stem = format!("{UKI_PREFIX}{version}");
+    let images = crate::boot::counted_files(dir, &stem, "efi");
+    let [image] = images.as_slice() else {
+        return false;
+    };
+    crate::unchanged::is_current(
+        root,
+        crate::unchanged::IMAGES,
+        version,
+        inputs,
+        image
+    )
+}
+
 /// Puts the image of `version` just built at `partial` in place in `dir`:
-/// see [`build_ukis`].
+/// see [`build_ukis`]. Returns where it is.
 fn install_image(
     dir: &Path,
     partial: &Path,
     version: &str,
     tries: Option<u32>
-) -> Result<()> {
+) -> Result<PathBuf> {
     let stem = format!("{UKI_PREFIX}{version}");
     let existing = crate::boot::counted_files(dir, &stem, "efi");
     let built = fs::read(partial)
@@ -172,15 +218,45 @@ fn install_image(
         for other in existing.iter().filter(|p| p != &keep) {
             remove(other)?;
         }
-        return remove(partial);
+        remove(partial)?;
+        return Ok(keep.clone());
     }
-    for old in &existing {
+    // Replaced at once, so the menu never lists a half-written image, and
+    // the old one only goes once the new one is there.
+    let target = dir.join(crate::boot::counted_name(&stem, tries, "efi"));
+    if let Err(e) = crate::kernel::place_file(partial, &target) {
+        let _ = fs::remove_file(partial);
+        return Err(e);
+    }
+    for old in existing.iter().filter(|old| **old != target) {
         remove(old)?;
     }
-    // Replaced at once, so the menu never lists a half-written image.
-    let target = dir.join(crate::boot::counted_name(&stem, tries, "efi"));
-    fs::rename(partial, &target)
-        .with_context(|| format!("installing {}", target.display()))
+    Ok(target)
+}
+
+/// Whether `dir` holds Zoi's image of kernel `version`.
+pub(crate) fn has_image(dir: &Path, version: &str) -> bool {
+    let stem = format!("{UKI_PREFIX}{version}");
+    !crate::boot::counted_files(dir, &stem, "efi").is_empty()
+}
+
+/// The kernel versions `dir` holds Zoi's images of, sorted.
+pub(crate) fn image_versions(dir: &Path) -> Vec<String> {
+    let mut versions: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let stem = name.strip_suffix(".efi")?;
+            crate::boot::strip_boot_counter(stem)
+                .strip_prefix(UKI_PREFIX)
+                .map(str::to_string)
+        })
+        .collect();
+    versions.sort();
+    versions.dedup();
+    versions
 }
 
 /// Deletes the images Zoi built in `dir` for kernels not in `keep`
@@ -218,7 +294,7 @@ pub fn prune_ukis(dir: &Path, keep: &[String]) -> Result<Vec<String>> {
     Ok(removed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

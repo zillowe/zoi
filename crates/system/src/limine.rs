@@ -117,7 +117,9 @@ pub fn global_options(text: &str) -> Vec<(String, String)> {
 impl Theme {
     /// Its options as `limine.conf` lines, without those in `set` (the
     /// user's own). Its files are copied beside the configuration, into
-    /// `dir`, and named by `path`.
+    /// `dir`, and named by `path`. A copy has a hash of its content in its
+    /// name: the configuration in use keeps the files it names until the new
+    /// one is in place (then see [`prune_copies`]).
     ///
     /// # Errors
     ///
@@ -129,7 +131,6 @@ impl Theme {
         path: impl Fn(&Path) -> Result<String>
     ) -> Result<String> {
         let mut lines = String::new();
-        let mut kept = Vec::new();
         for (name, value) in &self.options {
             if set.iter().any(|(own, _)| own == name) {
                 continue;
@@ -142,18 +143,35 @@ impl Theme {
             let file = Path::new(value)
                 .file_name()
                 .ok_or_else(|| anyhow!("{name}: '{value}' is not a file"))?;
-            let copy = dir.join(file);
-            copy_if_changed(&self.dir.join(value), &copy)?;
+            let from = self.dir.join(value);
+            let copy = dir.join(copy_name(file, &blake2b_hex(&from)?));
+            copy_if_changed(&from, &copy)?;
             let _ = writeln!(lines, "{name}: {}", path(&copy)?);
-            kept.push(copy);
-        }
-        // Another theme's files do not pile up on a small partition.
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            if !kept.contains(&entry.path()) && entry.path().is_file() {
-                let _ = fs::remove_file(entry.path());
-            }
         }
         Ok(lines)
+    }
+}
+
+/// The name of the copy of a theme's file named `file` with the content
+/// `hash`: `parlex-0123456789abcdef.png`.
+fn copy_name(file: &std::ffi::OsStr, hash: &str) -> String {
+    let file = Path::new(file);
+    let hash = hash.get(..16).unwrap_or(hash);
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    match file.extension() {
+        Some(ext) => format!("{stem}-{hash}.{}", ext.to_string_lossy()),
+        None => format!("{stem}-{hash}")
+    }
+}
+
+/// Deletes the copies of theme files in `dir` which the configuration `text`,
+/// now in place, does not name: they would pile up on a small partition.
+pub(crate) fn prune_copies(dir: &Path, text: &str) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !text.contains(&name) && entry.path().is_file() {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -176,6 +194,7 @@ fn copy_if_changed(from: &Path, to: &Path) -> Result<bool> {
         .and_then(|()| fs::File::open(&staged)?.sync_all())
         .and_then(|()| fs::rename(&staged, to))
         .with_context(|| format!("writing {}", to.display()))?;
+    zoi_core::atomic::sync_renamed(to);
     Ok(true)
 }
 
@@ -341,6 +360,15 @@ pub fn start_trial(
     // The way back comes first: a failure in between is harmless.
     variables.set("LoaderEntryDefault", &entry_path(fallback)?)?;
     variables.boot_once(title)
+}
+
+/// Whether kernel `version` was tried and is known not to have booted.
+#[must_use]
+pub fn trial_failed(root: &Path, version: &str) -> bool {
+    fs::read_to_string(root.join(TRIAL_FILE)).is_ok_and(|text| {
+        text.lines().next() == Some(version)
+            && text.lines().any(|line| line == TRIAL_FAILED)
+    })
 }
 
 /// What became of a kernel on trial.
@@ -511,22 +539,40 @@ pub fn update_files(
     if root != Path::new("/") || is_current(root, &stage) {
         return Ok(updated);
     }
-    let (disk, partition) = bios_disk(&installed)?;
+    // Before anything is replaced.
+    bios_disk(&installed)?;
     copy_if_changed(&stage, &installed)?;
+    let disk = install_stages(&installed)?;
+    record_current(root, &stage)?;
+    updated.push(format!("{} and {disk}", installed.display()));
+    Ok(updated)
+}
+
+/// Writes Limine's BIOS stages to the disk `installed` (its
+/// `limine-bios.sys`) is on, and returns that disk.
+///
+/// # Errors
+///
+/// Returns an error if the disk cannot be told, or `limine bios-install`
+/// fails.
+pub(crate) fn install_stages(installed: &Path) -> Result<String> {
+    let (disk, partition) = bios_disk(installed)?;
     let mut command = Command::new("limine");
     command.arg("bios-install").arg(&disk);
     if let Some(number) = partition {
         command.arg(number.to_string());
     }
-    if !command.status().context("running limine")?.success() {
+    if !zoi_core::process::outlive_terminal(&mut command)
+        .status()
+        .context("running limine")?
+        .success()
+    {
         bail!(
             "limine bios-install {disk} failed: run it again before the next \
              boot"
         );
     }
-    record_current(root, &stage)?;
-    updated.push(format!("{} and {disk}", installed.display()));
-    Ok(updated)
+    Ok(disk)
 }
 
 /// The disk `file` is on, and the number of its BIOS boot partition when it
@@ -563,7 +609,7 @@ fn bios_boot_partition(table: &str) -> Option<u32> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -614,15 +660,19 @@ mod tests {
                 ))
             })
             .expect("install");
+        let hash = blake2b_hex(&found.dir.join("parlex.png")).expect("hash");
+        let copy = copy_name("parlex.png".as_ref(), &hash);
+        assert!(copy.len() == 27 && copy.starts_with("parlex-"), "{copy}");
         assert_eq!(
             lines,
-            "wallpaper: boot():/theme/parlex.png\nterm_font_scale: 2x2\n"
+            format!("wallpaper: boot():/theme/{copy}\nterm_font_scale: 2x2\n")
         );
-        assert_eq!(
-            fs::read_to_string(dir.join("parlex.png")).expect("copy"),
-            "image"
-        );
+        assert_eq!(fs::read_to_string(dir.join(&copy)).expect("copy"), "image");
+        // The configuration in use may still name the old one.
+        assert!(dir.join("old.png").exists());
+        prune_copies(&dir, &lines);
         assert!(!dir.join("old.png").exists());
+        assert!(dir.join(&copy).exists());
     }
 
     #[test]
@@ -682,6 +732,9 @@ mod tests {
             confirm(root.path(), &variables, "7.1-1").expect("failed"),
             Trial::Failed("7.2-1".to_string())
         );
+        // It is not tried again by itself.
+        assert!(trial_failed(root.path(), "7.2-1"));
+        assert!(!trial_failed(root.path(), "7.3-1"));
         // The kernel that works stays the default.
         assert!(variables.file("LoaderEntryDefault").is_file());
         // Told once; started again and booting, it is the default.

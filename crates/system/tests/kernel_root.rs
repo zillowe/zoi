@@ -1,4 +1,5 @@
 //! Finding a program inside a target root before running it there.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::Path;
