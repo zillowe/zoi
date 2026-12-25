@@ -223,6 +223,35 @@ impl Failure {
         }
     }
 
+    /// What only a terminal does about it, for who is sure: a line and the
+    /// command. Zoi refused because it can lock people out, or leave a
+    /// computer that does not start.
+    #[must_use]
+    pub fn terminal(&self) -> Option<(&'static str, String)> {
+        // system.lua was put back, so the command alone would do nothing.
+        if self.error.contains("--allow-lockout") {
+            return Some((
+                "Zoi stopped to keep you from being locked out. If you are \
+                 sure, make the change in /etc/zoi/system.lua yourself, then:",
+                "sudo zoi system apply --allow-lockout".to_string()
+            ));
+        }
+        match self.tried.as_ref().map(|t| &t.action) {
+            Some(Action::GoBack { number })
+                if self.error.contains("--force") =>
+            {
+                Some((
+                    "Zoi stopped because this computer might not start \
+                     afterwards. If you are sure:",
+                    format!(
+                        "sudo zoi system snapshot rollback {number} --force"
+                    )
+                ))
+            }
+            _ => None
+        }
+    }
+
     /// The files in the way, when they are why it failed.
     fn files(&self) -> Vec<&str> {
         if self.code != Some(Code::FileConflict) {
@@ -504,6 +533,27 @@ mod tests {
     fn what_zoi_did_not_do_has_no_steps() {
         let failure = Failure::new("It could not be opened", "no such file");
         assert_eq!(failure.steps(&Around::default()), [] as [Step; 0]);
+    }
+
+    #[test]
+    fn forcing_is_shown_with_its_refusal_only() {
+        let refused = "It would start without drivers. 'zoi system snapshot \
+                       rollback 12 --force' rolls back to it anyway.";
+        let back = |error| {
+            failed(Action::GoBack { number: 12 }, Code::Failed, error)
+                .terminal()
+                .map(|(_, command)| command)
+        };
+        assert_eq!(
+            back(refused).as_deref(),
+            Some("sudo zoi system snapshot rollback 12 --force")
+        );
+        assert_eq!(back("there is no such snapshot"), None);
+        let locked =
+            Failure::new("x", "Run `zoi system apply --allow-lockout`");
+        assert!(locked.terminal().is_some());
+        let other = Failure::new("x", "use '--force'");
+        assert_eq!(other.terminal(), None);
     }
 
     #[test]

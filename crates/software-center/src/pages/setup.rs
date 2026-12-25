@@ -1,7 +1,6 @@
-//! Settings as rows, for Zoi's configuration, `system.lua` and `home.lua`,
-//! and the bar that carries out what was changed.
+//! Settings as rows, for Zoi's configuration, `system.lua` and `home.lua`
+//! (each has a page of its own), and the bar that carries out what was changed.
 
-use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString,
@@ -12,11 +11,10 @@ use serde_json::Value;
 
 use crate::app::{Dialog, SoftwareCenter, View};
 use crate::form::{Field, Group, Takes, Target};
-use crate::pages::{empty, page_title};
+use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, link, list, notice, panel, pill, row, text
+    Look, button, column, heading, link, list, panel, pill, row, text
 };
-use crate::{machine, theme};
 
 /// The most packages listed.
 const PACKAGES: usize = 400;
@@ -255,7 +253,7 @@ impl SoftwareCenter {
     }
 
     /// The packages a file lists.
-    fn render_packages(
+    pub(super) fn render_packages(
         &self,
         now: &Value,
         cx: &mut Context<Self>
@@ -327,107 +325,6 @@ impl SoftwareCenter {
                             theme::muted_foreground()
                         ))
                     })
-            )
-            .into_any_element()
-    }
-
-    /// What `system.lua` declares.
-    pub fn render_system(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.personal.managed {
-            return empty(
-                IconName::Monitor,
-                "Not on this system",
-                "Zoi looks after the whole system on ZoiOS only, where \
-                 /etc/zoi/system.lua describes it.",
-                None
-            );
-        }
-        let Some(now) = self.now(Target::Machine) else {
-            let reading = self.jobs.iter().any(|job| {
-                matches!(&job.action, crate::model::Action::Run(task)
-                    if task.purpose == crate::model::Purpose::Unlock)
-            });
-            return empty(
-                IconName::Monitor,
-                "This system's settings are for administrators",
-                "Its name, users, services, drives and how it starts are all \
-                 in one file, /etc/zoi/system.lua. Your password is needed to \
-                 read it.",
-                Some(
-                    button(
-                        "unlock",
-                        if reading { "Waiting…" } else { "Unlock" },
-                        Look::Primary
-                    )
-                    .disabled(reading)
-                    .on_click(cx.listener(|this, _, _, cx| this.unlock(cx)))
-                )
-            );
-        };
-        let groups = machine::system(&now);
-        column()
-            .child(page_title(
-                "System",
-                "What /etc/zoi/system.lua describes. Nothing changes until \
-                 you apply it."
-            ))
-            .child(
-                column()
-                    .gap(px(26.))
-                    .child(self.render_groups(Target::Machine, &groups, cx))
-                    .child(self.render_packages(&now, cx))
-            )
-            .into_any_element()
-    }
-
-    /// What `home.lua` declares.
-    pub fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let title = page_title(
-            "My setup",
-            "What ~/.config/zoi/home.lua describes: take it with you, and zoi \
-             home apply sets up another computer the same way."
-        );
-        if let Some(error) = self.personal.home_error.clone() {
-            return column()
-                .child(title)
-                .child(notice(
-                    "home-mistake",
-                    IconName::TriangleAlert,
-                    "home.lua has a mistake",
-                    error,
-                    true
-                ))
-                .child(
-                    row()
-                        .gap(px(10.))
-                        .mt(px(14.))
-                        .child(
-                            button("home-open", "Open the file", Look::Primary)
-                                .on_click(|_, _, cx| {
-                                    if let Some(file) = machine::home_file() {
-                                        cx.open_with_system(&file);
-                                    }
-                                })
-                        )
-                        .child(
-                            button("home-check", "Check again", Look::Plain)
-                                .disabled(self.checking)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reload(cx);
-                                }))
-                        )
-                )
-                .into_any_element();
-        }
-        let now = self.now(Target::Home).unwrap_or_default();
-        let groups = machine::home(&now);
-        column()
-            .child(title)
-            .child(
-                column()
-                    .gap(px(26.))
-                    .child(self.render_groups(Target::Home, &groups, cx))
-                    .child(self.render_packages(&now, cx))
             )
             .into_any_element()
     }

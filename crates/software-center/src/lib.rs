@@ -23,6 +23,7 @@ pub mod pages;
 pub mod palette;
 pub mod pictures;
 pub mod questions;
+pub mod reads;
 pub mod settings;
 pub mod testing;
 pub mod theme;

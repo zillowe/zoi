@@ -12,7 +12,7 @@ use gpui_kit::{
     ObjectFit, ParentElement, Role, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Toggled, div, img, px
 };
-use napled::prelude::{Alert, AlertVariant, Button, Size};
+use napled::prelude::{Alert, AlertVariant, Button, CommandSnippet, Size};
 
 use crate::model::{Category, Kind, Software};
 use crate::theme;
@@ -286,6 +286,20 @@ pub fn notice(
         } else {
             AlertVariant::Info
         })
+}
+
+/// Something that stays in the terminal: a line about it, and the command,
+/// already quoted for a shell, to copy.
+pub fn terminal_note(
+    id: impl Into<ElementId>,
+    line: impl Into<SharedString>,
+    command: impl Into<SharedString>
+) -> Div {
+    column()
+        .items_start()
+        .gap(px(7.))
+        .child(text(line, 13.5, theme::muted_foreground()))
+        .child(CommandSnippet::new(id, command))
 }
 
 /// Bytes as people read them.

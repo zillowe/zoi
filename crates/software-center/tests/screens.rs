@@ -31,6 +31,7 @@ use zoi_software_center::form::Target;
 use zoi_software_center::model::{
     Action, Category, Change, Choices, Kind, Update
 };
+use zoi_software_center::pages::{maintenance, sources};
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::{self, Knowledge};
 use zoi_software_center::{ASSETS, testing, theme};
@@ -334,7 +335,7 @@ fn run_live(dir: PathBuf, config: Config) {
         ("installed", View::Installed),
         ("updates", View::Updates),
         ("history", View::History),
-        ("sources", View::Sources)
+        ("sources", View::Sources(sources::Tab::Registries))
     ] {
         shots.shot(&format!("live-{name}"), wide, move |c, window, cx| {
             c.go_top(view.clone(), window, cx);
@@ -413,7 +414,13 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         c.go_top(View::History, window, cx);
     });
     shots.shot("09-sources", wide, |c, window, cx| {
-        c.go_top(View::Sources, window, cx);
+        c.go_top(View::Sources(sources::Tab::Registries), window, cx);
+    });
+    shots.shot("09b-sources-keys", wide, |c, window, cx| {
+        c.go_top(View::Sources(sources::Tab::Keys), window, cx);
+    });
+    shots.shot("09c-sources-extensions", wide, |c, window, cx| {
+        c.go_top(View::Sources(sources::Tab::Extensions), window, cx);
     });
     shots.shot("10-settings", wide, |c, window, cx| {
         c.go_top(View::Settings, window, cx);
@@ -554,9 +561,34 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         testing::manage(c);
         c.go_top(View::Home, window, cx);
     });
-    shots.shot("19-maintenance", wide, |c, window, cx| {
-        testing::manage(c);
-        c.go_top(View::Maintenance, window, cx);
+    for tab in maintenance::Tab::ALL {
+        let name = format!("19-maintenance-{}", tab.title().to_lowercase());
+        shots.shot(&name, wide, move |c, window, cx| {
+            testing::manage(c);
+            c.go_top(View::Maintenance(tab), window, cx);
+        });
+    }
+    shots.shot("22-terminal", wide, |c, _, cx| {
+        c.go(View::Terminal, cx);
+    });
+    shots.shot("23-search-terminal", wide, |c, window, cx| {
+        c.search.update(cx, |search, cx| {
+            search.set_value("shell", window, cx);
+        });
+        c.query = "shell".to_string();
+        c.go(View::Search, cx);
+    });
+    shots.shot("24-details-try", wide, |c, _, cx| {
+        c.go(View::Details("#zoidberg@main/neovim".to_string()), cx);
+    });
+    shots.shot("25-home-mistake", wide, |c, window, cx| {
+        c.personal.home_error =
+            Some("home.lua:12: '}' expected near 'packages'".to_string());
+        c.go_top(View::Home, window, cx);
+    });
+    shots.shot("26-settings-end", wide, |c, window, cx| {
+        c.go_top(View::Settings, window, cx);
+        c.scroll.scroll_to_bottom();
     });
     shots.shot("20-settings-everyone", wide, |c, window, cx| {
         testing::manage(c);

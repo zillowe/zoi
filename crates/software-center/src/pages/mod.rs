@@ -1,13 +1,18 @@
 //! What the window shows: the sidebar, the search field, and a page.
 
 pub mod browse;
+pub mod chores;
 pub mod details;
 pub mod dialogs;
 pub mod discover;
 pub mod history;
+pub mod home;
 pub mod maintenance;
 pub mod settings;
 pub mod setup;
+pub mod sources;
+pub mod system;
+pub mod terminal;
 pub mod updates;
 
 use std::sync::{Arc, LazyLock};
@@ -22,7 +27,7 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement, Styled, TestSupportExt as _, Window,
     div, img, linear_color_stop, linear_gradient, px
 };
-use napled::prelude::{Button, Kbd, Progress, Spinner};
+use napled::prelude::{Button, Kbd, Progress, Spinner, Tab, Tabs};
 use zoi_core::progress::Phase;
 
 use crate::app::{Closing, Load, SoftwareCenter, View};
@@ -67,7 +72,13 @@ impl SoftwareCenter {
     /// one on the way to it. A search is nowhere.
     fn root(&self) -> Option<&View> {
         let is_place = |view: &&View| {
-            !matches!(view, View::Search | View::Details(_) | View::Category(_))
+            !matches!(
+                view,
+                View::Search
+                    | View::Details(_)
+                    | View::Category(_)
+                    | View::Terminal
+            )
         };
         if self.view == View::Search {
             return None;
@@ -87,7 +98,7 @@ impl SoftwareCenter {
         count: usize,
         cx: &mut Context<Self>
     ) -> AnyElement {
-        let on = self.root() == Some(&view);
+        let on = self.root().is_some_and(|root| is_same_place(root, &view));
         let (fg, mark) = if on {
             (theme::strong(), theme::link())
         } else {
@@ -269,7 +280,7 @@ impl SoftwareCenter {
                         "place-maintenance",
                         IconName::Wrench,
                         "Maintenance",
-                        View::Maintenance,
+                        View::Maintenance(maintenance::Tab::default()),
                         0,
                         cx
                     ))
@@ -279,7 +290,7 @@ impl SoftwareCenter {
                 "place-sources",
                 IconName::Package,
                 "Sources",
-                View::Sources,
+                View::Sources(sources::Tab::default()),
                 0,
                 cx
             ))
@@ -457,10 +468,11 @@ impl SoftwareCenter {
             && !matches!(
                 self.view,
                 View::Settings
-                    | View::Sources
+                    | View::Sources(_)
                     | View::System
                     | View::Home
-                    | View::Maintenance
+                    | View::Maintenance(_)
+                    | View::Terminal
             )
         {
             let error = error.clone();
@@ -485,10 +497,11 @@ impl SoftwareCenter {
             View::Details(source) => self.render_details(&source, window, cx),
             View::Updates => self.render_updates(cx),
             View::History => self.render_history(cx),
-            View::Sources => self.render_sources(cx),
+            View::Sources(tab) => self.render_sources(tab, cx),
             View::System => self.render_system(cx),
             View::Home => self.render_home(cx),
-            View::Maintenance => self.render_maintenance(cx),
+            View::Maintenance(tab) => self.render_maintenance(tab, cx),
+            View::Terminal => self.render_terminal(),
             View::Settings => self.render_settings(cx)
         }
     }
@@ -658,6 +671,36 @@ impl SoftwareCenter {
             .test_support()
             .into_any_element()
     }
+}
+
+/// Whether two views are of the same page, whichever tab of it.
+fn is_same_place(a: &View, b: &View) -> bool {
+    match (a, b) {
+        (View::Maintenance(_), View::Maintenance(_))
+        | (View::Sources(_), View::Sources(_)) => true,
+        _ => a == b
+    }
+}
+
+/// The tabs `all` of a page, each with its name, at `chosen`. Another one is
+/// the view that `to` makes of it.
+pub fn tabs<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    all: Vec<(T, &'static str)>,
+    chosen: T,
+    to: fn(T) -> View,
+    cx: &mut Context<SoftwareCenter>
+) -> Tabs {
+    let at = all.iter().position(|(tab, _)| *tab == chosen);
+    all.iter()
+        .fold(Tabs::new(id), |tabs, (_, name)| tabs.tab(Tab::new(*name)))
+        .selected(at.unwrap_or_default())
+        .mb(px(18.))
+        .on_change(cx.listener(move |this, at: &usize, _, cx| {
+            if let Some((tab, _)) = all.get(*at) {
+                this.turn_to(to(*tab), cx);
+            }
+        }))
 }
 
 /// What Zoi does in `phase`, in words.

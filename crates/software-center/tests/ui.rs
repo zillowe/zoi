@@ -5,8 +5,8 @@ use anyhow::anyhow;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, TestAppContext, Window, WindowHandle, px,
-    size
+    AppContext as _, Context, ElementId, Entity, SharedString, TestAppContext,
+    Window, WindowHandle, px, size
 };
 use napled::ThemeMode;
 use zoi_core::pin::{LockKind, PinnedPackage};
@@ -19,6 +19,7 @@ use zoi_software_center::form::Target;
 use zoi_software_center::model::{
     Action, Category, Choices, Kind, Purpose, Task, Update
 };
+use zoi_software_center::pages::{maintenance, sources};
 use zoi_software_center::settings::Appearance;
 use zoi_software_center::zoi::Said;
 use zoi_software_center::{testing, theme};
@@ -71,7 +72,7 @@ impl Opened {
     }
 
     /// Clicks `id`.
-    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+    fn click(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) {
         self.window(cx, |window, cx| window.click(id, cx));
     }
 
@@ -135,7 +136,11 @@ fn the_sidebar_goes_to_every_place(cx: &mut TestAppContext) {
         ("place-installed", View::Installed),
         ("place-updates", View::Updates),
         ("place-history", View::History),
-        ("place-sources", View::Sources),
+        (
+            "place-maintenance",
+            View::Maintenance(maintenance::Tab::Health)
+        ),
+        ("place-sources", View::Sources(sources::Tab::Registries)),
         ("place-settings", View::Settings),
         ("place-discover", View::Discover)
     ] {
@@ -882,7 +887,7 @@ fn a_held_version_can_only_be_let_go(cx: &mut TestAppContext) {
     };
     assert!(has(cx, "hold") && !has(cx, "release"));
     opened.update(cx, |c, _, cx| {
-        c.personal.held.mine.push(PinnedPackage {
+        c.reads.held.mine.push(PinnedPackage {
             source: "btop".to_string(),
             version: "1.4.5".to_string(),
             kind: LockKind::Keep
@@ -919,4 +924,83 @@ fn a_mistake_in_home_lua_can_be_mended(cx: &mut TestAppContext) {
         assert!(window.try_find("home-open").is_some());
         assert!(window.try_find("home-check").is_some());
     });
+}
+
+/// The element id of tab number `at` of `tabs`.
+fn tab(tabs: &'static str, at: &'static str) -> ElementId {
+    (ElementId::from(tabs), SharedString::from(at)).into()
+}
+
+/// Whether `id` is on the page.
+fn shows(opened: &Opened, cx: &mut TestAppContext, id: ElementId) -> bool {
+    opened.window(cx, |window, _| window.try_find(id).is_some())
+}
+
+#[gpui_kit::test]
+fn maintenance_has_only_tabs_with_something_on_them(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-maintenance");
+    for (at, view, button) in [
+        ("1", maintenance::Tab::Space, "cache"),
+        ("2", maintenance::Tab::Services, "services"),
+        ("3", maintenance::Tab::Snapshots, "snapshot"),
+        ("0", maintenance::Tab::Health, "doctor")
+    ] {
+        opened.click(cx, tab("maintenance-tabs", at));
+        assert_eq!(opened.view(cx), View::Maintenance(view));
+        assert!(shows(&opened, cx, button.into()), "{button}");
+    }
+    // Startup is for ZoiOS.
+    let startup = || tab("maintenance-tabs", "4");
+    assert!(!shows(&opened, cx, startup()));
+    opened.update(cx, |c, _, cx| {
+        testing::manage(c);
+        cx.notify();
+    });
+    opened.click(cx, startup());
+    assert!(shows(&opened, cx, "boot".into()));
+
+    // Without snapshots a link to them leads to what there is.
+    opened.update(cx, |c, _, cx| {
+        c.options.snapshots = false;
+        c.go(View::Maintenance(maintenance::Tab::Snapshots), cx);
+    });
+    assert!(shows(&opened, cx, "doctor".into()));
+    assert!(!shows(&opened, cx, "snapshot".into()));
+}
+
+#[gpui_kit::test]
+fn sources_have_keys_and_extensions(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.click(cx, "place-sources");
+    assert!(shows(&opened, cx, "add-registry".into()));
+    opened.click(cx, tab("sources-tabs", "1"));
+    assert!(shows(&opened, cx, "key".into()));
+    assert!(!shows(&opened, cx, "add-registry".into()));
+    opened.click(cx, tab("sources-tabs", "2"));
+    opened.click(cx, "extension");
+    assert!(matches!(
+        opened.read(cx, |c| c.dialog.clone()),
+        Some(Dialog::Ask(_))
+    ));
+}
+
+#[gpui_kit::test]
+fn a_full_disk_leads_to_the_space_tab(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let error = Code::NoSpace.mark(anyhow!("the disk is full"));
+    fail_to_install(&opened, cx, error);
+    opened.click(cx, "step-space");
+    assert_eq!(opened.view(cx), View::Maintenance(maintenance::Tab::Space));
+}
+
+#[gpui_kit::test]
+fn a_search_leads_to_the_terminal(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    opened.press(cx, "ctrl-k");
+    opened.window(cx, |window, cx| window.input("registry", cx));
+    opened.click(cx, "terminal-hint");
+    assert_eq!(opened.view(cx), View::Terminal);
+    opened.click(cx, "back");
+    assert_eq!(opened.view(cx), View::Search);
 }

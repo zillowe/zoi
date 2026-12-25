@@ -10,12 +10,20 @@ use zoi_core::types::Scope;
 
 use crate::app::{Load, SoftwareCenter};
 use crate::model::{Action, Update};
+use crate::pages::chores::{Chore, Does};
 use crate::pages::{empty, loading, page_title};
 use crate::theme;
 use crate::widgets::{
     Look, button, column, icon, list, notice, row, size, text, well
 };
 use crate::zoi::whole_package;
+
+/// What is held, when anything is.
+#[rustfmt::skip]
+const HELD: &[Chore] = &[
+    Chore { title: "Versions held", about: "Packages that updates leave alone. Each package's page can let it go.",
+        buttons: &[("pins", "Show", Does::Show(&["pin", "list"]))] },
+];
 
 /// Whether `update` only takes effect once the computer starts again.
 fn needs_restart(update: &Update) -> bool {
@@ -257,7 +265,13 @@ impl SoftwareCenter {
                     Some(again)
                 )
             };
-            return column().children(unchecked).child(page).into_any_element();
+            return column()
+                .children(unchecked)
+                .child(page)
+                .when(!self.reads.held.is_empty(), |c| {
+                    c.gap(px(56.)).child(Self::render_chores(None, HELD, cx))
+                })
+                .into_any_element();
         }
         let bytes = updates.iter().map(|u| u.download_size).sum();
         let title = match updates.len() {
@@ -319,6 +333,9 @@ impl SoftwareCenter {
                     "You can keep working until then.",
                     true
                 ))
+            })
+            .when(!self.reads.held.is_empty(), |page| {
+                page.child(Self::render_chores(None, HELD, cx))
             })
             .child(div())
             .into_any_element()

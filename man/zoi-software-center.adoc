@@ -22,6 +22,16 @@ Discover features one application a day. Installed and Updates list what is
 on the computer, History can undo a change, and the settings hold every
 setting of Zoi's *config.yaml*.
 
+Maintenance has a tab for each thing to look after: Health checks Zoi and what
+is installed, Space deletes what is not needed, and Services shows what runs in
+the background and which of several commands is used. Snapshots is there where
+snapshots of the system are taken, and Startup on ZoiOS. Sources has the
+registries, the keys that are trusted and the extensions of Zoi.
+
+What needs a terminal, such as making packages, projects or running a registry,
+is on the page In the terminal, with commands to copy. The settings and
+Maintenance link to it, and the search finds it.
+
 Software is installed for the user, or for everyone where that needs
 administrator rights, which the desktop asks for (*pkexec*(1), or the
 system's own prompt on macOS).

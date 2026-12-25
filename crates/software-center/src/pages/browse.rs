@@ -270,6 +270,7 @@ impl SoftwareCenter {
         column()
             .children(title)
             .child(self.render_filters(cx))
+            .children(self.render_terminal_hint(cx))
             .child(content)
             .when(count > found.len(), |page| {
                 page.child(

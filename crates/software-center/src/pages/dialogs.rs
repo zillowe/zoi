@@ -20,7 +20,7 @@ use crate::model::{Action, Software};
 use crate::theme;
 use crate::widgets::{
     Look, button, column, heading, icon, icon_button, link, radio, row, size,
-    text
+    terminal_note, text
 };
 
 /// The most lines of Zoi's output shown when something went wrong.
@@ -370,6 +370,7 @@ impl SoftwareCenter {
         let copied = format!("{}\n\n{log}", failure.error);
         let about = failure.about();
         let said = failure.said();
+        let terminal = failure.terminal();
         let steps = failure.steps(&self.around(&failure));
         let close = if steps.is_empty() {
             Look::Primary
@@ -425,6 +426,9 @@ impl SoftwareCenter {
                         text(said, 14.5, theme::foreground())
                     })
             )
+            .children(terminal.map(|(line, command)| {
+                terminal_note("failure-terminal", line, command).mb(px(16.))
+            }))
             .when(!log.is_empty(), |s| {
                 s.child(
                     div()

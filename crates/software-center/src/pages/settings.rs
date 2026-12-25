@@ -1,24 +1,28 @@
-//! The user's settings, and where software comes from.
+//! The user's settings.
 
-use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, TestSupportExt as _, px
-};
+use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, px};
 use zoi_core::types::Scope;
 
-use crate::app::{Dialog, SoftwareCenter};
+use crate::app::SoftwareCenter;
 use crate::form::Target;
-use crate::model::{Action, Purpose, Task};
+use crate::pages::chores::{Chore, Does};
 use crate::pages::page_title;
 use crate::pages::setup::setting;
-use crate::questions::Question;
+use crate::pages::terminal::{Topic, to_terminal};
 use crate::settings::Appearance;
-use crate::widgets::{
-    Look, button, column, heading, link, list, panel, pill, row, text, well
-};
+use crate::widgets::{column, heading, list, pill, row, text};
 use crate::{machine, theme};
+
+/// What Zoi noted when it stopped by a mistake of its own.
+#[rustfmt::skip]
+const CRASHES: &[Chore] = &[
+    Chore { title: "Crash reports", about: "Kept on this computer. They are sent only when you do it.",
+        buttons: &[
+            ("crashes", "Show", Does::Show(&["telemetry", "crash", "list"])),
+            ("crashes-clear", "Delete", Does::Change(Scope::User, &["telemetry", "crash", "clear"], "Every crash report on this computer is deleted.")),
+        ] },
+];
 
 impl SoftwareCenter {
     /// The settings.
@@ -137,143 +141,16 @@ impl SoftwareCenter {
                 )
                 .mb(px(20.))
             )
-            .child(self.render_groups(target, &groups, cx))
-            .into_any_element()
-    }
-
-    /// Where software comes from.
-    pub fn render_sources(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let checking = self
-            .jobs
-            .iter()
-            .any(|j| matches!(j.action, Action::Refresh { .. }));
-        let sources: Vec<_> = self
-            .sources
-            .iter()
-            .map(|source| {
-                let handle = source.handle.clone();
-                let name = source.name.clone();
-                let remove = (!source.main).then(|| {
-                    link(format!("drop-{handle}"), "Remove")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_dialog(
-                                Dialog::Confirm {
-                                    title: format!("Stop using {name}?"),
-                                    text: "What you installed from it stays, \
-                                           but gets no more updates."
-                                        .to_string(),
-                                    yes: "Remove".to_string(),
-                                    action: Action::Run(Task::new(
-                                        format!("Removing {name}"),
-                                        &["sync", "remove", &handle],
-                                        Scope::User,
-                                        Purpose::Change
-                                    ))
-                                },
-                                window,
-                                cx
-                            );
-                        }))
-                        .test_support()
-                });
-                panel()
-                    .p(px(18.))
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(16.))
-                    .child(well(IconName::Package, 44., theme::primary()))
-                    .child(
-                        column()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                text(source.name.clone(), 17., theme::strong())
-                                    .font_weight(theme::semibold())
-                            )
-                            .when(!source.description.is_empty(), |c| {
-                                c.child(text(
-                                    source.description.clone(),
-                                    14.,
-                                    theme::muted_foreground()
-                                ))
-                            })
-                            .child(
-                                text(
-                                    source.url.clone(),
-                                    13.,
-                                    theme::muted_foreground()
-                                )
-                                .font_family(theme::mono())
-                                .truncate()
-                            )
-                            .child(
-                                row()
-                                    .gap(px(7.))
-                                    .mt(px(10.))
-                                    .flex_wrap()
-                                    .children(source.repos.iter().map(
-                                        |repo| {
-                                            text(
-                                                repo.clone(),
-                                                13.,
-                                                theme::secondary_foreground()
-                                            )
-                                            .px(px(10.))
-                                            .py(px(2.))
-                                            .rounded_full()
-                                            .bg(theme::ink(0.07))
-                                        }
-                                    ))
-                            )
-                    )
-                    .child(
-                        text(
-                            format!("{} packages", source.count),
-                            14.,
-                            theme::muted_foreground()
-                        )
-                        .flex_shrink_0()
-                    )
-                    .children(remove)
-            })
-            .collect();
-        column()
             .child(
-                page_title(
-                    "Sources",
-                    "The registries software comes from, and the repositories \
-                     of theirs in use."
-                )
-                .child(
-                    button("add-repo", "Add a repository", Look::Plain)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_dialog(
-                                Dialog::Ask(Question::Repository),
-                                window,
-                                cx
-                            );
-                        }))
-                )
-                .child(
-                    button("add-registry", "Add a registry", Look::Plain)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_dialog(
-                                Dialog::Ask(Question::Registry),
-                                window,
-                                cx
-                            );
-                        }))
-                )
-                .child(
-                    button("check", "Fetch again", Look::Plain)
-                        .disabled(checking)
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.check_again(cx))
-                        )
-                )
+                column()
+                    .gap(px(26.))
+                    .child(self.render_groups(target, &groups, cx))
+                    .when(!everyone, |c| {
+                        c.child(Self::render_chores(None, CRASHES, cx))
+                    })
+                    .child(Topic::Offline.note())
+                    .child(to_terminal(cx))
             )
-            .child(column().gap(px(10.)).children(sources))
             .into_any_element()
     }
 }

@@ -11,13 +11,16 @@ use gpui_kit::{
 use napled::Size;
 use zoi_core::pin::PinnedPackage;
 use zoi_core::types::Scope;
+use zoi_core::utils::shell_quote;
 
 use crate::app::{Dialog, SoftwareCenter, View};
-use crate::model::{Action, Purpose, Software, Task};
+use crate::model::{Action, Kind, Purpose, Software, Task};
+use crate::pages::terminal::Topic;
 use crate::pages::{empty, loading};
 use crate::theme;
 use crate::widgets::{
-    Look, button, column, heading, icon, link, panel, row, size, text
+    Look, button, column, heading, icon, link, panel, row, size, terminal_note,
+    text
 };
 
 /// How tall the screenshots are.
@@ -394,8 +397,32 @@ impl SoftwareCenter {
             .w(px(262.))
             .flex_shrink_0()
             .children(facts)
+            .children(self.try_note(software))
             .child(self.render_more(software, cx))
             .into_any_element()
+    }
+
+    /// How to use a tool in a terminal once, without installing it.
+    fn try_note(&self, software: &Software) -> Option<AnyElement> {
+        if software.kind != Kind::Tool || software.is_installed() {
+            return None;
+        }
+        // Zoi looks for a name in its main registry first.
+        let is_main = self
+            .sources
+            .iter()
+            .any(|s| s.main && s.handle == software.registry);
+        let name = if is_main {
+            software.short_source()
+        } else {
+            software.source.clone()
+        };
+        let command = format!("zoi shell -p {}", shell_quote(&name));
+        Some(
+            terminal_note("try-it", Topic::Try.line(), command)
+                .mt(px(16.))
+                .into_any_element()
+        )
     }
 
     /// What holds the version of `software`, and who lets it go.
@@ -403,7 +430,7 @@ impl SoftwareCenter {
         software
             .installed
             .iter()
-            .find_map(|copy| self.personal.held.of(&software.name, copy.scope))
+            .find_map(|copy| self.reads.held.of(&software.name, copy.scope))
     }
 
     /// What else Zoi can say about `software`, and do with it.

@@ -26,8 +26,10 @@ use crate::machine::{self, Personal};
 use crate::model::{
     Action, Category, Change, Choices, Kind, Purpose, Software, Task, Update
 };
+use crate::pages::{maintenance, sources};
 use crate::pictures::Pictures;
 use crate::questions::Question;
+use crate::reads::{self, Reads};
 use crate::settings::{Appearance, Settings};
 use crate::zoi::{self, Knowledge, Said, Source, Stopper};
 use crate::{theme, timer};
@@ -78,13 +80,15 @@ pub enum View {
     /// What was changed.
     History,
     /// Where software comes from.
-    Sources,
+    Sources(sources::Tab),
     /// What `system.lua` declares.
     System,
     /// What `home.lua` declares.
     Home,
     /// Looking after the computer and Zoi.
-    Maintenance,
+    Maintenance(maintenance::Tab),
+    /// What stays in the terminal.
+    Terminal,
     /// The user's settings.
     Settings
 }
@@ -327,6 +331,8 @@ pub struct SoftwareCenter {
     pub wanted: Option<String>,
     /// What the configuration files say.
     pub personal: Personal,
+    /// What else the pages show.
+    pub reads: Reads,
     /// What `system.lua` declares, once the administrator let it be read.
     pub machine: Option<Value>,
     /// Changes to the files not carried out yet.
@@ -405,6 +411,7 @@ impl SoftwareCenter {
             looked: 0,
             wanted: None,
             personal: Personal::default(),
+            reads: Reads::default(),
             machine: None,
             drafts: Drafts::default(),
             for_everyone: false,
@@ -551,9 +558,9 @@ impl SoftwareCenter {
         self.pictures.update(cx, |pictures, _| pictures.retry());
         let cache = self.options.cache.clone();
         cx.spawn(async move |this, cx| {
-            let (read, personal) = cx
+            let (read, personal, reads) = cx
                 .background_spawn(async move {
-                    (zoi::read(&cache), machine::read())
+                    (zoi::read(&cache), machine::read(), reads::read())
                 })
                 .await;
             let software = this.update(cx, |this, cx| {
@@ -562,6 +569,7 @@ impl SoftwareCenter {
                     return None;
                 }
                 this.personal = personal;
+                this.reads = reads;
                 match read {
                     Ok(knowledge) => this.learn(knowledge),
                     Err(e) => {
@@ -672,6 +680,14 @@ impl SoftwareCenter {
         let from = std::mem::replace(&mut self.view, view);
         self.back.push(from);
         self.arrive(cx);
+    }
+
+    /// Turns to another tab of the page. The back button leaves the page.
+    pub fn turn_to(&mut self, view: View, cx: &mut Context<Self>) {
+        if view != self.view {
+            self.view = view;
+            self.arrive(cx);
+        }
     }
 
     /// Goes to a place in the sidebar, which starts a new path.
@@ -1284,7 +1300,10 @@ impl SoftwareCenter {
             Step::Show(source, _) => self.go(View::Details(source), cx),
             Step::Updates => self.go_top(View::Updates, window, cx),
             Step::Installed => self.go_top(View::Installed, window, cx),
-            Step::Space => self.go_top(View::Maintenance, window, cx),
+            Step::Space => {
+                let space = View::Maintenance(maintenance::Tab::Space);
+                self.go_top(space, window, cx);
+            }
             Step::Settings => self.go_top(View::Settings, window, cx),
             Step::Check => self.start(
                 Action::Run(Task::new(
