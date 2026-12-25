@@ -869,7 +869,9 @@ impl OptionsOfRequest {
             zoi_core::advisories::set_accepted(&options.accept_advisories);
             zoi::pkg::install::pubgrub::set_solver_options(SolverOptions {
                 no_recommends: options.no_recommends,
-                choose: options.choose.clone()
+                choose: options.choose.clone(),
+                with: options.with.clone(),
+                presume: false
             });
         }
         Ok(before)

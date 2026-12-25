@@ -199,6 +199,8 @@ dependencies({
 
 `--choose <package>` (repeatable, on any command that resolves packages) picks the entries of `options` groups it names, by the dependency string as written, its package (`@core/libressl`) or the package name (`libressl`), without a prompt. A group nothing names is asked about as before.
 
+`--with <package>` (since Zoi 1.40.0, repeatable, on the same commands) also installs the entries of `optional` it names, in the same way. `--all-optional` of `zoi install` takes all of them.
+
 ### Locks: `zoi pin`
 
 Every resolution (install, update, dependencies of other packages) respects the locks `zoi pin` records:

@@ -531,7 +531,7 @@ A value is JSON (`true`, `5`, `["wheel", "video"]`) or, when it is not, text. `s
 
 Packages you installed for the system with `zoi install` and that the file does not list are added to it first, so that applying does not remove them. When none of a change could be carried out, the file is put back as it was. `--no-apply` only changes the file. `edit --dry-run` shows what the changes would do and changes nothing, not even the file (since Zoi 1.40.0).
 
-The global options `--offline`, `--overwrite`, `--accept-advisory`, `--choose` and `--no-recommends` also count for the packages these commands and `zoi system apply` install (since Zoi 1.40.0).
+The global options `--offline`, `--overwrite`, `--accept-advisory`, `--choose`, `--with` and `--no-recommends` also count for the packages these commands and `zoi system apply` install (since Zoi 1.40.0).
 
 On a btrfs root (`/` on the `@` subvolume with `@snapshots` at `/.snapshots`, as
 `zoios-installer` lays it out), the apply first takes a read-only snapshot of

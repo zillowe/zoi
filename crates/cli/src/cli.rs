@@ -237,6 +237,16 @@ pub struct Cli {
     )]
     pub choose: Vec<String>,
 
+    /// Install an optional dependency.
+    #[arg(
+        long = "with",
+        value_name = "PACKAGE",
+        help = "Also install this optional dependency of the packages to \
+                install (by name, source or dependency string); repeatable",
+        global = true
+    )]
+    pub with: Vec<String>,
+
     /// Additional directory to search for .zpa archives.
     #[arg(
         long = "pkg-dir",
@@ -1705,7 +1715,9 @@ fn run_command_line() -> anyhow::Result<()> {
     crate::pkg::install::pubgrub::set_solver_options(
         crate::pkg::install::pubgrub::SolverOptions {
             no_recommends: cli.no_recommends,
-            choose: cli.choose.clone()
+            choose: cli.choose.clone(),
+            with: cli.with.clone(),
+            presume: false
         }
     );
 

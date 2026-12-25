@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use tempfile::{TempDir, tempdir};
-use zoi::pkg::install::pubgrub::{SolverOptions, set_solver_options};
+use zoi::pkg::install::pubgrub::{SolverOptions, offers, set_solver_options};
 use zoi::pkg::install::resolver::{
     DependencyGraph, outdated_dependencies, resolve_dependency_graph
 };
@@ -283,6 +283,70 @@ fn choose_picks_an_options_entry_and_failures_suggest_the_other() {
         "{err}"
     );
     assert!(err.contains("--choose @core/libressl"), "{err}");
+}
+
+#[test]
+fn a_plan_presumes_a_choice_and_with_adds_an_optional_package() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let _options = OptionsGuard;
+    let reg = registry(&mut ctx);
+    for name in ["pipewire", "pulse", "gmic"] {
+        reg.add(name, r#"version = "1.0.0""#, "");
+    }
+    reg.add(
+        "gimp",
+        r#"version = "1.0.0""#,
+        r#"runtime = { options = { { name = "sound", desc = "Which sound server?", depends = { "zoi:@core/pipewire: the usual one", "zoi:@core/pulse" } } }, optional = { "zoi:@core/gmic: more filters" } }"#
+    );
+    let error = format!("{:#}", resolve(&["gimp"]).expect_err("a choice"));
+    assert!(error.contains("Which sound server?"), "{error}");
+    assert!(error.contains("--choose"), "{error}");
+
+    set_solver_options(SolverOptions {
+        presume: true,
+        ..SolverOptions::default()
+    });
+    let graph = resolve(&["gimp"]).expect("resolves");
+    assert_eq!(solved(&graph), ["gimp@1.0.0", "pipewire@1.0.0"]);
+    let gimp = graph
+        .nodes
+        .values()
+        .find(|node| node.pkg.name == "gimp")
+        .expect("gimp");
+    let deps = gimp.pkg.dependencies.as_ref().expect("dependencies");
+    let (choices, extras) =
+        offers(deps, &[], &gimp.chosen_options, &gimp.chosen_optionals);
+    let [choice] = choices.as_slice() else {
+        panic!("one choice: {choices:?}");
+    };
+    assert_eq!(choice.question, "Which sound server?");
+    assert!(!choice.many);
+    let shown: Vec<_> = choice
+        .options
+        .iter()
+        .map(|o| (o.package.as_str(), o.about.as_deref(), o.picked))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("@core/pipewire", Some("the usual one"), true),
+            ("@core/pulse", None, false)
+        ]
+    );
+    let [extra] = extras.as_slice() else {
+        panic!("one extra: {extras:?}");
+    };
+    assert_eq!(extra.about.as_deref(), Some("more filters"));
+    assert!(!extra.picked);
+
+    // Both are answered with the entries as they are written.
+    set_solver_options(SolverOptions {
+        choose: vec!["zoi:@core/pulse".to_string()],
+        with: vec![extra.entry.clone()],
+        ..SolverOptions::default()
+    });
+    let graph = resolve(&["gimp"]).expect("resolves");
+    assert_eq!(solved(&graph), ["gimp@1.0.0", "gmic@1.0.0", "pulse@1.0.0"]);
 }
 
 #[test]

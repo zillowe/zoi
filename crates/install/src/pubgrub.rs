@@ -410,7 +410,103 @@ pub struct SolverOptions {
     /// takes those of its entries that one of these names, as written
     /// (`zoi:@core/foo`), as a source (`@core/foo`) or by package name
     /// (`foo`).
-    pub choose: Vec<String>
+    pub choose: Vec<String>,
+    /// Optional dependencies to install (`--with`), named as in `choose`.
+    pub with: Vec<String>,
+    /// Take the first entry of a group nobody chose from, instead of
+    /// failing: for a plan, which tells of the choice ([`offers`]).
+    pub presume: bool
+}
+
+/// Something a package leaves to whoever installs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    /// The dependency as its package writes it, which `--choose` and
+    /// `--with` take.
+    pub entry: String,
+    /// The package (`@main/gmic`), or another manager's (`native:gmic`).
+    pub package: String,
+    /// What it is for, if its package says so.
+    pub about: Option<String>,
+    /// Whether it is installed as things are.
+    pub picked: bool
+}
+
+/// An `options` group: a choice to make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// Its name.
+    pub name: String,
+    /// What is asked.
+    pub question: String,
+    /// Whether any number of them can be picked, not exactly one.
+    pub many: bool,
+    /// What there is to pick from.
+    pub options: Vec<Offer>
+}
+
+/// The dependency `entry`, `picked` or not. `None` for one that only holds
+/// under conditions, which nobody can pick.
+fn offer(entry: &str, picked: bool) -> Option<Offer> {
+    if zoi_deps::is_rich_dependency(entry) {
+        return None;
+    }
+    let parsed = zoi_deps::parse_dependency_string(entry).ok()?;
+    Some(Offer {
+        entry: entry.to_string(),
+        package: if parsed.manager == "zoi" {
+            parsed.package.to_string()
+        } else {
+            format!("{}:{}", parsed.manager, parsed.package)
+        },
+        about: parsed.description.map(str::to_string),
+        picked
+    })
+}
+
+/// The choices that `deps` leaves to whoever installs the sub-packages
+/// `subs` of a package (none, for one that is not split), and its optional
+/// dependencies, with what `chosen` and `optionals` picked.
+#[must_use]
+pub fn offers(
+    deps: &types::Dependencies,
+    subs: &[String],
+    chosen: &[String],
+    optionals: &[String]
+) -> (Vec<Choice>, Vec<Offer>) {
+    let Some(types::DependencyGroup::Complex(runtime)) = &deps.runtime else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut groups = vec![runtime];
+    for sub in subs {
+        if let Some(types::DependencyGroup::Complex(group)) =
+            runtime.sub_packages.as_ref().and_then(|map| map.get(sub))
+        {
+            groups.push(group);
+        }
+    }
+    let choices = groups
+        .iter()
+        .flat_map(|group| &group.options)
+        .map(|group| Choice {
+            name: group.name.clone(),
+            question: group.desc.clone(),
+            many: group.all,
+            options: group
+                .depends
+                .iter()
+                .filter_map(|entry| offer(entry, chosen.contains(entry)))
+                .collect()
+        })
+        .filter(|choice| !choice.options.is_empty())
+        .collect();
+    let mut extras: Vec<Offer> = Vec::new();
+    for entry in groups.iter().flat_map(|group| &group.optional) {
+        if extras.iter().all(|known| known.entry != *entry) {
+            extras.extend(offer(entry, optionals.contains(entry)));
+        }
+    }
+    (choices, extras)
 }
 
 /// The options set by [`set_solver_options`].
@@ -1745,6 +1841,35 @@ impl ZoiDependencyProvider {
         Ok(())
     }
 
+    /// Adds the optional dependencies of `deps` that `--with` names to
+    /// `optionals`.
+    fn add_wanted_optionals(
+        &self,
+        deps: &types::Dependencies,
+        package: &PkgName,
+        version: &str,
+        optionals: &mut Vec<String>
+    ) {
+        if self.options.with.is_empty() {
+            return;
+        }
+        let subs = match &package.sub_package {
+            Some(sub) => vec![sub.clone()],
+            None => self.default_subs(package, version)
+        };
+        for extra in offers(deps, &subs, &[], &[]).1 {
+            if !optionals.contains(&extra.entry)
+                && self
+                    .options
+                    .with
+                    .iter()
+                    .any(|wanted| choice_names(wanted, &extra.entry))
+            {
+                optionals.push(extra.entry);
+            }
+        }
+    }
+
     /// Asks which dependencies of `group` to install (see
     /// [`Self::choose_options`]).
     ///
@@ -1758,6 +1883,13 @@ impl ZoiDependencyProvider {
         group: &types::DependencyOptionGroup
     ) -> Result<Vec<String>, ZoiSolverError> {
         use std::io::IsTerminal;
+        if self.options.presume {
+            return Ok(if group.all {
+                Vec::new()
+            } else {
+                group.depends.first().cloned().into_iter().collect()
+            });
+        }
         let can_ask = !self.yes && std::io::stdin().is_terminal();
         if !can_ask {
             if group.all {
@@ -1766,7 +1898,7 @@ impl ZoiDependencyProvider {
             return Err(ZoiSolverError::Dependency(format!(
                 "'{}' needs a choice in its options group '{}' ({}): one of \
                  {}. {} Name the choice in the project's packages({{ options \
-                 = {{ ... }} }}), or install interactively.",
+                 = {{ ... }} }}) or with --choose, or install interactively.",
                 package.name,
                 group.name,
                 group.desc,
@@ -2812,6 +2944,12 @@ impl ZoiDependencyProvider {
                 &version_str,
                 &mut chosen_opts
             )?;
+            self.add_wanted_optionals(
+                v1_deps,
+                package,
+                &version_str,
+                &mut chosen_opts_opt
+            );
             package_deps = Some(self.resolve_for_package(
                 v1_deps,
                 package,
@@ -2885,6 +3023,12 @@ impl ZoiDependencyProvider {
                     &version_str,
                     &mut chosen_opts
                 )?;
+                self.add_wanted_optionals(
+                    &d,
+                    package,
+                    &version_str,
+                    &mut chosen_opts_opt
+                );
                 package_deps = Some(self.resolve_for_package(
                     &d,
                     package,

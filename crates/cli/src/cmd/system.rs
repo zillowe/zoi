@@ -1116,6 +1116,7 @@ pub(crate) fn run_options() -> zoi_system::config::RunOptions {
         overwrite: zoi_core::overwrite::patterns(),
         accept_advisories: zoi_core::advisories::accepted(),
         choose: solver.choose,
+        with: solver.with,
         no_recommends: solver.no_recommends
     }
 }

@@ -123,6 +123,10 @@ These options may appear before any command.
   Pick the entries of dependency *options* groups that name _PACKAGE_ (as
   written, as *@repo/name* or by name) instead of asking. Repeatable.
 
+*--with*=_PACKAGE_::
+  Also install the optional dependency _PACKAGE_, named the same way.
+  Repeatable.
+
 *-v*, *--version*::
   Print detailed version and build information.
 

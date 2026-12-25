@@ -328,6 +328,8 @@ pub struct RunOptions {
     pub accept_advisories: Vec<String>,
     /// The packages of `--choose`.
     pub choose: Vec<String>,
+    /// The packages of `--with`.
+    pub with: Vec<String>,
     /// `--no-recommends`.
     pub no_recommends: bool
 }

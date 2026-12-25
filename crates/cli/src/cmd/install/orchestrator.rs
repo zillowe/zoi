@@ -11,6 +11,9 @@ use mlua::LuaSerdeExt;
 use serde_json::json;
 use zoi_core::progress::{self, Code, Phase};
 use zoi_core::types;
+use zoi_install::pubgrub::{
+    Offer, SolverOptions, offers, set_solver_options, solver_options
+};
 use zoi_install::{
     installer, lockfile, pipeline, plan, preflight, resolver, util
 };
@@ -656,6 +659,115 @@ fn outdated_dependencies(
     Ok(updates)
 }
 
+/// Has the solver take the first entry of an options group nobody chose
+/// from, until it is dropped.
+struct Presuming(SolverOptions);
+
+impl Presuming {
+    /// Starts it.
+    fn start() -> Self {
+        let before = solver_options();
+        set_solver_options(SolverOptions {
+            presume: true,
+            ..before.clone()
+        });
+        Self(before)
+    }
+}
+
+impl Drop for Presuming {
+    fn drop(&mut self) {
+        set_solver_options(self.0.clone());
+    }
+}
+
+/// The `choices` of an install plan, those of every package of `graph`, and
+/// its `extras`, the optional dependencies of the packages asked for that
+/// are not installed.
+///
+/// # Errors
+///
+/// Returns an error if the installed packages cannot be read.
+fn offers_json(
+    graph: &resolver::DependencyGraph,
+    all_optional: bool
+) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
+    let installed = local::get_installed_packages()?;
+    let mut choices = Vec::new();
+    let mut extras = Vec::new();
+    let mut nodes: Vec<_> = graph.nodes.iter().collect();
+    nodes.sort_by_key(|(id, _)| *id);
+    for (_, node) in nodes {
+        let indexed = || {
+            crate::pkg::db::get_package_dependencies(
+                &node.registry_handle,
+                &node.pkg.name,
+                &node.version,
+                node.sub_package.as_deref(),
+                &node.pkg.repo
+            )
+            .ok()
+            .flatten()
+            .and_then(|text| serde_json::from_str(&text).ok())
+        };
+        let Some(deps) = node.pkg.dependencies.clone().or_else(indexed) else {
+            continue;
+        };
+        let subs: Vec<String> = node
+            .pkg
+            .effective_sub_package(node.sub_package.as_deref())
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        let (groups, optional) =
+            offers(&deps, &subs, &node.chosen_options, &node.chosen_optionals);
+        let id = node.progress_name();
+        let entry = |offer: &Offer| {
+            json!({
+                "entry": offer.entry,
+                "package": offer.package,
+                "about": offer.about,
+                "picked": offer.picked,
+            })
+        };
+        choices.extend(groups.iter().map(|group| {
+            json!({
+                "for": id,
+                "name": group.name,
+                "question": group.question,
+                "many": group.many,
+                "options": group.options.iter().map(entry).collect::<Vec<_>>(),
+            })
+        }));
+        if !matches!(node.reason, types::InstallReason::Direct) {
+            continue;
+        }
+        for mut offer in optional {
+            let is_there = installed.iter().any(|manifest| {
+                let sub = manifest
+                    .sub_package
+                    .as_ref()
+                    .map_or_else(String::new, |sub| format!(":{sub}"));
+                let source =
+                    format!("@{}/{}{sub}", manifest.repo, manifest.name);
+                offer.package == source
+                    || offer.package
+                        == format!("@{}/{}", manifest.repo, manifest.name)
+            });
+            if is_there {
+                continue;
+            }
+            offer.picked |= all_optional;
+            let mut extra = entry(&offer);
+            if let Some(extra) = extra.as_object_mut() {
+                extra.insert("for".to_string(), json!(id));
+            }
+            extras.push(extra);
+        }
+    }
+    Ok((choices, extras))
+}
+
 /// Prints the `--plan-json` plan of an install with nothing to do: no
 /// packages, and how many of the requested ones are installed already
 /// (`skipped`). Returns [`Outcome::Planned`].
@@ -697,6 +809,8 @@ fn empty_plan(
             "skipped_existing": skipped,
         },
         "packages": [],
+        "choices": [],
+        "extras": [],
         "non_zoi_dependencies": [],
     })
 }
@@ -1542,6 +1656,8 @@ impl<'a> Orchestrator<'a> {
                     options.yes
                 )?
             } else {
+                // A plan tells of the choices nobody made yet.
+                let _presuming = options.plan_json.then(Presuming::start);
                 resolver::resolve_dependency_graph(
                     &final_sources,
                     scope_override,
@@ -2190,6 +2306,7 @@ impl<'a> Orchestrator<'a> {
                 }));
             }
 
+            let (choices, extras) = offers_json(&graph, options.all_optional)?;
             let plan_data = json!({
                 "dry_run": options.dry_run,
                 "frozen": options.frozen,
@@ -2211,6 +2328,8 @@ impl<'a> Orchestrator<'a> {
                     }))
                     .collect::<Vec<_>>(),
                 "packages": packages,
+                "choices": choices,
+                "extras": extras,
                 "non_zoi_dependencies": non_zoi_deps,
             });
             ux::emit_plan_json_v1("install", plan_data)?;
