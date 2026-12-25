@@ -520,7 +520,7 @@ fn an_index_of_somebody_else_can_be_read() {
     let copied = zoi_db::copy_database(&path, &copy);
     modes(0o644, 0o755);
 
-    assert!(found.expect("it can be read").first().is_none());
+    assert_eq!(found.expect("it can be read").len(), 0);
     copied.expect("it can be copied");
     assert!(copy.is_file());
 }

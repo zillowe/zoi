@@ -3110,6 +3110,7 @@ mod tests {
         assert_eq!(command.get_envs().count(), 3);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn boot_tools_outlive_the_terminal() {
         let mut cat = Command::new("cat");

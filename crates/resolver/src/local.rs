@@ -351,6 +351,7 @@ fn manifest_file_sub(path: &Path) -> Option<String> {
 
 /// The version directories of a package directory, newest build first; none
 /// when it cannot be read.
+#[cfg(unix)]
 pub(crate) fn version_dirs_newest_first(package_dir: &Path) -> Vec<PathBuf> {
     read_version_dirs(package_dir).unwrap_or_default()
 }
