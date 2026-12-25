@@ -550,7 +550,7 @@ impl Installer {
                                     .bg(theme::log_background())
                                     .rounded(theme::radius())
                                     .border_1()
-                                    .border_color(theme::outline())
+                                    .border_color(theme::hairline())
                                     .px(px(12.))
                                     .py(px(10.))
                                     .font_family(theme::mono())

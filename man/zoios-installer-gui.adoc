@@ -40,10 +40,10 @@ settings (root account, user accounts). A tile still needed is marked
 none is. Each tile opens a page whose changes are kept with *Done* and
 dropped with *Cancel*.
 
-Everything can be reached with the keyboard: *Tab* goes from one choice to
-the next, *Enter* or *Space* picks it, the arrow keys move in the lists of
-languages and regions, and *Escape* closes a dialog. The eye beside a
-password shows what was typed.
+Everything can be reached with the keyboard: *Tab* goes from one thing to
+the next, *Enter* or *Space* presses it, the arrow keys choose among cards and
+in the lists of languages and regions, and *Escape* closes a dialog. The eye
+beside a password shows what was typed.
 
 The live system is switched to the keyboard layout chosen: its consoles, and
 the desktop session where that is KDE Plasma, GNOME or X11. Try it in the

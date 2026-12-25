@@ -10,13 +10,13 @@ use gpui_kit::{
     ParentElement, Render, StatefulInteractiveElement, Styled,
     TestSupportExt as _, Window, div, px
 };
-use napled::prelude::ButtonVariant;
+use napled::prelude::{ButtonVariant, IconWell};
 use zoios_installer::config::{Credentials, InstallConfig};
 
 use crate::app::{Installer, Options};
 use crate::facts::Facts;
 use crate::theme;
-use crate::widgets::{any, button, column, icon_well, row};
+use crate::widgets::{any, button, column, row};
 
 /// What the installer starts with.
 pub struct Loaded {
@@ -141,12 +141,11 @@ impl Start {
             .items_center()
             .justify_center()
             .gap(px(12.))
-            .child(icon_well(
-                IconName::TriangleAlert,
-                64.,
-                theme::warning_tint(0.14),
-                theme::warning()
-            ))
+            .child(
+                IconWell::new(IconName::TriangleAlert)
+                    .color(theme::warning())
+                    .size(px(64.))
+            )
             .child(
                 div()
                     .text_size(px(23.))

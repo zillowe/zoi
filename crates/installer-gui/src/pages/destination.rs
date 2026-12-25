@@ -23,12 +23,12 @@ use zoios_installer::strength::{Strength, strength};
 use zoios_installer::{netdisk, reinstall};
 
 use crate::app::{Installer, Screen};
-use crate::pages::{grid, section};
+use crate::pages::section;
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
-    self, button, check_row, column, field, hint, icon, icon_well, info_box,
-    label, meter, panel, radio_card, reachable, reachable_text, row, switch
+    self, button, check_row, choice, choices, column, columns, field, hint,
+    icon, info_box, label, meter, panel, reachable_text, row, switch
 };
 
 /// How the disk is used.
@@ -1007,15 +1007,13 @@ impl Installer {
     /// The disks to choose from, as cards.
     pub fn disk_cards(&self, cx: &mut Context<Self>) -> AnyElement {
         let chosen = self.draft.as_ref().and_then(|d| d.disk.device.clone());
-        let disks: Vec<AnyElement> = self
+        let disks: Vec<_> = self
             .facts
             .disks
             .iter()
             .map(|info| {
                 let d = &info.disk;
-                let selected = chosen.as_deref() == Some(d.path.as_str());
                 let usb = d.removable || d.transport == "usb";
-                let path = d.path.clone();
                 let mut second =
                     format!("{} · {}", d.path, disk::human_size(d.size));
                 if !d.transport.is_empty() {
@@ -1033,88 +1031,17 @@ impl Installer {
                 } else {
                     d.model.clone()
                 };
-                let card = div().id(SharedString::from(format!(
-                    "disk-{}",
-                    d.path.trim_start_matches("/dev/")
-                )));
-                reachable(card)
-                    .role(gpui_kit::Role::RadioButton)
-                    .aria_label(SharedString::from(title.clone()))
-                    .aria_toggled(if selected {
-                        gpui_kit::Toggled::True
-                    } else {
-                        gpui_kit::Toggled::False
-                    })
-                    .px(px(14.))
-                    .py(px(12.))
-                    .rounded(theme::radius())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.))
-                    .min_w_0()
-                    .cursor_pointer()
-                    .map(|c| {
-                        if selected {
-                            c.bg(theme::primary_tint(0.08))
-                                .border(px(1.5))
-                                .border_color(theme::primary())
-                        } else {
-                            c.bg(theme::card())
-                                .border_1()
-                                .border_color(theme::outline())
-                        }
-                    })
-                    .child(if selected {
-                        icon_well(
-                            if usb {
-                                IconName::Usb
-                            } else {
-                                IconName::HardDrive
-                            },
-                            38.,
-                            theme::primary(),
-                            theme::on_primary()
-                        )
-                    } else {
-                        icon_well(
-                            if usb {
-                                IconName::Usb
-                            } else {
-                                IconName::HardDrive
-                            },
-                            38.,
-                            theme::secondary(),
-                            theme::icon_tint()
-                        )
-                    })
-                    .child(
-                        column()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(theme::semibold())
-                                    .truncate()
-                                    .child(title)
-                            )
-                            .child(hint(second).truncate())
-                            .child(
-                                hint(third)
-                                    .text_color(theme::faint())
-                                    .truncate()
-                            )
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let path = path.clone();
-                        if this.simple {
-                            this.pick_simple_disk(path, cx);
-                        } else {
-                            this.change_disk(|ui| ui.device = Some(path), cx);
-                        }
-                    }))
-                    .test_support()
-                    .into_any_element()
+                let name = if usb {
+                    IconName::Usb
+                } else {
+                    IconName::HardDrive
+                };
+                (
+                    d.path.clone(),
+                    choice(title, second)
+                        .icon(name)
+                        .child(hint(third).text_color(theme::faint()))
+                )
             })
             .collect();
         if disks.is_empty() {
@@ -1124,7 +1051,24 @@ impl Installer {
             )
             .into_any_element()
         } else {
-            grid(3, 8., disks)
+            columns(
+                choices(
+                    "disk",
+                    "Disk",
+                    disks,
+                    |path| Some(path) == chosen.as_ref(),
+                    |this, path, cx| {
+                        if this.simple {
+                            this.pick_simple_disk(path, cx);
+                        } else {
+                            this.change_disk(|ui| ui.device = Some(path), cx);
+                        }
+                    },
+                    cx
+                ),
+                3
+            )
+            .into_any_element()
         }
     }
 
@@ -1169,17 +1113,6 @@ impl Installer {
         let ui = draft.disk.clone();
         let name = self.distro().name.clone();
         let disk_section = self.disk_section(cx);
-        let mode_card = |id: &'static str,
-                         mode: DiskMode,
-                         title: String,
-                         description: String,
-                         cx: &mut Context<Self>| {
-            radio_card(id, title, description, ui.mode == mode)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change_disk(|ui| ui.mode = mode, cx);
-                }))
-                .into_any_element()
-        };
         let systems = ui
             .details
             .as_ref()
@@ -1203,48 +1136,48 @@ impl Installer {
                     .join(", ")
             )
         };
-        let mut modes = vec![mode_card(
-            "mode-whole",
+        let mut modes = vec![(
             DiskMode::Whole,
-            "Use the whole disk".to_string(),
-            format!(
-                "Erases everything on the disk and lays it out for {name}."
-            ),
-            cx
+            choice(
+                "Use the whole disk",
+                format!(
+                    "Erases everything on the disk and lays it out for {name}."
+                )
+            )
         )];
         if self.facts.uefi {
-            modes.push(mode_card(
-                "mode-beside",
+            modes.push((
                 DiskMode::Beside,
-                "Install beside the other systems".to_string(),
-                format!("{keeps}; uses the disk's free space (dual boot)."),
-                cx
+                choice(
+                    "Install beside the other systems",
+                    format!("{keeps}; uses the disk's free space (dual boot).")
+                )
             ));
         }
-        modes.push(mode_card(
-            "mode-reinstall",
+        modes.push((
             DiskMode::Reinstall,
-            "Install again, keep /home".to_string(),
-            format!("Replaces the {name} on the disk; your files stay."),
-            cx
+            choice(
+                "Install again, keep /home",
+                format!("Replaces the {name} on the disk; your files stay.")
+            )
         ));
-        modes.push(mode_card(
-            "mode-manual",
+        modes.push((
             DiskMode::Manual,
-            "Partition manually".to_string(),
-            "Create and choose partitions yourself in the partition editor."
-                .to_string(),
-            cx
+            choice(
+                "Partition manually",
+                "Create and choose partitions yourself in the partition \
+                 editor."
+            )
         ));
-        modes.push(mode_card(
-            "mode-mounted",
+        modes.push((
             DiskMode::PreMounted,
-            "Use filesystems already mounted".to_string(),
-            format!(
-                "For layouts you set up yourself at {}.",
-                self.options.target.display()
-            ),
-            cx
+            choice(
+                "Use filesystems already mounted",
+                format!(
+                    "For layouts you set up yourself at {}.",
+                    self.options.target.display()
+                )
+            )
         ));
         let mut content = column()
             .child(Self::heading(
@@ -1260,7 +1193,22 @@ impl Installer {
                     self.render_network_disks(draft.attaching, cx)
                 ))
             })
-            .child(section("How to use it", grid(2, 8., modes)));
+            .child(section(
+                "How to use it",
+                columns(
+                    choices(
+                        "mode",
+                        "How to use the disk",
+                        modes,
+                        |mode| *mode == ui.mode,
+                        |this, mode, cx| {
+                            this.change_disk(|ui| ui.mode = mode, cx);
+                        },
+                        cx
+                    ),
+                    2
+                )
+            ));
         match ui.mode {
             DiskMode::Whole | DiskMode::Beside => {
                 if ui.mode == DiskMode::Beside {
@@ -1639,41 +1587,27 @@ impl Installer {
             .filter(|d| Some(&d.disk.path) != ui.device.as_ref())
             .cloned()
             .collect();
-        let more_card = |id: &'static str,
-                         more: More,
-                         title: &'static str,
-                         description: &'static str,
-                         cx: &mut Context<Self>| {
-            radio_card(id, title, description, ui.more == more)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change_disk(|ui| ui.more = more, cx);
-                }))
-                .into_any_element()
-        };
         let mut cards = vec![
-            more_card(
-                "more-one",
+            (
                 More::One,
-                "Only this disk",
-                "The other disks are left alone.",
-                cx
+                choice("Only this disk", "The other disks are left alone.")
             ),
-            more_card(
-                "more-raid",
+            (
                 More::Raid,
-                "RAID across this disk and others",
-                "All of them are erased and laid out alike.",
-                cx
+                choice(
+                    "RAID across this disk and others",
+                    "All of them are erased and laid out alike."
+                )
             ),
         ];
         let zfs = ui.filesystem == Filesystem::Zfs;
         if !ui.separate_home && !ui.filesystem.is_pool() {
-            cards.push(more_card(
-                "more-home",
+            cards.push((
                 More::Home,
-                "/home on another disk",
-                "That disk is erased and holds /home.",
-                cx
+                choice(
+                    "/home on another disk",
+                    "That disk is erased and holds /home."
+                )
             ));
         }
         let mut body = panel()
@@ -1683,7 +1617,21 @@ impl Installer {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .when(!others.is_empty(), |p| p.child(grid(3, 8., cards)));
+            .when(!others.is_empty(), |p| {
+                p.child(columns(
+                    choices(
+                        "more",
+                        "Other disks",
+                        cards,
+                        |more| *more == ui.more,
+                        |this, more, cx| {
+                            this.change_disk(|ui| ui.more = more, cx);
+                        },
+                        cx
+                    ),
+                    3
+                ))
+            });
         if ui.more == More::Raid && !others.is_empty() {
             let checks: Vec<AnyElement> = others
                 .iter()

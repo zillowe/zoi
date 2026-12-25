@@ -18,8 +18,8 @@ use crate::pages::section;
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
-    Tone, badge, button, check_row, column, error_line, field, hint, label,
-    meter, panel, radio_card, reachable, row
+    Tone, badge, button, check_row, choice, choices, column, error_line, field,
+    hint, label, meter, panel, reachable, row
 };
 
 /// What the password fields say: the strength meter, a mismatch, and a
@@ -564,34 +564,31 @@ impl Installer {
         let second = self.value("root2", cx);
         column()
             .gap(px(8.))
-            .child(
-                radio_card(
-                    "root-lock",
-                    "Lock root",
-                    "Administer the system with sudo.",
-                    !set
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+            .child(choices(
+                "root",
+                "Root account",
+                vec![
+                    (
+                        false,
+                        choice("Lock root", "Administer the system with sudo.")
+                    ),
+                    (
+                        true,
+                        choice(
+                            "Set a root password",
+                            "Root can log in with a password."
+                        )
+                    ),
+                ],
+                |value| *value == set,
+                |this, value, cx| {
                     if let Some(d) = &mut this.draft {
-                        d.root_password = false;
+                        d.root_password = value;
                     }
                     cx.notify();
-                }))
-            )
-            .child(
-                radio_card(
-                    "root-set",
-                    "Set a root password",
-                    "Root can log in with a password.",
-                    set
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(d) = &mut this.draft {
-                        d.root_password = true;
-                    }
-                    cx.notify();
-                }))
-            )
+                },
+                cx
+            ))
             .when(set, |c| {
                 c.child(self.text_field("root1"))
                     .child(self.text_field("root2"))
@@ -694,7 +691,7 @@ impl Installer {
                     .px(px(12.))
                     .py(px(8.))
                     .border_b_1()
-                    .border_color(theme::separator())
+                    .border_color(theme::hairline())
                     .cursor_pointer()
                     .when(on, |r| {
                         r.bg(theme::primary_tint(0.16))
@@ -1006,7 +1003,7 @@ impl Installer {
                     .px(px(12.))
                     .py(px(6.))
                     .border_b_1()
-                    .border_color(theme::separator())
+                    .border_color(theme::hairline())
                     .child(
                         div()
                             .flex_1()

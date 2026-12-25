@@ -23,7 +23,7 @@ use gpui_kit::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Task, TestSupportExt as _, Window, div, img, px
 };
-use napled::prelude::ButtonVariant;
+use napled::prelude::{ButtonVariant, IconWell};
 use zoios_installer::config::{Credentials, DiskConfig, InstallConfig};
 use zoios_installer::distro::Distro;
 
@@ -1018,7 +1018,7 @@ impl Installer {
         Styled::h(input, px(36.))
             .px(px(11.))
             .bg(theme::sidebar())
-            .border_color(theme::border())
+            .border_color(theme::input())
             .rounded(theme::radius())
             .text_size(px(13.5))
             .into_any_element()
@@ -1035,7 +1035,7 @@ impl Installer {
             .search_placeholder("Type to filter")
             .h(px(36.))
             .bg(theme::sidebar())
-            .border_color(theme::border())
+            .border_color(theme::input())
             .rounded(theme::radius())
             .text_size(px(13.5))
             .into_any_element()
@@ -1604,13 +1604,10 @@ impl Installer {
             .justify_center()
             .gap(px(6.))
             .child(
-                widgets::icon_well(
-                    IconName::LockKeyhole,
-                    64.,
-                    theme::warning_tint(0.14),
-                    theme::warning()
-                )
-                .rounded_full()
+                IconWell::new(IconName::LockKeyhole)
+                    .color(theme::warning())
+                    .size(px(64.))
+                    .rounded_full()
             )
             .child(
                 div()

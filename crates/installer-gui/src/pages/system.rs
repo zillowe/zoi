@@ -15,11 +15,12 @@ use zoios_installer::config::{
 use zoios_installer::netlink;
 
 use crate::app::Installer;
-use crate::pages::{grid, section};
+use crate::pages::section;
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
-    button, check_row, column, field, hint, info_box, radio_card, row
+    button, check_row, choice, choices, column, columns, field, hint, info_box,
+    row
 };
 
 /// The Secure Boot choices on firmware in `state`: the TUI's.
@@ -356,36 +357,24 @@ impl Installer {
         ssh: bool,
         cx: &mut Context<Self>
     ) -> AnyElement {
-        let cards: Vec<AnyElement> = Firewall::ALL
+        let cards = Firewall::ALL
             .into_iter()
             .map(|firewall| {
-                let (id, description) = match firewall {
-                    Firewall::Firewalld => (
-                        "firewall-firewalld",
+                let description = match firewall {
+                    Firewall::Firewalld => {
                         "Zones for each network, as the profile sets them up. \
                          Suggested."
-                    ),
-                    Firewall::Ufw if ssh => (
-                        "firewall-ufw",
+                    }
+                    Firewall::Ufw if ssh => {
                         "Simple rules on the command line. Refuses what comes \
                          in, but SSH."
-                    ),
-                    Firewall::Ufw => (
-                        "firewall-ufw",
+                    }
+                    Firewall::Ufw => {
                         "Simple rules on the command line. Refuses what comes \
                          in."
-                    )
+                    }
                 };
-                radio_card(
-                    id,
-                    firewall.name(),
-                    description,
-                    firewall == current
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change_draft(|d| d.config.firewall = firewall, cx);
-                }))
-                .into_any_element()
+                (firewall, choice(firewall.name(), description))
             })
             .collect();
         column()
@@ -393,7 +382,19 @@ impl Installer {
                 "Firewall",
                 "Decides what other computers may connect to."
             ))
-            .child(column().mt(px(18.)).gap(px(8.)).children(cards))
+            .child(
+                choices(
+                    "firewall",
+                    "Firewall",
+                    cards,
+                    |firewall| *firewall == current,
+                    |this, firewall, cx| {
+                        this.change_draft(|d| d.config.firewall = firewall, cx);
+                    },
+                    cx
+                )
+                .mt(px(18.))
+            )
             .into_any_element()
     }
 
@@ -410,25 +411,6 @@ impl Installer {
             Page::Swap => {
                 let swap = draft.config.swap;
                 let hibernate = draft.config.hibernate;
-                let card = |id: &'static str,
-                            kind: Swap,
-                            title: &'static str,
-                            description: &'static str,
-                            cx: &mut Context<Self>| {
-                    radio_card(id, title, description, swap == kind)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_draft(
-                                |d| {
-                                    d.config.swap = kind;
-                                    if kind == Swap::None {
-                                        d.config.hibernate = false;
-                                    }
-                                },
-                                cx
-                            );
-                        }))
-                        .into_any_element()
-                };
                 column()
                     .child(Self::heading(
                         "Swap",
@@ -436,32 +418,46 @@ impl Installer {
                          short."
                     ))
                     .child(
-                        column()
-                            .mt(px(18.))
-                            .gap(px(8.))
-                            .child(card(
-                                "swap-zram",
-                                Swap::Zram,
-                                "zram",
-                                "Compressed swap in RAM: fast, and no wear on \
-                                 the disk.",
-                                cx
-                            ))
-                            .child(card(
-                                "swap-file",
-                                Swap::File,
-                                "A swap file",
-                                "On the root filesystem (on btrfs, in its own \
-                                 subvolume).",
-                                cx
-                            ))
-                            .child(card(
-                                "swap-none",
-                                Swap::None,
-                                "No swap",
-                                "Nothing is set up.",
-                                cx
-                            ))
+                        choices(
+                            "swap",
+                            "Swap",
+                            vec![
+                                (
+                                    Swap::Zram,
+                                    choice(
+                                        "zram",
+                                        "Compressed swap in RAM: fast, and no \
+                                         wear on the disk."
+                                    )
+                                ),
+                                (
+                                    Swap::File,
+                                    choice(
+                                        "A swap file",
+                                        "On the root filesystem (on btrfs, in \
+                                         its own subvolume)."
+                                    )
+                                ),
+                                (
+                                    Swap::None,
+                                    choice("No swap", "Nothing is set up.")
+                                ),
+                            ],
+                            |kind| *kind == swap,
+                            |this, kind, cx| {
+                                this.change_draft(
+                                    |d| {
+                                        d.config.swap = kind;
+                                        if kind == Swap::None {
+                                            d.config.hibernate = false;
+                                        }
+                                    },
+                                    cx
+                                );
+                            },
+                            cx
+                        )
+                        .mt(px(18.))
                     )
                     .when(swap == Swap::Zram, |c| c.child(self.zram_fields()))
                     .when(swap != Swap::None, |c| {
@@ -520,22 +516,11 @@ impl Installer {
                     }
                 };
                 let option = draft.option;
-                let cards: Vec<AnyElement> = secure_boot_choices(state)
+                let cards = secure_boot_choices(state)
                     .into_iter()
                     .enumerate()
                     .map(|(i, (title, description, _))| {
-                        radio_card(
-                            gpui_kit::SharedString::from(format!(
-                                "secure-boot-{i}"
-                            )),
-                            title,
-                            description,
-                            option == i
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.pick_option(i, cx);
-                        }))
-                        .into_any_element()
+                        (i, choice(title, description))
                     })
                     .collect();
                 column()
@@ -556,34 +541,29 @@ impl Installer {
                             crate::summary::capitalized(advice)
                         ))
                     )
-                    .child(column().mt(px(14.)).gap(px(8.)).children(cards))
+                    .child(
+                        choices(
+                            "secure-boot",
+                            "Secure Boot",
+                            cards,
+                            |i| *i == option,
+                            Self::pick_option,
+                            cx
+                        )
+                        .mt(px(14.))
+                    )
                     .into_any_element()
             }
             Page::AccessControl => {
                 let current = draft.config.access_control(self.distro());
-                let cards: Vec<AnyElement> = self
+                let cards = self
                     .distro()
                     .access_controls()
                     .into_iter()
-                    .map(|choice| {
-                        radio_card(
-                            gpui_kit::SharedString::from(format!(
-                                "access-control-{}",
-                                choice.name()
-                            )),
-                            choice.label(),
-                            zoios_installer::config::access_control_help(
-                                choice
-                            ),
-                            choice == current
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_draft(
-                                |d| d.config.access_control = Some(choice),
-                                cx
-                            );
-                        }))
-                        .into_any_element()
+                    .map(|kind| {
+                        let help =
+                            zoios_installer::config::access_control_help(kind);
+                        (kind, choice(kind.label(), help))
                     })
                     .collect();
                 column()
@@ -592,7 +572,22 @@ impl Installer {
                         "Limits what programs can reach, even when someone \
                          breaks into one."
                     ))
-                    .child(column().mt(px(18.)).gap(px(8.)).children(cards))
+                    .child(
+                        choices(
+                            "access-control",
+                            "Access control",
+                            cards,
+                            |kind| *kind == current,
+                            |this, kind, cx| {
+                                this.change_draft(
+                                    |d| d.config.access_control = Some(kind),
+                                    cx
+                                );
+                            },
+                            cx
+                        )
+                        .mt(px(18.))
+                    )
                     .into_any_element()
             }
             Page::Hardening => self.render_hardening(cx),
@@ -618,7 +613,7 @@ impl Installer {
         }
         kinds.push(Bootloader::Grub);
         kinds.push(Bootloader::Limine);
-        let cards: Vec<AnyElement> = kinds
+        let cards = kinds
             .into_iter()
             .map(|kind| {
                 let (title, description) = match kind {
@@ -635,36 +630,7 @@ impl Installer {
                         ("Limine", "/boot is a FAT partition.")
                     }
                 };
-                radio_card(
-                    gpui_kit::SharedString::from(format!(
-                        "boot-{}",
-                        kind.system_lua_type()
-                    )),
-                    title,
-                    description,
-                    current.as_ref().is_some_and(|b| b.kind == kind)
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.change_draft(
-                        |d| {
-                            let previous = d.config.bootloader.take();
-                            d.config.bootloader = Some(BootloaderConfig {
-                                kind,
-                                removable: previous
-                                    .as_ref()
-                                    .is_some_and(|b| b.removable),
-                                timeout: previous
-                                    .as_ref()
-                                    .and_then(|b| b.timeout)
-                                    .or(Some(3)),
-                                uki: kind == Bootloader::SystemdBoot
-                                    && previous.as_ref().is_some_and(|b| b.uki)
-                            });
-                        },
-                        cx
-                    );
-                }))
-                .into_any_element()
+                (kind, choice(title, description))
             })
             .collect();
         let systemd_boot = current
@@ -684,7 +650,22 @@ impl Installer {
                      boot it."
                 }
             ))
-            .child(div().mt(px(18.)).child(grid(3, 8., cards)))
+            .child(
+                columns(
+                    choices(
+                        "bootloader",
+                        "Bootloader",
+                        cards,
+                        |kind| {
+                            current.as_ref().is_some_and(|b| b.kind == *kind)
+                        },
+                        Self::pick_bootloader,
+                        cx
+                    ),
+                    3
+                )
+                .mt(px(18.))
+            )
             .child(
                 column()
                     .mt(px(16.))
@@ -753,47 +734,54 @@ impl Installer {
         )
     }
 
+    /// Takes the bootloader `kind`, with what was set of the one before.
+    fn pick_bootloader(&mut self, kind: Bootloader, cx: &mut Context<Self>) {
+        self.change_draft(
+            |d| {
+                let previous = d.config.bootloader.take();
+                let previous = previous.as_ref();
+                d.config.bootloader = Some(BootloaderConfig {
+                    kind,
+                    removable: previous.is_some_and(|b| b.removable),
+                    timeout: previous.and_then(|b| b.timeout).or(Some(3)),
+                    uki: kind == Bootloader::SystemdBoot
+                        && previous.is_some_and(|b| b.uki)
+                });
+            },
+            cx
+        );
+    }
+
     /// The network page.
     fn render_network(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(draft) = &self.draft else {
             return div().into_any_element();
         };
         let option = draft.option;
-        let card = |id: &'static str,
-                    index: usize,
-                    title: &'static str,
-                    description: &'static str,
-                    cx: &mut Context<Self>| {
-            radio_card(id, title, description, option == index)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick_option(index, cx);
-                }))
-                .into_any_element()
-        };
         let cards = vec![
-            card(
-                "net-nm",
+            (
                 1,
-                "NetworkManager",
-                "Wired, Wi-Fi and VPNs from the desktop (nmcli).",
-                cx
+                choice(
+                    "NetworkManager",
+                    "Wired, Wi-Fi and VPNs from the desktop (nmcli)."
+                )
             ),
-            card(
-                "net-networkd",
+            (
                 0,
-                "systemd-networkd",
-                "DHCP, and iwd for Wi-Fi. The live system's Wi-Fi networks \
-                 are copied.",
-                cx
+                choice(
+                    "systemd-networkd",
+                    "DHCP, and iwd for Wi-Fi. The live system's Wi-Fi \
+                     networks are copied."
+                )
             ),
-            card(
-                "net-static",
+            (
                 2,
-                "A fixed address",
-                "Set the address, gateway and DNS yourself.",
-                cx
+                choice(
+                    "A fixed address",
+                    "Set the address, gateway and DNS yourself."
+                )
             ),
-            card("net-none", 3, "None", "Set it up after booting.", cx),
+            (3, choice("None", "Set it up after booting.")),
         ];
         let dns = draft
             .config
@@ -804,24 +792,9 @@ impl Installer {
         let dns_cards = Dns::NAMED
             .into_iter()
             .chain([Dns::Custom(Vec::new())])
-            .map(|choice| {
-                let id = match choice {
-                    Dns::Quad9 => "dns-quad9",
-                    Dns::Cloudflare => "dns-cloudflare",
-                    Dns::Network => "dns-network",
-                    Dns::Custom(_) => "dns-own"
-                };
-                radio_card(
-                    id,
-                    choice.title(),
-                    choice.description(),
-                    choice.name() == dns.name()
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let choice = choice.clone();
-                    this.change_draft(|d| d.config.dns = Some(choice), cx);
-                }))
-                .into_any_element()
+            .map(|dns| {
+                let card = choice(dns.title(), dns.description());
+                (dns, card)
             })
             .collect::<Vec<_>>();
         let interface = if self.facts.interfaces.is_empty() {
@@ -891,14 +864,27 @@ impl Installer {
                         }
                     )
             )
-            .child(section("Network", grid(2, 8., cards)))
+            .child(section(
+                "Network",
+                columns(
+                    choices(
+                        "network",
+                        "Network",
+                        cards,
+                        |index| *index == option,
+                        Self::pick_option,
+                        cx
+                    ),
+                    2
+                )
+            ))
             .child(
                 div()
                     .mt(px(12.))
                     .bg(theme::card())
                     .rounded(theme::radius())
                     .border_1()
-                    .border_color(theme::outline())
+                    .border_color(theme::hairline())
                     .p(px(14.))
                     .when(option != 2, |p| p.opacity(0.5))
                     .child(
@@ -924,19 +910,37 @@ impl Installer {
                     )
             )
             .when(option != 3, |c| {
-                c.child(section("DNS", grid(2, 8., dns_cards)))
-                    .when(own_dns, |c| {
-                        c.child(div().mt(px(10.)).child(field(
-                            "Your own servers (add #NAME to ask one over TLS)",
-                            self.text_field("own-dns")
-                        )))
-                    })
-                    .child(div().mt(px(8.)).child(hint(
-                        "Who looks up the addresses of websites. The \
-                         encrypted ones need port 853, which some company, \
-                         school and hotel networks block. DNS servers given \
-                         with a fixed address are used instead."
+                c.child(section(
+                    "DNS",
+                    columns(
+                        choices(
+                            "dns-servers",
+                            "DNS",
+                            dns_cards,
+                            |choice| choice.name() == dns.name(),
+                            |this, choice, cx| {
+                                this.change_draft(
+                                    |d| d.config.dns = Some(choice),
+                                    cx
+                                );
+                            },
+                            cx
+                        ),
+                        2
+                    )
+                ))
+                .when(own_dns, |c| {
+                    c.child(div().mt(px(10.)).child(field(
+                        "Your own servers (add #NAME to ask one over TLS)",
+                        self.text_field("own-dns")
                     )))
+                })
+                .child(div().mt(px(8.)).child(hint(
+                    "Who looks up the addresses of websites. The encrypted \
+                     ones need port 853, which some company, school and hotel \
+                     networks block. DNS servers given with a fixed address \
+                     are used instead."
+                )))
             })
             .when(self.advanced, |c| {
                 c.child(section(

@@ -103,7 +103,7 @@ impl Installer {
                 .px(px(18.))
                 .py(px(14.))
                 .when(i + 1 < count, |r| {
-                    r.border_b_1().border_color(theme::separator())
+                    r.border_b_1().border_color(theme::hairline())
                 })
                 .child(div().mt(px(1.)).child(icon(sign, 18., color)))
                 .child(

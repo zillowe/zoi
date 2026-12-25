@@ -14,7 +14,8 @@ use crate::app::{Installer, Screen};
 use crate::pages::grid;
 use crate::summary::Page;
 use crate::widgets::{
-    button, check_row, column, field, hint, info_box, radio_card, row
+    button, check_row, choice, choices, column, columns, field, hint, info_box,
+    row
 };
 
 impl Installer {
@@ -149,7 +150,7 @@ impl Installer {
         };
         match page {
             Page::Profile => {
-                let cards: Vec<AnyElement> = self
+                let cards = self
                     .distro()
                     .profiles
                     .iter()
@@ -168,27 +169,10 @@ impl Installer {
                                 " services"
                             });
                         }
-                        radio_card(
-                            SharedString::from(format!("profile-{name}")),
-                            name.clone(),
-                            description,
-                            draft.config.profile == p.name
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(draft) = &mut this.draft {
-                                // A profile's network (a desktop's
-                                // NetworkManager) replaces the current
-                                // choice; Network still changes it.
-                                draft.config.choose_profile(
-                                    &this.options.distro,
-                                    &name
-                                );
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
+                        (name.clone(), choice(name, description))
                     })
                     .collect();
+                let chosen = draft.config.profile.clone();
                 let apps = self.app_groups(cx);
                 let screenshots =
                     self.render_screenshots(&draft.config.profile, cx);
@@ -198,7 +182,32 @@ impl Installer {
                         "What kind of system to install: its packages and the \
                          services it starts."
                     ))
-                    .child(div().mt(px(18.)).child(grid(2, 8., cards)))
+                    .child(
+                        columns(
+                            choices(
+                                "profile",
+                                "Profile",
+                                cards,
+                                |name| *name == chosen,
+                                |this, name, cx| {
+                                    if let Some(draft) = &mut this.draft {
+                                        // A profile's network (a desktop's
+                                        // NetworkManager) replaces the
+                                        // current choice; Network still
+                                        // changes it.
+                                        draft.config.choose_profile(
+                                            &this.options.distro,
+                                            &name
+                                        );
+                                    }
+                                    cx.notify();
+                                },
+                                cx
+                            ),
+                            2
+                        )
+                        .mt(px(18.))
+                    )
                     .children(screenshots)
                     .children(apps)
                     .into_any_element()
@@ -208,25 +217,13 @@ impl Installer {
                     .distro()
                     .chosen_kernel(draft.config.kernel.as_deref())
                     .map(|k| k.name.clone());
-                let cards: Vec<AnyElement> = self
+                let cards = self
                     .distro()
                     .kernels
                     .iter()
                     .map(|k| {
                         let name = k.name.clone();
-                        radio_card(
-                            SharedString::from(format!("kernel-{name}")),
-                            name.clone(),
-                            k.description.clone(),
-                            chosen.as_deref() == Some(k.name.as_str())
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(draft) = &mut this.draft {
-                                draft.config.kernel = Some(name.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
+                        (name.clone(), choice(name, k.description.clone()))
                     })
                     .collect();
                 column()
@@ -234,7 +231,25 @@ impl Installer {
                         "Kernel",
                         "The Linux kernel the new system boots."
                     ))
-                    .child(div().mt(px(18.)).child(grid(2, 8., cards)))
+                    .child(
+                        columns(
+                            choices(
+                                "kernel",
+                                "Kernel",
+                                cards,
+                                |name| Some(name) == chosen.as_ref(),
+                                |this, name, cx| {
+                                    if let Some(draft) = &mut this.draft {
+                                        draft.config.kernel = Some(name);
+                                    }
+                                    cx.notify();
+                                },
+                                cx
+                            ),
+                            2
+                        )
+                        .mt(px(18.))
+                    )
                     .into_any_element()
             }
             Page::Packages => column()
@@ -281,25 +296,7 @@ impl Installer {
                 } else {
                     self.facts.firmware.join(" ")
                 };
-                let card = |id: &'static str,
-                            title: String,
-                            description: &'static str,
-                            value: Firmware,
-                            cx: &mut Context<Self>| {
-                    radio_card(
-                        id,
-                        title,
-                        description,
-                        draft.config.firmware == value
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(draft) = &mut this.draft {
-                            draft.config.firmware = value;
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element()
-                };
+                let firmware = draft.config.firmware;
                 column()
                     .child(Self::heading(
                         "Firmware",
@@ -307,30 +304,44 @@ impl Installer {
                          for its processor."
                     ))
                     .child(
-                        column()
-                            .mt(px(18.))
-                            .gap(px(8.))
-                            .child(card(
-                                "firmware-detect",
-                                format!("What this machine needs: {detected}"),
-                                "Detected from its devices and processor.",
-                                Firmware::Detect,
-                                cx
-                            ))
-                            .child(card(
-                                "firmware-all",
-                                "All firmware".to_string(),
-                                "For a disk that moves between machines.",
-                                Firmware::All,
-                                cx
-                            ))
-                            .child(card(
-                                "firmware-none",
-                                "None".to_string(),
-                                "A virtual machine.",
-                                Firmware::None,
-                                cx
-                            ))
+                        choices(
+                            "firmware",
+                            "Firmware",
+                            vec![
+                                (
+                                    Firmware::Detect,
+                                    choice(
+                                        format!(
+                                            "What this machine needs: \
+                                             {detected}"
+                                        ),
+                                        "Detected from its devices and \
+                                         processor."
+                                    )
+                                ),
+                                (
+                                    Firmware::All,
+                                    choice(
+                                        "All firmware",
+                                        "For a disk that moves between \
+                                         machines."
+                                    )
+                                ),
+                                (
+                                    Firmware::None,
+                                    choice("None", "A virtual machine.")
+                                ),
+                            ],
+                            |value| *value == firmware,
+                            |this, value, cx| {
+                                if let Some(draft) = &mut this.draft {
+                                    draft.config.firmware = value;
+                                }
+                                cx.notify();
+                            },
+                            cx
+                        )
+                        .mt(px(18.))
                     )
                     .child(self.render_drivers(cx))
                     .into_any_element()
@@ -521,43 +532,19 @@ impl Installer {
         let option = draft.option;
         let looking = draft.looking;
         let other = draft.candidates.len() + 1;
-        let mut cards: Vec<AnyElement> = vec![
-            radio_card(
-                "source-network",
-                "The network",
-                "Download from the registries.",
-                option == 0
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.pick_option(0, cx)))
-            .into_any_element(),
-        ];
-        for (i, candidate) in draft.candidates.iter().enumerate() {
-            cards.push(
-                radio_card(
-                    SharedString::from(format!("source-{}", i + 1)),
-                    "Offline",
-                    candidate.describe(),
-                    option == i + 1
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick_option(i + 1, cx);
-                }))
-                .into_any_element()
-            );
-        }
-        cards.push(
-            radio_card(
-                "source-folder",
-                "Offline: another folder",
-                "Or LABEL=<volume label>[/<folder>], for a volume mounted \
-                 when installing.",
-                option == other
-            )
-            .on_click(
-                cx.listener(move |this, _, _, cx| this.pick_option(other, cx))
-            )
-            .into_any_element()
+        let mut cards =
+            vec![choice("The network", "Download from the registries.")];
+        cards.extend(
+            draft
+                .candidates
+                .iter()
+                .map(|found| choice("Offline", found.describe()))
         );
+        cards.push(choice(
+            "Offline: another folder",
+            "Or LABEL=<volume label>[/<folder>], for a volume mounted when \
+             installing."
+        ));
         column()
             .child(Self::heading(
                 "Installation source",
@@ -570,7 +557,17 @@ impl Installer {
                  are looked at too.",
                 zoios_installer::offline::LABEL
             ))))
-            .child(column().mt(px(14.)).gap(px(8.)).children(cards))
+            .child(
+                choices(
+                    "source",
+                    "Installation source",
+                    cards.into_iter().enumerate().collect(),
+                    |index| *index == option,
+                    Self::pick_option,
+                    cx
+                )
+                .mt(px(14.))
+            )
             .when(looking, |c| {
                 c.child(
                     div().mt(px(8.)).child(hint("Looking for package sets…"))

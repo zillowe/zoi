@@ -56,7 +56,7 @@ fn frame() -> Div {
         .overflow_hidden()
         .rounded(theme::radius())
         .border_1()
-        .border_color(theme::outline())
+        .border_color(theme::hairline())
         .bg(theme::card());
     frame.style().aspect_ratio = Some(16. / 9.);
     frame
@@ -202,7 +202,7 @@ impl Installer {
             .bg(theme::popover())
             .rounded(px(12.))
             .border_1()
-            .border_color(theme::outline())
+            .border_color(theme::hairline())
             .shadow_lg()
             .p(px(16.))
             .gap(px(12.))

@@ -34,15 +34,6 @@ fn palette() -> Palette {
     }
 }
 
-/// [`strong`] at the opacity of the theme that is on, for hairlines.
-fn hairline(light: f32, dark: f32, night: f32) -> Hsla {
-    strong().opacity(match mode() {
-        ThemeMode::Light => light,
-        ThemeMode::Dark => dark,
-        ThemeMode::Night => night
-    })
-}
-
 /// The window's background.
 pub fn background() -> Hsla {
     palette().background
@@ -117,32 +108,24 @@ pub fn border() -> Hsla {
     palette().border
 }
 
-/// The faint outline of cards.
-pub fn outline() -> Hsla {
-    if mode() == ThemeMode::Night {
-        palette().card_border
-    } else {
-        hairline(0.1, 0.06, 0.06)
-    }
+/// The borders of fields, which are those of pop-ups.
+pub fn input() -> Hsla {
+    palette().input
+}
+
+/// The faint outline of cards, and the lines between rows.
+pub fn hairline() -> Hsla {
+    palette().hairline
 }
 
 /// The outline of dialogs.
 pub fn popover_outline() -> Hsla {
-    if mode() == ThemeMode::Night {
-        palette().popover_border
-    } else {
-        hairline(0.12, 0.08, 0.08)
-    }
+    palette().popover_border
 }
 
-/// The outline of a hovered card.
+/// The outline of a hovered card, as of Napled's own.
 pub fn outline_hover() -> Hsla {
-    hairline(0.25, 0.12, 0.3)
-}
-
-/// Row separators in lists.
-pub fn separator() -> Hsla {
-    hairline(0.08, 0.04, 0.1)
+    palette().muted_foreground
 }
 
 /// Destruction: erasing a disk.
@@ -190,19 +173,9 @@ pub fn link() -> Hsla {
     palette().primary_text
 }
 
-/// Icons in their wells.
-pub fn icon_tint() -> Hsla {
-    palette().primary_text
-}
-
 /// Placeholders and steps still to come.
 pub fn placeholder() -> Hsla {
     muted_foreground().opacity(0.7)
-}
-
-/// The ring of an unchecked radio button.
-pub fn control_ring() -> Hsla {
-    muted_foreground().opacity(0.6)
 }
 
 /// Third lines of a card (what a disk holds).

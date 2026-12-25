@@ -10,8 +10,8 @@ use std::time::Duration;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, ScrollDelta, TestAppContext,
-    VisualTestContext, Window, WindowHandle, point, px, size
+    AppContext as _, Context, ElementId, Entity, ScrollDelta, SharedString,
+    TestAppContext, VisualTestContext, Window, WindowHandle, point, px, size
 };
 use napled::ThemeMode;
 use zoi_system::dns::Dns;
@@ -96,7 +96,7 @@ impl Opened {
     }
 
     /// Clicks `id`.
-    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+    fn click(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) {
         self.window(cx, |window, cx| window.click(id, cx));
     }
 
@@ -221,6 +221,42 @@ fn simple_account(cx: &mut TestAppContext, opened: &Opened) {
         i.pick_simple_disk("/dev/nvme1n1".to_string(), cx);
     });
     opened.click(cx, "next");
+}
+
+/// The id of card number `index` of the group `group`.
+fn card(group: &'static str, index: usize) -> ElementId {
+    let index = SharedString::from(index.to_string());
+    (ElementId::from(group), index).into()
+}
+
+/// The id of the card of the profile `name`.
+fn profile(name: &str) -> ElementId {
+    let distro = distro();
+    let index = distro.profiles.iter().position(|p| p.name == name);
+    card("profile", index.expect("a profile of the distribution"))
+}
+
+/// The id of the card of the desktop `name` in the simple installation.
+fn desktop(name: &str) -> ElementId {
+    let distro = distro();
+    let mut desktops = distro.profiles.iter().filter(|p| p.desktop.is_some());
+    let index = desktops.position(|p| p.name == name);
+    card("desktop", index.expect("a desktop of the distribution"))
+}
+
+/// The number of the DNS servers `choice` among those offered.
+fn dns(choice: &Dns) -> usize {
+    let own = Dns::NAMED.len();
+    let named = Dns::NAMED.iter().position(|d| d.name() == choice.name());
+    named.unwrap_or(own)
+}
+
+/// The id of the card of the disk `path`.
+fn disk(cx: &mut TestAppContext, opened: &Opened, path: &str) -> ElementId {
+    let index = opened.read(cx, |i| {
+        i.facts.disks.iter().position(|d| d.disk.path == path)
+    });
+    card("disk", index.expect("a disk of the machine"))
 }
 
 /// Opens the installer as root with every item done.
@@ -410,7 +446,7 @@ fn a_desktop_profile_brings_its_network(cx: &mut TestAppContext) {
     let network = opened.read(cx, |i| i.config.network.clone());
     assert_ne!(network, Network::NetworkManager);
     opened.update(cx, |i, window, cx| i.open_page(Page::Profile, window, cx));
-    opened.click(cx, "profile-plasma");
+    opened.click(cx, profile("plasma"));
     // Nothing is kept before Done.
     assert_eq!(opened.read(cx, |i| i.config.profile.clone()), "minimal");
     opened.click(cx, "done");
@@ -433,14 +469,14 @@ fn applications_are_added_to_the_profile(cx: &mut TestAppContext) {
         assert!(window.try_find("apps-graphics").is_none());
         assert!(window.try_find("apps-development").is_some());
     });
-    opened.click(cx, "profile-plasma");
+    opened.click(cx, profile("plasma"));
     opened.click(cx, "apps-graphics");
     opened.click(cx, "apps-containers");
     opened.click(cx, "done");
     assert_eq!(groups(&opened, cx), ["graphics", "containers"]);
     // Another profile keeps what suits it.
     opened.update(cx, |i, window, cx| i.open_page(Page::Profile, window, cx));
-    opened.click(cx, "profile-server");
+    opened.click(cx, profile("server"));
     opened.click(cx, "done");
     assert_eq!(groups(&opened, cx), ["containers"]);
 }
@@ -449,14 +485,14 @@ fn applications_are_added_to_the_profile(cx: &mut TestAppContext) {
 fn dns_servers_of_ones_own_are_checked(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     opened.update(cx, |i, window, cx| i.open_page(Page::Network, window, cx));
-    opened.click(cx, "dns-own");
+    opened.click(cx, card("dns-servers", dns(&Dns::Custom(Vec::new()))));
     opened.scroll_to_end(cx);
     opened.type_into(cx, "own-dns", "dns.mullvad.net");
     opened.click(cx, "done");
     // A name is not an address: the page stays open.
     assert_eq!(opened.read(cx, |i| i.config.dns.clone()), None);
 
-    opened.click(cx, "dns-cloudflare");
+    opened.click(cx, card("dns-servers", dns(&Dns::Cloudflare)));
     opened.click(cx, "done");
     assert_eq!(
         opened.read(cx, |i| i.config.dns.clone()),
@@ -479,7 +515,7 @@ fn the_recovery_key_has_to_be_kept_before_leaving(cx: &mut TestAppContext) {
     opened.click(cx, "key-kept");
     assert!(opened.read(cx, |i| i.key_kept));
     // Then what to do next is asked, as without a key.
-    opened.click(cx, "after-poweroff");
+    opened.click(cx, card("after", 1));
     assert_eq!(opened.read(cx, |i| i.after), After::PowerOff);
 }
 
@@ -499,7 +535,7 @@ fn warnings_of_the_installation_are_kept_for_the_end(cx: &mut TestAppContext) {
         Some(vec!["the service a".to_string()])
     );
     // It is installed all the same.
-    opened.click(cx, "after-poweroff");
+    opened.click(cx, card("after", 1));
     assert_eq!(opened.read(cx, |i| i.after), After::PowerOff);
 }
 
@@ -581,7 +617,7 @@ fn a_profiles_screenshots_open_large_and_turn(cx: &mut TestAppContext) {
         assert!(window.try_find("screenshot-0").is_none());
     });
 
-    opened.click(cx, "profile-gnome");
+    opened.click(cx, profile("gnome"));
     opened.window(cx, |window, _| {
         assert!(window.try_find("screenshot-1").is_some());
         assert!(window.try_find("screenshot-2").is_none());
@@ -864,7 +900,8 @@ fn attached_network_disks_are_offered(cx: &mut TestAppContext) {
     assert!(notice.contains("needs the password of bob"), "{notice}");
     opened.type_into(cx, "network-disk-password", "secret");
     opened.click(cx, "attach-disks");
-    opened.click(cx, "disk-sdx");
+    let card = disk(cx, &opened, "/dev/sdx");
+    opened.click(cx, card);
     opened.read(cx, |i| {
         assert_eq!(i.notice, None);
         assert_eq!(i.config.network_disks.len(), 1);
@@ -1046,7 +1083,7 @@ fn hibernation_brings_a_swap_file_as_large_as_the_memory(
     assert!(config.hibernate);
     assert_eq!(config.swap_file_gib(memory), Some(memory >> 20));
     opened.update(cx, |i, window, cx| i.open_page(Page::Swap, window, cx));
-    opened.click(cx, "swap-none");
+    opened.click(cx, card("swap", 2));
     opened.click(cx, "done");
     assert!(!opened.read(cx, |i| i.config.hibernate));
 }
@@ -1078,7 +1115,8 @@ fn zram_can_be_sized_and_reset(cx: &mut TestAppContext) {
 fn ufw_can_be_chosen_as_the_firewall(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     opened.update(cx, |i, window, cx| i.open_page(Page::Firewall, window, cx));
-    opened.click(cx, "firewall-ufw");
+    let ufw = Firewall::ALL.iter().position(|f| *f == Firewall::Ufw);
+    opened.click(cx, card("firewall", ufw.expect("ufw is offered")));
     opened.click(cx, "done");
     assert_eq!(opened.read(cx, |i| i.config.firewall), Firewall::Ufw);
 }
@@ -1155,7 +1193,7 @@ fn the_configuration_is_saved_on_a_drive(cx: &mut TestAppContext) {
         ),
         "{failed:?}"
     );
-    opened.click(cx, "save-plain");
+    opened.click(cx, card("save-secrecy", 0));
     opened.click(cx, "dialog-save");
     cx.run_until_parked();
     let saved = opened.read(cx, |i| i.dialog.clone());
@@ -1184,7 +1222,7 @@ fn the_simple_installation_asks_little(cx: &mut TestAppContext) {
         let draft = i.draft.as_ref().expect("a draft");
         assert_eq!(draft.config.profile, "plasma");
     });
-    opened.click(cx, "profile-gnome");
+    opened.click(cx, desktop("gnome"));
     opened.click(cx, "next");
     assert_eq!(
         opened.read(cx, |i| i.screen),
@@ -1233,7 +1271,7 @@ fn a_disk_with_windows_is_not_erased_by_default(cx: &mut TestAppContext) {
     });
     let mode = |i: &Installer| i.draft.as_ref().map(|d| d.disk.mode);
     assert_eq!(opened.read(cx, mode), Some(DiskMode::Beside));
-    opened.click(cx, "mode-whole");
+    opened.click(cx, card("mode", 1));
     assert_eq!(opened.read(cx, mode), Some(DiskMode::Whole));
     // An empty disk has nothing to keep.
     opened.update(cx, |i, _, cx| {
@@ -1245,7 +1283,7 @@ fn a_disk_with_windows_is_not_erased_by_default(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn advanced_keeps_the_answers(cx: &mut TestAppContext) {
     let opened = open_simple(cx);
-    opened.click(cx, "profile-gnome");
+    opened.click(cx, desktop("gnome"));
     opened.click(cx, "advanced");
     assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
     opened.read(cx, |i| {
@@ -1532,9 +1570,13 @@ fn cards_are_chosen_with_the_keyboard(cx: &mut TestAppContext) {
         opened.read(cx, |i| i.draft.as_ref().map(|d| d.config.profile.clone()))
     };
     let before = chosen(cx);
-    // Past the way back and the first card.
-    opened.press(cx, &["tab", "tab", "tab", "enter"]);
+    // Past the way back to the chosen card, from which the arrows choose.
+    opened.press(cx, &["tab", "tab"]);
+    assert_eq!(chosen(cx), before);
+    opened.press(cx, &["down"]);
     assert_ne!(chosen(cx), before);
+    opened.press(cx, &["up"]);
+    assert_eq!(chosen(cx), before);
 }
 
 #[gpui_kit::test]
@@ -1610,7 +1652,8 @@ fn a_disk_plugged_in_later_is_offered(cx: &mut TestAppContext) {
     opened.update(cx, |i, window, cx| {
         i.open_page(Page::Destination, window, cx);
     });
-    opened.click(cx, "disk-sdy");
+    let card = disk(cx, &opened, "/dev/sdy");
+    opened.click(cx, card);
     opened.read(cx, |i| {
         assert_eq!(
             i.draft.as_ref().and_then(|d| d.disk.device.as_deref()),
@@ -1656,7 +1699,7 @@ fn the_live_system_gets_the_keymap_but_not_in_a_dry_run(
 fn without_a_network_no_dns_servers_are_needed(cx: &mut TestAppContext) {
     let opened = open_fresh(cx);
     opened.update(cx, |i, window, cx| i.open_page(Page::Network, window, cx));
-    opened.click(cx, "dns-own");
+    opened.click(cx, card("dns-servers", dns(&Dns::Custom(Vec::new()))));
     opened.update(cx, |i, _, cx| i.pick_option(3, cx));
     opened.click(cx, "done");
     assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
@@ -1752,7 +1795,8 @@ fn other_disks_and_raid_levels_follow_the_choices(cx: &mut TestAppContext) {
         i.open_page(Page::Destination, window, cx);
         i.destination_choice("filesystem", "ext4", cx);
     });
-    opened.click(cx, "disk-nvme1n1");
+    let card = disk(cx, &opened, "/dev/nvme1n1");
+    opened.click(cx, card);
     // A frame, in which the selects are made again.
     opened.window(cx, |_, _| {});
     let options = |i: &Installer, key: &str| {

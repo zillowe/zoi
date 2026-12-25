@@ -1,6 +1,6 @@
-//! The installer's controls: Napled's buttons, check boxes, switches, badges
-//! and alerts, and what it has no component for, drawn in its colours: radio
-//! cards, summary tiles, lists and panels.
+//! The installer's controls: Napled's buttons, check boxes, switches, badges,
+//! radio cards and alerts, and what it has no component for, drawn in its
+//! colours: summary tiles, lists and panels.
 //!
 //! Each clickable one has an element id (tests click it by id) and an
 //! accessible role and label.
@@ -11,19 +11,18 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, Hsla, InteractiveElement,
+    AnyElement, App, Context, Div, ElementId, Hsla, InteractiveElement,
     IntoElement, ParentElement, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, TestSupportExt as _, Toggled, Window,
-    div, px, relative
+    StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px,
+    relative
 };
 use napled::prelude::{
-    Alert, AlertVariant, Badge, BadgeVariant, Button, Checkbox, Switch
+    Alert, AlertVariant, Badge, BadgeVariant, Button, Checkbox, IconWell,
+    RadioGroup, RadioItem, Switch
 };
 
+use crate::app::Installer;
 use crate::theme;
-
-/// A click handler.
-pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 /// An icon of `size` pixels in `color`.
 pub fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
@@ -64,131 +63,45 @@ pub fn button(
     Button::new(id).label(label).outline()
 }
 
-/// A radio card: a dot, a title and a description, outlined in the
-/// primary colour when `selected`.
-#[derive(IntoElement)]
-pub struct RadioCard {
-    /// Its element id.
-    id: ElementId,
-    /// Its title.
-    title: SharedString,
-    /// What choosing it means.
-    description: SharedString,
-    /// It is the one chosen.
-    selected: bool,
-    /// What a click does.
-    on_click: Option<OnClick>
-}
-
-/// A radio card `id` with `title` and `description`.
-pub fn radio_card(
-    id: impl Into<ElementId>,
+/// A choice for [`choices`]: its title, and what choosing it means.
+pub fn choice(
     title: impl Into<SharedString>,
-    description: impl Into<SharedString>,
-    selected: bool
-) -> RadioCard {
-    RadioCard {
-        id: id.into(),
-        title: title.into(),
-        description: description.into(),
-        selected,
-        on_click: None
-    }
+    description: impl Into<SharedString>
+) -> RadioItem {
+    RadioItem::new(title).description(description)
 }
 
-impl RadioCard {
-    /// Runs `handler` when the card is clicked.
-    #[must_use]
-    pub fn on_click(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static
-    ) -> Self {
-        self.on_click = Some(Box::new(handler));
-        self
-    }
+/// Cards of which one is chosen, each with what it stands for. Tab goes to
+/// the chosen one, and the arrow keys from there to the others.
+///
+/// They are below each other; [`columns`] puts them beside each other. The
+/// element id of each is that of the group and its number.
+pub fn choices<T: Clone + 'static>(
+    id: &'static str,
+    about: &'static str,
+    items: Vec<(T, RadioItem)>,
+    chosen: impl Fn(&T) -> bool,
+    on_choice: impl Fn(&mut Installer, T, &mut Context<Installer>) + 'static,
+    cx: &Context<Installer>
+) -> RadioGroup {
+    let selected = items.iter().position(|(value, _)| chosen(value));
+    let (values, items): (Vec<T>, Vec<RadioItem>) = items.into_iter().unzip();
+    items
+        .into_iter()
+        .fold(RadioGroup::new(id), RadioGroup::item)
+        .aria_label(about)
+        .cards()
+        .selected(selected)
+        .on_change(cx.listener(move |this, at: &usize, _, cx| {
+            if let Some(value) = values.get(*at) {
+                on_choice(this, value.clone(), cx);
+            }
+        }))
 }
 
-impl RenderOnce for RadioCard {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let title = self.title;
-        let description = self.description;
-        let selected = self.selected;
-        let card = div()
-            .id(self.id)
-            .role(Role::RadioButton)
-            .aria_label(title.clone())
-            .aria_toggled(if selected {
-                Toggled::True
-            } else {
-                Toggled::False
-            })
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap(px(12.))
-            .px(px(14.))
-            .py(px(10.))
-            .rounded(theme::radius())
-            .cursor_pointer()
-            .when(selected, |c| {
-                c.bg(theme::primary_tint(0.08))
-                    .border(px(1.5))
-                    .border_color(theme::primary())
-            })
-            .when(!selected, |c| {
-                c.bg(theme::card())
-                    .border_1()
-                    .border_color(theme::outline())
-                    .hover(|s| s.border_color(theme::outline_hover()))
-            })
-            .child(radio_dot(selected))
-            .child(
-                column()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(theme::semibold())
-                            .child(title)
-                    )
-                    .when(!description.is_empty(), |c| {
-                        c.child(
-                            div()
-                                .mt(px(2.))
-                                .text_size(px(12.5))
-                                .text_color(theme::muted_foreground())
-                                .child(description)
-                        )
-                    })
-            );
-        let card = match self.on_click {
-            Some(handler) => reachable(card).on_click(handler),
-            None => card
-        };
-        card.test_support()
-    }
-}
-
-/// The dot of a radio button.
-pub fn radio_dot(selected: bool) -> Div {
-    div()
-        .mt(px(1.))
-        .size(px(18.))
-        .flex_shrink_0()
-        .rounded_full()
-        .border(px(1.5))
-        .border_color(if selected {
-            theme::primary()
-        } else {
-            theme::control_ring()
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(selected, |d| {
-            d.child(div().size(px(8.)).rounded_full().bg(theme::primary()))
-        })
+/// `group` with its cards in `count` columns.
+pub fn columns(group: RadioGroup, count: u16) -> RadioGroup {
+    group.grid().grid_cols(count)
 }
 
 /// What a change of a check box or a switch does.
@@ -284,7 +197,7 @@ pub fn panel() -> Div {
         .bg(theme::card())
         .rounded(theme::radius())
         .border_1()
-        .border_color(theme::outline())
+        .border_color(theme::hairline())
 }
 
 /// A section heading: small, upper case, muted.
@@ -424,19 +337,6 @@ pub fn meter(fraction: f32, color: Hsla, height: f32) -> Div {
         )
 }
 
-/// An icon in a rounded well, as tiles and disk cards have.
-pub fn icon_well(name: IconName, size: f32, well: Hsla, color: Hsla) -> Div {
-    div()
-        .size(px(size))
-        .flex_shrink_0()
-        .rounded(theme::radius())
-        .bg(well)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(icon(name, size * 0.56, color))
-}
-
 /// A summary tile of the hub: an icon, a title and the current value;
 /// outlined orange with a "Required" badge when `required`.
 pub fn tile(
@@ -466,14 +366,13 @@ pub fn tile(
         .cursor_pointer()
         .when(required, |t| t.border_color(theme::warning_tint(0.55)))
         .when(!required, |t| {
-            t.border_color(theme::outline())
+            t.border_color(theme::hairline())
                 .hover(|s| s.border_color(theme::outline_hover()))
         })
-        .child(if required {
-            icon_well(name, 32., theme::warning_tint(0.14), theme::warning())
-        } else {
-            icon_well(name, 32., theme::secondary(), theme::icon_tint())
-        })
+        .child(
+            IconWell::new(name)
+                .when(required, |well| well.color(theme::warning()))
+        )
         .child(
             column()
                 .flex_1()
@@ -536,7 +435,7 @@ pub fn list_row(
         .py(px(8.))
         .text_size(px(13.5))
         .border_b_1()
-        .border_color(theme::separator())
+        .border_color(theme::hairline())
         .cursor_pointer()
         .when(selected, |r| {
             r.bg(theme::primary_tint(0.16))

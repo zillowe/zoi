@@ -6,7 +6,7 @@ use gpui_kit::{
 
 use crate::app::Installer;
 use crate::summary::Page;
-use crate::widgets::{button, column, field, hint, radio_card, row};
+use crate::widgets::{button, choice, choices, column, field, hint, row};
 
 impl Installer {
     /// Sets up a localization page.
@@ -91,43 +91,38 @@ impl Installer {
                     )))
                     .children(self.render_find_zone(cx))
                     .child(
-                        column()
-                            .mt(px(16.))
-                            .gap(px(8.))
-                            .child(
-                                radio_card(
-                                    "ntp-on",
-                                    "Synchronise the clock over the network \
-                                     (NTP)",
-                                    "The time is kept right from time servers.",
-                                    ntp
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(draft) = &mut this.draft {
-                                            draft.config.ntp = true;
-                                        }
-                                        cx.notify();
-                                    })
-                                )
-                            )
-                            .child(
-                                radio_card(
-                                    "ntp-off",
-                                    "Keep the clock as it is",
-                                    "The time is the hardware clock's, set by \
-                                     hand.",
-                                    !ntp
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(draft) = &mut this.draft {
-                                            draft.config.ntp = false;
-                                        }
-                                        cx.notify();
-                                    })
-                                )
-                            )
+                        choices(
+                            "ntp",
+                            "How the time is kept",
+                            vec![
+                                (
+                                    true,
+                                    choice(
+                                        "Synchronise the clock over the \
+                                         network (NTP)",
+                                        "The time is kept right from time \
+                                         servers."
+                                    )
+                                ),
+                                (
+                                    false,
+                                    choice(
+                                        "Keep the clock as it is",
+                                        "The time is the hardware clock's, \
+                                         set by hand."
+                                    )
+                                ),
+                            ],
+                            |on| *on == ntp,
+                            |this, on, cx| {
+                                if let Some(draft) = &mut this.draft {
+                                    draft.config.ntp = on;
+                                }
+                                cx.notify();
+                            },
+                            cx
+                        )
+                        .mt(px(16.))
                     )
                     .into_any_element()
             }

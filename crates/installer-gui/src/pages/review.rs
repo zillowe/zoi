@@ -10,7 +10,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px
 };
-use napled::prelude::ButtonVariant;
+use napled::prelude::{ButtonVariant, IconWell};
 use zoios_installer::review::{
     self, Destruction, Machine, Review, Section, Severity
 };
@@ -642,10 +642,10 @@ impl Installer {
         let total = review::COUNTDOWN_SECS * 10;
         #[allow(clippy::cast_precision_loss)]
         let fraction = (total - tenths) as f32 / total as f32;
-        let (well, color) = if destructive {
-            (theme::destructive_tint(0.15), theme::error_text())
+        let color = if destructive {
+            theme::error_text()
         } else {
-            (theme::primary_tint(0.15), theme::link())
+            theme::link()
         };
         column()
             .id("countdown")
@@ -661,13 +661,11 @@ impl Installer {
                     .gap(px(12.))
                     .items_center()
                     .child(
-                        crate::widgets::icon_well(
-                            IconName::HardDrive,
-                            40.,
-                            well,
-                            color
-                        )
-                        .rounded(px(10.))
+                        IconWell::new(IconName::HardDrive)
+                            .size(px(40.))
+                            .when(destructive, |well| {
+                                well.color(theme::destructive())
+                            })
                     )
                     .child(
                         column()

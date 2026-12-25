@@ -5,8 +5,7 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div,
-    px
+    AnyElement, Context, IntoElement, ParentElement, Styled, div, px
 };
 use napled::prelude::ButtonVariant;
 use zoios_installer::report::{Drive, Place, save_config};
@@ -14,7 +13,7 @@ use zoios_installer::report::{Drive, Place, save_config};
 use crate::app::{Dialog, Installer};
 use crate::theme;
 use crate::widgets::{
-    any, button, column, error_line, field, hint, radio_card
+    any, button, choice, choices, column, error_line, field, hint
 };
 
 impl Installer {
@@ -51,99 +50,100 @@ impl Installer {
                     ))]
             );
         }
-        let places = drives
+        let mut places: Vec<_> = drives
             .iter()
             .enumerate()
             .map(|(i, found)| {
-                radio_card(
-                    SharedString::from(format!("save-drive-{i}")),
-                    found.describe(),
-                    "A USB drive. Other files on it stay.",
-                    drive == Some(i)
+                (
+                    Some(i),
+                    choice(
+                        found.describe(),
+                        "A USB drive. Other files on it stay."
+                    )
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_save_drive(Some(i), cx);
-                }))
-                .into_any_element()
             })
-            .collect::<Vec<_>>();
-        let body =
-            column()
-                .gap(px(12.))
-                .when(!drives.is_empty(), |c| {
-                    c.children(places).child(
-                        radio_card(
-                            "save-directory",
-                            "A directory",
-                            "The live system forgets it when it restarts.",
-                            drive.is_none()
-                        )
-                        .on_click(cx.listener(
-                            |this, _, _, cx| this.set_save_drive(None, cx)
-                        ))
+            .collect();
+        places.push((
+            None,
+            choice(
+                "A directory",
+                "The live system forgets it when it restarts."
+            )
+        ));
+        let secrecy = vec![
+            (
+                false,
+                if drive.is_some() {
+                    choice(
+                        "Not encrypted",
+                        "Whoever has the drive can read the password hashes \
+                         and the disk encryption passphrase."
                     )
-                })
-                .when(drive.is_none(), |c| {
-                    c.child(field("Directory", self.text_field("save-dir")))
-                })
-                .child(hint(
-                    "zoios-install.json and zoios-credentials.json are \
-                     written there."
+                } else {
+                    choice(
+                        "Readable by root only",
+                        "The credentials file holds the password hashes and \
+                         the disk encryption passphrase."
+                    )
+                }
+            ),
+            (
+                true,
+                choice(
+                    "Encrypted with a password",
+                    "Argon2id and AES-256-GCM; asked for when it is used."
+                )
+            ),
+        ];
+        let body = column()
+            .gap(px(12.))
+            .when(!drives.is_empty(), |c| {
+                c.child(choices(
+                    "save-place",
+                    "Where to save it",
+                    places,
+                    |place| *place == drive,
+                    Self::set_save_drive,
+                    cx
                 ))
-                .child(
-                    radio_card(
-                        "save-plain",
-                        if drive.is_some() {
-                            "Not encrypted"
-                        } else {
-                            "Readable by root only"
-                        },
-                        if drive.is_some() {
-                            "Whoever has the drive can read the password \
-                             hashes and the disk encryption passphrase."
-                        } else {
-                            "The credentials file holds the password hashes \
-                             and the disk encryption passphrase."
-                        },
-                        !encrypt
-                    )
-                    .on_click(cx.listener(
-                        |this, _, _, cx| this.set_save_encrypt(false, cx)
-                    ))
+            })
+            .when(drive.is_none(), |c| {
+                c.child(field("Directory", self.text_field("save-dir")))
+            })
+            .child(hint(
+                "zoios-install.json and zoios-credentials.json are written \
+                 there."
+            ))
+            .child(choices(
+                "save-secrecy",
+                "The credentials",
+                secrecy,
+                |value| *value == encrypt,
+                Self::set_save_encrypt,
+                cx
+            ))
+            .when(encrypt, |c| {
+                c.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(self.text_field("save-password"))
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(self.text_field("save-password2"))
+                        )
                 )
-                .child(
-                    radio_card(
-                        "save-encrypted",
-                        "Encrypted with a password",
-                        "Argon2id and AES-256-GCM; asked for when it is used.",
-                        encrypt
-                    )
-                    .on_click(cx.listener(
-                        |this, _, _, cx| this.set_save_encrypt(true, cx)
-                    ))
-                )
-                .when(encrypt, |c| {
-                    c.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(self.text_field("save-password"))
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(self.text_field("save-password2"))
-                            )
-                    )
-                })
-                .when_some(result.and_then(Result::err), |c, e| {
-                    c.child(error_line("save-error", e))
-                })
-                .into_any_element();
+            })
+            .when_some(result.and_then(Result::err), |c, e| {
+                c.child(error_line("save-error", e))
+            })
+            .into_any_element();
         let buttons = if saving {
             Vec::new()
         } else {

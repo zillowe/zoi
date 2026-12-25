@@ -7,15 +7,14 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt as _, div, px
 };
-use napled::prelude::ButtonVariant;
+use napled::prelude::{ButtonVariant, IconWell};
 use zoios_installer::secureboot::Plan;
 
 use crate::app::{Installer, Screen};
-use crate::pages::grid;
 use crate::theme;
 use crate::widgets::{
-    any, button, check_row, column, findings_box, hint, icon, icon_well, panel,
-    radio_card
+    any, button, check_row, choice, choices, column, columns, findings_box,
+    hint, icon, panel
 };
 
 /// What to do once the system is installed.
@@ -52,31 +51,16 @@ impl Installer {
             Plan::new(self.config.secure_boot.as_ref(), self.facts.secure_boot)
                 == Plan::CreateAndEnroll;
         let after = self.after;
-        let card = |id: &'static str,
-                    choice: After,
-                    title: &'static str,
-                    description: String,
-                    cx: &mut Context<Self>| {
-            radio_card(id, title, description, after == choice)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.after = choice;
-                    cx.notify();
-                }))
-                .into_any_element()
-        };
         let mut content = column()
             .size_full()
             .items_center()
             .justify_center()
             .gap(px(6.))
             .child(
-                icon_well(
-                    IconName::CircleCheck,
-                    64.,
-                    theme::success_tint(0.14),
-                    theme::success()
-                )
-                .rounded_full()
+                IconWell::new(IconName::CircleCheck)
+                    .color(theme::success())
+                    .size(px(64.))
+                    .rounded_full()
             )
             .child(
                 div()
@@ -160,40 +144,54 @@ impl Installer {
                     )
                 ));
             }
-            content = content.child(div().mt(px(24.)).w(px(610.)).child(grid(
-                2,
-                10.,
-                vec![
-                    card(
-                        "after-reboot",
-                        After::Reboot,
+            let cards = vec![
+                (
+                    After::Reboot,
+                    choice(
                         "Reboot into the new system",
-                        format!("Unmounts {target}, then restarts."),
-                        cx
-                    ),
-                    card(
-                        "after-poweroff",
-                        After::PowerOff,
+                        format!("Unmounts {target}, then restarts.")
+                    )
+                ),
+                (
+                    After::PowerOff,
+                    choice(
                         "Power off",
-                        format!("Unmounts {target}, then shuts down."),
-                        cx
-                    ),
-                    card(
-                        "after-chroot",
-                        After::Chroot,
+                        format!("Unmounts {target}, then shuts down.")
+                    )
+                ),
+                (
+                    After::Chroot,
+                    choice(
                         "Open a shell in the new system",
-                        "To change anything first (chroot).".to_string(),
-                        cx
-                    ),
-                    card(
-                        "after-stay",
-                        After::Stay,
+                        "To change anything first (chroot)."
+                    )
+                ),
+                (
+                    After::Stay,
+                    choice(
                         "Stay in the live system",
-                        format!("The new system stays mounted at {target}."),
+                        format!("The new system stays mounted at {target}.")
+                    )
+                ),
+            ];
+            content = content.child(
+                columns(
+                    choices(
+                        "after",
+                        "What happens next",
+                        cards,
+                        |choice| *choice == after,
+                        |this, choice, cx| {
+                            this.after = choice;
+                            cx.notify();
+                        },
                         cx
                     ),
-                ]
-            )));
+                    2
+                )
+                .mt(px(24.))
+                .w(px(690.))
+            );
         }
         let (label, name) = match (dry_run, after) {
             _ if self.leaving => ("Unmounting…", IconName::LoaderCircle),

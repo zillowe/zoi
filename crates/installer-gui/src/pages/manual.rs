@@ -530,7 +530,7 @@ impl Installer {
                     .py(px(7.))
                     .text_size(px(13.))
                     .border_b_1()
-                    .border_color(theme::separator())
+                    .border_color(theme::hairline())
                     .cursor_pointer()
                     .when(selected == Some(i), |r| {
                         r.bg(theme::primary_tint(0.12))

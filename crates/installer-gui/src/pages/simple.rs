@@ -9,24 +9,24 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
-    Window, div, px
+    AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px
 };
-use napled::prelude::ButtonVariant;
+use napled::prelude::{ButtonVariant, RadioGroup};
 use zoios_installer::autologin::DisplayManager;
 use zoios_installer::beside::other_loaders;
 use zoios_installer::config::{DiskConfig, Filesystem, valid_hostname};
+use zoios_installer::distro::Profile;
 use zoios_installer::guess;
 
 use crate::app::{Installer, Screen};
 use crate::pages::destination::{DiskMode, DiskUi, reinstall_plan};
+use crate::pages::section;
 use crate::pages::users::{addable, password_feedback};
-use crate::pages::{grid, section};
 use crate::summary::{self, Page};
 use crate::theme;
 use crate::widgets::{
-    any, button, check_row, column, error_line, field, hint, panel, radio_card,
-    row
+    any, button, check_row, choice, choices, column, columns, error_line,
+    field, hint, panel, row
 };
 
 /// What was typed and chosen on a step left before it was complete.
@@ -382,18 +382,27 @@ impl Installer {
             .profiles
             .iter()
             .partition(|p| p.desktop.is_some());
-        let cards = |profiles: Vec<&zoios_installer::distro::Profile>| {
-            profiles
+        let none = desktops.is_empty();
+        let cards = |id, about, profiles: Vec<&Profile>, count| {
+            let items = profiles
                 .into_iter()
                 .map(|profile| {
-                    let name = profile.name.clone();
-                    radio_card(
-                        SharedString::from(format!("profile-{name}")),
-                        profile.title().to_string(),
-                        profile.description.clone(),
-                        chosen == name
+                    (
+                        profile.name.clone(),
+                        choice(
+                            profile.title().to_string(),
+                            profile.description.clone()
+                        )
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                })
+                .collect();
+            columns(
+                choices(
+                    id,
+                    about,
+                    items,
+                    |name| *name == chosen,
+                    |this, name, cx| {
                         let options = this.options.clone();
                         this.change_draft(
                             |d| {
@@ -401,14 +410,16 @@ impl Installer {
                             },
                             cx
                         );
-                    }))
-                    .into_any_element()
-                })
-                .collect::<Vec<_>>()
+                    },
+                    cx
+                ),
+                count
+            )
         };
-        let desktops = cards(desktops);
-        let others = cards(others);
-        let (title, subtitle) = if desktops.is_empty() {
+        let more = !others.is_empty();
+        let desktops = cards("desktop", "Desktop", desktops, 2);
+        let others = cards("without-desktop", "Without a desktop", others, 3);
+        let (title, subtitle) = if none {
             ("What do you want to install?", "You can add more later.")
         } else {
             (
@@ -417,7 +428,7 @@ impl Installer {
                  the one that is chosen."
             )
         };
-        let heading = if desktops.is_empty() {
+        let heading = if none {
             "Systems"
         } else {
             "Without a desktop, for servers and experts"
@@ -426,14 +437,10 @@ impl Installer {
         let apps = self.app_groups(cx);
         column()
             .child(Self::heading(title, subtitle))
-            .when(!desktops.is_empty(), |c| {
-                c.child(div().mt(px(18.)).child(grid(2, 8., desktops)))
-            })
+            .when(!none, |c| c.child(desktops.mt(px(18.))))
             .children(screenshots)
             .children(apps)
-            .when(!others.is_empty(), |c| {
-                c.child(section(heading, grid(3, 8., others)))
-            })
+            .when(more, |c| c.child(section(heading, others)))
             .into_any_element()
     }
 
@@ -504,9 +511,10 @@ impl Installer {
             Some(&d.disk.path) == ui.device.as_ref() && !d.holds.is_empty()
         });
         if holds {
-            let modes = self.simple_modes(&name, cx);
-            content = content
-                .child(section("What is already on it", grid(2, 8., modes)));
+            content =
+                content.children(self.simple_modes(&name, cx).map(|modes| {
+                    section("What is already on it", columns(modes, 2))
+                }));
         }
         content = match ui.mode {
             DiskMode::Beside => content.child(
@@ -538,10 +546,8 @@ impl Installer {
         &self,
         name: &str,
         cx: &mut Context<Self>
-    ) -> Vec<AnyElement> {
-        let Some(ui) = self.draft.as_ref().map(|d| &d.disk) else {
-            return Vec::new();
-        };
+    ) -> Option<RadioGroup> {
+        let ui = self.draft.as_ref().map(|d| &d.disk)?;
         let mut modes = Vec::new();
         if self.facts.uefi {
             let others = match &ui.details {
@@ -554,7 +560,6 @@ impl Installer {
                 _ => Vec::new()
             };
             modes.push((
-                "mode-beside",
                 DiskMode::Beside,
                 if others.is_empty() {
                     "Keep it, and install beside it".to_string()
@@ -568,35 +573,39 @@ impl Installer {
         }
         if ui.mode == DiskMode::Reinstall || reinstall_plan(ui).is_ok() {
             modes.push((
-                "mode-reinstall",
                 DiskMode::Reinstall,
                 "Install again, and keep my files".to_string(),
                 format!("Replaces the {name} on the disk, but not /home.")
             ));
         }
         modes.push((
-            "mode-whole",
             DiskMode::Whole,
             "Erase the disk".to_string(),
             "Deletes everything on it: systems, programs and files."
                 .to_string()
         ));
-        modes
+        let modes = modes
             .into_iter()
-            .map(|(id, mode, title, description)| {
-                radio_card(id, title, description, ui.mode == mode)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change_disk(
-                            |ui| {
-                                ui.mode = mode;
-                                ui.suggest_beside = false;
-                            },
-                            cx
-                        );
-                    }))
-                    .into_any_element()
+            .map(|(mode, title, description)| {
+                (mode, choice(title, description))
             })
-            .collect()
+            .collect();
+        Some(choices(
+            "mode",
+            "What is already on it",
+            modes,
+            |mode| *mode == ui.mode,
+            |this, mode, cx| {
+                this.change_disk(
+                    |ui| {
+                        ui.mode = mode;
+                        ui.suggest_beside = false;
+                    },
+                    cx
+                );
+            },
+            cx
+        ))
     }
 
     /// Fills in a user name made of the full name, until another is typed.
