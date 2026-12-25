@@ -11,13 +11,16 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, px
 };
 use napled::prelude::ButtonVariant;
-use zoios_installer::review::{self, Destruction, Review, Section, Severity};
+use zoios_installer::review::{
+    self, Destruction, Machine, Review, Section, Severity
+};
 
 use crate::app::{Dialog, Installer, Screen};
 use crate::summary::Page;
 use crate::theme;
 use crate::widgets::{
-    Tone, any, button, column, findings_box, icon, kbd, meter, panel, row, tag
+    Tone, any, button, column, findings_box, icon, info_box, kbd, meter, panel,
+    reachable_text, row, tag
 };
 
 /// The review shown, and what the checks found.
@@ -138,13 +141,46 @@ fn review_line(line: &str) -> AnyElement {
 }
 
 impl Installer {
-    /// Checks the machine and shows the review.
+    /// Checks the machine, in the background, and shows the review.
     pub fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.problems().is_empty() {
             return;
         }
-        let machine = (self.facts.machine)(&self.config);
-        let findings = review::preflight(&self.config, &machine);
+        // A disk plugged in since may be named by its link.
+        zoios_installer::diskname::find(&mut self.config);
+        self.form = crate::app::Form::default();
+        self.review = None;
+        self.notice = None;
+        self.changing = false;
+        self.screen = Screen::Review;
+        cx.notify();
+        let look = self.facts.machine.clone();
+        let config = self.config.clone();
+        let distro = self.options.distro.clone();
+        let zoi = self.options.zoi.clone();
+        let work = cx.background_executor().spawn(async move {
+            look(&config).with_unknown_services(&config, &distro, &zoi)
+        });
+        self.reviewing = Some(cx.spawn_in(window, async move |this, cx| {
+            let machine = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.show_review(&machine, window, cx);
+            });
+        }));
+    }
+
+    /// Shows the review for `machine`.
+    pub fn show_review(
+        &mut self,
+        machine: &Machine,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        let mut findings = review::preflight(&self.config, machine);
+        findings.extend(review::credential_findings(
+            &self.config,
+            &self.credentials
+        ));
         let errors = findings
             .iter()
             .filter(|f| f.severity == Severity::Error)
@@ -159,7 +195,7 @@ impl Installer {
             &self.config,
             &self.credentials,
             self.distro(),
-            &machine
+            machine
         );
         self.form = crate::app::Form::default();
         let placeholder = review
@@ -208,22 +244,22 @@ impl Installer {
                     .child(title.to_uppercase())
                     .when_some(page, |r, page| {
                         r.child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "change-{}",
-                                    page.id()
-                                )))
-                                .ml_auto()
-                                .cursor_pointer()
-                                .text_color(theme::link())
-                                .font_weight(theme::semibold())
-                                .child("Change")
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.changing = this.simple;
-                                        this.open_page(page, window, cx);
-                                    }
-                                ))
+                            reachable_text(div().id(SharedString::from(
+                                format!("change-{}", page.id())
+                            )))
+                            .role(gpui_kit::Role::Button)
+                            .aria_label(format!("Change: {title}"))
+                            .ml_auto()
+                            .cursor_pointer()
+                            .text_color(theme::link())
+                            .font_weight(theme::semibold())
+                            .child("Change")
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.changing = this.simple;
+                                    this.open_page(page, window, cx);
+                                })
+                            )
                         )
                     })
             )
@@ -242,14 +278,44 @@ impl Installer {
             .into_any_element()
     }
 
+    /// The button back from the review.
+    fn review_back(cx: &mut Context<Self>) -> AnyElement {
+        any(button("back", "Back").icon(IconName::ArrowLeft).on_click(
+            cx.listener(|this, _, window, cx| {
+                if this.simple {
+                    this.open_last_step(window, cx);
+                } else {
+                    this.open_hub(cx);
+                }
+            })
+        ))
+    }
+
     /// The review screen.
     pub fn render_review(
         &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>
     ) -> (AnyElement, AnyElement) {
+        let changed = if self.stopped_before {
+            "What the stopped installation changed on the disks stays changed."
+        } else {
+            "Nothing has been changed yet."
+        };
         let Some(state) = self.review.clone() else {
-            return (div().into_any_element(), div().into_any_element());
+            let content = column()
+                .child(Self::heading("Review the installation", changed))
+                .child(
+                    div()
+                        .mt(px(16.))
+                        .child(info_box("Checking this computer…"))
+                )
+                .into_any_element();
+            let footer = Self::footer(
+                div().into_any_element(),
+                vec![Self::review_back(cx)]
+            );
+            return (content, footer);
         };
         let sections = &state.review.sections;
         let find = |title: &str| sections.iter().find(|s| s.title == title);
@@ -275,8 +341,7 @@ impl Installer {
         let mut content = column()
             .child(Self::heading(
                 "Review the installation",
-                "Nothing has been changed yet. Check everything below, then \
-                 confirm."
+                format!("{changed} Check everything below, then confirm.")
             ))
             .child(
                 row()
@@ -438,18 +503,7 @@ impl Installer {
             ),
             None => div().into_any_element()
         };
-        let mut buttons = vec![
-            any(button("back", "Back").icon(IconName::ArrowLeft).on_click(
-                cx.listener(|this, _, window, cx| {
-                    if this.simple {
-                        this.open_last_step(window, cx);
-                    } else {
-                        this.open_hub(cx);
-                    }
-                })
-            )),
-            any(install),
-        ];
+        let mut buttons = vec![Self::review_back(cx), any(install)];
         if simple {
             buttons.insert(0, Self::advanced_button(cx));
         }
@@ -464,6 +518,10 @@ impl Installer {
         _window: &mut Window,
         cx: &mut Context<Self>
     ) {
+        // Enter again, or held, does not start another countdown.
+        if self.dialog.is_some() {
+            return;
+        }
         let typed = self.value("confirm-disk", cx);
         let distro = self.distro().name.clone();
         let Some(state) = &mut self.review else {
@@ -530,7 +588,9 @@ impl Installer {
             destructive
         });
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        // Kept to stop it: one that was cancelled must not count for the
+        // next.
+        self.countdown = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
@@ -544,8 +604,7 @@ impl Installer {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     /// One tenth of a second of the countdown; `false` when it is over.
@@ -565,6 +624,7 @@ impl Installer {
 
     /// Cancels the countdown.
     pub fn cancel_countdown(&mut self, cx: &mut Context<Self>) {
+        self.countdown = None;
         self.dialog = None;
         self.notice = Some("Cancelled. Nothing was changed.".to_string());
         cx.notify();

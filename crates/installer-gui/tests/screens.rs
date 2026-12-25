@@ -13,8 +13,10 @@ use gpui_kit::{
     size
 };
 use napled::ThemeMode;
+use zoios_installer::cleanup::Opened;
 use zoios_installer::config::{
-    Credentials, DiskConfig, Filesystem, InstallConfig
+    Credentials, DiskConfig, Filesystem, InstallConfig, ManualLayout,
+    ManualMount, ManualPartition, Unlock
 };
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
@@ -319,6 +321,13 @@ fn run(dir: PathBuf) {
         }
     );
     shots.shot(
+        "04c-user-without-password",
+        options(distro.clone()),
+        config.clone(),
+        none.clone(),
+        |i, window, cx| i.open_page(Page::Users, window, cx)
+    );
+    shots.shot(
         "03i-firewall",
         options(distro.clone()),
         config.clone(),
@@ -331,7 +340,8 @@ fn run(dir: PathBuf) {
         config.clone(),
         credentials.clone(),
         |i, window, cx| {
-            i.open_review(window, cx);
+            i.screen = Screen::Review;
+            i.show_review(&testing::machine(), window, cx);
             i.set_value("confirm-disk", "nvme0n1", window, cx);
         }
     );
@@ -341,7 +351,8 @@ fn run(dir: PathBuf) {
         config.clone(),
         credentials.clone(),
         |i, window, cx| {
-            i.open_review(window, cx);
+            i.screen = Screen::Review;
+            i.show_review(&testing::machine(), window, cx);
             i.set_value("confirm-disk", "nvme0n1", window, cx);
             i.dialog = Some(Dialog::Countdown {
                 what: "Erasing nvme0n1 and installing".to_string(),
@@ -405,6 +416,7 @@ fn run(dir: PathBuf) {
                 progress.apply(Message::Line(kind, line.to_string()));
             }
             if failed {
+                progress.apply(Message::Opened(Opened::default()));
                 progress.apply(Message::Done(
                     Some(PathBuf::from("/var/log/zoios-installer/install.log")),
                     Err("`zoi --yes system distro build --target /mnt` \
@@ -439,6 +451,29 @@ fn run(dir: PathBuf) {
         move |i, window, cx| {
             failed(i, window, cx);
             i.open_save_log(cx);
+        }
+    );
+    let failed = progress(true);
+    shots.shot(
+        "07d-closing-disks",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        move |i, window, cx| {
+            failed(i, window, cx);
+            if let Some(progress) = &mut i.progress {
+                progress.closing = true;
+            }
+        }
+    );
+    shots.shot(
+        "07e-review-again",
+        options(distro.clone()),
+        config.clone(),
+        credentials.clone(),
+        |i, window, cx| {
+            i.stopped_before = true;
+            i.show_review(&testing::machine(), window, cx);
         }
     );
     shots.shot(
@@ -480,6 +515,37 @@ fn run(dir: PathBuf) {
             i.pending_device = Some("/dev/nvme0n1".to_string());
             i.open_page(Page::Manual, window, cx);
             i.close_dialog(cx);
+        }
+    );
+    let mut swap = config.clone();
+    let part = |device: &str, mount| ManualPartition {
+        partition: device.to_string(),
+        mount,
+        filesystem: (mount == ManualMount::Root).then_some(Filesystem::Btrfs),
+        format: true,
+        format_anyway: false
+    };
+    swap.disk = Some(DiskConfig::Manual(ManualLayout {
+        device: "/dev/nvme0n1".to_string(),
+        partitions: vec![
+            part("/dev/nvme0n1p4", ManualMount::Swap),
+            part("/dev/nvme0n1p5", ManualMount::Root),
+        ],
+        encrypt: true,
+        unlock: Unlock::Passphrase,
+        compress: true,
+        keep_home: false
+    }));
+    shots.shot(
+        "09b-manual-encrypted-swap",
+        options(distro.clone()),
+        swap,
+        credentials.clone(),
+        |i, window, cx| {
+            i.open_page(Page::Manual, window, cx);
+            if let Some(draft) = &mut i.draft {
+                draft.disk.selected = Some(3);
+            }
         }
     );
     shots.shot(
@@ -659,7 +725,9 @@ fn run(dir: PathBuf) {
             move |i, window, cx| {
                 i.configure(window, cx);
                 i.page_done(window, cx);
-                i.pick_simple_disk("/dev/nvme1n1".to_string(), cx);
+                let disk = "/dev/nvme1n1";
+                i.pick_simple_disk(disk.to_string(), cx);
+                i.take_details(disk, testing::inspect(disk), cx);
                 i.page_done(window, cx);
                 for (field, text) in [
                     ("user-full-name", "Alex Doe"),

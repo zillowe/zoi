@@ -73,6 +73,11 @@ pub fn popover() -> Hsla {
     palette().popover
 }
 
+/// The outline of what has the keyboard's focus.
+pub fn ring() -> Hsla {
+    palette().ring
+}
+
 /// The primary colour (buttons, selection).
 pub fn primary() -> Hsla {
     palette().primary

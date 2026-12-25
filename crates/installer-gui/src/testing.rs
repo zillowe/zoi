@@ -20,6 +20,7 @@ use zoios_installer::review::Machine;
 use zoios_installer::shrink::Candidate;
 
 use crate::facts::{DiskInfo, Facts, LiveStatus};
+use crate::worker::Message;
 
 /// The made-up disks.
 #[must_use]
@@ -129,7 +130,9 @@ pub fn machine() -> Machine {
         zfs: true,
         stratis: true,
         secure_boot: SecureBootState::SetupMode,
-        details: None
+        details: None,
+        unknown_settings: Vec::new(),
+        unknown_services: Vec::new()
     }
 }
 
@@ -298,6 +301,13 @@ pub fn facts() -> Facts {
                 size: "57.7G".to_string(),
                 mounted: None
             }])
+        }),
+        rescan: Arc::new(|| None),
+        load_keymap: Arc::new(|_| {}),
+        close: Arc::new(|opened, _| {
+            let (sender, messages) = std::sync::mpsc::channel();
+            let _ = sender.send(Message::Closed(opened, Ok(())));
+            messages
         }),
         status: Arc::new(|| LiveStatus {
             network: "Wired · connected".to_string(),

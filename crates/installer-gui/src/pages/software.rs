@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use zoios_installer::config::Firmware;
 
-use crate::app::Installer;
+use crate::app::{Installer, Screen};
 use crate::pages::grid;
 use crate::summary::Page;
 use crate::widgets::{
@@ -65,24 +65,13 @@ impl Installer {
                 );
             }
             Page::Source => {
-                let candidates = (self.facts.offline)();
                 let spec = self.config.offline_packages.clone();
-                let option = match &spec {
-                    None => 0,
-                    Some(spec) => candidates
-                        .iter()
-                        .position(|c| c.path.to_string_lossy() == spec.as_str())
-                        .map_or(candidates.len() + 1, |i| i + 1)
-                };
-                let typed = if option == candidates.len() + 1 {
-                    spec.unwrap_or_default()
-                } else {
-                    String::new()
-                };
                 if let Some(draft) = &mut self.draft {
-                    draft.candidates = candidates;
-                    draft.option = option;
+                    // Another folder, until the sets are found.
+                    draft.option = usize::from(spec.is_some());
                 }
+                let typed = spec.unwrap_or_default();
+                self.look_for_sets(window, cx);
                 self.input(
                     "folder",
                     &typed,
@@ -94,6 +83,52 @@ impl Installer {
                 );
             }
             _ => {}
+        }
+    }
+
+    /// Looks for offline package sets, in the background: it mounts volumes.
+    fn look_for_sets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.draft else { return };
+        draft.looking = true;
+        let look = self.facts.offline.clone();
+        let work = cx.background_executor().spawn(async move { look() });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.take_sets(found, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Lists the package sets `found`, and picks the one whose folder is in
+    /// the field.
+    fn take_sets(
+        &mut self,
+        found: Vec<zoios_installer::offline::Candidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        if self.screen != Screen::Detail(Page::Source) {
+            return;
+        }
+        let typed = self.value("folder", cx).trim().to_string();
+        let Some(draft) = &mut self.draft else { return };
+        if !std::mem::take(&mut draft.looking) {
+            return;
+        }
+        cx.notify();
+        let position = found
+            .iter()
+            .position(|c| c.path.to_string_lossy() == typed.as_str());
+        let other = found.len() + 1;
+        draft.candidates = found;
+        if draft.option == 0 {
+            return;
+        }
+        draft.option = position.map_or(other, |i| i + 1);
+        if position.is_some() {
+            self.set_value("folder", "", window, cx);
         }
     }
 
@@ -328,7 +363,7 @@ impl Installer {
 
     /// The field loading drivers from a USB stick.
     fn render_drivers(&self, cx: &mut Context<Self>) -> AnyElement {
-        let loading = self.draft.as_ref().is_some_and(|d| d.attaching);
+        let loading = self.loading_drivers;
         let loaded = self.config.drivers.as_ref();
         column()
             .mt(px(18.))
@@ -371,14 +406,14 @@ impl Installer {
     /// the disks again. An empty field forgets them.
     pub fn load_drivers(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>
     ) {
         let spec = self.value("drivers", cx).trim().to_string();
-        let Some(draft) = &mut self.draft else { return };
-        if draft.attaching {
+        if self.loading_drivers {
             return;
         }
+        let Some(draft) = &mut self.draft else { return };
         self.notice = None;
         cx.notify();
         if spec.is_empty() {
@@ -390,31 +425,86 @@ impl Installer {
             self.notice = Some(format!("'{spec}' names no folder."));
             return;
         }
-        draft.attaching = true;
+        self.load_drivers_from(spec, cx);
+    }
+
+    /// Loads the drivers in the folder `spec`, in the background, and lists
+    /// the disks again.
+    fn load_drivers_from(&mut self, spec: String, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.loading_drivers, true) {
+            return;
+        }
+        cx.notify();
         let load = self.facts.load_drivers.clone();
         let wanted = spec.clone();
         let work = cx.background_executor().spawn(async move { load(&wanted) });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                this.loading_drivers = false;
                 match result {
                     Ok(disks) => {
-                        this.facts.disks = disks;
+                        this.set_disks(disks);
                         // They stay loaded whatever becomes of the page.
                         this.config.drivers = Some(spec.clone());
                         if let Some(draft) = &mut this.draft {
                             draft.config.drivers = Some(spec);
                         }
                     }
-                    Err(e) => this.notice = Some(format!("{e}."))
-                }
-                if let Some(draft) = &mut this.draft {
-                    draft.attaching = false;
+                    // Only the pages with a footer note show it there.
+                    Err(e) if matches!(this.screen, Screen::Detail(_)) => {
+                        this.notice = Some(format!("{e}."));
+                    }
+                    Err(e) => {
+                        let text = format!("{e}.");
+                        this.message("The drivers were not loaded", &text, cx);
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// The drivers found on a volume that is plugged in and not loaded:
+    /// they may be what a missing disk needs. A dry run loads none.
+    #[must_use]
+    pub fn found_drivers(&self) -> Option<&str> {
+        self.facts
+            .drivers
+            .as_deref()
+            .filter(|_| self.config.drivers.is_none() && !self.options.dry_run)
+    }
+
+    /// The offer to load the drivers found, if there are any.
+    pub fn drivers_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let spec = self.found_drivers()?.to_string();
+        Some(
+            row()
+                .gap(px(10.))
+                .items_center()
+                .child(hint(format!(
+                    "Extra drivers are plugged in ({spec}). They run as part \
+                     of the system: only load those you trust."
+                )))
+                .child(
+                    button(
+                        "load-found-drivers",
+                        if self.loading_drivers {
+                            "Loading…"
+                        } else {
+                            "Load the drivers"
+                        }
+                    )
+                    .disabled(self.loading_drivers)
+                    .on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.load_drivers_from(spec.clone(), cx);
+                        }
+                    ))
+                )
+                .into_any_element()
+        )
     }
 
     /// The package source page.
@@ -423,6 +513,7 @@ impl Installer {
             return div().into_any_element();
         };
         let option = draft.option;
+        let looking = draft.looking;
         let other = draft.candidates.len() + 1;
         let mut cards: Vec<AnyElement> = vec![
             radio_card(
@@ -474,6 +565,11 @@ impl Installer {
                 zoios_installer::offline::LABEL
             ))))
             .child(column().mt(px(14.)).gap(px(8.)).children(cards))
+            .when(looking, |c| {
+                c.child(
+                    div().mt(px(8.)).child(hint("Looking for package sets…"))
+                )
+            })
             .when(option == other, |c| {
                 c.child(
                     div().mt(px(12.)).child(field(

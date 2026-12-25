@@ -26,7 +26,9 @@ zoios-installer-gui-launch
 
 It uses `sudo` when that needs no password, else `pkexec`, and passes the
 session's display variables (`WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY`,
-`XDG_RUNTIME_DIR`) on; neither keeps them by itself.
+`XDG_RUNTIME_DIR`) and `ZOI` on; neither keeps them by itself. It does not
+pass `ZOIOS_CREDS_DECRYPTION_KEY`, which other users could see in the list
+of processes: the installer asks for that password.
 
 Started as another user it shows a screen saying so, and quits. To look
 around without changing anything, it runs as any user with `--dry-run`: the

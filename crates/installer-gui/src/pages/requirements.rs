@@ -33,14 +33,44 @@ impl Installer {
         window: &mut Window,
         cx: &mut Context<Self>
     ) {
-        self.package_set =
-            !self.status.online && !(self.facts.offline)().is_empty();
+        if self.leaving_welcome {
+            return;
+        }
+        if self.status.online {
+            self.package_set = false;
+            self.left_welcome(window, cx);
+            return;
+        }
+        // Looking for a package set mounts volumes.
+        self.leaving_welcome = true;
+        cx.notify();
+        let look = self.facts.offline.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { !look().is_empty() });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.leaving_welcome = false;
+                this.package_set = found;
+                cx.notify();
+                if this.screen == Screen::Welcome {
+                    this.left_welcome(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Goes on from the welcome screen, once what the machine has is known.
+    fn left_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if met(&self.requirements()) {
             self.configure(window, cx);
             return;
         }
         self.form = crate::app::Form::default();
         self.screen = Screen::Requirements;
+        self.rescan(cx);
         cx.notify();
     }
 
@@ -109,6 +139,31 @@ impl Installer {
                 format!("What this computer has for installing {name}.")
             ))
             .child(panel().mt(px(18.)).children(rows))
+            .child(
+                row()
+                    .mt(px(10.))
+                    .gap(px(10.))
+                    .items_center()
+                    .child(
+                        button(
+                            "rescan-disks",
+                            if self.scanning {
+                                "Looking…"
+                            } else {
+                                "Look for disks again"
+                            }
+                        )
+                        .ghost()
+                        .icon(IconName::RotateCcw)
+                        .disabled(self.scanning)
+                        .on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.rescan(cx);
+                            }
+                        ))
+                    )
+                    .children(self.drivers_offer(cx))
+            )
             .into_any_element();
         let note = if ready {
             Self::footer_note(
@@ -120,7 +175,8 @@ impl Installer {
             Self::footer_note(
                 IconName::Info,
                 theme::muted_foreground(),
-                "The network and power are checked again as they change."
+                "The network and power are checked again as they change, the \
+                 disks when you look again."
             )
         };
         let footer = Self::footer(

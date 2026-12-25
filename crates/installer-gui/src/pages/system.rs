@@ -136,40 +136,7 @@ impl Installer {
                         ),
                         _ => Default::default()
                     };
-                if self.facts.interfaces.is_empty() {
-                    self.input(
-                        "interface",
-                        &interface,
-                        "enp1s0",
-                        false,
-                        window,
-                        cx
-                    );
-                } else {
-                    let options = self
-                        .facts
-                        .interfaces
-                        .iter()
-                        .map(|i| (i.clone(), i.clone()))
-                        .collect();
-                    let current = if interface.is_empty() {
-                        self.facts
-                            .interfaces
-                            .first()
-                            .cloned()
-                            .unwrap_or_default()
-                    } else {
-                        interface
-                    };
-                    self.choice(
-                        "interface",
-                        options,
-                        &current,
-                        false,
-                        window,
-                        cx
-                    );
-                }
+                self.interface_choice(&interface, window, cx);
                 self.input(
                     "address",
                     &address,
@@ -244,6 +211,34 @@ impl Installer {
             }
             _ => {}
         }
+    }
+
+    /// Adds the field of the network interface, on `current` (empty: the
+    /// first): a select of those there are, or an input without any.
+    pub fn interface_choice(
+        &mut self,
+        current: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>
+    ) {
+        if self.facts.interfaces.is_empty() {
+            self.form.selects.remove("interface");
+            self.input("interface", current, "enp1s0", false, window, cx);
+            return;
+        }
+        self.form.inputs.remove("interface");
+        let options = self
+            .facts
+            .interfaces
+            .iter()
+            .map(|i| (i.clone(), i.clone()))
+            .collect();
+        let current = if current.is_empty() {
+            self.facts.interfaces.first().cloned().unwrap_or_default()
+        } else {
+            current.to_string()
+        };
+        self.choice("interface", options, &current, false, window, cx);
     }
 
     /// Called when a select of the network page changes.
@@ -1092,15 +1087,18 @@ impl Installer {
                 let Some(draft) = &mut self.draft else {
                     return Ok(());
                 };
-                if matches!(draft.config.dns, Some(Dns::Custom(_)))
-                    && draft.option != 3
-                {
+                if matches!(draft.config.dns, Some(Dns::Custom(_))) {
                     let servers =
                         own_dns.split_whitespace().map(String::from).collect();
-                    draft.config.dns = Some(
-                        Dns::try_from(DnsSetting::Servers(servers))
-                            .map_err(|e| format!("{e}."))?
-                    );
+                    let dns = Dns::try_from(DnsSetting::Servers(servers))
+                        .map_err(|e| format!("{e}."));
+                    // Without a network they are not shown, so nothing is
+                    // wrong with them: they are only left out.
+                    draft.config.dns = if draft.option == 3 {
+                        dns.ok()
+                    } else {
+                        Some(dns?)
+                    };
                 }
                 draft.config.links =
                     netlink::parse(&links).map_err(|e| format!("{e}."))?;

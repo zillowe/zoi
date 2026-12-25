@@ -13,6 +13,7 @@ pub mod app;
 pub mod facts;
 pub mod lang;
 pub mod pages;
+pub mod start;
 pub mod summary;
 pub mod system;
 pub mod testing;
@@ -21,6 +22,7 @@ pub mod widgets;
 pub mod worker;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
@@ -29,12 +31,13 @@ use gpui_kit::{
     WindowOptions, px, size
 };
 use zoios_installer::config::{
-    CREDS_KEY_ENV, Credentials, InstallConfig, read_credentials, read_json
+    CREDS_KEY_ENV, Credentials, InstallConfig, read_config, read_credentials
 };
 use zoios_installer::distro::Distro;
 
-use crate::app::{Installer, Options};
+use crate::app::Options;
 use crate::facts::Facts;
+use crate::start::{LoadFn, Loaded, Start};
 
 /// The Lucide icons the installer draws, embedded (the component library
 /// embeds only its own).
@@ -59,6 +62,8 @@ mod icons {
             Clock,
             Cpu,
             Download,
+            Eye,
+            EyeOff,
             HardDrive,
             HardDriveDownload,
             Info,
@@ -176,10 +181,11 @@ pub fn prepare(
     args: &Args
 ) -> Result<(Options, InstallConfig, Credentials, Option<String>)> {
     let (distro, source) = Distro::load(args.distro.as_deref())?;
-    let config = match &args.config {
-        Some(source) => read_json::<InstallConfig>(source)?,
+    let mut config = match &args.config {
+        Some(source) => read_config(source)?,
         None => InstallConfig::defaults(&distro)
     };
+    zoios_installer::diskname::find(&mut config);
     let mut sealed = None;
     let credentials = match &args.creds {
         Some(source) => {
@@ -235,21 +241,28 @@ pub fn prepare(
 /// name of the desktop entry and `AppStream` metainfo in `data/`.
 pub const APP_ID: &str = "org.zillowe.ZoiosInstaller";
 
-/// Opens the installer window and runs until it is closed.
+/// `text` after `before`, when there is one.
+fn joined(before: Option<String>, text: String) -> String {
+    match before {
+        Some(before) => format!("{before} {text}"),
+        None => text
+    }
+}
+
+/// Reads what the installer starts with: the answers (`args`', or those
+/// found on this machine), the drivers they name, and the machine. Without
+/// `answers`, none are used.
 ///
 /// # Errors
 ///
 /// Returns an error if the distribution or a configuration cannot be read.
-pub fn run(args: &Args) -> Result<()> {
-    if !args.dry_run {
-        zoios_installer::updates::apply(
-            args.updates.as_deref(),
-            &zoi_program(args)
-        )?;
-    }
+pub fn load(args: &Args, answers: bool) -> Result<Loaded> {
     let mut args = args.clone();
     let mut origin = None;
-    if args.config.is_none()
+    if !answers {
+        args.config = None;
+        args.creds = None;
+    } else if args.config.is_none()
         && !args.no_answers
         && let Some(found) = zoios_installer::answers::find()
     {
@@ -258,12 +271,10 @@ pub fn run(args: &Args) -> Result<()> {
         args.creds = args.creds.or(found.creds);
     }
     let (mut options, mut config, credentials, sealed) = prepare(&args)?;
-    if let Some(origin) = origin {
-        options.warning = Some(match options.warning {
-            Some(warning) => format!("{origin} {warning}"),
-            None => origin
-        });
+    if let Some(warning) = options.warning.take() {
+        origin = Some(joined(origin, warning));
     }
+    options.warning = origin;
     // Before the disks are looked at.
     if config.drivers.is_none() {
         config.drivers =
@@ -274,10 +285,7 @@ pub fn run(args: &Args) -> Result<()> {
         && let Err(e) = zoios_installer::drivers::load_quietly(spec)
     {
         let problem = format!("The extra drivers were not loaded: {e:#}.");
-        options.warning = Some(match options.warning {
-            Some(warning) => format!("{warning} {problem}"),
-            None => problem
-        });
+        options.warning = Some(joined(options.warning.take(), problem));
         config.drivers = None;
     }
     let facts = Facts::detect(&options.distro, &options.target);
@@ -291,14 +299,48 @@ pub fn run(args: &Args) -> Result<()> {
         config.secure_boot =
             Some(zoios_installer::config::SecureBootSetup::default());
     }
-    let title = format!("Install {}", options.distro.name);
+    Ok(Loaded {
+        options,
+        facts,
+        config,
+        credentials,
+        sealed
+    })
+}
+
+/// Opens the installer window and runs until it is closed. What goes wrong
+/// is said in the window.
+///
+/// # Errors
+///
+/// Returns an error if the window cannot be shown.
+pub fn run(args: &Args) -> Result<()> {
+    // Before the window: the new installer replaces this one.
+    let outdated = (!args.dry_run)
+        .then(|| {
+            zoios_installer::updates::apply(
+                args.updates.as_deref(),
+                &zoi_program(args)
+            )
+        })
+        .and_then(Result::err)
+        .map(|e| format!("This installer was not updated: {e:#}."));
+    let args = args.clone();
+    let load: Arc<LoadFn> = Arc::new(move |answers| {
+        let mut loaded = load(&args, answers).map_err(|e| format!("{e:#}"))?;
+        if let Some(problem) = &outdated {
+            let before = loaded.options.warning.take();
+            loaded.options.warning = Some(joined(before, problem.clone()));
+        }
+        Ok(loaded)
+    });
     gpui_kit::application().with_assets(ASSETS).run(move |cx| {
         theme::install(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let window = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
+                title: Some("Installer".into()),
                 ..Default::default()
             }),
             window_min_size: Some(size(px(1100.), px(720.))),
@@ -307,20 +349,7 @@ pub fn run(args: &Args) -> Result<()> {
             ..Default::default()
         };
         gpui_kit::open_window(window, cx, move |window, cx| {
-            cx.new(|cx| {
-                let mut installer = Installer::new(
-                    options,
-                    facts,
-                    config,
-                    credentials,
-                    window,
-                    cx
-                );
-                if let Some(source) = sealed {
-                    installer.ask_credentials_password(source, window, cx);
-                }
-                installer
-            })
+            cx.new(|cx| Start::new(load, window, cx))
         })
         .detach();
         cx.on_window_closed(|cx, _| {

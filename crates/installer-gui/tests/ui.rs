@@ -3,17 +3,23 @@
 //! refuses.
 
 use std::path::PathBuf;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, ScrollDelta, TestAppContext, Window,
-    WindowHandle, point, px, size
+    AppContext as _, Context, Entity, ScrollDelta, TestAppContext,
+    VisualTestContext, Window, WindowHandle, point, px, size
 };
 use napled::ThemeMode;
 use zoi_system::dns::Dns;
+use zoios_installer::beside::DiskDetails;
+use zoios_installer::cleanup;
 use zoios_installer::config::{
-    Credentials, DiskConfig, Filesystem, Firewall, InstallConfig, Network
+    Credentials, DiskConfig, Filesystem, Firewall, InstallConfig, ManualLayout,
+    ManualMount, ManualPartition, Network, Shrink, Unlock
 };
 use zoios_installer::distro::Distro;
 use zoios_installer_gui::app::{Dialog, Installer, Options, Screen};
@@ -21,8 +27,9 @@ use zoios_installer_gui::facts::{Facts, LiveStatus};
 use zoios_installer_gui::pages::destination::DiskMode;
 use zoios_installer_gui::pages::finish::After;
 use zoios_installer_gui::pages::progress::Progress;
+use zoios_installer_gui::start::{Loaded, Start};
 use zoios_installer_gui::summary::{self, Page};
-use zoios_installer_gui::worker::Message;
+use zoios_installer_gui::worker::{LineKind, Message};
 use zoios_installer_gui::{testing, theme};
 
 /// The built-in distribution (Parlex Linux).
@@ -110,6 +117,26 @@ impl Opened {
                 cx
             );
         });
+    }
+
+    /// Presses the keys `keys`, one after the other.
+    fn press(&self, cx: &mut TestAppContext, keys: &[&str]) {
+        for key in keys {
+            self.window(cx, |window, cx| window.press(key, cx));
+        }
+    }
+
+    /// The user closes the window. Whether it closes.
+    fn close(&self, cx: &mut TestAppContext) -> bool {
+        let closes = VisualTestContext::from_window(self.window.into(), cx)
+            .simulate_close();
+        cx.run_until_parked();
+        closes
+    }
+
+    /// The text of input `key`.
+    fn value(&self, cx: &mut TestAppContext, key: &str) -> String {
+        self.installer.read_with(cx, |i, cx| i.value(key, cx))
     }
 
     /// What the installer holds.
@@ -452,6 +479,26 @@ fn the_recovery_key_has_to_be_kept_before_leaving(cx: &mut TestAppContext) {
     opened.click(cx, "key-kept");
     assert!(opened.read(cx, |i| i.key_kept));
     // Then what to do next is asked, as without a key.
+    opened.click(cx, "after-poweroff");
+    assert_eq!(opened.read(cx, |i| i.after), After::PowerOff);
+}
+
+#[gpui_kit::test]
+fn warnings_of_the_installation_are_kept_for_the_end(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, _, cx| {
+        let mut progress = Progress::new(None);
+        progress.apply(Message::Warning("the service a".to_string()));
+        progress.apply(Message::Done(None, Ok(None)));
+        i.progress = Some(progress);
+        i.screen = Screen::Finish;
+        cx.notify();
+    });
+    assert_eq!(
+        opened.read(cx, |i| i.progress.as_ref().map(|p| p.warnings.clone())),
+        Some(vec!["the service a".to_string()])
+    );
+    // It is installed all the same.
     opened.click(cx, "after-poweroff");
     assert_eq!(opened.read(cx, |i| i.after), After::PowerOff);
 }
@@ -1288,4 +1335,762 @@ fn a_loaded_configuration_opens_the_summary(cx: &mut TestAppContext) {
     opened.click(cx, "continue");
     assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
     assert!(!opened.read(cx, |i| i.advanced));
+}
+
+/// Shows an installation that is running.
+fn run_installation(cx: &mut TestAppContext, opened: &Opened) {
+    opened.update(cx, |i, _, cx| {
+        i.progress = Some(Progress::new(None));
+        i.screen = Screen::Install;
+        cx.notify();
+    });
+}
+
+#[gpui_kit::test]
+fn a_running_installation_keeps_the_window_open(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    run_installation(cx, &opened);
+    assert!(!opened.close(cx));
+    assert!(matches!(
+        opened.read(cx, |i| i.dialog.clone()),
+        Some(Dialog::Message { .. })
+    ));
+    // Once it stopped there is nothing to lose.
+    opened.update(cx, |i, _, cx| {
+        i.close_dialog(cx);
+        if let Some(progress) = &mut i.progress {
+            progress.apply(Message::Done(None, Err("no".to_string())));
+        }
+    });
+    assert!(opened.close(cx));
+}
+
+#[gpui_kit::test]
+fn a_dry_run_can_be_closed_at_any_time(cx: &mut TestAppContext) {
+    let (config, credentials) = testing::complete(&distro());
+    let opened = open(cx, options(true), testing::facts(), config, credentials);
+    run_installation(cx, &opened);
+    assert!(opened.close(cx));
+}
+
+#[gpui_kit::test]
+fn the_window_stays_until_the_recovery_key_is_kept(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    opened.update(cx, |i, _, cx| {
+        let mut progress = Progress::new(None);
+        progress.apply(Message::Done(None, Ok(Some("cbdefghi".to_string()))));
+        i.progress = Some(progress);
+        i.screen = Screen::Finish;
+        cx.notify();
+    });
+    assert!(!opened.close(cx));
+    opened.update(cx, |i, _, cx| {
+        i.close_dialog(cx);
+        i.key_kept = true;
+    });
+    assert!(opened.close(cx));
+}
+
+#[gpui_kit::test]
+fn closing_asks_and_stops_the_countdown(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    opened.update(cx, |i, _, cx| i.open_hub(cx));
+    assert!(!opened.close(cx));
+    assert_eq!(
+        opened.read(cx, |i| i.dialog.clone()),
+        Some(Dialog::ConfirmQuit)
+    );
+    opened.update(cx, |i, _, cx| {
+        i.start_countdown("Installing".to_string(), true, cx);
+    });
+    assert!(!opened.close(cx));
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    assert!(opened.read(cx, |i| i.progress.is_none()));
+}
+
+/// The tenths of a second left of the countdown.
+fn tenths_left(cx: &mut TestAppContext, opened: &Opened) -> Option<u64> {
+    opened.read(cx, |i| match &i.dialog {
+        Some(Dialog::Countdown { tenths, .. }) => Some(*tenths),
+        _ => None
+    })
+}
+
+#[gpui_kit::test]
+fn a_cancelled_countdown_does_not_count_for_the_next(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    let start = |cx: &mut TestAppContext| {
+        opened.update(cx, |i, _, cx| {
+            i.start_countdown("Installing".to_string(), true, cx);
+        });
+    };
+    start(cx);
+    let all = tenths_left(cx, &opened).expect("a countdown");
+    // Any key stops it.
+    opened.press(cx, &["escape"]);
+    assert_eq!(tenths_left(cx, &opened), None);
+    start(cx);
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(tenths_left(cx, &opened), Some(all - 1));
+}
+
+#[gpui_kit::test]
+fn enter_again_does_not_start_the_countdown_over(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    opened.update(cx, Installer::open_review);
+    opened.update(cx, |i, window, cx| {
+        i.set_value("confirm-disk", "nvme0n1", window, cx);
+        i.confirm_review(window, cx);
+    });
+    let all = tenths_left(cx, &opened).expect("a countdown");
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    opened.update(cx, Installer::confirm_review);
+    assert_eq!(tenths_left(cx, &opened), Some(all - 1));
+}
+
+#[gpui_kit::test]
+fn an_installation_that_vanishes_has_failed(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    let (sender, messages) = channel();
+    sender
+        .send(Message::Log(PathBuf::from("/var/log/x.log")))
+        .expect("sent");
+    drop(sender);
+    let running = opened.update(cx, |i, _, cx| {
+        i.progress = Some(Progress::new(Some(messages)));
+        i.screen = Screen::Install;
+        i.drain_progress(cx)
+    });
+    assert!(!running);
+    opened.read(cx, |i| {
+        let progress = i.progress.as_ref().expect("the progress");
+        assert!(matches!(&progress.result, Some(Err(_))));
+        assert_eq!(progress.log_path, Some(PathBuf::from("/var/log/x.log")));
+    });
+}
+
+#[gpui_kit::test]
+fn the_log_stays_where_it_was_scrolled_to(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    let (sender, messages) = channel();
+    let line = |n: usize| Message::Line(LineKind::Output, format!("line {n}"));
+    for n in 0..200 {
+        sender.send(line(n)).expect("sent");
+    }
+    opened.update(cx, |i, _, cx| {
+        i.progress = Some(Progress::new(Some(messages)));
+        i.screen = Screen::Install;
+        i.drain_progress(cx);
+    });
+    let offset = |cx: &mut TestAppContext| {
+        // A frame, so that the scrolling asked for is done.
+        opened.window(cx, |_, _| {});
+        opened.read(cx, |i| i.progress.as_ref().map(|p| p.scroll.offset().y))
+    };
+    let more = |cx: &mut TestAppContext| {
+        sender.send(line(200)).expect("sent");
+        opened.update(cx, |i, _, cx| i.drain_progress(cx));
+    };
+    let end = offset(cx);
+    // At its end it follows.
+    more(cx);
+    let further = offset(cx);
+    assert!(further < end, "{further:?} {end:?}");
+    opened.window(cx, |window, cx| {
+        window.scroll("log", ScrollDelta::Pixels(point(px(0.), px(500.))), cx);
+    });
+    let read = offset(cx);
+    assert!(read > further, "{read:?} {further:?}");
+    more(cx);
+    assert_eq!(offset(cx), read);
+}
+
+#[gpui_kit::test]
+fn escape_and_tab_stay_with_the_dialog(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    opened.update(cx, |i, _, cx| {
+        i.open_hub(cx);
+        i.ask_quit(cx);
+    });
+    // The first button of the dialog, and nothing behind it.
+    opened.press(cx, &["tab", "enter"]);
+    assert!(opened.read(cx, |i| i.dialog.is_none()));
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+    opened.update(cx, |i, _, cx| i.ask_quit(cx));
+    opened.press(cx, &["escape"]);
+    assert!(opened.read(cx, |i| i.dialog.is_none()));
+}
+
+#[gpui_kit::test]
+fn cards_are_chosen_with_the_keyboard(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Profile, window, cx));
+    let chosen = |cx: &mut TestAppContext| {
+        opened.read(cx, |i| i.draft.as_ref().map(|d| d.config.profile.clone()))
+    };
+    let before = chosen(cx);
+    // Past the way back and the first card.
+    opened.press(cx, &["tab", "tab", "tab", "enter"]);
+    assert_ne!(chosen(cx), before);
+}
+
+#[gpui_kit::test]
+fn fields_have_names_for_screen_readers(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Users, window, cx));
+    opened.window(cx, |window, _| {
+        assert_eq!(window.find("user-name").label(), Some("User name"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_loaded_layout_keeps_what_only_advanced_shows(cx: &mut TestAppContext) {
+    let (mut config, credentials) = testing::complete(&distro());
+    if let Some(DiskConfig::WholeDisk(whole)) = &mut config.disk {
+        whole.lvm = true;
+    }
+    let opened =
+        open(cx, options(false), testing::facts(), config, credentials);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        assert_eq!(i.notice, None);
+        let disk = i.config.disk.as_ref().and_then(DiskConfig::layout);
+        assert_eq!(disk.map(|d| d.lvm), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn configured_network_disks_are_attached(cx: &mut TestAppContext) {
+    let configured = |distro: &Distro| {
+        let mut config = InstallConfig::defaults(distro);
+        config.network_disks =
+            zoios_installer::netdisk::parse("iscsi://10.0.0.5/iqn.a:disk")
+                .expect("a network disk");
+        config
+    };
+    for dry_run in [false, true] {
+        let opened = open(
+            cx,
+            options(dry_run),
+            testing::facts(),
+            configured(&distro()),
+            Credentials::default()
+        );
+        opened.update(cx, |i, _, cx| i.attach_configured(cx));
+        let listed = opened.read(cx, |i| {
+            i.facts.disks.iter().any(|d| d.disk.path == "/dev/sdx")
+        });
+        // A dry run changes nothing, on other machines neither.
+        assert_eq!(listed, !dry_run);
+    }
+}
+
+#[gpui_kit::test]
+fn a_disk_plugged_in_later_is_offered(cx: &mut TestAppContext) {
+    let mut facts = testing::facts();
+    let mut disks = facts.disks.clone();
+    let mut later = disks.first().cloned().expect("a disk");
+    later.disk.path = "/dev/sdy".to_string();
+    disks.push(later);
+    facts.rescan =
+        Arc::new(move || Some((disks.clone(), vec!["usb0".to_string()])));
+    let opened = open(
+        cx,
+        options(false),
+        facts,
+        InstallConfig::defaults(&distro()),
+        Credentials::default()
+    );
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+    });
+    opened.click(cx, "disk-sdy");
+    opened.read(cx, |i| {
+        assert_eq!(
+            i.draft.as_ref().and_then(|d| d.disk.device.as_deref()),
+            Some("/dev/sdy")
+        );
+        assert_eq!(i.facts.interfaces, ["usb0"]);
+    });
+}
+
+#[gpui_kit::test]
+fn the_live_system_gets_the_keymap_but_not_in_a_dry_run(
+    cx: &mut TestAppContext
+) {
+    for dry_run in [false, true] {
+        let loaded = Arc::new(Mutex::new(Vec::new()));
+        let mut facts = testing::facts();
+        let record = loaded.clone();
+        facts.load_keymap = Arc::new(move |keymap| {
+            record.lock().expect("the list").push(keymap.to_string());
+        });
+        let options = Options {
+            live: true,
+            ..options(dry_run)
+        };
+        let opened = open(
+            cx,
+            options,
+            facts,
+            InstallConfig::defaults(&distro()),
+            Credentials::default()
+        );
+        opened.update(cx, |i, _, cx| {
+            i.config.locale = "de_DE.UTF-8".to_string();
+            i.guess_keymap();
+            cx.notify();
+        });
+        let expected: &[&str] = if dry_run { &[] } else { &["de-latin1"] };
+        assert_eq!(*loaded.lock().expect("the list"), expected);
+    }
+}
+
+#[gpui_kit::test]
+fn without_a_network_no_dns_servers_are_needed(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Network, window, cx));
+    opened.click(cx, "dns-own");
+    opened.update(cx, |i, _, cx| i.pick_option(3, cx));
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+    // An empty list could not be read from a saved configuration.
+    assert_eq!(opened.read(cx, |i| i.config.dns.clone()), None);
+}
+
+#[gpui_kit::test]
+fn an_unfinished_step_is_there_again(cx: &mut TestAppContext) {
+    let opened = open_simple(cx);
+    simple_account(cx, &opened);
+    opened.type_into(cx, "user-full-name", "Alex Doe");
+    opened.type_into(cx, "user-pass1", "correct horse battery");
+    opened.click(cx, "back");
+    opened.click(cx, "next");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Detail(Page::Users));
+    assert_eq!(opened.value(cx, "user-full-name"), "Alex Doe");
+    assert_eq!(opened.value(cx, "user-name"), "alex");
+    assert_eq!(opened.value(cx, "user-pass1"), "correct horse battery");
+}
+
+#[gpui_kit::test]
+fn advanced_says_what_it_did_not_keep(cx: &mut TestAppContext) {
+    let opened = open_simple(cx);
+    simple_account(cx, &opened);
+    opened.type_into(cx, "user-full-name", "Alex Doe");
+    opened.click(cx, "advanced");
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Hub);
+    assert!(matches!(
+        opened.read(cx, |i| i.dialog.clone()),
+        Some(Dialog::Message { .. })
+    ));
+}
+
+#[gpui_kit::test]
+fn drivers_that_are_plugged_in_are_offered(cx: &mut TestAppContext) {
+    let mut facts = testing::facts();
+    facts.drivers = Some("LABEL=ZOIOS-DRV".to_string());
+    let opened = open(
+        cx,
+        options(false),
+        facts,
+        InstallConfig::defaults(&distro()),
+        Credentials::default()
+    );
+    opened.click(cx, "load-found-drivers");
+    assert_eq!(
+        opened.read(cx, |i| i.config.drivers.clone()).as_deref(),
+        Some("LABEL=ZOIOS-DRV")
+    );
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("load-found-drivers").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn commands_can_run_before_the_installation(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Commands, window, cx);
+        i.set_value("pre-command", "modprobe -r pcspkr", window, cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        assert_eq!(i.config.pre_commands, ["modprobe -r pcspkr"]);
+        assert_eq!(i.config.custom_commands, [] as [std::string::String; 0]);
+    });
+}
+
+#[gpui_kit::test]
+fn a_weak_passphrase_is_warned_about(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Encryption, window, cx);
+        i.set_value("pass1", "1234", window, cx);
+    });
+    opened.window(cx, |window, _| {
+        let warning = window.find("pass-warning");
+        assert!(
+            warning
+                .label()
+                .is_some_and(|l| l.starts_with("This passphrase is ")),
+            "{:?}",
+            warning.label()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn other_disks_and_raid_levels_follow_the_choices(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+        i.destination_choice("filesystem", "ext4", cx);
+    });
+    opened.click(cx, "disk-nvme1n1");
+    // A frame, in which the selects are made again.
+    opened.window(cx, |_, _| {});
+    let options = |i: &Installer, key: &str| {
+        i.form
+            .selects
+            .get(key)
+            .map(|(_, values)| values.clone())
+            .unwrap_or_default()
+    };
+    opened.read(cx, |i| {
+        let homes = options(i, "home-disk");
+        assert!(homes.contains(&"/dev/nvme0n1".to_string()), "{homes:?}");
+        assert!(!homes.contains(&"/dev/nvme1n1".to_string()), "{homes:?}");
+        let levels = options(i, "raid-level");
+        assert!(levels.contains(&"Raid1".to_string()), "{levels:?}");
+        assert!(!levels.contains(&"BtrfsRaid1".to_string()), "{levels:?}");
+    });
+}
+
+#[gpui_kit::test]
+fn a_start_that_fails_says_why_and_goes_on_without_answers(
+    cx: &mut TestAppContext
+) {
+    cx.update(|cx| {
+        theme::install(cx);
+    });
+    let mut built = None;
+    let window = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+        let start = cx.new(|cx| {
+            Start::new(
+                Arc::new(|answers| {
+                    if answers {
+                        return Err("reading answers.json".to_string());
+                    }
+                    let distro = distro();
+                    Ok(Loaded {
+                        config: InstallConfig::defaults(&distro),
+                        options: options(false),
+                        facts: testing::facts(),
+                        credentials: Credentials::default(),
+                        sealed: None
+                    })
+                }),
+                window,
+                cx
+            )
+        });
+        built = Some(start.clone());
+        Root::new(start, window, cx)
+    });
+    let start = built.expect("the window ran its builder");
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("start-error").label(),
+            Some("reading answers.json")
+        );
+        window.click("start-fresh", cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+    let installer = start
+        .read_with(cx, |start, _| start.installer().cloned())
+        .expect("the installer");
+    assert_eq!(installer.read_with(cx, |i, _| i.screen), Screen::Welcome);
+}
+
+/// Shows an installation that stopped, with what it left open known or not.
+fn stop_installation(cx: &mut TestAppContext, opened: &Opened, known: bool) {
+    opened.update(cx, |i, _, cx| {
+        let mut progress = Progress::new(None);
+        progress.apply(Message::Stage("Creating filesystems".to_string()));
+        if known {
+            progress.apply(Message::Opened(cleanup::Opened::default()));
+        }
+        progress.apply(Message::Done(None, Err("mkfs failed".to_string())));
+        i.progress = Some(progress);
+        i.screen = Screen::Install;
+        cx.notify();
+    });
+}
+
+/// Lets a tenth of a second pass.
+fn pass_a_tenth(cx: &mut TestAppContext) {
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_stopped_installation_goes_back_with_the_answers(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    let answers =
+        opened.read(cx, |i| (i.config.clone(), i.credentials.clone()));
+    stop_installation(cx, &opened, true);
+    opened.click(cx, "try-again");
+    pass_a_tenth(cx);
+    opened.read(cx, |i| {
+        assert_eq!(i.screen, Screen::Review);
+        assert!(i.progress.is_none());
+        assert!(i.stopped_before);
+        assert!(i.dialog.is_none());
+        assert_eq!((i.config.clone(), i.credentials.clone()), answers);
+    });
+    // The disk's name has to be typed again.
+    assert_eq!(opened.value(cx, "confirm-disk"), "");
+    opened.click(cx, "install");
+    assert!(opened.read(cx, |i| i.dialog.is_none()));
+}
+
+#[gpui_kit::test]
+fn disks_that_do_not_close_can_be_closed_again(cx: &mut TestAppContext) {
+    let senders = Arc::new(Mutex::new(Vec::new()));
+    let kept = senders.clone();
+    let facts = Facts {
+        close: Arc::new(move |_, _| {
+            let (sender, messages) = channel();
+            kept.lock().expect("the senders").push(sender);
+            messages
+        }),
+        ..testing::facts()
+    };
+    let (config, credentials) = testing::complete(&distro());
+    let opened = open(cx, options(false), facts, config, credentials);
+    let answer = |result: Result<(), String>| {
+        let sender = senders.lock().expect("the senders").pop();
+        sender
+            .expect("the disks are being closed")
+            .send(Message::Closed(cleanup::Opened::default(), result))
+            .expect("sent");
+    };
+    stop_installation(cx, &opened, true);
+    opened.click(cx, "try-again");
+    pass_a_tenth(cx);
+    assert!(opened.read(cx, Installer::closing));
+    // Meanwhile the window stays, and nothing is closed twice.
+    assert!(!opened.close(cx));
+    opened.update(cx, |i, window, cx| {
+        i.close_dialog(cx);
+        i.try_again(window, cx);
+    });
+    assert_eq!(senders.lock().expect("the senders").len(), 1);
+
+    answer(Err("umount: /mnt: target is busy".to_string()));
+    pass_a_tenth(cx);
+    opened.read(cx, |i| {
+        assert_eq!(i.screen, Screen::Install);
+        assert!(!i.closing());
+        assert!(
+            matches!(
+                &i.dialog,
+                Some(Dialog::Message { title, text })
+                    if title == "The disks could not be closed"
+                        && text.contains("target is busy")
+            ),
+            "{:?}",
+            i.dialog
+        );
+    });
+    opened.update(cx, |i, _, cx| i.close_dialog(cx));
+    opened.click(cx, "try-again");
+    answer(Ok(()));
+    pass_a_tenth(cx);
+    assert_eq!(opened.read(cx, |i| i.screen), Screen::Review);
+}
+
+#[gpui_kit::test]
+fn closing_that_vanishes_is_not_tried_again(cx: &mut TestAppContext) {
+    let facts = Facts {
+        close: Arc::new(|_, _| channel().1),
+        ..testing::facts()
+    };
+    let (config, credentials) = testing::complete(&distro());
+    let opened = open(cx, options(false), facts, config, credentials);
+    stop_installation(cx, &opened, true);
+    opened.click(cx, "try-again");
+    pass_a_tenth(cx);
+    assert!(matches!(
+        opened.read(cx, |i| i.dialog.clone()),
+        Some(Dialog::Message { .. })
+    ));
+    opened.update(cx, |i, _, cx| i.close_dialog(cx));
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("try-again").is_none());
+        assert!(window.try_find("save-log").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_crash_offers_no_way_back(cx: &mut TestAppContext) {
+    let opened = open_complete(cx);
+    stop_installation(cx, &opened, false);
+    opened.window(cx, |window, _| {
+        assert!(window.try_find("try-again").is_none());
+        assert!(window.try_find("save-log").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_user_without_a_password_can_be_changed(cx: &mut TestAppContext) {
+    let (config, mut credentials) = testing::complete(&distro());
+    credentials.users.clear();
+    let opened =
+        open(cx, options(false), testing::facts(), config, credentials);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Users, window, cx));
+    opened.window(cx, |window, _| {
+        assert_eq!(
+            window.find("user-0").label(),
+            Some("alex (sudo), no password")
+        );
+    });
+    opened.update(cx, |i, window, cx| {
+        i.set_value("user-full-name", "Alex Doe", window, cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        assert_eq!(i.notice, None);
+        let user = i.config.users.first().expect("the user");
+        assert_eq!(user.full_name.as_deref(), Some("Alex Doe"));
+        assert!(!i.credentials.has_password("alex"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_user_is_not_named_like_a_system_account(cx: &mut TestAppContext) {
+    let opened = open_fresh(cx);
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Users, window, cx);
+        i.set_value("user-name", "daemon", window, cx);
+        i.set_value("user-pass1", "a long and unusual phrase", window, cx);
+        i.set_value("user-pass2", "a long and unusual phrase", window, cx);
+    });
+    opened.click(cx, "done");
+    opened.read(cx, |i| {
+        assert_eq!(
+            i.notice.as_deref(),
+            Some("'daemon' is not a user name to add.")
+        );
+        assert_eq!(i.config.users, [] as [zoios_installer::config::User; 0]);
+    });
+}
+
+/// The disk as an installation that stopped leaves it: Windows' partition
+/// has 200 GiB already.
+fn shrunk_disk(device: &str) -> Result<DiskDetails, String> {
+    let mut details = testing::inspect(device)?;
+    let sector = details.table.sectorsize;
+    for part in &mut details.table.partitions {
+        if part.node == "/dev/nvme0n1p3" {
+            part.size = (200 << 30) / sector;
+        }
+    }
+    Ok(details)
+}
+
+#[gpui_kit::test]
+fn a_partition_shrunk_before_is_not_shrunk_again(cx: &mut TestAppContext) {
+    let (mut config, credentials) = testing::complete(&distro());
+    if let Some(DiskConfig::WholeDisk(mut whole)) = config.disk.clone() {
+        whole.shrink = Some(Shrink {
+            partition: "/dev/nvme0n1p3".to_string(),
+            size_gib: 200
+        });
+        config.disk = Some(DiskConfig::Beside(whole));
+    }
+    let facts = Facts {
+        inspect: Arc::new(shrunk_disk),
+        machine: Arc::new(|_| zoios_installer::review::Machine {
+            details: Some(shrunk_disk("/dev/nvme0n1")),
+            ..testing::machine()
+        }),
+        ..testing::facts()
+    };
+    let opened = open(cx, options(false), facts, config, credentials);
+    let shrink = |cx: &mut TestAppContext| {
+        opened.read(cx, |i| {
+            i.config
+                .disk
+                .as_ref()
+                .and_then(DiskConfig::layout)
+                .and_then(|d| d.shrink.as_ref())
+                .map(|s| s.size_gib)
+        })
+    };
+    // The page keeps the setting, and the review only adds partitions.
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+    });
+    opened.click(cx, "done");
+    assert_eq!(shrink(cx), Some(200));
+    opened.update(cx, Installer::open_review);
+    opened.read(cx, |i| {
+        let review = &i.review.as_ref().expect("the review").review;
+        assert_eq!(review.shrinks, None);
+        assert_eq!(review.changes.as_deref(), Some("/dev/nvme0n1"));
+    });
+    // Looking for another one starts from the free space there is now.
+    opened.update(cx, |i, window, cx| {
+        i.open_page(Page::Destination, window, cx);
+    });
+    opened.update(cx, Installer::find_shrinkable);
+    opened.click(cx, "done");
+    assert_eq!(opened.read(cx, |i| i.notice.clone()), None);
+    assert_eq!(shrink(cx), None);
+}
+
+#[gpui_kit::test]
+fn a_partition_named_by_its_device_is_listed_once(cx: &mut TestAppContext) {
+    let root = ManualPartition {
+        partition: "/dev/nvme0n1p5".to_string(),
+        mount: ManualMount::Root,
+        filesystem: Some(Filesystem::Ext4),
+        format: true,
+        format_anyway: false
+    };
+    let (mut config, credentials) = testing::complete(&distro());
+    config.disk = Some(DiskConfig::Manual(ManualLayout {
+        device: "/dev/nvme0n1".to_string(),
+        partitions: vec![root.clone()],
+        encrypt: false,
+        unlock: Unlock::Passphrase,
+        compress: false,
+        keep_home: false
+    }));
+    let opened =
+        open(cx, options(false), testing::facts(), config, credentials);
+    opened.update(cx, |i, window, cx| i.open_page(Page::Manual, window, cx));
+    let roots = opened.read(cx, |i| {
+        let layout = i.draft.as_ref().and_then(|d| d.disk.manual.as_ref());
+        layout
+            .map(|l| {
+                l.partitions
+                    .iter()
+                    .filter(|p| p.mount == ManualMount::Root)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    assert_eq!(roots, [root]);
 }

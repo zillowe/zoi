@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, KeyDownEvent,
-    ObjectFit, ParentElement, Role, SharedString, StatefulInteractiveElement,
-    Styled, TestSupportExt as _, Window, div, img, px, relative
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled,
+    TestSupportExt as _, Window, div, img, px, relative
 };
 use napled::prelude::ButtonVariant;
 use zoios_installer::distro::{Distro, Screenshot};
@@ -16,7 +16,7 @@ use zoios_installer::distro::{Distro, Screenshot};
 use crate::app::{Dialog, Installer};
 use crate::pages::{grid, section};
 use crate::theme;
-use crate::widgets::{any, button, column, row};
+use crate::widgets::{any, button, column, reachable, row};
 
 /// The most screenshots in a row.
 const COLUMNS: usize = 3;
@@ -87,8 +87,9 @@ impl Installer {
             .enumerate()
             .map(|(index, shot)| {
                 let profile = name.to_string();
-                column()
-                    .id(SharedString::from(format!("screenshot-{index}")))
+                let card = column()
+                    .id(SharedString::from(format!("screenshot-{index}")));
+                reachable(card)
                     .role(Role::Button)
                     .aria_label(format!("Enlarge: {}", name_of(shot, index)))
                     .gap(px(5.))
@@ -124,15 +125,13 @@ impl Installer {
         &mut self,
         name: &str,
         index: usize,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>
     ) {
         self.dialog = Some(Dialog::Screenshot {
             profile: name.to_string(),
             index
         });
-        // For its keys (see `on_dialog_key`).
-        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -155,25 +154,6 @@ impl Installer {
             index: (index + step) % count
         });
         cx.notify();
-    }
-
-    /// The keys of the large screenshot: the arrows turn it, Escape closes
-    /// it.
-    pub fn on_dialog_key(
-        &mut self,
-        event: &KeyDownEvent,
-        cx: &mut Context<Self>
-    ) {
-        if !matches!(self.dialog, Some(Dialog::Screenshot { .. })) {
-            return;
-        }
-        match event.keystroke.key.as_str() {
-            "escape" => self.close_dialog(cx),
-            "left" => self.turn_screenshot(false, cx),
-            "right" => self.turn_screenshot(true, cx),
-            _ => return
-        }
-        cx.stop_propagation();
     }
 
     /// The dialog showing screenshot `index` of `profile` large.

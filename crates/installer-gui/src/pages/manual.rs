@@ -19,7 +19,7 @@ use crate::app::Installer;
 use crate::theme;
 use crate::widgets::{
     Tone, button, check_row, column, field, findings_box, note_line, panel,
-    row, tag
+    reachable, row, tag
 };
 
 /// `bytes` in GiB or MiB.
@@ -36,6 +36,47 @@ fn size(bytes: u64) -> String {
 /// The value of a partition's use in its select.
 fn use_value(mount: Option<ManualMount>) -> String {
     mount.map_or_else(|| "none".to_string(), |m| m.path().to_string())
+}
+
+/// What the formatting of `part`, used as `used` in `layout`, does to it,
+/// and whether that cannot be turned off.
+fn format_note(
+    layout: &ManualLayout,
+    details: &DiskDetails,
+    part: &TablePartition,
+    used: &ManualPartition
+) -> (String, bool) {
+    let (fstype, label) = manual::filesystem_of(details, part);
+    let empty = fstype.is_empty();
+    let var = used.mount == ManualMount::Var;
+    let forced =
+        empty || var || (used.mount == ManualMount::Root && layout.encrypt);
+    let mut text = if empty {
+        "It holds no filesystem yet.".to_string()
+    } else if var {
+        format!(
+            "It holds {fstype}, which is erased: /var records which packages \
+             are installed."
+        )
+    } else if forced {
+        "Encrypting / formats it.".to_string()
+    } else {
+        let label = if label.is_empty() {
+            String::new()
+        } else {
+            format!(" \"{label}\"")
+        };
+        format!(
+            "It holds {fstype}{label}, which formatting erases; else it is \
+             kept as it is."
+        )
+    };
+    if manual::random_key_swap(layout, details, used).is_some() {
+        text.push_str(
+            " The swap is encrypted with a new random key at each start."
+        );
+    }
+    (text, forced)
 }
 
 impl Installer {
@@ -118,10 +159,12 @@ impl Installer {
                 current.unlock = old.unlock;
                 current.compress = old.compress;
                 for part in &old.partitions {
-                    if manual::find(details, &part.partition).is_some() {
-                        current
-                            .partitions
-                            .retain(|p| p.partition != part.partition);
+                    if let Some(kept) = manual::find(details, &part.partition) {
+                        // The same one can be named in two ways.
+                        current.partitions.retain(|p| {
+                            manual::find(details, &p.partition)
+                                .is_none_or(|t| t.node != kept.node)
+                        });
                         current.partitions.push(part.clone());
                     }
                 }
@@ -336,7 +379,14 @@ impl Installer {
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             let result =
-                crate::system::run_in_terminal("cfdisk", &[device.as_str()]);
+                crate::system::run_in_terminal("cfdisk", &[device.as_str()])
+                    .and_then(|status| {
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(format!("cfdisk stopped with {status}."))
+                        }
+                    });
             // The kernel learns of the new partitions, whatever cfdisk did.
             let _ = std::process::Command::new("partprobe")
                 .arg(&device)
@@ -353,6 +403,8 @@ impl Installer {
                     this.message("cfdisk", &e, cx);
                 }
                 this.reread_pending = true;
+                // What the disks hold may be something else now.
+                this.rescan(cx);
                 cx.notify();
             });
         })
@@ -469,8 +521,10 @@ impl Installer {
                         tag("keep", Tone::Neutral)
                     }
                 });
-                row()
-                    .id(SharedString::from(format!("part-{i}")))
+                let line = row().id(SharedString::from(format!("part-{i}")));
+                reachable(line)
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(part.node.clone())
                     .items_center()
                     .px(px(12.))
                     .py(px(7.))
@@ -554,13 +608,9 @@ impl Installer {
             && let Some(part) = details.table.partitions.get(index)
             && let Some(used) = Self::use_of(&layout, &details, part)
         {
-            content = content.child(self.render_partition_panel(
-                &details,
-                part,
-                used,
-                layout.encrypt,
-                cx
-            ));
+            content = content.child(
+                self.render_partition_panel(&details, part, used, &layout, cx)
+            );
         }
         if layout
             .partitions
@@ -638,35 +688,12 @@ impl Installer {
         details: &DiskDetails,
         part: &TablePartition,
         used: &ManualPartition,
-        encrypt: bool,
+        layout: &ManualLayout,
         cx: &mut Context<Self>
     ) -> AnyElement {
-        let (fstype, label) = manual::filesystem_of(details, part);
+        let encrypt = layout.encrypt;
         let node = part.node.trim_start_matches("/dev/").to_string();
-        let empty = fstype.is_empty();
-        let var = used.mount == ManualMount::Var;
-        let forced =
-            empty || var || (used.mount == ManualMount::Root && encrypt);
-        let description = if empty {
-            "It holds no filesystem yet.".to_string()
-        } else if var {
-            format!(
-                "It holds {fstype}, which is erased: /var records which \
-                 packages are installed."
-            )
-        } else if forced {
-            "Encrypting / formats it.".to_string()
-        } else if label.is_empty() {
-            format!(
-                "It holds {fstype}, which formatting erases; else it is kept \
-                 as it is."
-            )
-        } else {
-            format!(
-                "It holds {fstype} \"{label}\", which formatting erases; else \
-                 it is kept as it is."
-            )
-        };
+        let (description, forced) = format_note(layout, details, part, used);
         let loaders = zoios_installer::beside::other_loaders(
             &details.esp_files,
             &self.options.distro.id
@@ -864,5 +891,40 @@ impl Installer {
         }
         draft.config.disk = Some(DiskConfig::Manual(layout));
         Ok(())
+    }
+}
+
+/// What is said about the partitions.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new swap beside an encrypted `/` is encrypted, and said to be.
+    #[test]
+    fn a_swap_with_a_random_key_says_so() {
+        let details =
+            crate::testing::inspect("/dev/nvme0n1").expect("the disk");
+        let part = details.table.partitions.get(3).expect("a partition");
+        let used = ManualPartition {
+            partition: manual::reference(part),
+            mount: ManualMount::Swap,
+            filesystem: None,
+            format: true,
+            format_anyway: false
+        };
+        let mut layout = ManualLayout {
+            device: "/dev/nvme0n1".to_string(),
+            partitions: vec![used.clone()],
+            encrypt: false,
+            unlock: zoios_installer::config::Unlock::Passphrase,
+            compress: true,
+            keep_home: false
+        };
+        let (text, forced) = format_note(&layout, &details, part, &used);
+        assert!(forced);
+        assert!(!text.contains("random key"), "{text}");
+        layout.encrypt = true;
+        let (text, _) = format_note(&layout, &details, part, &used);
+        assert!(text.contains("a new random key at each start"), "{text}");
     }
 }

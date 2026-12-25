@@ -1,17 +1,20 @@
 //! What the installer knows about the machine: its disks, keymaps,
 //! locales, firmware and so on.
 //!
-//! Everything is read once at start-up ([`Facts::detect`]), except what
-//! needs a disk chosen first (its partition table, the checks before
-//! installing), which goes through functions held here. Tests build
+//! Everything is read at start-up ([`Facts::detect`]), except what needs a
+//! disk chosen first (its partition table, the checks before installing) or
+//! changes meanwhile (the disks plugged in), which goes through functions
+//! held here. Tests build
 //! [`Facts`] by hand ([`Facts::fake`]), so every screen can be shown
 //! without disks or root.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 
 use zoi_system::secure_boot::SecureBootState;
 use zoios_installer::beside::DiskDetails;
+use zoios_installer::cleanup::Opened;
 use zoios_installer::config::{InstallConfig, ManualLayout};
 use zoios_installer::disk::Disk;
 use zoios_installer::distro::Distro;
@@ -20,6 +23,8 @@ use zoios_installer::netdisk::NetworkDisk;
 use zoios_installer::offline::Candidate;
 use zoios_installer::report::Drive;
 use zoios_installer::review::Machine;
+
+use crate::worker::Message;
 
 /// Reads a disk's partition table and EFI system partition.
 pub type InspectFn = dyn Fn(&str) -> Result<DiskDetails, String> + Send + Sync;
@@ -57,6 +62,17 @@ pub type DriversFn =
 pub type ShrinkFn = dyn Fn(&DiskDetails) -> Vec<zoios_installer::shrink::Candidate>
     + Send
     + Sync;
+
+/// Lists the disks and the network interfaces again; `None` when that
+/// tells nothing new.
+pub type RescanFn =
+    dyn Fn() -> Option<(Vec<DiskInfo>, Vec<String>)> + Send + Sync;
+
+/// Switches the live system to a console keymap.
+pub type KeymapFn = dyn Fn(&str) + Send + Sync;
+
+/// Closes what a stopped installation left open, or in a dry run shows it.
+pub type CloseFn = dyn Fn(Opened, bool) -> Receiver<Message> + Send + Sync;
 
 /// Reads the live system's network and power.
 pub type StatusFn = dyn Fn() -> LiveStatus + Send + Sync;
@@ -123,6 +139,12 @@ pub struct Facts {
     pub load_drivers: Arc<DriversFn>,
     /// The volume with drivers that is plugged in, as the setting names it.
     pub drivers: Option<String>,
+    /// Lists the disks and network interfaces again.
+    pub rescan: Arc<RescanFn>,
+    /// Switches the live system to a keymap.
+    pub load_keymap: Arc<KeymapFn>,
+    /// Closes what a stopped installation left open.
+    pub close: Arc<CloseFn>,
     /// Reads the network and power.
     pub status: Arc<StatusFn>
 }
@@ -161,17 +183,25 @@ fn holds(device: &str) -> String {
     found.join(", ")
 }
 
-/// The disks an installation can go to, with what they hold.
+/// The disks an installation can go to, with what they hold, if they can
+/// be listed.
+fn read_disks() -> Option<Vec<DiskInfo>> {
+    let disks = zoios_installer::disk::list_disks().ok()?;
+    Some(
+        disks
+            .into_iter()
+            .map(|disk| DiskInfo {
+                holds: holds(&disk.path),
+                opal: zoios_installer::opal::supported(&disk.path),
+                disk
+            })
+            .collect()
+    )
+}
+
+/// [`read_disks`], none when they cannot be listed.
 fn disks() -> Vec<DiskInfo> {
-    zoios_installer::disk::list_disks()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|disk| DiskInfo {
-            holds: holds(&disk.path),
-            opal: zoios_installer::opal::supported(&disk.path),
-            disk
-        })
-        .collect()
+    read_disks().unwrap_or_default()
 }
 
 /// The release of the live system, from its `/etc/os-release`: `VERSION`,
@@ -255,6 +285,11 @@ impl Facts {
                 Ok(disks())
             }),
             drivers: zoios_installer::drivers::detect(),
+            rescan: Arc::new(|| {
+                Some((read_disks()?, zoios_installer::hardware::interfaces()))
+            }),
+            load_keymap: Arc::new(crate::system::load_keymap),
+            close: Arc::new(crate::worker::close),
             status: Arc::new(live_status)
         }
     }
