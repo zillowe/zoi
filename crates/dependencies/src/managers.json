@@ -43,12 +43,12 @@
 		"uninstall": "bun remove -g {package}"
 	},
 	"cargo": {
-		"is_installed": "cargo install --list | grep '{package}'",
+		"is_installed": "cargo install --list | grep -q '^{package} v'",
 		"install": "cargo install {package_with_version}",
 		"uninstall": "cargo uninstall {package}"
 	},
 	"cargo-binstall": {
-		"is_installed": "cargo install --list | grep '{package}'",
+		"is_installed": "cargo install --list | grep -q '^{package} v'",
 		"install": "cargo binstall -y {package_with_version}",
 		"uninstall": "cargo uninstall {package}"
 	},

@@ -53,12 +53,18 @@ fn test_cmd_is_stateful_across_calls() {
     );
 
     // Test environment variable persistence
-    lua.load(r#"cmd("export ZOI_STATE_TEST=persistent_value")"#)
+    let export = if cfg!(windows) {
+        "$env:ZOI_STATE_TEST = 'persistent_value'"
+    } else {
+        "export ZOI_STATE_TEST=persistent_value"
+    };
+    lua.load(format!(r#"cmd("{export}")"#))
         .exec()
         .expect("unwrap failed");
 
+    let print = common::shell_print(&common::shell_variable("ZOI_STATE_TEST"));
     let (stdout_env, _, _) = lua
-        .load(r#"return cmd("echo $ZOI_STATE_TEST")"#)
+        .load(format!("return cmd([[{print}]])"))
         .eval::<(String, String, i32)>()
         .expect("unwrap failed");
     assert_eq!(
@@ -270,7 +276,6 @@ fn test_package_metadata_quiet_stage_resolution() {
 
 /// A Lua environment whose `cmd` runs in `<tmp>/build`, with a staging
 /// directory at `<tmp>/staging`.
-#[cfg(unix)]
 fn shell_env(tmp: &std::path::Path) -> Lua {
     let build_dir = tmp.join("build");
     let staging_dir = tmp.join("staging");
@@ -292,6 +297,51 @@ fn shell_env(tmp: &std::path::Path) -> Lua {
     )
     .expect("lua environment");
     lua
+}
+
+/// On Windows the session waited forever for the end of a command of
+/// several lines, which every checked one was.
+#[test]
+fn commands_of_several_lines_end() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let lua = shell_env(tmp.path());
+
+    for options in ["{}", "{ check = true }", "{ env = { NAME = 'x' } }"] {
+        let (out, _, code) = lua
+            .load(format!(r#"return cmd("echo one\necho two", {options})"#))
+            .eval::<(String, String, i32)>()
+            .expect("cmd");
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(code, 0, "{options}");
+    }
+}
+
+/// A command that is no valid script, or throws, fails and leaves the
+/// session usable.
+#[test]
+#[cfg(windows)]
+fn commands_powershell_cannot_finish_fail() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let lua = shell_env(tmp.path());
+
+    for command in ["if (", "throw 'x'", "Get-Item missing"] {
+        let (_, stderr, code) = lua
+            .load(format!("return cmd([[{command}]])"))
+            .eval::<(String, String, i32)>()
+            .expect("cmd");
+        assert_eq!(code, 1, "{command}");
+        assert!(!stderr.is_empty(), "{command}");
+        lua.load(format!("cmd([[{command}]], {{ check = true }})"))
+            .exec()
+            .expect_err("a failing checked command must raise");
+    }
+    let out = lua
+        .load(r#"return cmd("echo ok", { check = true })"#)
+        .eval::<String>()
+        .expect("cmd");
+    assert_eq!(out, "ok");
 }
 
 #[test]
@@ -452,7 +502,6 @@ fn package_code_never_sees_secret_environment_variables() {
 }
 
 #[test]
-#[cfg(unix)]
 fn a_command_that_reads_stdin_does_not_hang_the_session() {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -461,19 +510,28 @@ fn a_command_that_reads_stdin_does_not_hang_the_session() {
     let tmp = tempdir().expect("tempdir");
     let root = tmp.path().to_path_buf();
 
-    // The session reads its script from stdin. A command that also reads
+    // The session read its script from stdin. A command that also reads
     // stdin used to swallow the line that reports the command's end, and
     // the build waited forever; run it on a thread so a regression fails
     // the test instead of hanging it.
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let lua = shell_env(&root);
+        // `sort` is a program on Windows too, and there `cat` is not.
         let read = lua
-            .load(r#"return cmd("wc -c", { check = true })"#)
+            .load(if cfg!(windows) {
+                r#"return cmd("sort.exe", { check = true })"#
+            } else {
+                r#"return cmd("wc -c", { check = true })"#
+            })
             .eval::<String>()
             .map_err(|e| e.to_string());
         let after = lua
-            .load(r#"return cmd("cat; echo after", { check = true })"#)
+            .load(if cfg!(windows) {
+                r#"return cmd("sort.exe; echo after", { check = true })"#
+            } else {
+                r#"return cmd("cat; echo after", { check = true })"#
+            })
             .eval::<String>()
             .map_err(|e| e.to_string());
         let _ = tx.send((read, after));
@@ -483,9 +541,9 @@ fn a_command_that_reads_stdin_does_not_hang_the_session() {
         .recv_timeout(Duration::from_secs(60))
         .expect("a command reading stdin must not hang the session");
     assert_eq!(
-        read.expect("wc").trim(),
-        "0",
+        read.expect("a program that reads stdin").trim(),
+        if cfg!(windows) { "" } else { "0" },
         "commands must read an empty stdin"
     );
-    assert_eq!(after.expect("cat"), "after");
+    assert_eq!(after.expect("a second one"), "after");
 }

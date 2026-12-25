@@ -3,7 +3,8 @@
 //! Covers: metadata evaluation without host-side-effect APIs, the Rust-owned
 //! build directory used by `cmd`, shell quoting of injected environment
 //! values, `GPG_PASSWORD` isolation, `IMPORT`/`INCLUDE` confinement,
-//! `UTILS.EXTRACT` output-directory confinement and truncated downloads.
+//! `UTILS.EXTRACT` output-directory confinement, truncated and resumed
+//! downloads, and indexing without network access.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -39,6 +40,12 @@ fn write_pkg(dir: &Path, body: &str) -> String {
 /// Lua string literal for a path (Lua long brackets avoid escaping issues).
 fn lua_str(path: &Path) -> String {
     format!("[[{}]]", path.display())
+}
+
+/// Lua code that returns what the shell of `cmd` has in the variable `name`.
+fn print_variable(name: &str) -> String {
+    let print = common::shell_print(&common::shell_variable(name));
+    format!("return cmd([[{print}]])")
 }
 
 /// Sets up a full (build) environment with the given build directory.
@@ -196,8 +203,9 @@ fn cmd_uses_rust_side_build_dir_not_script_global() {
     lua.load(format!("BUILD_DIR = {}", lua_str(&other)))
         .exec()
         .expect("assigning the global is allowed");
+    let pwd = if cfg!(windows) { "(pwd).Path" } else { "pwd" };
     let (stdout, _, _) = lua
-        .load(r#"return cmd("pwd")"#)
+        .load(format!(r#"return cmd("{pwd}")"#))
         .eval::<(String, String, i32)>()
         .expect("cmd should run");
     let pwd = fs::canonicalize(stdout.trim()).expect("pwd exists");
@@ -208,7 +216,7 @@ fn cmd_uses_rust_side_build_dir_not_script_global() {
     );
 
     let (env_build_dir, _, _) = lua
-        .load(r#"return cmd("printf %s \"$BUILD_DIR\"")"#)
+        .load(print_variable("BUILD_DIR"))
         .eval::<(String, String, i32)>()
         .expect("cmd should run");
     assert_eq!(env_build_dir, build_dir.display().to_string());
@@ -246,7 +254,7 @@ fn injected_shell_env_values_are_not_expanded() {
     full_env(&lua, Some(&build_dir), Some(sub));
 
     let (stdout, _, _) = lua
-        .load(r#"return cmd("printf %s \"$SUBPKG\"")"#)
+        .load(print_variable("SUBPKG"))
         .eval::<(String, String, i32)>()
         .expect("cmd should run");
     assert_eq!(stdout, sub, "value must arrive verbatim");
@@ -262,7 +270,7 @@ fn gpg_password_is_not_exported_to_cmd() {
     let lua = Lua::new();
     full_env(&lua, Some(tmp.path()), None);
     let (stdout, _, _) = lua
-        .load(r#"return cmd("printf %s \"${GPG_PASSWORD:-unset}\"")"#)
+        .load(print_variable("GPG_PASSWORD"))
         .eval::<(String, String, i32)>()
         .expect("cmd should run");
     assert_eq!(stdout, "unset");
@@ -326,4 +334,126 @@ fn truncated_download_is_an_error() {
         "a truncated body must not count as success"
     );
     assert!(!dest.exists(), "the partial file must be removed");
+}
+
+/// Luau's own `require` would load any file it can reach, and compiled code
+/// that nothing checks.
+#[test]
+fn metadata_parse_has_no_require_and_loads_no_compiled_code() {
+    let _ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let dir = tmp.path().join("pkg");
+    fs::create_dir(&dir).expect("package directory");
+    fs::write(dir.join("x.luau"), "return {}").expect("module");
+    fs::write(tmp.path().join("y.luau"), "return {}").expect("module");
+    // Starts like compiled code of a known version.
+    fs::write(dir.join("code.lua"), "\u{6}\u{3}\0\0").expect("code");
+
+    for body in [
+        "require(\"./x\")",
+        "require(\"../y\")",
+        "INCLUDE(\"code.lua\")"
+    ] {
+        let pkg = write_pkg(&dir, body);
+        parser::parse_lua_package(&pkg, None, None, true)
+            .expect_err("must be refused");
+    }
+}
+
+/// A registry's recipes are indexed without network access, while one the
+/// user asks for may fetch its version.
+#[test]
+fn recipes_are_indexed_without_network() {
+    let mut ctx = common::TestContextGuard::acquire();
+    ctx.set_env_var("NO_PROXY", "127.0.0.1,localhost");
+    ctx.set_env_var("no_proxy", "127.0.0.1,localhost");
+    common::TestContextGuard::set_offline(false);
+    let tmp = tempdir().expect("tempdir");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+
+    for call in [
+        format!("UTILS.FETCH.url('http://{address}/v')"),
+        format!(
+            "UTILS.FETCH.GITHUB.LATEST.tag({{ repo = 'a/b', domain = \
+             'http://{address}' }})"
+        ),
+        format!("verifySignature('a', 'b', 'http://{address}/k.asc')")
+    ] {
+        let recipe = write_pkg(tmp.path(), &format!("local v = {call}"));
+        let err = parser::parse_lua_package_for_index(&recipe)
+            .expect_err("no network while indexing");
+        assert!(
+            format!("{err:#}").contains("cannot use the network"),
+            "{err}"
+        );
+    }
+    listener.set_nonblocking(true).expect("nonblocking");
+    assert!(listener.accept().is_err(), "nothing was requested");
+    listener.set_nonblocking(false).expect("blocking");
+
+    let recipe = write_pkg(
+        tmp.path(),
+        &format!(
+            "metadata({{ description = UTILS.FETCH.url('http://{address}/v') \
+             }})"
+        )
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request);
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nfetched");
+    });
+    let pkg = parser::parse_lua_package(&recipe, None, None, true)
+        .expect("a recipe that was asked for may fetch");
+    server.join().expect("server");
+    assert_eq!(pkg.description, "fetched");
+}
+
+/// A download whose connection is lost goes on where it stopped, and only a
+/// complete one replaces the file that was there.
+#[test]
+fn a_lost_download_is_resumed() {
+    let mut ctx = common::TestContextGuard::acquire();
+    ctx.set_env_var("NO_PROXY", "127.0.0.1,localhost");
+    ctx.set_env_var("no_proxy", "127.0.0.1,localhost");
+    common::TestContextGuard::set_offline(false);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = std::thread::spawn(move || {
+        let answers: [&[u8]; 2] = [
+            b"HTTP/1.1 200 OK\r\nETag: \"1\"\r\nContent-Length: 10\r\n\r\n01234",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\n\r\n56789"
+        ];
+        let mut requests = Vec::new();
+        for answer in answers {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 2048];
+            let read = stream.read(&mut request).expect("request");
+            let request = request.get(..read).expect("in the buffer");
+            requests.push(String::from_utf8_lossy(request).to_lowercase());
+            let _ = stream.write_all(answer);
+        }
+        requests
+    });
+
+    let tmp = tempdir().expect("tempdir");
+    let dest = tmp.path().join("file.bin");
+    fs::write(&dest, "something else").expect("old file");
+    zoi_lua::api::download::download_with_progress(
+        &format!("http://{address}/file.bin"),
+        &dest,
+        true
+    )
+    .expect("the download should be resumed");
+
+    let requests = server.join().expect("server");
+    assert!(requests.first().is_some_and(|r| !r.contains("range:")));
+    assert!(requests.last().is_some_and(|r| r.contains("bytes=5-")));
+    assert_eq!(fs::read_to_string(&dest).expect("file"), "0123456789");
+    let left = fs::read_dir(tmp.path()).expect("directory").count();
+    assert_eq!(left, 1, "nothing but the file is left behind");
 }

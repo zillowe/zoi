@@ -48,6 +48,16 @@ pub struct BuildEnv {
     pub vars: Vec<(String, String)>
 }
 
+/// Whether `source` is an `http://` or `https://` URL rather than a file (a
+/// file may well be called `httpd-2.4.tar.gz`).
+#[must_use]
+pub fn is_http_url(source: &str) -> bool {
+    source.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
 /// Returns the Rust-side build directory of the Lua environment.
 ///
 /// # Errors

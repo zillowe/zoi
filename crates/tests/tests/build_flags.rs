@@ -2,6 +2,7 @@
 //! registry's `build_flags` in its `repo.yaml` (carried in the `.zsa`), a
 //! recipe's `build_flags`, and the user's environment, which wins.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +38,7 @@ fn build_args(
         root_package: "@core/base:dev".to_string(),
         no_zsa,
         keep_zsa: false,
+        offline_build: false,
         secret: Vec::new()
     }
 }
@@ -58,7 +60,23 @@ fn registry(
     .expect("repo.yaml");
     let dir = root.join("core/flags");
     fs::create_dir_all(&dir).expect("recipe dir");
-    let report = report.display();
+    let report =
+        zoi_core::utils::with_forward_slashes(&report.to_string_lossy());
+    let mut commands = String::new();
+    for name in VARIABLES {
+        let shell = common::shell_write(
+            &common::shell_variable(name),
+            &format!("{report}/{name}")
+        );
+        let lua = common::shell_write(
+            &format!("']] .. (BUILD_FLAGS.{name} or 'unset') .. [['"),
+            &format!("{report}/lua-{name}")
+        );
+        for command in [shell, lua] {
+            writeln!(commands, "  cmd([[{command}]], {{ check = true }})")
+                .expect("writing to a String cannot fail");
+        }
+    }
     let recipe = dir.join("flags.pkg.lua");
     fs::write(
         &recipe,
@@ -71,13 +89,7 @@ metadata({{
   {meta_extra}
 }})
 function build()
-  for _, name in ipairs({{ "CFLAGS", "CXXFLAGS", "LDFLAGS", "RUSTFLAGS" }}) do
-    cmd("printf '%s' \"${{" .. name .. "-unset}}\" > '{report}/" .. name .. "'",
-        {{ check = true }})
-    cmd("printf '%s' '" .. (BUILD_FLAGS[name] or "unset") .. "' > '{report}/lua-"
-        .. name .. "'", {{ check = true }})
-  end
-  cmd("echo built > out", {{ check = true }})
+{commands}  cmd("echo built > out", {{ check = true }})
 end
 function package() zcp("out", "${{pkgstore}}/share/out") end
 "#
@@ -154,7 +166,7 @@ fn registry_flags_reach_the_build_from_the_bundle_too() {
     for report in build_both_ways(tmp.path(), &recipe, &report) {
         for (name, value) in report {
             match name.as_str() {
-                "CFLAGS" | "CXXFLAGS" if defaults.contains_key("CFLAGS") => {
+                "CFLAGS" | "CXXFLAGS" => {
                     assert!(
                         value.contains("-DZOI_REGISTRY"),
                         "{name}: {value}"

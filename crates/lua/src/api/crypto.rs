@@ -153,7 +153,8 @@ pub fn add_verify_signature(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                 super::resolve_input_path(lua, p_str)
             };
 
-            let key_bytes: Vec<u8> = if key_source.starts_with("http") {
+            let key_bytes: Vec<u8> = if super::is_http_url(&key_source) {
+                super::http::check_network(lua)?;
                 let client = utils::get_http_client()
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                 #[allow(clippy::redundant_closure_for_method_calls)]
@@ -310,7 +311,7 @@ pub fn add_add_pgp_key(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                 )));
             }
 
-            let result = if source.starts_with("http") {
+            let result = if super::is_http_url(&source) {
                 zoi_core::pgp::add_key_from_url(&source, &name, quiet)
             } else if is_key_fingerprint(&source) {
                 // A bare fingerprint is fetched from the keyserver rather than

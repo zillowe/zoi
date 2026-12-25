@@ -603,8 +603,9 @@ metadata({{
 }})
 function prepare()
   -- Sources are in place before prepare() runs.
-  cmd([[test -f tool-2.0/hello.txt && test -f extra.txt && \
-        echo patched >> tool-2.0/hello.txt]], {{ check = true }})
+  cmd([[cat tool-2.0/hello.txt]], {{ check = true }})
+  cmd([[cat extra.txt]], {{ check = true }})
+  cmd([[echo patched >> tool-2.0/hello.txt]], {{ check = true }})
 end
 function package()
   zcp("tool-2.0/hello.txt", "${{pkgstore}}/share/hello.txt")
@@ -636,6 +637,7 @@ end
         root_package: "@core/base:dev".to_string(),
         no_zsa: false,
         keep_zsa: false,
+        offline_build: false,
         secret: Vec::new()
     };
     zoi::cmd::package::build::run(args).expect("build");
@@ -761,4 +763,47 @@ metadata({{
     let errors = report.errors.join("\n");
     assert!(errors.contains("never verify"), "{errors}");
     assert!(errors.contains("rely on its pinned hash"), "{errors}");
+}
+
+/// Two builds that need the same source at once download it once, instead
+/// of writing the same partial file.
+#[test]
+fn a_source_wanted_by_two_builds_is_downloaded_once() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let fx = Fixture::new(&mut ctx, tmp.path());
+
+    let body = vec![b'x'; 8 << 20];
+    let digest = sha512(&body);
+    let (base, hits) = serve(HashMap::from([("/big.bin".to_string(), body)]));
+    let source = url_source(format!("{base}/big.bin"), digest);
+
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let builds: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|name| {
+                let build_dir = tmp.path().join(name);
+                let (source, start, fx) = (&source, &start, &fx);
+                scope.spawn(move || {
+                    fs::create_dir_all(&build_dir).expect("build dir");
+                    let opts = SourceOptions {
+                        pkg_lua_dir: &fx.recipe_dir,
+                        build_dir: &build_dir,
+                        platform: "linux-amd64",
+                        build_type: Some("source"),
+                        quiet: true
+                    };
+                    start.wait();
+                    sources::fetch_and_place(&[source], &opts)
+                        .map(|placed| placed.len())
+                })
+            })
+            .collect();
+        for build in builds {
+            let placed = build.join().expect("thread").expect("fetch");
+            assert_eq!(placed, 1);
+        }
+    });
+    assert_eq!(hits_of(&hits, "/big.bin"), 1);
 }

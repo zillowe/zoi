@@ -1,9 +1,11 @@
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write as _};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use mlua::{self, Lua, Table, Value};
 
@@ -30,8 +32,8 @@ fn push_env_assignment(env_cmds: &mut String, name: &str, value: &str) {
         return;
     }
     if cfg!(target_os = "windows") {
-        let _ =
-            writeln!(env_cmds, "$env:{name} = '{}'", value.replace('\'', "''"));
+        let value = zoi_core::utils::powershell_quote(value);
+        let _ = writeln!(env_cmds, "$env:{name} = {value}");
     } else {
         let _ = writeln!(env_cmds, "export {name}={}", sh_single_quote(value));
     }
@@ -67,14 +69,56 @@ pub struct ShellSessionConfig {
 struct InnerSession {
     /// The handle to the child shell process.
     child: Child,
-    /// The standard input stream for the child process.
-    stdin: ChildStdin,
+    /// Where the shell reads the commands from: its standard input, or a
+    /// pipe of its own (see [`powershell_session`]).
+    stdin: Box<dyn std::io::Write + Send>,
     /// The buffered standard output stream for the child process.
     stdout: BufReader<ChildStdout>,
     /// The shared buffer for capturing standard error.
     stderr_buffer: Arc<Mutex<String>>,
     /// A unique string used to identify the end of a command's output.
-    sentinel: String
+    sentinel: String,
+    /// The same for its error output, followed by the command's number.
+    stderr_sentinel: String,
+    /// The number of the last command.
+    command_number: u64,
+    /// The numbers of the commands whose error output was read to its end.
+    stderr_done: Receiver<u64>
+}
+
+/// How long to wait for the end of a command's error output, which only
+/// fails to come when the command redirected the session's stderr or ended
+/// the session.
+const STDERR_WAIT: Duration = Duration::from_secs(2);
+
+impl InnerSession {
+    /// Waits until everything the current command wrote to stderr is in the
+    /// buffer: another thread reads it.
+    fn wait_for_stderr(&self) {
+        let deadline = Instant::now() + STDERR_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.stderr_done.recv_timeout(left) {
+                // The end of an earlier command's, which came late.
+                Ok(number) if number < self.command_number => {}
+                _ => return
+            }
+        }
+    }
+}
+
+/// Reads the next line of a command's output into `line`, whatever its
+/// encoding: a byte that is not UTF-8 becomes a replacement character.
+/// Returns `false` at the end of the output.
+fn read_output_line(
+    reader: &mut impl BufRead,
+    line: &mut String
+) -> std::io::Result<bool> {
+    let mut bytes = Vec::new();
+    let read = reader.read_until(b'\n', &mut bytes)?;
+    line.clear();
+    line.push_str(&String::from_utf8_lossy(&bytes));
+    Ok(read > 0)
 }
 
 impl Drop for InnerSession {
@@ -83,6 +127,11 @@ impl Drop for InnerSession {
         let _ = self.child.wait();
     }
 }
+
+/// Set as app data of a [`Lua`] whose script changes the system (a package's
+/// `uninstall()`), not one that builds: the commands of its `cmd` finish even
+/// when the terminal is closed or Ctrl+C is typed.
+pub struct ChangesSystem;
 
 /// A wrapper around `InnerSession` providing thread-safe access.
 struct ShellSession {
@@ -101,32 +150,44 @@ impl ShellSession {
     ) -> Result<Self, anyhow::Error> {
         let sentinel =
             format!("---ZOI_CMD_COMPLETE_{}---", uuid::Uuid::new_v4());
+        let stderr_sentinel =
+            format!("---ZOI_CMD_STDERR_{}---", uuid::Uuid::new_v4());
 
+        // The pipe `PowerShell` reads its commands from.
+        let pipe = format!("zoi-{}", uuid::Uuid::new_v4());
         let mut child = if cfg!(target_os = "windows") {
             Command::new("pwsh")
                 .arg("-NoProfile")
                 .arg("-NonInteractive")
                 .arg("-Command")
-                .arg("-")
+                .arg(powershell_session(&pipe))
                 .env_clear_secrets()
                 .current_dir(build_dir)
-                .stdin(Stdio::piped())
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?
         } else {
-            Command::new("bash")
+            let mut command = Command::new("bash");
+            command
                 .arg("--noprofile")
                 .arg("--norc")
                 .env_clear_secrets()
                 .current_dir(build_dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?
+                .stderr(Stdio::piped());
+            if lua.app_data_ref::<ChangesSystem>().is_some() {
+                zoi_core::process::outlive_terminal(&mut command);
+            }
+            command.spawn()?
         };
 
-        let mut stdin = child.stdin.take().expect("Failed to open stdin");
+        let mut stdin: Box<dyn std::io::Write + Send> = match child.stdin.take()
+        {
+            Some(stdin) => Box::new(stdin),
+            None => Box::new(open_pipe(&mut child, &pipe)?)
+        };
         let stdout =
             BufReader::new(child.stdout.take().expect("Failed to open stdout"));
         let stderr = child.stderr.take().expect("Failed to open stderr");
@@ -134,20 +195,32 @@ impl ShellSession {
         let stderr_buffer = Arc::new(Mutex::new(String::new()));
         let buffer_clone = Arc::clone(&stderr_buffer);
         let quiet_clone = Arc::clone(&quiet);
+        let end_mark = stderr_sentinel.clone();
+        let (done, stderr_done) = mpsc::channel();
 
         // Spawn a thread to consume stderr continuously
         thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                if !quiet_clone.load(Ordering::Relaxed) {
-                    eprint!("{line}");
-                    let _ = std::io::stderr().flush();
+            while read_output_line(&mut reader, &mut line).unwrap_or(false) {
+                let (output, number) = match line.split_once(&end_mark) {
+                    Some((output, number)) => {
+                        (output, number.trim().parse::<u64>().ok())
+                    }
+                    None => (line.as_str(), None)
+                };
+                if !output.is_empty() {
+                    if !quiet_clone.load(Ordering::Relaxed) {
+                        eprint!("{output}");
+                        let _ = std::io::stderr().flush();
+                    }
+                    if let Ok(mut buf) = buffer_clone.lock() {
+                        buf.push_str(output);
+                    }
                 }
-                if let Ok(mut buf) = buffer_clone.lock() {
-                    buf.push_str(&line);
+                if let Some(number) = number {
+                    let _ = done.send(number);
                 }
-                line.clear();
             }
         });
 
@@ -188,8 +261,8 @@ impl ShellSession {
             && let Ok(root) = loc.get::<String>("ROOT")
         {
             if cfg!(target_os = "windows") {
-                let quoted = root.replace('\'', "''");
-                let _ = writeln!(env_cmds, "$ROOT = '{quoted}'");
+                let quoted = zoi_core::utils::powershell_quote(&root);
+                let _ = writeln!(env_cmds, "$ROOT = {quoted}");
             } else {
                 let _ = writeln!(env_cmds, "ROOT={}", sh_single_quote(&root));
             }
@@ -236,7 +309,7 @@ impl ShellSession {
             }
         }
 
-        stdin.write_all(env_cmds.as_bytes())?;
+        stdin.write_all(session_assignments(env_cmds).as_bytes())?;
         stdin.flush()?;
 
         Ok(Self {
@@ -245,11 +318,50 @@ impl ShellSession {
                 stdin,
                 stdout,
                 stderr_buffer,
-                sentinel
+                sentinel,
+                stderr_sentinel,
+                command_number: 0,
+                stderr_done
             }),
             quiet
         })
     }
+}
+
+/// Exports the variable `name` to the shell `cmd` runs in (see
+/// [`super::BuildEnv`]): the one running already and those started later.
+///
+/// # Errors
+///
+/// Returns an error if the running shell cannot be told.
+///
+/// # Panics
+///
+/// Panics if the internal shell session mutex is poisoned.
+pub fn set_build_variable(
+    lua: &Lua,
+    name: &str,
+    value: &str
+) -> Result<(), anyhow::Error> {
+    let mut build_env =
+        lua.remove_app_data::<super::BuildEnv>().unwrap_or_default();
+    build_env.vars.retain(|(existing, _)| existing != name);
+    build_env.vars.push((name.to_string(), value.to_string()));
+    lua.set_app_data(build_env);
+
+    if let Some(session) = lua.app_data_ref::<ShellSession>() {
+        let mut inner = session.inner.lock().expect("lock poisoned");
+        // One that ended is replaced by the next `cmd`, with the variable.
+        if matches!(inner.child.try_wait(), Ok(None)) {
+            let mut assignment = String::new();
+            push_env_assignment(&mut assignment, name, value);
+            inner
+                .stdin
+                .write_all(session_assignments(assignment).as_bytes())?;
+            inner.stdin.flush()?;
+        }
+    }
+    Ok(())
 }
 
 /// Sets whether the shell session in the Lua environment should run quietly.
@@ -347,20 +459,28 @@ impl CmdOptions {
         script
     }
 
-    /// The statement sent to the `PowerShell` session. It prints the
-    /// sentinel followed by the exit code.
-    fn powershell_script(&self, command: &str, sentinel: &str) -> String {
+    /// What is sent to the `PowerShell` session: a line that runs `command`,
+    /// and one that prints `stderr_end` to stderr, then `sentinel` followed
+    /// by the exit code. The second also runs when `command` throws, which
+    /// ends the line it is on.
+    ///
+    /// The code is that of the last program that failed, or 1 when `command`
+    /// is no valid script, throws or ends with a failed cmdlet.
+    fn powershell_script(
+        &self,
+        command: &str,
+        sentinel: &str,
+        stderr_end: &str
+    ) -> String {
         let mut body = String::new();
         if self.check {
             body.push_str(
-                "$ErrorActionPreference = 'Stop'; \
-                 $PSNativeCommandUseErrorActionPreference = $true\n"
+                "$ErrorActionPreference = \
+                 'Stop'\n$PSNativeCommandUseErrorActionPreference = $true\n"
             );
         }
-        if self.env.is_empty() {
-            body.push_str(command);
-        } else {
-            // `$env:` is process-wide, so the previous values are restored.
+        // `$env:` is process-wide, so the previous values are restored.
+        if !self.env.is_empty() {
             let names = self
                 .env
                 .iter()
@@ -369,33 +489,100 @@ impl CmdOptions {
                 .join(",");
             let _ = write!(
                 body,
-                "$__zoiSaved = @{{}}; foreach ($__k in @({names})) {{ \
+                "$__zoiSaved = @{{}}\nforeach ($__k in @({names})) {{ \
                  $__zoiSaved[$__k] = \
                  [Environment]::GetEnvironmentVariable($__k) }}\ntry {{\n"
             );
             for (name, value) in &self.env {
                 push_env_assignment(&mut body, name, value);
             }
-            let _ = write!(
-                body,
-                "{command}\n}} finally {{ foreach ($__k in $__zoiSaved.Keys) \
-                 {{ [Environment]::SetEnvironmentVariable($__k, \
-                 $__zoiSaved[$__k]) }} }}"
+        }
+        let _ = write!(body, "{command}\n$global:__zoiOk = $?\n");
+        if !self.env.is_empty() {
+            body.push_str(
+                "} finally { foreach ($__k in $__zoiSaved.Keys) { \
+                 [Environment]::SetEnvironmentVariable($__k, \
+                 $__zoiSaved[$__k]) } }\n"
             );
         }
+
+        let block = powershell_block(&body);
+        let mut run = format!(
+            "$__zoiBody = {block}; if ($__zoiBody) {{ & $__zoiBody; $__zoiRan \
+             = $true }}"
+        );
         if self.check {
-            format!(
-                "$__zoiFailed = $false; try {{ & {{ {body} }} }} catch {{ \
-                 $__zoiFailed = $true; [Console]::Error.WriteLine($_) }}; \
-                 $__zoiCode = if ($__zoiFailed -and -not $LASTEXITCODE) {{ 1 \
-                 }} else {{ $LASTEXITCODE }}; \"{sentinel} $__zoiCode\"\n"
-            )
-        } else {
-            format!(
-                "$ErrorActionPreference = 'Continue'; & {{ {body} }}; \
-                 \"{sentinel} $LASTEXITCODE\"\n"
-            )
+            run = format!(
+                "try {{ {run} }} catch {{ [Console]::Error.WriteLine($_) }}"
+            );
         }
+        format!(
+            "$global:LASTEXITCODE = 0; $__zoiOk = $true; $__zoiRan = $false; \
+             $__zoiBody = $null; {run}\n$__zoiCode = if ($LASTEXITCODE) {{ \
+             $LASTEXITCODE }} elseif ($__zoiRan -and $__zoiOk) {{ 0 }} else \
+             {{ 1 }}; [Console]::Error.WriteLine('{stderr_end}'); \
+             \"{sentinel} $__zoiCode\"\n"
+        )
+    }
+}
+
+/// The script of a `PowerShell` session: it runs every line it reads from the
+/// named pipe `pipe`, until that is closed.
+///
+/// The programs it starts have its stdin. If the commands came from there, one
+/// that reads it would swallow those that follow, and Zoi would wait forever.
+fn powershell_session(pipe: &str) -> String {
+    format!(
+        "$__zoiPipe = [IO.Pipes.NamedPipeServerStream]::new('{pipe}', \
+         [IO.Pipes.PipeDirection]::In, 1, \
+         [IO.Pipes.PipeTransmissionMode]::Byte, \
+         [IO.Pipes.PipeOptions]::CurrentUserOnly); \
+         $__zoiPipe.WaitForConnection(); $__zoiLines = \
+         [IO.StreamReader]::new($__zoiPipe); while ($null -ne ($__zoiLine = \
+         $__zoiLines.ReadLine())) {{ try {{ . \
+         ([ScriptBlock]::Create($__zoiLine)) | Out-Default }} catch {{ \
+         [Console]::Error.WriteLine($_) }} }}"
+    )
+}
+
+/// Opens the named pipe `name` that `child` makes when it has started.
+///
+/// # Errors
+///
+/// Returns an error if the child ends before, or the pipe cannot be opened.
+fn open_pipe(child: &mut Child, name: &str) -> std::io::Result<std::fs::File> {
+    let path = format!(r"\\.\pipe\{name}");
+    loop {
+        match std::fs::OpenOptions::new().write(true).open(&path) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && child.try_wait()?.is_none() =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            opened => return opened
+        }
+    }
+}
+
+/// A `PowerShell` expression, on one line, for the script block `script`: a
+/// session (see [`powershell_session`]) runs one line at a time.
+fn powershell_block(script: &str) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+    format!(
+        "([ScriptBlock]::Create([Text.Encoding]::UTF8.\
+         GetString([Convert]::FromBase64String('{encoded}'))))"
+    )
+}
+
+/// The assignments `script` (see [`push_env_assignment`]) as they are sent
+/// to the session's shell.
+fn session_assignments(script: String) -> String {
+    if cfg!(target_os = "windows") {
+        format!(". {}\n", powershell_block(&script))
+    } else {
+        script
     }
 }
 
@@ -489,18 +676,29 @@ pub fn add_cmd_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                 buf.clear();
             }
 
+            inner.command_number += 1;
+            let number = inner.command_number;
             let sentinel = inner.sentinel.clone();
+            let stderr_sentinel = inner.stderr_sentinel.clone();
             // The session reads its script from stdin, so the command gets
             // /dev/null instead: a program that reads stdin (a test calling
             // `jq` with no input file, say) would otherwise swallow the
             // sentinel line queued behind the command, and the build would
             // wait for it forever.
             let cmd_text = if cfg!(target_os = "windows") {
-                options.powershell_script(&command, &sentinel)
+                options.powershell_script(
+                    &command,
+                    &sentinel,
+                    &format!("{stderr_sentinel} {number}")
+                )
             } else {
+                // The mark is printed in two pieces, so the trace of a
+                // session with `set -x` does not contain it.
+                let (head, tail) = stderr_sentinel.split_at(8);
                 format!(
-                    "{{\n{}\n}} </dev/null\nprintf \"\\n%s %d\\n\" \
-                     {sentinel:?} $?\n",
+                    "{{\n{}\n}} </dev/null\n__zoi_status=$?\nprintf '%s%s \
+                     %d\\n' '{head}' '{tail}' {number} >&2\nprintf \"\\n%s \
+                     %d\\n\" {sentinel:?} \"$__zoi_status\"\n",
                     options.posix_script(&command)
                 )
             };
@@ -514,13 +712,14 @@ pub fn add_cmd_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
             let mut line = String::new();
             let mut exit_code = None;
             loop {
-                line.clear();
-                let n = inner
-                    .stdout
-                    .read_line(&mut line)
+                let more = read_output_line(&mut inner.stdout, &mut line)
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                if n == 0 {
+                if !more {
                     break;
+                }
+                // Here when the command sent the session's stderr to stdout.
+                if let Some((output, _)) = line.split_once(&stderr_sentinel) {
+                    line = output.to_string();
                 }
 
                 if let Some((out_part, rest)) = line.split_once(&sentinel) {
@@ -551,6 +750,7 @@ pub fn add_cmd_util(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
                     .unwrap_or(1)
             };
 
+            inner.wait_for_stderr();
             // Retrieve captured stderr
             let stderr = inner
                 .stderr_buffer
@@ -614,10 +814,14 @@ pub fn add_zpatch(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
             match output {
                 Ok(out) => {
                     if !out.status.success() {
-                        let stderr =
-                            String::from_utf8_lossy(&out.stderr).to_string();
+                        // GNU patch names the hunks that failed on stdout.
+                        let mut output = String::new();
+                        for text in [&out.stdout, &out.stderr] {
+                            output.push_str(&String::from_utf8_lossy(text));
+                        }
                         return Err(mlua::Error::RuntimeError(format!(
-                            "patch failed: {stderr}"
+                            "patch failed: {}",
+                            output.trim_end()
                         )));
                     }
                     if !quiet {
@@ -633,4 +837,30 @@ pub fn add_zpatch(lua: &Lua, quiet: bool) -> Result<(), mlua::Error> {
     )?;
     lua.globals().set("zpatch", zpatch_fn)?;
     Ok(())
+}
+
+/// What is sent to a `PowerShell` session.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The session runs what it is sent line by line.
+    #[test]
+    fn powershell_gets_every_command_on_one_line() {
+        for (check, env) in [
+            (false, Vec::new()),
+            (true, Vec::new()),
+            (true, vec![("NAME".to_string(), "two\nlines".to_string())])
+        ] {
+            let options = CmdOptions {
+                quiet: None,
+                check,
+                env
+            };
+            let script =
+                options.powershell_script("echo 'é'\necho two", "END", "ERR");
+            assert_eq!(script.lines().count(), 2, "{script}");
+            assert!(script.ends_with('\n') && script.is_ascii(), "{script}");
+        }
+    }
 }

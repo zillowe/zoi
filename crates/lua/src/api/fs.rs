@@ -13,7 +13,7 @@ use zoi_core::utils;
 /// - `zln`: Records symbolic link creation to be performed during the final
 ///   installation.
 /// - `zmkdir`: Records directory creation.
-/// - `zchmod`/`zchown`: Records metadata changes for staged files.
+/// - `zchmod`/`zchown`/`zsetcap`: Records metadata changes for staged files.
 ///
 /// These functions do not always perform immediate actions; instead, they often
 /// record operations into `__ZoiBuildOperations` for the Rust engine to execute
@@ -299,10 +299,9 @@ pub fn add_zman(lua: &Lua) -> Result<(), mlua::Error> {
                     let rel = file.strip_prefix(&root).map_err(|e| {
                         mlua::Error::RuntimeError(e.to_string())
                     })?;
-                    pages.push((
-                        format!("{prefix}/{}", rel.to_string_lossy()),
-                        sec
-                    ));
+                    let rel =
+                        utils::with_forward_slashes(&rel.to_string_lossy());
+                    pages.push((format!("{prefix}/{rel}"), sec));
                 }
             } else {
                 let sec = section
@@ -547,6 +546,35 @@ pub fn add_zchown(lua: &Lua) -> Result<(), mlua::Error> {
     Ok(())
 }
 
+/// Adds the `zsetcap` function to the Lua environment for giving a staged
+/// program file capabilities.
+///
+/// # Errors
+///
+/// Returns an error if the `zsetcap` function cannot be set in the global
+/// environment.
+pub fn add_zsetcap(lua: &Lua) -> Result<(), mlua::Error> {
+    let zsetcap_fn =
+        lua.create_function(|lua, (path, capabilities): (String, String)| {
+            let ops_table: Table =
+                if let Ok(t) = lua.globals().get("__ZoiBuildOperations") {
+                    t
+                } else {
+                    let new_t = lua.create_table()?;
+                    lua.globals().set("__ZoiBuildOperations", new_t.clone())?;
+                    new_t
+                };
+            let op = lua.create_table()?;
+            op.set("op", "zsetcap")?;
+            op.set("path", path)?;
+            op.set("capabilities", capabilities)?;
+            ops_table.push(op)?;
+            Ok(())
+        })?;
+    lua.globals().set("zsetcap", zsetcap_fn)?;
+    Ok(())
+}
+
 /// Adds the `zmkdir` function to the Lua environment for creating directories.
 ///
 /// # Errors
@@ -703,9 +731,9 @@ pub fn add_find_util(lua: &Lua) -> Result<(), mlua::Error> {
                                 path.display()
                             ))
                         })?;
-                    return Ok(Some(
-                        relative_path.to_string_lossy().to_string()
-                    ));
+                    return Ok(Some(utils::with_forward_slashes(
+                        &relative_path.to_string_lossy()
+                    )));
                 }
             }
             Ok(None)
