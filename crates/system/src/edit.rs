@@ -7,7 +7,7 @@
 //! each edit is checked by evaluating the file before and after, and is
 //! refused when it did not change exactly what was asked for.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -1063,38 +1063,7 @@ fn unset(source: &str, path: &[String]) -> Option<String> {
 ///
 /// Returns an error if the file cannot be written.
 pub fn write(path: &Path, text: &str, mode: u32) -> Result<()> {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    let dir = path.parent().context("no directory")?;
-    std::fs::create_dir_all(dir)?;
-    let partial = PathBuf::from(format!("{}.new", path.display()));
-    let written = (|| -> Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-            // Never readable by others meanwhile: it may hold passwords.
-            options.mode(0o600);
-            let mut file = options.open(&partial)?;
-            std::io::Write::write_all(&mut file, text.as_bytes())?;
-            let mode = std::fs::metadata(&path)
-                .map_or(mode, |m| m.permissions().mode());
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            file.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = mode;
-            let mut file = options.open(&partial)?;
-            std::io::Write::write_all(&mut file, text.as_bytes())?;
-        }
-        std::fs::rename(&partial, &path)?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&partial);
-    }
-    written.with_context(|| format!("writing {}", path.display()))
+    zoi_core::atomic::write(path, text, mode)
 }
 
 /// The keys of a setting written as `users.alex.shell`, with quotes around

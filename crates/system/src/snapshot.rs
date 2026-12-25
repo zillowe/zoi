@@ -596,12 +596,11 @@ impl<'a> SnapshotManager<'a> {
     /// Returns an error if the record cannot be written.
     pub fn write(&self, info: &SnapshotInfo) -> Result<()> {
         let path = self.snapshot_dir(info.number).join(INFO_FILE);
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(info)?)
-            .with_context(|| format!("Failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &path)
-            .with_context(|| format!("Failed to write {}", path.display()))?;
-        Ok(())
+        zoi_core::atomic::write(
+            &path,
+            serde_json::to_string_pretty(info)?,
+            0o644
+        )
     }
 
     /// The number the next snapshot gets: one more than any numbered

@@ -524,17 +524,10 @@ impl Writer<'_> {
             return Ok(());
         }
         if !self.dry_run {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
             // A symlink (e.g. a resolv.conf pointing elsewhere) is replaced,
             // never written through.
-            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
-                fs::remove_file(&path)?;
-            }
-            fs::write(&path, content)
+            zoi_core::atomic::replace(&path, content, 0o644)
                 .with_context(|| format!("Failed to write {guest}"))?;
-            zoi_core::selinux::label(&path);
         }
         self.report.changed(guest);
         Ok(())

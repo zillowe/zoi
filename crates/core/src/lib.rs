@@ -14,6 +14,8 @@ use openssl as _;
 
 /// Built-in package definitions and resources.
 pub mod alternatives;
+/// Replacing files in one step.
+pub mod atomic;
 /// Dependencies detected from built files (shared libraries, pkg-config).
 pub mod autodeps;
 pub mod builtin;

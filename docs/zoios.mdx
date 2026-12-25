@@ -824,6 +824,7 @@ account database yet.
 The behaviour worth knowing:
 
 - **Idempotent.** Re-applying an unchanged `system.lua` performs no writes at all, so `zoi system apply` is safe to run on a schedule.
+- **Safe while in use.** Since Zoi 1.40.0, each file is replaced in one step, so a crash or power cut never leaves half of one, and Zoi holds the lock that `passwd`, `useradd` and `systemd-sysusers` use (`/etc/.pwd.lock`) from reading to writing them.
 - **Deterministic.** Users are processed in sorted order, so two machines applying the same configuration end up with identical UIDs.
 - **Existing UIDs are preserved.** Changing a UID underneath a populated home directory would orphan every file in it.
 - **Home directories come from `/etc/skel`** and are created mode `0700`.

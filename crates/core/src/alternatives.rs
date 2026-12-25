@@ -281,23 +281,11 @@ fn read_group(dir: &Path) -> Result<AlternativeGroup> {
 
 /// Writes a group's state.
 ///
-/// Written to a temporary file and renamed, so a crash mid-write cannot leave a
-/// truncated `state.json` that would lose every registration in the group.
+/// Written in one step, so a crash mid-write cannot leave a truncated
+/// `state.json` that would lose every registration in the group.
 fn write_group(root: &Path, group: &AlternativeGroup) -> Result<()> {
-    let dir = root.join(STATE_DIR).join(&group.name);
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("Failed to create {}", dir.display()))?;
-
-    let final_path = dir.join(STATE_FILE);
-    let temp_path = dir.join(format!("{STATE_FILE}.tmp"));
-
-    fs::write(&temp_path, serde_json::to_string_pretty(group)?)
-        .with_context(|| format!("Failed to write {}", temp_path.display()))?;
-    fs::rename(&temp_path, &final_path).with_context(|| {
-        format!("Failed to replace {}", final_path.display())
-    })?;
-
-    Ok(())
+    let path = root.join(STATE_DIR).join(&group.name).join(STATE_FILE);
+    crate::atomic::write(&path, serde_json::to_string_pretty(group)?, 0o644)
 }
 
 /// Returns the next registration sequence number for a group.

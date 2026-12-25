@@ -60,6 +60,21 @@ const FIRST_USER_GID: u32 = 1000;
 /// GID that owns group-readable shadow entries on a stock system.
 const SHADOW_GROUP_GID: u32 = 42;
 
+/// Permission bits for `/etc/passwd` and `/etc/group`, which every program
+/// reads.
+const ACCOUNTS_MODE: u32 = 0o644;
+
+/// The file whose lock `passwd`, `useradd` and `systemd-sysusers` hold while
+/// they change the account databases (`lckpwdf(3)`).
+#[cfg(unix)]
+const ACCOUNTS_LOCK: &str = ".pwd.lock";
+
+/// How long to wait for another program to release [`ACCOUNTS_LOCK`], as
+/// `lckpwdf` does.
+#[cfg(unix)]
+const ACCOUNTS_LOCK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
 /// Permission bits for `/etc/shadow`: root-owned, group shadow, no world.
 const SHADOW_MODE: u32 = 0o640;
 
@@ -526,24 +541,26 @@ impl AccountDb {
         // every process that can read passwd.
         write_file(
             &etc.join("passwd"),
-            &render(&self.passwd, PasswdEntry::to_line)
+            &render(&self.passwd, PasswdEntry::to_line),
+            ACCOUNTS_MODE
         )?;
         write_file(
             &etc.join("group"),
-            &render(&self.groups, GroupEntry::to_line)
+            &render(&self.groups, GroupEntry::to_line),
+            ACCOUNTS_MODE
         )?;
 
-        // Write first, then chmod. The other order would silently no-op on a
-        // freshly created file, which is exactly the case that matters: a new
-        // sysroot has no /etc/shadow, so the file is created by `write_file`
-        // with the process umask rather than the mode we want.
+        // A new file has the mode from the start: nobody else can read the
+        // hashes in between. The chmod is for files that had another one.
         write_file(
             &etc.join("shadow"),
-            &render(&self.shadow, ShadowEntry::to_line)
+            &render(&self.shadow, ShadowEntry::to_line),
+            SHADOW_MODE
         )?;
         write_file(
             &etc.join("gshadow"),
-            &render(&self.gshadow, GshadowEntry::to_line)
+            &render(&self.gshadow, GshadowEntry::to_line),
+            GSHADOW_MODE
         )?;
         set_mode(&etc.join("shadow"), SHADOW_MODE)?;
         set_mode(&etc.join("gshadow"), GSHADOW_MODE)?;
@@ -573,6 +590,86 @@ impl AccountDb {
         (start..u32::MAX)
             .find(|gid| !used.contains(gid))
             .unwrap_or(start)
+    }
+}
+
+/// Takes the lock on the account databases under `root` that `passwd`,
+/// `useradd` and `systemd-sysusers` take, so that none of them changes the
+/// files between Zoi's reading and writing them. It is held until the file
+/// is dropped.
+///
+/// `None` when the lock file cannot be created for want of permission: then
+/// the databases cannot be written either, and applying a configuration
+/// that changes nothing still works.
+///
+/// # Errors
+///
+/// Returns an error if another program still holds the lock after
+/// [`ACCOUNTS_LOCK_TIMEOUT`].
+#[cfg(unix)]
+fn lock_accounts(
+    root: &Path,
+    timeout: std::time::Duration
+) -> Result<Option<fs::File>> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    use nix::errno::Errno;
+    use nix::fcntl::{FcntlArg, fcntl};
+    use nix::libc;
+
+    let etc = root.join("etc");
+    fs::create_dir_all(&etc)
+        .with_context(|| format!("Failed to create {}", etc.display()))?;
+    let path = etc.join(ACCOUNTS_LOCK);
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to open {}", path.display()));
+        }
+    };
+    let whole_file = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match fcntl(&file, FcntlArg::F_SETLK(&whole_file)) {
+            Ok(_) => return Ok(Some(file)),
+            Err(Errno::EACCES | Errno::EAGAIN | Errno::EINTR) => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to lock {}", path.display())
+                });
+            }
+        }
+        if start.elapsed() >= timeout {
+            bail!(
+                "Another program is changing the users and groups (it holds \
+                 {}). Wait for it to finish, then try again.",
+                path.display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -613,18 +710,17 @@ fn render<T>(entries: &[T], to_line: fn(&T) -> String) -> String {
     out
 }
 
-/// Writes `content` to `path` only when it differs, and returns whether it
-/// wrote. Skipping identical writes keeps `apply` from touching mtimes, which
-/// would otherwise churn backups and trip `changed-files` tooling.
-fn write_file(path: &Path, content: &str) -> Result<bool> {
+/// Writes `content` to `path` in one step, only when it differs, and returns
+/// whether it wrote. A new file gets `mode`. Skipping identical writes keeps
+/// `apply` from touching mtimes, which would otherwise churn backups and trip
+/// `changed-files` tooling.
+fn write_file(path: &Path, content: &str, mode: u32) -> Result<bool> {
     if let Ok(existing) = fs::read_to_string(path)
         && existing == content
     {
         return Ok(false);
     }
-    fs::write(path, content)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-    zoi_core::selinux::label(path);
+    zoi_core::atomic::write(path, content, mode)?;
     Ok(true)
 }
 
@@ -1152,7 +1248,7 @@ fn sync_ssh_keys(root: &Path, name: &str, keys: &[String]) -> Result<bool> {
         // sshd refuses keys others could write, and reads them as the user.
         set_mode(dir, 0o755)?;
     }
-    let changed = write_file(&path, &text)?;
+    let changed = write_file(&path, &text, 0o644)?;
     set_mode(&path, 0o644)?;
     Ok(changed)
 }
@@ -1169,7 +1265,7 @@ fn sync_sshd_drop_in(root: &Path) -> Result<bool> {
                 format!("Failed to create {}", dir.display())
             })?;
         }
-        let changed = write_file(&path, SSHD_DROP_IN_TEXT)?;
+        let changed = write_file(&path, SSHD_DROP_IN_TEXT, 0o644)?;
         set_mode(&path, 0o644)?;
         Ok(changed)
     } else if path.exists() {
@@ -1251,6 +1347,13 @@ pub fn apply_accounts_in<S: std::hash::BuildHasher>(
     users: &HashMap<String, UserConfig, S>,
     dry_run: bool
 ) -> Result<AccountReport> {
+    // From reading to writing. A dry run writes nothing, not even the lock.
+    #[cfg(unix)]
+    let _lock = if dry_run {
+        None
+    } else {
+        lock_accounts(root, ACCOUNTS_LOCK_TIMEOUT)?
+    };
     let mut db = AccountDb::load(root)?;
     let mut report = AccountReport::default();
 
@@ -1423,7 +1526,7 @@ fn ensure_subid(root: &Path, file: &str, name: &str) -> Result<bool> {
             format!("Failed to create {}", parent.display())
         })?;
     }
-    write_file(&path, &updated)?;
+    write_file(&path, &updated, SUBID_MODE)?;
     set_mode(&path, SUBID_MODE)?;
     Ok(true)
 }
@@ -1465,6 +1568,13 @@ pub fn remove_accounts_in(
     groups: &[String],
     dry_run: bool
 ) -> Result<AccountReport> {
+    // From reading to writing. A dry run writes nothing, not even the lock.
+    #[cfg(unix)]
+    let _lock = if dry_run {
+        None
+    } else {
+        lock_accounts(root, ACCOUNTS_LOCK_TIMEOUT)?
+    };
     let mut db = AccountDb::load(root)?;
     let mut report = AccountReport::default();
 
@@ -1550,6 +1660,53 @@ mod tests {
 
     fn temp_root() -> tempfile::TempDir {
         tempfile::tempdir().expect("temp dir")
+    }
+
+    /// Another program's lock on the databases is waited for. A process
+    /// does not exclude itself, so the other one is a real one.
+    #[cfg(unix)]
+    #[test]
+    fn the_account_databases_are_locked() {
+        use std::io::Read as _;
+        use std::time::Duration;
+
+        let root = temp_root();
+        let lock = lock_accounts(root.path(), Duration::ZERO)
+            .expect("free")
+            .expect("writable");
+        drop(lock);
+
+        let path = root.path().join("etc/.pwd.lock");
+        let Ok(mut other) = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import fcntl,sys\nf=open(sys.argv[1],'w')\nfcntl.lockf(f,\
+                 fcntl.LOCK_EX)\nprint('x',end='',flush=True)\nsys.stdin.\
+                 read()"
+            )
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return; // no Python here
+        };
+        let mut ready = [0_u8; 1];
+        other
+            .stdout
+            .as_mut()
+            .expect("stdout")
+            .read_exact(&mut ready)
+            .expect("locked");
+        let held = lock_accounts(root.path(), Duration::ZERO);
+        drop(other.stdin.take());
+        other.wait().expect("exit");
+        assert!(held.expect_err("held").to_string().contains(".pwd.lock"));
+        assert!(
+            lock_accounts(root.path(), Duration::ZERO)
+                .expect("free again")
+                .is_some()
+        );
     }
 
     fn cfg(
@@ -2079,9 +2236,17 @@ mod tests {
                 .expect_err("a home containing '..' must be rejected");
 
         assert!(err.to_string().contains(".."), "unexpected error: {err}");
-        assert!(
-            !root.path().join("etc/../../../etc").exists(),
-            "nothing may be created outside the sysroot root"
+        let names = |dir: &Path| -> Vec<_> {
+            fs::read_dir(dir)
+                .expect("dir")
+                .map(|e| e.expect("entry").file_name())
+                .collect()
+        };
+        assert_eq!(names(root.path()), ["etc"], "no home is created");
+        assert_eq!(
+            names(&root.path().join("etc")),
+            [".pwd.lock"],
+            "and no account is written"
         );
     }
 

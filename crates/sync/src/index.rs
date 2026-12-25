@@ -489,13 +489,7 @@ fn write_cached_file_lists(
             }
         }
     }
-    if fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, bytes).is_err() || fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
+    let _ = zoi_core::atomic::write(&path, bytes, 0o644);
 }
 
 /// The file lists at `location` for registry `handle`: from Zoi's cache
@@ -938,21 +932,14 @@ pub fn generate(
             generator: Some(format!("zoi {}", own_version())),
             filelists
         };
-        write_atomically(
+        zoi_core::atomic::write(
             &registry_root.join(index_rel_path(platform)),
-            render_index(&header, &entries)?.as_bytes()
+            render_index(&header, &entries)?,
+            0o644
         )?;
         reports.push(report);
     }
     Ok(reports)
-}
-
-/// Writes `data` to `path` through a temporary file renamed into place.
-fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 /// Writes the file lists of `platform`: in the tree, or to
@@ -984,7 +971,7 @@ fn write_file_lists(
             .unwrap_or_else(|| PathBuf::from("."));
         fs::create_dir_all(&out_dir)?;
         let written = out_dir.join(&name);
-        write_atomically(&written, &bytes)?;
+        zoi_core::atomic::write(&written, &bytes, 0o644)?;
         let url = template
             .replace("{file}", &name)
             .replace("{platform}", platform)
@@ -1004,7 +991,7 @@ fn write_file_lists(
     }
     let rel = in_tree_file_lists(platform);
     let written = registry_root.join(&rel);
-    write_atomically(&written, &bytes)?;
+    zoi_core::atomic::write(&written, &bytes, 0o644)?;
     Ok((
         FileListsRef {
             url: None,

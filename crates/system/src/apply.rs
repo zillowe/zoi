@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 
@@ -68,15 +68,7 @@ pub fn read_applied_state(root: &Path) -> AppliedState {
 /// Returns an error if the file cannot be written.
 pub fn write_applied_state(root: &Path, state: &AppliedState) -> Result<()> {
     let path = root.join(APPLIED_STATE);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(state)?)
-        .with_context(|| format!("Failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, &path)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(())
+    zoi_core::atomic::write(&path, serde_json::to_string_pretty(state)?, 0o644)
 }
 
 /// What [`apply_configuration`] did.
