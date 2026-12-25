@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use ar::Archive as ArArchive;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
+use liblzma::read::XzDecoder;
 use mlua::{self, Lua, Table};
 use sevenz_rust2;
-use xz2::read::XzDecoder;
 use zip::ZipArchive;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
@@ -759,7 +759,7 @@ pub fn add_archive_util(lua: &Lua) -> Result<(), mlua::Error> {
                             flate2::Compression::default()
                         )),
                         "tar.xz" => {
-                            Box::new(xz2::write::XzEncoder::new(file, 6))
+                            Box::new(liblzma::write::XzEncoder::new(file, 6))
                         }
                         "tar.zst" | "zst" => Box::new(
                             zstd::stream::write::Encoder::new(file, 0)

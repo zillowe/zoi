@@ -1943,7 +1943,9 @@ pub fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Checks if the current process has administrative privileges.
+/// Whether the current process has administrative privileges: root on Unix,
+/// an elevated member of the Administrators group on Windows.
+#[must_use]
 pub fn is_admin() -> bool {
     #[cfg(unix)]
     {
@@ -1951,7 +1953,86 @@ pub fn is_admin() -> bool {
     }
     #[cfg(windows)]
     {
+        use windows_sys::Win32::Security::{
+            CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE,
+            WinBuiltinAdministratorsSid
+        };
+
+        // `u32`s, for the alignment a SID needs.
+        let mut sid = [0_u32; SECURITY_MAX_SID_SIZE as usize / 4];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        let mut member = 0;
+        // SAFETY: `sid` has room for the `size` bytes the first call may
+        // write, and the second reads the SID it made there. Without a
+        // token, that of this process is checked.
+        unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                std::ptr::null_mut(),
+                sid.as_mut_ptr().cast(),
+                &raw mut size
+            ) != 0
+                && CheckTokenMembership(
+                    std::ptr::null_mut(),
+                    sid.as_mut_ptr().cast(),
+                    &raw mut member
+                ) != 0
+                && member != 0
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         false
+    }
+}
+
+/// The bytes the current user can still write to the filesystem `path` is
+/// on.
+///
+/// # Errors
+///
+/// Returns an error if the system cannot tell, for example because `path`
+/// does not exist.
+pub fn available_space(path: &Path) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    {
+        let stat = nix::sys::statvfs::statvfs(path)?;
+        // The types differ between the systems.
+        #[allow(clippy::useless_conversion)]
+        let (blocks, size) = (
+            u64::from(stat.blocks_available()),
+            u64::from(stat.fragment_size())
+        );
+        Ok(blocks.saturating_mul(size))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> =
+            path.as_os_str().encode_wide().chain([0]).collect();
+        let mut available = 0;
+        // SAFETY: `wide` ends with a zero, and `available` is where the
+        // answer goes; the other two answers are not asked for.
+        let done = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &raw mut available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            )
+        };
+        if done == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(available)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -2642,6 +2723,13 @@ fn trusted_shell_name(shell_path: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_space_is_known_for_a_path_that_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(available_space(dir.path()).expect("space") > 0);
+        assert!(available_space(&dir.path().join("missing")).is_err());
+    }
 
     #[test]
     fn detects_http_and_https_external_license_links() {

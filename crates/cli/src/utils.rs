@@ -262,58 +262,6 @@ pub fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Checks if the current process has administrative or root privileges.
-pub fn is_admin() -> bool {
-    #[cfg(windows)]
-    {
-        use std::{mem, ptr};
-
-        use winapi::um::handleapi::CloseHandle;
-        use winapi::um::processthreadsapi::{
-            GetCurrentProcess, OpenProcessToken
-        };
-        use winapi::um::securitybaseapi::CheckTokenMembership;
-        use winapi::um::winnt::{PSID, TOKEN_QUERY};
-
-        let mut token = ptr::null_mut();
-        let process = unsafe { GetCurrentProcess() };
-        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-            return false;
-        }
-
-        let mut sid: [u8; 8] = [0; 8];
-        let mut sid_size = mem::size_of_val(&sid) as u32;
-        if unsafe {
-            winapi::um::securitybaseapi::CreateWellKnownSid(
-                winapi::um::winnt::WinBuiltinAdministratorsSid,
-                ptr::null_mut(),
-                sid.as_mut_ptr() as PSID,
-                &mut sid_size
-            )
-        } == 0
-        {
-            unsafe { CloseHandle(token) };
-            return false;
-        }
-
-        let mut is_member = 0;
-        let result = unsafe {
-            CheckTokenMembership(
-                token,
-                sid.as_mut_ptr() as PSID,
-                &mut is_member
-            )
-        };
-        unsafe { CloseHandle(token) };
-
-        result != 0 && is_member != 0
-    }
-    #[cfg(unix)]
-    {
-        nix::unistd::getuid().is_root()
-    }
-}
-
 /// Checks the license of a package and prints warnings if it's not OSI-approved
 /// or has issues.
 pub fn check_license(license: &str) {
@@ -548,7 +496,7 @@ pub fn setup_path(scope: Scope) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow!("Invalid path string"))?;
 
         let (root, subkey, scope_name) = if scope == Scope::System {
-            if !is_admin() {
+            if !crate::pkg::utils::is_admin() {
                 return Err(anyhow!(
                     "Administrator privileges required to modify system PATH."
                 ));

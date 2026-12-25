@@ -33,7 +33,6 @@ comfy-table.workspace = true
 crossterm.workspace = true
 dialoguer.workspace = true
 dirs.workspace = true
-fs2.workspace = true
 hex.workspace = true
 indicatif.workspace = true
 mlua.workspace = true
@@ -77,5 +76,4 @@ nix.workspace = true
 zoi-sandbox.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-winapi = { workspace = true, features = ["securitybaseapi", "winnt"] }
 winreg.workspace = true

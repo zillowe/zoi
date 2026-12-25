@@ -24,7 +24,9 @@ or `base-devel` (Arch Linux) usually provide this.
 [Bundled libraries](#bundled-libraries)). Not needed when linking the system
 OpenSSL.
 - **pkg-config**: The `pkg-config` utility is needed to locate libraries.
-- **liblzma**: The development libraries for lzma (`liblzma-dev`).
+- **liblzma**: The development libraries for lzma (`liblzma-dev`), **5.8 or
+newer**. With an older version or none, Zoi compiles its own copy and links it
+statically. `LZMA_API_STATIC=1` always does that.
 - **Git**: Required to embed the commit hash in the binary version information.
 
 #### Bundled libraries
@@ -52,7 +54,8 @@ do).
 
 - **Required:** the shared libraries the release binaries link: the C library
 (glibc), `libstdc++` and `libgcc_s` (the embedded Luau VM is C++), zlib
-(`libz.so.1`) and liblzma (`liblzma.so.5`). OpenSSL, libgit2 and SQLite are
+(`libz.so.1`) and, when it was 5.8 or newer at build time, liblzma
+(`liblzma.so.5`). OpenSSL, libgit2 and SQLite are
 compiled in (see [Bundled libraries](#bundled-libraries)).
 - **Optional:**
   - `git`: Used by `zoi clone`, git-based project imports and dependencies,

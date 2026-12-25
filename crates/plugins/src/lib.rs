@@ -693,7 +693,7 @@ impl PluginManager {
                             })?;
                         }
                     } else if archive_path_str.ends_with(".tar.xz") {
-                        let tar_xz = xz2::read::XzDecoder::new(file);
+                        let tar_xz = liblzma::read::XzDecoder::new(file);
                         let archive = tar::Archive::new(tar_xz);
                         if strip_val > 0 {
                             unpack_with_strip(archive, dest_path, strip_val)

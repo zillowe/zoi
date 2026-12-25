@@ -17,7 +17,7 @@ use crate::utils;
 /// Returns the path to the completion script for a given shell and scope.
 fn get_completion_path(shell: Shell, scope: SetupScope) -> Result<PathBuf> {
     if scope == SetupScope::System {
-        if !utils::is_admin() {
+        if !crate::pkg::utils::is_admin() {
             return Err(anyhow!(
                 "System-wide installation requires root privileges. Please \
                  run with sudo or as an administrator.",
@@ -318,7 +318,7 @@ complete -c zoi -n "__fish_seen_subcommand_from install i in add show exec x cre
 /// - The shell completion installation fails.
 /// - The system path setup fails.
 pub fn run(shell: Shell, scope: SetupScope) -> Result<()> {
-    if scope == SetupScope::System && !utils::is_admin() {
+    if scope == SetupScope::System && !crate::pkg::utils::is_admin() {
         let exe = std::env::current_exe()?;
         let args: Vec<String> = std::env::args().collect();
         let escalator = crate::pkg::utils::get_privilege_escalator()

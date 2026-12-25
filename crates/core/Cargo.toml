@@ -37,7 +37,6 @@ semver.workspace = true
 zfvm.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
-fs2.workspace = true
 nix.workspace = true
 hex.workspace = true
 home.workspace = true
@@ -61,3 +60,4 @@ openssl.workspace = true
 # Directory links on Windows fall back to junctions (utils::symlink_dir).
 [target.'cfg(windows)'.dependencies]
 junction.workspace = true
+windows-sys.workspace = true

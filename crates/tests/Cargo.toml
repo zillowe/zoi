@@ -17,7 +17,6 @@ ignored = [
     "colored",
     "comfy-table",
     "dialoguer",
-    "fs2",
     "git2",
     "glob",
     "home",
@@ -54,7 +53,6 @@ colored.workspace = true
 comfy-table.workspace = true
 dialoguer.workspace = true
 flate2.workspace = true
-fs2.workspace = true
 git2.workspace = true
 glob.workspace = true
 hex.workspace = true

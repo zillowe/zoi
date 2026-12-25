@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
-use fs2::FileExt;
 
 thread_local! {
     /// A per-thread counter to track the number of active lock guards in the
@@ -24,8 +23,7 @@ fn get_lock_path() -> Result<PathBuf> {
 ///
 /// Locking Mechanism:
 /// - Attempts to open/create the user state lock file.
-/// - Uses `flock` (via `fs2`) to acquire an exclusive advisory lock on the
-///   file.
+/// - Uses `flock` to acquire an exclusive advisory lock on the file.
 /// - If busy, reads the file to display the PID of the process currently
 ///   holding the lock.
 /// - Once acquired, writes the current process PID to the lock file.
@@ -79,7 +77,7 @@ pub fn acquire_lock() -> Result<LockGuard> {
         }
     };
 
-    if file.try_lock_exclusive().is_err()
+    if file.try_lock().is_err()
         && let Err(e) = wait_for_lock(&file, &lock_path)
     {
         LOCK_COUNT.with(|c| c.set(c.get() - 1));
@@ -142,7 +140,7 @@ fn wait_for_lock(file: &fs::File, lock_path: &std::path::Path) -> Result<()> {
         let start = std::time::Instant::now();
         while start.elapsed() < timeout {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            if file.try_lock_exclusive().is_ok() {
+            if file.try_lock().is_ok() {
                 return Ok(());
             }
         }

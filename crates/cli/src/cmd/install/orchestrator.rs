@@ -1512,7 +1512,7 @@ impl<'a> Orchestrator<'a> {
         std::fs::create_dir_all(&install_path)?;
 
         let available_space =
-            fs2::available_space(&install_path).unwrap_or(u64::MAX);
+            zoi_core::utils::available_space(&install_path).unwrap_or(u64::MAX);
 
         if total_installed_size > available_space {
             return Err(anyhow!(
