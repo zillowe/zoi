@@ -239,6 +239,116 @@ pub fn run(
     Ok(true)
 }
 
+/// Audits what a fresh system of the distribution `name` gets when
+/// `packages` are installed in it, with all they need, before it is: `zoi
+/// audit --for`. Returns whether there are known problems.
+///
+/// # Errors
+///
+/// Returns an error if `name` is no `ZoiOS` distribution, the packages
+/// cannot be resolved, or, after printing what was found and when that was
+/// nothing, if the audit is incomplete.
+pub fn run_for(name: &str, packages: &[String], json: bool) -> Result<bool> {
+    use zoi_install::preflight::{KnownProblems, NewBuild, known_problems};
+
+    if !super::download::is_zoios_distro(name) {
+        return Err(anyhow!(
+            "--for {name}: only ZoiOS distributions (parlex, zoios) can be \
+             resolved for"
+        ));
+    }
+    let _root = super::download::fresh_root()?;
+    let (graph, _) = zoi_install::resolver::resolve_dependency_graph(
+        packages,
+        Some(types::Scope::System),
+        false,
+        true,
+        false,
+        None,
+        true,
+        None
+    )?;
+    let builds: Vec<NewBuild<'_>> =
+        graph.nodes.values().map(NewBuild::from).collect();
+    let KnownProblems {
+        mut affected,
+        unchecked,
+        mut failed
+    } = known_problems(&builds);
+    let registries: std::collections::BTreeSet<&str> =
+        builds.iter().map(|build| build.registry).collect();
+    for registry in registries {
+        // Without an index nothing is known, which is not "no problems".
+        if !failed.iter().any(|(name, _)| name == registry)
+            && !db::is_indexed(registry)?
+        {
+            failed.push((
+                registry.to_string(),
+                "it is not synced (run `zoi sync`)".to_string()
+            ));
+        }
+    }
+    affected.sort_by(|a, b| (&a.package, &a.id).cmp(&(&b.package, &b.id)));
+
+    if json {
+        let errors: Vec<Value> = failed
+            .iter()
+            .map(|(registry, error)| {
+                json!({ "registry": registry, "error": error })
+            })
+            .collect();
+        let report = json!({
+            "packages": builds.len(),
+            "vulnerabilities": affected,
+            "unchecked": unchecked,
+            "errors": errors
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{} {} packages would be installed, with {} known security \
+             problems.",
+            "::".bold().blue(),
+            builds.len(),
+            affected.len()
+        );
+        for problem in &affected {
+            println!(
+                "- {} {}: {} ({}, {}{})",
+                problem.package.cyan(),
+                problem.version,
+                problem.summary,
+                problem.id,
+                problem.severity,
+                problem
+                    .fixed_in
+                    .as_ref()
+                    .map(|version| format!(", fixed in {version}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    let mut problems: Vec<String> = failed
+        .iter()
+        .map(|(registry, error)| format!("registry '{registry}': {error}"))
+        .collect();
+    problems.extend(unchecked.iter().map(|problem| {
+        format!(
+            "{} cannot be compared with {} {}",
+            problem.id, problem.package, problem.version
+        )
+    }));
+    if problems.is_empty() {
+        return Ok(!affected.is_empty());
+    }
+    let message = format!("The audit is incomplete: {}", problems.join("; "));
+    if affected.is_empty() {
+        return Err(anyhow!(message));
+    }
+    eprintln!("{}: {message}", "Warning".yellow().bold());
+    Ok(true)
+}
+
 /// Prints a table of all matching advisories.
 fn print_advisories_table(advisories: &[(types::Advisory, String, String)]) {
     let mut table = Table::new();

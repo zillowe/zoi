@@ -347,6 +347,23 @@ fn copy_into(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolves for a fresh `ZoiOS` system for the rest of the process, as `zoi
+/// system distro build` does: in an empty root that identifies as `ZoiOS`,
+/// so neither this machine's libraries nor its installed packages satisfy
+/// anything. Returns the root, to be kept as long as anything is resolved.
+///
+/// # Errors
+///
+/// Returns an error if the root cannot be made.
+pub(crate) fn fresh_root() -> Result<tempfile::TempDir> {
+    let root = tempfile::Builder::new()
+        .prefix("zoi-fresh-root-")
+        .tempdir()?;
+    zoi_system::distro::initialize_zoios_marker(root.path(), false)?;
+    zoi_core::sysroot::set_host_managers_denied(true);
+    Ok(root)
+}
+
 /// `zoi download --deps`: resolves `request.packages` (and its distro's)
 /// with their whole dependency closure as `zoi install` would (for this
 /// machine, or with `--for` for a fresh `ZoiOS` system), downloads and
@@ -420,16 +437,9 @@ pub fn run_deps(request: &DepsRequest) -> Result<()> {
         return Err(anyhow!("Nothing to download: name packages, or --distro"));
     }
 
-    // For a fresh ZoiOS system: resolved as `zoi system distro build`
-    // resolves, in an empty root that identifies as ZoiOS, so neither this
-    // machine's libraries nor its installed packages satisfy anything.
     let _fresh_root = match &for_distro {
         Some(name) => {
-            let root = tempfile::Builder::new()
-                .prefix("zoi-download-root-")
-                .tempdir()?;
-            zoi_system::distro::initialize_zoios_marker(root.path(), false)?;
-            zoi_core::sysroot::set_host_managers_denied(true);
+            let root = fresh_root()?;
             println!(
                 "{} Resolving for a fresh {name} system, not this machine.",
                 "::".bold().blue()

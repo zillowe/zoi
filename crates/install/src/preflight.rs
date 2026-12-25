@@ -1175,14 +1175,80 @@ impl NewBuild<'_> {
             && self.name == other.name
             && self.sub_package == other.sub_package
     }
+}
 
-    /// Whether `advisory` is about this version.
-    fn is_affected_by(&self, advisory: &types::Advisory) -> bool {
-        zoi_core::version::version_in_range(
-            &advisory.affected_range,
-            self.version
-        ) == Some(true)
+/// What is known about the security of some builds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownProblems {
+    /// The problems they have.
+    pub affected: Vec<KnownProblem>,
+    /// Those whose versions cannot be compared with the build's.
+    pub unchecked: Vec<KnownProblem>,
+    /// The registries whose advisories cannot be read, and why.
+    pub failed: Vec<(String, String)>
+}
+
+/// What the advisories of the registries say about `builds`.
+#[must_use]
+pub fn known_problems(builds: &[NewBuild<'_>]) -> KnownProblems {
+    let mut known = KnownProblems::default();
+    for build in builds {
+        // Opening a database that does not exist would create an empty one.
+        let advisories = db::get_db_path(build.registry).and_then(|path| {
+            if !path.is_file() {
+                return Err(anyhow!("it is not synced (run `zoi sync`)"));
+            }
+            db::get_advisories_for_package_in_repo(
+                build.registry,
+                Some(build.repo),
+                build.name,
+                build.sub_package
+            )
+        });
+        let advisories = match advisories {
+            Ok(advisories) => advisories,
+            Err(e) => {
+                if !known.failed.iter().any(|(r, _)| r == build.registry) {
+                    known
+                        .failed
+                        .push((build.registry.to_string(), format!("{e:#}")));
+                }
+                continue;
+            }
+        };
+        for advisory in advisories {
+            let list = match zoi_core::version::version_in_range(
+                &advisory.affected_range,
+                build.version
+            ) {
+                Some(true) => &mut known.affected,
+                Some(false) => continue,
+                None => &mut known.unchecked
+            };
+            let problem = KnownProblem {
+                id: advisory.id,
+                package: zoi_core::progress::package_name(
+                    build.registry,
+                    build.repo,
+                    build.name,
+                    build.sub_package
+                ),
+                version: zoi_core::version::file_version(
+                    build.version.epoch,
+                    build.version.version,
+                    build.version.revision
+                ),
+                severity: advisory.severity.to_string().to_lowercase(),
+                summary: advisory.summary,
+                fixed_in: advisory.fixed_in
+            };
+            // Two updates can bring the same package.
+            if !list.contains(&problem) {
+                list.push(problem);
+            }
+        }
     }
+    known
 }
 
 /// Checks the dependency graph for known security vulnerabilities (see
@@ -1222,42 +1288,21 @@ pub fn check_builds_for_vulnerabilities(
     let mut found: Vec<KnownProblem> = Vec::new();
     let mut asked: Vec<KnownProblem> = Vec::new();
     for build in builds {
-        let Ok(advisories) = db::get_advisories_for_package_in_repo(
-            build.registry,
-            Some(build.repo),
-            build.name,
-            build.sub_package
-        ) else {
+        let problems = known_problems(std::slice::from_ref(build)).affected;
+        if problems.is_empty() {
             continue;
-        };
-        for advisory in advisories {
-            if !build.is_affected_by(&advisory) {
-                continue;
-            }
-            let stays = installed.iter().map(NewBuild::from).any(|old| {
-                old.is_same_package(build) && old.is_affected_by(&advisory)
-            });
-            let problem = KnownProblem {
-                id: advisory.id,
-                package: zoi_core::progress::package_name(
-                    build.registry,
-                    build.repo,
-                    build.name,
-                    build.sub_package
-                ),
-                version: zoi_core::version::file_version(
-                    build.version.epoch,
-                    build.version.version,
-                    build.version.revision
-                ),
-                severity: advisory.severity.to_string().to_lowercase(),
-                summary: advisory.summary,
-                fixed_in: advisory.fixed_in
-            };
-            // Two updates can bring the same package.
+        }
+        let replaced: Vec<NewBuild<'_>> = installed
+            .iter()
+            .map(NewBuild::from)
+            .filter(|old| old.is_same_package(build))
+            .collect();
+        let before = known_problems(&replaced).affected;
+        for problem in problems {
             if found.contains(&problem) {
                 continue;
             }
+            let stays = before.iter().any(|old| old.id == problem.id);
             if !stays && !zoi_core::advisories::accepts(&problem.id) {
                 asked.push(problem.clone());
             }

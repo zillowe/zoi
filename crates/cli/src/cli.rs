@@ -1200,7 +1200,19 @@ enum Commands {
         repo: Option<String>,
         /// Print the result as JSON
         #[arg(long)]
-        json: bool
+        json: bool,
+        /// Audit what a fresh system of this distribution (parlex, zoios)
+        /// would get with these packages, instead of what is installed
+        #[arg(
+            long = "for",
+            value_name = "DISTRO",
+            requires = "packages",
+            conflicts_with_all = ["all", "registry", "repo"]
+        )]
+        for_distro: Option<String>,
+        /// The packages to audit with --for
+        #[arg(value_name = "PACKAGE", requires = "for_distro")]
+        packages: Vec<String>
     },
 
     /// Execute an external subcommand.
@@ -2349,9 +2361,17 @@ fn run_command_line() -> anyhow::Result<()> {
                 all,
                 registry,
                 repo,
-                json
+                json,
+                for_distro,
+                packages
             } => {
-                if cmd::audit::run(all, registry, repo.as_deref(), json)? {
+                let vulnerable = match for_distro {
+                    Some(name) => cmd::audit::run_for(&name, &packages, json),
+                    None => {
+                        cmd::audit::run(all, registry, repo.as_deref(), json)
+                    }
+                }?;
+                if vulnerable {
                     std::process::exit(cmd::audit::VULNERABLE_EXIT_CODE);
                 }
                 Ok(())

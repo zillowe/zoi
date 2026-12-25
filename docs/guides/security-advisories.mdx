@@ -41,6 +41,12 @@ zoi audit --all
 zoi audit --repo community
 ```
 
+To audit what a new ZoiOS system would get, before it is installed (since Zoi 1.40.0):
+
+```sh
+zoi audit --for parlex @core/git @main/htop
+```
+
 ## Security Warnings During Installation
 
 When you attempt to install or upgrade a package to a version known to be vulnerable, Zoi will pause and display a warning:

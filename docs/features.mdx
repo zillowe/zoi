@@ -304,6 +304,7 @@ Exit status: `0` when no installed package is vulnerable, `3` when some are, and
 - `-a`, `--all`: List all security advisories in the database, not just for installed packages.
 - `--registry <HANDLE>`: Filter advisories by specific registry handle.
 - `--repo <REPO>`: Filter advisories by specific repository.
+- `--for <DISTRO> <PACKAGES...>`: Audit what a fresh system of this distribution (`parlex`, `zoios`) would get with these packages and all they need, instead of what is installed here (since Zoi 1.40.0). `zoios-installer` shows this before it installs. With `--archives <DIR>` the packages and advisories come from an [offline package set](/docs/zds/zoi/zoios#offline-installation). The exit status is the same as for installed packages. With `--json`: `packages`, how many would be installed; `vulnerabilities` and `unchecked`, each entry with `id`, `package`, `version`, `severity`, `summary` and `fixed_in` (left out when there is no fixed version); and `errors`.
 - `--json`: Print the result as JSON: `vulnerabilities` and `unchecked` (packages whose version could not be compared), each entry with `package`, `sub_package`, `version`, `registry`, `repo`, `scope` and `advisory`, and `errors` (`registry`, `error`). With `--all`: `advisories` (`registry`, `repo`, `advisory`) and `errors`.
 
 ---

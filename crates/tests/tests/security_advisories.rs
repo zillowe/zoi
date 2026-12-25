@@ -322,3 +322,78 @@ fn a_rollback_to_a_vulnerable_build_is_refused() {
         installed.iter().map(|m| m.version.as_str()).collect();
     assert_eq!(versions, ["2.0"], "nothing was changed");
 }
+
+/// `zoi audit --for` audits what a fresh system gets: also what the packages
+/// need, and whatever this machine has installed.
+#[test]
+fn a_fresh_system_is_audited_before_it_is_installed() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("tempdir");
+    let db_dir = tmp.path().join("db");
+    ctx.set_env_var("ZOI_DB_DIR", &db_dir);
+    let add = |name: &str, rest: &str| {
+        let dir = db_dir.join("zoidberg/core").join(name);
+        std::fs::create_dir_all(&dir).expect("package directory");
+        std::fs::write(
+            dir.join(format!("{name}.pkg.lua")),
+            format!(
+                r#"metadata({{
+  name = "{name}",
+  repo = "core",
+  version = "1.0",
+  description = "{name}",
+  maintainer = {{ name = "t", email = "t@example.com" }},
+  types = {{ "source" }}
+}})
+{rest}
+"#
+            )
+        )
+        .expect("recipe");
+    };
+    add("app", r#"dependencies({ runtime = { "zoi:@core/tool" } })"#);
+    add("tool", "");
+    std::fs::write(
+        db_dir.join("zoidberg/repo.yaml"),
+        "name: zoidberg\nhandle: zoidberg\n"
+    )
+    .expect("repo.yaml");
+    // The same vulnerable build, installed here.
+    let mut here = installed_tool("1.0");
+    here.registry_handle = "zoidberg".to_string();
+    zoi::pkg::local::write_manifest(&here).expect("install");
+    let audit = |packages: &[&str]| {
+        let packages: Vec<String> =
+            packages.iter().map(ToString::to_string).collect();
+        let audited = zoi::cmd::audit::run_for("parlex", &packages, true);
+        zoi::pkg::sysroot::set_host_managers_denied(false);
+        audited
+    };
+
+    // An index that was opened but never synced knows nothing, which is not
+    // "none".
+    let conn = db::open_connection_in(&db_dir, "zoidberg").expect("database");
+    let error = audit(&["@core/app"]).expect_err("no index");
+    assert!(error.to_string().contains("not synced"), "{error:#}");
+
+    let tool = types::Package {
+        name: "tool".to_string(),
+        repo: "core".to_string(),
+        version: Some("1.0".to_string()),
+        ..Default::default()
+    };
+    db::update_package(&conn, &tool, "zoidberg", None, None, None)
+        .expect("index");
+    let advise = |range: &str| {
+        db::update_advisory(&conn, &tool_advisory(range), "core", "zoidberg")
+            .expect("advisory");
+    };
+    advise("<1.0");
+    assert!(!audit(&["@core/app"]).expect("audit"));
+    advise("<2.0");
+    assert!(audit(&["@core/app"]).expect("audit"));
+
+    let error = zoi::cmd::audit::run_for("fedora", &[], true)
+        .expect_err("not a ZoiOS distribution");
+    assert!(error.to_string().contains("only ZoiOS"), "{error}");
+}

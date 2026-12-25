@@ -1618,6 +1618,21 @@ pub fn list_all_advisories(
     list_advisories(&*read_connection(registry_handle)?)
 }
 
+/// Whether the index of the registry `registry_handle` lists any package.
+/// One without was not written by a sync: a database that does not exist is
+/// made when it is first opened, or a package of the registry is installed.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be read.
+pub fn is_indexed(registry_handle: &str) -> Result<bool> {
+    Ok(read_connection(registry_handle)?.query_row(
+        "SELECT EXISTS (SELECT 1 FROM packages WHERE scope IS NULL)",
+        [],
+        |row| row.get(0)
+    )?)
+}
+
 /// Lists all security advisories in the registry index `conn`, with their
 /// repositories.
 ///

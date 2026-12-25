@@ -665,11 +665,14 @@ forgets packages others are kept for but that are not installed.
 *audit* [_OPTIONS_]::
   Audit installed packages for known security vulnerabilities.
 +
+*--for*=_DISTRO_ _PACKAGES_...:: Instead, audit what a fresh system of this
+distribution (*parlex*, *zoios*) would get with these packages and all they
+need.
 *-a*, *--all*:: Audit all packages in the database, not just installed
 ones. *--registry*=_HANDLE_, *--repo*=_REPO_:: Scope the audit.
 *--json*:: Machine-readable output.
 +
-Exits with 3 when installed packages are vulnerable, and with 1 when
+Exits with 3 when the audited packages are vulnerable, and with 1 when
 something could not be checked.
 
 *cache* _SUBCOMMAND_::

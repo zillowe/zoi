@@ -39,7 +39,7 @@ pub fn activate(dir: &Path) -> Result<()> {
     dirs.insert(0, archives);
     zoi_core::pkgdir::set_pkg_dirs(dirs);
     if !offline_set::is_set(dir) {
-        println!(
+        eprintln!(
             "{} Installing offline with the archives in {} and this machine's \
              package database.",
             "::".bold().blue(),
@@ -47,14 +47,14 @@ pub fn activate(dir: &Path) -> Result<()> {
         );
         return Ok(());
     }
-    println!(
+    eprintln!(
         "{} Opening the offline package set at {}...",
         "::".bold().blue(),
         dir.display()
     );
     let opened = offline_set::open(dir, false)?;
     zoi_core::utils::set_db_dir_override(Some(opened.db_root.clone()));
-    println!(
+    eprintln!(
         "{} Verified {} registr{}; installing offline from {}.",
         "::".bold().green(),
         opened.manifest.registries.len(),
