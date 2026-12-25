@@ -33,15 +33,17 @@ fn test_telemetry_respects_opt_in() {
     };
     config::write_user_config(&cfg).expect("unwrap failed");
 
-    // With no API key configured the SDK client cannot be built, which must
-    // surface as an error (not a silent success) so misconfiguration is
-    // visible to packagers.
+    // A build without an API key has nowhere to send it. That is no error:
+    // it would be repeated for every package installed.
     let res_enabled =
-        telemetry::posthog_capture_event("test", &pkg, "1.0.0", "local", None);
-    assert!(
-        res_enabled.is_err(),
-        "Telemetry without POSTHOG_API_KEY should error, got {res_enabled:?}"
+        telemetry::posthog_capture_event("test", &pkg, "1.0.0", "local", None)
+            .expect("a build without a key should not error");
+    assert!(!res_enabled);
+    assert_eq!(
+        telemetry::queue::list_queued(),
+        [] as [std::path::PathBuf; 0]
     );
+    assert!(!telemetry::is_configured());
 }
 
 #[test]
@@ -78,15 +80,14 @@ fn test_mini_mode_is_never_tracked() {
     );
 
     // Without the mini marker (main CLI and `zoid` alike) the normal opt-in
-    // path applies: with no API key configured this errors instead of
-    // silently succeeding.
+    // path applies.
     ctx.set_env_var("ZOI_MINI_MODE", "");
+    ctx.set_env_var("POSTHOG_API_KEY", "fake-key");
+    ctx.set_env_var("ZOI_TELEMETRY_NO_SPAWN", "1");
     let res =
-        telemetry::posthog_capture_event("test", &pkg, "1.0.0", "local", None);
-    assert!(
-        res.is_err(),
-        "opted-in non-mini context without a key should error, got {res:?}"
-    );
+        telemetry::posthog_capture_event("test", &pkg, "1.0.0", "local", None)
+            .expect("queueing should not error");
+    assert!(res, "opted-in non-mini context should queue the event");
 }
 
 #[test]
@@ -110,12 +111,10 @@ fn test_dau_ping_respects_opt_in_and_mini_mode() {
     };
     config::write_user_config(&cfg).expect("unwrap failed");
 
-    // Opted-in without a key: surfaces misconfiguration as an error.
-    let res = telemetry::posthog_capture_dau_ping();
-    assert!(
-        res.is_err(),
-        "DAU ping without POSTHOG_API_KEY should error, got {res:?}"
-    );
+    // Opted-in without a key: there is nowhere to send it.
+    let res = telemetry::posthog_capture_dau_ping()
+        .expect("a build without a key should not error");
+    assert!(!res);
 
     // Mini mode never tracks, even when opted-in.
     ctx.set_env_var("ZOI_MINI_MODE", "1");
@@ -239,7 +238,8 @@ fn test_sentry_sends_the_error_with_the_session() {
     opt_in_with_sentry_dsn(&mut ctx, tmp.path(), &dsn);
 
     let guard = telemetry::init_sentry().expect("Sentry should start");
-    let err = anyhow::anyhow!("boom");
+    let err = anyhow::anyhow!("clone of https://me:SECRET@h.example/x?t=TOKEN")
+        .context("boom");
     telemetry::sentry_capture_error("update", err.as_ref());
     assert!(
         telemetry::shutdown_sentry(),
@@ -250,15 +250,21 @@ fn test_sentry_sends_the_error_with_the_session() {
 
     let bodies = bodies.lock().expect("bodies lock");
     let envelope = bodies.first().expect("one envelope");
+    assert!(
+        !envelope.contains("SECRET") && !envelope.contains("TOKEN"),
+        "credentials must not be sent: {envelope}"
+    );
     let lines: Vec<serde_json::Value> = envelope
         .lines()
         .map(|l| serde_json::from_str(l).expect("JSON line"))
         .collect();
     let event = lines.get(2).expect("event payload");
-    assert_eq!(
-        event.pointer("/message/formatted").and_then(|v| v.as_str()),
-        Some("boom")
-    );
+    let message = event
+        .pointer("/message/formatted")
+        .and_then(|v| v.as_str())
+        .expect("a message");
+    assert!(message.starts_with("boom"), "{message}");
+    assert!(message.contains("https://h.example/x"), "{message}");
     assert_eq!(event.pointer("/tags/command"), Some(&"update".into()));
     assert!(event.get("user").is_none(), "no user data may be sent");
     let session = lines.get(4).expect("session payload");
@@ -293,8 +299,9 @@ fn test_crash_report_saved_locally_without_opt_in() {
     common::TestContextGuard::set_sysroot(root.clone());
 
     // Crash files are always allowed locally, even when opted-out.
-    let path = telemetry::crash::write_crash_report("test panic")
-        .expect("crash report should be written");
+    let path =
+        telemetry::crash::write_crash_report("test panic at https://a:PW@h/x")
+            .expect("crash report should be written");
     assert_eq!(path.extension().and_then(|e| e.to_str()), Some("zoicrash"));
     assert!(path.exists(), "crash file should exist on disk");
 
@@ -312,6 +319,70 @@ fn test_crash_report_saved_locally_without_opt_in() {
         "envelope should embed message"
     );
     assert_eq!(contents.lines().count(), 3, "envelope should have 3 lines");
+    assert!(!contents.contains("PW"), "credentials are not kept");
+}
+
+#[test]
+fn test_a_crash_report_is_asked_about_once() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    ctx.set_env_var("HOME", tmp.path());
+    common::TestContextGuard::set_sysroot(tmp.path().to_path_buf());
+
+    assert_eq!(
+        telemetry::crash::take_unasked(),
+        [] as [std::path::PathBuf; 0]
+    );
+    let first = telemetry::crash::write_crash_report("first")
+        .expect("crash report should be written");
+    assert_eq!(
+        telemetry::crash::take_unasked(),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(
+        telemetry::crash::take_unasked(),
+        [] as [std::path::PathBuf; 0]
+    );
+
+    // A later one is asked about, alone; the first stays listed.
+    let later = first.with_file_name("zoi-99990101T000000Z-0.zoicrash");
+    std::fs::copy(&first, &later).expect("a later report");
+    assert_eq!(telemetry::crash::take_unasked(), [later]);
+    assert_eq!(telemetry::crash::list_crashes().len(), 2);
+}
+
+#[test]
+fn test_commands_nobody_typed_start_no_session() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    telemetry::shutdown_sentry();
+    opt_in_with_sentry_dsn(
+        &mut ctx,
+        tmp.path(),
+        "http://abc123@127.0.0.1:9/42"
+    );
+    let guards = telemetry::init_crash_reports();
+    assert!(guards.sentry_guard.is_none());
+    assert!(!telemetry::sentry::is_initialized());
+}
+
+#[test]
+fn test_a_broken_client_id_is_replaced() {
+    let mut ctx = common::TestContextGuard::acquire();
+    let tmp = tempdir().expect("Failed to create temp dir");
+    ctx.set_env_var("HOME", tmp.path());
+    common::TestContextGuard::set_sysroot(tmp.path().to_path_buf());
+
+    let id = telemetry::get_anonymous_id();
+    assert_eq!(telemetry::get_anonymous_id(), id, "it stays the same");
+    let file = zoi_core::utils::get_user_state_dir()
+        .expect("state dir should resolve")
+        .join("telemetry")
+        .join("client_id");
+    std::fs::write(&file, "").expect("the file is there");
+    let new = telemetry::get_anonymous_id();
+    assert_eq!(new.len(), 36, "a UUID: {new:?}");
+    assert_eq!(telemetry::get_anonymous_id(), new);
 }
 
 #[test]
@@ -469,6 +540,13 @@ fn test_posthog_events_are_queued_without_network() {
                 value.get("props").and_then(|p| p.as_object()).is_some(),
                 "queued event must carry props"
             );
+            assert!(
+                ["uuid", "timestamp"].iter().all(|key| value
+                    .get(*key)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| !v.is_empty())),
+                "queued event must carry its own UUID and time"
+            );
             value
                 .get("event")
                 .and_then(|e| e.as_str())
@@ -512,6 +590,8 @@ fn start_stub_posthog(
             );
             match listener.accept() {
                 Ok((stream, _)) => {
+                    // On macOS it does as the listener.
+                    stream.set_nonblocking(false).expect("blocking");
                     let mut reader = std::io::BufReader::new(stream);
                     let mut content_length = 0usize;
                     loop {
@@ -581,7 +661,8 @@ fn test_flush_delivers_queued_events() {
     let tmp = tempdir().expect("Failed to create temp dir");
     let root = tmp.path().to_path_buf();
 
-    let (host, hits, server) = start_stub_posthog(2);
+    // Both events in one request.
+    let (host, hits, server) = start_stub_posthog(1);
 
     ctx.set_env_var("HOME", root.clone());
     ctx.set_env_var("POSTHOG_API_KEY", "fake-key-for-flush-test");
@@ -604,6 +685,16 @@ fn test_flush_delivers_queued_events() {
     telemetry::posthog_capture_dau_ping().expect("dau queueing");
     assert_eq!(telemetry::queue::list_queued().len(), 2);
 
+    // What is shown is what is sent.
+    let shown: Vec<serde_json::Value> = telemetry::queue::queued_events()
+        .iter()
+        .map(telemetry::posthog::event_body)
+        .collect();
+    assert_eq!(shown.len(), 2);
+    assert!(shown.iter().all(|event| {
+        event.pointer("/properties/$geoip_disable") == Some(&true.into())
+    }));
+
     let summary = telemetry::queue::flush_queue();
     assert_eq!(summary.sent, 2, "both files should deliver");
     assert_eq!(summary.failed, 0);
@@ -611,7 +702,7 @@ fn test_flush_delivers_queued_events() {
         telemetry::queue::list_queued().is_empty(),
         "delivered files must be deleted"
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
     server.join().expect("stub server should finish");
 }
 
@@ -685,6 +776,12 @@ fn test_flush_skips_while_opted_out() {
         1,
         "opted-out flush must keep queued files"
     );
+
+    telemetry::queue::clear().expect("the queue should be emptied");
+    assert_eq!(
+        telemetry::queue::list_queued(),
+        [] as [std::path::PathBuf; 0]
+    );
 }
 
 #[test]
@@ -746,13 +843,20 @@ fn test_queue_caps_oldest_files() {
         name: "test-pkg".to_string(),
         ..Default::default()
     };
-    for _ in 0..105 {
-        telemetry::posthog_capture_event("test", &pkg, "1.0.0", "local", None)
-            .expect("queueing should not error");
+    let dir = zoi_core::utils::get_user_state_dir()
+        .expect("state dir should resolve")
+        .join("telemetry")
+        .join("queue");
+    std::fs::create_dir_all(&dir).expect("queue dir should be creatable");
+    for n in 0..telemetry::queue::MAX_QUEUE_FILES + 5 {
+        std::fs::write(dir.join(format!("{n}.json")), "{}")
+            .expect("queue file should be writable");
     }
+    telemetry::posthog_capture_event("test", &pkg, "1.0.0", "local", None)
+        .expect("queueing should not error");
     assert_eq!(
         telemetry::queue::list_queued().len(),
-        100,
+        telemetry::queue::MAX_QUEUE_FILES,
         "queue must be capped at MAX_QUEUE_FILES"
     );
 }

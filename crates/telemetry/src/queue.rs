@@ -16,6 +16,7 @@
 //!   it as "already flushing" and skip enqueueing, so the flush command can
 //!   never enqueue (and re-spawn) itself.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::io::{ErrorKind, Write as _};
 #[cfg(unix)]
@@ -23,18 +24,20 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 /// Version tag embedded in every queue file for forward compatibility.
-pub const QUEUE_FORMAT_VERSION: u32 = 1;
+pub const QUEUE_FORMAT_VERSION: u32 = 2;
 
 /// File extension for queued analytics events.
 pub const QUEUE_EXTENSION: &str = "json";
 
 /// Upper bound on queued files. Beyond this the oldest files are dropped at
-/// enqueue time so a broken backend can never fill the disk.
-pub const MAX_QUEUE_FILES: usize = 100;
+/// enqueue time so a broken backend can never fill the disk. An installation
+/// of a whole desktop while offline fits.
+pub const MAX_QUEUE_FILES: usize = 1000;
 
 /// Maximum age of a queued file. Older files are pruned instead of delivered,
 /// so stale analytics never skew current numbers.
@@ -47,6 +50,13 @@ pub const FLUSH_LOCK_FILE: &str = "flush.lock";
 /// be stolen by the next flusher.
 pub const FLUSH_LOCK_STALE_AFTER: Duration = Duration::from_mins(10);
 
+/// How long the flusher child waits for more events before it exits, so that
+/// one child serves a command that installs many packages.
+const FLUSH_LINGER: Duration = Duration::from_secs(10);
+
+/// The shortest time between two flusher children started by one process.
+const SPAWN_INTERVAL: Duration = Duration::from_secs(5);
+
 /// A single analytics event waiting for delivery.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct QueuedEvent {
@@ -56,6 +66,10 @@ pub struct QueuedEvent {
     pub event: String,
     /// Anonymous client ID (`distinct_id`).
     pub distinct_id: String,
+    /// The event's own UUID, the same on every attempt to deliver it.
+    pub uuid: String,
+    /// When it happened (RFC 3339).
+    pub timestamp: String,
     /// Event properties, exactly as the producer built them.
     pub props: serde_json::Map<String, serde_json::Value>
 }
@@ -86,34 +100,8 @@ fn queue_dir() -> Result<PathBuf, Box<dyn Error>> {
         .join("telemetry")
         .join("queue");
     fs::create_dir_all(&dir)?;
-    restrict_dir(&dir)?;
+    zoi_core::utils::set_mode(&dir, 0o700)?;
     Ok(dir)
-}
-
-/// Restricts a directory to owner-only access on Unix.
-#[cfg(unix)]
-fn restrict_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-}
-
-/// Non-Unix platforms manage access via ACLs; nothing to do.
-#[cfg(not(unix))]
-fn restrict_dir(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-/// Restricts a file to owner-only access on Unix.
-#[cfg(unix)]
-fn restrict_file(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-/// Non-Unix platforms manage access via ACLs; nothing to do.
-#[cfg(not(unix))]
-fn restrict_file(_path: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Monotonic counter mixed into file names so two enqueues in the same
@@ -203,6 +191,8 @@ pub fn enqueue(
         version: QUEUE_FORMAT_VERSION,
         event: event.to_string(),
         distinct_id: distinct_id.to_string(),
+        uuid: crate::new_uuid(),
+        timestamp: jiff::Timestamp::now().to_string(),
         props: props.clone()
     })
     .map_err(|e| format!("Failed to serialize telemetry event: {e}"))?;
@@ -227,7 +217,7 @@ pub fn enqueue(
             return Err(Box::new(e));
         }
         drop(file);
-        restrict_file(&tmp).ok();
+        zoi_core::utils::set_mode(&tmp, 0o600).ok();
         fs::rename(&tmp, dir.join(format!("{stem}.{QUEUE_EXTENSION}")))?;
         // - Prune after the write so the cap counts the new file: the oldest
         //   files go, the event just queued always survives.
@@ -244,6 +234,23 @@ pub fn list_queued() -> Vec<PathBuf> {
         .map(|d| d.join("telemetry").join("queue"))
         .unwrap_or_default();
     queued_files(&dir)
+}
+
+/// Deletes every queued event: what telemetry being turned off means for the
+/// ones not sent yet.
+///
+/// # Errors
+///
+/// Returns an error if an event cannot be deleted.
+pub fn clear() -> std::io::Result<()> {
+    for path in list_queued() {
+        match fs::remove_file(path) {
+            // A flusher at work was faster.
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Whether the single-flight flush lock file exists and looks fresh.
@@ -335,7 +342,9 @@ impl Drop for FlushLockGuard {
 /// timeouts are fine here because no CLI invocation waits on this. Files that
 /// fail stay queued for the next run; unparsable files are deleted. Delivery
 /// stops at the first transport-level failure (the network is down; the rest
-/// would fail identically), while per-event rejections only skip that file.
+/// would fail identically) or once telemetry is turned off, while an event
+/// that is rejected only skips its own file. The detached child then waits a
+/// little for more.
 ///
 /// Never fails the caller: all outcomes are reported in the summary.
 pub fn flush_queue() -> FlushSummary {
@@ -358,45 +367,127 @@ pub fn flush_queue() -> FlushSummary {
         return summary;
     };
 
-    for path in queued_files(&dir) {
-        touch_lock(&lock_path);
-        let Ok(body) = fs::read_to_string(&path) else {
-            summary.skipped += 1;
+    let mut tried = HashSet::new();
+    while deliver(&dir, &lock_path, &client, &mut tried, &mut summary)
+        && is_flusher_child()
+        && more_arrived(&dir, &lock_path, &tried)
+    {}
+    summary
+}
+
+/// Waits up to [`FLUSH_LINGER`] for an event that is not among the `tried`
+/// ones. Returns whether there is one.
+fn more_arrived(
+    dir: &Path,
+    lock_path: &Path,
+    tried: &HashSet<PathBuf>
+) -> bool {
+    touch_lock(lock_path);
+    let start = Instant::now();
+    while start.elapsed() < FLUSH_LINGER {
+        std::thread::sleep(Duration::from_millis(500));
+        if queued_files(dir).iter().any(|path| !tried.contains(path)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Delivers the queued events that are not among the `tried` ones yet.
+/// Returns whether it makes sense to go on with later ones.
+fn deliver(
+    dir: &Path,
+    lock_path: &Path,
+    client: &super::posthog::Client,
+    tried: &mut HashSet<PathBuf>,
+    summary: &mut FlushSummary
+) -> bool {
+    let untried: Vec<PathBuf> = queued_files(dir)
+        .into_iter()
+        .filter(|path| tried.insert(path.clone()))
+        .collect();
+    for paths in untried.chunks(super::posthog::MAX_BATCH) {
+        // It may have been turned off since the last request.
+        if !super::telemetry_enabled() {
+            return false;
+        }
+        touch_lock(lock_path);
+        let mut files = Vec::with_capacity(paths.len());
+        let mut events = Vec::with_capacity(paths.len());
+        for path in paths {
+            match read_queued(path) {
+                Queued::Event(event) => {
+                    files.push(path);
+                    events.push(event);
+                }
+                Queued::Unreadable => summary.skipped += 1,
+                Queued::Corrupt => {
+                    // - Undeliverable: drop it rather than retrying forever.
+                    fs::remove_file(path).ok();
+                    summary.skipped += 1;
+                }
+            }
+        }
+        if events.is_empty() {
             continue;
+        }
+        let Ok(deliveries) = client.capture(&events) else {
+            // - Transport-level failure (network down, DNS, refused): the rest
+            //   would fail identically, so stop here.
+            summary.failed += events.len();
+            return false;
         };
-        let Ok(queued) = serde_json::from_str::<QueuedEvent>(&body) else {
-            // - Corrupt file: undeliverable, drop it rather than retrying
-            //   forever.
-            fs::remove_file(&path).ok();
-            summary.skipped += 1;
-            continue;
-        };
-        match client.capture(&queued.event, &queued.distinct_id, &queued.props)
-        {
-            Ok(super::posthog::Delivery::Stored) => {
-                fs::remove_file(&path).ok();
-                summary.sent += 1;
-            }
-            Ok(super::posthog::Delivery::Dropped) => {
-                // - Refused for good: retrying would be refused again.
-                fs::remove_file(&path).ok();
-                summary.skipped += 1;
-            }
-            Ok(super::posthog::Delivery::Retry) => {
-                // - Not stored this time: keep for retry, move on to the next
-                //   file.
-                summary.failed += 1;
-            }
-            Err(_) => {
-                // - Transport-level failure (network down, DNS, refused): the
-                //   rest would fail identically, so stop here.
-                summary.failed += 1;
-                break;
+        for (path, delivery) in files.into_iter().zip(deliveries) {
+            match delivery {
+                super::posthog::Delivery::Stored => {
+                    fs::remove_file(path).ok();
+                    summary.sent += 1;
+                }
+                super::posthog::Delivery::Dropped => {
+                    // - Refused for good: retrying would be refused again.
+                    fs::remove_file(path).ok();
+                    summary.skipped += 1;
+                }
+                // - Not stored this time: keep for retry.
+                super::posthog::Delivery::Retry => summary.failed += 1
             }
         }
     }
-    summary
+    true
 }
+
+/// What a queued file holds.
+enum Queued {
+    /// An event.
+    Event(QueuedEvent),
+    /// It could not be read: another flusher may have delivered it.
+    Unreadable,
+    /// Something else.
+    Corrupt
+}
+
+/// Reads the queued file `path`.
+fn read_queued(path: &Path) -> Queued {
+    let Ok(body) = fs::read_to_string(path) else {
+        return Queued::Unreadable;
+    };
+    serde_json::from_str(&body).map_or(Queued::Corrupt, Queued::Event)
+}
+
+/// The queued events, oldest first.
+#[must_use]
+pub fn queued_events() -> Vec<QueuedEvent> {
+    list_queued()
+        .iter()
+        .filter_map(|path| match read_queued(path) {
+            Queued::Event(event) => Some(event),
+            Queued::Unreadable | Queued::Corrupt => None
+        })
+        .collect()
+}
+
+/// When this process last started a flusher child.
+static LAST_SPAWN: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Spawns a detached `zoi telemetry flush` child to deliver the queue.
 ///
@@ -407,8 +498,9 @@ pub fn flush_queue() -> FlushSummary {
 /// `false` (events stay queued for the next invocation).
 ///
 /// Skipped (returns `false`) when `ZOI_TELEMETRY_NO_SPAWN` is set (tests),
-/// inside the flusher child itself, or when a fresh flush lock shows a
-/// flusher is already working.
+/// inside the flusher child itself, when a fresh flush lock shows a flusher is
+/// already working, or when this process started one a moment ago (it has not
+/// taken the lock yet).
 pub fn spawn_flusher() -> bool {
     if env::var_os("ZOI_TELEMETRY_NO_SPAWN").is_some() || is_flusher_child() {
         return false;
@@ -423,6 +515,14 @@ pub fn spawn_flusher() -> bool {
     let Ok(exe) = env::current_exe() else {
         return false;
     };
+    {
+        let mut last =
+            LAST_SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|at| at.elapsed() < SPAWN_INTERVAL) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
     let mut cmd = Command::new(exe);
     cmd.args(["telemetry", "flush"]);
     cmd.env("ZOI_TELEMETRY_FLUSHING", "1");
@@ -467,6 +567,8 @@ mod tests {
             version: super::QUEUE_FORMAT_VERSION,
             event: "dau".into(),
             distinct_id: "client-1".into(),
+            uuid: "0190-uuid".into(),
+            timestamp: "2026-11-28T00:00:00Z".into(),
             props
         };
         let body = serde_json::to_string(&event).expect("serialize");
@@ -474,6 +576,8 @@ mod tests {
             serde_json::from_str(&body).expect("deserialize");
         assert_eq!(back.event, "dau");
         assert_eq!(back.distinct_id, "client-1");
+        assert_eq!(back.uuid, "0190-uuid");
+        assert_eq!(back.timestamp, "2026-11-28T00:00:00Z");
         assert_eq!(back.props.len(), 1);
     }
 

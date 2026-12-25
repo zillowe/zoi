@@ -12,7 +12,7 @@ use gpui_kit::{
 use serde_json::Value;
 use zoi_core::types::Scope;
 
-use crate::app::{Dialog, Failure, SoftwareCenter};
+use crate::app::{Closing, Dialog, Failure, SoftwareCenter};
 use crate::form::{Field, Takes, Target};
 use crate::model::{Action, Software};
 use crate::theme;
@@ -614,12 +614,75 @@ impl SoftwareCenter {
         )
     }
 
+    /// The question when the window is to close while Zoi changes something.
+    fn render_leave(&self, cx: &mut Context<Self>) -> AnyElement {
+        let title = "Zoi is still working";
+        let doing = self
+            .jobs
+            .front()
+            .map(|job| format!("{} is not finished. ", job.title))
+            .unwrap_or_default();
+        let sheet = sheet(450.)
+            .id("leave")
+            .role(Role::AlertDialog)
+            .aria_label(title)
+            .child(heading(title, 19.))
+            .child(
+                text(
+                    format!(
+                        "{doing}The window can close by itself when \
+                         everything is done."
+                    ),
+                    14.5,
+                    theme::muted_foreground()
+                )
+                .mt(px(8.))
+                .mb(px(20.))
+            )
+            .child(
+                buttons()
+                    .child(button("stay", "Keep open", Look::Plain).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.stay(window, cx);
+                        })
+                    ))
+                    .child(
+                        button(
+                            "leave-when-done",
+                            "Close when done",
+                            Look::Primary
+                        )
+                        .on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.leave_when_done(cx);
+                            }
+                        ))
+                    )
+            )
+            .test_support();
+        // A press beside it does nothing: it is a choice to be made.
+        div()
+            .id("leave-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme::backdrop())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(sheet)
+            .into_any_element()
+    }
+
     /// What is over the window, if anything; a press beside it closes it.
     pub fn render_dialog(
         &mut self,
         _: &mut Window,
         cx: &mut Context<Self>
     ) -> Option<AnyElement> {
+        if self.closing == Closing::Asking {
+            return Some(self.render_leave(cx));
+        }
         let dialog = self.dialog.clone()?;
         let large = matches!(dialog, Dialog::Shot { .. });
         let content = match dialog {

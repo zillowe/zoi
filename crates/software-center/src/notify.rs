@@ -1,0 +1,269 @@
+//! Telling the user of updates once a day: `zoi-software-center --notify`,
+//! which a timer of the user's systemd runs. It opens no window.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use zoi_core::types::Scope;
+
+use crate::app::Options;
+use crate::model::{Action, Update, scope_name};
+use crate::zoi::{self, Stopper};
+use crate::{APP_ID, timer};
+
+/// The most updates named in a notification.
+const NAMED: usize = 3;
+
+/// What the user was told last.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Told {
+    /// When, in days since 1970-01-01.
+    day: u64,
+    /// The updates there were then.
+    updates: Vec<String>
+}
+
+impl Told {
+    /// What `path` says, or nothing.
+    fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Keeps it in `path`.
+    fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(path, serde_json::to_vec(self)?)
+            .with_context(|| format!("writing {}", path.display()))
+    }
+}
+
+/// What names `update` in [`Told`].
+fn key(update: &Update) -> String {
+    format!(
+        "{} {} {}",
+        scope_name(update.scope),
+        update.source,
+        update.to
+    )
+}
+
+/// The first of `updates` by name, and how many more there are.
+fn names(updates: &[&Update]) -> String {
+    let titles: Vec<&str> = updates
+        .iter()
+        .take(NAMED)
+        .map(|u| u.title.as_str())
+        .collect();
+    match (updates.len() - titles.len(), titles.split_last()) {
+        (0, Some((last, []))) => (*last).to_string(),
+        (0, Some((last, others))) => {
+            format!("{} and {last}", others.join(", "))
+        }
+        (more, _) => format!("{} and {more} more", titles.join(", "))
+    }
+}
+
+/// The title and text that tell of `updates`, security fixes first, or
+/// `None` when each was `told` before.
+fn message(updates: &[Update], told: &[String]) -> Option<(String, String)> {
+    if updates.iter().all(|u| told.contains(&key(u))) {
+        return None;
+    }
+    let (fixes, others): (Vec<&Update>, Vec<&Update>) =
+        updates.iter().partition(|u| u.security);
+    let count = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    if fixes.is_empty() {
+        return Some((
+            count(others.len(), "update is available", "updates are available"),
+            names(&others)
+        ));
+    }
+    let mut text = names(&fixes);
+    if !others.is_empty() {
+        text.push_str(". ");
+        text.push_str(&count(
+            others.len(),
+            "other update is available too",
+            "other updates are available too"
+        ));
+    }
+    Some((
+        count(
+            fixes.len(),
+            "security update is available",
+            "security updates are available"
+        ),
+        text
+    ))
+}
+
+/// `text` for the body of a notification, which can hold markup.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Calls `method` of the desktop's notifications.
+fn call(method: &str, arguments: &[&str]) -> Result<()> {
+    let output = Command::new("busctl")
+        .args([
+            "--user",
+            "--",
+            "call",
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            method
+        ])
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .context("busctl could not be started")?;
+    if !output.status.success() {
+        bail!(
+            "the desktop shows no notifications: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Looks for updates and tells the user of them, unless the system tells
+/// already or they were told today.
+///
+/// # Errors
+///
+/// Returns an error if the lists of software could not be fetched, or there
+/// is no desktop that shows notifications: it is worth another try later.
+pub fn run(options: &Options) -> Result<()> {
+    let path = options.cache.join("notified.json");
+    let told = Told::load(&path);
+    if told.day == options.day || timer::system_tells(Path::new("/")) {
+        return Ok(());
+    }
+    // Nothing is fetched when nobody can be told.
+    call("GetServerInformation", &[])?;
+    let refresh = Action::Refresh { scope: Scope::User };
+    // One registry that is gone must not hide the updates of the others.
+    let synced = zoi::run(&refresh, &Stopper::default(), &|_| {});
+    let knowledge = zoi::read(&options.cache)?;
+    let updates = zoi::updates(&knowledge.software)?.updates;
+    let Some((title, text)) = message(&updates, &told.updates) else {
+        return synced.map(|_| ());
+    };
+    call(
+        "Notify",
+        &[
+            "susssasa{sv}i",
+            &options.config.name,
+            // It replaces no other.
+            "0",
+            APP_ID,
+            &title,
+            &escape(&text),
+            // No buttons: nobody waits for one to be pressed.
+            "0",
+            "2",
+            "desktop-entry",
+            "s",
+            APP_ID,
+            "urgency",
+            "y",
+            "1",
+            // Shown for as long as the desktop likes.
+            "-1"
+        ]
+    )?;
+    Told {
+        day: options.day,
+        updates: updates.iter().map(key).collect()
+    }
+    .save(&path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An update of `title`, which fixes a security problem if `security`.
+    fn update(title: &str, security: bool) -> Update {
+        Update {
+            source: format!("#zoidberg@main/{title}"),
+            title: title.to_string(),
+            from: "1".to_string(),
+            to: "2".to_string(),
+            download_size: 0,
+            scope: Scope::System,
+            security
+        }
+    }
+
+    #[test]
+    fn security_fixes_come_first() {
+        let updates = ["a", "b", "c", "d"].map(|title| update(title, false));
+        let (title, text) = message(&updates, &[]).expect("a message");
+        assert_eq!(title, "4 updates are available");
+        assert_eq!(text, "a, b, c and 1 more");
+
+        let mut updates = updates.to_vec();
+        updates.push(update("openssl", true));
+        let (title, text) = message(&updates, &[]).expect("a message");
+        assert_eq!(title, "1 security update is available");
+        assert_eq!(text, "openssl. 4 other updates are available too");
+
+        updates.push(update("curl", true));
+        let (title, text) = message(&updates, &[]).expect("a message");
+        assert_eq!(title, "2 security updates are available");
+        assert!(text.starts_with("openssl and curl. "), "{text}");
+    }
+
+    #[test]
+    fn the_same_updates_are_told_once() {
+        let mut updates = vec![update("a", false), update("b", false)];
+        let told: Vec<String> = updates.iter().map(key).collect();
+        assert_eq!(message(&[], &[]), None);
+        assert_eq!(message(&updates, &told), None);
+        // One was installed.
+        assert_eq!(message(updates.get(..1).expect("one"), &told), None);
+        if let Some(first) = updates.first_mut() {
+            first.to = "3".to_string();
+        }
+        assert!(message(&updates, &told).is_some());
+    }
+
+    #[test]
+    fn what_was_told_is_kept() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("new/notified.json");
+        assert_eq!(Told::load(&path), Told::default());
+        let told = Told {
+            day: 7,
+            updates: vec!["system x 2".to_string()]
+        };
+        told.save(&path).expect("saved");
+        assert_eq!(Told::load(&path), told);
+        fs::write(&path, "nonsense").expect("written");
+        assert_eq!(Told::load(&path), Told::default());
+    }
+
+    #[test]
+    fn a_title_is_no_markup() {
+        assert_eq!(escape("a <b> & c"), "a &lt;b&gt; &amp; c");
+    }
+}

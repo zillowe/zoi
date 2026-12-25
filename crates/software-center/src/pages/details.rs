@@ -87,7 +87,9 @@ impl SoftwareCenter {
         let scope = copy.scope;
         let title = software.title.clone();
         let everyone = scope == Scope::System;
-        let update = self.update_of(&source).map(|u| u.scope);
+        let update =
+            self.update_of(&source).map(|u| (u.source.clone(), u.scope));
+        let outdated = update.is_some();
         let removed = source.clone();
         column()
             .items_end()
@@ -95,7 +97,7 @@ impl SoftwareCenter {
             .child(
                 row()
                     .gap(px(9.))
-                    .when_some(update, |r, scope| {
+                    .when_some(update, |r, (source, scope)| {
                         r.child(
                             button("update", "Update", Look::Primary).on_click(
                                 cx.listener(move |this, _, _, cx| {
@@ -110,24 +112,15 @@ impl SoftwareCenter {
                             )
                         )
                     })
-                    .when_some(
-                        software.launch.clone().filter(|launch| {
-                            !self.options.live
-                                || crate::launch::is_ready(launch)
-                        }),
-                        |r, launch| {
-                            let look = if update.is_some() {
-                                Look::Plain
-                            } else {
-                                Look::Primary
-                            };
-                            r.child(button("open", "Open", look).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.launch(&launch, window, cx);
-                                })
-                            ))
-                        }
-                    )
+                    .when_some(software.launch.clone(), |r, launch| {
+                        let look =
+                            if outdated { Look::Plain } else { Look::Primary };
+                        r.child(button("open", "Open", look).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.launch(&launch, window, cx);
+                            })
+                        ))
+                    })
                     .child(button("remove", "Remove", Look::Danger).on_click(
                         cx.listener(move |this, _, window, cx| {
                             let who = if everyone {

@@ -55,6 +55,38 @@ impl SoftwareCenter {
                 }))
                 .into_any_element()
         });
+        let notify = [
+            ("notify-daily", "Once a day", true),
+            ("notify-never", "Never", false)
+        ]
+        .map(|(id, label, value)| {
+            pill(id, label, self.notifies == Some(value))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_notifies(value, cx);
+                }))
+                .into_any_element()
+        });
+        let mut own = vec![
+            setting(
+                "Appearance",
+                "Night is pure black, for OLED screens.",
+                row().gap(px(6.)).children(appearance).into_any_element()
+            ),
+            setting(
+                "Where software goes",
+                "Chosen first when a package can go to either. You can still \
+                 change it each time.",
+                row().gap(px(6.)).children(scope).into_any_element()
+            ),
+        ];
+        // Only where it can be changed.
+        if self.notifies.is_some() {
+            own.push(setting(
+                "Tell me about updates",
+                "With a notification, security fixes first.",
+                row().gap(px(6.)).children(notify).into_any_element()
+            ));
+        }
         let everyone = self.for_everyone;
         let target = if everyone {
             Target::SystemConfig
@@ -82,19 +114,7 @@ impl SoftwareCenter {
         });
         column()
             .child(page_title("Settings", ""))
-            .child(list(vec![
-                setting(
-                    "Appearance",
-                    "Night is pure black, for OLED screens.",
-                    row().gap(px(6.)).children(appearance).into_any_element()
-                ),
-                setting(
-                    "Where software goes",
-                    "Chosen first when a package can go to either. You can \
-                     still change it each time.",
-                    row().gap(px(6.)).children(scope).into_any_element()
-                ),
-            ]))
+            .child(list(own))
             .child(
                 row()
                     .gap(px(8.))

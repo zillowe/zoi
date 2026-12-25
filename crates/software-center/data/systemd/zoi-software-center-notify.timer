@@ -1,0 +1,13 @@
+[Unit]
+Description=Tell of software updates daily
+Documentation=man:zoi-software-center(1)
+
+[Timer]
+OnCalendar=*-*-* 10:00
+# At the next login when the computer was off then.
+Persistent=true
+# Not every computer at once.
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

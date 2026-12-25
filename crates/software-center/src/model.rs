@@ -372,6 +372,18 @@ impl Task {
 }
 
 impl Action {
+    /// Whether it changes nothing: what Zoi prints is what it is for.
+    #[must_use]
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::Run(Task {
+                purpose: Purpose::Show | Purpose::Unlock,
+                ..
+            })
+        )
+    }
+
     /// Where it changes something: whether it needs the administrator.
     #[must_use]
     pub fn scope(&self) -> Scope {

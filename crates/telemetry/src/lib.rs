@@ -30,6 +30,7 @@ use uuid::Timestamp;
 pub mod crash;
 pub mod posthog;
 pub mod queue;
+pub mod redact;
 pub mod sentry;
 
 /// Represents an anonymous telemetry event sent to `PostHog`.
@@ -173,21 +174,27 @@ fn ensure_client_id() -> Result<String, Box<dyn Error>> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    if path.exists() {
-        let id = fs::read_to_string(&path)?;
-        Ok(id.trim().to_string())
-    } else {
-        let id = {
-            let ts = Timestamp::from_unix(
-                uuid::NoContext,
-                jiff::Timestamp::now().as_millisecond().cast_unsigned(),
-                0
-            );
-            uuid::Uuid::new_v7(ts).to_string()
-        };
-        fs::write(&path, &id)?;
-        Ok(id)
+    // Anything but a UUID is what a write that was interrupted left behind.
+    if let Ok(id) = fs::read_to_string(&path)
+        && let Ok(id) = uuid::Uuid::parse_str(id.trim())
+    {
+        return Ok(id.to_string());
     }
+    let id = new_uuid();
+    let partial = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&partial, &id)?;
+    fs::rename(&partial, &path)?;
+    Ok(id)
+}
+
+/// A new time-ordered (v7) UUID.
+fn new_uuid() -> String {
+    let ts = Timestamp::from_unix(
+        uuid::NoContext,
+        jiff::Timestamp::now().as_millisecond().cast_unsigned(),
+        0
+    );
+    uuid::Uuid::new_v7(ts).to_string()
 }
 
 /// Returns `true` when the user has opted-in to telemetry.
@@ -261,6 +268,13 @@ pub fn resolve_environment() -> String {
     } else {
         "production".to_string()
     }
+}
+
+/// Whether this build of Zoi knows where to send anything: a `PostHog` key or
+/// a Sentry DSN was built in or is set in the environment.
+#[must_use]
+pub fn is_configured() -> bool {
+    !resolve_posthog_key().trim().is_empty() || resolve_sentry_dsn().is_some()
 }
 
 /// Returns the release string attached to telemetry events.
@@ -349,7 +363,9 @@ pub struct TelemetryGuards {
 ///   them now. Otherwise files stay local and the user is never prompted.
 ///   Callers should pass `false` for telemetry-management commands (e.g. `zoi
 ///   telemetry disable`), so opting out is never gated behind an upload prompt
-///   for potentially sensitive reports.
+///   for potentially sensitive reports. Each report is asked about once.
+///
+/// For a command nobody typed, use [`init_crash_reports`].
 pub fn init_telemetry(prompt_pending: bool) -> TelemetryGuards {
     crash::install_panic_hook();
     let sentry_guard = init_sentry();
@@ -359,18 +375,29 @@ pub fn init_telemetry(prompt_pending: bool) -> TelemetryGuards {
     TelemetryGuards { sentry_guard }
 }
 
+/// Installs the local crash handling only: nothing is sent or asked.
+///
+/// For commands that run by themselves (the shell hook at every prompt,
+/// completions, the queue flusher). A session for each would delay the
+/// prompt and drown the real ones.
+pub fn init_crash_reports() -> TelemetryGuards {
+    crash::install_panic_hook();
+    TelemetryGuards { sentry_guard: None }
+}
+
 /// Prompts to upload pending crash reports (opt-in only, TTY only).
 fn prompt_pending_crashes() {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
         return;
     }
-    let pending = crash::list_crashes();
+    let pending = crash::take_unasked();
     if pending.is_empty() {
         return;
     }
     eprintln!(
-        "Found {} unsent crash report(s) in $XDG_STATE_HOME/zoi/crash.",
+        "Found {} unsent crash report(s) in $XDG_STATE_HOME/zoi/crash. You \
+         are asked once; 'zoi telemetry crash send' uploads one later.",
         pending.len()
     );
     for path in &pending {
@@ -409,7 +436,8 @@ fn prompt_pending_crashes() {
 ///   state directory under `telemetry/client_id`.
 /// - Telemetry is strictly opt-in. This function returns `Ok(false)`
 ///   immediately if `telemetry_enabled` is not set to `true` in the user's
-///   config. Offline commands are queued and delivered once back online.
+///   config, and in a build without a `PostHog` API key. Offline commands are
+///   queued and delivered once back online.
 /// - `zoi-mini` is never tracked: this function returns `Ok(false)` for it even
 ///   when telemetry is enabled. (`zoid` follows the user's opt-in like the main
 ///   CLI.)
@@ -434,7 +462,6 @@ fn prompt_pending_crashes() {
 /// Returns an error if:
 /// - The Zoi configuration cannot be read.
 /// - The anonymous client ID cannot be ensured.
-/// - No `PostHog` API key is configured.
 /// - The event cannot be appended to the delivery queue.
 pub fn posthog_capture_event(
     event_name: &str,
@@ -457,11 +484,13 @@ pub fn posthog_capture_event(
         return Ok(false);
     }
 
-    let client_id = ensure_client_id()?;
-
+    // A build without a key has nowhere to send it: `zoi telemetry status`
+    // says so.
     if resolve_posthog_key().trim().is_empty() {
-        return Err("Telemetry enabled but POSTHOG_API_KEY is not set".into());
+        return Ok(false);
     }
+
+    let client_id = ensure_client_id()?;
 
     let platform = zoi_core::utils::get_platform()
         .unwrap_or_else(|_| "unknown-unknown".into());
@@ -626,14 +655,14 @@ fn environment_props(
 /// error tracking.
 ///
 /// Returns `Ok(false)` without queueing anything when telemetry is
-/// opted-out, running as `zoi-mini`, inside the flusher child itself, or when
-/// a ping was already queued within the last 24 hours. Offline commands are
-/// queued and delivered once back online.
+/// opted-out, the build has no `PostHog` key, running as `zoi-mini`, inside the
+/// flusher child itself, or when a ping was already queued within the last 24
+/// hours. Offline commands are queued and delivered once back online.
 ///
 /// # Errors
 ///
-/// Returns an error when telemetry is enabled but misconfigured (e.g. no API
-/// key) or when the ping cannot be appended to the delivery queue.
+/// Returns an error when the configuration cannot be read or the ping cannot
+/// be appended to the delivery queue.
 pub fn posthog_capture_dau_ping() -> Result<bool, Box<dyn Error>> {
     let config = zoi_core::config::read_config()?;
     if !config.telemetry_enabled {
@@ -643,11 +672,11 @@ pub fn posthog_capture_dau_ping() -> Result<bool, Box<dyn Error>> {
         return Ok(false);
     }
 
-    let client_id = ensure_client_id()?;
     if resolve_posthog_key().trim().is_empty() {
-        return Err("Telemetry enabled but POSTHOG_API_KEY is not set".into());
+        return Ok(false);
     }
 
+    let client_id = ensure_client_id()?;
     let now_ms =
         u128::from(jiff::Timestamp::now().as_millisecond().unsigned_abs());
     if dau_ping_throttled(now_ms) {
@@ -667,8 +696,9 @@ pub fn posthog_capture_dau_ping() -> Result<bool, Box<dyn Error>> {
 /// Reports a command failure to Sentry for error tracking.
 ///
 /// This is a no-op when Sentry is not initialized (opted-out, offline,
-/// unconfigured, or `zoi-mini`). The full error chain is attached, so error
-/// strings may contain local paths - never call this with user secrets.
+/// unconfigured, or `zoi-mini`). The full error chain is attached, without the
+/// credentials and queries of URLs and with `~` for the home directory (see
+/// [`redact`]); other local paths may remain.
 ///
 /// Note: the event is sent when the session ends. On the normal return path
 /// the [`TelemetryGuards`] drop sends it, but code that ends the process via

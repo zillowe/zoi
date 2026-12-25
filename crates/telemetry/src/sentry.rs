@@ -15,8 +15,10 @@
 //! contexts only.
 
 use std::fmt::Write as _;
-use std::sync::{Mutex, Once, PoisonError, TryLockError};
+use std::sync::{Mutex, Once, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
+
+use crate::new_uuid;
 
 /// Identifies this client to Sentry (`sdk.name`, `sentry_client`).
 const SDK_NAME: &str = "zoi.telemetry";
@@ -211,8 +213,8 @@ pub fn is_initialized() -> bool {
     client_slot().is_some()
 }
 
-/// Queues an error event with `message` and `tags`, sent when the session
-/// ends. Does nothing when Sentry is not initialized.
+/// Queues an error event with `message` (see [`crate::redact`]) and `tags`,
+/// sent when the session ends. Does nothing when Sentry is not initialized.
 pub fn capture_message(message: &str, tags: &[(&str, &str)]) {
     let mut slot = client_slot();
     let Some(client) = slot.as_mut() else {
@@ -226,7 +228,10 @@ pub fn capture_message(message: &str, tags: &[(&str, &str)]) {
         &client.environment,
         &client.release,
         "error",
-        serde_json::json!({ "message": { "formatted": message }, "tags": tags })
+        serde_json::json!({
+            "message": { "formatted": crate::redact::redact(message) },
+            "tags": tags
+        })
     );
     client.pending.push(event);
     client.errors = client.errors.saturating_add(1);
@@ -242,9 +247,27 @@ pub fn close(timeout: Duration) -> bool {
     finish(&client, SessionStatus::Exited, timeout)
 }
 
+/// Runs `work` in a thread of its own and waits for it at most `timeout`.
+/// `None` when it took longer: it is left behind then, for the process ends.
+///
+/// The timeout of a request is not enough: a name lookup that hangs cannot be
+/// stopped, and the HTTP client waits for it when it is dropped.
+fn within<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            // Nobody may be waiting any more.
+            let _ = sender.send(work());
+        })
+        .ok()?;
+    receiver.recv_timeout(timeout).ok()
+}
+
 /// Sends the client's events and its ended session.
 fn finish(client: &Client, status: SessionStatus, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
     let session = build_session(client, status);
     let mut events = client.pending.iter();
     // Sentry takes at most one event per envelope, so the session travels
@@ -253,15 +276,20 @@ fn finish(client: &Client, status: SessionStatus, timeout: Duration) -> bool {
         vec![build_envelope(&client.dsn, events.next(), Some(&session))];
     envelopes
         .extend(events.map(|e| build_envelope(&client.dsn, Some(e), None)));
-    let mut delivered = true;
-    for envelope in envelopes {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return false;
+    let dsn = client.dsn.clone();
+    let deadline = Instant::now() + timeout;
+    within(timeout, move || {
+        let mut delivered = true;
+        for envelope in envelopes {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            delivered &= send_envelope(&dsn, envelope, remaining).is_ok();
         }
-        delivered &= send_envelope(&client.dsn, envelope, remaining).is_ok();
-    }
-    delivered
+        delivered
+    })
+    .unwrap_or(false)
 }
 
 /// Builds an event payload with the fields every event shares.
@@ -356,14 +384,17 @@ pub fn build_envelope(
     out.into_bytes()
 }
 
-/// Installs, once per process, a panic hook that reports the panic as a
-/// fatal event, ends the session as crashed, sends both, then runs the hooks
-/// installed before it.
+/// Installs, once per process, a panic hook that runs the hooks installed
+/// before it, then reports the panic as a fatal event, ends the session as
+/// crashed and sends both.
 fn install_panic_hook() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // First what needs no network: the crash file is there even if
+            // the user stops Zoi while the report is being sent.
+            previous(info);
             // A write to a closed pipe is not a crash; the local hook
             // exits quietly for it.
             if !crate::crash::is_broken_pipe_panic(
@@ -371,7 +402,6 @@ fn install_panic_hook() {
             ) {
                 report_panic(info);
             }
-            previous(info);
         }));
     });
 }
@@ -390,6 +420,7 @@ fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
     };
     drop(slot);
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let message = crate::redact::redact(&crate::crash::panic_message(info));
     let event = build_event(
         &client.environment,
         &client.release,
@@ -397,7 +428,7 @@ fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
         serde_json::json!({
             "exception": { "values": [{
                 "type": "panic",
-                "value": crate::crash::panic_message(info),
+                "value": message,
                 "stacktrace": {
                     "frames": crate::crash::stack_frames(&backtrace),
                 },
@@ -410,19 +441,22 @@ fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
     finish(&client, SessionStatus::Crashed, PANIC_SEND_TIMEOUT);
 }
 
-/// A new time-ordered (v7) UUID.
-fn new_uuid() -> String {
-    let ts = uuid::Timestamp::from_unix(
-        uuid::NoContext,
-        jiff::Timestamp::now().as_millisecond().cast_unsigned(),
-        0
-    );
-    uuid::Uuid::new_v7(ts).to_string()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Dsn, build_envelope, build_event};
+    use std::time::{Duration, Instant};
+
+    use super::{Dsn, build_envelope, build_event, within};
+
+    #[test]
+    fn work_that_hangs_is_left_behind() {
+        let start = Instant::now();
+        let done = within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        assert!(done.is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(within(Duration::from_secs(10), || 7), Some(7));
+    }
 
     #[test]
     fn dsn_parses_into_envelope_url_and_key() {

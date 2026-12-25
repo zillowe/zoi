@@ -10,7 +10,7 @@ use gpui_kit::{
 use napled::ThemeMode;
 
 use crate::app::{SoftwareCenter, View};
-use crate::catalogue::Filter;
+use crate::catalogue::{Filter, List, Order};
 use crate::model::{Category, Kind, Software};
 use crate::pages::loading;
 use crate::palette::Palette;
@@ -19,38 +19,6 @@ use crate::widgets::{
     Look, button, category_color, category_icon, column, grid, heading, link,
     panel, row, text, well
 };
-
-/// What many people look for, for the front page when the distribution
-/// chooses nothing.
-const POPULAR: [&str; 27] = [
-    "firefox",
-    "libreoffice",
-    "gimp",
-    "vlc",
-    "krita",
-    "inkscape",
-    "obs-studio",
-    "kdenlive",
-    "blender",
-    "audacity",
-    "thunderbird",
-    "steam",
-    "btop",
-    "neovim",
-    "git",
-    "fzf",
-    "ripgrep",
-    "fish",
-    "tmux",
-    "fastfetch",
-    "helix",
-    "yazi",
-    "lazygit",
-    "bat",
-    "zellij",
-    "vim",
-    "htop"
-];
 
 /// How tall today's application is.
 const HERO: f32 = 256.;
@@ -172,14 +140,10 @@ impl SoftwareCenter {
             w if w < 1150. => 6,
             _ => 9
         };
-        let present: Vec<Category> = Category::ALL
-            .into_iter()
-            .filter(|category| {
-                catalogue
-                    .all()
-                    .iter()
-                    .any(|s| s.categories.contains(category))
-            })
+        let present: Vec<Category> = catalogue
+            .categories()
+            .iter()
+            .copied()
             .take(columns)
             .collect();
         let items = present
@@ -300,14 +264,13 @@ impl SoftwareCenter {
         [("Apps", Kind::App, 2), ("For your terminal", Kind::Tool, 3)]
             .into_iter()
             .filter_map(|(title, kind, lines)| {
-                let mut found = catalogue.browse(Filter {
-                    kind: Some(kind),
-                    ..Filter::default()
-                });
-                // What says what it is for is more likely to be looked for.
-                found.sort_by_key(|s| {
-                    let known = POPULAR.iter().position(|t| *t == s.name);
-                    (known.unwrap_or(POPULAR.len()), s.categories.is_empty())
+                let mut found = catalogue.list(&List {
+                    query: String::new(),
+                    filter: Filter {
+                        kind: Some(kind),
+                        ..Filter::default()
+                    },
+                    order: Order::Popular
                 });
                 found.truncate(columns * lines);
                 self.render_row(title, &found, Some(kind), window, cx)

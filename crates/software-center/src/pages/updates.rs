@@ -15,6 +15,7 @@ use crate::theme;
 use crate::widgets::{
     Look, button, column, icon, list, notice, row, size, text, well
 };
+use crate::zoi::whole_package;
 
 /// Whether `update` only takes effect once the computer starts again.
 fn needs_restart(update: &Update) -> bool {
@@ -45,8 +46,13 @@ impl SoftwareCenter {
             source: Some(update.source.clone()),
             scope: update.scope
         };
-        let mark = match self.software(&update.source).cloned() {
-            Some(software) => self.icon_of(&software, 32., cx),
+        let exact = self.software(&update.source);
+        // The catalogue may have come after the updates were looked for.
+        let title = exact.map_or(&update.title, |s| &s.title).clone();
+        let mark = match exact
+            .or_else(|| self.software(whole_package(&update.source)))
+        {
+            Some(software) => self.icon_of(software, 32., cx),
             None => well(IconName::Package, 32., theme::primary())
                 .into_any_element()
         };
@@ -62,7 +68,7 @@ impl SoftwareCenter {
                     .min_w_0()
                     .gap(px(10.))
                     .child(
-                        text(update.title.clone(), 15., theme::strong())
+                        text(title.clone(), 15., theme::strong())
                             .font_weight(theme::medium())
                             .min_w_0()
                             .truncate()
@@ -114,7 +120,7 @@ impl SoftwareCenter {
                     if busy { "Working…" } else { "Update" },
                     Look::Open
                 )
-                .aria_label(format!("Update only {}", update.title))
+                .aria_label(format!("Update only {title}"))
                 .disabled(busy)
                 .on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -165,14 +171,54 @@ impl SoftwareCenter {
         )
     }
 
+    /// Says what could not be checked, if anything.
+    fn render_unchecked(&self) -> Option<AnyElement> {
+        /// The most of them named.
+        const NAMED: usize = 5;
+        if self.unchecked.is_empty() {
+            return None;
+        }
+        let named = self
+            .unchecked
+            .iter()
+            .take(NAMED)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line = match self.unchecked.len().saturating_sub(NAMED) {
+            0 => named,
+            more => format!("{named}\nand {more} more")
+        };
+        Some(
+            div()
+                .id("unchecked")
+                .child(notice(
+                    "unchecked-notice",
+                    IconName::TriangleAlert,
+                    "Not everything could be checked",
+                    line,
+                    true
+                ))
+                .test_support()
+                .into_any_element()
+        )
+    }
+
     /// The updates.
     pub fn render_updates(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let checking = self
-            .jobs
-            .iter()
-            .any(|j| matches!(j.action, Action::Refresh { .. }));
-        let again =
-            || button("check", "Check again", Look::Plain).disabled(checking);
+        let checking = self.checking
+            || self
+                .jobs
+                .iter()
+                .any(|j| matches!(j.action, Action::Refresh { .. }));
+        let again = || {
+            let label = if checking {
+                "Checking…"
+            } else {
+                "Check again"
+            };
+            button("check", label, Look::Plain).disabled(checking)
+        };
         let updates = match &self.updates {
             Load::Loading => return loading("Looking for new versions…"),
             Load::Failed(error) => {
@@ -188,20 +234,40 @@ impl SoftwareCenter {
             }
             Load::Ready(updates) => updates.clone()
         };
+        // Not that there are none before that is known.
+        if updates.is_empty() && checking {
+            return loading("Looking for new versions…");
+        }
+        let unchecked = self.render_unchecked();
         if updates.is_empty() {
-            return empty(
-                IconName::Check,
-                "Everything is up to date",
-                "New versions show up here.",
-                Some(again().on_click(
-                    cx.listener(|this, _, _, cx| this.check_again(cx))
-                ))
-            );
+            let again = again()
+                .on_click(cx.listener(|this, _, _, cx| this.check_again(cx)));
+            let page = if unchecked.is_some() {
+                empty(
+                    IconName::RefreshCw,
+                    "No updates found",
+                    "There may be some for what could not be checked.",
+                    Some(again)
+                )
+            } else {
+                empty(
+                    IconName::Check,
+                    "Everything is up to date",
+                    "New versions show up here.",
+                    Some(again)
+                )
+            };
+            return column().children(unchecked).child(page).into_any_element();
         }
         let bytes = updates.iter().map(|u| u.download_size).sum();
         let title = match updates.len() {
             1 => "1 update".to_string(),
             n => format!("{n} updates")
+        };
+        let line = if checking {
+            "Looking for new versions. This list is from before.".to_string()
+        } else {
+            format!("{} to download", size(bytes))
         };
         let system = updates.iter().any(|u| u.scope == Scope::System);
         let updating = self
@@ -211,7 +277,7 @@ impl SoftwareCenter {
         column()
             .gap(px(18.))
             .child(
-                page_title(&title, &format!("{} to download", size(bytes)))
+                page_title(&title, &line)
                     .mb(px(0.))
                     .child(again().on_click(
                         cx.listener(|this, _, _, cx| this.check_again(cx))
@@ -232,6 +298,7 @@ impl SoftwareCenter {
                         )
                     )
             )
+            .children(unchecked)
             .when(system && self.options.snapshots, |page| {
                 page.child(notice(
                     "snapshot-first",

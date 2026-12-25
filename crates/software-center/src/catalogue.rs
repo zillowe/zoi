@@ -1,9 +1,14 @@
 //! The software on offer: finding it, searching it, and choosing what to
 //! feature.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 
 use crate::model::{Category, Kind, Software};
+
+/// How many lists a catalogue remembers: the front page has two, and one is
+/// what the user looks at next.
+const LISTS: usize = 4;
 
 /// Everything on offer.
 #[derive(Debug, Clone, Default)]
@@ -11,8 +16,73 @@ pub struct Catalogue {
     /// The software, by title.
     software: Vec<Software>,
     /// Where each source is in `software`.
-    by_source: HashMap<String, usize>
+    by_source: HashMap<String, usize>,
+    /// The lists made last, as places in `software`. They stay right for as
+    /// long as the catalogue lives, as it never changes.
+    lists: RefCell<VecDeque<(List, Vec<usize>)>>,
+    /// The categories with anything in them.
+    categories: Vec<Category>,
+    /// The software featured last, by its source, and for which day and
+    /// choice.
+    today: RefCell<Option<(u64, Vec<String>, Option<String>)>>
 }
+
+/// The order of a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    /// The best first: as [`Catalogue::search`] and [`Catalogue::browse`]
+    /// find it.
+    Best,
+    /// By kind.
+    Kind,
+    /// What was asked for before what only came with it, then by kind.
+    Asked,
+    /// What many people look for first.
+    Popular
+}
+
+/// A list of software, by everything it depends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct List {
+    /// What is searched for, if anything.
+    pub query: String,
+    /// What it is limited to.
+    pub filter: Filter,
+    /// Its order.
+    pub order: Order
+}
+
+/// What many people look for, for the front page when the distribution
+/// chooses nothing.
+const POPULAR: [&str; 27] = [
+    "firefox",
+    "libreoffice",
+    "gimp",
+    "vlc",
+    "krita",
+    "inkscape",
+    "obs-studio",
+    "kdenlive",
+    "blender",
+    "audacity",
+    "thunderbird",
+    "steam",
+    "btop",
+    "neovim",
+    "git",
+    "fzf",
+    "ripgrep",
+    "fish",
+    "tmux",
+    "fastfetch",
+    "helix",
+    "yazi",
+    "lazygit",
+    "bat",
+    "zellij",
+    "vim",
+    "htop"
+];
 
 /// What a search is limited to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,9 +121,18 @@ impl Catalogue {
             .enumerate()
             .map(|(i, s)| (s.source.clone(), i))
             .collect();
+        let categories = Category::ALL
+            .into_iter()
+            .filter(|category| {
+                software.iter().any(|s| s.categories.contains(category))
+            })
+            .collect();
         Self {
             software,
-            by_source
+            by_source,
+            lists: RefCell::default(),
+            categories,
+            today: RefCell::default()
         }
     }
 
@@ -105,6 +184,68 @@ impl Catalogue {
             .collect();
         found.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
         found.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// The software in `list`. Asked for again, as each time the window is
+    /// drawn, it is not searched and sorted again.
+    #[must_use]
+    pub fn list(&self, list: &List) -> Vec<&Software> {
+        if let Some((_, places)) =
+            self.lists.borrow().iter().find(|(known, _)| known == list)
+        {
+            return places
+                .iter()
+                .filter_map(|i| self.software.get(*i))
+                .collect();
+        }
+        let mut found = self.search(&list.query, list.filter);
+        match list.order {
+            Order::Best => {}
+            Order::Kind => found.sort_by_key(|s| s.kind),
+            Order::Asked => found.sort_by_key(|s| {
+                (!s.installed.iter().any(|i| i.direct), s.kind)
+            }),
+            // What says what it is for is more likely to be looked for.
+            Order::Popular => found.sort_by_key(|s| {
+                let known = POPULAR.iter().position(|t| *t == s.name);
+                (known.unwrap_or(POPULAR.len()), s.categories.is_empty())
+            })
+        }
+        let places = found
+            .iter()
+            .filter_map(|s| self.by_source.get(&s.source).copied())
+            .collect();
+        let mut lists = self.lists.borrow_mut();
+        lists.push_back((list.clone(), places));
+        if lists.len() > LISTS {
+            lists.pop_front();
+        }
+        found
+    }
+
+    /// The categories with anything in them.
+    #[must_use]
+    pub fn categories(&self) -> &[Category] {
+        &self.categories
+    }
+
+    /// [`Self::featured`], worked out only once for the same day.
+    #[must_use]
+    pub fn featured_today(
+        &self,
+        day: u64,
+        only: &[String]
+    ) -> Option<&Software> {
+        if let Some((known, choice, source)) = &*self.today.borrow()
+            && *known == day
+            && choice == only
+        {
+            return self.get(source.as_ref()?);
+        }
+        let found = self.featured(day, only);
+        *self.today.borrow_mut() =
+            Some((day, only.to_vec(), found.map(|s| s.source.clone())));
+        found
     }
 
     /// The software featured on `day` (days since 1970-01-01): each one with
@@ -263,6 +404,50 @@ mod tests {
     }
 
     #[test]
+    fn a_list_is_remembered_until_it_is_another() {
+        let catalogue = testing::catalogue();
+        let list = |query: &str, order| List {
+            query: query.to_string(),
+            filter: Filter::default(),
+            order
+        };
+        let system = list("system", Order::Best);
+        let first = titles(&catalogue.list(&system));
+        assert_eq!(
+            first,
+            titles(&catalogue.search("system", Filter::default()))
+        );
+        assert_eq!(titles(&catalogue.list(&system)), first);
+        assert_eq!(catalogue.lists.borrow().len(), 1, "made once");
+
+        // What differs in one thing only is another list.
+        let tools = Filter {
+            kind: Some(Kind::Tool),
+            ..Filter::default()
+        };
+        let others = [
+            list("btop", Order::Best),
+            list("system", Order::Kind),
+            list("system", Order::Asked),
+            List {
+                filter: tools,
+                ..system.clone()
+            }
+        ];
+        for other in &others {
+            let found = titles(&catalogue.list(other));
+            let fresh = titles(&testing::catalogue().list(other));
+            assert_eq!(found, fresh, "{other:?}");
+            assert!(
+                catalogue.lists.borrow().iter().any(|(l, _)| l == other),
+                "{other:?}"
+            );
+        }
+        assert_eq!(catalogue.lists.borrow().len(), LISTS);
+        assert_eq!(titles(&catalogue.list(&system)), first);
+    }
+
+    #[test]
     fn everything_with_a_screenshot_is_featured_once_a_round() {
         let catalogue = testing::catalogue();
         let shown = catalogue
@@ -308,5 +493,21 @@ mod tests {
         }
         let none = ["not-on-offer".to_string()];
         assert!(catalogue.featured(1, &none).is_some());
+    }
+
+    #[test]
+    fn what_is_featured_changes_with_the_day_and_the_choice() {
+        let catalogue = testing::catalogue();
+        let any: [String; 0] = [];
+        let only = ["okular".to_string()];
+        for day in [0, 0, 1, 2] {
+            for choice in [&any[..], &only[..]] {
+                assert_eq!(
+                    catalogue.featured_today(day, choice).map(|s| &s.source),
+                    catalogue.featured(day, choice).map(|s| &s.source),
+                    "day {day}"
+                );
+            }
+        }
     }
 }

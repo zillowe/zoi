@@ -16,7 +16,7 @@ use crate::model::{Category, Picture, Shot};
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What a component says about itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Component {
     /// The package that installs it (`name`, or `name:sub`).
     pub package: String,

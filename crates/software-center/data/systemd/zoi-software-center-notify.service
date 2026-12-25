@@ -1,0 +1,16 @@
+[Unit]
+Description=Tell of software updates
+Documentation=man:zoi-software-center(1)
+# Tried again while there is no connection, but not all day.
+StartLimitIntervalSec=12h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+# Syncs the user's lists of software and sends at most one notification a
+# day; it downloads and installs no package.
+ExecStart=/usr/bin/zoi-software-center --notify
+Restart=on-failure
+RestartSec=30min
+Nice=19
+IOSchedulingClass=idle
