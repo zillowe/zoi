@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use napled::ThemeMode;
 use zoi_core::pin::{LockKind, PinnedPackage};
-use zoi_core::progress::{self, Code};
+use zoi_core::progress::{self, BlockedFile, Code, Details};
 use zoi_core::types::Scope;
 use zoi_software_center::app::{Closing, Dialog, Load, SoftwareCenter, View};
 use zoi_software_center::asks::Asked;
@@ -795,8 +795,15 @@ fn a_failed_download_is_done_without_the_network(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn files_in_the_way_are_replaced(cx: &mut TestAppContext) {
     let opened = open(cx);
-    let error = anyhow!("File conflict:\n- /usr/bin/okular (owned by foo)");
-    fail_to_install(&opened, cx, Code::FileConflict.mark(error));
+    let details = Details {
+        files: vec![BlockedFile {
+            path: "/usr/bin/okular".to_string(),
+            owners: vec!["foo".to_string()]
+        }],
+        ..Details::default()
+    };
+    let error = Code::FileConflict.mark_with(anyhow!("in the way"), details);
+    fail_to_install(&opened, cx, error);
     opened.click(cx, "step-replace");
     assert_eq!(
         choices(&opened, cx).map(|c| c.replace),
@@ -844,7 +851,8 @@ fn a_warning_is_read_before_zoi_goes_on(cx: &mut TestAppContext) {
     let asked = || Asked {
         about: "Read this first.".to_string(),
         lines: vec!["okular 1 has a known security problem".to_string()],
-        risky: true
+        risky: true,
+        advisories: vec!["ZSA-1".to_string()]
     };
     fail_to_install(&opened, cx, asked().into());
     opened.click(cx, "cancel");
@@ -855,6 +863,18 @@ fn a_warning_is_read_before_zoi_goes_on(cx: &mut TestAppContext) {
     assert!(opened.read(cx, |c| c.dialog.is_none()));
     assert_eq!(opened.actions(cx).len(), 1);
     assert!(choices(&opened, cx).is_some_and(|c| c.warned));
+
+    // Root's lists of software know of another one.
+    let more = Asked {
+        advisories: vec!["ZSA-1".to_string(), "ZSA-2".to_string()],
+        ..asked()
+    };
+    opened.update(cx, |c, _, cx| c.finish(Err(more.into()), cx));
+    opened.click(cx, "confirm");
+    assert_eq!(
+        choices(&opened, cx).map(|c| c.accepted),
+        Some(vec!["ZSA-1".to_string(), "ZSA-2".to_string()])
+    );
 }
 
 #[gpui_kit::test]

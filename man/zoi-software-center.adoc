@@ -74,7 +74,8 @@ also changes *home.lua* or *system.lua*, nor for the whole system on macOS.
 
 Before it installs or updates something, the window looks at Zoi's own plan
 of it. When Zoi knows of a security problem in a package, or a recipe has
-something to say, it shows that and goes on only when told to. An extension
+something to say, it shows that and goes on only when told to; Zoi is told
+which security problems were read about (*--accept-advisory*). An extension
 of Zoi is added once its changes were shown.
 
 When something does not work, the window says why and offers what helps: trying

@@ -1,7 +1,7 @@
 //! What went wrong, in plain words, and what can be done about it.
 
 use anyhow::Error;
-use zoi_core::progress::Code;
+use zoi_core::progress::{Code, Details};
 use zoi_core::types::Scope;
 
 use crate::model::{Action, Choices, Purpose, Task};
@@ -16,15 +16,13 @@ pub struct Tried {
 }
 
 impl Tried {
-    /// Whether Zoi heeds [`Choices`] in it. What it has `zoid` do for the
-    /// whole system does not get them.
+    /// Whether what [`Choices`] says matters in it: it installs, updates or
+    /// removes packages.
     fn heeds_choices(&self) -> bool {
         match &self.action {
-            Action::Install { scope, declare, .. }
-            | Action::Remove { scope, declare, .. } => {
-                !(*declare && *scope == Scope::System)
-            }
-            Action::Update { .. } => true,
+            Action::Install { .. }
+            | Action::Remove { .. }
+            | Action::Update { .. } => true,
             Action::Run(task) => task.replaces().is_some(),
             _ => false
         }
@@ -49,6 +47,8 @@ pub struct Failure {
     pub log: Vec<String>,
     /// The kind of problem, when Zoi told it.
     pub code: Option<Code>,
+    /// The files in the way, when they are why.
+    pub files: Vec<String>,
     /// What was tried, when Zoi did it.
     pub tried: Option<Tried>
 }
@@ -141,6 +141,7 @@ impl Failure {
             error: error.into(),
             log: Vec::new(),
             code: None,
+            files: Vec::new(),
             tried: None
         }
     }
@@ -156,6 +157,11 @@ impl Failure {
         Self {
             log,
             code: Code::of(error),
+            files: Details::of(error)
+                .files
+                .into_iter()
+                .map(|file| file.path)
+                .collect(),
             tried: Some(tried),
             ..Self::new(title, format!("{error:#}"))
         }
@@ -220,11 +226,10 @@ impl Failure {
     /// advice for a terminal.
     #[must_use]
     pub fn said(&self) -> String {
-        let files = self.files();
-        if files.is_empty() {
+        if self.files.is_empty() {
             self.error.clone()
         } else {
-            files.join("\n")
+            self.files.join("\n")
         }
     }
 
@@ -253,23 +258,18 @@ impl Failure {
                     )
                 ))
             }
+            Some(action @ Action::Update { scope, .. })
+                if self.error.contains("--allow-broken") =>
+            {
+                let sudo = if *scope == Scope::System { "sudo " } else { "" };
+                Some((
+                    "Zoi stopped because other software would not work \
+                     afterwards. If you are sure:",
+                    format!("{sudo}{} --allow-broken", action.command_line())
+                ))
+            }
             _ => None
         }
-    }
-
-    /// The files in the way, when they are why it failed.
-    fn files(&self) -> Vec<&str> {
-        if self.code != Some(Code::FileConflict) {
-            return Vec::new();
-        }
-        self.error
-            .lines()
-            .filter_map(|line| {
-                let (path, _) =
-                    line.strip_prefix("- ")?.rsplit_once(" (owned by ")?;
-                Some(path)
-            })
-            .collect()
     }
 
     /// The names the error has in quotes, without versions.
@@ -333,7 +333,7 @@ impl Failure {
             }
             Some(Code::FileConflict) => {
                 let files: Vec<String> =
-                    self.files().into_iter().map(pattern).collect();
+                    self.files.iter().map(|path| pattern(path)).collect();
                 if choices && !files.is_empty() {
                     vec![Step::Replace(files)]
                 } else {
@@ -374,6 +374,7 @@ fn pattern(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use anyhow::anyhow;
+    use zoi_core::progress::BlockedFile;
 
     use super::*;
 
@@ -420,10 +421,13 @@ mod tests {
     #[test]
     fn a_download_is_tried_again_or_done_without() {
         assert_eq!(steps(Code::Download), [Step::Again, Step::Offline]);
-        // zoid is not told to work offline.
+        // zoid is told to work offline too.
         let declared =
             failed(install(Scope::System, true), Code::Download, "no route");
-        assert_eq!(declared.steps(&Around::default()), [Step::Again]);
+        assert_eq!(
+            declared.steps(&Around::default()),
+            [Step::Again, Step::Offline]
+        );
     }
 
     #[test]
@@ -475,13 +479,24 @@ mod tests {
 
     #[test]
     fn files_in_the_way_can_be_replaced() {
-        let error = "File conflict: these files would be overwritten, which \
-                     --yes does not agree to:\n- /usr/bin/krita (owned by \
-                     krita-old)\n- /usr/share/a [b] (owned by no \
-                     package)\nMove them away or allow it with --overwrite \
-                     <GLOB>.";
-        let failure =
-            failed(install(Scope::User, false), Code::FileConflict, error);
+        let file = |path: &str| BlockedFile {
+            path: path.to_string(),
+            owners: Vec::new()
+        };
+        let details = Details {
+            files: vec![file("/usr/bin/krita"), file("/usr/share/a [b]")],
+            ..Details::default()
+        };
+        let failure = Failure::of(
+            "Installing Krita did not work",
+            &Code::FileConflict
+                .mark_with(anyhow!("allow it with --overwrite"), details),
+            Vec::new(),
+            Tried {
+                action: install(Scope::System, true),
+                choices: Choices::default()
+            }
+        );
         assert_eq!(failure.said(), "/usr/bin/krita\n/usr/share/a [b]");
         assert_eq!(
             failure.steps(&Around::default()),
@@ -490,10 +505,7 @@ mod tests {
                 "/usr/share/a [[]b[]]".to_string()
             ])]
         );
-        // zoid is not told which files, nor does every error list them.
-        let declared =
-            failed(install(Scope::System, true), Code::FileConflict, error);
-        assert_eq!(declared.steps(&Around::default()), [Step::Again]);
+        // Not every error has them.
         assert_eq!(steps(Code::FileConflict), [Step::Again]);
     }
 
@@ -560,6 +572,21 @@ mod tests {
         assert!(locked.terminal().is_some());
         let other = Failure::new("x", "use '--force'");
         assert_eq!(other.terminal(), None);
+    }
+
+    #[test]
+    fn breaking_other_software_is_for_the_terminal() {
+        let failure = failed(
+            Action::Update {
+                source: None,
+                scope: Scope::System
+            },
+            Code::Dependencies,
+            "It would break kate. Allow it with --allow-broken."
+        );
+        let (_, command) = failure.terminal().expect("a command");
+        assert!(command.starts_with("sudo zoi update"), "{command}");
+        assert!(command.ends_with(" --allow-broken"), "{command}");
     }
 
     #[test]

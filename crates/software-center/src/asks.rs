@@ -1,16 +1,17 @@
 //! What Zoi would ask before it goes on, so that the person sees it first.
 //!
-//! The window answers Zoi's questions with `--yes`, and that also accepts
+//! The window answers Zoi's questions with `--yes`, which does not accept
 //! packages with known security problems. So Zoi's own plan of a change is
-//! looked at before the change ([`of_plan`]), and what Zoi says while it
-//! works is watched ([`Watch`]): root has its own lists of software, which
-//! can know more.
+//! looked at before the change ([`of_plan`]), and Zoi is told which of them
+//! the person read of. Root has its own lists of software, which can know
+//! more: Zoi refuses then, and says what it is ([`of_refusal`]). What a
+//! recipe says is only printed, so that is watched ([`Watch`]).
 
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
-use zoi_core::progress::{Event, Phase};
-use zoi_core::types::{Advisory, Severity};
+use zoi_core::progress::{Code, Details, Event, KnownProblem, Phase};
+use zoi_core::types::{Advisory, InstallManifest, Scope, Severity};
 use zoi_core::version::{
     FullVersion, split_epoch, split_revision, version_in_range
 };
@@ -18,9 +19,9 @@ use zoi_core::version::{
 use crate::model::{Action, Task};
 use crate::zoi::{Cancelled, Said};
 
-/// What Zoi's messages begin with when a question follows that `--yes`
+/// What the notices of a recipe begin with. A question follows that `--yes`
 /// answers.
-const WARNINGS: [&str; 2] = ["SECURITY WARNING", "Important Updates:"];
+const NOTICES: &str = "Important Updates:";
 
 /// What the list of an extension's changes begins with.
 const EXTENSION: &str = "This extension makes these changes:";
@@ -33,7 +34,9 @@ pub struct Asked {
     /// What there is to know, a line each.
     pub lines: Vec<String>,
     /// Whether going on can do harm.
-    pub risky: bool
+    pub risky: bool,
+    /// The IDs of the known security problems among them.
+    pub advisories: Vec<String>
 }
 
 impl std::fmt::Display for Asked {
@@ -45,14 +48,15 @@ impl std::fmt::Display for Asked {
 impl std::error::Error for Asked {}
 
 impl Asked {
-    /// A warning that says `lines`.
-    fn warning(lines: Vec<String>) -> Self {
+    /// A warning that says `lines`, some of them of `advisories`.
+    fn warning(lines: Vec<String>, advisories: Vec<String>) -> Self {
         Self {
             about: "Zoi knows of something you should read before it goes on. \
                     Nothing has been changed yet."
                 .to_string(),
             lines,
-            risky: true
+            risky: true,
+            advisories
         }
     }
 }
@@ -96,14 +100,83 @@ pub fn of_plan(action: &Action, printed: &[String]) -> Option<Asked> {
     let plan = read_plan(printed)?;
     // Zoi shows a recipe's notices for these only.
     let notices = !matches!(action, Action::Update { source: None, .. });
-    // Zoi refuses then, and says so: there is no going on.
-    let refused = zoi_core::config::read_config()
-        .is_ok_and(|c| c.policy.advisory_enforcement_unoverridable);
-    let lines: Vec<String> = packages(&plan)
+    let refused = is_refused();
+    let installed =
+        zoi_resolver::local::get_installed_packages().unwrap_or_default();
+    let mut lines = Vec::new();
+    let mut advisories = Vec::new();
+    for package in packages(&plan) {
+        // A registry that cannot be read is one Zoi does not ask about.
+        let indexed = zoi_db::get_indexed_package(
+            &package.registry,
+            &package.repo,
+            &package.name
+        )
+        .ok()
+        .flatten();
+        if !refused {
+            let epoch = indexed.as_ref().map_or(0, |p| p.epoch);
+            let mut known = package.advisories();
+            // An update does not bring those, and may be on the way to the
+            // version without them.
+            known.retain(|advisory| {
+                !package.has_already(advisory, action.scope(), &installed)
+            });
+            for problem in package.problems(epoch, &known) {
+                lines.push(told(&package.name, &problem));
+                advisories.push(problem.id);
+            }
+        }
+        if notices {
+            lines.extend(
+                indexed.and_then(|p| p.updates).into_iter().flatten().map(
+                    |notice| format!("{}: {}", package.name, notice.message)
+                )
+            );
+        }
+    }
+    (!lines.is_empty()).then(|| Asked::warning(lines, advisories))
+}
+
+/// Whether the policy of this computer has Zoi refuse packages with known
+/// security problems: there is no going on then.
+fn is_refused() -> bool {
+    zoi_core::config::read_config()
+        .is_ok_and(|c| c.policy.advisory_enforcement_unoverridable)
+}
+
+/// What Zoi wants an answer to, when it ended with `error` for that.
+#[must_use]
+pub fn of_refusal(error: &anyhow::Error) -> Option<Asked> {
+    if Code::of(error) != Some(Code::Vulnerable) || is_refused() {
+        return None;
+    }
+    let problems = Details::of(error).advisories;
+    let lines: Vec<String> = problems
         .iter()
-        .flat_map(|package| package.warnings(!refused, notices))
+        .map(|problem| {
+            let name = parts(&problem.package).map_or_else(
+                || problem.package.clone(),
+                |(_, _, name, _)| name.to_string()
+            );
+            told(&name, problem)
+        })
         .collect();
-    (!lines.is_empty()).then(|| Asked::warning(lines))
+    let ids = problems.into_iter().map(|problem| problem.id).collect();
+    (!lines.is_empty()).then(|| Asked::warning(lines, ids))
+}
+
+/// The security problem `problem` of the package people know as `name`, in a
+/// sentence.
+fn told(name: &str, problem: &KnownProblem) -> String {
+    let fixed = problem.fixed_in.as_ref().map_or_else(
+        || "There is no fixed version yet.".to_string(),
+        |version| format!("Fixed in {version}.")
+    );
+    format!(
+        "{name} {} has a known security problem: {} ({}, {}). {fixed}",
+        problem.version, problem.summary, problem.id, problem.severity
+    )
 }
 
 /// The plan in the lines Zoi printed, among anything else it said.
@@ -180,7 +253,11 @@ pub fn known_problems(source: &str, build: &str) -> Vec<String> {
         version: version.to_string(),
         revision: revision.unwrap_or("1").to_string()
     };
-    package.problems(epoch, &package.advisories())
+    package
+        .problems(epoch, &package.advisories())
+        .iter()
+        .map(|problem| told(name, problem))
+        .collect()
 }
 
 impl Planned {
@@ -209,29 +286,25 @@ impl Planned {
         })
     }
 
-    /// What there is to know before it is installed: its known security
-    /// problems when `problems`, and what its recipe says when `notices`.
-    fn warnings(&self, problems: bool, notices: bool) -> Vec<String> {
-        // A registry that cannot be read is one Zoi does not ask about.
-        let indexed =
-            zoi_db::get_indexed_package(&self.registry, &self.repo, &self.name)
-                .ok()
-                .flatten();
-        let mut lines = Vec::new();
-        if problems {
-            let epoch = indexed.as_ref().map_or(0, |p| p.epoch);
-            lines.extend(self.problems(epoch, &self.advisories()));
-        }
-        if notices {
-            lines.extend(
-                indexed
-                    .and_then(|p| p.updates)
-                    .into_iter()
-                    .flatten()
-                    .map(|notice| format!("{}: {}", self.name, notice.message))
-            );
-        }
-        lines
+    /// Whether the build among `installed` that it takes the place of in
+    /// `scope` has the problem `advisory` too.
+    fn has_already(
+        &self,
+        advisory: &Advisory,
+        scope: Scope,
+        installed: &[InstallManifest]
+    ) -> bool {
+        installed.iter().any(|old| {
+            old.scope == scope
+                && old.registry_handle.eq_ignore_ascii_case(&self.registry)
+                && old.repo == self.repo
+                && old.name == self.name
+                && old.sub_package == self.sub
+                && version_in_range(
+                    &advisory.affected_range,
+                    FullVersion::new(old.epoch, &old.version, &old.revision)
+                ) == Some(true)
+        })
     }
 
     /// What its registry knows of security problems in any version of it.
@@ -246,7 +319,11 @@ impl Planned {
     }
 
     /// Those of `advisories` that are about this version.
-    fn problems(&self, epoch: u32, advisories: &[Advisory]) -> Vec<String> {
+    fn problems(
+        &self,
+        epoch: u32,
+        advisories: &[Advisory]
+    ) -> Vec<KnownProblem> {
         let version = FullVersion::new(epoch, &self.version, &self.revision);
         advisories
             .iter()
@@ -254,22 +331,19 @@ impl Planned {
                 version_in_range(&advisory.affected_range, version)
                     == Some(true)
             })
-            .map(|advisory| {
-                let severity = match advisory.severity {
+            .map(|advisory| KnownProblem {
+                id: advisory.id.clone(),
+                package: self.name.clone(),
+                version: self.version.clone(),
+                severity: match advisory.severity {
                     Severity::Low => "low",
                     Severity::Medium => "medium",
                     Severity::High => "high",
                     Severity::Critical => "critical"
-                };
-                let fixed = advisory.fixed_in.as_ref().map_or_else(
-                    || "There is no fixed version yet.".to_string(),
-                    |version| format!("Fixed in {version}.")
-                );
-                format!(
-                    "{} {} has a known security problem: {} ({}, {severity}). \
-                     {fixed}",
-                    self.name, self.version, advisory.summary, advisory.id
-                )
+                }
+                .to_string(),
+                summary: advisory.summary.clone(),
+                fixed_in: advisory.fixed_in.clone()
             })
             .collect()
     }
@@ -310,7 +384,7 @@ impl Watch {
         let goes_on = match said {
             Said::Line(line) => {
                 let line = line.trim();
-                if WARNINGS.iter().any(|w| line.contains(w)) {
+                if line.contains(NOTICES) {
                     heard.hearing = Hearing::Warning;
                     return false;
                 }
@@ -352,7 +426,7 @@ impl Watch {
         let heard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match heard.hearing {
             Hearing::Stopped if error.is::<Cancelled>() => {
-                Some(Asked::warning(heard.lines.clone()))
+                Some(Asked::warning(heard.lines.clone(), Vec::new()))
             }
             Hearing::Extension
                 if error.to_string().contains("needs a confirmation") =>
@@ -362,7 +436,8 @@ impl Watch {
                             you trust who made it."
                         .to_string(),
                     lines: heard.lines.clone(),
-                    risky: false
+                    risky: false,
+                    advisories: Vec::new()
                 })
             }
             _ => None
@@ -375,7 +450,6 @@ mod tests {
     use anyhow::anyhow;
     use serde_json::json;
     use zoi_core::progress::Line;
-    use zoi_core::types::Scope;
 
     use super::*;
     use crate::model::Purpose;
@@ -457,10 +531,12 @@ mod tests {
             version: "8.8".to_string(),
             revision: "1".to_string()
         };
-        let lines = curl.problems(
-            0,
-            &[advisory("ZSA-1", "<8.9"), advisory("ZSA-2", "<8.0")]
-        );
+        let known = [advisory("ZSA-1", "<8.9"), advisory("ZSA-2", "<8.0")];
+        let problems = curl.problems(0, &known);
+        let lines: Vec<String> = problems
+            .iter()
+            .map(|problem| told("curl", problem))
+            .collect();
         assert_eq!(
             lines,
             [
@@ -468,6 +544,47 @@ mod tests {
                  (ZSA-1, high). Fixed in 8.9."
             ]
         );
+
+        // One that is there already does not come with an update.
+        let old: InstallManifest = serde_json::from_value(json!({
+            "registry_handle": "z", "repo": "core", "name": "curl",
+            "version": "8.7", "scope": "system", "reason": "Direct",
+            "package_type": "package", "bins": null
+        }))
+        .expect("a manifest");
+        let [first, _] = &known;
+        let old = std::slice::from_ref(&old);
+        assert!(curl.has_already(first, Scope::System, old));
+        assert!(!curl.has_already(first, Scope::User, old));
+        assert!(!curl.has_already(first, Scope::System, &[]));
+    }
+
+    #[test]
+    fn a_refusal_of_zoi_is_a_question() {
+        let problem = KnownProblem {
+            id: "ZSA-7".to_string(),
+            package: "#z@core/curl".to_string(),
+            version: "8.8-1".to_string(),
+            severity: "low".to_string(),
+            summary: "Reads too much".to_string(),
+            fixed_in: None
+        };
+        let details = Details {
+            advisories: vec![problem],
+            ..Details::default()
+        };
+        let error =
+            Code::Vulnerable.mark_with(anyhow!("refused"), details.clone());
+        let asked = of_refusal(&error).expect("a question");
+        assert_eq!(asked.advisories, ["ZSA-7"]);
+        assert!(asked.risky);
+        assert_eq!(
+            asked.lines,
+            ["curl 8.8-1 has a known security problem: Reads too much \
+              (ZSA-7, low). There is no fixed version yet."]
+        );
+        let other = Code::Busy.mark_with(anyhow!("busy"), details);
+        assert_eq!(of_refusal(&other), None);
     }
 
     #[test]
@@ -499,18 +616,14 @@ mod tests {
         let watch = Watch::default();
         assert!(!hears(&watch, ":: Resolving"));
         assert!(!hears(&watch, "SECURITY WARNING"));
-        assert!(!hears(
-            &watch,
-            "Package curl v8.8 is known to be vulnerable:"
-        ));
+        assert!(!hears(&watch, ":: These were accepted."));
+        assert!(!hears(&watch, "Important Updates:"));
+        assert!(!hears(&watch, "[NOTE] Move your settings"));
         assert!(hears(&watch, ":: Downloading"));
         assert!(!hears(&watch, ":: Downloading"), "it is told once");
         let asked = watch.asked(&Cancelled.into()).expect("it asked");
         assert!(asked.risky);
-        assert_eq!(
-            asked.lines,
-            ["Package curl v8.8 is known to be vulnerable:"]
-        );
+        assert_eq!(asked.lines, ["[NOTE] Move your settings"]);
         assert_eq!(watch.asked(&anyhow!("the disk is full")), None);
 
         let watch = Watch::default();

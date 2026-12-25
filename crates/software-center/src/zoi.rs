@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use zoi_core::progress::{self, Changed, Code, Event};
+use zoi_core::progress::{self, Changed, Code, Details, Event};
 use zoi_core::types::{
     InstallManifest, InstallReason, Package, PackageType, Registry, Scope,
     Transaction, TransactionOperation
@@ -1466,7 +1466,12 @@ pub fn run(
             }
             say(said);
         })
-        .map_err(|e| watch.asked(&e).map_or(e, Into::into))?;
+        .map_err(|e| {
+            watch
+                .asked(&e)
+                .or_else(|| asks::of_refusal(&e))
+                .map_or(e, Into::into)
+        })?;
     }
     drop(kept);
     Ok(printed)
@@ -1512,10 +1517,13 @@ fn by_signal(_: &Child) -> Option<Means> {
     None
 }
 
-/// `error` with the `code` Zoi gave, if any.
-fn coded(code: Option<Code>, error: anyhow::Error) -> anyhow::Error {
-    match code {
-        Some(code) => code.mark(error),
+/// `error` with what Zoi told of it besides, if anything.
+fn coded(
+    known: Option<(Code, Details)>,
+    error: anyhow::Error
+) -> anyhow::Error {
+    match known {
+        Some((code, details)) => code.mark_with(error, details),
         None => error
     }
 }
@@ -1588,7 +1596,7 @@ fn run_command(
     if status.success() || answered {
         return Ok(printed);
     }
-    let code = match end {
+    let known = match end {
         Some(Event::End {
             ok: false,
             changed: Changed::No | Changed::Undone,
@@ -1599,13 +1607,16 @@ fn run_command(
             ok: false,
             code,
             message,
+            files,
+            advisories,
             ..
         }) => {
+            let known = code.map(|code| (code, Details { files, advisories }));
             let message = message.unwrap_or_default();
             if !message.trim().is_empty() {
-                return Err(coded(code, anyhow!("{}", message.trim())));
+                return Err(coded(known, anyhow!("{}", message.trim())));
             }
-            code
+            known
         }
         // Ended at once, before it changed anything.
         None if stopper.is_asked() => return Err(Cancelled.into()),
@@ -1626,7 +1637,7 @@ fn run_command(
             "Windows did not allow it, or Zoi could not do it. Run the same \
              command in an administrator's terminal to see why."
         ),
-        _ => coded(code, anyhow!("{}", last_error(&errors)))
+        _ => coded(known, anyhow!("{}", last_error(&errors)))
     })
 }
 
@@ -1816,7 +1827,8 @@ mod tests {
         let choices = Choices {
             offline: true,
             replace: vec!["/usr/bin/kate".into()],
-            warned: false
+            warned: false,
+            accepted: vec!["ZSA-1".into()]
         };
         let zoi = Path::new("zoi");
         let user = commands(
@@ -1828,8 +1840,8 @@ mod tests {
         );
         assert_eq!(
             user.concat().join(" "),
-            "zoi --progress-fd 1 --offline --overwrite /usr/bin/kate --yes \
-             install --scope user #z@main/kate"
+            "zoi --progress-fd 1 --offline --overwrite /usr/bin/kate \
+             --accept-advisory ZSA-1 --yes install --scope user #z@main/kate"
         );
         // Offline there are no new lists to fetch.
         let system = commands(

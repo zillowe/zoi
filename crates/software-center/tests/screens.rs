@@ -540,6 +540,7 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
                         .to_string(),
                 ],
                 code: Some(Code::Download),
+                files: Vec::new(),
                 tried: Some(installing_inkscape())
             }),
             window,
@@ -550,12 +551,13 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
         c.open_dialog(
             Dialog::Failure(Failure {
                 code: Some(Code::FileConflict),
+                files: ["/usr/bin/inkscape", "/usr/share/inkscape/ui.xml"]
+                    .map(String::from)
+                    .to_vec(),
                 tried: Some(installing_inkscape()),
                 ..Failure::new(
                     "Installing Inkscape did not work",
-                    "File conflict:\n- /usr/bin/inkscape (owned by no \
-                     package)\n- /usr/share/inkscape/ui.xml (owned by \
-                     inkscape-git)"
+                    "These files would be overwritten."
                 )
             }),
             window,
@@ -576,7 +578,8 @@ fn run(dir: PathBuf, pictures: Option<PathBuf>) {
                          in 2.14.2."
                             .to_string(),
                     ],
-                    risky: true
+                    risky: true,
+                    advisories: vec!["ZSA-2026-14".to_string()]
                 },
                 tried: installing_inkscape()
             },

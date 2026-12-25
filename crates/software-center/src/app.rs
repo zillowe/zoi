@@ -1283,18 +1283,19 @@ impl SoftwareCenter {
 
     /// Does what Zoi asked about, now that its warning was read.
     pub fn go_on_warned(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::Asked { tried, .. }) = self.dialog.clone() else {
+        let Some(Dialog::Asked { tried, asked, .. }) = self.dialog.clone()
+        else {
             return;
         };
         self.close_dialog(cx);
-        self.start_with(
-            tried.action,
-            Choices {
-                warned: true,
-                ..tried.choices
-            },
-            cx
-        );
+        let mut choices = tried.choices;
+        choices.warned = true;
+        for id in asked.advisories {
+            if !choices.accepted.contains(&id) {
+                choices.accepted.push(id);
+            }
+        }
+        self.start_with(tried.action, choices, cx);
     }
 
     /// What there is to know about `failure` for its next steps.

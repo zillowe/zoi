@@ -12,6 +12,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 use zoi_core::service::{AtBoot, State};
 use zoi_core::types::Scope;
+use zoi_core::utils;
 use zoi_system::generation::{Generation, GenerationManager};
 use zoi_system::kernel::{self, KernelStatus};
 use zoi_system::secure_boot::{self, SecureBootState};
@@ -162,11 +163,11 @@ fn space() -> Space {
             zoi_core::cache::get_archive_cache_root().ok().as_deref()
         ),
         everyones: kept(everyones.parent(), Some(&everyones)),
-        unused: zoi::ask(&["autoremove", "--dry-run"])
-            .map(|printed| unused(&printed))
+        unused: zoi::ask(&["autoremove", "--dry-run", "--json"])
+            .and_then(|printed| unused(&printed))
             .map_err(|e| format!("{e:#}")),
-        left: zoi::ask(&["cache", "clear", "--store", "--dry-run"])
-            .map(|printed| left(&printed))
+        left: zoi::ask(&["cache", "clear", "--store", "--dry-run", "--json"])
+            .and_then(|printed| left(&printed))
             .map_err(|e| format!("{e:#}"))
     }
 }
@@ -204,42 +205,41 @@ fn downloads(dir: &Path) -> (usize, u64) {
     (packages, size_of(dir))
 }
 
-/// The packages in what `zoi autoremove --dry-run` prints: a line for each,
-/// `- #zoidberg@core/foo@1.0 (User)`.
-fn unused(printed: &str) -> Vec<Unused> {
-    printed
-        .lines()
-        .filter_map(|line| {
-            let (source, scope) = line
-                .trim()
-                .strip_prefix("- ")?
-                .strip_suffix(')')?
-                .rsplit_once(" (")?;
+/// The packages in what `zoi autoremove --dry-run --json` prints.
+fn unused(printed: &str) -> Result<Vec<Unused>> {
+    let plan: Value = serde_json::from_str(printed)
+        .context("Zoi did not say what nothing needs")?;
+    let packages = plan.get("packages").and_then(Value::as_array);
+    Ok(packages
+        .into_iter()
+        .flatten()
+        .filter_map(|package| {
+            let field = |name| package.get(name).and_then(Value::as_str);
             Some(Unused {
-                package: inside::linked(source),
-                scope: match scope {
-                    "User" => Scope::User,
-                    "System" => Scope::System,
+                package: inside::linked(field("source")?),
+                scope: match field("scope")? {
+                    "user" => Scope::User,
+                    "system" => Scope::System,
                     _ => return None
                 }
             })
         })
-        .collect()
+        .collect())
 }
 
-/// What `zoi cache clear --store --dry-run` counts in its last line:
-/// `:: 2 leftover directories, 1.50 MiB`.
-fn left(printed: &str) -> Option<Left> {
-    printed.lines().rev().find_map(|line| {
-        let (count, size) = line
-            .trim()
-            .strip_prefix(":: ")?
-            .split_once(" leftover directories, ")?;
-        Some(Left {
-            count: count.parse().ok()?,
-            size: size.to_string()
-        })
-    })
+/// What `zoi cache clear --store --dry-run --json` counts.
+fn left(printed: &str) -> Result<Option<Left>> {
+    let plan: Value = serde_json::from_str(printed)
+        .context("Zoi did not say what is left over")?;
+    let count = plan
+        .get("leftovers")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let bytes = plan.get("total").and_then(Value::as_u64);
+    Ok((count > 0).then(|| Left {
+        count,
+        size: utils::format_bytes(bytes.unwrap_or_default())
+    }))
 }
 
 // MARK: services
@@ -553,12 +553,15 @@ mod tests {
 
     #[test]
     fn unused_packages_are_read() {
-        let printed = ":: Autoremoving unused packages (Dry-run)...\n\nThe \
-                       following packages WOULD BE REMOVED (Dry-run):\n    - \
-                       #zoidberg@core/gcc:libs@15.2.0 (System)\n    - \
-                       #zoidberg@main/six@1.17 (User)\n    - \
-                       #zoidberg@main/x@1 (Project)\n";
+        let printed = r##"{"schema": "zoi.autoremove.v1", "packages": [
+            {"source": "#zoidberg@core/gcc:libs", "version": "15.2.0-1",
+             "scope": "system", "bytes": 5},
+            {"source": "#zoidberg@main/six", "version": "1.17-1",
+             "scope": "user"},
+            {"source": "#zoidberg@main/x", "version": "1-1",
+             "scope": "project"}]}"##;
         let found: Vec<(String, Scope)> = unused(printed)
+            .expect("a plan")
             .into_iter()
             .map(|unused| (unused.package.name, unused.scope))
             .collect();
@@ -569,20 +572,26 @@ mod tests {
                 ("six".to_string(), Scope::User)
             ]
         );
-        assert_eq!(unused("No unused dependencies to remove."), []);
+        assert_eq!(unused(r#"{"packages": []}"#).expect("a plan"), []);
+        assert!(unused("No unused dependencies to remove.").is_err());
     }
 
     #[test]
     fn leftovers_are_read() {
-        let some = left("Would remove /a\n:: 2 leftover directories, 1.50 MiB");
+        let some = left(
+            r#"{"leftovers": [{"path": "/a", "scope": "user", "bytes": 1},
+                {"path": "/b", "scope": "user", "bytes": 2}],
+                "total": 1572864}"#
+        );
         assert_eq!(
-            some,
+            some.expect("a plan"),
             Some(Left {
                 count: 2,
-                size: "1.50 MiB".to_string()
+                size: utils::format_bytes(1_572_864)
             })
         );
-        assert_eq!(left("Nothing is left over in the store."), None);
+        let none = left(r#"{"leftovers": [], "total": 0}"#);
+        assert_eq!(none.expect("a plan"), None);
     }
 
     #[test]

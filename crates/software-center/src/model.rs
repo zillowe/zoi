@@ -333,7 +333,9 @@ pub struct Choices {
     /// Patterns of the files that may be replaced, whoever they belong to.
     pub replace: Vec<String>,
     /// Whether they read what Zoi warns of, and want to go on.
-    pub warned: bool
+    pub warned: bool,
+    /// The IDs of the known security problems they read of.
+    pub accepted: Vec<String>
 }
 
 impl Choices {
@@ -346,6 +348,9 @@ impl Choices {
         }
         for pattern in &self.replace {
             args.extend(["--overwrite".to_string(), pattern.clone()]);
+        }
+        for id in &self.accepted {
+            args.extend(["--accept-advisory".to_string(), id.clone()]);
         }
         args
     }
