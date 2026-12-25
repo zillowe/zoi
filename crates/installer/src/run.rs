@@ -105,25 +105,12 @@ pub struct Runner {
     progress: Box<dyn Progress>
 }
 
-/// Quotes `arg` for display, as a shell would need it.
-fn shell_quote(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@+%".contains(c))
-    {
-        arg.to_string()
-    } else {
-        format!("'{}'", arg.replace('\'', r"'\''"))
-    }
-}
-
 /// `program` and `args` as one shell-like line.
 #[must_use]
 pub fn command_line(program: &str, args: &[&str]) -> String {
     std::iter::once(program)
         .chain(args.iter().copied())
-        .map(shell_quote)
+        .map(zoi_core::utils::shell_quote)
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -482,7 +469,7 @@ mod tests {
             "mkfs.ext4 -L root /dev/vda2"
         );
         assert_eq!(command_line("sh", &["-c", "a b"]), "sh -c 'a b'");
-        assert_eq!(command_line("echo", &["it's"]), r"echo 'it'\''s'");
+        assert_eq!(command_line("echo", &["it's"]), "echo \"it's\"");
     }
 
     #[test]

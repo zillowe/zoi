@@ -359,7 +359,7 @@ When no known package provides a requirement (no package records it, no file lis
 
 Declared dependencies still matter for what detection cannot see: programs run as commands, libraries loaded with `dlopen`, data files. `zoi package lint --recipe <pkg.lua> <archive>` compares both: a detected requirement no declared dependency covers is `deps-undeclared` (info: it is added automatically), a declared dependency whose libraries nothing uses is `deps-unused` (info), and a requirement nothing in the synced registries provides is `deps-unresolved` (warning).
 
-Detected dependencies are on by default. Leave entries out with patterns, matched against the whole entry (`so:libGL.so.1(LIBGL_1)`), its name with prefix (`so:libGL.so.1`) or its name alone (`libGL.so.1`); excluding a library excludes its symbol versions too:
+Detected dependencies are on by default. Leave entries out with patterns: globs (`*`, `?`, `[abc]`, `[!abc]` and, since Zoi 1.40.0, `{a,b}`), or regular expressions, which start with `^` or end with `$`. They are matched against the whole entry (`so:libGL.so.1(LIBGL_1)`), its name with prefix (`so:libGL.so.1`) or its name alone (`libGL.so.1`); excluding a library excludes its symbol versions too:
 
 ```lua
 metadata({

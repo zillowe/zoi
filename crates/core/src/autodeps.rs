@@ -266,14 +266,16 @@ fn normalize_operator(op: &str) -> String {
 /// leave detected capabilities out.
 ///
 /// A pattern starting with `^` or ending with `$` is a regular expression;
-/// any other is a glob (`*`, `?`, `[...]`). A pattern matches a capability
-/// when it matches the whole capability (`so:libGL.so.1(LIBGL_1)`), its key
-/// (`so:libGL.so.1`) or its name (`libGL.so.1`): excluding a library
+/// any other is a glob (`*`, `?`, `[...]`, `{a,b}`). A pattern matches a
+/// capability when it matches the whole capability (`so:libGL.so.1(LIBGL_1)`),
+/// its key (`so:libGL.so.1`) or its name (`libGL.so.1`): excluding a library
 /// excludes its symbol versions too.
 #[derive(Debug, Clone, Default)]
 pub struct DepFilter {
-    /// The compiled patterns.
-    patterns: Vec<regex::Regex>
+    /// The patterns that are regular expressions.
+    regexes: Vec<regex::Regex>,
+    /// The others.
+    globs: globset::GlobSet
 }
 
 impl DepFilter {
@@ -283,25 +285,32 @@ impl DepFilter {
     ///
     /// Returns the first pattern that is not valid, with why.
     pub fn new(patterns: &[String]) -> Result<Self, String> {
-        let mut compiled = Vec::new();
+        let mut regexes = Vec::new();
+        let mut globs = globset::GlobSetBuilder::new();
         for pattern in patterns {
-            let source = if pattern.starts_with('^') || pattern.ends_with('$') {
-                pattern.clone()
-            } else {
-                glob_to_regex(pattern)
+            let invalid = |e: &dyn std::fmt::Display| {
+                format!("invalid pattern '{pattern}': {e}")
             };
-            compiled
-                .push(regex::Regex::new(&source).map_err(|e| {
-                    format!("invalid pattern '{pattern}': {e}")
-                })?);
+            if pattern.starts_with('^') || pattern.ends_with('$') {
+                regexes
+                    .push(regex::Regex::new(pattern).map_err(|e| invalid(&e))?);
+            } else {
+                globs.add(
+                    globset::GlobBuilder::new(pattern)
+                        .backslash_escape(true)
+                        .build()
+                        .map_err(|e| invalid(&e.kind()))?
+                );
+            }
         }
-        Ok(Self { patterns: compiled })
+        let globs = globs.build().map_err(|e| e.to_string())?;
+        Ok(Self { regexes, globs })
     }
 
     /// Whether `capability` is excluded.
     #[must_use]
     pub fn excludes(&self, capability: &str) -> bool {
-        if self.patterns.is_empty() {
+        if self.regexes.is_empty() && self.globs.is_empty() {
             return false;
         }
         let mut forms = vec![capability.to_string()];
@@ -309,40 +318,11 @@ impl DepFilter {
             forms.push(cap.key());
             forms.push(cap.name);
         }
-        self.patterns
-            .iter()
-            .any(|re| forms.iter().any(|form| re.is_match(form)))
+        forms.iter().any(|form| {
+            self.globs.is_match(form)
+                || self.regexes.iter().any(|re| re.is_match(form))
+        })
     }
-}
-
-/// A glob as an anchored regular expression.
-fn glob_to_regex(glob: &str) -> String {
-    let mut out = String::from("^");
-    let mut in_class = false;
-    for c in glob.chars() {
-        match c {
-            '*' if !in_class => out.push_str(".*"),
-            '?' if !in_class => out.push('.'),
-            '[' if !in_class => {
-                in_class = true;
-                out.push('[');
-            }
-            ']' if in_class => {
-                in_class = false;
-                out.push(']');
-            }
-            '!' if in_class && out.ends_with('[') => out.push('^'),
-            c if in_class => {
-                if c == '\\' {
-                    out.push('\\');
-                }
-                out.push(c);
-            }
-            c => out.push_str(&regex::escape(&c.to_string()))
-        }
-    }
-    out.push('$');
-    out
 }
 
 /// What a pkg-config (`.pc`) file declares.
@@ -495,6 +475,24 @@ mod tests {
         assert!(filter.excludes("pkgconfig:x11"));
         assert!(!filter.excludes("so:libGLX.so.0"));
         assert!(DepFilter::new(&["^(".into()]).is_err());
+        assert!(DepFilter::new(&["lib[a".into()]).is_err());
+    }
+
+    #[test]
+    fn globs_cover_whole_names() {
+        let excludes = |pattern: &str, capability: &str| {
+            DepFilter::new(&[pattern.to_string()])
+                .expect("valid")
+                .excludes(capability)
+        };
+        assert!(excludes("lib{foo,bar}.so.?", "so:libbar.so.2"));
+        assert!(!excludes("lib{foo,bar}.so.?", "so:libbaz.so.2"));
+        assert!(excludes("lib[!x]*.so", "so:liba.so"));
+        assert!(!excludes("lib[!x]*.so", "so:libxa.so"));
+        assert!(excludes("so:libGL.so.1(*)", "so:libGL.so.1(LIBGL_1)"));
+        assert!(!excludes("foo", "so:libfoo.so"));
+        // A `*` also covers a `/`.
+        assert!(excludes("cmake*", "pkgconfig:cmake/x"));
     }
 
     #[test]

@@ -1562,7 +1562,7 @@ mod tests {
             "grub-mkstandalone --format=x86_64-efi",
             "--disable-shim-lock",
             "efibootmgr --create",
-            "\\EFI\\parlex\\grubx64.efi"
+            r"\\\\EFI\\\\parlex\\\\grubx64.efi"
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
@@ -1835,7 +1835,7 @@ mod tests {
             "limine bios-install /dev/vdz 1",
             "mount -o subvol=@snapshots,compress=zstd,noatime",
             "etc/zoi/config.yaml (644)",
-            "--run 'echo '\\''hi there'\\'' > /etc/motd'",
+            "--run \"echo 'hi there' > /etc/motd\"",
             "limine-bios.sys",
             "boot/limine/limine.conf"
         ] {

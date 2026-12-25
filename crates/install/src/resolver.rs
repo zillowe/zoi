@@ -1355,23 +1355,6 @@ fn explain_failure(
     message
 }
 
-/// `word` quoted for a POSIX shell when it needs it.
-fn shell_quote(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(
-                    c,
-                    '@' | '/' | '.' | '_' | '-' | ':' | '+' | '=' | ',' | '#'
-                )
-        });
-    if plain {
-        word.to_string()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
-}
-
 /// The command the user ran, as words, when it can be told: this process's
 /// arguments, if it is Zoi and every requested source is one of them.
 /// Otherwise `zoi install` with the sources.
@@ -1405,7 +1388,7 @@ fn original_command(request: &SolveRequest) -> Vec<String> {
 fn command_line(words: &[String]) -> String {
     words
         .iter()
-        .map(|w| shell_quote(w))
+        .map(|w| zoi_core::utils::shell_quote(w))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1587,7 +1570,12 @@ fn fix_command(
     }
     let line = command_line(&words);
     match &relax.unlock {
-        Some(name) => format!("zoi unpin {} && {line}", shell_quote(name)),
+        Some(name) => {
+            format!(
+                "zoi unpin {} && {line}",
+                zoi_core::utils::shell_quote(name)
+            )
+        }
         None => line
     }
 }

@@ -143,6 +143,7 @@ flate2 = { version = "1.1.11", default-features = false, features = [
     "rust_backend",
     "runtime_detection",
 ] }
+globset = { version = "0.4.22", default-features = false }
 git2 = { version = "0.22.0", default-features = false, features = [
     "https",
     "vendored-libgit2",
@@ -219,6 +220,7 @@ zbus = { version = "6.8.0", default-features = false, features = [
 ] }
 async-io = { version = "2.7.0", default-features = false }
 zfvm = { version = "0.1.0", default-features = false }
+shlex = { version = "2.0.1", default-features = false, features = ["std"] }
 spdx = { version = "0.13.8", default-features = false }
 tar = { version = "0.4.47", default-features = false, features = ["xattr"] }
 tempfile = { version = "3.27.0", default-features = false, features = [

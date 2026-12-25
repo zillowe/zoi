@@ -1250,21 +1250,53 @@ pub fn get_linux_distribution_info() -> Option<HashMap<String, String>> {
     if info.is_empty() { None } else { Some(info) }
 }
 
-/// The `KEY=value` pairs of an os-release file, quotes removed.
-fn parse_os_release(contents: &str) -> HashMap<String, String> {
+/// The os-release file of the system under `root`, parsed: its
+/// `/etc/os-release`, else `/usr/lib/os-release`. `None` when it has
+/// neither.
+#[must_use]
+pub fn os_release_in(root: &Path) -> Option<HashMap<String, String>> {
+    ["etc/os-release", "usr/lib/os-release"]
+        .iter()
+        .find_map(|path| fs::read_to_string(root.join(path)).ok())
+        .map(|text| parse_os_release(&text))
+}
+
+/// The `KEY=value` pairs of an os-release file, without the quotes and
+/// backslashes the shell would remove.
+#[must_use]
+pub fn parse_os_release(contents: &str) -> HashMap<String, String> {
     contents
         .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(2, '=');
-            let key = parts.next()?;
-            let value = parts.next()?.trim_matches('"').to_string();
-            if key.is_empty() {
-                None
-            } else {
-                Some((key.to_string(), value))
-            }
-        })
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, value)| (key.to_string(), unquote_os_release(value)))
         .collect()
+}
+
+/// A value of an os-release file, unquoted.
+fn unquote_os_release(value: &str) -> String {
+    let quoted_with = |quote: char| {
+        value
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+    };
+    if let Some(literal) = quoted_with('\'') {
+        return literal.to_string();
+    }
+    let mut out = String::new();
+    let mut chars = quoted_with('"').unwrap_or(value).chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(&next) if c == '\\' && "\"\\$`".contains(next) => {
+                out.push(next);
+                chars.next();
+            }
+            _ => out.push(c)
+        }
+    }
+    out
 }
 
 /// Detects the general family of a Linux distribution (e.g. "debian", "arch",
@@ -2036,6 +2068,26 @@ pub fn available_space(path: &Path) -> std::io::Result<u64> {
     }
 }
 
+/// `word` as a POSIX shell reads it back: quoted when it needs it, for
+/// showing commands to people.
+#[must_use]
+pub fn shell_quote(word: &str) -> String {
+    // `shlex` quotes more than people are used to (`--root=/mnt`). What a
+    // word starts with matters too: `#` is a comment, and zsh expands `=`.
+    let plain = !word.is_empty()
+        && !word.starts_with(['#', '='])
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@+=,%#".contains(c));
+    if plain {
+        return word.to_string();
+    }
+    shlex::Quoter::new()
+        .allow_nul(true)
+        .quote(word)
+        .map_or_else(|_| word.to_string(), std::borrow::Cow::into_owned)
+}
+
 /// Whether changing a package in `scope` needs root through `sudo` or `doas`:
 /// system scope, not already root, and a target this user cannot write. The
 /// target is the sysroot when one is set, otherwise `/`. A `--pure` build's
@@ -2723,6 +2775,39 @@ fn trusted_shell_name(shell_path: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_release_values_are_unquoted_as_the_shell_does() {
+        let fields = parse_os_release(
+            "# comment\nNAME=\"Parlex \
+             Linux\"\nID='parlex'\nVERSION_ID=1.0\nPRETTY_NAME=\"A \\\"B\\\" \
+             \\$5\"\nEMPTY=\n"
+        );
+        let field = |key: &str| fields.get(key).map(String::as_str);
+        assert_eq!(field("NAME"), Some("Parlex Linux"));
+        assert_eq!(field("ID"), Some("parlex"));
+        assert_eq!(field("VERSION_ID"), Some("1.0"));
+        assert_eq!(field("PRETTY_NAME"), Some("A \"B\" $5"));
+        assert_eq!(field("EMPTY"), Some(""));
+        assert_eq!(fields.len(), 5);
+    }
+
+    #[test]
+    fn words_are_quoted_when_a_shell_needs_it() {
+        for plain in ["--root=/mnt", "@core/foo@1.2-3", "a,b%c", "x#dev"] {
+            assert_eq!(shell_quote(plain), plain);
+        }
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("foo@>=2"), "'foo@>=2'");
+        assert_eq!(shell_quote("#zoidberg@foo"), "'#zoidberg@foo'");
+        for word in ["it's", "$HOME `x` \"!\" ^", "a\\b", "~", "=ls"] {
+            assert_eq!(
+                shlex::split(&shell_quote(word)),
+                Some(vec![word.to_string()])
+            );
+        }
+    }
 
     #[test]
     fn free_space_is_known_for_a_path_that_exists() {
