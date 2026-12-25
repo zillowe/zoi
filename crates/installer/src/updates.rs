@@ -49,6 +49,8 @@ fn install(
         zoi,
         &[
             "--yes",
+            "--accept-advisory",
+            "all",
             "--archives",
             &dir.to_string_lossy(),
             "update",

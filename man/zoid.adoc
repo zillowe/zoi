@@ -70,6 +70,9 @@ RemovePackages, UpdatePackages, InstallFiles and UpgradeSystem only report
 nothing. `ONLY_DOWNLOAD` with UpdatePackages or UpgradeSystem prepares an
 offline update (see *Offline updates*); elsewhere it is refused with
 `NOT_SUPPORTED`, because Zoi downloads without installing only for updates.
+Packages with a known security problem that the installed ones do not have
+are refused with `PACKAGE_INSTALL_BLOCKED`, also when an offline update is
+prepared: *zoi* in a terminal asks about them.
 After InstallPackages, UpdatePackages and UpgradeSystem, `RequireRestart`
 (`system`) is emitted for each installed or upgraded package that takes
 effect only after a reboot: a kernel, firmware, microcode, systemd, glibc,

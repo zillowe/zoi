@@ -154,9 +154,63 @@ pub enum Code {
     Permission,
     /// Another Zoi is at work.
     Busy,
+    /// Packages have known security problems nobody accepted.
+    Vulnerable,
     /// Anything else.
     #[serde(other)]
     Failed
+}
+
+/// A file in the way of a package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedFile {
+    /// Its path.
+    pub path: String,
+    /// The packages it belongs to, or the two that both install it. None when
+    /// it belongs to no package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<String>
+}
+
+/// A known security problem of a package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownProblem {
+    /// The advisory's ID.
+    pub id: String,
+    /// The package, as a source without a version.
+    pub package: String,
+    /// The full version that has it.
+    pub version: String,
+    /// `low`, `medium`, `high` or `critical`.
+    pub severity: String,
+    /// What it is.
+    pub summary: String,
+    /// The first version without it, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_in: Option<String>
+}
+
+/// What there is to know about an error besides its message.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Details {
+    /// The files in the way, for [`Code::FileConflict`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<BlockedFile>,
+    /// The security problems nobody accepted, for [`Code::Vulnerable`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<KnownProblem>
+}
+
+impl Details {
+    /// Those of `error` or of what caused it.
+    #[must_use]
+    pub fn of(error: &anyhow::Error) -> Self {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Coded>())
+            .map(|coded| coded.details.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// An error with its [`Code`]. It reads like the error alone.
@@ -164,6 +218,8 @@ pub enum Code {
 struct Coded {
     /// The code.
     code: Code,
+    /// What else there is to know.
+    details: Details,
     /// The error.
     error: anyhow::Error
 }
@@ -185,10 +241,24 @@ impl Code {
     /// message stays the same.
     #[must_use]
     pub fn mark(self, error: anyhow::Error) -> anyhow::Error {
+        self.mark_with(error, Details::default())
+    }
+
+    /// [`Self::mark`], with what else there is to know.
+    #[must_use]
+    pub fn mark_with(
+        self,
+        error: anyhow::Error,
+        details: Details
+    ) -> anyhow::Error {
         if Self::of(&error).is_some() {
             return error;
         }
-        anyhow::Error::new(Coded { code: self, error })
+        anyhow::Error::new(Coded {
+            code: self,
+            details,
+            error
+        })
     }
 
     /// The code of `error` or of what caused it.
@@ -210,12 +280,12 @@ impl Code {
         })
     }
 
-    /// `new`, which tells of `error` in its message only, with the code of
-    /// `error`.
+    /// `new`, which tells of `error` in its message only, with the code and
+    /// the details of `error`.
     #[must_use]
     pub fn keep(error: &anyhow::Error, new: anyhow::Error) -> anyhow::Error {
         match Self::of(error) {
-            Some(code) => code.mark(new),
+            Some(code) => code.mark_with(new, Details::of(error)),
             None => new
         }
     }
@@ -299,7 +369,13 @@ pub enum Event {
         code: Option<Code>,
         /// The same, for people.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<String>
+        message: Option<String>,
+        /// The files in the way, when that is why.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<BlockedFile>,
+        /// The known security problems, when those are why.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        advisories: Vec<KnownProblem>
     },
     /// One this version does not know.
     #[serde(other)]
@@ -363,7 +439,7 @@ struct Reporter {
     /// When bytes were last told.
     told_bytes: Option<Instant>,
     /// Why the first package that failed did.
-    failure: Option<Code>
+    failure: Option<(Code, Details)>
 }
 
 impl Reporter {
@@ -510,7 +586,8 @@ impl Reporter {
     /// may only name what failed.
     fn failed(&mut self, error: &anyhow::Error) {
         if self.failure.is_none() {
-            self.failure = Code::of(error);
+            self.failure =
+                Code::of(error).map(|code| (code, Details::of(error)));
         }
     }
 
@@ -546,12 +623,23 @@ impl Reporter {
             // Something was planned, and nothing had to be done about it.
             self.percent = Some(100);
         }
+        let (code, details) = match error {
+            None => (None, Details::default()),
+            Some(error) => {
+                let (code, details) = Code::of(error)
+                    .map(|code| (code, Details::of(error)))
+                    .or_else(|| self.failure.clone())
+                    .unwrap_or((Code::Failed, Details::default()));
+                (Some(code), details)
+            }
+        };
         self.write(Event::End {
             ok: error.is_none(),
             changed: self.changed,
-            code: error
-                .map(|e| Code::of(e).or(self.failure).unwrap_or(Code::Failed)),
-            message: error.map(|e| format!("{e:#}"))
+            code,
+            message: error.map(|e| format!("{e:#}")),
+            files: details.files,
+            advisories: details.advisories
         });
     }
 }
@@ -917,13 +1005,37 @@ mod tests {
                     ok: false,
                     changed: Changed::Undone,
                     code: Some(Code::NoSpace),
-                    message: Some("full".to_string())
+                    message: Some("full".to_string()),
+                    files: Vec::new(),
+                    advisories: Vec::new()
                 },
                 None
             ),
             concat!(
                 r#"{"event":"end","ok":false,"changed":"undone","#,
                 r#""code":"no-space","message":"full"}"#
+            )
+        );
+        let blocked = |path: &str, owners: &[&str]| BlockedFile {
+            path: path.to_string(),
+            owners: owners.iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            line(
+                Event::End {
+                    ok: false,
+                    changed: Changed::No,
+                    code: Some(Code::FileConflict),
+                    message: None,
+                    files: vec![blocked("/a", &["b", "c"]), blocked("/d", &[])],
+                    advisories: Vec::new()
+                },
+                None
+            ),
+            concat!(
+                r#"{"event":"end","ok":false,"changed":"no","#,
+                r#""code":"file-conflict","files":["#,
+                r#"{"path":"/a","owners":["b","c"]},{"path":"/d"}]}"#
             )
         );
     }
@@ -1026,9 +1138,39 @@ mod tests {
                 ok: false,
                 changed: Changed::Undone,
                 code: Some(Code::Verification),
-                message: Some("Installation failed for: a".to_string())
+                message: Some("Installation failed for: a".to_string()),
+                files: Vec::new(),
+                advisories: Vec::new()
             })
         );
+    }
+
+    #[test]
+    fn the_details_of_an_error_are_told_at_the_end() {
+        let details = Details {
+            files: vec![BlockedFile {
+                path: "/usr/bin/a".to_string(),
+                owners: Vec::new()
+            }],
+            advisories: Vec::new()
+        };
+        let error =
+            Code::FileConflict.mark_with(anyhow!("a file"), details.clone());
+        assert_eq!(Details::of(&error), details);
+        let retold = Code::keep(&error, anyhow!("Update failed"));
+        assert_eq!(Details::of(&retold.context("again")), details);
+
+        // Also when the command ends with an error that only names what
+        // failed.
+        let (mut reporter, mut file) = reporter();
+        reporter.package("a", "1-1", State::Failed, Some(&error));
+        reporter.end(Some(&anyhow!("Installation failed for: a")));
+        let lines = lines(&mut file);
+        assert!(matches!(
+            lines.last().map(|line| &line.event),
+            Some(Event::End { code: Some(Code::FileConflict), files, .. })
+                if *files == details.files
+        ));
     }
 
     #[test]

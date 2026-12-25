@@ -4,6 +4,7 @@
 //! pre-compiled JSON index instead of full registry checkouts.
 
 use std::collections::HashMap;
+use std::io::IsTerminal as _;
 
 use anyhow::{Result, anyhow};
 use colored::Colorize;
@@ -142,12 +143,14 @@ pub fn get_package_lua_url(repo: &str, name: &str) -> String {
 
 /// Scans the package metadata for known security advisories.
 ///
-/// Returns `true` if the package is safe to install, or if the user
-/// explicitly chooses to bypass a security warning.
+/// Returns `true` if the package is safe to install, or if the user agrees to
+/// its known problems: at the question, or with `--accept-advisory` (see
+/// [`zoi_core::advisories`]).
 ///
 /// # Errors
 ///
-/// Returns an error if the user confirmation fails.
+/// Returns an error if the problems were not accepted and nobody can be
+/// asked.
 pub fn check_vulnerabilities(
     pkg_name: &str,
     pkg_index: &MiniPackageIndex,
@@ -184,7 +187,7 @@ pub fn check_vulnerabilities(
     }
 
     println!("\n{}", "SECURITY WARNING".red().bold());
-    for vuln in affected {
+    for vuln in &affected {
         println!(
             "Package {} v{} is known to be vulnerable:",
             pkg_name.cyan().bold(),
@@ -202,6 +205,21 @@ pub fn check_vulnerabilities(
         println!();
     }
 
+    affected.retain(|vuln| !zoi_core::advisories::accepts(&vuln.id));
+    if affected.is_empty() {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        let options: Vec<String> = affected
+            .iter()
+            .map(|vuln| format!("--accept-advisory {}", vuln.id))
+            .collect();
+        return Err(zoi_core::progress::Code::Vulnerable.mark(anyhow!(
+            "{pkg_name} has known security problems, which --yes does not \
+             accept. Accept them with {}.",
+            options.join(" ")
+        )));
+    }
     Ok(zoi_core::utils::ask_for_confirmation(
         "Do you want to continue with the installation anyway?",
         false

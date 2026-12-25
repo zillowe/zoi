@@ -234,3 +234,91 @@ fn audit_reports_a_vulnerable_installed_package() {
     zoi::pkg::local::write_manifest(&installed_tool("1.0")).expect("install");
     assert!(audit().expect("audit"));
 }
+
+/// `--yes` answers other questions, not this one.
+#[test]
+fn yes_does_not_accept_a_vulnerable_package() {
+    use zoi::pkg::install::preflight::check_builds_for_vulnerabilities;
+    use zoi_core::advisories::set_accepted;
+    use zoi_core::progress::{Code, Details};
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempdir().expect("temp dir");
+    ctx.set_env_var("ZOI_DB_DIR", dir.path());
+    ctx.set_env_var("HOME", dir.path());
+    common::TestContextGuard::set_sysroot(dir.path().to_path_buf());
+    let conn = db::open_connection("test-reg").expect("database");
+    db::update_advisory(&conn, &tool_advisory("<2.0"), "core", "test-reg")
+        .expect("advisory");
+    let check = |new: &str, installed: &[types::InstallManifest]| {
+        let new = installed_tool(new);
+        check_builds_for_vulnerabilities(&[(&new).into()], installed, true)
+    };
+
+    check("2.0", &[]).expect("it is not affected");
+    let error = check("1.0", &[]).expect_err("nobody accepted it");
+    assert_eq!(Code::of(&error), Some(Code::Vulnerable));
+    let told = Details::of(&error).advisories;
+    let problem = told.first().expect("the advisory");
+    assert_eq!(problem.id, "ZSA-2026-D0009");
+    assert_eq!(problem.version, "1.0-1");
+    assert_eq!(problem.severity, "high");
+    let error = error.to_string();
+    assert!(
+        error.contains("--accept-advisory ZSA-2026-D0009"),
+        "{error}"
+    );
+
+    // Refusing an update would leave the problem there.
+    check("1.1", &[installed_tool("1.0")]).expect("no worse than before");
+    check("1.1", &[installed_tool("2.0")]).expect_err("worse than before");
+    let mut elsewhere = installed_tool("1.0");
+    elsewhere.scope = types::Scope::System;
+    check("1.1", &[elsewhere]).expect_err("that is another copy");
+
+    set_accepted(&["ZSA-2026-D0008".to_string()]);
+    check("1.0", &[]).expect_err("another one was accepted");
+    set_accepted(&["ZSA-2026-D0009".to_string()]);
+    check("1.0", &[]).expect("it was accepted");
+
+    // Nothing is, against the policy.
+    let config = zoi_core::utils::get_system_config_dir();
+    std::fs::create_dir_all(&config).expect("a directory");
+    std::fs::write(
+        config.join("config.yaml"),
+        "policy:\n  advisory_enforcement_unoverridable: true\n"
+    )
+    .expect("a policy");
+    zoi_core::utils::invalidate_run_caches();
+    let error = check("1.0", &[]).expect_err("the policy forbids it");
+    assert!(error.to_string().contains("policy"), "{error}");
+}
+
+/// An older build can have problems the installed one has not.
+#[test]
+fn a_rollback_to_a_vulnerable_build_is_refused() {
+    use zoi_core::progress::Code;
+
+    let mut ctx = common::TestContextGuard::acquire();
+    let dir = tempdir().expect("temp dir");
+    ctx.set_env_var("ZOI_DB_DIR", dir.path().join("db"));
+    ctx.set_env_var("HOME", dir.path());
+    ctx.set_env_var("XDG_DATA_HOME", dir.path().join("data"));
+    common::TestContextGuard::set_sysroot(dir.path().to_path_buf());
+    let conn = db::open_connection("test-reg").expect("database");
+    db::update_advisory(&conn, &tool_advisory("<2.0"), "core", "test-reg")
+        .expect("advisory");
+    for version in ["1.0", "2.0"] {
+        zoi::pkg::local::write_manifest(&installed_tool(version))
+            .expect("install");
+    }
+
+    let error = zoi::cmd::rollback::run("tool", None, true, None)
+        .expect_err("nobody accepted it");
+    assert_eq!(Code::of(&error), Some(Code::Vulnerable), "{error:#}");
+    let installed =
+        zoi::pkg::local::get_installed_packages().expect("installed");
+    let versions: Vec<&str> =
+        installed.iter().map(|m| m.version.as_str()).collect();
+    assert_eq!(versions, ["2.0"], "nothing was changed");
+}

@@ -694,6 +694,7 @@ through `zoid`'s PackageKit interface:
    `/var/lib/PackageKit/prepared-update`). The registries are copied to
    `/var/lib/zoi/offline-registries` first, and the updates resolved with the
    copy.
+   An update with a known security problem that the installed version does not have, or one that breaks installed packages, is refused here, where somebody can read why. `sudo zoi update --all` in a terminal asks about it.
 2. **Trigger.** "Restart & Update" calls `org.freedesktop.PackageKit.Offline`'s
    `Trigger("reboot")` (or `"power-off"`), which creates the `/system-update`
    link and reboots.

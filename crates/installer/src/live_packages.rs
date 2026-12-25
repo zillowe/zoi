@@ -51,7 +51,7 @@ pub fn add_feature(
         .iter()
         .map(|p| pinned(p, &installed))
         .collect();
-    let mut args = vec!["install", "--yes"];
+    let mut args = vec!["install", "--yes", "--accept-advisory", "all"];
     if let Some(dir) = offline {
         args.extend(["--archives", dir]);
     }

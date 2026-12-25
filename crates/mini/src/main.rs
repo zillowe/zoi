@@ -30,7 +30,17 @@ struct MiniCli {
         help = "Automatically answer yes to all prompts",
         global = true
     )]
-    yes: bool
+    yes: bool,
+
+    /// Install packages with this known security problem (or `all`).
+    #[arg(
+        long = "accept-advisory",
+        value_name = "ID",
+        help = "Install packages with this known security problem (or 'all'), \
+                which --yes does not agree to",
+        global = true
+    )]
+    accept_advisories: Vec<String>
 }
 
 /// Supported subcommands for Zoi Mini.
@@ -92,6 +102,7 @@ fn main() {
     }
 
     let cli = MiniCli::parse();
+    zoi_core::advisories::set_accepted(&cli.accept_advisories);
     // SAFETY: We are setting this variable at the very start of main, before
     // any background threads are spawned, which is safe on Unix-like
     // systems.

@@ -59,21 +59,37 @@ pub fn run(
 ///
 /// # Errors
 ///
-/// Returns an error if the rollback or one of those steps fails.
+/// Returns an error if the rollback or one of those steps fails, or if that
+/// build has known security problems nobody accepts (`yes` does not).
 pub(crate) fn run_installed(
     chosen: &pkg::types::InstallManifest,
     version: Option<&str>,
     yes: bool,
     plugin_manager: Option<&crate::pkg::plugin::PluginManager>
 ) -> Result<()> {
+    let target = match version {
+        Some(version) => crate::cmd::downgrade::stored_build(chosen, version),
+        None => pkg::rollback::previous_build(chosen)?
+    };
+    let from_archive = target
+        .as_ref()
+        .filter(|_| version.is_none())
+        .and_then(crate::cmd::downgrade::why_not_from_store);
+    // Installing it again makes this check itself.
+    if from_archive.is_none()
+        && let Some(target) = &target
+    {
+        pkg::install::preflight::check_builds_for_vulnerabilities(
+            &[target.into()],
+            std::slice::from_ref(chosen),
+            yes
+        )?;
+    }
     if let Some(pm) = plugin_manager {
         pm.set_context(chosen.scope)?;
         pm.trigger_hook("on_rollback", None)?;
     }
-    if version.is_none()
-        && let Some(previous) = pkg::rollback::previous_build(chosen)?
-        && let Some(why) = crate::cmd::downgrade::why_not_from_store(&previous)
-    {
+    if let (Some(previous), Some(why)) = (target, from_archive) {
         println!(
             "Installing {} {} from its archive: {why}.",
             previous.name,

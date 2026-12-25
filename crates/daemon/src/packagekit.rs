@@ -347,6 +347,8 @@ mod error_code {
     pub(super) const NO_PACKAGES_TO_UPDATE: u32 = 27;
     /// The package file is invalid.
     pub(super) const INVALID_PACKAGE_FILE: u32 = 38;
+    /// `PK_ERROR_ENUM_PACKAGE_INSTALL_BLOCKED`.
+    pub(super) const PACKAGE_INSTALL_BLOCKED: u32 = 39;
     /// No space is left on the device.
     pub(super) const NO_SPACE_ON_DEVICE: u32 = 46;
     /// The caller is not authorized to perform the action.
@@ -1972,6 +1974,7 @@ fn failure_code(code: Code) -> Option<u32> {
         Code::NoSpace => error_code::NO_SPACE_ON_DEVICE,
         Code::Permission => error_code::NOT_AUTHORIZED,
         Code::Busy => error_code::CANNOT_GET_LOCK,
+        Code::Vulnerable => error_code::PACKAGE_INSTALL_BLOCKED,
         Code::Failed => return None
     })
 }

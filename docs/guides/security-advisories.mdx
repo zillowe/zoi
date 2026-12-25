@@ -54,7 +54,17 @@ When you attempt to install or upgrade a package to a version known to be vulner
 >
 > **Do you want to continue anyway? \[y/N]**
 
-You must explicitly confirm with `y` to proceed with the installation of a vulnerable package.
+You must explicitly confirm with `y` to proceed with the installation of a vulnerable package. Since Zoi 1.40.0, `zoi rollback` and `zoi downgrade` ask too when the older build is a vulnerable one.
+
+Nothing answers this question for you. With `--yes`, or without a terminal to ask on, the command fails before anything is changed and names the packages and the IDs of the advisories (since Zoi 1.40.0). Accept the ones you have read about with `--accept-advisory`, once for each:
+
+```sh
+zoi install --yes nodejs --accept-advisory ZSA-2026-D0042
+```
+
+`--accept-advisory all` accepts every advisory, also those you have not read about.
+
+An advisory that the installed version has too is shown when you update, but not asked about: refusing the update would leave the problem there.
 
 ## Reporting a Vulnerability
 

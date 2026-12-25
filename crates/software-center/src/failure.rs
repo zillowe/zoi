@@ -208,6 +208,10 @@ impl Failure {
             Code::Busy => {
                 "Zoi is already doing something else, here or in a terminal."
             }
+            Code::Vulnerable => {
+                "This has known security problems, and the rules of this \
+                 computer do not allow that."
+            }
             Code::Cancelled | Code::Failed => return None
         })
     }
@@ -304,7 +308,7 @@ impl Failure {
                 vec![Step::Again, Step::Offline]
             }
             // Fetched again, the lists can be right.
-            Some(Code::Verification | Code::NotFound)
+            Some(Code::Verification | Code::NotFound | Code::Vulnerable)
                 if !matches!(tried.action, Action::Refresh { .. }) =>
             {
                 vec![Step::Refresh]
@@ -319,6 +323,7 @@ impl Failure {
                 | Code::NotFound
                 | Code::Permission
                 | Code::Busy
+                | Code::Vulnerable
             ) => vec![Step::Again],
             Some(Code::Dependencies | Code::Conflict) => {
                 vec![match around.in_the_way.clone() {

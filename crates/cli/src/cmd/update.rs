@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::IsTerminal as _;
 use std::sync::Mutex;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -1636,24 +1637,10 @@ fn run_update_single_logic(
     // A new build that drops a library installed packages need breaks
     // them; name them before anything changes.
     let breaks = install::abi_check::planned_breaks(&graph);
-    if !breaks.is_empty() {
-        eprintln!(
-            "{} Updating {package_name} breaks installed packages:\n{}",
-            "Warning:".yellow().bold(),
-            install::abi_check::describe(&breaks).trim_end()
-        );
-        if !dry_run && !yes && !plan_json {
-            let proceed = dialoguer::Confirm::new()
-                .with_prompt("Update anyway?")
-                .default(false)
-                .interact()
-                .unwrap_or(false);
-            if !proceed {
-                return Err(anyhow!(
-                    "Update aborted: it would break installed packages."
-                ));
-            }
-        }
+    if dry_run && !breaks.is_empty() {
+        eprintln!("{}", broken_warning(&breaks));
+    } else {
+        agree_to_broken(&breaks, yes)?;
     }
 
     if !dry_run {
@@ -2262,6 +2249,56 @@ impl UpdateCandidate {
     }
 }
 
+/// Set by `zoi update --allow-broken` (see [`set_allow_broken`]).
+static ALLOW_BROKEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Lets `zoi update` go on when it breaks installed packages, without asking.
+pub fn set_allow_broken(allow: bool) {
+    ALLOW_BROKEN.store(allow, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The warning about the installed packages an update breaks, in `breaks`.
+fn broken_warning(breaks: &[install::abi_check::PlannedBreak]) -> String {
+    format!(
+        "{} The update breaks installed packages:\n{}",
+        "Warning:".yellow().bold(),
+        install::abi_check::describe(breaks).trim_end()
+    )
+}
+
+/// Asks whether to update although that breaks the installed packages in
+/// `breaks`, if there are any. `yes` does not answer that, only
+/// `--allow-broken` does (see [`set_allow_broken`]).
+///
+/// # Errors
+///
+/// Returns an error if the user declines or cannot be asked.
+fn agree_to_broken(
+    breaks: &[install::abi_check::PlannedBreak],
+    yes: bool
+) -> Result<()> {
+    if breaks.is_empty() {
+        return Ok(());
+    }
+    let allowed = ALLOW_BROKEN.load(std::sync::atomic::Ordering::Relaxed);
+    if !allowed && (yes || !std::io::stdin().is_terminal()) {
+        return Err(Code::Dependencies.mark(anyhow!(
+            "The update would break installed packages, which --yes does not \
+             agree to:\n{}\nRun this in a terminal without --yes to be asked, \
+             or allow it with --allow-broken.",
+            install::abi_check::describe(breaks).trim_end()
+        )));
+    }
+    eprintln!("{}", broken_warning(breaks));
+    if allowed || crate::utils::ask_for_confirmation("Update anyway?", false) {
+        return Ok(());
+    }
+    Err(Code::Dependencies.mark(anyhow!(
+        "Update aborted: it would break installed packages."
+    )))
+}
+
 /// Set by `zoi update --download-only` (see [`set_download_only`]).
 static DOWNLOAD_ONLY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -2486,6 +2523,9 @@ fn run_update_all_logic(
     if let Some(approved) = &approved {
         candidates.retain(|c| approved.contains(&c.source));
     }
+    // Only which packages to update was approved: what a check asks about
+    // was not known then.
+    let unasked = yes;
     let yes = yes || approved.is_some();
     let interactive = interactive && approved.is_none();
 
@@ -2705,7 +2745,7 @@ fn run_update_all_logic(
     }
 
     if download_only() {
-        return download_upgrades(resolved.groups);
+        return download_upgrades(resolved.groups, yes);
     }
 
     if !crate::utils::confirm_command(
@@ -2757,7 +2797,7 @@ fn run_update_all_logic(
         return apply_upgrades(rest.groups, yes, skipped, false);
     }
     // The run before the update of Zoi itself took the snapshot of `/`.
-    apply_upgrades(resolved.groups, yes, skipped, approved.is_none())
+    apply_upgrades(resolved.groups, unasked, skipped, approved.is_none())
 }
 
 /// The installed packages `zoi update --all` does not update.
@@ -3050,7 +3090,14 @@ fn download_archives(update: &ResolvedUpdate) -> Result<(usize, Vec<String>)> {
 ///
 /// Returns an error if there is not enough disk space, or an archive cannot
 /// be downloaded or verified.
-fn download_upgrades(mut groups: Vec<UpgradeGroup>) -> Result<()> {
+fn download_upgrades(mut groups: Vec<UpgradeGroup>, yes: bool) -> Result<()> {
+    // Nobody is there to ask when they are installed (an offline update), so
+    // what that would refuse is refused while somebody is.
+    if yes {
+        let all = all_nodes(&groups);
+        install::preflight::check_for_vulnerabilities(&all, yes)?;
+        agree_to_broken(&install::abi_check::planned_breaks(&all), yes)?;
+    }
     for group in &mut groups {
         group.plan_installs()?;
     }
@@ -3398,6 +3445,18 @@ fn resolve_upgrades(
     Ok(resolved)
 }
 
+/// Everything `groups` install, only to look at and never to install from: a
+/// package two updates need is in it twice, once for each.
+fn all_nodes(groups: &[UpgradeGroup]) -> install::resolver::DependencyGraph {
+    let mut all = install::resolver::DependencyGraph::new();
+    for (index, group) in groups.iter().enumerate() {
+        for (id, node) in &group.update.graph.nodes {
+            all.nodes.insert(format!("{index}/{id}"), node.clone());
+        }
+    }
+    all
+}
+
 /// Makes the checks of an install over everything `groups` install:
 /// conflicts (among the updates too), the policy, scopes, advisories, files
 /// of other packages, libraries installed packages still need, and the disk
@@ -3435,29 +3494,11 @@ fn check_upgrades(
     install::preflight::check_upgrade_conflicts(&graphs, yes, m)
         .map_err(|e| Code::Conflict.mark(e))?;
 
-    // Only looked at, never installed from: a package two updates need is
-    // in it twice, once for each.
-    let mut all = install::resolver::DependencyGraph::new();
-    for (index, group) in groups.iter().enumerate() {
-        for (id, node) in &group.update.graph.nodes {
-            all.nodes.insert(format!("{index}/{id}"), node.clone());
-        }
-    }
+    let all = all_nodes(groups);
     install::preflight::check_refusals(&all)?;
     install::preflight::check_for_vulnerabilities(&all, yes)?;
     let breaks = install::abi_check::planned_breaks(&all);
-    if !breaks.is_empty() {
-        eprintln!(
-            "{} The update breaks installed packages:\n{}",
-            "Warning:".yellow().bold(),
-            install::abi_check::describe(&breaks).trim_end()
-        );
-        if !crate::utils::ask_for_confirmation("Update anyway?", yes) {
-            return Err(anyhow!(
-                "Update aborted: it would break installed packages."
-            ));
-        }
-    }
+    agree_to_broken(&breaks, yes)?;
     println!("{} Checking available disk space...", "::".bold().blue());
     check_space(groups.iter().map(|group| &group.update))
 }

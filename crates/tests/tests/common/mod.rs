@@ -205,6 +205,7 @@ impl Drop for TestContextGuard {
         offline::set_offline(self.previous_offline);
         pkgdir::set_pkg_dirs(self.previous_pkg_dirs.clone());
         let _ = zoi_core::overwrite::set_patterns(&[]);
+        zoi_core::advisories::set_accepted(&[]);
         zoi_core::pgp::set_pgp_dir_override(None);
     }
 }

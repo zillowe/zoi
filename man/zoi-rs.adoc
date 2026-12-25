@@ -119,7 +119,8 @@ _build_type_)::
   Configure source installation: *repo* (git spec), *force*,
   *all_optional*, *yes*, *scope_override*, *save* (write to zoi.lua),
   *build_type*, *dry_run* (plan only), *build* (force a source build),
-  and *frozen* (enforce zoi.lock).
+  and *frozen* (enforce zoi.lock). *yes* does not accept known security
+  problems: *advisories::set_accepted* does, by ID.
 
 *PackageInstallOptions*::
   Configure local archive installation: *scope_override* (default User),

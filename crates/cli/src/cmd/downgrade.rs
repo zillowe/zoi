@@ -394,7 +394,7 @@ Initiating install for {}...",
 
 /// The build `version` (a full version) of the package `installed` that is
 /// kept in the store, if any.
-fn stored_build(
+pub(crate) fn stored_build(
     installed: &types::InstallManifest,
     version: &str
 ) -> Option<types::InstallManifest> {

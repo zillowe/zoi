@@ -214,7 +214,7 @@ Zoi is packed with features designed to make package management and environment 
 
 - **Library Support:** Use `zoi` as a Rust library in your own applications to programmatically manage packages. The `zoi-rs` crate is available on [crates.io](https://crates.io/crates/zoi-rs), [learn more](/docs/zds/zoi/lib).
 
-- **Zoi Mini (Lightweight Service):** A minimal version of Zoi that operates without a local database, resolving package metadata and vulnerabilities on the fly from the Zoidberg registry. Perfect for one-liner installations via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list` commands with aliases (`i`, `up`, `un`, `ls`), and `-y`/`--yes` to answer prompts (such as the one for a known vulnerability) with yes. Packages go to the user scope. See `zoi-mini(1)`. `update` compares the installed build with the registry's and, when the registry has a newer one, reinstalls the package at it; otherwise it reports that the package is up to date.
+- **Zoi Mini (Lightweight Service):** A minimal version of Zoi that operates without a local database, resolving package metadata and vulnerabilities on the fly from the Zoidberg registry. Perfect for one-liner installations via `zm.sh` or `zm.ps1`. Supports `install`, `update`, `uninstall`, and `list` commands with aliases (`i`, `up`, `un`, `ls`), and `-y`/`--yes` to answer prompts with yes, except the one for a known vulnerability: `--accept-advisory <ID>` does that. Packages go to the user scope. See `zoi-mini(1)`. `update` compares the installed build with the registry's and, when the registry has a newer one, reinstalls the package at it; otherwise it reports that the package is up to date.
 
 ## Command Reference
 
@@ -224,12 +224,13 @@ This section provides a detailed reference for all of Zoi's commands.
 
 These options can be used with any command:
 
-- `-y`, `--yes`: Automatically answer "yes" to all confirmation prompts, except those about overwriting files and about packages that conflict (see [File conflicts](#file-conflicts) and [Package conflicts](#package-conflicts)).
+- `-y`, `--yes`: Automatically answer "yes" to all confirmation prompts, except those about overwriting files, about packages that conflict, about known security problems and about an update that breaks installed packages (see [File conflicts](#file-conflicts), [Package conflicts](#package-conflicts), `--accept-advisory` below and `--allow-broken` of [`zoi update`](#zoi-update-packages)).
 - `-v`, `--version`: Print detailed version information.
 - `--root <DIR>`: Operate on a different root directory (sysroot).
 - `--offline`: Do not attempt to connect to the network.
 - `--pkg-dir <DIR>`: Additional directory to search for `.zpa` archives.
 - `--overwrite <GLOB>`: Let packages overwrite files matching this pattern that belong to another package or to none, without asking (since Zoi 1.40.0). Repeatable. The pattern is matched against the whole path inside the root, with or without its leading `/`, and `*` also matches `/`: `--overwrite '/usr/share/man/*'`, or `--overwrite '*'` for everything. See [File conflicts](#file-conflicts).
+- `--accept-advisory <ID>`: Install packages with this known security problem without asking (since Zoi 1.40.0). Repeatable; `all` accepts every one. `-y` does not: without this option the command fails before anything is changed, and names the packages and the IDs. It never overrides a policy that [blocks vulnerable packages](/docs/zds/zoi/guides/security-policy#security-advisory-enforcement). See [Security advisories](/docs/zds/zoi/guides/security-advisories#security-warnings-during-installation).
 - `--archives <DIR>`: Install offline from an [offline package set](/docs/zds/zoi/zoios#offline-installation) (or a folder of `.zpa` archives): implies `--offline`, uses the set's verified registries as the package database, and lists every missing package before installing anything.
 - `--progress-fd <FD>`: Write what the command does as JSON lines to this open file descriptor, for programs that run Zoi. See [Progress for other programs](#progress-for-other-programs). Linux and macOS only (since Zoi 1.40.0).
 
@@ -244,17 +245,22 @@ Read the lines as they come: a full pipe makes Zoi wait. When nobody reads them 
 
 Every line has an `event`. Any line can have a `percent` (0 to 100, for the whole transaction), once that is known. Ignore events, fields and values you do not know: `format` only goes up when an older reader would misread the lines.
 
-| Event      | Fields                                                                                                                                                                                     |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `start`    | `format` (`1`) and `zoi`, its version. The first line. It comes again when `zoi update --all` has updated Zoi itself and goes on with the new one.                                         |
-| `phase`    | `phase`: `sync`, `resolve`, `download`, `verify`, `change` (packages are installed or removed), `undo` or `finish` (hooks and boot files). `cancel`: see below.                            |
-| `plan`     | `packages`, how many change, and `bytes`, the size of their archives.                                                                                                                      |
-| `package`  | `package` (`#zoidberg@main/gcc:libs`), `version` and `state`: `download` (or built), `ready`, `install`, `remove`, `done` or `failed`. A failed one has a `code` and a `message`.          |
-| `registry` | `registry` (its handle, or its URL while that is not known) and `state`: `download`, `done` or `failed`. A failed one has a `code` and a `message`.                                        |
-| `bytes`    | `done` and `total` (left out when it is not known) of the download for a `package` or `registry`. At most about ten a second. `done` can go down, when a download starts over.             |
-| `end`      | `ok`; `changed`: `no`, `undone` (packages changed and were put back) or `yes`. When it is not `ok`, a `code` and a `message`. The last line.                                               |
+| Event      | Fields                                                                                                                                                                                |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `start`    | `format` (`1`) and `zoi`, its version. The first line. It comes again when `zoi update --all` has updated Zoi itself and goes on with the new one.                                    |
+| `phase`    | `phase`: `sync`, `resolve`, `download`, `verify`, `change` (packages are installed or removed), `undo` or `finish` (hooks and boot files). `cancel`: see below.                       |
+| `plan`     | `packages`, how many change, and `bytes`, the size of their archives.                                                                                                                 |
+| `package`  | `package` (`#zoidberg@main/gcc:libs`), `version` and `state`: `download` (or built), `ready`, `install`, `remove`, `done` or `failed`. A failed one has a `code` and a `message`.     |
+| `registry` | `registry` (its handle, or its URL while that is not known) and `state`: `download`, `done` or `failed`. A failed one has a `code` and a `message`.                                   |
+| `bytes`    | `done` and `total` (left out when it is not known) of the download for a `package` or `registry`. At most about ten a second. `done` can go down, when a download starts over.        |
+| `end`      | `ok`; `changed`: `no`, `undone` (packages changed and were put back) or `yes`. When it is not `ok`, a `code` and a `message`, and `files` or `advisories` (see below). The last line. |
 
-`code` is one of `cancelled`, `offline`, `download`, `not-published`, `verification` (a checksum, a signature, or a registry state that is refused), `not-found`, `not-installed`, `dependencies`, `conflict`, `file-conflict`, `no-space`, `permission`, `busy` (another Zoi is at work) and `failed` (anything else). `message` is for people.
+`code` is one of `cancelled`, `offline`, `download`, `not-published`, `verification` (a checksum, a signature, or a registry state that is refused), `not-found`, `not-installed`, `dependencies`, `conflict`, `file-conflict`, `no-space`, `permission`, `busy` (another Zoi is at work), `vulnerable` (known security problems nobody accepted) and `failed` (anything else). `message` is for people.
+
+The `end` line says more about two of them:
+
+- `file-conflict`: `files`, the files in the way, each with its `path` and its `owners` (the packages it belongs to, or the two that both install it; left out when it belongs to none). `--overwrite` lets them be replaced.
+- `vulnerable`: `advisories`, each with its `id`, the `package`, its `version`, the `severity` (`low`, `medium`, `high` or `critical`), a `summary` and `fixed_in` (left out when there is no fixed version). `--accept-advisory` accepts them.
 
 `cancel` says what `SIGINT` or `SIGTERM` does from then on:
 
@@ -395,6 +401,8 @@ Install an older version of an installed package. Without a version, choose one 
 - `<package>`: The name of the package to downgrade.
 - `[version]`: The version to install, without a question which one: `1.2.0` (its newest build kept here), `1.2.0-2` (that build) or a channel. A version that is not kept here is asked of the registry. A version that is not older than the installed one is an error. Without a terminal, or with `-y`, a version is required.
 - `--scope <user|system|project>`: The scope of the installed package, when it is in several (since Zoi 1.40.0).
+
+An older build can have known security problems that the installed one has not: Zoi asks before it goes back to such a build, as before an install (since Zoi 1.40.0).
 
 The package keeps its install reason. `zoi update` upgrades it again unless you pin it (`zoi pin`).
 
@@ -944,6 +952,8 @@ Rollback a package to the previously installed version.
 
 If multiple installed packages match the same name (including the same package in the user and system scopes), Zoi will prompt you to choose the exact installed package, and rolls back that one in its own scope. For non-interactive use, pass `--scope`, or an explicit source such as `#handle@repo/name[:sub]@version`.
 
+An older build can have known security problems that the installed one has not: Zoi asks before it goes back to such a build, as before an install (since Zoi 1.40.0).
+
 The previous version is activated from the package store. If it installed files outside the store (as system packages do), or some of its files or a package it needs are missing, Zoi installs it again from its archive, since 1.40.0: from the archive cache, also offline, or from its registry. The same goes for a system package when you are not root. A package you built from source has no archive in the cache; build that version again.
 
 Configuration files the package keeps across upgrades (its `backup` files) are carried back too: what the removed version saved is restored into the version rolled back to. The rollback is recorded as a transaction (and in `zoi history`), so `zoi transaction undo` returns to the version rolled back from.
@@ -1301,6 +1311,7 @@ When using `--all`, Zoi also prints explicit pinned/skipped summaries and adviso
 - `--all`: Update all installed packages.
 - `--scope <user|system|project>`: Only update packages installed in this scope.
 - `--interactive`: Interactively choose a subset of upgrade candidates (requires `--all`).
+- `--allow-broken`: Update although that breaks installed packages, because a library they were linked against is gone, without asking (since Zoi 1.40.0). `-y` does not agree to that: the command fails and names them, before anything is changed.
 - `--explain`: Explain why each package is selected or skipped.
 - `-v`, `--verbose`: Show additional update details.
 - `--plan-json`: Emit machine-readable update plan JSON (requires `--dry-run`). For several named packages it is one document with their plans in `plans`. `new_dependencies` lists the packages that would be installed anew. With `--all`, `packages` lists the updates and `held_back` those that do not fit them; when the updates cannot be resolved, `error` says why (otherwise it is `null`).

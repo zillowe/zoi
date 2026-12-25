@@ -19,7 +19,7 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::{Result, anyhow};
 use colored::Colorize;
 use rayon::prelude::*;
-use zoi_core::progress::Code;
+use zoi_core::progress::{BlockedFile, Code, Details};
 use zoi_core::{hash, types, utils};
 use zoi_db as db;
 use zoi_resolver::local;
@@ -286,7 +286,7 @@ fn find_agreed<'a>(
     }
     if !conflicts.is_empty() {
         if yes {
-            return Err(Code::FileConflict.mark(refusal(conflicts)));
+            return Err(refusal(conflicts));
         }
         println!("\n{}", "File Conflict Detected:".red().bold());
         println!(
@@ -301,9 +301,10 @@ fn find_agreed<'a>(
              listed above may stop working correctly.",
             false
         ) {
-            return Err(Code::FileConflict.mark(anyhow!(
-                "Installation aborted by user due to file conflicts."
-            )));
+            return Err(Code::FileConflict.mark_with(
+                anyhow!("Installation aborted by user due to file conflicts."),
+                details(&conflicts)
+            ));
         }
     }
     Ok(incoming)
@@ -488,22 +489,38 @@ fn describe(path: &Path, owners: &[String]) -> String {
     }
 }
 
+/// The files in the way, for programs.
+fn details(files: &BTreeMap<PathBuf, Vec<String>>) -> Details {
+    Details {
+        files: files
+            .iter()
+            .map(|(path, owners)| BlockedFile {
+                path: path.to_string_lossy().into_owned(),
+                owners: owners.clone()
+            })
+            .collect(),
+        ..Details::default()
+    }
+}
+
 /// The error for files that may not be overwritten, each with its owners
 /// (none for a file that belongs to no package).
 pub(crate) fn refusal(
     files: impl IntoIterator<Item = (PathBuf, Vec<String>)>
 ) -> anyhow::Error {
+    let files: BTreeMap<PathBuf, Vec<String>> = files.into_iter().collect();
     let lines: Vec<String> = files
-        .into_iter()
-        .map(|(path, owners)| describe(&path, &owners))
+        .iter()
+        .map(|(path, owners)| describe(path, owners))
         .collect();
-    anyhow!(
+    let error = anyhow!(
         "File conflict: these files would be overwritten, which --yes does \
          not agree to:\n{}\nMove them away or remove the package that owns \
          them, run this without --yes to be asked, or allow it with \
          --overwrite <GLOB>.",
         lines.join("\n")
-    )
+    );
+    Code::FileConflict.mark_with(error, details(&files))
 }
 
 /// The files and links the archive at `archive`, a build of `node`, installs

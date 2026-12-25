@@ -69,7 +69,7 @@ use colored::Colorize;
 pub use zoi_cli::cmd::install::Outcome as InstallOutcome;
 pub use zoi_cli::{cli, cmd, pkg, project};
 pub use zoi_core::types::{self, Scope};
-pub use zoi_core::{alternatives, utils};
+pub use zoi_core::{advisories, alternatives, utils};
 
 /// Options for building a package from a `.pkg.lua` definition.
 #[derive(Debug, Clone)]
@@ -163,7 +163,8 @@ pub struct SourceInstallOptions {
     pub force: bool,
     /// Accept all optional dependencies.
     pub all_optional: bool,
-    /// Automatically answer yes to prompts.
+    /// Automatically answer yes to prompts. Known security problems are an
+    /// error then, unless [`crate::advisories`] accepts them.
     pub yes: bool,
     /// Optional installation scope override.
     pub scope_override: Option<Scope>,

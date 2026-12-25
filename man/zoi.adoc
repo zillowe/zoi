@@ -66,9 +66,10 @@ These options may appear before any command.
 
 *-y*, *--yes*::
   Automatically answer yes to all prompts, except those about overwriting
-  files and about packages that declare a conflict: both are errors. For
-  files see *--overwrite*; of two conflicting packages remove one first, or
-  answer the prompt without *-y*.
+  files, packages that declare a conflict, known security problems, and
+  updates that break installed packages: those are errors. See
+  *--overwrite*, *--accept-advisory* and *update --allow-broken*; of two
+  conflicting packages remove one first, or answer the prompt without *-y*.
 
 *--root*=_DIR_::
   Operate on a different root directory.
@@ -87,12 +88,20 @@ These options may appear before any command.
   pattern is matched against the whole path inside the root, with or without
   its leading slash, and *\** also matches slashes. Repeatable.
 
+*--accept-advisory*=_ID_::
+  Install packages with the known security problem _ID_ (*all* for every
+  one) without asking. Without it, Zoi shows such problems before it changes
+  anything, and asks, or fails with *--yes*. One the installed build has too
+  is shown and not asked about. A policy that blocks vulnerable packages is
+  not overridden. Repeatable.
+
 *--progress-fd*=_FD_::
   For programs that run Zoi: write what the command does to the open file
   descriptor _FD_, as one JSON object per line: its phase and whether it can
   be cancelled, the packages, the bytes downloaded, the percentage, and the
   outcome with an error code. With 1, standard output has only these lines,
-  and messages go to standard error. The format is described in the
+  and messages go to standard error. The last line of a command that failed
+  also lists the files in the way or the advisories. The format is described in the
   documentation of the command line. Not on Windows.
 
 *--archives*=_DIR_::
@@ -249,6 +258,8 @@ decisions. *--plan-json*:: Machine-readable plan (requires *--dry-run*); an
 update that cannot be resolved is its *error*, not a failure.
 *-v*, *--verbose*:: Verbose output. *--interactive*:: Interactively pick
 updates (requires *--all*).
+*--allow-broken*:: Update although that breaks installed packages, without
+asking. *--yes* does not agree to that.
 *--download-only*:: Only download and verify the updates' archives into the
 archive cache, changing nothing (requires *--all*); *zoi --offline update*
 installs them later. This is how *zoid*(8) prepares offline updates.
@@ -279,7 +290,8 @@ distribution (os-release's *VERSION_ID*, last seen in
   version in the local store is activated from there, unless it needs its
   archive (it has files outside the store, or is a system package and you are
   not root). Offline, a cached archive needs the checksum noted when it was
-  last checked or a valid signature.
+  last checked or a valid signature. An older version with a known security
+  problem the installed one has not is asked about, as in *install*.
 
 *rollback* _PACKAGE_ [*--scope*=_SCOPE_]::
   Roll a package back to the newest stored version that is older than the
@@ -288,8 +300,10 @@ distribution (os-release's *VERSION_ID*, last seen in
   installed files outside it, such as system files, or files or packages it
   needs are missing), and a system package when you are not root, is
   installed again from its archive, from the archive cache or its registry.
-  Nothing is changed if there is none. A package installed in several scopes is asked
-  about, and the one chosen is rolled back in its own scope. Configuration
+  Nothing is changed if there is none. A package installed in several scopes
+  is asked about unless _SCOPE_ names one, and the one chosen is rolled back
+  in its own scope. A version with a known security problem the installed one
+  has not is asked about, as in *install*. Configuration
   files the removed version saved (its *backup* files) are restored into the
   version rolled back to. The rollback is recorded as a transaction, so
   *transaction undo* returns to the version rolled back from.

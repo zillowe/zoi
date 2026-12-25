@@ -66,7 +66,7 @@ zoi rollback curl
 zoi rollback linux:headers
 ```
 
-This is useful when you want to undo a single package upgrade without affecting other packages installed in the same transaction.
+This is useful when you want to undo a single package upgrade without affecting other packages installed in the same transaction. When a package is installed both for you and for the system, `--scope user` or `--scope system` says which one. If the older version has a known security problem, Zoi [asks first](/docs/zds/zoi/guides/security-advisories#security-warnings-during-installation).
 
 Zoi keeps the previous version's directory in the store (if `rollback_enabled` is true in `config.yaml`). Rolling back selects the newest stored version that is **older** than the installed one, removes the current version through the normal uninstall path, and activates the stored version: its `latest` symlink, binaries, shell completions, database record and lockfile entry are all restored.
 

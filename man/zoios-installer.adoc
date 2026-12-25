@@ -117,7 +117,9 @@ _/mnt_, an installation:
   system. The configuration is kept as
   _/etc/zoios-installer/zoios-install.json_ in the new system (mode 0600: its
   commands may hold secrets).
-. Runs *zoi system distro build* into the target.
+. Runs *zoi system distro build* into the target, accepting packages with
+  known security problems (*--accept-advisory all*): the first update brings
+  their fixes.
 . Generates the initramfs and installs the bootloader from inside the new
   system: systemd-boot (UEFI only; the ESP is _/boot_), GRUB (BIOS, or UEFI
   with the ESP at _/boot/efi_) or Limine (BIOS or UEFI, with a FAT _/boot_).

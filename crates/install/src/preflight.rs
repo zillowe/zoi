@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -7,7 +8,7 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use indicatif::MultiProgress;
 use rayon::prelude::*;
-use zoi_core::progress::Code;
+use zoi_core::progress::{Code, Details, KnownProblem};
 use zoi_core::{types, utils};
 use zoi_db as db;
 
@@ -1114,96 +1115,259 @@ fn license_tokens(license: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Checks the dependency graph for known security vulnerabilities.
+/// A build that is about to be put in place, as an advisory names it.
+#[derive(Debug, Clone, Copy)]
+pub struct NewBuild<'a> {
+    /// The registry it is from.
+    pub registry: &'a str,
+    /// Its repository there.
+    pub repo: &'a str,
+    /// Its name.
+    pub name: &'a str,
+    /// Its sub-package, when it is only one.
+    pub sub_package: Option<&'a str>,
+    /// Its full version.
+    pub version: zoi_core::version::FullVersion<'a>,
+    /// Where it goes.
+    pub scope: types::Scope
+}
+
+impl<'a> From<&'a InstallNode> for NewBuild<'a> {
+    fn from(node: &'a InstallNode) -> Self {
+        Self {
+            registry: &node.registry_handle,
+            repo: &node.pkg.repo,
+            name: &node.pkg.name,
+            sub_package: node.sub_package.as_deref(),
+            version: zoi_core::version::FullVersion::new(
+                node.pkg.epoch,
+                &node.version,
+                &node.revision
+            ),
+            scope: node.pkg.scope
+        }
+    }
+}
+
+impl<'a> From<&'a types::InstallManifest> for NewBuild<'a> {
+    fn from(manifest: &'a types::InstallManifest) -> Self {
+        Self {
+            registry: &manifest.registry_handle,
+            repo: &manifest.repo,
+            name: &manifest.name,
+            sub_package: manifest.sub_package.as_deref(),
+            version: zoi_core::version::FullVersion::new(
+                manifest.epoch,
+                &manifest.version,
+                &manifest.revision
+            ),
+            scope: manifest.scope
+        }
+    }
+}
+
+impl NewBuild<'_> {
+    /// Whether `other` is a build of the same package in the same scope.
+    fn is_same_package(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.registry.eq_ignore_ascii_case(other.registry)
+            && self.repo == other.repo
+            && self.name == other.name
+            && self.sub_package == other.sub_package
+    }
+
+    /// Whether `advisory` is about this version.
+    fn is_affected_by(&self, advisory: &types::Advisory) -> bool {
+        zoi_core::version::version_in_range(
+            &advisory.affected_range,
+            self.version
+        ) == Some(true)
+    }
+}
+
+/// Checks the dependency graph for known security vulnerabilities (see
+/// [`check_builds_for_vulnerabilities`]).
 ///
 /// # Errors
 ///
-/// Returns an error if the user aborts the operation after being warned about
-/// vulnerabilities, or if system policy blocks vulnerable packages.
+/// Returns an error in the cases named there, or if the installed packages
+/// cannot be read.
 pub fn check_for_vulnerabilities(
     graph: &crate::resolver::DependencyGraph,
     yes: bool
 ) -> Result<()> {
-    let mut all_vulnerabilities = Vec::new();
+    let installed = zoi_resolver::local::get_installed_packages()?;
+    let builds: Vec<NewBuild<'_>> =
+        graph.nodes.values().map(NewBuild::from).collect();
+    check_builds_for_vulnerabilities(&builds, &installed, yes)
+}
 
-    for node in graph.nodes.values() {
-        if let Ok(advisories) = zoi_db::get_advisories_for_package_in_repo(
-            &node.registry_handle,
-            Some(&node.pkg.repo),
-            &node.pkg.name,
-            node.sub_package.as_deref()
-        ) {
-            for adv in advisories {
-                if zoi_core::version::version_in_range(
-                    &adv.affected_range,
-                    zoi_core::version::FullVersion::new(
-                        node.pkg.epoch,
-                        &node.version,
-                        &node.revision
-                    )
-                ) == Some(true)
-                {
-                    all_vulnerabilities.push((
-                        adv,
-                        node.version.clone(),
-                        node.pkg.name.clone(),
-                        node.sub_package.clone()
-                    ));
-                }
+/// Warns of the known security problems of `builds`, and asks whether to go
+/// on.
+///
+/// Not about those that the build in `installed` it takes the place of has
+/// too: refusing an update would leave them there. Nor about those accepted
+/// with `--accept-advisory` (see [`zoi_core::advisories`]). `yes` does not
+/// answer the question.
+///
+/// # Errors
+///
+/// Returns an error with [`Code::Vulnerable`] and the advisories if the user
+/// declines or cannot be asked, or if the policy blocks vulnerable packages.
+pub fn check_builds_for_vulnerabilities(
+    builds: &[NewBuild<'_>],
+    installed: &[types::InstallManifest],
+    yes: bool
+) -> Result<()> {
+    let mut found: Vec<KnownProblem> = Vec::new();
+    let mut asked: Vec<KnownProblem> = Vec::new();
+    for build in builds {
+        let Ok(advisories) = db::get_advisories_for_package_in_repo(
+            build.registry,
+            Some(build.repo),
+            build.name,
+            build.sub_package
+        ) else {
+            continue;
+        };
+        for advisory in advisories {
+            if !build.is_affected_by(&advisory) {
+                continue;
             }
+            let stays = installed.iter().map(NewBuild::from).any(|old| {
+                old.is_same_package(build) && old.is_affected_by(&advisory)
+            });
+            let problem = KnownProblem {
+                id: advisory.id,
+                package: zoi_core::progress::package_name(
+                    build.registry,
+                    build.repo,
+                    build.name,
+                    build.sub_package
+                ),
+                version: zoi_core::version::file_version(
+                    build.version.epoch,
+                    build.version.version,
+                    build.version.revision
+                ),
+                severity: advisory.severity.to_string().to_lowercase(),
+                summary: advisory.summary,
+                fixed_in: advisory.fixed_in
+            };
+            // Two updates can bring the same package.
+            if found.contains(&problem) {
+                continue;
+            }
+            if !stays && !zoi_core::advisories::accepts(&problem.id) {
+                asked.push(problem.clone());
+            }
+            found.push(problem);
         }
     }
+    if found.is_empty() {
+        return Ok(());
+    }
 
-    if !all_vulnerabilities.is_empty() {
-        println!("\n{}", "SECURITY WARNING".red().bold());
-        for (adv, version, pkg_name, sub_pkg) in &all_vulnerabilities {
-            let display_name = if let Some(sub) = sub_pkg {
-                format!("{pkg_name}:{sub}")
-            } else {
-                pkg_name.clone()
-            };
-
-            println!(
-                "Package {} v{} is known to be vulnerable:",
-                display_name.cyan().bold(),
-                version.red()
-            );
-            println!(
-                "[{}] {} (Severity: {})",
-                adv.id.dimmed(),
-                adv.summary,
-                match adv.severity {
-                    types::Severity::Low => "Low".blue(),
-                    types::Severity::Medium => "Medium".yellow(),
-                    types::Severity::High => "High".red(),
-                    types::Severity::Critical => "Critical".magenta().bold()
-                }
-            );
-            if let Some(fixed) = &adv.fixed_in {
-                println!("Fixed in version: {}", fixed.green());
+    println!("\n{}", "SECURITY WARNING".red().bold());
+    for problem in &found {
+        println!(
+            "Package {} v{} is known to be vulnerable:",
+            problem.package.cyan().bold(),
+            problem.version.red()
+        );
+        println!(
+            "[{}] {} (Severity: {})",
+            problem.id.dimmed(),
+            problem.summary,
+            match problem.severity.as_str() {
+                "low" => "Low".blue(),
+                "medium" => "Medium".yellow(),
+                "high" => "High".red(),
+                _ => "Critical".magenta().bold()
             }
-            println!();
+        );
+        if let Some(fixed) = &problem.fixed_in {
+            println!("Fixed in version: {}", fixed.green());
         }
+        println!();
+    }
 
-        let config = zoi_core::config::read_config()?;
-        if config.policy.advisory_enforcement_unoverridable {
-            return Err(anyhow!(
+    let refused = |error: anyhow::Error, advisories: Vec<KnownProblem>| {
+        Code::Vulnerable.mark_with(
+            error,
+            Details {
+                advisories,
+                ..Details::default()
+            }
+        )
+    };
+    let config = zoi_core::config::read_config()?;
+    if config.policy.advisory_enforcement_unoverridable {
+        return Err(refused(
+            anyhow!(
                 "Installation blocked by system policy due to security \
                  vulnerabilities."
-            ));
-        }
-
-        if !utils::ask_for_confirmation(
-            "Do you want to continue with the installation anyway?",
-            yes
-        ) {
-            return Err(anyhow!(
-                "Operation aborted by user due to security vulnerabilities."
-            ));
-        }
+            ),
+            found
+        ));
     }
-
+    if asked.is_empty() {
+        println!(
+            "{} These were accepted, or the installed version has them too.",
+            "::".bold().blue()
+        );
+        return Ok(());
+    }
+    if yes || !std::io::stdin().is_terminal() {
+        return Err(refused(vulnerable(&asked), asked));
+    }
+    if !utils::ask_for_confirmation(
+        "Do you want to continue with the installation anyway?",
+        false
+    ) {
+        return Err(refused(
+            anyhow!(
+                "Operation aborted by user due to security vulnerabilities."
+            ),
+            asked
+        ));
+    }
     Ok(())
+}
+
+/// The error for `problems` nobody accepted.
+fn vulnerable(problems: &[KnownProblem]) -> anyhow::Error {
+    let lines: Vec<String> = problems
+        .iter()
+        .map(|problem| {
+            let fixed = problem
+                .fixed_in
+                .as_ref()
+                .map(|version| format!(", fixed in {version}"))
+                .unwrap_or_default();
+            format!(
+                "- {} {}: {} ({}, {}{fixed})",
+                problem.package,
+                problem.version,
+                problem.summary,
+                problem.id,
+                problem.severity
+            )
+        })
+        .collect();
+    let mut ids: Vec<String> = problems
+        .iter()
+        .map(|problem| format!("--accept-advisory {}", problem.id))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    anyhow!(
+        "These packages have known security problems, which --yes does not \
+         accept:\n{}\nRun this in a terminal without --yes to be asked, or \
+         accept them with {}.",
+        lines.join("\n"),
+        ids.join(" ")
+    )
 }
 
 /// Performs pre-emptive conflict detection against the filesystem, from the

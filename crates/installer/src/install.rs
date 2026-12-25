@@ -1098,7 +1098,9 @@ fn install_steps(
 
     runner.stage(&format!("Installing {}", distro.name));
     let system_lua_str = system_lua.to_string_lossy();
-    let mut build = vec!["--yes"];
+    // A security problem without a fix yet must not end the installation half
+    // way: the first update brings the fix.
+    let mut build = vec!["--yes", "--accept-advisory", "all"];
     if let Some(dir) = &offline {
         build.extend(["--archives", dir.as_str()]);
     }
@@ -1492,8 +1494,9 @@ mod tests {
         for step in [
             "Using the offline package set",
             "would mount the volume labelled PARLEX-PKGS",
-            "$ zoi --yes --archives /run/zoios-installer/pkgs/PARLEX-PKGS/set \
-             system distro build --target"
+            "$ zoi --yes --accept-advisory all --archives \
+             /run/zoios-installer/pkgs/PARLEX-PKGS/set system distro build \
+             --target"
         ] {
             assert!(log.contains(step), "{step}\n{log}");
         }
@@ -1881,7 +1884,8 @@ mod tests {
             true
         );
         for step in [
-            "zoi install --yes @extra/zfs @core/linux:zfs",
+            "zoi install --yes --accept-advisory all @extra/zfs \
+             @core/linux:zfs",
             "zoios mirror /dev/mapper/root /dev/mapper/root1",
             "zfs create -o mountpoint=legacy zoios/home",
             "mount -t zfs zoios/root ",
@@ -1920,7 +1924,8 @@ mod tests {
             true
         );
         for step in [
-            "zoi install --yes @extra/stratisd @extra/stratis-cli",
+            "zoi install --yes --accept-advisory all @extra/stratisd \
+             @extra/stratis-cli",
             "mdadm --create",
             "stratis pool create zoios /dev/mapper/root",
             "stratis filesystem create zoios home",

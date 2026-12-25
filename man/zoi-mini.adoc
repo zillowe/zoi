@@ -27,7 +27,8 @@ well.
 A package in a repository that is not active by default must be named
 with its repository, as `@repo/name`. When the registry lists known
 vulnerabilities affecting the version to install, they are shown and
-*zoi-mini* asks before continuing (the default answer is no).
+*zoi-mini* asks before continuing (the default answer is no). Without a
+terminal it fails, unless they were accepted with *--accept-advisory*.
 
 *zoi-mini* never sends telemetry. When it is run under another name (a
 link named after a binary), it acts as that binary's shim, as *zoi*'s shims
@@ -57,7 +58,12 @@ without installing Zoi.
 == Options
 
 *-y*, *--yes*::
-  Answer yes to all prompts. Accepted before or after the command.
+  Answer yes to all prompts, except the one about known vulnerabilities.
+  Accepted before or after the command.
+
+*--accept-advisory*=_ID_::
+  Install packages with the known vulnerability _ID_ (*all* for every one)
+  without asking. Repeatable.
 
 *-h*, *--help*::
   Print help.

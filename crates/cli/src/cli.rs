@@ -205,6 +205,16 @@ pub struct Cli {
     )]
     pub overwrite: Vec<String>,
 
+    /// Known security problems that packages may be installed with.
+    #[arg(
+        long = "accept-advisory",
+        value_name = "ID",
+        help = "Install packages with this known security problem without \
+                asking (--yes does not); 'all' for every one; repeatable",
+        global = true
+    )]
+    pub accept_advisory: Vec<String>,
+
     /// The file descriptor to write the progress to, for programs.
     #[cfg(unix)]
     #[arg(
@@ -735,7 +745,11 @@ enum Commands {
         /// cache, installing nothing (for `zoi --offline update --all` later,
         /// as offline updates do)
         #[arg(long, requires = "all", conflicts_with = "dry_run")]
-        download_only: bool
+        download_only: bool,
+        /// Also update when installed packages need something the new
+        /// versions no longer have, without asking (--yes does not)
+        #[arg(long)]
+        allow_broken: bool
     },
 
     /// Installs one or more packages from a name, local file, URL, or git
@@ -1707,6 +1721,7 @@ fn run_command_line() -> anyhow::Result<()> {
     };
 
     zoi_core::overwrite::set_patterns(&cli.overwrite)?;
+    zoi_core::advisories::set_accepted(&cli.accept_advisory);
 
     let mut all_pkg_dirs = cli.pkg_dirs;
     for dir in config.pkg_dirs {
@@ -2008,9 +2023,11 @@ fn run_command_line() -> anyhow::Result<()> {
                 verbose,
                 interactive,
                 scope,
-                download_only
+                download_only,
+                allow_broken
             } => {
                 cmd::update::set_download_only(download_only);
+                cmd::update::set_allow_broken(allow_broken);
                 cmd::update::run_scoped(
                     scope.map(Into::into),
                     all,
@@ -2740,6 +2757,34 @@ mod tests {
         );
     }
 
+    /// `--accept-advisory` can be anywhere, and several times.
+    #[test]
+    fn advisories_are_accepted_by_id() {
+        let cli = Cli::try_parse_from([
+            "zoi",
+            "--accept-advisory",
+            "ZSA-1",
+            "install",
+            "foo",
+            "--accept-advisory",
+            "ZSA-2"
+        ]);
+        // clap takes a global option's last place when it is in both.
+        let accepted = cli.expect("arguments should parse").accept_advisory;
+        assert!(accepted.contains(&"ZSA-2".to_string()), "{accepted:?}");
+        let cli = Cli::try_parse_from([
+            "zoi",
+            "update",
+            "--all",
+            "--allow-broken",
+            "--accept-advisory",
+            "ZSA-1",
+            "--accept-advisory",
+            "ZSA-2"
+        ]);
+        let accepted = cli.expect("arguments should parse").accept_advisory;
+        assert_eq!(accepted, ["ZSA-1", "ZSA-2"]);
+    }
 
     /// What removes something says so as JSON only with `--dry-run`.
     #[test]

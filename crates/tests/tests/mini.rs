@@ -6,6 +6,8 @@ use zoi::pkg::mini_resolve::{
     MiniPackageIndex, MiniRegistryIndex, check_vulnerabilities
 };
 
+mod common;
+
 #[test]
 fn test_parse_mini_registry_index() {
     let path = "tests/assets/packages.json";
@@ -83,6 +85,14 @@ fn test_mini_vulnerability_check() {
         check_vulnerabilities("test", &pkg_info, "2.0.0")
             .expect("unwrap failed")
     );
+
+    // Nobody is there to accept it, unless it was accepted already.
+    let mut ctx = common::TestContextGuard::acquire();
+    ctx.set_env_var("ZOI_TEST", "1");
+    let affected = || check_vulnerabilities("test", &pkg_info, "1.5.0");
+    assert!(!matches!(affected(), Ok(true)));
+    zoi_core::advisories::set_accepted(&["VULN-1".to_string()]);
+    assert!(affected().expect("it was accepted"));
 }
 
 #[test]
