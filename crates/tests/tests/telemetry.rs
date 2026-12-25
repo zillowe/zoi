@@ -740,8 +740,9 @@ fn test_flush_delivers_queued_events() {
         telemetry::queue::list_queued().is_empty(),
         "delivered files must be deleted"
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // The server counts a request after its answer: wait for it first.
     server.join().expect("stub server should finish");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 #[test]
