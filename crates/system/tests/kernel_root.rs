@@ -10,7 +10,19 @@ use zoi_system::kernel::program_in_root;
 fn a_bare_name_is_found_in_the_targets_standard_directories() {
     let root = tempdir().expect("tempdir");
     fs::create_dir_all(root.path().join("usr/bin")).expect("dirs");
-    fs::write(root.path().join("usr/bin/depmod"), "").expect("file");
+    let depmod = root.path().join("usr/bin/depmod");
+    fs::write(&depmod, "").expect("file");
+    assert_eq!(
+        program_in_root(root.path(), "depmod"),
+        Path::new("depmod"),
+        "a file that is not a program"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&depmod, fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+    }
 
     assert_eq!(
         program_in_root(root.path(), "depmod"),

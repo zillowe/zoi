@@ -19,6 +19,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
+use zoi_core::utils::{command_exists, is_executable_file};
 
 use crate::account::RetainedKernel;
 
@@ -411,11 +412,9 @@ pub fn detect_initramfs_tool(root: &Path) -> Option<InitramfsTool> {
 
     for tool in candidates {
         for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-            if root
-                .join(dir.trim_start_matches('/'))
-                .join(tool.binary())
-                .is_file()
-            {
+            if is_executable_file(
+                &root.join(dir.trim_start_matches('/')).join(tool.binary())
+            ) {
                 return Some(tool);
             }
         }
@@ -426,20 +425,7 @@ pub fn detect_initramfs_tool(root: &Path) -> Option<InitramfsTool> {
     // before this package was.
     candidates
         .into_iter()
-        .find(|&tool| which_on_path(tool.binary()))
-}
-
-/// Returns true when `binary` is resolvable on the current `PATH`.
-fn which_on_path(binary: &str) -> bool {
-    find_on_path(binary).is_some()
-}
-
-/// Where `binary` is on the current `PATH`.
-fn find_on_path(binary: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::var("PATH").ok()?;
-    path.split(':')
-        .map(|dir| Path::new(dir).join(binary))
-        .find(|candidate| candidate.is_file())
+        .find(|&tool| command_exists(tool.binary()))
 }
 
 /// Rebuilds the module dependency index with `depmod`.
@@ -452,7 +438,7 @@ fn find_on_path(binary: &str) -> Option<std::path::PathBuf> {
 ///
 /// Returns an error if `depmod` is not installed or exits non-zero.
 pub fn run_depmod(root: &Path, versions: &[String]) -> Result<()> {
-    if !has_binary(root, "depmod") && !which_on_path("depmod") {
+    if !has_binary(root, "depmod") {
         println!("depmod not available, skipping module index rebuild");
         return Ok(());
     }
@@ -1119,16 +1105,17 @@ pub fn all_bootable_kernels(root: &Path) -> Result<Vec<KernelImage>> {
     Ok(kernels)
 }
 
-/// Returns true when `binary` exists under `root` or on the host `PATH`.
+/// Returns true when the program `binary` exists under `root` or on the host
+/// `PATH`.
 pub(crate) fn has_binary(root: &Path, binary: &str) -> bool {
     ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         .iter()
         .any(|dir| {
-            root.join(dir.trim_start_matches('/'))
-                .join(binary)
-                .is_file()
+            is_executable_file(
+                &root.join(dir.trim_start_matches('/')).join(binary)
+            )
         })
-        || which_on_path(binary)
+        || command_exists(binary)
 }
 
 /// Runs a command inside `root` when it is not the live `/`.
@@ -1202,7 +1189,7 @@ pub fn program_in_root(root: &Path, program: &str) -> PathBuf {
         "sbin"
     ]
     .iter()
-    .find(|dir| root.join(dir).join(program).is_file())
+    .find(|dir| is_executable_file(&root.join(dir).join(program)))
     .map_or_else(
         || PathBuf::from(program),
         |dir| Path::new("/").join(dir).join(program)
